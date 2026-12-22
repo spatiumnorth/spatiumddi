@@ -252,6 +252,9 @@ def switch_rig(rig: Rig, monkeypatch) -> Rig:
     """The rig, plus the slot pair, root and GRUB helpers stubbed: running on
     root_b (the newer slot), root_a the older one being switched back to."""
     monkeypatch.setattr(rig.mod.os, "geteuid", lambda: 0)
+    # #6071: the incomplete-write record has its own tests.
+    monkeypatch.setattr(rig.mod, "_slot_write_incomplete", lambda slot: False)
+    monkeypatch.setattr(rig.mod, "_set_slot_incomplete", lambda part, incomplete: True)
     monkeypatch.setattr(rig.mod, "detect_active_inactive", lambda: (dict(ACTIVE), dict(INACTIVE)))
     monkeypatch.setattr(rig.mod, "_sync_mirror_esp", lambda: None)
     monkeypatch.setattr(rig.mod, "_read_grubenv_default", lambda: "slot_a")

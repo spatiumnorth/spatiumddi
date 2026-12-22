@@ -24,6 +24,7 @@ from app.models.appliance import Appliance
 from app.models.audit import AuditLog
 from app.services.appliance.cluster_guard import reject_if_clustered
 from app.services.appliance.slot import (
+    INCOMPLETE_SLOT_VERSION,
     SlotStatus,
     can_rollback,
     get_slot_status,
@@ -275,6 +276,13 @@ async def rollback(
     target_version: str | None = None
     if target is not None and target != slots.current_slot:
         target_version = slots.slot_a_version if target == "slot_a" else slots.slot_b_version
+        # #6071 — refuse here: the trigger would only fail on the host.
+        if target_version == INCOMPLETE_SLOT_VERSION:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"the last image write to {target} did not complete — run an OS upgrade "
+                "to write it again",
+            )
         check = await check_release_can_run(
             db, slots.slot_a_version if target == "slot_a" else slots.slot_b_version
         )

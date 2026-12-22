@@ -4056,7 +4056,14 @@ def render_log(tail: JournalTail, height: int) -> Panel:
                  title="[bold]Live log[/bold] · k3s + app", title_align="left")
 
 
-def render_footer(message: str = "", role: str = "control-plane") -> Text:
+# #6073 — key labels for a console too narrow for the full ones (80 columns).
+_SHORT_KEY_LABELS = {
+    "Monitor": "Mon", "Network": "Net", "Shutdown": "Off",
+    "Re-pair": "Pair", "Cancel reboot": "Cancel",
+}
+
+
+def render_footer(message: str = "", role: str = "control-plane", width: int = 200) -> Text:
     """Borderless single-line F-key strip. Returns a Text (not Panel)
     so the Layout cell claims exactly one row, with no border padding
     eating vertical space.
@@ -4082,18 +4089,28 @@ def render_footer(message: str = "", role: str = "control-plane") -> Text:
     # uncluttered the rest of the time.
     if reboot_pending():
         keys.append(("F9", "Cancel reboot"))
-    t = Text(no_wrap=True, overflow="ellipsis")
-    t.append(" ")
-    for i, (k, label) in enumerate(keys):
-        if i:
-            t.append("  ")
-        # bold black on bright_blue chip + bold white label.
-        t.append(f" {k} ", style="bold black on bright_blue")
-        t.append(f" {label}", style="bold white")
+    def strip(labels: list[tuple[str, str]], gap: str, pad: str) -> Text:
+        t = Text(no_wrap=True, overflow="ellipsis")
+        t.append(pad)
+        for i, (k, label) in enumerate(labels):
+            if i:
+                t.append(gap)
+            # bold black on bright_blue chip + bold white label.
+            t.append(f"{pad}{k}{pad}", style="bold black on bright_blue")
+            t.append(f"{pad or ' '}{label}", style="bold white")
+        return t
+
+    t = strip(keys, "  ", " ")
+    if t.cell_len + (len(message) + 3 if message else 0) <= width:
+        if message:
+            t.append("   ")
+            t.append(message, style="bold bright_yellow")
+        return t
+    # Too narrow. A message is transient and the only report of what an action
+    # did, so it takes the line; otherwise the keys shrink to fit.
     if message:
-        t.append("   ")
-        t.append(message, style="bold bright_yellow")
-    return t
+        return Text(f" {message}", style="bold bright_yellow", no_wrap=True, overflow="ellipsis")
+    return strip([(k, _SHORT_KEY_LABELS.get(lb, lb)) for k, lb in keys], " ", "")
 
 
 def render_pod_summary(ps_rows: list[dict], height: int) -> Panel:
@@ -4502,6 +4519,33 @@ def _slot_letter(s: str) -> str:
     return s
 
 
+# #6074 — spatium-upgrade-slot's record of the last switch that failed.
+SLOT_SWITCH_FAILURE_FILE = Path(
+    "/var/lib/spatiumddi/release-state/slot-action-failure.json"
+)
+
+
+def slot_switch_failure() -> dict | None:
+    try:
+        data = json.loads(SLOT_SWITCH_FAILURE_FILE.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("reason") else None
+
+
+def slot_switch_failure_text(failure: dict) -> str:
+    """What the Health screen says about a failed slot switch. A failed commit
+    of the running slot is an approval the node has not carried out yet."""
+    what = str(failure.get("action") or "slot change")
+    slot = str(failure.get("slot") or "")
+    lead = f"{what} {_slot_letter(slot)}".strip()
+    slots = slot_info()
+    if what == "set-default" and slots and slot == slots[0] and slots[1] != slot:
+        lead = ("Trial not committed: an approval stays pending until the node "
+                "commits it, and a reboot returns to the other slot")
+    return f"{lead}\n{failure.get('at', '')}  {failure['reason']}"
+
+
 def _kpi_box(
     title: str,
     body_rows: list,
@@ -4682,8 +4726,11 @@ def render_kpi_slot(state: "DashboardState") -> Panel:
     current, durable = slots
     cur = _slot_letter(current)
     dur = _slot_letter(durable) if durable else ""
+    # #6071 — ``incomplete``: the last image write to that slot did not finish.
     ver_a = state.slot_a_version or "—"
     ver_b = state.slot_b_version or "—"
+    ver_a = "incomplete write" if ver_a == "incomplete" else ver_a
+    ver_b = "incomplete write" if ver_b == "incomplete" else ver_b
 
     def slot_row(letter: str, ver: str) -> Text:
         booted = letter == cur
@@ -4745,6 +4792,10 @@ def render_kpi_slot(state: "DashboardState") -> Panel:
         ulabel, ustyle = ustatus
         rows.append(Text(ulabel, style=ustyle))
         border = "yellow"
+    elif durable and durable != current and slot_switch_failure():
+        # #6074 — the commit was asked for and the node could not do it.
+        rows.append(Text("TRIAL — commit failed · F7", style="bold bright_red"))
+        border = "red"
     elif durable and durable != current:
         rows.append(Text(f"TRIAL — reboot→{dur}", style="bold bright_yellow"))
         border = "yellow"
@@ -4900,7 +4951,8 @@ def render_frame(state: "DashboardState", mono_t: float) -> Layout:
                             overflow=pods_overflow)
         )
         layout["log"].update(render_log(state.tail, log_h))
-        layout["footer"].update(render_footer(state.status_for_draw(), state.role))
+        layout["footer"].update(
+        render_footer(state.status_for_draw(), state.role, state.term_size[0]))
         return layout
 
     # ── WIDE / MEDIUM tree (§2) ─────────────────────────────────────────
@@ -4960,7 +5012,8 @@ def render_frame(state: "DashboardState", mono_t: float) -> Layout:
     # Log — full-width bottom row (§2). It absorbs the flex remainder so it
     # can never be the thing that clips.
     layout["log"].update(render_log(state.tail, log_h))
-    layout["footer"].update(render_footer(state.status_for_draw(), state.role))
+    layout["footer"].update(
+        render_footer(state.status_for_draw(), state.role, state.term_size[0]))
     return layout
 
 
@@ -5508,12 +5561,21 @@ def do_cancel_reboot(console: Console, state: "DashboardState | None" = None) ->
     # fleet path; only one is active, and stopping the idle one is a no-op.
     # #2974 — and the console's own F5 / F6 runs; stopping one mid-handoff
     # makes spatium-power-action undo the handoff's cordon.
-    subprocess.run(
+    stop = subprocess.run(
         ["systemctl", "stop",
          "spatiumddi-reboot.service", "spatiumddi-reboot-agent.service",
          POWER_ACTION_UNIT.format("reboot"), POWER_ACTION_UNIT.format("poweroff")],
+        capture_output=True,
+        text=True,
         check=False,
     )
+    if stop.returncode != 0:
+        # #6073 — nothing was stopped for sure: keep the triggers (they are
+        # what shows the reboot as pending) and do not claim a cancel.
+        why = (stop.stderr or "").strip() or f"systemctl exited {stop.returncode}"
+        console.print(f"[red]The {noun} was NOT cancelled: {why}[/red]\n")
+        time.sleep(4)
+        return
     # Remove the trigger(s) so reboot_pending() clears and the .path units
     # (edge-triggered on PathChanged, not level-triggered) have nothing to
     # re-fire on. The services rename the trigger to .done as part of their
@@ -6186,6 +6248,12 @@ def _render_health_screen(
         subtitle="[dim]q return · r refresh · b slot · k restart-k3s · g diag[/dim]",
         subtitle_align="right",
     ))
+    failure = slot_switch_failure()
+    if failure:
+        console.print(Panel(
+            Text(slot_switch_failure_text(failure)), box=SQUARE, border_style="red",
+            title="[bold]Slot change failed[/bold]", title_align="left",
+        ))
 
     # Crashed / restarted pods, with last-exit reason+code.
     pods_tbl = Table.grid(padding=(0, 2))
@@ -6290,11 +6358,13 @@ def _health_cbreak_on() -> None:
 
 def _run_recovery_cmd(
     console: Console, saved, title: str, cmd: list[str], timeout: float = 60.0
-) -> None:
+) -> tuple[bool, str]:
     """P2.4 — run a guarded recovery subprocess from the Health screen:
     restore cooked TTY, clear, run ``cmd`` showing combined output, then wait
     for Enter. ``saved`` is do_health's entry termios. Bounded by ``timeout``;
-    the caller re-enters cbreak afterwards."""
+    the caller re-enters cbreak afterwards. Returns ``(succeeded, reason)``,
+    so a caller never announces a change the command refused (#6073)."""
+    ok, why = False, ""
     if saved is not None:
         try:
             termios.tcsetattr(0, termios.TCSANOW, saved)
@@ -6306,27 +6376,36 @@ def _run_recovery_cmd(
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         body = ((proc.stdout or "") + (proc.stderr or "")).strip()
         console.print(body[:2000] if body else "(no output)")
+        ok = proc.returncode == 0
+        if not ok:
+            lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            errors = [ln for ln in lines if ln.startswith("ERROR:")]
+            why = (errors or lines or [f"exit {proc.returncode}"])[-1].removeprefix("ERROR:").strip()
         console.print(
             "\n[bold green]done[/bold green]" if proc.returncode == 0
             else f"\n[bold red]exit {proc.returncode}[/bold red]"
         )
     except subprocess.TimeoutExpired:
-        console.print(f"\n[bold red]timed out ({timeout:.0f}s)[/bold red]")
+        why = f"timed out ({timeout:.0f}s)"
+        console.print(f"\n[bold red]{why}[/bold red]")
     except (FileNotFoundError, OSError) as exc:
+        why = str(exc)
         console.print(f"\n[bold red]failed: {exc}[/bold red]")
     console.print("\n[dim]press Enter to return[/dim]")
     try:
         input()
     except (EOFError, KeyboardInterrupt):
         pass
+    return ok, why
 
 
 def do_slot_rollback(console: Console, state: "DashboardState", saved) -> None:
     """P2.4 'b' — guarded A/B slot switch. In a trial boot: commit the trial
     (set-default current). Otherwise: queue a ONE-SHOT trial of the inactive
     slot (set-next-boot — grub auto-reverts if it fails to boot). NEVER
-    reboots; flashes "press F5". Guarded: no-op when there are no A/B slots or
-    the inactive slot is unstamped."""
+    reboots; flashes "press F5" after a queued change and the reason after a
+    refused one (#6073). Guarded: no-op when there are no A/B slots, or the
+    inactive slot is unstamped or its image write did not complete (#6071)."""
     slots = slot_info()
     if slots is None:
         state.flash("No A/B slots on this box", ttl=4)
@@ -6334,13 +6413,13 @@ def do_slot_rollback(console: Console, state: "DashboardState", saved) -> None:
     current, durable = slots
     other = "slot_b" if current == "slot_a" else "slot_a"
     other_ver = state.slot_b_version if other == "slot_b" else state.slot_a_version
-    if not other_ver:
-        state.flash(
-            f"Inactive slot {_slot_letter(other)} is unstamped — nothing to roll back to",
-            ttl=5,
-        )
+    trial = bool(durable and durable != current)
+    if not trial and (not other_ver or other_ver == "incomplete"):
+        why = ("has an incomplete image write — run the upgrade again"
+               if other_ver else "is unstamped — nothing to roll back to")
+        state.flash(f"Inactive slot {_slot_letter(other)} {why}", ttl=5)
         return
-    if durable and durable != current:
+    if trial:
         q = f"Commit current trial (slot {_slot_letter(current)}) as the durable default?"
         cmd = ["spatium-upgrade-slot", "set-default", current]
     else:
@@ -6353,12 +6432,17 @@ def do_slot_rollback(console: Console, state: "DashboardState", saved) -> None:
     # baked image tarballs (~1 GB+) into k3s's images dir; 30 s killed it
     # mid-copy, before grub-reboot ever ran. The output is only shown once
     # the command ends, so the title says why the screen sits still.
-    _run_recovery_cmd(
+    ok, why = _run_recovery_cmd(
         console, saved,
         "Slot rollback (copying the slot's container images can take a few minutes)",
         cmd, timeout=900,
     )
-    state.flash("Slot change queued — press F5 to reboot to apply", ttl=8)
+    if not ok:
+        state.flash(f"Slot change failed: {why}", ttl=15)
+    elif trial:
+        state.flash(f"Slot {_slot_letter(current)} committed as the default", ttl=8)
+    else:
+        state.flash("Slot change queued — press F5 to reboot to apply", ttl=8)
 
 
 def _do_diag_bundle(console: Console, saved) -> None:
