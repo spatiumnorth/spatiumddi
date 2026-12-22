@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The chart's default api and worker sizing must hold what they use (#3110).
+"""The chart's default sizing holds measured use (#3110); the frontend has no CPU limit (#5807).
 
 The api's HorizontalPodAutoscaler scales on the average share of its request
 that each pod uses. Before #3110 the chart requested 256Mi and aimed memory at
@@ -35,8 +35,19 @@ Rules, checked in every render that carries the api Deployment:
   about the first hour and level off near 1 GiB, so the old 1Gi left about
   0.1 GiB for a burst of work.
 
+And in every render that carries the frontend Deployment:
+
+* The frontend (nginx, in front of the web UI and ``/api/``) carries no CPU
+  limit (#5807). A CPU limit is a CFS quota shared by all of nginx's workers,
+  one per CPU: at 200m a burst of TLS handshakes used it up in period after
+  period, and on a three-node appliance under 10 new HTTPS connections a
+  second per node each node's web port held every request 1 to 2.5 s about
+  once a minute, while nginx averaged 34 to 40m. Its CPU request still sets
+  its share on a busy node.
+
 The appliance sizes the api and worker limits from the node's RAM
-(``k8s_api.control_plane_resources``); run this over the chart's defaults.
+(``k8s_api.control_plane_resources``) and leaves the frontend's resources to
+the chart; run this over the chart's defaults.
 
 ``--expect-metrics cpu[,memory]`` also requires the api's autoscaler to scale
 on exactly those resources (memory is opt-in since #3110). ``--require`` fails
@@ -110,10 +121,33 @@ def _container(doc: dict[str, Any], name: str) -> dict[str, Any] | None:
     return next((c for c in pod.get("containers") or [] if c.get("name") == name), None)
 
 
+def check_frontend(docs: list[dict[str, Any]], where: str) -> list[str]:
+    """#5807: the frontend's nginx carries no CPU limit (a CFS quota)."""
+    frontend = next(
+        (d for d in docs if d.get("kind") == "Deployment" and _component(d) == "frontend"), None
+    )
+    if frontend is None:
+        return []
+    container = _container(frontend, "frontend")
+    if container is None:
+        return [f"{where}: the frontend Deployment has no container named 'frontend' (#5807)"]
+    cpu = ((container.get("resources") or {}).get("limits") or {}).get("cpu")
+    if cpu is None:
+        return []
+    return [
+        (
+            f"{where}: the frontend carries a CPU limit of {cpu}: a CFS quota shared by all of "
+            "nginx's workers, which a burst of TLS handshakes uses up period after period, "
+            "holding every request through the node's web port for seconds; its CPU request "
+            "sets its share on a busy node (#5807)"
+        )
+    ]
+
+
 def check(
     docs: list[dict[str, Any]], where: str, expect: list[str] | None
 ) -> tuple[list[str], bool]:
-    problems: list[str] = []
+    problems: list[str] = check_frontend(docs, where)
     api = next((d for d in docs if d.get("kind") == "Deployment" and _component(d) == "api"), None)
     if api is None:
         return problems, False

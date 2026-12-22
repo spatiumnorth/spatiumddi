@@ -65,6 +65,16 @@
 #                      ROLLBACK at one replica surges first, so the newer
 #                      release keeps serving (#3780; ``lookup`` decides it,
 #                      which ``helm template`` cannot answer).
+#   frontend-drain   - every render, plus a --require pass over the
+#                      appliance's three-node render: a frontend with more
+#                      than one replica drains before it stops (a preStop
+#                      mark that makes /nginx-health answer 503, then a
+#                      sleep), so its node leaves the VIP while nginx still
+#                      serves (#5722). The hook is in the pod template at
+#                      every replica count and reads its length from the
+#                      frontend-drain ConfigMap: 0 s with one replica, where
+#                      it does nothing, so the template never changes with
+#                      the replica count (#2450).
 #   hpa-replicas     — every render, plus --require passes, a control and
 #                      negative controls: a workload an autoscaler scales
 #                      renders no ``spec.replicas`` (#3111), while the
@@ -120,6 +130,13 @@
 #                      ``dnsBind9.memory`` (sized from node RAM by the
 #                      supervisor, #2223) and an explicit memory in
 #                      ``dnsBind9.resources`` wins over it.
+#   api-drain        - every render, plus --require passes over the appliance
+#                      renders at one replica and at three, and negative
+#                      controls: the api Deployment's tls-proxy and api
+#                      containers sleep in preStop until the pod's endpoint
+#                      has left every node, the proxy first, and the grace
+#                      counts the api's sleep (#5763). Each api pod stop
+#                      failed page loads (the boot gate's 503) for 2 to 7 s.
 #
 # Runs anywhere helm + kubeconform + python3 (with PyYAML) are on PATH; the
 # CI job and ``make charts-lint`` both call it. Rendered manifests are left
@@ -238,9 +255,16 @@ render() { # name chart [helm --set args...]
     # re-clone a stuck instance.
     python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" "$file" \
         || failures=$((failures + 1))
+    # #5763: an api pod keeps answering until its endpoint has left every node.
+    python3 "$ROOT/.github/scripts/chart-api-drain.py" "$file" \
+        || failures=$((failures + 1))
     # #590 / #1541 — required anti-affinity with a surge-first rollout
     # wedges once replicas == nodes.
     python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" "$file" \
+        || failures=$((failures + 1))
+    # #5722: a frontend with more than one replica drains before it stops
+    # (its node leaves the VIP while nginx still serves); one replica does not.
+    python3 "$ROOT/.github/scripts/chart-frontend-drain.py" "$file" \
         || failures=$((failures + 1))
     # #3111 — an autoscaled workload must leave spec.replicas to the
     # autoscaler, or helm upgrade fails on it under server-side apply.
@@ -560,6 +584,12 @@ for n in 1 3; do
         --retire-first api --retire-first worker --retire-first frontend \
         "$OUT/umbrella-appliance-cp-$n.yaml" || failures=$((failures + 1))
 done
+# #5722: the appliance's three web pods each drain before they stop, so the
+# VIP leaves a node before its nginx does (the per-render check above also
+# holds the one-replica render to no drain at all).
+echo "── frontend drains before it stops at 3 replicas (umbrella, #5722)"
+python3 "$ROOT/.github/scripts/chart-frontend-drain.py" --require \
+    "$OUT/umbrella-appliance-cp-3.yaml" || failures=$((failures + 1))
 
 # #3780 — at one replica under ``hard`` a ROLLBACK surges first, so the
 # newer release's only api / worker pod keeps serving while the older
@@ -901,7 +931,9 @@ neg3111 "an appliance api without its count" "$OUT/neg-hpa-replicas-dropped.yaml
 # holds its working set; the api and worker limits leave the sizing guide's
 # headroom. On the default render only: the appliance sizes the limits from
 # the node's RAM. --require so the pass cannot succeed on a render with no api.
-echo "── api and worker sizing hold their measured use (umbrella, #3110)"
+# #5807: the same pass refuses a CPU limit on the frontend, whose nginx a CFS
+# quota held for seconds at a time under a steady stream of new connections.
+echo "── api and worker sizing hold their measured use, the frontend has no CPU limit (umbrella, #3110, #5807)"
 python3 "$ROOT/.github/scripts/chart-control-plane-footprint.py" --require \
     --expect-metrics cpu "$OUT/umbrella-defaults.yaml" || failures=$((failures + 1))
 # The opt-in memory metric renders, and at the 512Mi request 80 % aims above
@@ -940,6 +972,9 @@ neg3110 "a 512Mi api memory limit" "the api's memory limit is 512Mi" \
     --set api.resources.limits.memory=512Mi
 neg3110 "a 1Gi worker memory limit" "the worker's memory limit is 1Gi" \
     --set worker.resources.limits.memory=1Gi
+# #5807: the frontend's CPU limit as the chart shipped it before #5807.
+neg3110 "a 200m frontend CPU limit (#5807)" "the frontend carries a CPU limit of 200m" \
+    --set frontend.resources.limits.cpu=200m
 
 # #3021 — the CNPG instance pods reach the API server on their own node, which
 # the appliance sets (firstboot's HelmChart and the supervisor's
@@ -2261,6 +2296,26 @@ for neg in "s/^\( *\)key: SPATIUM_AGENT_KEY$/&\n\1optional: true/" \
     sed "$neg" "$OUT/umbrella-shared-env.yaml" > "$OUT/neg-agent-keys.yaml"
     if python3 "$ROOT/.github/scripts/chart-agent-keys.py" "$OUT/neg-agent-keys.yaml" >/dev/null 2>&1; then
         echo "   FAIL: chart-agent-keys.py accepted a render altered by: $neg" >&2
+        failures=$((failures + 1))
+    else
+        echo "   ok: refused a render altered by: $neg"
+    fi
+done
+
+# #5763: dedicated passes. The appliance's api renders at one replica and at
+# three must both drain (the pod template does not change with the node count),
+# and a render whose api has no preStop, whose tls-proxy sleeps as long as the
+# api, or whose grace does not count the api's sleep must be refused.
+echo "── api drain at 1 and 3 replicas (umbrella, #5763)"
+python3 "$ROOT/.github/scripts/chart-api-drain.py" --require \
+    "$OUT/umbrella-appliance-cp-1.yaml" "$OUT/umbrella-appliance-cp-3.yaml" \
+    || failures=$((failures + 1))
+for neg in 's/command: \["sleep", "7"\]/command: ["true"]/' \
+           's/command: \["sleep", "5"\]/command: ["sleep", "7"]/' \
+           's/terminationGracePeriodSeconds: 35$/terminationGracePeriodSeconds: 30/'; do
+    sed "$neg" "$OUT/umbrella-appliance-cp-3.yaml" > "$OUT/neg-api-drain.yaml"
+    if python3 "$ROOT/.github/scripts/chart-api-drain.py" "$OUT/neg-api-drain.yaml" >/dev/null 2>&1; then
+        echo "   FAIL: chart-api-drain.py accepted a render altered by: $neg" >&2
         failures=$((failures + 1))
     else
         echo "   ok: refused a render altered by: $neg"

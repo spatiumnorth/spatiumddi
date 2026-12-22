@@ -13,7 +13,8 @@ on every PR.
 
 Every passing case is paired with a case that must FAIL. The fixtures are the
 api and worker as the umbrella chart renders them at its defaults, before
-#3110 and after it.
+#3110 and after it, and the frontend before #5807 (a 200m CPU limit) and
+after it (none).
 
 HOW TO RUN (from the repo root):
     python3 -m pytest appliance/tests/test_chart_control_plane_footprint.py -v
@@ -26,9 +27,13 @@ import sys
 import textwrap
 from pathlib import Path
 
+import yaml
+
 SCRIPT = (
     Path(__file__).parent.parent.parent / ".github" / "scripts" / "chart-control-plane-footprint.py"
 )
+
+VALUES = Path(__file__).parent.parent.parent / "charts" / "spatiumddi" / "values.yaml"
 
 NOW = {"cpu": "200m", "memory": "512Mi"}, {"cpu": "1000m", "memory": "1Gi"}
 BEFORE = {"cpu": "100m", "memory": "256Mi"}, {"cpu": "1000m", "memory": "512Mi"}
@@ -96,6 +101,11 @@ def _worker(limit: str | None = "2Gi") -> str:
     return _deployment(
         "worker", {"cpu": "200m", "memory": "256Mi"}, {"memory": limit} if limit else None
     )
+
+
+def _frontend(cpu_limit: str | None = None) -> str:
+    limits = {"memory": "128Mi"} | ({"cpu": cpu_limit} if cpu_limit else {})
+    return _deployment("frontend", {"cpu": "50m", "memory": "64Mi"}, limits)
 
 
 def _run(manifest: str, tmp_path: Path, *flags: str) -> subprocess.CompletedProcess:
@@ -186,3 +196,50 @@ def test_expect_metrics_fails_when_the_autoscaler_is_gone(tmp_path: Path) -> Non
     r = _run(_api() + _worker(), tmp_path, "--expect-metrics", "cpu")
     assert r.returncode == 1
     assert "the api autoscaler scales on nothing, expected ['cpu']" in r.stderr
+
+
+def test_a_frontend_cpu_limit_is_refused_and_none_passes(tmp_path: Path) -> None:
+    """#5807: at 200m the CFS quota, shared by all of nginx's workers, held
+    every request through a node's web port for 1 to 2.5 s at a time."""
+    r = _run(_api() + _hpa() + _worker() + _frontend(), tmp_path, "--require")
+    assert r.returncode == 0, r.stderr
+    r = _run(_api() + _hpa() + _worker() + _frontend("200m"), tmp_path, "--require")
+    assert r.returncode == 1
+    assert "the frontend carries a CPU limit of 200m" in r.stderr
+    assert r.stderr.count("(#5807)") == 1
+
+
+def test_a_frontend_limit_is_refused_in_any_unit(tmp_path: Path) -> None:
+    r = _run(_api() + _hpa() + _worker() + _frontend("2"), tmp_path)
+    assert r.returncode == 1
+    assert "the frontend carries a CPU limit of 2" in r.stderr
+
+
+def test_a_render_with_no_frontend_is_not_refused_for_it(tmp_path: Path) -> None:
+    r = _run(_api() + _hpa() + _worker(), tmp_path, "--require")
+    assert r.returncode == 0, r.stderr
+    assert "(#5807)" not in r.stderr
+
+
+def test_the_charts_frontend_has_no_cpu_limit_and_keeps_its_request() -> None:
+    """#5807: the chart's default, the values the gate's default render reads."""
+    resources = yaml.safe_load(VALUES.read_text(encoding="utf-8"))["frontend"]["resources"]
+    assert "cpu" not in (resources.get("limits") or {}), resources
+    assert resources["requests"]["cpu"] == "50m", resources
+    assert resources["limits"]["memory"] == "128Mi", resources
+
+
+def test_the_raw_manifests_frontend_has_no_cpu_limit() -> None:
+    """#5807: k8s/base keeps step with the chart (docs/DEVELOPMENT.md)."""
+    path = VALUES.parent.parent.parent / "k8s" / "base" / "frontend.yaml"
+    deploy = next(
+        d
+        for d in yaml.safe_load_all(path.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and d.get("kind") == "Deployment"
+    )
+    (container,) = [
+        c for c in deploy["spec"]["template"]["spec"]["containers"] if c["name"] == "frontend"
+    ]
+    resources = container["resources"]
+    assert "cpu" not in (resources.get("limits") or {}), resources
+    assert resources["requests"]["cpu"] == "50m", resources

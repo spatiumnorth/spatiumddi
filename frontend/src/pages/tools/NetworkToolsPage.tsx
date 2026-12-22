@@ -295,6 +295,7 @@ export function NetworkToolsPage() {
               return (
                 <button
                   key={t.id}
+                  aria-current={active === t.id ? "page" : undefined}
                   onClick={() => {
                     // The link's values belong to the tool it named.
                     setPrefill({ name: "", type: "", server: "", query: "" });
@@ -464,7 +465,11 @@ function RanFrom({ value }: { value?: string }) {
 function CommandOutput({ res }: { res: NetToolCommandResult }) {
   const body = res.stdout || res.stderr || res.error || "(no output)";
   return (
-    <div className="space-y-2">
+    // A tool that could not run is said by its ErrorBanner alone.
+    <div
+      role={!res.available && res.error ? undefined : "status"}
+      className="space-y-2"
+    >
       {!res.available && res.error && <ErrorBanner msg={res.error} />}
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
         <code className="rounded bg-muted px-1.5 py-0.5 font-mono">
@@ -689,6 +694,7 @@ function WhoisTool({ prefill }: { prefill?: string }) {
       return;
     }
     setErr(null);
+    setRes(null);
     setBusy(true);
     try {
       setRes(await networkToolsApi.whois(query.trim()));
@@ -839,7 +845,10 @@ function PortTestTool({ target }: { target?: NetToolTarget }) {
       {err && <ErrorBanner msg={err} />}
       <RunButton busy={busy} onClick={run} label="port" />
       {res && (
-        <div className="space-y-2 rounded-md border bg-card p-3 text-sm">
+        <div
+          role="status"
+          className="space-y-2 rounded-md border bg-card p-3 text-sm"
+        >
           {res.ran_from && (
             <div>
               <RanFrom value={res.ran_from} />
@@ -989,7 +998,10 @@ function TlsCertCard({ res }: { res: NetToolTlsCertResult }) {
   );
   const days = res.days_remaining;
   return (
-    <div className="space-y-2 rounded-md border bg-card p-3 text-sm">
+    <div
+      role="status"
+      className="space-y-2 rounded-md border bg-card p-3 text-sm"
+    >
       <div className="flex flex-wrap items-center gap-2">
         {chip(res.expired ? "expired" : "valid", !res.expired)}
         {res.hostname_matches !== null &&
@@ -1066,6 +1078,7 @@ function PropagationTool() {
       return;
     }
     setErr(null);
+    setRes(null);
     setBusy(true);
     try {
       setRes(
@@ -1126,7 +1139,7 @@ function PropagationTool() {
       {err && <ErrorBanner msg={err} />}
       <RunButton busy={busy} onClick={run} label="propagation" />
       {res && (
-        <div className="space-y-2">
+        <div role="status" className="space-y-2">
           {res.results.map((r) => (
             <div
               key={r.resolver}
@@ -1188,6 +1201,7 @@ function MacVendorTool() {
       return;
     }
     setErr(null);
+    setRes(null);
     setBusy(true);
     try {
       setRes(await networkToolsApi.macVendor(macs));
@@ -1215,7 +1229,7 @@ function MacVendorTool() {
       {err && <ErrorBanner msg={err} />}
       <RunButton busy={busy} onClick={run} label="lookup" />
       {res && (
-        <div className="space-y-2">
+        <div role="status" className="space-y-2">
           {!res.oui_enabled && (
             <p className="rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs text-amber-700 dark:text-amber-400">
               OUI lookup is disabled.{" "}
@@ -1346,7 +1360,10 @@ function WolTool({ target }: { target?: NetToolTarget }) {
       {err && <ErrorBanner msg={err} />}
       <RunButton busy={busy} onClick={run} label="wake" />
       {res && (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 p-2 text-xs text-emerald-700 dark:text-emerald-400">
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 p-2 text-xs text-emerald-700 dark:text-emerald-400"
+        >
           <Power className="h-3.5 w-3.5" />
           Magic packet sent to <span className="font-mono">
             {res.mac}

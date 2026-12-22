@@ -105,7 +105,9 @@ export function FortinetPage() {
               <Flame className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">FortiGate Firewalls</h1>
               <span className="text-xs text-muted-foreground">
-                {firewalls.length} configured
+                {listError
+                  ? "count unavailable"
+                  : `${firewalls.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">
