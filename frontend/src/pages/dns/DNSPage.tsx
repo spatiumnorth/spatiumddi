@@ -1741,6 +1741,14 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
         return rest;
       });
     },
+    driver === "windows_dns"
+      ? winSeed && {
+          stored: winSeed,
+          useTls: winUseTLS,
+          verifyTls: winVerifyTLS,
+          transport: winTransport,
+        }
+      : { stored: {}, verifyTls: cloudCreds.verify_tls !== "false" },
   );
   const mustEnterWinPassword =
     driver === "windows_dns" &&

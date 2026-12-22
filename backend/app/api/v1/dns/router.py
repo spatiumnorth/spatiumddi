@@ -88,6 +88,10 @@ from app.core.permissions import (
 )
 from app.core.responses import CsvResponse, DnsZoneResponse, ZipResponse
 from app.core.stored_secret_guard import (
+    VERIFY_TLS_DEFAULTS,
+    WINRM_TLS_DEFAULTS,
+    require_secret_for_changed_connection,
+    require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
 )
@@ -3478,6 +3482,12 @@ async def update_server(
                 # value, so an edit that omits the TLS settings never resets
                 # them to the create defaults.
                 existing = decrypt_dict(server.credentials_encrypted)
+                require_secret_for_weaker_tls(
+                    existing,
+                    patch,
+                    secret="password",
+                    defaults=WINRM_TLS_DEFAULTS,
+                )
                 before_creds = dict(existing)
                 existing.update(patch)
                 server.credentials_encrypted = encrypt_dict(existing)
@@ -3553,6 +3563,12 @@ async def update_server(
                     secrets={"api_token": merged.get("api_token")},
                     blank_keeps=("api_token",),
                 )
+            require_secret_for_weaker_tls(
+                merged,
+                body.cloud_credentials,
+                secret="api_token",
+                defaults=VERIFY_TLS_DEFAULTS,
+            )
             merged.update(body.cloud_credentials)
             await _validate_driver_credentials(server.driver, merged)
             server.credentials_encrypted = encrypt_dict(merged)
@@ -3894,6 +3910,12 @@ async def test_windows_credentials_endpoint(
                     detail="Server has no stored credentials to merge against",
                 )
             existing = decrypt_dict(srv.credentials_encrypted)
+            require_secret_for_changed_connection(
+                SimpleNamespace(**{**WINRM_TLS_DEFAULTS, **existing, "host": srv.host}),
+                {**creds, "host": body.host},
+                destination=("host",),
+                secrets={"password": existing.get("password")},
+            )
             existing.update(creds)
             creds = existing
         creds.setdefault("transport", "ntlm")
@@ -3909,6 +3931,12 @@ async def test_windows_credentials_endpoint(
         if not srv.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
         creds = decrypt_dict(srv.credentials_encrypted)
+        require_secret_for_changed_connection(
+            srv,
+            {"host": body.host},
+            destination=("host",),
+            secrets={"password": creds.get("password")},
+        )
         host = body.host or srv.host
     else:
         raise HTTPException(

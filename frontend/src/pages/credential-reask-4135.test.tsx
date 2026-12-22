@@ -411,6 +411,19 @@ describe("auth provider (bind password)", () => {
     expect(saveBtn().disabled).toBe(false);
   });
 
+  it("ignoring certificate errors requires the bind password", async () => {
+    await openEdit();
+    fireEvent.click(screen.getByLabelText(/Ignore TLS certificate errors/));
+    expect(bind()).not.toBeNull();
+    expect(bind()!.required).toBe(true);
+    expect(saveBtn().disabled).toBe(true);
+    expect(document.body.textContent).toMatch(/checked less strictly/);
+    type(bind()!, "pw");
+    expect(saveBtn().disabled).toBe(false);
+    fireEvent.click(screen.getByLabelText(/Ignore TLS certificate errors/));
+    expect(saveBtn().disabled).toBe(false);
+  });
+
   it("changing only the port (not a destination key) does not ask", async () => {
     await openEdit();
     type(screen.getByDisplayValue("636"), "389");

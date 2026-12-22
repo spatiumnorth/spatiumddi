@@ -7,11 +7,16 @@ to the new place without ever being asked for it. The edit is refused with a
 422 naming the changed field unless the same request supplies the credential
 again (or clears it). The same rule covers a connection test that names a
 stored row but overrides where it connects.
+
+Checking the server's certificate less strictly counts the same way: see
+:func:`weakened_tls`, which the rule applies to every row that has such a
+setting.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import HTTPException
@@ -38,6 +43,75 @@ def moved_destinations(
         if str(getattr(row, field, None)) != str(changes[field]):
             moved.append(field)
     return moved
+
+
+def weakened_tls(row: Any, changes: Mapping[str, Any]) -> list[str]:
+    """The TLS settings ``changes`` sets so the connection is checked less.
+
+    Read from ``row`` and ``changes`` under the names ``use_tls``,
+    ``verify_tls``, ``ca_bundle_pem`` and ``transport`` (WinRM); a row without
+    one of them is taken to use TLS and verify it. A ``None`` or absent change
+    keeps the stored value.
+
+    Weakening is: turning TLS off; turning verification off; adding, replacing
+    or removing the CA bundle while verification stays on; and switching WinRM
+    to ``basic`` without verified TLS. Turning TLS or verification on is not.
+    """
+
+    def stored(name: str, default: Any) -> Any:
+        value = getattr(row, name, None)
+        return default if value is None else value
+
+    def wanted(name: str, default: Any) -> Any:
+        value = changes.get(name)
+        return stored(name, default) if value is None else value
+
+    use_tls, new_use_tls = bool(stored("use_tls", True)), bool(wanted("use_tls", True))
+    verify, new_verify = bool(stored("verify_tls", True)), bool(wanted("verify_tls", True))
+    out: list[str] = []
+    if use_tls and not new_use_tls:
+        out.append("use_tls")
+    elif use_tls and verify:
+        if not new_verify:
+            out.append("verify_tls")
+        elif "ca_bundle_pem" in changes and changes["ca_bundle_pem"] is not None:
+            if changes["ca_bundle_pem"].strip() != str(stored("ca_bundle_pem", "")).strip():
+                out.append("ca_bundle_pem")
+    if (
+        wanted("transport", None) == "basic"
+        and stored("transport", None) != "basic"
+        and not (new_use_tls and new_verify)
+    ):
+        out.append("transport")
+    return out
+
+
+#: What the drivers assume for a TLS setting a stored blob does not carry.
+WINRM_TLS_DEFAULTS: dict[str, Any] = {"use_tls": False, "verify_tls": False, "transport": "ntlm"}
+VERIFY_TLS_DEFAULTS: dict[str, Any] = {"verify_tls": True}
+
+
+def require_secret_for_weaker_tls(
+    stored: Mapping[str, Any],
+    changes: Mapping[str, Any],
+    *,
+    secret: str,
+    defaults: Mapping[str, Any],
+) -> None:
+    """:func:`require_secret_with_destination_change` for TLS settings kept
+    inside an encrypted credential blob (WinRM, FortiGate, Technitium).
+
+    ``stored`` is the decrypted blob, ``defaults`` what the driver assumes for
+    a setting the blob does not carry, ``changes`` the submitted part of it
+    and ``secret`` the key that holds the credential (``""`` keeps it).
+    """
+    require_secret_with_destination_change(
+        SimpleNamespace(**{**defaults, **stored}),
+        changes,
+        destination=(),
+        secrets={secret: stored.get(secret)},
+        blank_keeps=(secret,),
+    )
 
 
 def release_block_sync_credentials(
@@ -114,9 +188,14 @@ def require_secret_with_destination_change(
     "keep the stored value" (the common integration convention) rather than
     "clear it". For those a blank is not a re-entry, so it does not satisfy the
     rule; a handler where ``""`` clears leaves the field out.
+
+    TLS settings that weaken (:func:`weakened_tls`) count as a change too,
+    without being named in ``destination``.
     """
     keeps_blank = set(blank_keeps)
     moved = moved_destinations(row, changes, destination, replaced)
+    weakened = [f for f in weakened_tls(row, changes) if f not in moved]
+    moved += weakened
     if not moved:
         return
     for name, stored in secrets.items():
@@ -138,6 +217,14 @@ def require_secret_with_destination_change(
                     detail=(
                         f"{moved[0]} changed to a less protected transport: "
                         f"re-enter {name} in the same request"
+                    ),
+                )
+            if moved[0] in set(weakened):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"{moved[0]} changed (the server's certificate is checked less "
+                        f"strictly): re-enter {name} in the same request"
                     ),
                 )
             raise HTTPException(
@@ -187,7 +274,10 @@ def require_secret_for_changed_connection(
     request must carry the credential itself. Blank or absent fields mean "use
     the stored value" here and are not compared.
     """
-    given = {k: v for k, v in supplied.items() if v not in (None, "")}
+    # A blank CA bundle is an override ("no CA of our own"), not "keep".
+    given = {
+        k: v for k, v in supplied.items() if v is not None and (v != "" or k == "ca_bundle_pem")
+    }
     require_secret_with_destination_change(
         row,
         given,

@@ -618,6 +618,11 @@ export function FirewallModal({
     { host, port },
     firewall && { host: firewall.host, port: firewall.port },
     () => setApiKey(""),
+    firewall && {
+      stored: { verifyTls: firewall.verify_tls },
+      verifyTls,
+      caBundle: caBundlePem,
+    },
   );
   const mustEnter = reask.asks(firewall?.api_key_present);
   const [username, setUsername] = useState("");

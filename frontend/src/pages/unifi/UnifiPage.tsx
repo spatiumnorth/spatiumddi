@@ -474,6 +474,11 @@ export function ControllerModal({
       setApiKey("");
       setPassword("");
     },
+    controller && {
+      stored: { verifyTls: controller.verify_tls },
+      verifyTls,
+      caBundle,
+    },
   );
   const mustEnterKey = authKind === "api_key" && reask.asks(hasStoredApiKey);
   const mustEnterPassword =

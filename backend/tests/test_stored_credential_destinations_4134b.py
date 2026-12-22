@@ -347,7 +347,7 @@ async def test_technitium_api_url_change_needs_the_token_again(
         url,
         headers=h,
         json={
-            "cloud_credentials": {"api_url": "https://DNS.example.test:53443/", "verify_tls": False}
+            "cloud_credentials": {"api_url": "https://DNS.example.test:53443/", "verify_tls": True}
         },
     )
     assert r.status_code == 200, r.text
@@ -380,3 +380,319 @@ async def test_guard_blank_keeps_rule() -> None:
         guard(row, {"host": "b", "tok": ""}, blank_keeps=("tok",), **kw)
     guard(row, {"host": "b", "tok": "new"}, blank_keeps=("tok",), **kw)
     assert decrypt_str(encrypt_str("x")) == "x"
+
+
+# ── a weaker TLS check needs the credential again ───────────────────────
+
+CA_ONE = "-----BEGIN CERTIFICATE-----\nMIIBone\n-----END CERTIFICATE-----"
+CA_TWO = "-----BEGIN CERTIFICATE-----\nMIIBtwo\n-----END CERTIFICATE-----"
+
+DDI_MIRROR = dict(
+    module="migration.ddi_mirror",
+    path="/api/v1/migration/ddi-mirror/targets",
+    body={"base_url": "https://198.51.100.5", "username": "svc", "password": "pw-old"},
+    secret="password",
+    test_path="/api/v1/migration/ddi-mirror/targets/test",
+    test_id="target_id",
+    no_space=True,
+)
+
+# Which TLS settings each integration has.
+TLS_CASES: dict[str, tuple[str, ...]] = {
+    "ddi_mirror": ("verify_tls", "ca_bundle_pem"),
+    "docker": ("ca_bundle_pem",),
+    "fortinet": ("verify_tls", "ca_bundle_pem"),
+    "kubernetes": ("ca_bundle_pem",),
+    "netbird": ("verify_tls",),
+    "opnsense": ("verify_tls", "ca_bundle_pem"),
+    "panos": ("verify_tls", "ca_bundle_pem"),
+    "proxmox": ("verify_tls", "ca_bundle_pem"),
+    "unifi": ("verify_tls", "ca_bundle_pem"),
+    "vsphere": ("verify_tls", "ca_bundle_pem"),
+}
+
+# The table behind each case, to notice an integration nobody listed.
+TLS_TABLES = {
+    "ddi_mirror_target": "ddi_mirror",
+    "docker_host": "docker",
+    "fortinet_firewall": "fortinet",
+    "kubernetes_cluster": "kubernetes",
+    "netbird_instance": "netbird",
+    "opnsense_router": "opnsense",
+    "panos_firewall": "panos",
+    "proxmox_node": "proxmox",
+    "unifi_controller": "unifi",
+    "vsphere_target": "vsphere",
+    # no connection test names a stored row; see the InfluxDB test below
+    "influxdb_target": "influxdb",
+    # syslog over TLS sends no stored credential
+    "audit_forward_target": None,
+}
+
+
+def test_every_table_with_a_tls_setting_is_listed() -> None:
+    from app.models import Base
+
+    found = {
+        t.name
+        for t in Base.metadata.tables.values()
+        if {"verify_tls", "ca_bundle_pem", "ca_cert_pem"} & set(t.columns.keys())
+    }
+    assert found == set(TLS_TABLES)
+
+
+async def _create_tls(
+    client: AsyncClient, db: AsyncSession, name: str
+) -> tuple[dict[str, str], str, dict[str, Any]]:
+    if name != "ddi_mirror":
+        return await _create(client, db, name)
+    case = DDI_MIRROR
+    db.add(FeatureModule(id=case["module"], enabled=True))
+    h = await _admin(db)
+    await db.commit()
+    feature_modules.invalidate_cache()
+    r = await client.post(
+        case["path"], headers=h, json={"name": f"t-{uuid.uuid4().hex[:6]}", **case["body"]}
+    )
+    assert r.status_code == 201, r.text
+    return h, r.json()["id"], case
+
+
+@pytest.mark.parametrize("name", sorted(TLS_CASES))
+async def test_a_weaker_tls_check_needs_the_credential_again(
+    client: AsyncClient, db_session: AsyncSession, name: str
+) -> None:
+    h, rid, case = await _create_tls(client, db_session, name)
+    url = f"{case['path']}/{rid}"
+    secret = case["secret"]
+    fields = TLS_CASES[name]
+
+    async def put(body: dict[str, Any], expected: int) -> None:
+        r = await client.put(url, headers=h, json=body)
+        assert r.status_code == expected, (body, r.text)
+        if expected == 422:
+            assert secret in r.json()["detail"] and "re-enter" in r.json()["detail"]
+
+    weaker: list[dict[str, Any]] = []
+    if "verify_tls" in fields:
+        weaker.append({"verify_tls": False})
+    if "ca_bundle_pem" in fields:
+        weaker.append({"ca_bundle_pem": CA_ONE})  # added
+    for change in weaker:
+        await put(change, 422)
+        await put({**change, secret: ""}, 422)
+
+    if "ca_bundle_pem" in fields:
+        await put({"ca_bundle_pem": CA_ONE, secret: "fresh"}, 200)
+        await put({"ca_bundle_pem": CA_ONE}, 200)  # the same bundle again
+        await put({"ca_bundle_pem": CA_TWO}, 422)  # replaced
+        await put({"ca_bundle_pem": ""}, 422)  # removed
+    if "verify_tls" in fields:
+        row = await _read(client, h, case["path"], rid)
+        assert row["verify_tls"] is True
+        await put({"verify_tls": False, secret: "fresh"}, 200)
+        # Nothing is verified now, so the bundle no longer matters, and
+        # turning verification back on asks for nothing.
+        if "ca_bundle_pem" in fields:
+            await put({"ca_bundle_pem": CA_TWO}, 200)
+        await put({"verify_tls": True}, 200)
+
+
+@pytest.mark.parametrize("name", sorted(TLS_CASES))
+async def test_connection_test_with_a_weaker_tls_check_needs_the_credential(
+    client: AsyncClient, db_session: AsyncSession, name: str
+) -> None:
+    h, rid, case = await _create_tls(client, db_session, name)
+    overrides: list[dict[str, Any]] = []
+    if "verify_tls" in TLS_CASES[name]:
+        overrides.append({"verify_tls": False})
+    if "ca_bundle_pem" in TLS_CASES[name]:
+        overrides.append({"ca_bundle_pem": CA_ONE})
+    for override in overrides:
+        body = {case["test_id"]: rid, **override}
+        if name == "netbird":
+            # its test reads verify_tls only beside an api_url
+            body["api_url"] = case["body"]["api_url"]
+        r = await client.post(case["test_path"], headers=h, json=body)
+        assert r.status_code == 422, (override, r.text)
+        assert "re-enter" in r.json()["detail"] and case["secret"] in r.json()["detail"]
+
+
+async def test_influxdb_turning_verification_off_needs_the_token(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin(db_session)
+    await db_session.commit()
+    r = await client.post(
+        "/api/v1/settings/influxdb-targets",
+        headers=h,
+        json={
+            "name": f"i-{uuid.uuid4().hex[:6]}",
+            "version": "v2",
+            "url": "https://influx.example.test:8086",
+            "org": "o",
+            "bucket": "b",
+            "token": "tok-old",
+        },
+    )
+    assert r.status_code in (200, 201), r.text
+    url = f"/api/v1/settings/influxdb-targets/{r.json()['id']}"
+    r = await client.put(url, headers=h, json={"verify_tls": False})
+    assert r.status_code == 422, r.text
+    assert "token" in r.json()["detail"]
+    r = await client.put(url, headers=h, json={"verify_tls": False, "token": "fresh"})
+    assert r.status_code == 200, r.text
+    r = await client.put(url, headers=h, json={"verify_tls": True})
+    assert r.status_code == 200, r.text
+
+
+# ── credential blobs: WinRM, FortiGate, Technitium ──────────────────────
+
+
+async def _server(
+    db: AsyncSession, kind: str, driver: str, creds: dict[str, Any]
+) -> tuple[dict[str, str], Any]:
+    from app.models.dhcp import DHCPServer, DHCPServerGroup
+
+    h = await _admin(db)
+    blob = encrypt_dict(creds)
+    name = f"s-{uuid.uuid4().hex[:6]}"
+    common = {"name": name, "driver": driver, "host": "198.51.100.5"}
+    if kind == "dns":
+        group = DNSServerGroup(name=f"g-{uuid.uuid4().hex[:6]}")
+        db.add(group)
+        await db.flush()
+        db.add(DNSServerOptions(group_id=group.id))
+        server: Any = DNSServer(group_id=group.id, port=53, credentials_encrypted=blob, **common)
+    else:
+        dhcp_group = DHCPServerGroup(name=f"g-{uuid.uuid4().hex[:6]}")
+        db.add(dhcp_group)
+        await db.flush()
+        server = DHCPServer(
+            server_group_id=dhcp_group.id, port=443, credentials_encrypted=blob, **common
+        )
+    db.add(server)
+    await db.commit()
+    return h, server
+
+
+def _server_url(kind: str, server: Any) -> str:
+    if kind == "dns":
+        return f"/api/v1/dns/groups/{server.group_id}/servers/{server.id}"
+    return f"/api/v1/dhcp/servers/{server.id}"
+
+
+WINRM = {"username": "svc", "password": "pw-old", "use_tls": True, "verify_tls": True}
+BLOBS: dict[str, tuple[str, str, str, dict[str, Any], str, list[dict[str, Any]]]] = {
+    # kind, driver, request key, stored blob, secret, weaker changes
+    "dns_winrm": (
+        "dns",
+        "windows_dns",
+        "windows_credentials",
+        WINRM,
+        "password",
+        [{"verify_tls": False}, {"use_tls": False}],
+    ),
+    "dhcp_winrm": (
+        "dhcp",
+        "windows_dhcp",
+        "windows_credentials",
+        WINRM,
+        "password",
+        [{"verify_tls": False}, {"use_tls": False}],
+    ),
+    "dhcp_fortigate": (
+        "dhcp",
+        "fortigate",
+        "cloud_credentials",
+        {"api_token": "tok-old", "verify_tls": True},
+        "api_token",
+        [{"verify_tls": False}, {"ca_bundle_pem": CA_ONE}],
+    ),
+    "dns_technitium": (
+        "dns",
+        "technitium_api",
+        "cloud_credentials",
+        {"api_url": "https://dns.example.test:53443", "api_token": "tok-old"},
+        "api_token",
+        [{"verify_tls": False}],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BLOBS))
+async def test_a_weaker_tls_check_in_a_server_credential_needs_it_again(
+    client: AsyncClient, db_session: AsyncSession, name: str
+) -> None:
+    kind, driver, key, stored, secret, weaker = BLOBS[name]
+    h, server = await _server(db_session, kind, driver, stored)
+    url = _server_url(kind, server)
+    for change in weaker:
+        r = await client.put(url, headers=h, json={key: change})
+        assert r.status_code == 422, (change, r.text)
+        assert secret in r.json()["detail"]
+    await db_session.refresh(server)
+    assert decrypt_dict(server.credentials_encrypted) == stored
+    r = await client.put(url, headers=h, json={key: {**weaker[0], secret: "fresh"}})
+    assert r.status_code == 200, r.text
+
+
+TESTS = {
+    "dns_winrm": "/api/v1/dns/test-windows-credentials",
+    "dhcp_winrm": "/api/v1/dhcp/servers/test-windows-credentials",
+    "dhcp_fortigate": "/api/v1/dhcp/servers/test-fortigate-credentials",
+}
+
+
+@pytest.mark.parametrize("name", sorted(TESTS))
+async def test_stored_server_credential_is_not_tested_elsewhere_or_more_weakly(
+    client: AsyncClient, db_session: AsyncSession, name: str
+) -> None:
+    kind, driver, _key, stored, secret, weaker = BLOBS[name]
+    h, server = await _server(db_session, kind, driver, stored)
+    sid = str(server.id)
+    bodies: list[dict[str, Any]] = [{"server_id": sid, "host": NEW_HOST}]
+    for change in weaker:
+        # the FortiGate test request has no CA bundle field to override
+        if "ca_bundle_pem" not in change:
+            bodies.append({"server_id": sid, "host": server.host, "credentials": change})
+    for body in bodies:
+        r = await client.post(TESTS[name], headers=h, json=body)
+        assert r.status_code == 422, (body, r.text)
+        assert "re-enter" in r.json()["detail"] and secret in r.json()["detail"]
+
+
+async def test_ldap_turning_verification_off_needs_the_bind_password(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin(db_session)
+    await db_session.commit()
+    config = {"host": "ldap.example.test", "use_ssl": True}
+    r = await client.post(
+        "/api/v1/auth-providers",
+        headers=h,
+        json={
+            "name": f"l-{uuid.uuid4().hex[:6]}",
+            "type": "ldap",
+            "config": config,
+            "secrets": {"bind_password": "pw-old"},
+        },
+    )
+    assert r.status_code == 201, r.text
+    url = f"/api/v1/auth-providers/{r.json()['id']}"
+    for change in (
+        {"tls_insecure": True},
+        {"use_ssl": False},
+        {"tls_ca_cert_file": "/etc/ssl/other.pem"},
+    ):
+        r = await client.put(url, headers=h, json={"config": {**config, **change}})
+        assert r.status_code == 422, (change, r.text)
+        assert "secrets" in r.json()["detail"]
+    r = await client.put(url, headers=h, json={"config": config})
+    assert r.status_code == 200, r.text
+    r = await client.put(
+        url,
+        headers=h,
+        json={"config": {**config, "tls_insecure": True}, "secrets": {"bind_password": "n"}},
+    )
+    assert r.status_code == 200, r.text

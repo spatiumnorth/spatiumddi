@@ -212,6 +212,21 @@ function destinationOf(configJson: string): Record<string, unknown> | null {
   );
 }
 
+/** An LDAP config's TLS settings, as the API compares them. */
+function ldapTlsOf(configJson: string) {
+  let cfg: Record<string, unknown>;
+  try {
+    cfg = JSON.parse(configJson || "{}") ?? {};
+  } catch {
+    return null;
+  }
+  return {
+    useTls: !!(cfg.use_ssl ?? true) || !!cfg.start_tls,
+    verifyTls: !cfg.tls_insecure,
+    caPath: String(cfg.tls_ca_cert_file ?? "").trim(),
+  };
+}
+
 interface ProviderForm {
   name: string;
   type: AuthProviderType;
@@ -1793,6 +1808,14 @@ function ProviderModal({
   const lastDestination = useRef<Record<string, unknown>>({});
   const parsedDestination = destinationOf(form.config_json);
   if (parsedDestination) lastDestination.current = parsedDestination;
+  const storedTls =
+    mode === "edit" && form.type === "ldap"
+      ? ldapTlsOf(initial.config_json)
+      : null;
+  const lastTls = useRef<ReturnType<typeof ldapTlsOf>>(null);
+  const parsedTls = ldapTlsOf(form.config_json);
+  if (parsedTls) lastTls.current = parsedTls;
+  const formTls = lastTls.current;
   const reask = useCredentialReask(
     lastDestination.current,
     mode === "edit" ? destinationOf(initial.config_json) : null,
@@ -1806,6 +1829,17 @@ function ProviderModal({
         radius_secret: "",
         tacacs_secret: "",
       })),
+    storedTls &&
+      formTls && {
+        stored: storedTls,
+        useTls: formTls.useTls,
+        verifyTls: formTls.verifyTls,
+        // Removing the CA path counts as a change, like replacing it.
+        caBundle:
+          formTls.caPath === storedTls.caPath
+            ? ""
+            : formTls.caPath || "(removed)",
+      },
   );
   const askSecret = reask.asks(initialProvider?.has_secrets);
   const enteredSecret =

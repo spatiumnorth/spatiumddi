@@ -110,6 +110,18 @@ function ServerModalForm({
       setFgToken("");
       setWinPassword("");
     },
+    driver === "fortigate"
+      ? server && {
+          stored: { verifyTls: server.verify_tls ?? true },
+          verifyTls: fgVerifyTLS,
+          caBundle: fgCaBundle,
+        }
+      : winSeed && {
+          stored: winSeed,
+          useTls: winUseTLS,
+          verifyTls: winVerifyTLS,
+          transport: winTransport,
+        },
   );
   const mustEnterFgToken =
     driver === "fortigate" &&
