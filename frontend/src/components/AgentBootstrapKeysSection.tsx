@@ -11,6 +11,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 
+import { AgentKeyRotationPanel } from "@/components/AgentKeyRotationPanel";
 import { ReauthFields } from "@/components/ReauthFields";
 import { FormError } from "@/components/ui/form-error";
 import {
@@ -172,32 +173,33 @@ export function AgentBootstrapKeysSection() {
         </div>
       )}
 
+      {isSuperadmin && <AgentKeyRotationPanel />}
+
       <details className="rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
         <summary className="cursor-pointer font-medium text-foreground">
           Where do I paste these keys?
         </summary>
         <ul className="mt-2 list-disc space-y-1 pl-5">
           <li>
-            <strong>Role-split appliance ISO</strong> — the installer wizard
-            asks for them on "DNS agent" / "DHCP agent" role selection.
+            <strong>Appliance</strong> — nothing to paste: the control plane
+            hands each node the keys for the roles you assign to it.
           </li>
           <li>
             <strong>Docker / docker-compose agent</strong> — set the matching
             env var in the agent container's <code>.env</code> or compose file.
-            See <code>docker-compose.standalone-dns.yml</code> /{" "}
-            <code>docker-compose.standalone-dhcp.yml</code>.
+            See <code>docker-compose.agent-dns-bind9.yml</code> /{" "}
+            <code>docker-compose.agent-dhcp.yml</code> (the DHCP agent reads it
+            as <code>SPATIUM_AGENT_KEY</code>).
           </li>
           <li>
             <strong>Kubernetes (Helm umbrella chart)</strong> — set{" "}
-            <code>dnsAgents.bootstrapKey</code> /{" "}
-            <code>dhcpAgents.bootstrapKey</code> in your{" "}
-            <code>values.yaml</code>.
+            <code>dnsAgents.agentKey</code> / <code>dhcpAgents.agentKey</code>{" "}
+            in your <code>values.yaml</code>.
           </li>
           <li>
-            The agent exchanges this key for a rotating JWT on first contact.
-            Subsequent registrations don't need it; rotate it here only if the
-            secret has leaked or you want to invalidate every existing agent in
-            one shot.
+            The agent exchanges this key for a rotating JWT on first contact and
+            needs it again only if it has to register again. Changing the key
+            therefore does not disconnect a registered agent.
           </li>
         </ul>
       </details>

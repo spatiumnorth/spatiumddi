@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
 import json
 import os
 import time
@@ -65,6 +64,12 @@ from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.logs import DNSQueryLogEntry
 from app.models.metrics import DNSMetricSample
 from app.services import log_stream_forward
+from app.services.agent_psk import (
+    AGENT_KEY_ID_HEADER,
+    key_id,
+    reported_key_id,
+    require_bootstrap_key,
+)
 from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.container_oom import (
     container_oom_kill,
@@ -351,30 +356,18 @@ AGENT_INSTANCE_HEADER = "X-Spatium-Agent-Instance"
 # ── Auth dependencies ──────────────────────────────────────────────────────────
 
 
-async def _bootstrap_key_from_headers(request: Request) -> None:
+async def _bootstrap_key_from_headers(request: Request, db: DB) -> None:
     """:func:`_require_bootstrap_key`, run before the body is read."""
-    _require_bootstrap_key(request.headers.get("X-DNS-Agent-Key"))
+    await require_bootstrap_key(db, "dns", request.headers.get("X-DNS-Agent-Key"))
 
 
 @header_auth(_bootstrap_key_from_headers)
-def _require_bootstrap_key(
-    x_dns_agent_key: str | None = Header(default=None, alias="X-DNS-Agent-Key")
+async def _require_bootstrap_key(
+    db: DB,
+    x_dns_agent_key: str | None = Header(default=None, alias="X-DNS-Agent-Key"),
 ) -> str:
-    expected = os.environ.get("DNS_AGENT_KEY", "")
-    if not expected:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="DNS_AGENT_KEY is not configured on the control plane",
-        )
-    # Compare BYTES: hmac.compare_digest raises TypeError on a str with
-    # non-ASCII characters, so any client that sent one (fuzz: '\x80')
-    # got a 500 out of the auth gate instead of the 401 a wrong key is.
-    if not x_dns_agent_key or not hmac.compare_digest(
-        x_dns_agent_key.encode("utf-8", "surrogateescape"),
-        expected.encode("utf-8", "surrogateescape"),
-    ):
-        raise HTTPException(status_code=401, detail="Invalid bootstrap key")
-    return x_dns_agent_key
+    # #4738 — the configured key, or the previous one while an overlap is open.
+    return await require_bootstrap_key(db, "dns", x_dns_agent_key)
 
 
 async def _agent_from_headers(request: Request, db: DB) -> None:
@@ -803,6 +796,7 @@ async def agent_register(
             )
 
     # Mint token
+    server.agent_key_id = key_id(_psk)
     token, exp = mint_agent_token(
         server_id=str(server.id),
         agent_id=str(server.agent_id),
@@ -1385,6 +1379,7 @@ async def agent_heartbeat(
     db: DB,
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
     auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+    agent_key_header: str | None = Header(default=None, alias=AGENT_KEY_ID_HEADER),
 ) -> AgentHeartbeatResponseV2:
     """Heartbeat: updates last_seen_at, processes op ACKs, rotates token if near expiry."""
     server, payload = auth
@@ -1432,6 +1427,10 @@ async def agent_heartbeat(
         # distributed deployments.
         if request.client is not None:
             server.last_seen_ip = request.client.host
+        # #4738 — which pre-shared key this agent has. An older agent sends
+        # none, and what its registration recorded stays.
+        if key_fp := reported_key_id(agent_key_header):
+            server.agent_key_id = key_fp
 
         # #638 — only overwrite when the agent actually reported a version. A probe
         # that failed answers None, and clobbering a known-good value with NULL

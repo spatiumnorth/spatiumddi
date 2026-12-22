@@ -670,6 +670,7 @@ async def _execute_auth_rbac(conn: asyncpg.Connection, *, calling_user_id: UUID)
     queries = (
         ("user_session", "DELETE FROM user_session"),
         ("api_token", "DELETE FROM api_token"),
+        ("agent_psk_overlap", "DELETE FROM agent_psk_overlap"),
         ("auth_group_mapping", "DELETE FROM auth_group_mapping"),
         ("auth_provider", "DELETE FROM auth_provider"),
         # Wipe groups + their associations. Preserve no groups —

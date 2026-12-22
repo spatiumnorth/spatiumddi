@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import hmac
 import ipaddress
 import json
 import os
@@ -57,6 +56,12 @@ from app.models.logs import DHCPLogEntry
 from app.models.metrics import DHCPMetricSample
 from app.models.settings import PlatformSettings
 from app.services import log_stream_forward
+from app.services.agent_psk import (
+    AGENT_KEY_ID_HEADER,
+    key_id,
+    reported_key_id,
+    require_bootstrap_key,
+)
 from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.container_oom import effective_daemon_report, fresh_role_health
 from app.services.agents.daemon_state import apply_reported_daemon_state
@@ -553,24 +558,12 @@ class RAObservationsAck(IngestAck):
 # ── Auth ────────────────────────────────────────────────────────────────────
 
 
-def _require_bootstrap_key(
+async def _require_bootstrap_key(
+    db: DB,
     x_dhcp_agent_key: str | None = Header(default=None, alias="X-DHCP-Agent-Key"),
 ) -> str:
-    expected = os.environ.get("DHCP_AGENT_KEY", "")
-    if not expected:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="DHCP_AGENT_KEY is not configured on the control plane",
-        )
-    # Compare BYTES: hmac.compare_digest raises TypeError on a str with
-    # non-ASCII characters, so any client that sent one (fuzz: '\x80')
-    # got a 500 out of the auth gate instead of the 401 a wrong key is.
-    if not x_dhcp_agent_key or not hmac.compare_digest(
-        x_dhcp_agent_key.encode("utf-8", "surrogateescape"),
-        expected.encode("utf-8", "surrogateescape"),
-    ):
-        raise HTTPException(status_code=401, detail="Invalid bootstrap key")
-    return x_dhcp_agent_key
+    # #4738 — the configured key, or the previous one while an overlap is open.
+    return await require_bootstrap_key(db, "dhcp", x_dhcp_agent_key)
 
 
 async def _auth_agent(
@@ -767,6 +760,7 @@ async def agent_register(
         if server.agent_id is None:
             server.agent_id = uuid.UUID(body.agent_id) if body.agent_id else uuid.uuid4()
 
+    server.agent_key_id = key_id(_psk)
     token, exp = mint_agent_token(
         server_id=str(server.id),
         agent_id=str(server.agent_id),
@@ -1220,6 +1214,7 @@ async def agent_heartbeat(
     db: DB,
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
     auth: tuple[DHCPServer, dict[str, Any]] = Depends(_auth_agent),
+    agent_key_header: str | None = Header(default=None, alias=AGENT_KEY_ID_HEADER),
 ) -> AgentHeartbeatResponse:
     server, payload = auth
     now = datetime.now(UTC)
@@ -1253,6 +1248,10 @@ async def agent_heartbeat(
     server.status = "active"
     if not displaced:
         await _apply_heartbeat_reports(request, body, db, server)
+        # #4738 — which pre-shared key this agent has. An older agent sends
+        # none, and what its registration recorded stays.
+        if key_fp := reported_key_id(agent_key_header):
+            server.agent_key_id = key_fp
 
     for ack in body.ops_ack:
         op_id = ack.get("op_id")

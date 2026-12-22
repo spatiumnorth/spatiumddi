@@ -394,6 +394,9 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     agent_jwt_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     agent_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Fingerprint of the pre-shared key the agent is configured with, from
+    #: registration and heartbeats (#4738). Never returned by the API.
+    agent_key_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Source IP of the most recent agent heartbeat — visible in the UI
     # so operators can identify which host an agent is actually on

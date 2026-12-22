@@ -334,7 +334,13 @@ def _rewrap_value(source: _KeyRing, dest: _KeyRing, ciphertext: bytes) -> tuple[
 # * ``acme_client_account.account_key_encrypted`` is NOT NULL and keeps the
 #   empty-bytea placeholder; the ACME orchestrator mints a new account key
 #   (and re-registers) when it finds one empty.
-SCRUB_OMITTED_TABLES: frozenset[str] = frozenset({"appliance_ca"})
+SCRUB_OMITTED_TABLES: frozenset[str] = frozenset(
+    {
+        "appliance_ca",
+        # #4738 — digests of a previous agent key; a restore drops them anyway.
+        "agent_psk_overlap",
+    }
+)
 
 SCRUB_NULLED_ENCRYPTED_COLUMNS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -360,6 +366,11 @@ SCRUB_CREDENTIAL_DIGEST_COLUMNS: dict[tuple[str, str], str] = {
     ("user", "hashed_password"): "null",
     ("appliance", "session_token_hash"): "null",
     ("api_token", "token_hash"): "unmatchable",
+    # #4738 — a fingerprint of the agent's pre-shared key; NULL reads as "not
+    # reported" until the next heartbeat.
+    ("dns_server", "agent_key_id"): "null",
+    ("dhcp_server", "agent_key_id"): "null",
+    ("looking_glass_collector", "agent_key_id"): "null",
     ("user_session", "refresh_token_hash"): "unmatchable",
     ("pairing_code", "code_hash"): "unmatchable",
     ("acme_account", "password_hash"): "unmatchable",
