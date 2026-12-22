@@ -1,9 +1,9 @@
 """Decommission host (#4493): preview a host's footprint, then remove it.
 
 The commit removes rows only through the existing delete route handlers, so
-the assertions are on what those leave behind: the address orphaned, the
-records in the Trash, the reservation and MAC block gone, one request id on
-every audit row.
+the assertions are on what those leave behind: the address orphaned, its own
+records deleted until a Restore re-creates them, other records in the Trash,
+the reservation and MAC block gone, one request id on every audit row.
 """
 
 from __future__ import annotations
@@ -131,7 +131,7 @@ async def test_commit_removes_through_the_normal_paths(
     db_session.expire_all()
     for ip_id in (a["id"], b["id"]):
         row = await db_session.get(IPAddress, uuid.UUID(ip_id))
-        assert row is not None and row.status == "orphan"  # Trash-restorable
+        assert row is not None and row.status == "orphan"  # Restorable on the row
     live = (await db_session.execute(select(DNSRecord.id))).scalars().all()
     assert str(cname.id) not in {str(i) for i in live}
     trashed = (
@@ -419,6 +419,9 @@ async def test_copilot_tools_and_operation(client: AsyncClient, db_session: Asyn
     sent = {i["id"] for i in row.args["items"]}
     assert str(cname.id) not in sent and _b["id"] not in sent
     assert a["id"] in sent
+    # What the operator reads before Apply.
+    assert "Addresses become orphans" in row.preview_text
+    assert "addresses and DNS records go to the Trash" not in row.preview_text
     db_session.expire_all()
     assert await db_session.get(DHCPMACBlock, block.id) is None
 
@@ -466,16 +469,57 @@ async def test_placeholder_and_virtual_macs_do_not_expand(
     assert (await client.get(FP, headers=headers, params={"mac": shared})).status_code == 422
 
 
-def test_no_underlying_delete_is_approval_gated() -> None:
-    """Decommission removes addresses, records, reservations and MAC blocks
-    through their plain delete handlers, none of which is behind the two-person
-    rule (#62). If one becomes gateable, the decommission must be routed
-    through ``gate_or_execute`` (or refuse) before this list is edited."""
-    from app.services.approvals.policy import GATEABLE_RESOURCE_TYPES, gateable_pairs
+def test_only_the_multi_address_delete_is_approval_gated() -> None:
+    """The delete handlers a decommission calls are plain ones. The one gate over
+    any of these types is ``bulk_delete:ip_address`` (#717), which the commit
+    checks itself. A new one must be checked there before this list is edited."""
+    from app.services.approvals.policy import gateable_pairs
 
     removed_types = {"ip_address", "dns_record", "dhcp_static", "dhcp_mac_block"}
-    assert not removed_types & GATEABLE_RESOURCE_TYPES
-    assert not {rt for _a, rt in gateable_pairs()} & removed_types
+    gated = {(a, rt) for a, rt in gateable_pairs() if rt in removed_types}
+    assert gated == {("bulk_delete", "ip_address")}
+
+
+@pytest.mark.asyncio
+async def test_a_bulk_delete_approval_policy_is_not_bypassed(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from app.models.change_request import ApprovalPolicy
+    from tests.test_approval_workflows import _enable_module
+
+    headers, _sid, _zone, a, b, _cname, _static, block = await _host(client, db_session)
+    await _enable_module(db_session)
+    db_session.add(
+        ApprovalPolicy(
+            name="bulk_delete:ip_address",
+            resource_type="ip_address",
+            action="bulk_delete",
+            min_count=2,
+            enabled=True,
+            applies_to_superadmin=True,
+            ttl_hours=168,
+            is_builtin=False,
+        )
+    )
+    await db_session.commit()
+    items = (await client.get(FP, headers=headers, params={"address_id": a["id"]})).json()["items"]
+    r = await client.post(
+        f"{FP}/decommission", headers=headers, json={"address_id": a["id"], "items": _sel(items)}
+    )
+    assert r.status_code == 409, r.text
+    assert "approval policy" in r.json()["detail"]
+    db_session.expire_all()
+    assert await db_session.get(DHCPMACBlock, block.id) is not None
+    for ip_id in (a["id"], b["id"]):
+        row = await db_session.get(IPAddress, uuid.UUID(ip_id))
+        assert row is not None and row.status != "orphan"
+
+    # One address is under the policy's threshold, as it is for the bulk delete.
+    one = [i for i in items if i["id"] == a["id"] or i["implicit_with"] == a["id"]]
+    r = await client.post(
+        f"{FP}/decommission", headers=headers, json={"address_id": a["id"], "items": _sel(one)}
+    )
+    assert r.status_code == 200 and r.json()["failed"] == 0, r.text
 
 
 @pytest.mark.asyncio
@@ -512,3 +556,47 @@ async def test_bound_token_is_refused_on_preview_and_decommission(
         assert r.status_code == 403, r.text
     row = await db_session.get(IPAddress, uuid.UUID(a["id"]))
     assert row is not None and row.status != "orphan"
+
+
+@pytest.mark.asyncio
+async def test_what_comes_back_after_a_decommission(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """What the dialog tells the operator: an address's own records are not in
+    the Trash, its Restore re-creates them once, and a record removed on its own
+    is in the Trash and restores from there."""
+    headers, _sid, _zone, a, _b, cname, _static, _block = await _host(client, db_session)
+    items = (await client.get(FP, headers=headers, params={"address_id": a["id"]})).json()["items"]
+    own_ids = {
+        i["id"] for i in items if i["implicit_with"] == a["id"] and i["kind"] == "dns_record"
+    }
+    sent = [i for i in items if i["id"] in own_ids | {a["id"], str(cname.id)}]
+    r = await client.post(
+        f"{FP}/decommission",
+        headers=headers,
+        json={"address_id": a["id"], "items": _sel(sent)},
+    )
+    assert r.status_code == 200 and r.json()["failed"] == 0, r.text
+
+    trash = await client.get("/api/v1/admin/trash?type=dns_record", headers=headers)
+    assert [t["id"] for t in trash.json()["items"]] == [str(cname.id)]
+
+    async def own_records() -> list[tuple[str, str]]:
+        db_session.expire_all()
+        rows = await db_session.execute(
+            select(DNSRecord.record_type, DNSRecord.name).where(
+                DNSRecord.ip_address_id == uuid.UUID(a["id"])
+            )
+        )
+        return sorted((t, n) for t, n in rows.all())
+
+    assert await own_records() == []
+    back = await client.put(
+        f"/api/v1/ipam/addresses/{a['id']}", headers=headers, json={"status": "allocated"}
+    )
+    assert back.status_code == 200, back.text
+    restored = await own_records()
+    assert restored.count(("A", "web")) == 1 and len(restored) == len(own_ids), restored
+
+    r = await client.post(f"/api/v1/admin/trash/dns_record/{cname.id}/restore", headers=headers)
+    assert r.status_code == 200, r.text

@@ -8220,6 +8220,7 @@ export function SubnetDetail({
       )}
       {decommissionAddr && (
         <DecommissionHostModal
+          key={decommissionAddr.id}
           address={decommissionAddr}
           onClose={() => setDecommissionAddr(null)}
         />

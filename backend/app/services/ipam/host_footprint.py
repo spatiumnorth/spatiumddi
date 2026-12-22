@@ -102,8 +102,10 @@ class FootprintItem:
     selectable: bool = True
     refusal: str | None = None
     refusal_kind: str | None = None
-    # Whether the existing delete path keeps the row restorable from the Trash.
-    # Reservations and MAC blocks are removed outright by their delete routes.
+    # Whether the row can be brought back after the existing delete path: an
+    # address (orphaned) and the records it published by the address's Restore,
+    # any other DNS record from the Trash. Reservations and MAC blocks are
+    # removed outright by their delete routes.
     recoverable: bool = True
     # Kind-specific coordinates the commit needs (zone / group of a record).
     context: dict[str, str] = field(default_factory=dict)

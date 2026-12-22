@@ -1616,7 +1616,9 @@ export interface HostFootprintItem {
   selectable: boolean;
   refusal: string | null;
   refusal_kind: "locked" | "permission" | null;
-  /** False for reservations and MAC blocks, which their delete routes remove outright. */
+  /** False for reservations and MAC blocks, which their delete routes remove
+   *  outright. True otherwise: an address (and the records it published) comes
+   *  back with its Restore, any other DNS record from the Trash. */
   recoverable: boolean;
   context: Record<string, string>;
   /** Ticked at first. False for rows the shared-MAC / name expansion or a pointing record pulled in. */

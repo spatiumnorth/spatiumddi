@@ -1586,8 +1586,11 @@ def _footprint_anchor(args: FindHostFootprintArgs) -> dict[str, Any]:
         "that point at it (A / AAAA / PTR / CNAME / SRV / MX), its DHCP reservations and MAC "
         "blocks. Give one of address_id, ip, mac or hostname. Each row says why it is listed, "
         "whether it is removed together with an address, and whether it can be removed "
-        "(locked rows belong to an integration). Only rows you may read are shown. Use this "
-        "before propose_decommission_host."
+        "(locked rows belong to an integration), and whether it can be brought back: an "
+        "address is only marked orphan and its Restore re-publishes its own DNS records, "
+        "other DNS records go to the Trash, reservations and MAC blocks are removed "
+        "outright. Only rows you may read are shown. Use this before "
+        "propose_decommission_host."
     ),
     args_model=FindHostFootprintArgs,
     category="ipam",
@@ -1620,7 +1623,7 @@ async def find_host_footprint(
                 "removed_with_address": i.implicit_with,
                 "removable": i.selectable and i.implicit_with is None,
                 "refusal": i.refusal,
-                "recoverable_from_trash": i.recoverable,
+                "recoverable": i.recoverable,
                 "default_selected": i.default_selected,
                 "warning": i.warning,
             }
@@ -1633,10 +1636,10 @@ async def find_host_footprint(
     name="propose_decommission_host",
     permission=("delete", "subnet"),
     description=(
-        "Prepare a proposal to decommission a host: remove every removable row "
-        "find_host_footprint lists for it (through the "
-        "normal delete paths. The operator must click Apply; nothing is removed before "
-        "that. Returns kind='proposal'; surface the preview and wait for the decision."
+        "Prepare a proposal to decommission a host: remove the rows find_host_footprint "
+        "lists as removable and ticked by default, through the normal delete paths. The "
+        "operator must click Apply; nothing is removed before that. Returns "
+        "kind='proposal'; surface the preview and wait for the decision."
     ),
     args_model=FindHostFootprintArgs,
     writes=False,  # the propose tool is read-only; apply is the write

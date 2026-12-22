@@ -12,9 +12,14 @@ How the commit behaves, because the choices are the contract:
   type (``delete_address``, DNS ``delete_record``, ``delete_static``,
   ``delete_mac_block``), called in-process with the caller's own user. So the
   DDNS / agent record ops, the Windows / Kea reservation push, ``collect_wake``,
-  each route's audit rows, the soft-delete to the Trash and the per-route
-  refusals (a lease mirror, an integration-owned record) are the ones a
-  single delete gets. Nothing here deletes a row itself.
+  each route's audit rows and the per-route refusals (a lease mirror, an
+  integration-owned record) are the ones a single delete gets. Nothing here
+  deletes a row itself.
+* **What can be brought back** is therefore what a single delete leaves: the
+  address becomes an orphan; its own A / AAAA / PTR records are deleted (not
+  trashed) and re-created by the address's Restore, its aliases wait in the
+  Trash for that Restore; a DNS record removed on its own goes to the Trash;
+  reservations and MAC blocks are removed outright.
 * **Refuse before touching anything.** The whole request is checked first: a
   selected row the caller cannot delete (403), a row that is locked or listed
   only as removed-with-an-address (422), or one that changed or left the
@@ -28,10 +33,12 @@ How the commit behaves, because the choices are the contract:
 * **One correlation id.** Every audit row the request writes carries the
   request's ``request_id``; a summary row (``decommission_host``) lists what
   was removed. A caller with no request id (the Copilot apply) gets one bound.
-* **Approvals.** None of the delete routes used here is an approval-gated
-  operation (#62 gates subnet / block / space / zone / scope / server-group
-  deletes), so a decommission is not either. Removing a *subnet* is not part of
-  it.
+* **Approvals.** The single-row delete routes used here are not approval-gated
+  (#62), but deleting several addresses at once is (#717,
+  ``bulk_delete:ip_address``). A decommission that names two or more addresses
+  such a policy covers is refused whole (409) for a caller the policy binds, so
+  it is no way round it; it files no change request of its own. Removing a
+  *subnet* is not part of it.
 * **Order.** Rows that point at the host (records, MAC blocks, loose
   reservations) go first and the address rows last, so the address delete,
   which takes its own records and reservations with it, does so last.
@@ -50,11 +57,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
-from app.core.permissions import token_scoped_resource_ids, user_has_permission
+from app.core.permissions import (
+    is_effective_superadmin,
+    token_scoped_resource_ids,
+    user_has_permission,
+)
 from app.models.dhcp import DHCPStaticAssignment
 from app.models.dns import DNSRecord
 from app.models.ipam import IPAddress
 from app.services.api_token_scopes import token_write
+from app.services.approvals.policy import match_policy
+from app.services.feature_modules import is_module_enabled
 from app.services.ipam.host_footprint import (
     KIND_ADDRESS,
     KIND_MAC_BLOCK,
@@ -317,6 +330,29 @@ def _preflight(fp: Footprint, body: DecommissionRequest) -> list[FootprintItem]:
     return sorted(selected, key=lambda i: order.get(i.kind, 9))
 
 
+async def _refuse_if_approval_required(
+    db: AsyncSession, user: Any, selected: list[FootprintItem]
+) -> None:
+    """409 when the addresses named need two-person approval to delete together.
+
+    The same test ``gate_or_execute`` applies to the bulk address delete (#717).
+    """
+    count = sum(1 for i in selected if i.kind == KIND_ADDRESS)
+    if count < 2 or not await is_module_enabled(db, "governance.approvals"):
+        return
+    policy = await match_policy(db, "ip_address", "bulk_delete", count)
+    if policy is None or (is_effective_superadmin(user) and not policy.applies_to_superadmin):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f"Nothing was removed. An approval policy covers deleting {count} addresses at "
+            "once. Delete them with bulk delete in the address list, which files the approval "
+            "request, then decommission what is left of the host."
+        ),
+    )
+
+
 async def _delete_one(db: AsyncSession, user: Any, item: FootprintItem) -> None:
     """Run the existing delete route handler for one row (raises on refusal)."""
     from app.api.v1.dhcp.mac_blocks import delete_mac_block
@@ -368,6 +404,7 @@ async def decommission_host(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         ) from exc
     selected = _preflight(fp, body)
+    await _refuse_if_approval_required(db, user, selected)
 
     bound_here = False
     correlation_id = structlog.contextvars.get_contextvars().get("request_id")

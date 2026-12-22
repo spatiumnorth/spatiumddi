@@ -2999,6 +2999,7 @@ async def _preview_decommission_host(
         DecommissionItemIn,
         DecommissionRequest,  # noqa: PLC0415
         _preflight,
+        _refuse_if_approval_required,
     )
 
     try:
@@ -3011,6 +3012,7 @@ async def _preview_decommission_host(
             items=[DecommissionItemIn(kind=i.kind, id=i.id, version=i.version) for i in args.items],
         )
         chosen = _preflight(fp, body)
+        await _refuse_if_approval_required(db, user, chosen)
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
     except HTTPException as exc:
@@ -3020,9 +3022,10 @@ async def _preview_decommission_host(
         ok=True,
         detail="ready",
         preview_text=(
-            f"Decommission host: remove {len(chosen)} row(s) through the normal delete paths "
-            "(addresses and DNS records go to the Trash; DHCP reservations and MAC blocks are "
-            "removed outright).\n" + "\n".join(lines)
+            f"Decommission host: remove {len(chosen)} row(s) through the normal delete paths. "
+            "Addresses become orphans and the DNS records they published are removed until the "
+            "address is restored; other DNS records go to the Trash; DHCP reservations and MAC "
+            "blocks are removed outright.\n" + "\n".join(lines)
         ),
     )
 
