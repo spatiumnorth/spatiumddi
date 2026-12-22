@@ -462,3 +462,22 @@ def test_git_is_told_to_trust_the_bundle_alone(tmp_path: Path) -> None:
     assert Path(settings_["http.sslCAInfo"]).read_text().strip() == pem.strip()
     ca_dir = Path(settings_["http.sslCAPath"])
     assert ca_dir.is_dir() and not list(ca_dir.iterdir())
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "server certificate verification failed. CAfile: none CRLfile: none",
+        "server verification failed: certificate signer not trusted. (CAfile: none CRLfile: none)",
+        "SSL certificate problem: unable to get local issuer certificate",
+        "SSL certificate verification failed: certificate signer not trusted. (CAfile: none)",
+    ],
+)
+def test_every_wording_of_an_untrusted_certificate_gets_the_hint(
+    stderr: str, tmp_path: Path
+) -> None:
+    """libcurl words it by TLS library and version, so the image's git decides."""
+    url = "https://git.example/r.git"
+    run = git_repo._Run({"url": url, "token": "tok"}, tmp_path)
+    text = run.scrub(f"fatal: unable to access '{url}/': {stderr}")
+    assert "needs that CA's certificate in 'ca_bundle'" in text

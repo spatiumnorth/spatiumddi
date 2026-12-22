@@ -97,7 +97,10 @@ _AUTH_REFUSED_RE = re.compile(
 )
 # What git says when the server's certificate does not verify: GnuTLS builds
 # say the first, OpenSSL builds the second.
-_UNTRUSTED_CERT_RE = re.compile(r"server (?:certificate )?verification failed|certificate problem")
+# Worded by the TLS library git's libcurl was built with, and by its version.
+_UNTRUSTED_CERT_RE = re.compile(
+    r"(?:server|certificate) verification failed|certificate problem", re.IGNORECASE
+)
 _NAME_TS_RE = re.compile(r"(\d{8})-(\d{6})")
 _AUTHOR = {
     "GIT_AUTHOR_NAME": "SpatiumDDI backup",
