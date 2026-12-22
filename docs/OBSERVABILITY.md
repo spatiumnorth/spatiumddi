@@ -1287,6 +1287,16 @@ rule and subject); events resolve automatically when the subject
 clears. Delivery reuses the **Audit Event Forwarding** syslog +
 webhook targets — one SIEM destination for both audit and alerts.
 
+While an event stays open its `message` is kept current, without
+notifying again (delivery happens on open and on a severity raise).
+For a rule that judges a magnitude against a threshold or a score (subnet
+and pool occupancy, packet and query rates, node pressure, the DNS threat
+rules, the appliance disk and storage rules and the like) the message stays
+as it was when the event opened or last escalated, and ends in
+`[now: ...]` with what has changed since (#2839). For every other rule the
+message is the latest one in full, so a time such as "answered on the wire
+at ..." is the latest answer (#4720, #4934, #6124).
+
 A pass is built to fail safely (#2261). Each rule runs in its own
 savepoint, so a rule whose query errors or times out is logged as
 `alert_rule_eval_failed` and skipped while the rest of the pass
