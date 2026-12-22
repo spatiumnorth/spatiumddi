@@ -37,6 +37,7 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -514,7 +515,7 @@ export function AlertsPage() {
       const loaded = all.reduce((n, p) => n + p.items.length, 0);
       return last.items.length > 0 && loaded < last.total ? loaded : undefined;
     },
-    refetchInterval: 15_000,
+    refetchInterval: pollUnlessRefused(15_000),
   });
   const events = (eventsQuery.data?.pages ?? []).flatMap((p) => p.items);
   const eventsTotal =
