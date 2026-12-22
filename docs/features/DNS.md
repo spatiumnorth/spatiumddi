@@ -3171,6 +3171,15 @@ named cannot load it either, so the render replaces it, as it did before
 went with it. A zone whose live file is still exactly a render, with no
 journal, is not read back.
 
+**A refused zone keeps its journal too (#6147).** A zone whose new file
+`named-checkzone` refuses stays on its last good copy (#1403), and that copy is
+the zone file together with the journal beside it, where the newest records
+wait until named writes the file. On a running named the journal is linked
+next to the kept file. At a start the agent writes out the file with the
+journal applied, which is what named would have loaded; a journal that does not
+fit its file is left out, as named would. This holds for every primary zone,
+dynamic or not.
+
 **A mirror the third party deleted stays deleted.** The reverse also happens
 inside that window: a third party deletes a record the ingest has already
 mirrored, and the mirror row stays in the bundle until the next sweep reports
