@@ -118,6 +118,15 @@ export function BMPRouters({ collectors }: { collectors: BGPLGCollector[] }) {
         </FormError>
       )}
 
+      {routersQ.isLoading && (
+        <p className="text-xs text-muted-foreground">Loading BMP routers…</p>
+      )}
+      {routersQ.isSuccess && routers.length === 0 && (
+        <p className="rounded-md border px-3 py-4 text-center text-xs text-muted-foreground">
+          No BMP routers. Add one to let a router report its tables.
+        </p>
+      )}
+
       {routers.length > 0 && (
         <div className="overflow-x-auto rounded-md border">
           <table className="w-full text-xs">

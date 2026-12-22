@@ -299,16 +299,18 @@ cannot advertise anything.
 
 | Field | Meaning |
 |---|---|
-| Source address | The address the router connects **from**. A connection from any other address is closed at once. One router per address on a collector. |
+| Source address | The address the router connects **from**. A connection from any other address is closed at once. One router per address on a collector, so two routers behind one NAT address cannot both report to it: each new connection replaces the other. |
 | Tables to keep | `post_policy` and `loc_rib` by default. `pre_policy` adds everything received, rejected routes included, and about doubles the stored rows. |
-| Path limit | Default 500,000, at most 2,000,000. A router that reports more is disconnected and refused for five minutes. |
+| Path limit | Default 500,000, at most 2,000,000, counted over every neighbour and table of the router. A router that reports more is disconnected and refused for five minutes, or until you change its entry. A full Internet table is about a million paths per neighbour per table, so raise it before you point an Internet edge router here. |
 
 **BMP has no authentication and no encryption.** The source address allow
 list is the only admission check, so keep the path between router and collector
 on a management network, or inside IPsec.
 
 The collector listens on **TCP/1790** (`BMP_PORT` on a standalone collector)
-only while at least one BMP router is configured.
+only while at least one BMP router is configured. Disabling the router or the
+collector closes its sessions and withdraws its routes at once; turning the
+feature module off closes the port too.
 
 ### Configure the router
 
@@ -319,7 +321,9 @@ router bgp 65000
  bmp targets spatium
   bmp monitor ipv4 unicast pre-policy
   bmp monitor ipv4 unicast post-policy
+  bmp monitor ipv4 unicast loc-rib
   bmp monitor ipv6 unicast post-policy
+  bmp monitor ipv6 unicast loc-rib
   bmp connect 192.0.2.50 port 1790 min-retry 1000 max-retry 10000
  exit
 ```
@@ -361,6 +365,11 @@ differs by vendor and release.
   `bgp_lg_*` alerts.
 - Only IPv4 and IPv6 unicast are kept. Adj-RIB-Out, EVPN and VPN families are
   ignored.
+- **FRRouting sends no Loc-RIB withdrawal when a neighbour goes down** (seen
+  with 10.4.1; it does send one for an ordinary withdrawal). The `loc_rib` rows
+  learned from that neighbour stay listed, and count as reachable, until the
+  BMP session restarts (for example a restart of `bgpd`). The
+  neighbour's own post-policy and pre-policy rows are withdrawn at once.
 
 ### Restarts and outages
 

@@ -54,6 +54,13 @@ describe("BMP routers", () => {
     expect(screen.getByText("connection closed by the router")).toBeTruthy();
   });
 
+  it("says when no router is configured", async () => {
+    vi.spyOn(lookingGlassApi, "listBmpRouters").mockResolvedValue([]);
+    show();
+    expect(screen.getByText("Loading BMP routers…")).toBeTruthy();
+    await screen.findByText(/No BMP routers\./);
+  });
+
   it("sends the address and the default tables", async () => {
     vi.spyOn(lookingGlassApi, "listBmpRouters").mockResolvedValue([]);
     const create = vi
