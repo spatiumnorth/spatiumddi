@@ -40,7 +40,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -512,6 +512,8 @@ async def plan_import(
     db: AsyncSession,
     parsed: Sequence[ParsedRow],
     *,
+    may_see: Callable[[IPAddress], bool],
+    keep_linked: bool = False,
     overwrite_existing: bool = False,
     space_id: uuid.UUID | None = None,
 ) -> list[PlannedRow]:
@@ -528,20 +530,30 @@ async def plan_import(
       passing ``space_id``;
     * the title is already registered — ``skip`` unless
       ``overwrite_existing`` flips it to ``update``.
+
+    An address ``may_see`` refuses is not a match: it reads like one IPAM
+    does not hold. ``keep_linked`` (the caller reads this registry) still
+    matches the address a title is already linked to.
     """
     wanted = sorted({r.address for r in parsed if r.address})
     resolved = await _resolve_ipam_addresses(db, wanted, space_id=space_id)
 
+    readable: set[uuid.UUID] = set()
+    if wanted:
+        candidates = [i for ids in resolved.values() for i in ids]
+        rows = await db.execute(select(IPAddress).where(IPAddress.id.in_(candidates)))
+        readable = {ip.id for ip in rows.scalars() if may_see(ip)}
+
     titles = [r.ae_title for r in parsed if r.ae_title]
-    existing_titles: set[str] = set()
+    existing_titles: dict[str, uuid.UUID | None] = {}
     if titles:
         existing_titles = {
-            title
-            for (title,) in (
+            title: ip_address_id
+            for title, ip_address_id in (
                 await db.execute(
-                    select(DICOMApplicationEntity.ae_title).where(
-                        DICOMApplicationEntity.ae_title.in_(titles)
-                    )
+                    select(
+                        DICOMApplicationEntity.ae_title, DICOMApplicationEntity.ip_address_id
+                    ).where(DICOMApplicationEntity.ae_title.in_(titles))
                 )
             ).all()
         }
@@ -576,7 +588,8 @@ async def plan_import(
 
         ip_id: uuid.UUID | None = None
         if row.address:
-            matches = resolved.get(row.address, [])
+            linked = existing_titles.get(row.ae_title) if keep_linked else None
+            matches = [i for i in resolved.get(row.address, []) if i in readable or i == linked]
             if not matches:
                 plan.append(
                     PlannedRow(

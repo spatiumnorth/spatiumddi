@@ -51,6 +51,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ownership._audit import write_audit
 from app.core.agent_wake import collect_wake
 from app.core.content_disposition import content_disposition
@@ -66,6 +67,7 @@ from app.models.e911 import (
     EmergencyResponseLocation,
     ERLBinding,
 )
+from app.models.ipam import IPAddress
 from app.models.network import NetworkDevice, NetworkInterface
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_with_scopes
 from app.services.e911.binding_labels import resolve_binding_labels
@@ -820,6 +822,11 @@ async def list_bindings(
 
 @router.post("/bindings", response_model=BindingRead, status_code=status.HTTP_201_CREATED)
 async def create_binding(body: BindingCreate, db: DB, user: CurrentUser) -> BindingRead:
+    # An address the caller cannot read answers as an unknown id.
+    if body.ip_address_id is not None:
+        ip = await db.get(IPAddress, body.ip_address_id)
+        if ip is None or not owner_may_know_address(user, ip):
+            raise HTTPException(status_code=422, detail="ip_address_id not found")
     erl = await _load_erl(db, body.erl_id)
     row = ERLBinding(**body.model_dump())
     db.add(row)
