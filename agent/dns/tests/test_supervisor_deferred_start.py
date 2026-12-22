@@ -343,6 +343,7 @@ def supervised(agent_cfg: AgentConfig, monkeypatch):
         "QueryLogShipper",
         "RndcStatusPoller",
         "IngestWorker",
+        "DnssecGuard",
     ):
         monkeypatch.setattr(supervisor, name, _idle)
     spy = _LogSpy()

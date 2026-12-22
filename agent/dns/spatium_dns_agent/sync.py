@@ -357,6 +357,13 @@ class SyncLoop:
         # poll must not read the degraded verdict as stale and clear it.
         self._zones_refused = False
         self.heartbeat.config_apply = self.apply_status
+        # #6011 — the BIND9 signature watch (set by the supervisor), and the
+        # warning this loop raised for what it could not repair.
+        self.dnssec_guard: Any = None
+        self._unsigned_status: ApplyStatus | None = None
+        self._rerender_wanted = threading.Event()
+        self._resign_wanted: set[tuple[str, str | None]] = set()
+        self._resign_lock = threading.Lock()
         # #1854 — the bundle last applied structurally, so the DNSSEC state
         # (DS + per-key) can be re-read between reloads. BIND moves a key's
         # DS from not-submittable to submittable hours after signing, and
@@ -585,6 +592,68 @@ class SyncLoop:
             reason = str(self.heartbeat.daemon_status.get("reason") or "")
             if reason.startswith("config_apply_"):
                 self.heartbeat.daemon_status = {"status": "ok"}
+
+    def _report_unsigned_zones(self) -> None:
+        """Say on the server row that a signed zone is served unsigned (#6011).
+
+        Same channel as a held retire pass (``reverted`` + the partial prefix),
+        only for zones a re-sign did not repair, and never over a verdict about
+        a config apply."""
+        zones = tuple(getattr(self.dnssec_guard, "unsigned", ()) or ())
+        ours = self._unsigned_status is not None and self.apply_status is self._unsigned_status
+        if zones and (ours or self.apply_status.healthy):
+            error = truncate_error(
+                f"{PARTIAL_APPLY_PREFIX}{len(zones)} signed zone(s) served without DNSSEC "
+                "signatures, and re-signing did not repair them (restart this DNS server): "
+                + ", ".join(zones)
+            )
+            if ours and self.apply_status.error == error:
+                return
+            self.apply_status = self._unsigned_status = ApplyStatus(
+                status=STATUS_REVERTED,
+                etag=self._live_etag,
+                failed_etag=self._live_etag,
+                phase=PHASE_RELOAD,
+                error=error,
+            )
+            self.heartbeat.config_apply = self.apply_status
+            self.heartbeat.daemon_status = {
+                **self.heartbeat.daemon_status,
+                "status": "degraded",
+                "reason": f"config_apply_{STATUS_REVERTED}: {error}",
+            }
+        elif not zones and ours:
+            self.apply_status = ApplyStatus(status=STATUS_OK, etag=self._live_etag)
+            self._unsigned_status = None
+            self.heartbeat.config_apply = self.apply_status
+            reason = str(self.heartbeat.daemon_status.get("reason") or "")
+            if reason.startswith("config_apply_"):
+                self.heartbeat.daemon_status = {"status": "ok"}
+
+    def request_rerender(self) -> None:
+        """Apply the next bundle in full though nothing in it changed (#6011):
+        the render also depends on the keys on disk."""
+        self._rerender_wanted.set()
+
+    def request_resign(self, zones: list[tuple[str, str | None]]) -> None:
+        """Have the next turn of this loop sign ``zones`` again from their raw
+        copies (#6011). Done here, so it cannot run into an apply."""
+        with self._resign_lock:
+            self._resign_wanted.update(zones)
+
+    def _take_resign(self) -> None:
+        with self._resign_lock:
+            zones, self._resign_wanted = self._resign_wanted, set()
+        if not zones:
+            return
+        try:
+            self.driver.resign_from_raw(sorted(zones, key=str))  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 — the watch asks again
+            log.exception("dnssec_resign_failed")
+
+    def applied_zones(self) -> tuple[dict[str, Any] | None, list[str]]:
+        """The zones last applied and the view names, for the signature watch."""
+        return self._dnssec_bundle, [str(v["name"]) for v in self._applied_views]
 
     def _guarded_apply(self, bundle: dict[str, Any], etag: str | None) -> None:
         """``driver.apply_config`` under the #2019 death-during-apply marker.
@@ -1189,6 +1258,12 @@ class SyncLoop:
         death. A 401/404 re-registration does not exit (#2052)."""
         self._guard.disarm()
 
+    def _take_rerender(self) -> None:
+        if self._rerender_wanted.is_set():
+            self._rerender_wanted.clear()
+            self._current_etag = None
+            self._current_structural_etag = None
+
     def _poll_once(self) -> None:
         gen = reauth_generation()
         if gen != self._reauth_gen:
@@ -1529,6 +1604,7 @@ class SyncLoop:
             and not self.apply_status.healthy
             and not self.driver.held_back
             and not self._zones_refused
+            and self.apply_status is not self._unsigned_status
         ):
             self.apply_status = ApplyStatus(status=STATUS_OK, etag=etag)
             recovered = True
@@ -2235,7 +2311,10 @@ class SyncLoop:
 
     def run(self) -> None:
         while not self._stop.is_set():
+            self._take_rerender()
+            self._take_resign()
             self._poll_once()
+            self._report_unsigned_zones()
             if time.monotonic() >= self._dnssec_refresh_at:
                 self._refresh_dnssec_state()
             if time.monotonic() >= self._key_prune_at:

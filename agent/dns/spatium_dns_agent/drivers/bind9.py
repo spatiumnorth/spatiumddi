@@ -1904,6 +1904,91 @@ def _render_dnssec_policies(policies: list[dict[str, Any]]) -> str:
     return out
 
 
+# #6011 — a signed zone moving from a KSK + ZSK policy to one combined key (CSK)
+# goes through a policy that keeps its KSK beside the new CSK until the old ZSK
+# is gone. Moved at once, BIND's pass that removes the ZSK can leave the zone
+# with no signatures at all: ``zone_sign()`` (9.20) re-signs with the first key
+# of each role, and when the old KSK sorts before the CSK it counts as "a KSK
+# has signed", so the CSK is skipped, its ZSK half included. On the transition
+# policy ``rndc sign`` has the CSK sign every name while the ZSK's signatures
+# are still there (``dnssec_guard``), and the pass finds nothing to re-sign.
+# Once the ZSK is gone the zone takes the CSK policy itself and the KSK retires
+# as in any KSK rollover.
+#
+# The KSK has to stay for that: ``rndc sign`` (and unsign + sign) takes a
+# RETIRING KSK's signature off the DNSKEY set, which the parent's DS still
+# points at. A KSK the policy names is not retiring. Nor does ``csk`` + ``zsk``
+# as the step between work: BIND then drops the ZSK's DNSKEY before the CSK has
+# signed the names it covers.
+_CSK_MOVE_PREFIX = "spatium-csk-move--"
+_CSK_LINE = re.compile(r"^([ \t]*)csk lifetime \S+ algorithm (\S+);$", re.MULTILINE)
+# BIND's built-in ``default`` policy: one CSK, every other setting at its default.
+_BUILTIN_DEFAULT_POLICY = (
+    'dnssec-policy "default" {\n'
+    "    keys {\n"
+    "        csk lifetime unlimited algorithm ecdsap256sha256;\n"
+    "    };\n"
+    "};\n"
+)
+
+
+def _key_states(zone: str, key_dir: str) -> list[dict[str, str]]:
+    """The ``.state`` file of each of a zone's keys, as ``{field: value}``."""
+    want = _zone_key_name(zone)
+    out: list[dict[str, str]] = []
+    try:
+        names = os.listdir(key_dir)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".state") or _key_zone(name) != want:
+            continue
+        try:
+            text = Path(key_dir, name).read_text()
+        except OSError:
+            continue
+        fields: dict[str, str] = {}
+        for line in text.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key.strip()] = value.strip().lower()
+        out.append(fields)
+    return out
+
+
+def _csk_move_in_progress(zone: str, algorithm: str, key_dir: str) -> bool:
+    """True while ``zone`` still has a KSK it has not retired and a separate ZSK
+    in its DNSKEY set, both of the CSK's ``algorithm``. Read from BIND's own key
+    state, so it holds across restarts. (A different algorithm is an algorithm
+    rollover, which the CSK signs in full anyway.)"""
+    number = str(_DNSSEC_ALGO_NUM.get(algorithm.upper(), ""))
+    keys = [k for k in _key_states(zone, key_dir) if k.get("Algorithm") == number]
+    kept_ksk = any(
+        k.get("KSK") == "yes" and k.get("ZSK") == "no" and k.get("GoalState") == "omnipresent"
+        for k in keys
+    )
+    zsk_published = any(
+        k.get("KSK") == "no"
+        and k.get("ZSK") == "yes"
+        and k.get("DNSKEYState") in ("rumoured", "omnipresent", "unretentive")
+        for k in keys
+    )
+    return kept_ksk and zsk_published
+
+
+def _csk_move_policy(block: str) -> tuple[str, str] | None:
+    """``(block, algorithm)`` of the transition policy for a CSK policy block,
+    or None when the policy is not a single CSK."""
+    m = _CSK_LINE.search(block)
+    name = re.match(r'dnssec-policy "([^"]+)"', block)
+    if m is None or name is None:
+        return None
+    indent, algorithm = m.group(1), m.group(2)
+    ksk = f"{indent}ksk lifetime unlimited algorithm {algorithm};\n"
+    moved = block[: m.start()] + ksk + block[m.start() :]
+    return moved.replace(name.group(1), _CSK_MOVE_PREFIX + name.group(1), 1), algorithm
+
+
 # How long ``swap_and_reload`` waits for named to report that it loaded the
 # zones it was just told to load (#1224, #1239). ``rndc reload <zone>`` only
 # QUEUES the load and exits 0 even for a file named cannot parse, so the
@@ -3594,6 +3679,9 @@ def _ensure_health_key(path: Path, name: str) -> None:
 
 class Bind9Driver(DriverBase):
     rendered_dir_name = "rendered"
+    # #6011 — zone → CSK algorithm, for the zones the last render kept on a
+    # transition policy. Replaced whole by each render.
+    _csk_moves: dict[str, str] = {}
     #: Records the current render left out because their rdata does not parse
     #: (#2510), one ``"<zone>: …"`` line each; surfaced via ``refused_zones``.
     _skipped_records: set[str] | None = None
@@ -3889,6 +3977,7 @@ class Bind9Driver(DriverBase):
         # BIND's built-in "default" needs none. The key-directory above is
         # where BIND auto-generates + rotates the private keys.
         conf += _render_dnssec_policies(bundle.get("dnssec_policies") or [])
+        conf += self._render_csk_moves(bundle)
         conf += _render_trust_anchors(opts.get("trust_anchors"))
 
         # ``(zone, kind, detail)`` from every zone file written below — logged
@@ -3996,6 +4085,8 @@ class Bind9Driver(DriverBase):
             dnssec_clause = ""
             if zone.get("dnssec_enabled"):
                 pol = zone.get("dnssec_policy_name") or "default"
+                if _zone_key_name(zname) in self._csk_moves:
+                    pol = _CSK_MOVE_PREFIX + pol
                 dnssec_clause = f'dnssec-policy "{pol}"; inline-signing yes; '
             self._primary_rels.add(rel_zfile)
             signed = bool(zone.get("dnssec_enabled"))
@@ -7729,6 +7820,118 @@ class Bind9Driver(DriverBase):
             if m_name and m_secret:
                 out.append((m_name.group(1), m_secret.group(1)))
         return out or [None]
+
+    def _render_csk_moves(self, bundle: dict[str, Any]) -> str:
+        """The transition policies the signed zones of ``bundle`` need (#6011),
+        noting which zones take them."""
+        custom = {
+            str(p.get("name")): _render_dnssec_policies([p])
+            for p in bundle.get("dnssec_policies") or []
+            if p.get("name") and p.get("name") != "default"
+        }
+        self._csk_moves = {}
+        blocks: dict[str, str] = {}
+        for zone in bundle.get("zones") or []:
+            if not zone.get("dnssec_enabled") or zone.get("type", "primary") not in {
+                "primary",
+                "master",
+            }:
+                continue
+            pol = zone.get("dnssec_policy_name") or "default"
+            block = _BUILTIN_DEFAULT_POLICY if pol == "default" else custom.get(pol, "")
+            move = _csk_move_policy(block)
+            name = str(zone.get("name") or "")
+            if move is None or not _csk_move_in_progress(name, move[1], DNSSEC_KEY_DIR):
+                continue
+            blocks[pol], self._csk_moves[_zone_key_name(name)] = move
+        if self._csk_moves:
+            log.info(
+                "dnssec_csk_move_in_progress",
+                zones=len(self._csk_moves),
+                sample=sorted(self._csk_moves)[:5],
+            )
+        return "".join(blocks[k] for k in sorted(blocks))
+
+    def csk_moves_finished(self) -> frozenset[str]:
+        """Zones rendered with a transition policy that have lost their old ZSK,
+        so the next render gives them the CSK policy itself (#6011)."""
+        return frozenset(
+            zone
+            for zone, algorithm in self._csk_moves.items()
+            if not _csk_move_in_progress(zone, algorithm, DNSSEC_KEY_DIR)
+        )
+
+    def csk_move_zones(self) -> frozenset[str]:
+        """The zones the last render put on a transition policy (#6011)."""
+        return frozenset(self._csk_moves)
+
+    def has_retired_key(self, zone: str) -> bool:
+        """Whether one of ``zone``'s keys has been, or is being, taken out of
+        use. A zone signed for the first time has none (#6011)."""
+        return any(k.get("GoalState") == "hidden" for k in _key_states(zone, DNSSEC_KEY_DIR))
+
+    def resign_from_raw(self, zones: list[tuple[str, str | None]]) -> None:
+        """Sign ``zones`` again from their raw copies, as a start does (#6011).
+
+        named keeps a signed zone's signed copy in memory and on disk, and a
+        reload keeps both. So each zone is taken out of the configuration,
+        its signed copy removed, and put back: named then signs it afresh, with
+        every key it has, the DNSKEY set included. Records taken by RFC 2136
+        are written to the raw file first. Must not run beside an apply.
+        """
+        conf = self.state_dir / self.rendered_dir_name / "named.conf"
+        base = self._rndc_base()
+        names = {_zone_key_name(zone) for zone, _view in zones}
+        original = conf.read_text()
+        kept: list[str] = []
+        files: set[str] = set()
+        for line in original.splitlines(keepends=True):
+            m = re.match(r'\s*zone "([^"]+)" \{', line)
+            if m is None or _zone_key_name(m.group(1)) not in names:
+                kept.append(line)
+                continue
+            path = re.search(r'\bfile "([^"]+)";', line)
+            if path:
+                files.add(path.group(1))
+        if not files:
+            return
+        serials: dict[tuple[str, str | None], int] = {}
+        for zone, view in zones:
+            scope = [zone, "in", view] if view else [zone]
+            _rndc_run(base, "sync", *scope)
+            rc, out, _err = _rndc_run(base, "zonestatus", *scope)
+            serial = _zonestatus_signed_serial(out) if rc == 0 else None
+            if serial is not None:
+                serials[(zone, view)] = serial
+        try:
+            _write_new_inode(conf, "".join(kept).encode())
+            rc, out, err = _rndc_run(base, "reconfig")
+            if rc != 0:
+                raise RuntimeError(f"rndc reconfig: {_first_line(err, out)}")
+            for file in files:
+                for suffix in (".signed", _NAMED_SIGNED_JOURNAL_SUFFIX, ".jbk"):
+                    Path(file + suffix).unlink(missing_ok=True)
+        finally:
+            _write_new_inode(conf, original.encode())
+            rc, out, err = _rndc_run(base, "reconfig")
+            if rc != 0:
+                log.error("dnssec_resign_reconfig_failed", error=_first_line(err, out))
+        # The new signed copy starts from the raw serial; secondaries would
+        # not take it until it passed the one served before.
+        for (zone, view), serial in serials.items():
+            scope = [zone, "in", view] if view else [zone]
+            _rndc_run(base, "signing", "-serial", str((serial + 1) % 2**32 or 1), *scope)
+        log.info("dnssec_zones_resigned_from_raw", zones=sorted(names)[:20], count=len(names))
+
+    def view_probe(self, n: int) -> tuple[str, str] | None:
+        """``(key name, secret)`` that selects the ``n``-th named view (from 0),
+        as ``render`` numbered the health keys."""
+        try:
+            text = (self.state_dir / HEALTH_KEYS_DIR_NAME / f"{n + 1}.key").read_text()
+        except OSError:
+            return None
+        m = _HEALTH_KEY_SECRET.search(text)
+        return (_HEALTH_KEY_NAME.format(n=n + 1), m.group(1)) if m else None
 
     def wait_until_serving(self, timeout_s: float) -> bool:
         """Wait until every view answers the health zone to an RD=1 query (#5596).
