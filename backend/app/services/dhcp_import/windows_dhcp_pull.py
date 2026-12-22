@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.core.dns_names import reported_reservation_name
 from app.drivers.dhcp.windows import WindowsDHCPReadOnlyDriver
 
 from .canonical import (
@@ -63,7 +64,10 @@ def _scope_from_dict(raw: dict[str, Any]) -> ImportedScope | None:
             ImportedReservation(
                 ip_address=str(s["ip_address"]),
                 mac_address=mac,
-                hostname=str(s.get("hostname") or ""),
+                # #6196 — without the scope's own domain, which Windows appends.
+                hostname=reported_reservation_name(
+                    s.get("hostname"), None, [(raw.get("options") or {}).get("domain-name")]
+                ),
                 client_id=s.get("client_id"),
             )
         )

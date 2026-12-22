@@ -69,7 +69,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.dns_names import sanitize_hostname, sanitize_hostname_keep_case
+from app.core.dns_names import (
+    reported_reservation_name,
+    sanitize_hostname,
+    sanitize_hostname_keep_case,
+)
 from app.core.redis_client import make_async_redis
 from app.drivers.dhcp import get_driver, is_agentless
 from app.models.audit import AuditLog
@@ -1568,6 +1572,20 @@ async def _merge_statics(
     # must never be judged by its (MAC-keyed) wire.
     existing = [st for st in existing if st.mac_address is not None]
     by_mac = {norm_mac(str(st.mac_address)): st for st in existing}
+    # #6196 — the server's names lose this network's own domain before anything
+    # compares or stores them, which also repairs names copied in full earlier.
+    domains = await _reservation_domains(db, scope, wscope) if wire else []
+    wire = {
+        mac_key: {
+            **wstatic,
+            "hostname": reported_reservation_name(
+                wstatic.get("hostname"),
+                by_mac[mac_key].hostname if mac_key in by_mac else None,
+                domains,
+            ),
+        }
+        for mac_key, wstatic in wire.items()
+    }
     cidr = str(wscope.get("subnet_cidr") or "")
     for other in wscope.get("non_mac_statics") or []:
         result.warnings.append(
@@ -1685,6 +1703,31 @@ async def _merge_statics(
     # subnet and its blocks once, with every other scope's (#3354).
     if result.statics_removed + result.statics_synced != changes_before:
         result.touched_subnet_ids.add(scope.subnet_id)
+
+
+async def _reservation_domains(
+    db: AsyncSession, scope: DHCPScope, wscope: dict[str, Any]
+) -> list[str | None]:
+    """The domains a reservation name in this scope may be qualified with:
+    option 15, and the names the subnet publishes under (#6196)."""
+    from app.api.v1.ipam.router import _resolve_effective_dns  # noqa: PLC0415
+    from app.models.dns import DNSZone  # noqa: PLC0415
+    from app.services.dns.ddns import resolve_effective_ddns  # noqa: PLC0415
+
+    domains: list[str | None] = [
+        str((options or {}).get("domain-name") or "")
+        for options in (wscope.get("options"), scope.options)
+    ]
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if subnet is None:
+        return domains
+    domains.append(subnet.domain_name)
+    domains.append((await resolve_effective_ddns(db, subnet)).domain_override)
+    _, zone_id, _ = await _resolve_effective_dns(db, subnet)
+    zone = await db.get(DNSZone, zone_id) if zone_id else None
+    if zone is not None:
+        domains.append(zone.name)
+    return domains
 
 
 def _dedupe_wire_statics(raw: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:

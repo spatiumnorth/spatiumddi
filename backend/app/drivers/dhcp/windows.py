@@ -72,6 +72,7 @@ from typing import Any
 import structlog
 
 from app.core.crypto import decrypt_dict
+from app.core.dns_names import host_of_fqdn
 from app.drivers._winrm import (
     MAX_ENCODED_COMMAND,
     PROBE_CONNECT_TIMEOUT_SEC,
@@ -1704,7 +1705,8 @@ def _parse_leases(raw: str) -> list[dict[str, Any]]:
                 "mac_address": mac,
                 "duid": duid,
                 "iaid": iaid,
-                "hostname": item.get("HostName") or None,
+                # #6196 — Windows reports the full name; the zone is the subnet's.
+                "hostname": host_of_fqdn(item.get("HostName")),
                 # Over the column's 255 characters it is left out; ``duid``
                 # still carries the identity.
                 "client_id": client_id if len(client_id) <= 255 else None,
