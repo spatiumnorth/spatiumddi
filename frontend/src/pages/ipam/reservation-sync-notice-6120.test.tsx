@@ -153,7 +153,9 @@ describe("what a save changed on the other side (#6120)", () => {
       target: { files: [new File(["address\n"], "a.csv")] },
     });
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
-    const commit = screen.getByRole("button", { name: "Commit import" });
+    const commit = await screen.findByRole("button", {
+      name: "Commit import",
+    });
     await waitFor(() =>
       expect((commit as HTMLButtonElement).disabled).toBe(false),
     );
