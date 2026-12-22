@@ -1359,14 +1359,15 @@ async def _upsert_scope(
     }
 
     if not wscope.get("lease_time", 86400):
-        # #6178 — Windows reports 0 for a scope whose option 51 was removed.
-        # That is damage, not a setting: keep the stored value (the next save
-        # writes it back) and say so.
+        # #6178 — 0 is a scope with no option 51 (damage) or an unlimited
+        # lease, which the lease field cannot hold. Keep the stored value (the
+        # next save writes it to Windows) and say which it is.
         if existing_scope is not None:
             scope_fields["lease_time"] = existing_scope.lease_time
+        found = "an unlimited lease" if wscope.get("lease_unlimited") else "no lease time"
         result.warnings.append(
-            f"scope {cidr}: it has no lease time on {server.name}. SpatiumDDI keeps "
-            f"{scope_fields['lease_time']} seconds; save the scope to write it to Windows."
+            f"scope {cidr}: it has {found} on {server.name}. SpatiumDDI keeps "
+            f"{scope_fields['lease_time']} seconds; saving the scope writes that to Windows."
         )
 
     if existing_scope is None:

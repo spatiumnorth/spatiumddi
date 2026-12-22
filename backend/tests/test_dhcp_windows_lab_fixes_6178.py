@@ -28,6 +28,7 @@ from app.drivers.dhcp.base import MACBlockDef, ReservationItem
 from app.models.dhcp import DHCPPool, DHCPScope
 from app.services.dhcp import pull_leases as pl
 from app.services.dhcp import windows_writethrough as wt
+from app.services.dhcp_import import windows_dhcp_pull
 from tests.test_dhcp_windows_scope_sync import _fixture, _patch, wire_scope
 
 _SERVER = SimpleNamespace(id="s1", name="dhcp1", host="dhcp1.corp.example")
@@ -111,6 +112,20 @@ def test_option_51_is_not_imported_and_a_zero_lease_is_reported_as_zero() -> Non
     assert scope["lease_time"] == 0
 
 
+def test_an_unlimited_lease_does_not_break_the_read() -> None:
+    # TimeSpan.MaxValue.TotalSeconds, what Windows reports for "Unlimited".
+    # An [int] cast of it aborts the whole topology script.
+    assert "[long]$s.LeaseDuration.TotalSeconds" in windows._PS_LIST_TOPOLOGY
+    assert windows.encoded_command_len(windows._PS_LIST_TOPOLOGY) <= windows.MAX_ENCODED_COMMAND
+    [scope] = windows._parse_scopes(_wire_json(lease_duration_seconds=922337203685))
+    assert (scope["lease_time"], scope["lease_unlimited"]) == (0, True)
+
+    imported = windows_dhcp_pull._scope_from_dict(scope)
+    assert imported is not None
+    assert imported.lease_time == 86400
+    assert any("unlimited lease" in w for w in imported.parse_warnings)
+
+
 @pytest.mark.asyncio
 async def test_sync_keeps_the_stored_lease_when_windows_has_none(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
@@ -156,6 +171,34 @@ async def test_saving_a_scope_drops_a_stored_option_51(
     assert sent["lease_seconds"] == 7200
     assert sent["options"] == {"routers": ["10.20.0.1"]}
     assert (await db_session.get(DHCPScope, scope.id)).options == {"routers": ["10.20.0.1"]}
+
+
+@pytest.mark.asyncio
+async def test_a_scope_save_leaves_room_for_the_options(driver, monkeypatch) -> None:
+    # The script is not chunked: what it spends on itself, the description and
+    # options cannot use. A long description and the usual options must fit.
+    ps = _PS()
+    monkeypatch.setattr(windows, "_run_ps", ps)
+    await driver.apply_scope(
+        _SERVER,
+        scope_id="10.100.100.0",
+        subnet_mask="255.255.255.0",
+        start_range="10.100.100.100",
+        end_range="10.100.100.200",
+        name="office",
+        description="d" * 650,
+        lease_seconds=86400,
+        is_active=True,
+        options={
+            "routers": ["10.100.100.1"],
+            "dns-servers": ["10.100.100.2", "10.100.100.3"],
+            "domain-name": "corp.example.com",
+            "ntp-servers": ["10.100.100.4"],
+            "tftp-server-name": "tftp.corp.example.com",
+            "bootfile-name": "ipxe.efi",
+        },
+    )
+    assert windows.encoded_command_len(ps.scripts[0]) <= windows.MAX_ENCODED_COMMAND
 
 
 # ── #6173 / #6183 ────────────────────────────────────────────────

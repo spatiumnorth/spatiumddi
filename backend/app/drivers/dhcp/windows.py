@@ -143,6 +143,9 @@ _ACTIVE_STATES: frozenset[str] = frozenset(
 # whole run. Subnet mask is emitted as dotted-quad; the service layer
 # converts to CIDR prefix-length via Python's ipaddress module (cleaner
 # than doing the bitcount in PowerShell).
+# The lease seconds are [long]: an unlimited lease reads as TimeSpan.MaxValue,
+# and a failed [int] cast aborts the read of every scope on the server. Kept out
+# of the script, which is close to the command-line budget.
 _PS_LIST_TOPOLOGY = r"""
 $ErrorActionPreference = 'Stop'
 $scopes = Get-DhcpServerv4Scope
@@ -200,7 +203,7 @@ foreach ($s in $scopes) {
         subnet_mask            = $s.SubnetMask.ToString()
         start_range            = $s.StartRange.ToString()
         end_range              = $s.EndRange.ToString()
-        lease_duration_seconds = [int]$s.LeaseDuration.TotalSeconds
+        lease_duration_seconds = [long]$s.LeaseDuration.TotalSeconds
         state                  = $s.State.ToString()
         options                = $options
         exclusions             = $exclusions
@@ -539,6 +542,8 @@ _LEASE_TIME_OPTION_ID = 51
 # (``Set-DhcpServerv4DnsSetting``). SpatiumDDI has no field for them, so a
 # scope save must not remove the option and reset them to the server's default.
 _DNS_SETTINGS_OPTION_ID = 81
+# Longest lease a scope row can hold. Windows' "Unlimited" reads far above it.
+_MAX_LEASE_SECONDS = 2**31 - 1
 
 
 class WindowsDHCPReadOnlyDriver(DHCPDriver):
@@ -842,6 +847,11 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
         )
         state = "Active" if is_active else "InActive"
         create = "$true" if create_if_missing else "$false"
+        # Comments for the script stay out here: it is one command line with a
+        # fixed budget, and each character in it is room the options lose.
+        # ``-Force`` on the option values: without it Windows queries every DNS
+        # server address and refuses one that does not answer (#6173). The prune
+        # skips option 51 (the lease time set above) and 81 (the DNS settings).
         script = f"""
 $ErrorActionPreference = 'Stop'
 $scopeId    = {_ps_literal(scope_id)}
@@ -881,14 +891,11 @@ if ($data.options) {{
         $desiredIds += $optId
         $value = $_.Value
         if ($value -isnot [array]) {{ $value = @($value) }}
-        # Set-DhcpServerv4OptionValue is upsert semantics. -Force: without it
-        # Windows queries every DNS server address and refuses one that does
-        # not answer (#6173).
+        # Set-DhcpServerv4OptionValue is upsert semantics.
         Set-DhcpServerv4OptionValue -ScopeId $scopeId -OptionId $optId -Value $value -Force
     }}
 }}
 Get-DhcpServerv4OptionValue -ScopeId $scopeId -ErrorAction SilentlyContinue | ForEach-Object {{
-    # {_LEASE_TIME_OPTION_ID} is the lease time set above and {_DNS_SETTINGS_OPTION_ID} the DNS settings: not ours to remove.
     if (@($desiredIds + {_LEASE_TIME_OPTION_ID}, {_DNS_SETTINGS_OPTION_ID}) -notcontains [int]$_.OptionId) {{
         Remove-DhcpServerv4OptionValue -ScopeId $scopeId -OptionId $_.OptionId -ErrorAction SilentlyContinue
     }}
@@ -1495,16 +1502,21 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
                 }
             )
 
+        lease_seconds = int(item.get("lease_duration_seconds", 86400) or 0)
+        unlimited = lease_seconds > _MAX_LEASE_SECONDS
+
         out.append(
             {
                 "scope_id": scope_id,
                 "subnet_cidr": cidr,
                 "name": item.get("name") or "",
                 "description": item.get("description") or "",
-                # 0 = the scope has no option 51 on Windows (#6178). Passed
-                # through, so the reconciler can keep the stored value instead
-                # of replacing it with a default.
-                "lease_time": int(item.get("lease_duration_seconds", 86400) or 0),
+                # 0 = Windows has no lease time SpatiumDDI can hold: no
+                # option 51 (#6178), or an unlimited lease. Passed through, so
+                # the reconciler can keep the stored value instead of replacing
+                # it with a default.
+                "lease_time": 0 if unlimited else lease_seconds,
+                "lease_unlimited": unlimited,
                 "is_active": (item.get("state") or "").lower() == "active",
                 "options": options,
                 "pools": pools,
