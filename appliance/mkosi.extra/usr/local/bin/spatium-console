@@ -4793,14 +4793,16 @@ def render_kpi_slot(state: "DashboardState") -> Panel:
         rows.append(Text("REBOOT pending — F5 now · F9 cancel",
                          style="bold bright_yellow"))
         border = "yellow"
+    elif durable and durable != current and commit_failed(slot_switch_failure(), current):
+        # #6074 — the commit was asked for and the node could not do it.
+        # Above the upgrade state: that stays "done" for the whole trial boot,
+        # and its "reboot to activate" would revert this one.
+        rows.append(Text("TRIAL — commit failed · F7", style="bold bright_red"))
+        border = "red"
     elif ustatus is not None:
         ulabel, ustyle = ustatus
         rows.append(Text(ulabel, style=ustyle))
         border = "yellow"
-    elif durable and durable != current and commit_failed(slot_switch_failure(), current):
-        # #6074 — the commit was asked for and the node could not do it.
-        rows.append(Text("TRIAL — commit failed · F7", style="bold bright_red"))
-        border = "red"
     elif durable and durable != current:
         rows.append(Text(f"TRIAL — reboot→{dur}", style="bold bright_yellow"))
         border = "yellow"

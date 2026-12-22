@@ -18,7 +18,11 @@ from typing import Any
 import pytest
 
 CONSOLE = (
-    Path(__file__).resolve().parents[1] / "mkosi.extra" / "usr" / "local" / "bin"
+    Path(__file__).resolve().parents[1]
+    / "mkosi.extra"
+    / "usr"
+    / "local"
+    / "bin"
     / "spatium-console"
 )
 
@@ -33,8 +37,11 @@ def _defined(names: set[str], **namespace: Any) -> dict[str, Any]:
             if any(isinstance(t, ast.Name) and t.id in names for t in targets):
                 body.append(node)
     code = compile(
-        ast.Module(body=body, type_ignores=[]), str(CONSOLE), "exec",
-        flags=__future__.annotations.compiler_flag, dont_inherit=True,
+        ast.Module(body=body, type_ignores=[]),
+        str(CONSOLE),
+        "exec",
+        flags=__future__.annotations.compiler_flag,
+        dont_inherit=True,
     )
     exec(code, namespace)  # noqa: S102 - the shipped script's own code
     return namespace
@@ -65,7 +72,9 @@ def _switch(rc: int, *, slots=("slot_a", "slot_a"), b: str | None = "1.1.0"):
         err = "ERROR: the last image write to slot_b did not complete\n" if rc else ""
         return subprocess.CompletedProcess(cmd, rc, "", err)
 
-    fake = type("S", (), {"run": staticmethod(run), "TimeoutExpired": subprocess.TimeoutExpired})
+    fake = type(
+        "S", (), {"run": staticmethod(run), "TimeoutExpired": subprocess.TimeoutExpired}
+    )
     ns = _defined(
         {"do_slot_rollback", "_run_recovery_cmd"},
         subprocess=fake,
@@ -81,7 +90,9 @@ def _switch(rc: int, *, slots=("slot_a", "slot_a"), b: str | None = "1.1.0"):
 
 def test_a_refused_change_is_not_announced_and_its_reason_is() -> None:
     flashed, _ran = _switch(3)
-    assert flashed == ["Slot change failed: the last image write to slot_b did not complete"]
+    assert flashed == [
+        "Slot change failed: the last image write to slot_b did not complete"
+    ]
 
 
 def test_an_accepted_change_asks_for_the_reboot() -> None:
@@ -119,7 +130,9 @@ class _Text:
 @pytest.mark.parametrize("pending", [False, True])
 def test_every_key_fits_80_columns(role: str, pending: bool) -> None:
     ns = _defined(
-        {"render_footer", "_SHORT_KEY_LABELS"}, Text=_Text, reboot_pending=lambda: pending
+        {"render_footer", "_SHORT_KEY_LABELS"},
+        Text=_Text,
+        reboot_pending=lambda: pending,
     )
     line = ns["render_footer"]("", role, 80).plain
     assert len(line) <= 80, line
@@ -141,7 +154,14 @@ def test_a_message_takes_the_line_on_a_narrow_console() -> None:
 def test_the_health_screen_says_an_approval_is_pending(tmp_path: Path) -> None:
     record = tmp_path / "failure.json"
     record.write_text(
-        json.dumps({"action": "set-default", "slot": "slot_b", "at": "T", "reason": "read-only"})
+        json.dumps(
+            {
+                "action": "set-default",
+                "slot": "slot_b",
+                "at": "T",
+                "reason": "read-only",
+            }
+        )
     )
     ns = _defined(
         {"slot_switch_failure", "slot_switch_failure_text", "commit_failed"},
@@ -171,7 +191,11 @@ def test_a_cancel_that_stopped_nothing_is_not_announced(tmp_path: Path) -> None:
     ns = _defined(
         {"do_cancel_reboot"},
         subprocess=type("S", (), {"run": staticmethod(run)}),
-        time=type("T", (), {"sleep": staticmethod(lambda _s: None), "time": staticmethod(lambda: 0.0)}),
+        time=type(
+            "T",
+            (),
+            {"sleep": staticmethod(lambda _s: None), "time": staticmethod(lambda: 0.0)},
+        ),
         reboot_pending=lambda: True,
         power_action_in_progress=lambda: None,
         confirm_modal=lambda *_a: True,
@@ -195,6 +219,33 @@ def test_a_cancel_that_stopped_nothing_is_not_announced(tmp_path: Path) -> None:
         ("rollback", "", False),
     ],
 )
-def test_only_a_failed_commit_of_the_running_slot_reads_as_one(action, slot, expected) -> None:
+def test_only_a_failed_commit_of_the_running_slot_reads_as_one(
+    action, slot, expected
+) -> None:
     ns = _defined({"commit_failed"})
     assert ns["commit_failed"]({"action": action, "slot": slot}, "slot_b") is expected
+
+
+def test_a_failed_commit_shows_over_the_finished_upgrade_on_the_slot_box() -> None:
+    # A trial boot that came from an upgrade still carries its "done" state.
+    class Text(_Text):
+        def append_text(self, other: _Text) -> None:
+            self.plain += other.plain
+
+    ns = _defined(
+        {"render_kpi_slot", "commit_failed"},
+        Text=Text,
+        slot_info=lambda: ("slot_b", "slot_a"),
+        _slot_letter=lambda s: s[-1].upper(),
+        active_slot_upgrade=lambda: None,
+        power_action_in_progress=lambda: None,
+        reboot_pending=lambda: False,
+        upgrade_status=lambda: ("Upgrade ready · reboot to activate", "bold green"),
+        slot_switch_failure=lambda: {"action": "set-default", "slot": "slot_b"},
+        _kpi_box=lambda _title, rows, border: ([r.plain for r in rows], border),
+    )
+    state = _State("1.1.0")
+    state.role, state.slot_next_entry = "appliance", None
+    rows, border = ns["render_kpi_slot"](state)
+    assert rows[-1] == "TRIAL — commit failed · F7"
+    assert border == "red"
