@@ -61,6 +61,7 @@ const { AddAddressModal, AddressSetsSubnetPanel, EditAddressModal } =
 const { DHCPSubnetPanel } = await import("@/pages/dhcp/DHCPSubnetPanel");
 const { CreateScopeModal } = await import("@/pages/dhcp/CreateScopeModal");
 const { HoldsPanel } = await import("./HoldsPanel");
+const { BulkAllocateModal } = await import("./BulkAllocateModal");
 const { IPDetailModal } = await import("./IPDetailModal");
 
 afterEach(() => {
@@ -212,5 +213,18 @@ describe("a refused read is not reported as not set (#5977)", () => {
     await open(<AddAddressModal subnetId="sn-1" onClose={() => {}} />);
     await screen.findByText(/permission to see this subnet's DNS settings/);
     expect(screen.queryByText(/Requires a DNS zone/)).toBeNull();
+  });
+
+  it("Bulk allocate does not claim the subnet has no DNS zone", async () => {
+    signedIn(false);
+    (answers.ipamApi ??= {}).getEffectiveSubnetDns = refused;
+    await open(
+      <BulkAllocateModal
+        subnet={{ id: "sn-1", network: "10.0.0.0/24" } as never}
+        onClose={() => {}}
+      />,
+    );
+    await screen.findByText("This subnet's DNS zone could not be read.");
+    expect(screen.queryByText(/No DNS zones are pinned/)).toBeNull();
   });
 });
