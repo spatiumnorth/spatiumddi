@@ -16,7 +16,10 @@ export function BlocklistCoverageWarning({
   driver: string;
 }) {
   const { data } = useQuery({
-    queryKey: ["dns-blocklist-coverage", groupId, driver],
+    // Under "dns-blocklists", so every blocklist save clears it. Never fresh:
+    // someone else may have changed a list since the dialog last asked.
+    queryKey: ["dns-blocklists", "coverage", groupId, driver],
+    staleTime: 0,
     queryFn: () => dnsApi.blocklistCoverage(groupId, driver),
   });
   if (!data?.warning) return null;
