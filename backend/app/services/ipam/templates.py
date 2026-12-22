@@ -30,6 +30,7 @@ from typing import Any, cast
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.json_equality import json_equal
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
 from app.services.ipam.holds import hold_overlap_detail
 
@@ -101,7 +102,7 @@ def _differs(current: Any, new: Any) -> bool:
     ``{}``, ``[]`` and ``""`` are all "empty" and count as the same value."""
     if _is_empty(current) and _is_empty(new):
         return False
-    return bool(current != new)
+    return not json_equal(current, new)
 
 
 # Dict columns a forced stamp merges into rather than replaces: a key the
