@@ -423,6 +423,27 @@ AuditLog
   error_detail: str (nullable)
 ```
 
+**Where a change came from (#6076).** Every row written while the API
+serves a request carries that request's `source_ip` and `user_agent`:
+
+- `source_ip` is the client of the request. Behind a trusted reverse
+  proxy it is the proxy's `X-Real-IP`; over the api pod's TLS listener it
+  is the address the listener accepted the connection from. A header from
+  any other peer is ignored, and a value that is not an IP address is not
+  recorded.
+- A request made with an API token, by an agent or a supervisor, over the
+  MCP endpoint, or by clicking **Apply** in the Operator Copilot records
+  the address of whoever made that call.
+- An **approved change request** is executed by the approver's request, so
+  the rows of the change carry the approver's address. The requester's
+  address is on the earlier `change_request` row.
+- A change made by a worker or the scheduler (including a scheduled change
+  applied later, and the expiry of a change request) has neither: both
+  are `null`. So do rows written before this was recorded; they are not
+  backfilled.
+
+Both columns are part of the row's hash, set before it is computed.
+
 ### Audit Log UI
 
 Available at `/admin/audit`:
@@ -472,12 +493,9 @@ redacted the same way.
 generic webhook send these names as they are.
 
 `source_ip` is the address the audit row holds: the client of the
-request, which behind a trusted reverse proxy is the proxy's
-`X-Real-IP`. It is `null` when the row has none. Not every row records
-an address: sign-in and account security events, refused requests and
-appliance registration do, while most ordinary create / update / delete
-rows do not, and neither does a change made by a worker or the
-scheduler. **Test** sends your own address.
+request (see *Where a change came from* above). It is `null` when the
+row has none: a change made by a worker or the scheduler, or a row
+written before addresses were recorded. **Test** sends your own address.
 
 | Output | Where the source address goes |
 |---|---|
@@ -719,7 +737,11 @@ delivers. Failures retry with exponential backoff
 operator review.
 
 **Wire format.**
-- Body: full audit-row JSON snapshot.
+- Body: full audit-row JSON snapshot: `event_id`, `event_type`,
+  `occurred_at`, `actor` (`user_id`, `display_name`, `auth_source`),
+  `resource` (`type`, `id`, `display`), `action`, `result`, `source_ip`
+  (the address the request came from, `null` when the row has none),
+  `old_value`, `new_value` and `changed_fields`.
 - Headers: `Content-Type: application/json`,
   `User-Agent: SpatiumDDI/<ver>`,
   `X-SpatiumDDI-Event: <event_type>`,

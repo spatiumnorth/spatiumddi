@@ -24,7 +24,11 @@ from app.core.body_limit import RequestBodyLimitMiddleware
 from app.core.denial_audit import audit_unrecorded_denial
 from app.core.maintenance_mode import MaintenanceModeMiddleware
 from app.core.openapi_compat import collapse_nullable_unions
-from app.core.request_meta import LoggingTrustedHostMiddleware, TrustedProxyMiddleware
+from app.core.request_meta import (
+    LoggingTrustedHostMiddleware,
+    RequestOriginMiddleware,
+    TrustedProxyMiddleware,
+)
 from app.core.route_state import build_route_state
 from app.log import configure_logging
 from app.metrics import PrometheusMiddleware, metrics_endpoint
@@ -1227,7 +1231,8 @@ def create_app() -> FastAPI:
 
     # Middleware (outermost first). Note Starlette wraps in REVERSE add
     # order: the LAST-added middleware runs outermost. So the request
-    # flows in as RequestBodyLimit → TrustedProxy → TrustedHost → CORS →
+    # flows in as RequestBodyLimit → TrustedProxy → RequestOrigin →
+    # TrustedHost → CORS →
     # Prometheus → Maintenance → RequestContext, and the response unwinds
     # the other way.
     app.add_middleware(RequestContextMiddleware)
@@ -1294,6 +1299,11 @@ def create_app() -> FastAPI:
         LoggingTrustedHostMiddleware,
         allowed_hosts=settings.trusted_hosts_list,
     )
+
+    # #6076 — remember the caller's address and user agent for the audit rows
+    # the request writes. Added before TrustedProxy so it runs just inside it
+    # and reads the resolved address.
+    app.add_middleware(RequestOriginMiddleware)
 
     # #1221 — resolve the client address and scheme from X-Real-IP /
     # X-Forwarded-Proto ONLY when the TCP peer is a trusted proxy. Added after

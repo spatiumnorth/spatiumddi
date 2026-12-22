@@ -129,7 +129,7 @@ def _serialize(row: AuditLog) -> dict[str, Any]:
         "auth_source": row.auth_source,
         # The address the request came from, as the row holds it (#6069).
         # ``None`` when the row records none: worker and beat changes, and
-        # the many handlers that do not set it.
+        # rows written before #6076.
         "source_ip": str(row.source_ip) if row.source_ip else None,
         "changed_fields": row.changed_fields or [],
         "old_value": row.old_value,
