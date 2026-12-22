@@ -1065,6 +1065,18 @@ def _normalize_mac(raw: str | None) -> str | None:
     return cleaned
 
 
+def _host_records_named(zone_id: uuid.UUID, names: list[str]) -> tuple[Any, ...]:
+    """WHERE terms for the IPAM-written A / AAAA records (not aliases) at any of
+    the lower-cased ``names`` in a zone; served by ``ix_dns_record_zone_lower_name``."""
+    return (
+        DNSRecord.zone_id == zone_id,
+        func.lower(DNSRecord.name).in_(names),
+        DNSRecord.record_type.in_(["A", "AAAA"]),
+        DNSRecord.auto_generated.is_(True),
+        DNSRecord.ip_alias.is_(False),
+    )
+
+
 async def _check_ip_collisions(
     db: AsyncSession,
     *,
@@ -1080,7 +1092,10 @@ async def _check_ip_collisions(
     """Return FQDN + MAC + PTR collision warnings for a pending IP assignment.
 
     - FQDN check runs only when both ``hostname`` and ``forward_zone_id``
-      resolve — nothing to collide on otherwise.
+      resolve — nothing to collide on otherwise. A name is taken by the address
+      that carries it in IPAM, and by one whose host record still has it in
+      DNS (#6143): a CNAME can hold an address's new name, which leaves its
+      records on the old one.
     - MAC check runs only when a well-formed MAC is supplied; Postgres's
       MACADDR comparison normalizes canonical forms automatically, but we
       still prefilter malformed input so the query doesn't error out.
@@ -1119,11 +1134,42 @@ async def _check_ip_collisions(
         )
         if exclude_ip_id is not None:
             q = q.where(IPAddress.id != exclude_ip_id)
+        named: set[uuid.UUID] = set()
         for ip, zone_name, subnet_network in (await db.execute(q)).all():
+            named.add(ip.id)
             warnings.append(
                 {
                     "kind": "fqdn_collision",
                     "fqdn": f"{ip.hostname}.{zone_name.rstrip('.')}",
+                    "existing_ip": str(ip.address),
+                    "existing_subnet": str(subnet_network),
+                    "existing_ip_id": str(ip.id),
+                }
+            )
+
+        # #6143 — the records, not ``IPAddress.fqdn``: a cleared or orphaned
+        # row keeps its ``fqdn`` with nothing served, and an additional zone's
+        # record is not in it.
+        answering = select(DNSRecord.ip_address_id).where(
+            *_host_records_named(forward_zone_id, [host_lower]),
+            DNSRecord.ip_address_id.is_not(None),
+        )
+        q2 = (
+            select(IPAddress, DNSZone.name, Subnet.network)
+            .select_from(IPAddress)
+            .join(Subnet, Subnet.id == IPAddress.subnet_id)
+            .join(DNSZone, DNSZone.id == forward_zone_id)
+            .where(IPAddress.id.in_(answering))
+        )
+        if exclude_ip_id is not None:
+            q2 = q2.where(IPAddress.id != exclude_ip_id)
+        for ip, zone_name, subnet_network in (await db.execute(q2)).all():
+            if ip.id in named:
+                continue
+            warnings.append(
+                {
+                    "kind": "fqdn_collision",
+                    "fqdn": f"{host_lower}.{zone_name.rstrip('.')}",
                     "existing_ip": str(ip.address),
                     "existing_subnet": str(subnet_network),
                     "existing_ip_id": str(ip.id),
@@ -13273,6 +13319,16 @@ async def _build_bulk_allocate_candidates(
             )
         )
         taken_hosts = {h.lower() for (h,) in rows.all() if h}
+        # #6143 — nor is one another address's record still answers free.
+        answering: dict[str, set[str]] = {}
+        for rec_name, rec_address in (
+            await db.execute(
+                select(DNSRecord.name, IPAddress.address)
+                .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
+                .where(*_host_records_named(effective_zone, list(host_set)))
+            )
+        ).all():
+            answering.setdefault(rec_name.lower(), set()).add(str(rec_address))
         # #6090 — and a name a CNAME holds takes no host record at all.
         if zone is not None and ipam_authors_zone(zone):
             from app.services.dns.sync_check import cname_names_in_zone  # noqa: PLC0415
@@ -13281,7 +13337,7 @@ async def _build_bulk_allocate_candidates(
         for h_lower, idx in name_pairs:
             if zone_domain:
                 items[idx].fqdn = f"{items[idx].hostname}.{zone_domain}"
-            if h_lower in taken_hosts:
+            if h_lower in taken_hosts or answering.get(h_lower, set()) - {items[idx].address}:
                 items[idx].fqdn_collision = True
         seen_in_batch: set[str] = set()
         for h_lower, idx in name_pairs:

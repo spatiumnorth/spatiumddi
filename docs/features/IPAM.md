@@ -1840,6 +1840,10 @@ address with nothing published yet publishes nothing, neither A / AAAA nor PTR.
 A lease whose client asks for a CNAME's name keeps the name the address is
 already published under.
 
+The old name stays taken while DNS still has it: creating, Next available,
+renaming or bulk allocating another address at it answers the same name
+collision as before (`force` still goes past it).
+
 The address's own CNAME alias is treated the same way. Delete the alias and the
 next sync publishes the new name. A CNAME alias you pointed somewhere else is
 treated like anyone else's CNAME.
