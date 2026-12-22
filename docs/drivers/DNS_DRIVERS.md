@@ -373,7 +373,9 @@ builders (`app.services.dns.pool_geo`), so the driver itself needs no
 special-casing. A catch-all `spatium-geo-default` view (`match-clients
 { any; }`) renders last so non-matching clients get the default member
 set. v1 steers on **resolver source IP**; ECS (RFC 7871) is a
-documented future improvement. See DNS.md §17.
+documented future improvement. A geo view and the catch-all have no RPZ
+zone of their own: the driver gives them the group's (`view_name` null,
+#6081). See DNS.md §17.
 
 ### Serial Number Management
 

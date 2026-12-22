@@ -273,8 +273,9 @@ async def _rpz_loads(
     view_names: list[str],
 ) -> list[RpzLoad]:
     """What RPZ zones named loads, and in which views, mirroring the bundle:
-    a view whose own lists carry entries loads its own zone (group lists
-    folded in); every other view loads the group zone (#1706)."""
+    an operator view whose lists carry entries loads its own zone (group lists
+    folded in); every other view, geo views and their catch-all included,
+    loads the group zone (#1706, #6081)."""
     from app.services.dns_blocklist import (  # noqa: PLC0415
         effective_lists_for_group,
         effective_lists_for_view,
@@ -291,7 +292,7 @@ async def _rpz_loads(
             n = await _rpz_entry_count(db, lists, await exception_domains(db, lists), memo)
             loads.append(RpzLoad(f"spatium-blocklist-{v.name}.rpz.", (v.name,), n))
             own.add(v.name)
-    if operator_views and len(own) == len(operator_views):
+    if view_names and len(own) == len(view_names):
         return loads
     lists = await effective_lists_for_group(db, group_id) or []
     if lists and await has_entries(db, lists):
