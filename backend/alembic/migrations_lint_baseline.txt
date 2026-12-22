@@ -637,6 +637,9 @@ backend/alembic/versions/d5b2f8a3c6e1_dhcp_discover_rate.py:drop_table:62
 backend/alembic/versions/d5b8a3f12e64_dhcp_pxe_profiles.py:drop_column:136
 backend/alembic/versions/d5b8a3f12e64_dhcp_pxe_profiles.py:drop_table:140
 backend/alembic/versions/d5b8a3f12e64_dhcp_pxe_profiles.py:drop_table:141
+backend/alembic/versions/d5b9c2e7a416_dns_view_rebinding_protection.py:drop_column:43
+backend/alembic/versions/d5b9c2e7a416_dns_view_rebinding_protection.py:drop_column:44
+backend/alembic/versions/d5b9c2e7a416_dns_view_rebinding_protection.py:drop_column:45
 backend/alembic/versions/d5e9b2c14a07_time_bound_grant.py:drop_table:71
 backend/alembic/versions/d5f1a37c20e9_appliance_node_ip.py:drop_column:35
 backend/alembic/versions/d6a39e84c512_ai_provider_system_prompt_override.py:drop_column:27
@@ -991,3 +994,4 @@ backend/alembic/versions/fe6715916c27_add_dhcp_default_options_to_platform_.py:d
 backend/alembic/versions/fe6715916c27_add_dhcp_default_options_to_platform_.py:drop_column:54
 backend/alembic/versions/ff32b91acad8_zone_soa_timers_served_defaults.py:drop_column:163
 backend/alembic/versions/ff32b91acad8_zone_soa_timers_served_defaults.py:drop_column:164
+backend/alembic/versions/a6d2e8f1b573_dns_zone_transfer_event.py:drop_table:62
