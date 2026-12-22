@@ -20,7 +20,8 @@ Wired in as of #618:
 * trash permanent-delete (``api.v1.admin.trash.permanent_delete_from_trash``)
 * the nightly purge sweep (``tasks.trash_purge``)
 * DHCP server-group delete (``ai.operations_risky._apply_delete_group``)
-* DHCP-import ``overwrite`` (``services.dhcp_import.commit``)
+* DHCP-import ``overwrite`` (``services.dhcp_import.commit``), which keeps
+  what Delete Scope keeps (``plan_scope_overwrite``, #6000)
 
 ``services.dhcp.pull_leases._upsert_scope`` — the Windows scope reconciler —
 used to be the one path that destroyed reservations without coming through
@@ -40,7 +41,7 @@ import ipaddress
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from fastapi import HTTPException
@@ -76,11 +77,13 @@ __all__ = [
     "candidate_scopes_for_ipam_row",
     "detach_ipam_for_static",
     "lock_static_rows",
+    "plan_scope_overwrite",
     "publish_handover_ddns",
     "remirror_available_rows_with_live_leases",
     "remirror_scope_statics",
     "remove_ipam_for_scope_statics",
     "remove_ipam_for_static",
+    "settle_overwrite_rows",
     "sweep_orphaned_static_mirrors",
     "sync_static_for_ipam_row",
     "upsert_ipam_for_static",
@@ -958,30 +961,45 @@ async def remove_ipam_for_static(
 async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:
     """Does anything hang off this address that a delete-and-recreate would lose?
 
-    An E911 ``ip`` binding (#4286), a DNS alias (``ip_alias`` records are deleted
-    outright with the row) or an OT descriptor (``ON DELETE CASCADE``) (#4870), a
-    BACnet/IP device or multicast membership (``CASCADE``) or a DICOM AE (``SET NULL``,
-    which unlinks it) (#5129).
+    An E911 ``ip`` binding (#4286), or a record of ``_row_has_dependants``. The
+    one rule for a scope going to the Trash and for an import overwriting it
+    (#6000).
     """
+    return bool(await bound_ip_ids(db, [ip_id])) or await _row_has_dependants(db, ip_id)
+
+
+async def _row_has_dependants(db: AsyncSession, ip_id: uuid.UUID) -> bool:
+    """Whether ``ip_id`` is one of ``_rows_with_dependants``."""
+    return bool(await _rows_with_dependants(db, [ip_id]))
+
+
+async def _rows_with_dependants(db: AsyncSession, ip_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """The addresses among ``ip_ids`` that carry a DNS alias (``ip_alias`` records
+    are deleted outright with the row) or an OT descriptor (``ON DELETE CASCADE``)
+    (#4870), a BACnet/IP device or multicast membership (``CASCADE``) or a DICOM AE
+    (``SET NULL``, which unlinks it) (#5129). One query per kind, not per address:
+    an import preview asks this of every reservation of a scope (#6000)."""
     from app.models.bacnet import BACnetDevice  # noqa: PLC0415
     from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
     from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
 
-    if await bound_ip_ids(db, [ip_id]):
-        return True
     alias = await db.execute(
-        select(DNSRecord.id)
-        .where(DNSRecord.ip_address_id == ip_id, DNSRecord.ip_alias.is_(True))
-        .limit(1)
+        select(DNSRecord.ip_address_id).where(
+            DNSRecord.ip_address_id.in_(ip_ids), DNSRecord.ip_alias.is_(True)
+        )
     )
-    if alias.first() is not None:
-        return True
-    for child in (OTDevice, BACnetDevice, MulticastMembership, DICOMApplicationEntity):
-        hit = await db.execute(select(child.id).where(child.ip_address_id == ip_id).limit(1))
-        if hit.first() is not None:
-            return True
-    return False
+    found = set(alias.scalars().all())
+    for child in (
+        OTDevice,
+        BACnetDevice,
+        MulticastMembership,
+        DICOMApplicationEntity,
+    ):
+        hit = await db.execute(select(child.ip_address_id).where(child.ip_address_id.in_(ip_ids)))
+        found.update(hit.scalars().all())
+    found.discard(None)  # the columns are nullable; an IN match never is
+    return cast("set[uuid.UUID]", found)
 
 
 async def _delete_mirror_row(
@@ -1216,6 +1234,140 @@ async def remove_ipam_for_scope_statics(
     if touched_subnets is None:
         await recount_subnets_and_blocks(db, touched)
     return removed
+
+
+# ── Import overwrite (#6000) ──────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class OverwriteRow:
+    """What an import's Overwrite of a scope does with one mirror row.
+
+    ``fate``: ``remove`` (nothing hangs off it, so it is deleted), ``reserve``
+    (kept, and the file's reservation for the same address takes it),
+    ``hand_over`` (kept, and another scope's live reservation for the same
+    address takes it), ``keep`` (kept, as an allocated address with no
+    reservation) or ``free`` (only an E911 binding names it and nothing
+    reserves it any more: kept as a free address, binding deactivated, #3964).
+    """
+
+    row: IPAddress
+    fate: str
+    other: tuple[DHCPScope, DHCPStaticAssignment] | None = None
+
+
+async def plan_scope_overwrite(
+    db: AsyncSession, scope_id: uuid.UUID, reserved_ips: set[str]
+) -> list[OverwriteRow]:
+    """What overwriting scope ``scope_id`` with reservations on ``reserved_ips``
+    would do to each of its reservations' mirror rows. Read-only: the import's
+    preview shows it and its commit acts on it, each on the state it finds."""
+    sts = await db.execute(
+        select(DHCPStaticAssignment.id)
+        .where(DHCPStaticAssignment.scope_id == scope_id)
+        .execution_options(include_deleted=True)
+    )
+    ids = [str(i) for i in sts.scalars().all()]
+    if not ids:
+        return []
+    rows = (
+        (
+            await db.execute(
+                select(IPAddress)
+                .where(IPAddress.static_assignment_id.in_(ids))
+                .order_by(IPAddress.address)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    # Asked of all the rows at once: per row this took seconds on a large scope.
+    ip_ids = [row.id for row in rows]
+    dependants = await _rows_with_dependants(db, ip_ids)
+    kept = dependants | await bound_ip_ids(db, ip_ids)
+    others: dict[tuple[uuid.UUID, str], tuple[DHCPScope, DHCPStaticAssignment]] = {}
+    unreserved = [
+        str(r.address) for r in rows if r.id in kept and str(r.address) not in reserved_ips
+    ]
+    if unreserved:
+        res = await db.execute(
+            select(DHCPScope, DHCPStaticAssignment)
+            .join(DHCPStaticAssignment, DHCPStaticAssignment.scope_id == DHCPScope.id)
+            .where(
+                DHCPScope.id != scope_id,
+                DHCPScope.subnet_id.in_({r.subnet_id for r in rows}),
+                DHCPStaticAssignment.ip_address.in_(unreserved),
+            )
+            .order_by(DHCPStaticAssignment.id)
+        )
+        for scope, st in res.all():
+            others.setdefault((scope.subnet_id, str(st.ip_address)), (scope, st))
+    plan: list[OverwriteRow] = []
+    for row in rows:
+        address = str(row.address)
+        if row.id not in kept:
+            plan.append(OverwriteRow(row, "remove"))
+        elif address in reserved_ips:
+            plan.append(OverwriteRow(row, "reserve"))
+        elif (other := others.get((row.subnet_id, address))) is not None:
+            plan.append(OverwriteRow(row, "hand_over", other))
+        elif row.id in dependants:
+            plan.append(OverwriteRow(row, "keep"))
+        else:
+            plan.append(OverwriteRow(row, "free"))
+    return plan
+
+
+async def settle_overwrite_rows(
+    db: AsyncSession,
+    plan: list[OverwriteRow],
+    scope: DHCPScope,
+    statics: list[DHCPStaticAssignment],
+    *,
+    touched_subnets: set[uuid.UUID],
+    user: User | None = None,
+) -> tuple[list[str], list[str]]:
+    """Give every row ``plan`` kept a state that names no deleted reservation.
+
+    Call once the old scope is deleted (its not-kept rows already removed by
+    ``remove_ipam_for_scope_statics(keep_bound=True)``) and the new scope and its
+    ``statics`` are flushed. A row left pointing at a deleted reservation would
+    be taken by ``sweep_orphaned_static_mirrors`` within the hour. Returns the
+    addresses ``(kept, freed)``.
+    """
+    by_ip = {str(st.ip_address): st for st in statics}
+    kept: list[str] = []
+    freed: list[str] = []
+    audits: list[AuditLog] = []
+    for item in plan:
+        row = item.row
+        if item.fate == "remove":
+            continue
+        address = str(row.address)
+        st = by_ip.get(address) if row.subnet_id == scope.subnet_id else None
+        if item.fate == "reserve" and st is not None:
+            await upsert_ipam_for_static(db, scope, st, action="update", user=user)
+        elif item.fate == "hand_over" and item.other is not None:
+            await upsert_ipam_for_static(db, *item.other, action="update", user=user)
+        elif item.fate == "free":
+            touched_subnets.add(row.subnet_id)
+            # Frees the bound row and deactivates its binding (keep_row_if_bound).
+            await _delete_mirror_row(db, row, None, user=user, audits=audits)
+            freed.append(address)
+            continue
+        else:
+            before = _mirror_audit_view(row)
+            row.static_assignment_id = None
+            if row.status == "static_dhcp":
+                # Not ``available``: next-free would offer an address a DNS
+                # alias or a device record still names.
+                row.status = "allocated"
+            audits.append(
+                _audit_mirror(user, "update", row, old=before, new=_mirror_audit_view(row))
+            )
+        kept.append(address)
+    db.add_all(audits)
+    return kept, freed
 
 
 async def remirror_scope_statics(
