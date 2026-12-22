@@ -4113,6 +4113,16 @@ list when the group also has operator views: none is rendered for it. When part
 of an answer has to be looked up elsewhere (a CNAME or DNAME target outside the
 zones held here), the response is marked `partial`.
 
+A view with [rebinding protection](https://github.com/spatiumnorth/spatiumddi/issues/4728)
+answers `SERVFAIL` when an answer fetched from another server (recursion, a
+forwarder or forward zone, a stub zone, a delegation the server follows) holds
+a denied address. Upstream answers are not computed, so the simulator adds a
+**rebinding** step at each such point with the ranges that apply to the type
+asked. The allowed domains are matched against the name that owns the address
+record, not the name asked, so the step for an allowed name still says that an
+alias leading outside them is refused. Zones the server holds (secondaries
+included) and response-policy records are not filtered.
+
 A forward zone is REFUSED to a client that may neither recurse nor read the
 cache; one that may only read the cache gets a referral. A forward zone
 with no forwarder, and a secondary or stub zone with no primary, are not served
@@ -4133,7 +4143,9 @@ of the group on port 53, through `POST /api/v1/tools/dig`, so it needs the
 `tools.network` feature module and the `use_network_tools` permission, and only
 runs when pressed. The query leaves from the control plane's own address, not
 the simulated client's, and carries no TSIG key: a difference can mean only
-that the server treats the two addresses differently. TTLs are not compared.
+that the server treats the two addresses differently. TTLs are not compared. A
+`SERVFAIL` for a partly computed answer that rebinding protection filters is
+reported as not compared.
 
 ## 26. Delegation health (issue #4736)
 

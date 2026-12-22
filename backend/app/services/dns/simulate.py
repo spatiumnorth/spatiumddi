@@ -24,6 +24,9 @@ state and with no query sent anywhere:
 Every stage appends a :class:`Step` with a one-line reason, and a miss says
 where it fell through. Read-only: nothing here writes, probes or publishes.
 A client the group's ``blackhole`` list matches gets no response at all.
+A view's rebinding protection (#4728) turns an answer fetched from another
+server into SERVFAIL when it holds a denied address. Upstream answers are not
+computed here, so each place that hands a name upstream says so in a step.
 
 Limits, stated in ``notes`` when they bite: ``localnets`` cannot be evaluated
 (the server's interface networks are not known here), RFC 2308 negative-cache
@@ -60,6 +63,7 @@ from app.models.dns import (
     DNSView,
     DNSZone,
 )
+from app.services.dns import answer_filter
 from app.services.dns.agent_config import effective_recursion
 from app.services.dns.named_conf_validation import split_zone_forwarders
 from app.services.dns.pool_geo import (
@@ -93,7 +97,7 @@ SINKHOLE_V6 = "::"
 
 
 class Step(BaseModel):
-    stage: str  # view | allow_query | zone | rpz | answer
+    stage: str  # view | allow_query | zone | rpz | answer | rebinding
     outcome: str
     reason: str
 
@@ -136,6 +140,9 @@ class Simulation(BaseModel):
     #: ``answers`` is only the part computed from stored data; the server's
     #: answer also holds what it looks up elsewhere.
     partial: bool = False
+    #: The part looked up elsewhere passes the view's rebinding protection, so
+    #: the server may answer SERVFAIL instead.
+    answer_filtered: bool = False
 
 
 class SimulationError(ValueError):
@@ -603,6 +610,52 @@ def _answer_in_zone(
     )
 
 
+def _rebinding_step(view: dict[str, Any] | None, name: str, qtype: str) -> Step | None:
+    """What the view's rebinding protection (#4728) does to the answer the
+    server fetches for ``name``, or None when it cannot touch it.
+
+    BIND reads the address records of an upstream answer and exempts each by
+    the name that owns it, not by the name the client asked for: a CNAME from
+    an allowed name to one outside the list is still refused, and the other way
+    round is let through (measured on 9.20).
+    """
+    entry = answer_filter.bundle_entry(view) if view is not None else None
+    if view is None or entry is None or qtype not in ("A", "AAAA", "ANY"):
+        return None
+    versions = {"A": (4,), "AAAA": (6,)}.get(qtype, (4, 6))
+    ranges = [
+        r for r in entry["addresses"] if ipaddress.ip_network(r, strict=False).version in versions
+    ]
+    if not ranges:
+        return None
+    refused = (
+        f"an answer from another server that holds an address in {', '.join(ranges)} "
+        "is refused: SERVFAIL"
+    )
+    allowed = next(
+        (d for d in entry["except_from"] if name == d.lower() or name.endswith("." + d.lower())),
+        None,
+    )
+    if allowed is not None:
+        return Step(
+            stage="rebinding",
+            outcome="exempt",
+            reason=f"view {view['name']} allows private addresses for names under {allowed}. "
+            f"If {name} is an alias for a name outside the view's allowed domains, {refused}",
+        )
+    alias = (
+        f". If {name} is an alias, the allowed domains are matched against the alias's target"
+        if entry["except_from"]
+        else ""
+    )
+    return Step(
+        stage="rebinding",
+        outcome="filtered",
+        reason=f"view {view['name']} has rebinding protection and {name} is not under an "
+        f"allowed domain: {refused}{alias}",
+    )
+
+
 def _not_served(zone: DNSZone) -> str | None:
     """Why the BIND9 agent renders no ``zone`` statement for ``zone``, or None
     when it does: a forward zone with no forwarder it can use, a secondary or
@@ -756,7 +809,13 @@ async def simulate_query(
             view_trace=trace,
             notes=ctx.notes,
             partial=partial,
+            answer_filtered=any(s.stage == "rebinding" for s in steps),
         )
+
+    def upstream(name: str) -> None:
+        """Record that the answer for ``name`` comes from another server."""
+        if step := _rebinding_step(chosen, name, qtype):
+            steps.append(step)
 
     # 0. blackhole: BIND drops a matching client before any other ACL is read.
     blackhole = [str(x) for x in (opts.blackhole or [])] if opts is not None else []
@@ -1145,6 +1204,9 @@ async def simulate_query(
                 f"The answer for the CNAME target {target} is not computed ({why}); "
                 "the server looks it up and the answer also holds that data."
             )
+            # A secondary's data was transferred to the server: not filtered.
+            if rec_ok and (nz is None or nz.zone_type not in ("secondary", "slave")):
+                upstream(target)
             return end("NOERROR", why, True)
         return end("SERVFAIL", f"CNAME chain longer than {_MAX_CNAME_HOPS} hops")
 
@@ -1234,6 +1296,7 @@ async def simulate_query(
             )
         )
         ctx.note("The answer depends on the live internet / upstream; nothing is computed for it.")
+        upstream(q)
         return done(view=view_name, disposition="recursion", rcode="NOERROR", rpz=rpz_rule)
 
     if zone.zone_type in _HELD_ELSEWHERE:
@@ -1247,6 +1310,8 @@ async def simulate_query(
             )
         )
         ctx.note("Use a live query to see what the server holds for this zone.")
+        if zone.zone_type == "stub" and rec_ok:
+            upstream(q)
         return done(
             view=view_name, disposition="unknown", rcode=UNKNOWN, zone=zone.name, rpz=rpz_rule
         )
@@ -1292,6 +1357,7 @@ async def simulate_query(
                 reason=f"{zone.name} is a forward zone: queries go to {', '.join(fwd) or 'its forwarders'}",
             )
         )
+        upstream(q)
         return done(
             view=view_name, disposition="forward", rcode="NOERROR", zone=zone.name, rpz=rpz_rule
         )
@@ -1310,6 +1376,7 @@ async def simulate_query(
             )
         )
         ctx.note("The answer depends on the delegated child servers; nothing is computed for it.")
+        upstream(q)
         return done(
             view=view_name,
             disposition="recursion",

@@ -97,6 +97,20 @@ describe("compareLive (#4726)", () => {
     ).toBe("differs");
   });
 
+  it("does not call a filtered chain different for a SERVFAIL", () => {
+    const servfail = parseDig(
+      ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1\n",
+    );
+    const chain = {
+      partial: true,
+      answers: ["portal.example. 5 IN CNAME www.corp.test."],
+    };
+    expect(
+      compareLive(sim({ ...chain, answer_filtered: true }), servfail).verdict,
+    ).toBe("not-compared");
+    expect(compareLive(sim(chain), servfail).verdict).toBe("differs");
+  });
+
   it("reports SERVFAIL as a difference and a timeout as no response", () => {
     expect(
       compareLive(

@@ -7235,6 +7235,8 @@ export interface DNSSimulation {
   notes: string[];
   /** ``answers`` holds only the part computed from stored data. */
   partial: boolean;
+  /** The part looked up elsewhere passes the view's rebinding protection. */
+  answer_filtered: boolean;
 }
 
 /** One DNSSEC key's public state (issue #49). No private material. */

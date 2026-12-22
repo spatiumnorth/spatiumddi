@@ -1093,3 +1093,112 @@ async def test_chain_policy_and_referral_for_a_client_without_cache(
     assert (await ask("own.a.test")).rcode == "NXDOMAIN"
     # the referral behind a CNAME is not part of the answer section
     assert (await ask("del.a.test")).answers == ["del.a.test. 3600 IN CNAME h.sub.a.test."]
+
+
+# ── rebinding protection (#4728) ─────────────────────────────────────────────
+
+
+def _rebinding(r) -> list[tuple[str, str]]:
+    return [(s.outcome, s.reason) for s in r.steps if s.stage == "rebinding"]
+
+
+@pytest.mark.asyncio
+async def test_upstream_answers_pass_the_views_rebinding_protection(
+    db_session: AsyncSession,
+) -> None:
+    g = await _group(db_session)
+    await _view(
+        db_session,
+        g,
+        "own",
+        ["10.1.0.0/16"],
+        0,
+        deny_answer_private=True,
+        deny_answer_ranges=["10.0.0.0/8", "fc00::/7"],
+        deny_answer_except_from=["vpn.test"],
+    )
+    await _view(db_session, g, "preset", ["10.2.0.0/16"], 1, deny_answer_private=True)
+    await _view(db_session, g, "off", ["any"], 2)
+
+    async def ask(client: str, name: str, qtype: str = "A"):
+        return await simulate_query(
+            db_session, group_id=g.id, client_ip=client, qname=name, qtype=qtype
+        )
+
+    r = await ask("10.1.0.1", "www.example.org")
+    assert r.disposition == "recursion" and r.answer_filtered
+    [(outcome, reason)] = _rebinding(r)
+    assert outcome == "filtered" and "10.0.0.0/8" in reason and "SERVFAIL" in reason
+    assert "192.168.0.0/16" not in reason and "fc00::/7" not in reason
+    assert "fc00::/7" in _rebinding(await ask("10.1.0.1", "www.example.org", "AAAA"))[0][1]
+    assert "192.168.0.0/16" in _rebinding(await ask("10.2.0.1", "www.example.org"))[0][1]
+
+    r = await ask("10.1.0.1", "a.vpn.test")
+    assert _rebinding(r)[0][0] == "exempt" and "alias" in _rebinding(r)[0][1]
+    assert _rebinding(await ask("10.2.0.1", "a.vpn.test"))[0][0] == "filtered"
+    # Not an address answer, and a view without the setting: nothing to say.
+    for r in (await ask("10.1.0.1", "www.example.org", "TXT"), await ask("10.3.0.1", "x.org")):
+        assert not _rebinding(r) and not r.answer_filtered
+
+
+@pytest.mark.asyncio
+async def test_rebinding_follows_the_chain_and_spares_held_zones(
+    db_session: AsyncSession,
+) -> None:
+    g = await _group(db_session)
+    v = await _view(
+        db_session,
+        g,
+        "int",
+        ["any"],
+        0,
+        deny_answer_private=True,
+        deny_answer_except_from=["vpn.test"],
+    )
+    await _zone(
+        db_session,
+        g,
+        "corp.test.",
+        v,
+        [
+            ("own", "A", "10.9.9.9"),
+            ("near", "CNAME", "own.corp.test."),
+            ("out", "CNAME", "host.example.org."),
+            ("partner", "CNAME", "host.vpn.test."),
+            ("fwd", "CNAME", "host.up.test."),
+            ("kept", "CNAME", "host.sec.test."),
+            ("sub", "NS", "ns.example.org."),
+        ],
+    )
+    await _zone(db_session, g, "up.test.", v, zone_type="forward", forwarders=["192.0.2.53"])
+    await _zone(db_session, g, "sec.test.", v, zone_type="secondary", masters=["192.0.2.53"])
+    bl = await _blocklist(db_session, "safe", [], views=[v])
+    db_session.add(
+        DNSBlockListEntry(
+            list_id=bl.id,
+            domain="search.test",
+            is_wildcard=False,
+            entry_type="redirect",
+            target="safe.example.org",
+        )
+    )
+    await db_session.flush()
+
+    async def ask(name: str):
+        return await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname=name)
+
+    for name, outcome in (
+        ("out.corp.test", "filtered"),
+        ("partner.corp.test", "exempt"),
+        ("fwd.corp.test", "filtered"),
+        ("fwd.up.test", "filtered"),
+        ("search.test", "filtered"),
+        ("h.sub.corp.test", "filtered"),
+    ):
+        r = await ask(name)
+        assert [o for o, _ in _rebinding(r)] == [outcome], name
+        assert r.answer_filtered, name
+    # What the server holds itself is never filtered, private address or not.
+    for name in ("own.corp.test", "near.corp.test", "kept.corp.test", "host.sec.test"):
+        r = await ask(name)
+        assert not _rebinding(r) and not r.answer_filtered, name

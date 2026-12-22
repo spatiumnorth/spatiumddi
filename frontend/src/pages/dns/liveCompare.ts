@@ -96,6 +96,11 @@ export function compareLive(
   // The server looks part of the answer up (a CNAME target outside the zones
   // held here), so it may hold more records and end in another response code.
   if (sim.partial) {
+    // Rebinding protection refuses the whole answer, computed records included.
+    if (sim.answer_filtered && live.status === "SERVFAIL")
+      return skip(
+        "The server answered SERVFAIL, as the view's rebinding protection does when the looked-up part holds a denied address. Other failures look the same.",
+      );
     if (computed.every((r) => live.answers.includes(r)))
       return skip(
         "The records computed here are in the answer; the rest is not computed.",

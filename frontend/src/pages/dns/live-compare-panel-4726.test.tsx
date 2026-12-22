@@ -31,6 +31,7 @@ const SIM = {
   rcode: "NOERROR",
   answers: ["www.corp.test. 60 IN A 192.0.2.1"],
   partial: false,
+  answer_filtered: false,
 } as unknown as DNSSimulation;
 
 function show() {
