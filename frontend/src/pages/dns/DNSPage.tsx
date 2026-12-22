@@ -9490,6 +9490,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     data: opts,
     isFetching,
     isError: optsError,
+    error: optsErrorValue,
   } = useQuery({
     queryKey: ["dns-options", groupId],
     queryFn: () => dnsApi.getOptions(groupId),
@@ -10014,7 +10015,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     if (optsError && !isFetching)
       return (
         <p className="text-sm text-destructive">
-          Could not load the group's options.
+          <ListReadError error={optsErrorValue} what="the group's options" />
         </p>
       );
     return <p className="text-sm text-muted-foreground">Loading…</p>;

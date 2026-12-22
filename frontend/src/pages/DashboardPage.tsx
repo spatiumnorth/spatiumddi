@@ -1270,7 +1270,7 @@ export function DomainsSummaryCard() {
  * subnet list so it works on any dashboard tab that renders it.
  */
 function SubnetDecomCard() {
-  const { data, isLoading, isError } = useQuery<Subnet[]>({
+  const { data, isLoading, isError, error } = useQuery<Subnet[]>({
     queryKey: ["subnets"],
     queryFn: () => ipamApi.listSubnets(),
     staleTime: 30_000,
@@ -1292,8 +1292,8 @@ function SubnetDecomCard() {
     }
     if (isError) {
       return (
-        <p className="mt-3 text-xs text-red-600 dark:text-red-400">
-          Failed to load subnet data.
+        <p className="mt-3 text-xs">
+          <ListReadError error={error} what="subnet data" />
         </p>
       );
     }
