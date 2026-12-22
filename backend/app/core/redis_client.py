@@ -93,9 +93,7 @@ def _quiet_master_errors() -> None:
             raise MasterNotFoundError(_short_master_message(service_name, exc)) from None
 
     @functools.wraps(async_discover)
-    async def discover_master_async(
-        self: Any, service_name: str, *args: Any, **kwargs: Any
-    ) -> Any:
+    async def discover_master_async(self: Any, service_name: str, *args: Any, **kwargs: Any) -> Any:
         try:
             return await async_discover(self, service_name, *args, **kwargs)
         except AsyncMasterNotFoundError as exc:
