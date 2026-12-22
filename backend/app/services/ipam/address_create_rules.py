@@ -12,11 +12,13 @@ import uuid
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import ColumnElement, func, or_, select
+from sqlalchemy import ColumnElement, Select, func, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.ipam import IPAddress, Subnet
+from app.services.dhcp.normalize import norm_duid, norm_mac
 from app.services.ipam.subnet_boundary import boundary_addresses
 
 
@@ -101,12 +103,67 @@ def assert_not_boundary_address(subnet: Subnet, address: str) -> None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=reason)
 
 
-async def assert_address_unallocated(db: AsyncSession, subnet_id: uuid.UUID, address: str) -> None:
+def reserved_addresses(subnet_id: uuid.UUID) -> Select[Any]:
+    """The addresses that live DHCP reservations hold on the subnet's scopes.
+
+    A reservation holds its address whether or not IPAM has a row for it
+    (#6078: the DHCP import used to store reservations with none). A scope or
+    reservation in the Trash holds nothing (the global soft-delete filter).
+    """
+    return (
+        select(DHCPStaticAssignment.ip_address)
+        .join(DHCPScope, DHCPScope.id == DHCPStaticAssignment.scope_id)
+        .where(DHCPScope.subnet_id == subnet_id)
+    )
+
+
+async def reservation_hold_refusal(
+    db: AsyncSession,
+    subnet_id: uuid.UUID,
+    address: str,
+    mac_address: str | None = None,
+    duid: str | None = None,
+) -> str | None:
+    """Why a live DHCP reservation keeps a new row off ``address``, or ``None``.
+
+    A row carrying the reservation's own MAC (or DUID) is that reservation's
+    row, so it may be made by hand. The words name no MAC or host name: a
+    portal requester may not be able to read the reservation.
+    """
+    res = await db.execute(
+        select(DHCPStaticAssignment.mac_address, DHCPStaticAssignment.duid)
+        .join(DHCPScope, DHCPScope.id == DHCPStaticAssignment.scope_id)
+        .where(DHCPScope.subnet_id == subnet_id, DHCPStaticAssignment.ip_address == address)
+    )
+    held = res.all()
+    if not held:
+        return None
+    for res_mac, res_duid in held:
+        if mac_address and res_mac and norm_mac(str(res_mac)) == norm_mac(mac_address):
+            return None
+        if duid and res_duid and norm_duid(res_duid) == norm_duid(duid):
+            return None
+    return (
+        f"Address {address} is held by a DHCP reservation in this subnet. To record it in "
+        "IPAM, create it with the reservation's MAC address (or DUID), or edit the reservation."
+    )
+
+
+async def assert_address_unallocated(
+    db: AsyncSession,
+    subnet_id: uuid.UUID,
+    address: str,
+    *,
+    mac_address: str | None = None,
+    duid: str | None = None,
+) -> None:
     """The address must not already be held in the subnet (409).
 
     A row with status ``available`` is a free slot the counters already call
     free (#2980), so it does not hold the address; the create reclaims it with
-    ``reclaim_available_row``.
+    ``reclaim_available_row``. A live DHCP reservation holds the address with
+    or without a row, except for a create that carries its MAC or DUID
+    (``reservation_hold_refusal``).
     """
     existing = await db.scalar(
         select(func.count())
@@ -120,6 +177,9 @@ async def assert_address_unallocated(db: AsyncSession, subnet_id: uuid.UUID, add
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Address {address} is already allocated in this subnet",
         )
+    held = await reservation_hold_refusal(db, subnet_id, address, mac_address, duid)
+    if held is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=held)
 
 
 # Columns a reclaimed row keeps: its identity. Everything else is reset to the
@@ -171,7 +231,6 @@ async def reclaim_available_row(
         _sync_dns_record,
     )
     from app.models.audit import AuditLog  # noqa: PLC0415
-    from app.models.dhcp import DHCPStaticAssignment  # noqa: PLC0415
 
     row = (
         await db.execute(
