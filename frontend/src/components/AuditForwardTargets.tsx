@@ -23,6 +23,7 @@ import {
 import { Check, Pencil, Play, Plus, Send, Trash2, X } from "lucide-react";
 
 import { Modal } from "@/components/ui/modal";
+import { countNoun } from "@/lib/count-noun";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { FAILING_FORWARDS_KEY } from "@/lib/forwarding";
@@ -70,6 +71,29 @@ const PROTOCOL_LABELS: Record<AuditForwardProtocol, string> = {
   tcp: "TCP",
   tls: "TLS",
 };
+
+/** Where a target sends, for its row. Never the webhook URL itself (#1502). */
+function destinationOf(t: AuditForwardTarget): string {
+  if (t.kind === "syslog")
+    return `${t.host || "?"}:${t.port} ${t.protocol.toUpperCase()}`;
+  if (t.kind === "smtp") {
+    const [first, ...others] = t.smtp_to_addresses ?? [];
+    const server = `${t.smtp_host || "?"}:${t.smtp_port}`;
+    if (!first) return server;
+    const rest = others.length
+      ? ` and ${countNoun(others.length, "other")}`
+      : "";
+    return `${server} to ${first}${rest}`;
+  }
+  return t.url_display || "—";
+}
+
+/** The Format cell. The stored ``format`` is a syslog setting only. */
+function formatOf(t: AuditForwardTarget): { short: string; full: string } {
+  if (t.kind === "webhook") return { short: "JSON (body)", full: "JSON body" };
+  if (t.kind === "smtp") return { short: "Email", full: "Email message" };
+  return { short: FORMAT_SHORT[t.format], full: FORMAT_LABELS[t.format] };
+}
 
 const SEVERITY_LABELS: Record<AuditForwardSeverity, string> = {
   info: "info (forward everything)",
@@ -301,10 +325,8 @@ export function AuditForwardTargets({
               </tr>
             ) : (
               targets.map((t) => {
-                const dest =
-                  t.kind === "syslog"
-                    ? `${t.host || "?"}:${t.port} ${t.protocol.toUpperCase()}`
-                    : t.url_display || "—";
+                const dest = destinationOf(t);
+                const format = formatOf(t);
                 const filter =
                   t.min_severity ||
                   (t.resource_types && t.resource_types.length > 0)
@@ -332,15 +354,9 @@ export function AuditForwardTargets({
                     </td>
                     <td
                       className="whitespace-nowrap px-3 py-2"
-                      title={
-                        t.kind === "webhook"
-                          ? "JSON body"
-                          : FORMAT_LABELS[t.format]
-                      }
+                      title={format.full}
                     >
-                      {t.kind === "webhook"
-                        ? "JSON (body)"
-                        : FORMAT_SHORT[t.format]}
+                      {format.short}
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">
                       {filter}
