@@ -36,6 +36,7 @@ from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer, DHCPServerGroup
 from app.models.dns import DNSServer
 from app.models.ipam import IPSpace, Subnet
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
+from app.services.agents.metric_samples import counted_minute
 from app.services.influxdb.line_protocol import Point
 
 # Per-source cap on rows drained in a single push. A newly-enabled target
@@ -96,6 +97,7 @@ async def _fetch_samples(
     forward_stmt = (
         select(sample_model, server_model.name)
         .join(server_model, join_on)
+        .where(counted_minute(sample_model))
         .order_by(sample_model.bucket_at.asc())
         .limit(MAX_ROWS_PER_PUSH)
     )
@@ -112,6 +114,7 @@ async def _fetch_samples(
         .join(server_model, join_on)
         .where(sample_model.bucket_at > mark - timedelta(seconds=REPUSH_OVERLAP_SECONDS))
         .where(sample_model.bucket_at <= mark)
+        .where(counted_minute(sample_model))
         .order_by(sample_model.bucket_at.asc())
         .limit(MAX_ROWS_PER_PUSH)
     )

@@ -978,20 +978,25 @@ function StatsTab({ serverId }: { serverId: string }) {
     refetchInterval: pollUnlessRefused(60_000),
   });
 
-  // Convert per-bucket counters to per-second rates so the chart axis
-  // is stable across windows (60 s buckets at 1h/6h, 300 s at 7d).
+  // Convert per-bucket counters to per-second rates so the chart axis is
+  // stable across windows (60 s buckets at 1h/6h, 300 s at 24h/7d). Divide by
+  // the seconds a point covers, not the bucket width: the newest bucket is
+  // still filling (#942, #6213).
   const points = useMemo(() => {
     if (!ts.data) return [];
     const bs = ts.data.bucket_seconds || 60;
-    return ts.data.points.map((p) => ({
-      t: formatBucket(p.t, bs >= 3600),
-      qps: round2(p.queries_total / bs),
-      noerror: round2(p.noerror / bs),
-      nxdomain: round2(p.nxdomain / bs),
-      servfail: round2(p.servfail / bs),
-      rrl_dropped: round2(p.rate_dropped / bs),
-      rrl_slipped: round2(p.rate_slipped / bs),
-    }));
+    return ts.data.points.map((p) => {
+      const secs = p.covered_seconds || bs;
+      return {
+        t: formatBucket(p.t, bs >= 3600),
+        qps: round2(p.queries_total / secs),
+        noerror: round2(p.noerror / secs),
+        nxdomain: round2(p.nxdomain / secs),
+        servfail: round2(p.servfail / secs),
+        rrl_dropped: round2(p.rate_dropped / secs),
+        rrl_slipped: round2(p.rate_slipped / secs),
+      };
+    });
   }, [ts.data]);
 
   // Only surface the RRL lines once the server has actually dropped/slipped
