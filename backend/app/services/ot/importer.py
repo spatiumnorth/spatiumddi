@@ -49,6 +49,7 @@ from app.models.ot import (
     OTDevice,
 )
 from app.services.csv_text import CSVReadError, read_csv_table
+from app.services.ipam.live_address import live_subnet_clause
 
 logger = structlog.get_logger(__name__)
 
@@ -464,13 +465,16 @@ async def _resolve_ipam_addresses(
     telling the operator to scope the import with ``space_id`` rather
     than guessing which occupant they meant.
 
+    An address whose subnet is in the Trash is not a match (#6060): it reads
+    like one IPAM does not hold, until the subnet is restored.
+
     Casting the bind parameters to ``INET`` keeps the ``ix_ip_address_address``
     index usable; comparing ``host(address)`` as text would not.
     """
     if not addresses:
         return {}
     stmt = select(IPAddress.id, IPAddress.address).where(
-        IPAddress.address.in_([cast(a, INET) for a in addresses])
+        IPAddress.address.in_([cast(a, INET) for a in addresses]), live_subnet_clause()
     )
     if space_id is not None:
         stmt = stmt.join(Subnet, Subnet.id == IPAddress.subnet_id).where(
