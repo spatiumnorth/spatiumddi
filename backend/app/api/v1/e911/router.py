@@ -73,6 +73,7 @@ from app.services.dhcp.agent_wake_targets import dhcp_group_channels_with_scopes
 from app.services.e911.binding_labels import resolve_binding_labels
 from app.services.e911.exports import render_csv, render_ios_snippets
 from app.services.e911.resolver import Resolution, resolve_location
+from app.services.ipam.live_address import get_live_address
 from app.services.search.ranking import escape_like
 
 router = APIRouter(
@@ -828,6 +829,9 @@ async def create_binding(body: BindingCreate, db: DB, user: CurrentUser) -> Bind
         if ip is None or not owner_may_know_address(user, ip):
             raise HTTPException(status_code=422, detail="ip_address_id not found")
     erl = await _load_erl(db, body.erl_id)
+    # The foreign key accepts an address whose subnet is in the Trash (#6060).
+    if body.ip_address_id is not None and await get_live_address(db, body.ip_address_id) is None:
+        raise HTTPException(status_code=422, detail="ip_address_id not found")
     row = ERLBinding(**body.model_dump())
     db.add(row)
     try:
