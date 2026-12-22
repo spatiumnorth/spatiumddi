@@ -86,6 +86,7 @@ from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_ipam import audit_static_removed, sync_static_for_ipam_row
+from app.services.dhcp.sync_notes import address_state
 from app.services.dhcp.windows_writethrough import (
     push_statics_bulk_delete,
 )
@@ -5497,6 +5498,10 @@ class IPAddressResponse(BaseModel):
     # conflicting reservation). Not a column; ``None`` when the reservation
     # is in step (or the row is not a reservation at all).
     dhcp_static_warning: str | None = None
+    # #6120 — True when ``dhcp_static_warning`` is not a reservation the server
+    # could not write, but says what this save changed on the reservation (or
+    # through it on the address) beyond what was asked for.
+    dhcp_static_changed: bool = False
     # True when this IPAM row was auto-created by the DHCP lease-pull task
     # mirroring a dynamic lease. Surfaced so the UI can suppress the per-IP
     # edit/delete actions — the row reflects server state, not user intent,
@@ -11342,7 +11347,8 @@ async def create_address(
     await _update_block_utilization(db, subnet.block_id)
     await db.commit()
     await db.refresh(ip)
-    ip.dhcp_static_warning = dhcp_sync.warning
+    ip.dhcp_static_warning = dhcp_sync.warning or dhcp_sync.notice
+    ip.dhcp_static_changed = dhcp_sync.notice is not None
     logger.info(
         "ip_address_created", ip_id=str(ip.id), address=body.address, subnet_id=str(subnet_id)
     )
@@ -11654,6 +11660,7 @@ async def update_address(
         "duid": ip.duid,
     }
     old_status = ip.status
+    was = address_state(ip)
 
     # Collision check — only on fields the client actually touched. We use
     # ``exclude_unset`` rather than value-equality so an unchanged field
@@ -11906,7 +11913,7 @@ async def update_address(
     # the row into ``static_dhcp`` creates one (sole matching scope only),
     # and flipping it away removes it. Ambiguity warns instead of guessing.
     dhcp_sync = await sync_static_for_ipam_row(
-        db, ip, created_by_user_id=current_user.id, user=current_user
+        db, ip, created_by_user_id=current_user.id, user=current_user, was=was
     )
 
     db.add(
@@ -11932,7 +11939,8 @@ async def update_address(
 
     await db.commit()
     await db.refresh(ip)
-    ip.dhcp_static_warning = dhcp_sync.warning
+    ip.dhcp_static_warning = dhcp_sync.warning or dhcp_sync.notice
+    ip.dhcp_static_changed = dhcp_sync.notice is not None
     return ip
 
 
@@ -13399,7 +13407,8 @@ async def allocate_next_ip(
     await _update_block_utilization(db, subnet.block_id)
     await db.commit()
     await db.refresh(ip)
-    ip.dhcp_static_warning = dhcp_sync.warning
+    ip.dhcp_static_warning = dhcp_sync.warning or dhcp_sync.notice
+    ip.dhcp_static_changed = dhcp_sync.notice is not None
     logger.info(
         "ip_allocated",
         ip_id=str(ip.id),
@@ -14238,6 +14247,9 @@ class IPAddressBulkEditResponse(BaseModel):
     # delete does (#1714): a delegate must not be told its grant's gap is a
     # "system row".
     skipped_reasons: dict[str, str] = {}
+    # What the edit changed on the addresses' DHCP reservations beyond what was
+    # asked for, one sentence each (#6120).
+    warnings: list[str] = []
 
 
 @router.post("/addresses/bulk-edit", response_model=IPAddressBulkEditResponse)
@@ -14270,6 +14282,7 @@ async def bulk_edit_addresses(
         )
 
     batch_id = uuid.uuid4()
+    sync_notices: list[str] = []
     rows = list(
         (
             await db.execute(
@@ -14405,6 +14418,7 @@ async def bulk_edit_addresses(
                 )
                 continue
 
+            was = address_state(ip)
             old: dict[str, Any] = {}
             for k in scalar_changes:
                 old[k] = getattr(ip, k, None)
@@ -14476,13 +14490,15 @@ async def bulk_edit_addresses(
             # #1629 walk — bulk edit ran no reservation sync at all: rows
             # bulk-set to ``static_dhcp`` got no reservation, and a linked
             # row bulk-set away from it kept serving its reservation in
-            # Kea. Run the same per-row sync the single edit runs. The
-            # bulk response has no per-row warning field, so a sync
+            # Kea. Run the same per-row sync the single edit runs. A sync
             # warning (no grant / ambiguous scope / conflict) is logged
-            # with the address instead of surfaced.
+            # with the address; what the sync changed beyond the edit is
+            # returned in ``warnings`` (#6120).
             dhcp_sync = await sync_static_for_ipam_row(
-                db, ip, created_by_user_id=current_user.id, user=current_user
+                db, ip, created_by_user_id=current_user.id, user=current_user, was=was
             )
+            if dhcp_sync.notice:
+                sync_notices.append(dhcp_sync.notice)
             if dhcp_sync.warning:
                 logger.warning(
                     "ip_address_bulk_edit_dhcp_sync_warning",
@@ -14515,6 +14531,7 @@ async def bulk_edit_addresses(
         skipped=skipped,
         skipped_reasons=skipped_reasons,
         dns_cleared=dns_cleared,
+        warnings=sync_notices,
     )
 
 

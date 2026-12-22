@@ -616,6 +616,29 @@ changing its MAC / hostname updates the reservation in place, and flipping
 it away (or clearing the reservation state) removes the reservation. A save
 never overwrites a reservation's description with the IPAM row's empty one.
 
+**A save says what it changed on the other side (#6120).** An address and its
+reservation can be out of step: an edit the acting user had no `dhcp_static`
+grant to carry over, a MAC clash, or a Restore from the Trash that kept an
+edited address. The next save of either one settles that, even a save of only a
+description, and may remove the reservation or put its values back on the
+address. When it changes something the caller did not ask for, the answer says
+what, in one sentence with the old and new values:
+
+| Save | Where the sentence is |
+|---|---|
+| Address create / edit | `dhcp_static_warning`, with `dhcp_static_changed: true` |
+| Address bulk edit | `warnings` |
+| Address import | `dhcp_warnings` |
+| Reservation create / edit (REST) | `warnings` |
+| Copilot / request portal apply | `dhcp_static_warning` (address), `warnings` (reservation) |
+| Restore from the Trash | `warnings` |
+
+The console shows it before the dialog closes, and the audit log has a row for
+the other object. Nothing is said when the other side did not change, or
+changed only as asked (for example, moving a reserved address off
+`static_dhcp` removes its reservation). Values are named only to a caller who
+may read that object; anyone else is told which fields changed.
+
 Either way, the Kea agent picks up the new `ConfigBundle` (a group wake fires +
 the ETag shifts) and renders the host reservation within seconds. The **Static
 Assignments** tab lists every reservation across the group's scopes.

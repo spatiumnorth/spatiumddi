@@ -1124,6 +1124,7 @@ async def _apply_create_ip_address(
         # (#3250), but ``create_address`` commits, so a reservation lost to a
         # DHCP-side change in between cannot be rolled back here: keep the
         # sync's reason on the executed request / proposal instead.
+        # Or what saving it changed on a reservation already there (#6120).
         warning = getattr(created, "dhcp_static_warning", None)
         if warning:
             named["dhcp_static_warning"] = warning
@@ -1197,8 +1198,8 @@ async def _apply_create_ip_address(
         "status": args.status,
         "hostname": args.hostname,
     }
-    if dhcp_sync.warning:
-        result["dhcp_static_warning"] = dhcp_sync.warning
+    if dhcp_sync.warning or dhcp_sync.notice:
+        result["dhcp_static_warning"] = dhcp_sync.warning or dhcp_sync.notice
     return result
 
 
@@ -4234,6 +4235,7 @@ async def _apply_create_dhcp_static(
     from app.models.ipam import Subnet
     from app.services.dhcp.static_conflicts import check_static_conflicts  # noqa: PLC0415
     from app.services.dhcp.static_ipam import upsert_ipam_for_static  # noqa: PLC0415
+    from app.services.dhcp.sync_notes import requested_of_new  # noqa: PLC0415
     from app.services.dhcp.windows_writethrough import push_static_change  # noqa: PLC0415
 
     # SECURITY (#400, C2): RBAC backstop — matches the DHCP statics
@@ -4279,7 +4281,10 @@ async def _apply_create_dhcp_static(
     # counts. All in this one transaction, committed below.
     await push_static_change(db, row, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, row, user=user)
+    notes: list[str] = []
+    await upsert_ipam_for_static(
+        db, scope, row, user=user, warnings=notes, asked=requested_of_new(row)
+    )
     await _recount_subnet(db, scope.subnet_id)
 
     write_audit(
@@ -4301,13 +4306,16 @@ async def _apply_create_dhcp_static(
     )
     await db.commit()
     await db.refresh(row)
-    return {
+    applied: dict[str, Any] = {
         "id": str(row.id),
         "scope_id": str(scope.id),
         "ip_address": args.ip_address,
         "mac_address": mac,
         "duid": duid,
     }
+    if notes:
+        applied["warnings"] = notes
+    return applied
 
 
 register(

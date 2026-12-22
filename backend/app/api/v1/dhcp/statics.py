@@ -31,6 +31,7 @@ from app.services.dhcp.static_ipam import (
     static_hostname_zone_error,
     upsert_ipam_for_static,
 )
+from app.services.dhcp.sync_notes import requested_labels, requested_of_new
 from app.services.dhcp.windows_writethrough import push_static_change
 from app.services.tags import apply_tag_filter
 
@@ -176,6 +177,9 @@ class StaticResponse(BaseModel):
     tags: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     modified_at: datetime
+    # On a create / update: what the save changed on the reservation's IPAM
+    # address that the caller did not ask to change (#6120).
+    warnings: list[str] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
 
@@ -286,7 +290,15 @@ async def create_static(
     await db.flush()
     await push_static_change(db, st, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, st, user=user)
+    notes: list[str] = []
+    await upsert_ipam_for_static(
+        db,
+        scope,
+        st,
+        user=user,
+        warnings=notes,
+        asked=requested_of_new(st),
+    )
     await _recount_subnet(db, scope.subnet_id)
     write_audit(
         db,
@@ -299,6 +311,7 @@ async def create_static(
     )
     await db.commit()
     await db.refresh(st)
+    st.warnings = notes
     return st
 
 
@@ -370,7 +383,16 @@ async def update_static(
         return st
     await push_static_change(db, st, action="update", prev_mac=prev_mac, prev_ip=prev_ip)
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, st, action="update", user=user)
+    notes: list[str] = []
+    await upsert_ipam_for_static(
+        db,
+        scope,
+        st,
+        action="update",
+        user=user,
+        warnings=notes,
+        asked=requested_labels(changes),
+    )
     await _recount_subnet(db, scope.subnet_id)
     write_audit(
         db,
@@ -384,6 +406,7 @@ async def update_static(
     )
     await db.commit()
     await db.refresh(st)
+    st.warnings = notes
     return st
 
 

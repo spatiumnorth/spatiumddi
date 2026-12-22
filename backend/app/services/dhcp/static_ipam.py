@@ -63,6 +63,15 @@ from app.services.dhcp.ipam_mirror import (
 from app.services.dhcp.lease_cleanup import _load_subnet_cache, _resolve_lease_subnet_id
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
+from app.services.dhcp.sync_notes import (
+    AddressState,
+    address_overwritten,
+    address_state,
+    requested_fields,
+    reservation_changed,
+    reservation_linked,
+    reservation_removed,
+)
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
 from app.services.ipam.mac_history import record_mac_history
@@ -306,13 +315,16 @@ def _mirror_audit_view(row: IPAddress) -> dict[str, Any]:
     """The columns a reservation's mirror writes, as an audit ``old_value`` /
     ``new_value`` (``subnet_id`` rides along so a delete row can still be
     mapped back to its subnet by the compliance evaluator)."""
-    return {
+    view = {
         "subnet_id": str(row.subnet_id),
         "address": str(row.address),
         "hostname": row.hostname or "",
         "mac_address": str(row.mac_address) if row.mac_address else None,
         "status": row.status,
     }
+    if row.duid:
+        view["duid"] = row.duid
+    return view
 
 
 def _audit_mirror(
@@ -333,7 +345,9 @@ def _audit_mirror(
     takes, because adding it takes the audit-chain lock and ``lock_order``
     wants that last."""
     changed = (
-        sorted(k for k in new if (old or {}).get(k) != new[k]) if old is not None and new else None
+        sorted(k for k in {*old, *new} if old.get(k) != new.get(k))
+        if old is not None and new
+        else None
     )
     return AuditLog(
         user_id=user.id if user else None,
@@ -403,6 +417,7 @@ async def upsert_ipam_for_static(
     action: str = "create",
     user: User | None = None,
     warnings: list[str] | None = None,
+    asked: frozenset[str] = frozenset(),
 ) -> None:
     """Create or update the IPAM row mirroring a static DHCP assignment.
 
@@ -412,6 +427,10 @@ async def upsert_ipam_for_static(
     The static is the source of truth for hostname/MAC; IPAM reflects it with
     ``status='static_dhcp'`` and a back-link via ``static_assignment_id`` so the
     subnet view shows the reservation alongside regular addresses.
+
+    An address value this overwrites that the caller did not ask to change is
+    named on ``warnings`` (#6120); ``asked`` holds the labels of the fields the
+    caller set (``status`` / ``MAC`` / ``DUID`` / ``host name``).
     """
     ip_str = str(st.ip_address)
     # Release any previous IPAM row this static was pointing at (its address
@@ -447,6 +466,15 @@ async def upsert_ipam_for_static(
     else:
         created = False
     audit_before = None if created else _mirror_audit_view(row)
+    # What this save is about to overwrite, for the notes (#6120). A free or
+    # deleted row's values are nobody's, and a lease's mirror is the lease's.
+    overwritten: list[AddressState] = []
+    if (
+        not created
+        and not row.auto_from_lease
+        and (row.static_assignment_id == str(st.id) or row.status not in ("available", "orphan"))
+    ):
+        overwritten.append(address_state(row))
 
     # Locked: a row released here asks the lease table whether a live lease
     # holds its address, and that answer is only good while the lease ingest
@@ -455,6 +483,8 @@ async def upsert_ipam_for_static(
         if str(old.address) == ip_str:
             continue
         if old.status == "static_dhcp":
+            # A move: the values left behind are replaced by the reservation's.
+            overwritten.append(address_state(old))
             # The reservation's E911 location binding moves to its new
             # address (#3964); left on the old row it would be lost with it.
             await carry_ip_bindings(db, old.id, row.id)
@@ -506,6 +536,11 @@ async def upsert_ipam_for_static(
         st.ipam_metadata_snapshot = None
     await db.flush()
     st.ip_address_id = row.id
+    if warnings is not None:
+        for was in overwritten:
+            note = address_overwritten(user, was, row, asked=asked)
+            if note is not None:
+                warnings.append(note)
     audit_after = _mirror_audit_view(row)
     if created:
         audits.append(_audit_mirror(user, "create", row, new=audit_after))
@@ -1336,13 +1371,16 @@ class IPAMStaticSync:
     reservation was changed, else ``None``. ``warning`` is a human-readable
     reason no reservation was created/updated (ambiguous scope, conflict) —
     the row itself is *not* an error, so callers surface it as a warning
-    rather than failing the IPAM write.
+    rather than failing the IPAM write. ``notice`` says what was changed on the
+    reservation (or, through it, on the address) beyond what the caller asked
+    for (#6120).
     """
 
     static: DHCPStaticAssignment | None = None
     scope: DHCPScope | None = None
     action: str | None = None
     warning: str | None = None
+    notice: str | None = None
 
 
 async def candidate_scopes_for_ipam_row(db: AsyncSession, row: IPAddress) -> list[DHCPScope]:
@@ -1602,6 +1640,7 @@ async def _sync_trashed_static(
     linked: DHCPStaticAssignment,
     is_reservation: bool,
     acting_user: User | None,
+    was: AddressState | None,
 ) -> IPAMStaticSync:
     """Carry an IPAM edit to the reservation of ``row`` that sits in the Trash (#5651).
 
@@ -1624,17 +1663,11 @@ async def _sync_trashed_static(
         if perm_warning is not None:
             return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
         row.static_assignment_id = None
-        deleted_id, deleted_mac, deleted_ip = (
-            linked.id,
-            _identity_label(linked),
-            str(linked.ip_address),
-        )
+        notice = reservation_removed(acting_user, linked, address_state(row), was, in_trash=True)
+        audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()
-        _audit_static_change(
-            db, acting_user, "delete", static_id=deleted_id, mac=deleted_mac, ip=deleted_ip
-        )
-        return IPAMStaticSync(static=None, scope=scope, action="delete")
+        return IPAMStaticSync(static=None, scope=scope, action="delete", notice=notice)
     try:
         mac, duid = _row_identity(row)
     except ValueError:
@@ -1665,6 +1698,19 @@ async def _sync_trashed_static(
         return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
     prev_mac = str(linked.mac_address) if linked.mac_address else None
     prev_hostname = linked.hostname or ""
+    prev_duid, prev_description = linked.duid, linked.description or ""
+    notice = reservation_changed(
+        acting_user,
+        str(linked.ip_address),
+        [
+            ("MAC", prev_mac, mac),
+            ("DUID", prev_duid, duid),
+            ("host name", prev_hostname, hostname),
+            ("description", prev_description, description),
+        ],
+        asked=requested_fields(was, row),
+        in_trash=True,
+    )
     linked.mac_address = mac
     linked.duid = duid
     linked.hostname = hostname
@@ -1678,9 +1724,22 @@ async def _sync_trashed_static(
         mac=_identity_label(linked),
         ip=str(linked.ip_address),
         changed_fields=["mac_address", "duid", "hostname", "description"],
-        old_value={"mac_address": prev_mac, "hostname": prev_hostname, "in_trash": True},
+        old_value={
+            "mac_address": prev_mac,
+            "duid": prev_duid,
+            "hostname": prev_hostname,
+            "description": prev_description,
+            "in_trash": True,
+        },
+        new_value={
+            "mac_address": mac,
+            "duid": duid,
+            "hostname": hostname,
+            "description": description,
+            "in_trash": True,
+        },
     )
-    return IPAMStaticSync(static=linked, scope=scope, action="update")
+    return IPAMStaticSync(static=linked, scope=scope, action="update", notice=notice)
 
 
 async def sync_static_for_ipam_row(
@@ -1689,6 +1748,7 @@ async def sync_static_for_ipam_row(
     *,
     created_by_user_id: uuid.UUID | None = None,
     user: User | None = None,
+    was: AddressState | None = None,
 ) -> IPAMStaticSync:
     """Keep the DHCP reservation for an IPAM row in step with the row (#1628).
 
@@ -1708,6 +1768,10 @@ async def sync_static_for_ipam_row(
     description is only overwritten by a description the IPAM row
     actually carries — a tags-only save of a DHCP-side reservation's
     mirror row must not clear it (#1629 walk).
+
+    ``was`` is the row as it stood before the caller's edit (``None`` for a new
+    address). It tells a change the caller asked for from one this sync makes
+    on its own, which the result's ``notice`` names (#6120).
 
     Driver push + agent wake mirror ``api/v1/dhcp/statics.py``; a Windows /
     cloud push failure propagates so the caller's transaction rolls back,
@@ -1730,7 +1794,7 @@ async def sync_static_for_ipam_row(
     is_reservation = row.status == "static_dhcp" and bool(row.mac_address or row.duid)
 
     if linked is not None and linked.deleted_at is not None:
-        return await _sync_trashed_static(db, row, linked, is_reservation, acting_user)
+        return await _sync_trashed_static(db, row, linked, is_reservation, acting_user, was)
 
     if not is_reservation:
         if linked is None:
@@ -1745,22 +1809,11 @@ async def sync_static_for_ipam_row(
         # The row is the caller's to keep (it merely changed status) — do NOT
         # detach_ipam_for_static here, which would free the row itself.
         row.static_assignment_id = None
-        deleted_id, deleted_mac, deleted_ip = (
-            linked.id,
-            _identity_label(linked),
-            str(linked.ip_address),
-        )
+        notice = reservation_removed(acting_user, linked, address_state(row), was)
+        audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()
-        _audit_static_change(
-            db,
-            acting_user,
-            "delete",
-            static_id=deleted_id,
-            mac=deleted_mac,
-            ip=deleted_ip,
-        )
-        return IPAMStaticSync(static=None, scope=scope, action="delete")
+        return IPAMStaticSync(static=None, scope=scope, action="delete", notice=notice)
 
     try:
         mac, duid = _row_identity(row)
@@ -1829,6 +1882,20 @@ async def sync_static_for_ipam_row(
             "description": prev_description,
             "ip_address_id": str(row.id),
         }
+        notice = reservation_changed(
+            acting_user,
+            str(row.address),
+            [
+                ("IP address", prev_ip, str(row.address)),
+                ("MAC", prev_mac, mac),
+                ("DUID", prev_duid, duid),
+                ("host name", prev_hostname, (row.hostname or "").strip()),
+                ("description", prev_description, effective_description),
+            ],
+            asked=requested_fields(was, row),
+        )
+        if not changed and (was is None or was.is_reservation):
+            notice = reservation_linked(str(row.address))
         linked.ip_address = str(row.address)
         linked.mac_address = mac
         linked.duid = duid
@@ -1840,7 +1907,7 @@ async def sync_static_for_ipam_row(
                 db, linked, action="update", prev_mac=prev_mac, prev_ip=prev_ip
             )
             collect_wake(dhcp_group_channel(scope.group_id))
-        await upsert_ipam_for_static(db, scope, linked, action="update")
+        await upsert_ipam_for_static(db, scope, linked, action="update", user=acting_user)
         _audit_static_change(
             db,
             acting_user,
@@ -1852,7 +1919,7 @@ async def sync_static_for_ipam_row(
             old_value=old_value,
             new_value=_static_audit_value(linked, scope.id, row),
         )
-        return IPAMStaticSync(static=linked, scope=scope, action="update")
+        return IPAMStaticSync(static=linked, scope=scope, action="update", notice=notice)
 
     # Create / adopt path — gate before any scope or conflict work so a
     # caller without the grant learns nothing and changes nothing.
@@ -1902,7 +1969,14 @@ async def sync_static_for_ipam_row(
     )
     if existing is not None:
         if str(existing.ip_address) == str(row.address) and _same_identity(existing, mac, duid):
-            await upsert_ipam_for_static(db, scope, existing, action="update")
+            # The reservation's values win here, over an address the caller
+            # may just have typed.
+            notes: list[str] = []
+            await upsert_ipam_for_static(
+                db, scope, existing, action="update", user=acting_user, warnings=notes
+            )
+            if was is not None and was.is_reservation:
+                notes.insert(0, reservation_linked(str(row.address)))
             _audit_static_change(
                 db,
                 acting_user,
@@ -1913,7 +1987,12 @@ async def sync_static_for_ipam_row(
                 changed_fields=["ip_address_id"],
                 new_value=_static_audit_value(existing, scope.id, row),
             )
-            return IPAMStaticSync(static=existing, scope=scope, action="update")
+            return IPAMStaticSync(
+                static=existing,
+                scope=scope,
+                action="update",
+                notice=" ".join(notes) or None,
+            )
         return IPAMStaticSync(
             scope=scope,
             warning=(
@@ -1942,7 +2021,7 @@ async def sync_static_for_ipam_row(
     await db.flush()
     await push_static_change(db, st, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, st, action="create")
+    await upsert_ipam_for_static(db, scope, st, action="create", user=acting_user)
     _audit_static_change(
         db,
         acting_user,
