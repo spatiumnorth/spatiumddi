@@ -169,7 +169,8 @@ def test_the_rules_and_their_order(scope) -> None:
         "type filter hook forward priority filter + 10; policy drop;",
         'iifname "cni0" accept',
         'iifname "flannel*" accept',
-        "ct state established,related accept",
+        "ct direction reply accept",
+        "ct state related accept",
         "ct status dnat accept",
         "ip saddr @peers4 ip daddr @cluster4 accept",
         "ip6 saddr @peers6 ip6 daddr @cluster6 accept",
@@ -338,3 +339,10 @@ def test_peers_follow_cluster_membership(packets) -> None:
     assert packets["turned off: reachable within 15s"]
     assert packets["turned on again: dropped within 15s"]
     assert packets["table removed: restored within 15s"]
+
+
+def test_a_flow_opened_without_the_table_does_not_outlive_it(packets) -> None:
+    """``systemctl restart nftables`` leaves the node without the table for a
+    moment. A flow that starts then must not be carried on afterwards."""
+    assert packets["flow opened while off: answered"]
+    assert not packets["flow opened while off: still answered once on"]

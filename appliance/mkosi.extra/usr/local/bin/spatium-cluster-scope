@@ -345,7 +345,11 @@ def render(cidrs: list[str], subnets: list[str], gateways: list[str], macs: list
     ]
     out += [f'    iifname "{name}" accept\n' for name in LOCAL_IFACES if name != "lo"]
     out += [
-        "    ct state established,related accept\n",
+        # The way back, and its ICMP errors. Not every established flow: one
+        # opened while the table was missing (a restart of nftables.service
+        # flushes it) is judged again on its way out, like a new one.
+        "    ct direction reply accept\n",
+        "    ct state related accept\n",
         # Published ports and addresses, including one whose backend is on
         # another node and leaves by the interface it came in on.
         "    ct status dnat accept\n",

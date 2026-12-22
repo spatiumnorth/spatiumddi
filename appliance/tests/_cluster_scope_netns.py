@@ -530,6 +530,27 @@ def wait_for(check: tuple, want: bool, limit: float) -> float | None:
     return None
 
 
+def hold(host: str, port: int) -> None:
+    """One UDP flow, kept open: a datagram for every line on stdin."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1)
+        sock.connect((host, port))
+        for _ in sys.stdin:
+            try:
+                sock.send(b"ping")
+                sock.recv(64)
+                print("yes", flush=True)
+            except OSError:
+                print("no", flush=True)
+
+
+def ask(held: subprocess.Popen) -> bool:
+    assert held.stdin is not None and held.stdout is not None
+    held.stdin.write("\n")
+    held.stdin.flush()
+    return held.stdout.readline() == "yes\n"
+
+
 def main(work: Path) -> None:
     build_network()
     join("a", ["b"])
@@ -606,8 +627,27 @@ def main(work: Path) -> None:
         off.touch()
         results["turned off: reachable within 15s"] = wait_for(lan_check, True, 15) is not None
         run(forwarded_checks(), "turned off", results)
+        held = subprocess.Popen(
+            [
+                "ip",
+                "netns",
+                "exec",
+                "lan",
+                sys.executable,
+                str(Path(__file__)),
+                "hold",
+                net2(100, False),
+                "53",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        results["flow opened while off: answered"] = ask(held)
         off.unlink()
         results["turned on again: dropped within 15s"] = wait_for(lan_check, False, 15) is not None
+        results["flow opened while off: still answered once on"] = ask(held)
+        held.kill()
 
         sh("nft", "delete", "table", "inet", "spatium_cluster_scope", ns="a")
         results["table removed: restored within 15s"] = (
@@ -624,6 +664,8 @@ def main(work: Path) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
         serve()
+    elif sys.argv[1] == "hold":
+        hold(sys.argv[2], int(sys.argv[3]))
     elif sys.argv[1] == "probe":
         probe(sys.argv[2], sys.argv[3], int(sys.argv[4]), *sys.argv[5:])
     else:
