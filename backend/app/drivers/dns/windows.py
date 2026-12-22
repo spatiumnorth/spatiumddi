@@ -1235,7 +1235,13 @@ def _ps_apply_record(change: RecordChange) -> str:
 if (-not (Get-DnsServerZone -Name '{zone}' -ErrorAction SilentlyContinue)) {{
     Write-Output 'zone ''{zone}'' not present on server; delete is a no-op'
 }} else {{
-    $rrs = Get-DnsServerResourceRecord -ZoneName '{zone}' -Name '{name}' -RRType {rtype} -ErrorAction SilentlyContinue{value_filter}
+    $rrs = @(Get-DnsServerResourceRecord -ZoneName '{zone}' -Name '{name}' -RRType {rtype} -Node -ErrorAction SilentlyContinue)
+    # Without -Node the read also returns records below the name, and removing
+    # those deletes other names. Refuse if anything else came back.
+    if ($rrs | ?{{ $_.HostName -ne '{name}' }}) {{
+        throw 'Reading ''{name}'' in ''{zone}'' returned records at other names; nothing was removed.'
+    }}
+    $rrs = @($rrs{value_filter})
     if ($rrs) {{
         $rrs | Remove-DnsServerResourceRecord -ZoneName '{zone}' -Force -ErrorAction Stop
         Write-Output 'record ''{name}'' {rtype} deleted from ''{zone}'''
@@ -1413,8 +1419,10 @@ def _ps_apply_record_batch(changes: Sequence[RecordChange]) -> str:
         # drift is the common trigger), while a create/update there is a real
         # error the operator fixes with Sync with Servers.
         '  if($m.Count -gt 0 -and !$ze){throw "Zone $z not found"}\n'
-        "  if($ze -and [int]$_.rm -eq 1){$x=Get-DnsServerResourceRecord -ZoneName $z -Name $n"
-        " -RRType $t -EA SilentlyContinue;"
+        # -Node: only the records at the name itself, never those below it.
+        "  if($ze -and [int]$_.rm -eq 1){$x=@(Get-DnsServerResourceRecord -ZoneName $z -Name $n"
+        " -RRType $t -Node -EA SilentlyContinue);"
+        'if($x|?{$_.HostName -ne $n}){throw "Read other names than $n; nothing removed"};'
         + value_filter
         + "if($x){$x|Remove-DnsServerResourceRecord -ZoneName $z -Force -EA Stop}}\n"
         "  foreach($mm in $m){\n"
