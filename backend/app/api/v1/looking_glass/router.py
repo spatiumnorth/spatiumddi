@@ -93,6 +93,7 @@ from app.models.bgp_looking_glass import (
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.models.network import NetworkDevice
 from app.models.vrf import VRF
+from app.services.api_token_scopes import token_write
 from app.services.bgp.hijack_monitor import RPKI_INVALID
 from app.services.looking_glass.as_path_query import as_path_regexp_clause
 from app.services.looking_glass.bmp_firewall import collector_appliance_ids
@@ -729,6 +730,7 @@ async def get_bmp_router(router_id: uuid.UUID, db: DB, _: CurrentUser) -> BGPLGB
 
 
 @router.post("/bmp-routers", response_model=BMPRouterRead, status_code=status.HTTP_201_CREATED)
+@token_write("Registers a router that a collector accepts BMP from")
 async def create_bmp_router(body: BMPRouterCreate, db: DB, user: CurrentUser) -> BGPLGBMPRouter:
     collector = await db.get(LookingGlassCollector, body.collector_id, with_for_update=True)
     if collector is None:

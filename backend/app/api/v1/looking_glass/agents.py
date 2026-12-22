@@ -41,6 +41,7 @@ from app.models.bgp_looking_glass import (
 )
 from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.server_gone import refresh_agent_server
+from app.services.api_token_scopes import token_write
 from app.services.looking_glass.agent_token import (
     hash_token,
     mint_agent_token,
@@ -594,6 +595,7 @@ _INT32_MAX = 2147483647
 
 
 @router.post("/bmp/status", response_model=BMPStatusResponse)
+@token_write("Collector push: stores the BMP session state of its routers")
 async def agent_bmp_status(
     body: BMPStatusRequest,
     db: DB,
@@ -619,6 +621,7 @@ async def agent_bmp_status(
 
 
 @router.post("/bmp/routes", response_model=BMPRoutesResponse)
+@token_write("Collector push: stores the routes its BMP routers sent")
 async def agent_bmp_routes(
     body: BMPRoutesRequest,
     db: DB,
