@@ -1358,6 +1358,17 @@ async def _upsert_scope(
         "address_family": "ipv4",
     }
 
+    if not wscope.get("lease_time", 86400):
+        # #6178 — Windows reports 0 for a scope whose option 51 was removed.
+        # That is damage, not a setting: keep the stored value (the next save
+        # writes it back) and say so.
+        if existing_scope is not None:
+            scope_fields["lease_time"] = existing_scope.lease_time
+        result.warnings.append(
+            f"scope {cidr}: it has no lease time on {server.name}. SpatiumDDI keeps "
+            f"{scope_fields['lease_time']} seconds; save the scope to write it to Windows."
+        )
+
     if existing_scope is None:
         if apply:
             existing_scope = DHCPScope(

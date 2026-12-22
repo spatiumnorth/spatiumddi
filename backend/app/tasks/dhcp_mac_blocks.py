@@ -26,7 +26,7 @@ from typing import Any
 
 import structlog
 from sqlalchemy import or_, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.celery_app import celery_app
 from app.config import settings
@@ -41,6 +41,18 @@ from app.tasks._interval_gate import interval_skip
 from app.tasks.module_gate import module_gated
 
 logger = structlog.get_logger(__name__)
+
+
+async def _set_pushed(
+    session_factory: async_sessionmaker[AsyncSession], server: DHCPServer, pushed: bool
+) -> None:
+    async with session_factory() as db:
+        # Deleted while the call ran: nothing to record.
+        fresh = await db.get(DHCPServer, server.id)
+        if fresh is not None:
+            fresh.mac_blocks_pushed = pushed
+            await db.commit()
+    server.mac_blocks_pushed = pushed
 
 
 async def _run_sync(force: bool = False) -> dict[str, Any]:
@@ -122,6 +134,11 @@ async def _run_sync(force: bool = False) -> dict[str, Any]:
             except ValueError:
                 continue
 
+            if desired and not server.mac_blocks_pushed:
+                # Recorded before the call: a partly refused change has still
+                # pushed entries that a later unblock must remove (#6180).
+                await _set_pushed(session_factory, server, True)
+
             try:
                 added, removed = await driver.sync_mac_blocks(server, desired=desired)
             except Exception as exc:  # noqa: BLE001 — one server shouldn't poison the run
@@ -135,12 +152,7 @@ async def _run_sync(force: bool = False) -> dict[str, Any]:
                 continue
 
             if server.mac_blocks_pushed != bool(desired):
-                async with session_factory() as db:
-                    # Deleted while the call ran: nothing to record.
-                    fresh = await db.get(DHCPServer, server.id)
-                    if fresh is not None:
-                        fresh.mac_blocks_pushed = bool(desired)
-                        await db.commit()
+                await _set_pushed(session_factory, server, bool(desired))
             servers_synced += 1
             total_added += added
             total_removed += removed

@@ -1371,12 +1371,20 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             )
             for r in mb_rows
         ]
-        try:
-            driver = get_driver(s.driver)
-            mac_added, mac_removed = await driver.sync_mac_blocks(s, desired=desired)
-            s.mac_blocks_pushed = bool(desired)
-        except Exception as exc:  # noqa: BLE001 — don't fail the lease sync
-            result.errors.append(f"sync_mac_blocks failed: {exc}")
+        # The same skip as the periodic task (#4759): the sync makes the deny
+        # list match the blocks, so on a server that never had one it would
+        # remove the entries an operator added by hand.
+        if desired or s.mac_blocks_pushed:
+            if desired:
+                # Set before the call: a partly refused change has still
+                # pushed entries that a later unblock must remove.
+                s.mac_blocks_pushed = True
+            try:
+                driver = get_driver(s.driver)
+                mac_added, mac_removed = await driver.sync_mac_blocks(s, desired=desired)
+                s.mac_blocks_pushed = bool(desired)
+            except Exception as exc:  # noqa: BLE001 — don't fail the lease sync
+                result.errors.append(f"sync_mac_blocks failed: {exc}")
 
     write_audit(
         db,

@@ -152,7 +152,8 @@ async def test_driver_probe_paths_pass_the_connect_timeout(
 
     def fake_run(server: Any, creds: Any, script: str, **kw: Any) -> str:
         kwargs.append(kw)
-        return "[]"
+        # An empty deny filter list; the health check only needs a success.
+        return '{"enabled": false, "entries": []}'
 
     monkeypatch.setattr(dhcp_windows, "_run_ps", fake_run)
     monkeypatch.setattr(dhcp_windows, "_load_credentials", lambda s: {})
