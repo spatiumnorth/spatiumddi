@@ -610,7 +610,7 @@ async def delete_pool(pool_id: uuid.UUID, db: DB, user: CurrentUser) -> None:
         resource_type="dhcp_pool",
         resource_id=str(pool.id),
         resource_display=f"{pool.start_ip}-{pool.end_ip}",
-        old_value=audit_deleted_row(pool),
+        old_value=await audit_deleted_row(db, pool),
     )
     await db.delete(pool)
     await db.commit()

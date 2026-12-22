@@ -30,6 +30,7 @@ from app.models.audit import AuditLog
 from app.models.dhcp import DHCPPool, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSTSIGKey
 from app.models.ipam import IPAddress, IPBlock, IPSpace, NATMapping, Subnet
+from tests.test_address_edit_trashed_reservation_5651 import _setup_trashed
 from tests.test_audit_update_old_values_883 import _scope
 from tests.test_dns_untouched_save_2463 import _setup
 
@@ -160,11 +161,10 @@ def test_a_whole_value_is_not_named() -> None:
     assert AUDIT_INCOMPLETE_KEY not in out["new_value"]
 
 
-def test_a_secret_field_of_a_deleted_row_is_never_stored() -> None:
-    key = DNSTSIGKey(
-        name="k", algorithm="hmac-sha256", secret_encrypted=b"gAAAAA-not-to-be-stored"
-    )
-    old = audit_deleted_row(key)
+@pytest.mark.asyncio
+async def test_a_secret_field_of_a_deleted_row_is_never_stored(db_session: AsyncSession) -> None:
+    key = DNSTSIGKey(name="k", algorithm="hmac-sha256", secret_encrypted=b"gAAAAA-not-to-be-stored")
+    old = await audit_deleted_row(db_session, key)
     assert "secret_encrypted" not in old
     assert old["secret_encrypted_set"] is True
     assert "secret_encrypted" in old[AUDIT_INCOMPLETE_KEY]
@@ -301,9 +301,7 @@ async def test_address_update_records_every_moved_column(
 
 
 @pytest.mark.asyncio
-async def test_untouched_saves_name_no_field(
-    client: AsyncClient, db_session: AsyncSession
-) -> None:
+async def test_untouched_saves_name_no_field(client: AsyncClient, db_session: AsyncSession) -> None:
     w = await _ipam(client, db_session)
     aid = await _address(client, w, "10.64.1.10")
     for url, rtype, rid, body in (
@@ -582,3 +580,22 @@ async def test_a_record_too_long_to_keep_says_so(
     audit = (await _audits(db_session, "delete", "dns_record", rid))[-1]
     assert audit.old_value is not None
     assert audit.old_value[AUDIT_INCOMPLETE_KEY] == ["value"]
+
+
+@pytest.mark.asyncio
+async def test_an_edit_reaching_a_trashed_reservation_records_old_and_new(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h, _subnet_id, _scope_id, row_id = await _setup_trashed(client, db_session)
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{row_id}",
+        headers=h,
+        json={"mac_address": "aa:bb:cc:dd:ee:99", "hostname": "host-2"},
+    )
+    assert r.status_code == 200, r.text
+    row = (await _audits(db_session, "update", "dhcp_static_assignment"))[-1]
+    assert row.changed_fields is not None and row.old_value is not None
+    assert {"mac_address", "hostname"} <= set(row.changed_fields)
+    assert set(row.old_value) == set(row.changed_fields)
+    assert row.new_value is not None and row.new_value["hostname"] == "host-2"
+    assert row.new_value["in_trash"] is True

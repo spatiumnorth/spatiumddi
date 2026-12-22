@@ -12618,7 +12618,7 @@ async def delete_record(
 
     ensure_superadmin(current_user)
 
-    deleted_row = audit_deleted_row(record)  # #883
+    deleted_row = await audit_deleted_row(db, record)  # #883
     await db.delete(record)
     await _check_render()
     await _push_delete()
@@ -13289,7 +13289,7 @@ async def bulk_delete_records(
                     resource_type="dns_record",
                     resource_id=str(rec.id),
                     resource_display=rec.fqdn,
-                    old_value=audit_deleted_row(rec),
+                    old_value=await audit_deleted_row(db, rec),
                     result="success",
                 )
             )

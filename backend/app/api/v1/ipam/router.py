@@ -1767,7 +1767,7 @@ async def _remove_linked_statics(
     # its scope's delete already retracted it.
     await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
     for static in statics:
-        audit_static_removed(db, user, static)
+        await audit_static_removed(db, user, static)
         await db.delete(static)
 
 
@@ -12069,7 +12069,7 @@ async def delete_alias(
             "dns_record",
             str(rec.id),
             rec.fqdn,
-            old_value=audit_deleted_row(rec),
+            old_value=await audit_deleted_row(db, rec),
         )
     )
     await db.delete(rec)
@@ -12290,7 +12290,7 @@ async def delete_address(
         await refuse_if_e911_bound(db, f"address {ip.address}", ip_ids=[ip.id])
     # The whole row as it was, before the reservation / DNS teardown below
     # edits it (#883).
-    deleted_row = audit_deleted_row(ip)
+    deleted_row = await audit_deleted_row(db, ip)
     await _remove_linked_statics(db, current_user, statics_rows)
 
     if permanent:
@@ -12394,7 +12394,7 @@ async def purge_orphans(
         }.values()
     )
     _require_static_delete(current_user, lingering_statics, "This purge")
-    deleted_rows = {ip.id: audit_deleted_row(ip) for ip in rows}  # #883
+    deleted_rows = {ip.id: await audit_deleted_row(db, ip) for ip in rows}  # #883
     await _remove_linked_statics(db, current_user, lingering_statics)
 
     # The aliases these orphans withdrew go with them (#2604).
@@ -14138,7 +14138,9 @@ async def _bulk_delete_addresses_impl(
         to_delete.append(ip)
 
     # The whole rows as they were, before anything below edits them (#883).
-    deleted_rows = {ip.id: audit_deleted_row(ip) for ip in to_delete} if body.permanent else {}
+    deleted_rows = (
+        {ip.id: await audit_deleted_row(db, ip) for ip in to_delete} if body.permanent else {}
+    )
 
     # Reservations first, as the single delete does (soft and permanent
     # alike): one batch per server, then audit + delete.

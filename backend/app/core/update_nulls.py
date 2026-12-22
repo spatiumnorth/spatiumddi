@@ -44,6 +44,7 @@ from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.audit_redact import is_secret_field_name, redact_audit_value
 
@@ -310,13 +311,19 @@ def audit_row_diff(before: Mapping[str, Any], obj: Any) -> dict[str, Any]:
     return audit_diff(before, {k: getattr(obj, k) for k in before})
 
 
-def audit_deleted_row(obj: Any) -> dict[str, Any]:
+async def audit_deleted_row(db: AsyncSession, obj: Any) -> dict[str, Any]:
     """``old_value`` for a permanent delete: the whole row (#883).
 
     Every column, so the row can be created again from the audit entry. A
     credential-named column is recorded only as ``<column>_set`` and named in
     ``AUDIT_INCOMPLETE_KEY``, as is any value stored only in part.
     """
+    # A flush earlier in the request can leave a column expired (``modified_at``
+    # is set by the server), and reading it here would be IO outside an await.
+    state = sa_inspect(obj)
+    stale = state.unloaded & set(_column_names(obj))
+    if state.persistent and stale:
+        await db.refresh(obj, attribute_names=sorted(stale))
     values: dict[str, Any] = {}
     secrets: dict[str, bool] = {}
     for k in _column_names(obj):

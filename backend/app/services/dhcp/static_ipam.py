@@ -51,7 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dns_names import host_in_zone_error_for_user
 from app.core.mac import canonicalize_mac
 from app.core.permissions import user_has_permission
-from app.core.update_nulls import audit_deleted_row
+from app.core.update_nulls import audit_deleted_row, audit_diff, snapshot
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment
@@ -1409,10 +1409,13 @@ def _static_audit_value(
     }
 
 
-def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssignment) -> None:
+async def audit_static_removed(
+    db: AsyncSession, user: User | None, st: DHCPStaticAssignment
+) -> None:
     """Audit a reservation removed as a side effect of an IPAM delete
     (GHSA-hxpx-gjqf-6p4f): the same ``dhcp_static_assignment`` row the
     statics endpoints write, so the removal leaves a trail as a reservation."""
+    deleted_row = await audit_deleted_row(db, st)
     _audit_static_change(
         db,
         user,
@@ -1420,7 +1423,7 @@ def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssi
         static_id=st.id,
         mac=_identity_label(st),
         ip=str(st.ip_address),
-        old_value=audit_deleted_row(st),
+        old_value=deleted_row,
     )
 
 
@@ -1559,7 +1562,7 @@ async def _sync_trashed_static(
             _identity_label(linked),
             str(linked.ip_address),
         )
-        deleted_row = audit_deleted_row(linked)  # #883
+        deleted_row = await audit_deleted_row(db, linked)  # #883
         await db.delete(linked)
         await db.flush()
         _audit_static_change(
@@ -1600,13 +1603,16 @@ async def _sync_trashed_static(
     perm_warning = _dhcp_permission_warning(acting_user, "write", row, verb="updated")
     if perm_warning is not None:
         return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
-    prev_mac = str(linked.mac_address) if linked.mac_address else None
-    prev_hostname = linked.hostname or ""
+    before = snapshot(linked, ("mac_address", "duid", "hostname", "description"))
     linked.mac_address = mac
     linked.duid = duid
     linked.hostname = hostname
     linked.description = description
     await db.flush()
+    diff = audit_diff(
+        before, {"mac_address": mac, "duid": duid, "hostname": hostname, "description": description}
+    )
+    diff["new_value"] = {**(diff["new_value"] or {}), "in_trash": True}
     _audit_static_change(
         db,
         acting_user,
@@ -1614,8 +1620,7 @@ async def _sync_trashed_static(
         static_id=linked.id,
         mac=_identity_label(linked),
         ip=str(linked.ip_address),
-        changed_fields=["mac_address", "duid", "hostname", "description"],
-        old_value={"mac_address": prev_mac, "hostname": prev_hostname, "in_trash": True},
+        **diff,
     )
     return IPAMStaticSync(static=linked, scope=scope, action="update")
 
@@ -1687,7 +1692,7 @@ async def sync_static_for_ipam_row(
             _identity_label(linked),
             str(linked.ip_address),
         )
-        deleted_row = audit_deleted_row(linked)  # #883
+        deleted_row = await audit_deleted_row(db, linked)  # #883
         await db.delete(linked)
         await db.flush()
         _audit_static_change(

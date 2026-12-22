@@ -399,7 +399,7 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
     scope = await db.get(DHCPScope, st.scope_id)
     if scope is not None:
         collect_wake(dhcp_group_channel(scope.group_id))
-    deleted_row = audit_deleted_row(st)  # #883 — the whole row, before the teardown
+    deleted_row = await audit_deleted_row(db, st)  # #883 — the whole row, before the teardown
     await push_static_change(db, st, action="delete")
     ip_audits: list[AuditLog] = []
     handovers = await detach_ipam_for_static(db, st, user=user, audits=ip_audits)
