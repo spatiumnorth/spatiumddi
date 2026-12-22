@@ -538,7 +538,9 @@ a `denied` row (`endpoint` as the resource, the method and path as the display)
 when the caller was authenticated and no gate already wrote one. Prefer a gate,
 or `SuperAdmin` for a superadmin-only handler, because the row then names the
 permission refused. A refusal with no request to attribute (the approval engine)
-leaves no row.
+leaves no row. Where a route needs `action` on several types at once, the row
+names the first of them the caller does not hold (#6126); the 403 itself lists
+all of them.
 
 ## The console mirrors the server, it does not enforce
 
