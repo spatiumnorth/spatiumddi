@@ -46,6 +46,10 @@ const SOURCE_LABELS: Record<NewDeviceSource, string> = {
   snmp: "SNMP",
   sweep: "Sweep",
   l2_sniff: "L2 sniff",
+  ipam: "IPAM edit",
+  dhcp_static: "DHCP reservation",
+  unifi: "UniFi",
+  proxmox: "Proxmox",
 };
 
 const SOURCE_COLORS: Record<NewDeviceSource, string> = {
@@ -53,6 +57,10 @@ const SOURCE_COLORS: Record<NewDeviceSource, string> = {
   snmp: "bg-violet-500/10 text-violet-700 dark:text-violet-400",
   sweep: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
   l2_sniff: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  ipam: "bg-slate-500/10 text-slate-700 dark:text-slate-400",
+  dhcp_static: "bg-indigo-500/10 text-indigo-700 dark:text-indigo-400",
+  unifi: "bg-sky-500/10 text-sky-700 dark:text-sky-400",
+  proxmox: "bg-orange-500/10 text-orange-700 dark:text-orange-400",
 };
 
 function SourcePill({ source }: { source: NewDeviceSource }) {

@@ -125,7 +125,9 @@ export function VspherePage() {
               <Boxes className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">VMware vSphere</h1>
               <span className="text-xs text-muted-foreground">
-                {countNoun(targets.length, "vCenter")} configured
+                {listError
+                  ? "count unavailable"
+                  : `${countNoun(targets.length, "vCenter")} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">
@@ -375,11 +377,15 @@ function DiscoveryModal({
 }) {
   const d = target.last_discovery;
   const vms = d?.vms ?? [];
+  // Sync Now takes a superadmin, so only one is told to use it (#5929).
+  const { isSuperadmin } = usePermissions();
   return (
     <Modal title={`Discovery — ${target.name}`} onClose={onClose} wide>
       {!d ? (
         <p className="text-sm text-muted-foreground">
-          No sync has completed yet. Use Sync Now, then reopen this view.
+          {isSuperadmin
+            ? "No sync has completed yet. Use Sync Now, then reopen this view."
+            : "No sync has completed yet. A superadmin can run a sync."}
         </p>
       ) : (
         <div className="space-y-3 text-xs">

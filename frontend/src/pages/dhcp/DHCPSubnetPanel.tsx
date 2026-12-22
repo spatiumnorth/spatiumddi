@@ -20,6 +20,7 @@ import {
 import { zebraBodyCls } from "@/lib/utils";
 import { FormError } from "@/components/ui/form-error";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
 import {
   APPROVAL_QUEUED_MESSAGE,
   CHANGE_REQUEST_QUERY_KEY,
@@ -437,6 +438,8 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
 export function DHCPSubnetPanel({ subnetId }: { subnetId: string }) {
   const [showCreate, setShowCreate] = useState(false);
   const perms = usePermissions();
+  // Every /dhcp route refuses a tenant user, whatever their roles (#5977).
+  const tenantRefusal = useTenantRefusal();
   const {
     data: scopes = [],
     isLoading,
@@ -461,8 +464,8 @@ export function DHCPSubnetPanel({ subnetId }: { subnetId: string }) {
           onClick={() => setShowCreate(true)}
           className="flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
           {...permissionGate(
-            perms.can("write", "dhcp_scope"),
-            NEEDS_SCOPE_WRITE,
+            !tenantRefusal && perms.can("write", "dhcp_scope"),
+            tenantRefusal ?? NEEDS_SCOPE_WRITE,
           )}
         >
           <Plus className="h-3.5 w-3.5" /> Create Scope

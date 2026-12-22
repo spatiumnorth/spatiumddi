@@ -1818,6 +1818,8 @@ _SLOT_VERSIONS_FILE = Path("/var/lib/spatiumddi/release-state/slot-versions.json
 # #1202 — each slot's image tag (see _IMAGE_TAG_REL), for spatiumddi-image-prune.
 _SLOT_IMAGE_TAGS_FILE = Path("/var/lib/spatiumddi/release-state/slot-image-tags.json")
 _ACTIVE_ROOT = Path("/")
+# #5973 — firstboot's "control plane not converged" record (Fleet shows it).
+_NOT_CONVERGED_FILE = Path("/var/lib/spatiumddi/release-state/control-plane-not-converged")
 _ACTIVE_RELEASE_FILE = Path("/etc/spatiumddi/appliance-release")
 
 
@@ -2112,6 +2114,18 @@ def cmd_rollback(_args) -> int:
     return 0
 
 
+def _clear_unstored_commit_record() -> None:
+    """Remove firstboot's record that this trial's commit was not stored: it
+    just was, so its warning about the next reboot no longer holds (#5973). A
+    record of a chart that never applied stays."""
+    try:
+        record = json.loads(_NOT_CONVERGED_FILE.read_text(encoding="utf-8"))
+        if isinstance(record, dict) and record.get("reason") == "commit-not-stored":
+            _NOT_CONVERGED_FILE.unlink()
+    except (OSError, ValueError):
+        pass  # no record, or not one to judge; the next converged boot removes it
+
+
 def cmd_set_default(args) -> int:
     """Durably set ANY slot as the default boot — generalised
     ``rollback`` that takes the target slot as an argument.
@@ -2176,6 +2190,8 @@ def cmd_set_default(args) -> int:
     if failed is not None:
         return failed
     _sync_mirror_esp()
+    if pair is not None and _slot_entry(pair[0]["partlabel"]) == target:
+        _clear_unstored_commit_record()
     print(f"  grubenv saved_entry = {_read_grubenv_default()}")
     return 0
 

@@ -811,6 +811,14 @@ uniqueness rules are **partial** unique indexes (`WHERE deleted_at IS NULL`), so
 a trashed reservation never holds the `(scope, mac)` / `(scope, ip)` slot against
 a live one.
 
+A reservation's address normally leaves IPAM with the scope and is re-created on
+Restore. One that something hangs off (a DNS alias, an E911 binding, a device
+descriptor) stays, and can be edited meanwhile. An edit by a user who may write
+reservations reaches the trashed reservation too (#5651). One that does not (no
+`write` / `delete` on `dhcp_static`, a MAC clash) stays on the address: Restore
+leaves the address as it is and warns that the restored reservation is out of
+step (#5925).
+
 ### Agentless write-through fires on the soft path (#616)
 
 Soft-delete means *stop serving*, and that has to hold on every backend. Kea
