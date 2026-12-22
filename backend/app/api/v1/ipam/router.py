@@ -51,7 +51,12 @@ from app.core.permissions import (
     type_level_allows,
     user_has_permission,
 )
-from app.core.update_nulls import apply_clear_list
+from app.core.update_nulls import (
+    apply_clear_list,
+    audit_deleted_row,
+    audit_row_diff,
+    stored_values,
+)
 from app.models.address_set import AddressSet
 from app.models.audit import AuditLog
 from app.models.auth import User
@@ -4299,6 +4304,7 @@ def _audit(
     resource_display: str,
     old_value: dict | None = None,
     new_value: dict | None = None,
+    changed_fields: list[str] | None = None,
 ) -> AuditLog:
     return AuditLog(
         user_id=user.id,
@@ -4310,8 +4316,31 @@ def _audit(
         resource_display=resource_display,
         old_value=old_value,
         new_value=new_value,
+        changed_fields=changed_fields,
         result="success",
     )
+
+
+async def _audit_row_update(
+    db: AsyncSession,
+    user: Any,
+    resource_type: str,
+    row: Any,
+    display: str,
+    before: dict[str, Any],
+    **extra: Any,
+) -> AuditLog:
+    """The audit row for an edit of ``row``: old -> new of every column that
+    moved since ``before`` (``stored_values``), read back as stored (#883).
+
+    ``extra`` is request detail that is not a column (``new_value`` only).
+    """
+    await db.flush()
+    await db.refresh(row, attribute_names=list(before))
+    diff = audit_row_diff(before, row)
+    if extra:
+        diff["new_value"] = {**(diff["new_value"] or {}), **extra}
+    return _audit(user, "update", resource_type, str(row.id), display, **diff)
 
 
 # ── Schemas ────────────────────────────────────────────────────────────────────
@@ -5830,7 +5859,7 @@ async def update_space(
     )
     await _assert_dns_groups_exist(db, body.dns_group_ids, already=space.dns_group_ids)
 
-    old = {"name": space.name, "description": space.description, "tags": space.tags}
+    before = stored_values(space)
     # Rename uniqueness pre-check (#491): the partial unique index on name
     # would otherwise raise a raw IntegrityError → 500 on a colliding rename.
     if body.name is not None and body.name != space.name:
@@ -5868,35 +5897,18 @@ async def update_space(
         setattr(space, field, value)
     for field in _space_nullable_clearable:
         if field in body.model_fields_set:
-            val = getattr(body, field)
-            setattr(space, field, val)
-            changes[field] = str(val) if isinstance(val, uuid.UUID) else val
+            setattr(space, field, getattr(body, field))
     # Handle DHCP fields explicitly so explicit null (clear) is preserved.
     if "dhcp_server_group_id" in body.model_fields_set:
         space.dhcp_server_group_id = body.dhcp_server_group_id
-        changes["dhcp_server_group_id"] = (
-            str(body.dhcp_server_group_id) if body.dhcp_server_group_id else None
-        )
     # VRF / routing annotations are nullable and explicit null is a
     # meaningful intent ("clear this field"). model_dump(exclude_none)
     # would have dropped them; re-apply explicitly.
     for vrf_field in ("vrf_name", "route_distinguisher", "route_targets"):
         if vrf_field in body.model_fields_set:
-            value = getattr(body, vrf_field)
-            setattr(space, vrf_field, value)
-            changes[vrf_field] = value
+            setattr(space, vrf_field, getattr(body, vrf_field))
 
-    db.add(
-        _audit(
-            current_user,
-            "update",
-            "ip_space",
-            str(space.id),
-            space.name,
-            old_value=old,
-            new_value=changes,
-        )
-    )
+    db.add(await _audit_row_update(db, current_user, "ip_space", space, space.name, before))
     await db.commit()
     await db.refresh(space)
     return space
@@ -6344,11 +6356,7 @@ async def update_block(
             creating=False,
         )
 
-    old = {
-        "name": block.name,
-        "description": block.description,
-        "parent_block_id": str(block.parent_block_id) if block.parent_block_id else None,
-    }
+    before = stored_values(block)
 
     # Handle parent_block_id (reparent) separately so we can run validation and
     # rollups. `parent_block_id` appearing in `model_fields_set` means the caller
@@ -6424,34 +6432,23 @@ async def update_block(
     )
     for field, value in changes.items():
         setattr(block, field, value)
-    for field in _block_nullable_clearable:
-        if field in body.model_fields_set:
-            val = getattr(body, field)
-            setattr(block, field, val)
-            changes[field] = str(val) if isinstance(val, uuid.UUID) else val
-    # Handle DNS fields explicitly so boolean False and explicit null are preserved
-    dns_fields = {"dns_group_ids", "dns_zone_id", "dns_additional_zone_ids", "dns_inherit_settings"}
-    for field in dns_fields & body.model_fields_set:
+    # Nullable columns (#502), then the DNS / DHCP fields, where boolean False
+    # and an explicit null must be preserved.
+    explicit = {
+        *_block_nullable_clearable,
+        "dns_group_ids",
+        "dns_zone_id",
+        "dns_additional_zone_ids",
+        "dns_inherit_settings",
+        "dhcp_server_group_id",
+        "dhcp_inherit_settings",
+    }
+    for field in explicit & body.model_fields_set:
         setattr(block, field, getattr(body, field))
-        changes[field] = getattr(body, field)
-    # Same treatment for the DHCP fields.
-    dhcp_fields = {"dhcp_server_group_id", "dhcp_inherit_settings"}
-    for field in dhcp_fields & body.model_fields_set:
-        val = getattr(body, field)
-        setattr(block, field, val)
-        changes[field] = str(val) if isinstance(val, uuid.UUID) else val
-    if reparent_requested:
-        changes["parent_block_id"] = str(body.parent_block_id) if body.parent_block_id else None
 
     db.add(
-        _audit(
-            current_user,
-            "update",
-            "ip_block",
-            str(block.id),
-            f"{block.network} ({block.name})",
-            old_value=old,
-            new_value=changes,
+        await _audit_row_update(
+            db, current_user, "ip_block", block, f"{block.network} ({block.name})", before
         )
     )
     await db.flush()
@@ -8310,6 +8307,7 @@ async def deprecate_stale_ips(
                     "reason": "stale_ip_deprecate",
                     "batch_id": str(batch_id),
                 },
+                changed_fields=["status"],
             )
         )
         deprecated += 1
@@ -8674,16 +8672,7 @@ async def update_subnet(
             creating=False,
         )
 
-    old = {
-        "name": subnet.name,
-        "description": subnet.description,
-        "gateway": str(subnet.gateway) if subnet.gateway else None,
-        "status": subnet.status,
-        "vlan_id": subnet.vlan_id,
-        "vlan_ref_id": str(subnet.vlan_ref_id) if subnet.vlan_ref_id else None,
-    }
-    # setattr uses the raw Python values (UUID stays a UUID for the FK);
-    # the audit log needs a JSON-safe projection so uuid.UUID → str.
+    before = stored_values(subnet)
     exclude_fields = {
         "manage_auto_addresses",
         "dns_group_ids",
@@ -8712,7 +8701,6 @@ async def update_subnet(
         "vlan_id",
     }
     changes = body.model_dump(exclude_none=True, exclude=exclude_fields)
-    changes_for_audit = body.model_dump(mode="json", exclude_none=True, exclude=exclude_fields)
     for field, value in changes.items():
         setattr(subnet, field, value)
     # Handle DNS fields explicitly so boolean False and explicit null are preserved
@@ -8722,9 +8710,7 @@ async def update_subnet(
     # Same treatment for DHCP fields.
     dhcp_fields = {"dhcp_server_group_id", "dhcp_inherit_settings"}
     for field in dhcp_fields & body.model_fields_set:
-        val = getattr(body, field)
-        setattr(subnet, field, val)
-        changes_for_audit[field] = str(val) if isinstance(val, uuid.UUID) else val
+        setattr(subnet, field, getattr(body, field))
 
     # spatiumddi#1065 / #1066 — an opt-in or a binding sent for THIS subnet
     # makes the subnet's own settings the effective ones, the same rule
@@ -8737,18 +8723,13 @@ async def update_subnet(
     # ``{"ddns_inherit_settings": true}`` on its own still re-inherits.
     if body.ddns_enabled is True:
         subnet.ddns_inherit_settings = False
-        changes_for_audit["ddns_inherit_settings"] = False
     if body.dns_zone_id:
         subnet.dns_inherit_settings = False
-        changes_for_audit["dns_inherit_settings"] = False
 
     # Planned decommission date (issue #46). Explicitly applied (not via
     # the exclude_none dump) so an operator CAN clear it back to null.
     if "decom_date" in body.model_fields_set:
         subnet.decom_date = body.decom_date
-        changes_for_audit["decom_date"] = (
-            body.decom_date.isoformat() if body.decom_date is not None else None
-        )
 
     # Nullable scalars/FKs the operator must be able to clear (#502) — same
     # explicit model_fields_set treatment as decom_date, because exclude_none
@@ -8766,9 +8747,7 @@ async def update_subnet(
         "vlan_id",
     ):
         if _field in body.model_fields_set:
-            _val = getattr(body, _field)
-            setattr(subnet, _field, _val)
-            changes_for_audit[_field] = str(_val) if isinstance(_val, uuid.UUID) else _val
+            setattr(subnet, _field, getattr(body, _field))
 
     # A moved gateway is reserved the way create_subnet reserves a new subnet's
     # gateway, so Next available never offers it to a host (#3317, the third
@@ -8858,15 +8837,20 @@ async def update_subnet(
                 await db.flush()
                 await _update_utilization(db, subnet.id)
 
+    # ``manage_auto_addresses`` is not a column (it adds or removes rows), so
+    # it is noted beside the columns that moved.
+    extra: dict[str, Any] = {}
+    if body.manage_auto_addresses is not None:
+        extra["manage_auto_addresses"] = body.manage_auto_addresses
     db.add(
-        _audit(
+        await _audit_row_update(
+            db,
             current_user,
-            "update",
             "subnet",
-            str(subnet.id),
+            subnet,
             f"{subnet.network} ({subnet.name})",
-            old_value=old,
-            new_value=changes_for_audit,
+            before,
+            **extra,
         )
     )
     await db.flush()
@@ -11642,12 +11626,7 @@ async def update_address(
         new_status, str(new_mac) if new_mac else None, new_duid, str(ip.address)
     )
 
-    old = {
-        "status": ip.status,
-        "hostname": ip.hostname,
-        "mac_address": str(ip.mac_address) if ip.mac_address else None,
-        "duid": ip.duid,
-    }
+    before = stored_values(ip)
     old_status = ip.status
 
     # Collision check — only on fields the client actually touched. We use
@@ -11761,16 +11740,11 @@ async def update_address(
     await validate_custom_field_values(
         db, "ip_address", changes.get("custom_fields"), stored=ip.custom_fields
     )
-    changes_for_audit = body.model_dump(
-        mode="json", exclude_unset=True, exclude={"dns_zone_id", "force"}
-    )
     # Track whether any integration-relevant soft field is genuinely
     # changing — used to decide if we stamp ``user_modified_at`` so
     # the reconcilers know to skip overwrites of those fields.
     soft_fields = {"hostname", "description", "status", "mac_address", "duid"}
     soft_field_actually_changed = False
-    if "icon" in changes:
-        old["icon"] = ip.icon
     for field, value in changes.items():
         if field in soft_fields and getattr(ip, field) != value:
             soft_field_actually_changed = True
@@ -11836,9 +11810,6 @@ async def update_address(
             # removal sticks: otherwise Sync DNS, or a later unrelated edit,
             # would publish the records there again (#2172). The clear wins
             # over extra_zone_ids sent in the same request.
-            if ip.extra_zone_ids:
-                old["extra_zone_ids"] = list(ip.extra_zone_ids)
-                changes_for_audit["extra_zone_ids"] = []
             await _clear_ip_dns_zone(db, ip, subnet)
         else:
             await _sync_dns_record(db, ip, subnet, action="delete")
@@ -11847,7 +11818,7 @@ async def update_address(
         and not dns_zone_explicit
         and not extras_changed
         and ip.forward_zone_id is None
-        and not (old["hostname"] != ip.hostname)
+        and not (before["hostname"] != ip.hostname)
     ):
         # An address with no forward zone and an unchanged hostname has no DNS
         # presence to keep in step — an untouched Save must not resolve the
@@ -11904,17 +11875,7 @@ async def update_address(
         db, ip, created_by_user_id=current_user.id, user=current_user
     )
 
-    db.add(
-        _audit(
-            current_user,
-            "update",
-            "ip_address",
-            str(ip.id),
-            str(ip.address),
-            old_value=old,
-            new_value=changes_for_audit,
-        )
-    )
+    db.add(await _audit_row_update(db, current_user, "ip_address", ip, str(ip.address), before))
 
     # Update utilization if status changed (available ↔ non-available)
     status_was_available = old_status == "available"
@@ -12108,7 +12069,7 @@ async def delete_alias(
             "dns_record",
             str(rec.id),
             rec.fqdn,
-            old_value={"name": rec.name, "record_type": rec.record_type, "value": rec.value},
+            old_value=audit_deleted_row(rec),
         )
     )
     await db.delete(rec)
@@ -12327,6 +12288,9 @@ async def delete_address(
     # would already have left the process.
     if permanent:
         await refuse_if_e911_bound(db, f"address {ip.address}", ip_ids=[ip.id])
+    # The whole row as it was, before the reservation / DNS teardown below
+    # edits it (#883).
+    deleted_row = audit_deleted_row(ip)
     await _remove_linked_statics(db, current_user, statics_rows)
 
     if permanent:
@@ -12344,7 +12308,7 @@ async def delete_address(
                 "ip_address",
                 str(ip.id),
                 str(ip.address),
-                old_value={"address": str(ip.address), "status": ip.status},
+                old_value=deleted_row,
             )
         )
         await db.delete(ip)
@@ -12370,6 +12334,7 @@ async def delete_address(
                 str(ip.address),
                 old_value={"status": old_status},
                 new_value={"status": "orphan"},
+                changed_fields=["status"],
             )
         )
         await db.flush()
@@ -12429,6 +12394,7 @@ async def purge_orphans(
         }.values()
     )
     _require_static_delete(current_user, lingering_statics, "This purge")
+    deleted_rows = {ip.id: audit_deleted_row(ip) for ip in rows}  # #883
     await _remove_linked_statics(db, current_user, lingering_statics)
 
     # The aliases these orphans withdrew go with them (#2604).
@@ -12447,7 +12413,7 @@ async def purge_orphans(
                 "ip_address",
                 str(ip.id),
                 str(ip.address),
-                old_value={"address": str(ip.address), "status": "orphan"},
+                old_value=deleted_rows[ip.id],
             )
         )
         await db.delete(ip)
@@ -13694,12 +13660,14 @@ async def bulk_edit_subnets(
             not_found.append(sid)
             continue
 
-        old = {k: getattr(subnet, k, None) for k in changes.keys()}
+        before = stored_values(subnet)
         for field, value in changes.items():
             if field in ("tags", "custom_fields"):
                 value = _merge_dict_patch(getattr(subnet, field, None), value)
             setattr(subnet, field, value)
 
+        diff = audit_row_diff(before, subnet)
+        diff["new_value"] = {**(diff["new_value"] or {}), "batch_id": str(batch_id)}
         db.add(
             _audit(
                 current_user,
@@ -13707,8 +13675,7 @@ async def bulk_edit_subnets(
                 "subnet",
                 str(subnet.id),
                 f"{subnet.network} ({subnet.name})",
-                old_value={**{k: (str(v) if v is not None else None) for k, v in old.items()}},
-                new_value={**changes, "batch_id": str(batch_id)},
+                **diff,
             )
         )
         updated += 1
@@ -14170,6 +14137,9 @@ async def _bulk_delete_addresses_impl(
             removed_statics[st.id] = st
         to_delete.append(ip)
 
+    # The whole rows as they were, before anything below edits them (#883).
+    deleted_rows = {ip.id: audit_deleted_row(ip) for ip in to_delete} if body.permanent else {}
+
     # Reservations first, as the single delete does (soft and permanent
     # alike): one batch per server, then audit + delete.
     await _remove_linked_statics(db, current_user, list(removed_statics.values()))
@@ -14199,7 +14169,7 @@ async def _bulk_delete_addresses_impl(
                     "ip_address",
                     str(ip.id),
                     str(ip.address),
-                    old_value={"address": str(ip.address), "status": ip.status},
+                    old_value=deleted_rows[ip.id],
                     new_value={"batch_id": str(batch_id)},
                 )
             )
@@ -14216,6 +14186,7 @@ async def _bulk_delete_addresses_impl(
                     str(ip.address),
                     old_value={"status": old_status},
                     new_value={"status": "orphan", "batch_id": str(batch_id)},
+                    changed_fields=["status"],
                 )
             )
         subnets_touched.add(ip.subnet_id)
@@ -14478,9 +14449,7 @@ async def bulk_edit_addresses(
                 )
                 continue
 
-            old: dict[str, Any] = {}
-            for k in scalar_changes:
-                old[k] = getattr(ip, k, None)
+            before = stored_values(ip)
             for k, v in scalar_changes.items():
                 setattr(ip, k, v)
             # Mirror single-edit (#509): moving off "reserved" clears the TTL so
@@ -14496,13 +14465,9 @@ async def bulk_edit_addresses(
                 touched_subnets.add(ip.subnet_id)
 
             if tags_patch is not None:
-                merged = _merge_dict_patch(ip.tags, tags_patch)
-                old["tags"] = ip.tags or {}
-                ip.tags = merged
+                ip.tags = _merge_dict_patch(ip.tags, tags_patch)
             if cf_patch is not None:
-                merged_cf = _merge_dict_patch(ip.custom_fields, cf_patch)
-                old["custom_fields"] = ip.custom_fields or {}
-                ip.custom_fields = merged_cf
+                ip.custom_fields = _merge_dict_patch(ip.custom_fields, cf_patch)
 
             if apply_zone:
                 subnet = subnet_cache.get(ip.subnet_id)
@@ -14511,10 +14476,7 @@ async def bulk_edit_addresses(
                     if subnet is not None:
                         subnet_cache[ip.subnet_id] = subnet
                 if subnet is not None:
-                    old["forward_zone_id"] = str(ip.forward_zone_id) if ip.forward_zone_id else None
                     if new_zone_id is None:
-                        if ip.extra_zone_ids:
-                            old["extra_zone_ids"] = list(ip.extra_zone_ids)
                         # ``""`` clears (#2172): the same removal single Edit
                         # runs for zone None. An ``"update"`` with
                         # ``zone_id=None`` would resolve a zone instead, moving
@@ -14533,19 +14495,6 @@ async def bulk_edit_addresses(
                             refusal_user=current_user,
                         )
 
-            audit_rows.append(
-                _audit(
-                    current_user,
-                    "update",
-                    "ip_address",
-                    str(ip.id),
-                    str(ip.address),
-                    old_value={
-                        k: (str(v) if isinstance(v, uuid.UUID) else v) for k, v in old.items()
-                    },
-                    new_value={**changes, "batch_id": str(batch_id)},
-                )
-            )
             # #1629 walk — bulk edit ran no reservation sync at all: rows
             # bulk-set to ``static_dhcp`` got no reservation, and a linked
             # row bulk-set away from it kept serving its reservation in
@@ -14562,6 +14511,11 @@ async def bulk_edit_addresses(
                     address=str(ip.address),
                     warning=dhcp_sync.warning,
                 )
+            diff = audit_row_diff(before, ip)
+            diff["new_value"] = {**(diff["new_value"] or {}), "batch_id": str(batch_id)}
+            audit_rows.append(
+                _audit(current_user, "update", "ip_address", str(ip.id), str(ip.address), **diff)
+            )
             updated += 1
 
     db.add_all(audit_rows)

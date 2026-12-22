@@ -51,6 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dns_names import host_in_zone_error_for_user
 from app.core.mac import canonicalize_mac
 from app.core.permissions import user_has_permission
+from app.core.update_nulls import audit_deleted_row
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment
@@ -1419,13 +1420,7 @@ def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssi
         static_id=st.id,
         mac=_identity_label(st),
         ip=str(st.ip_address),
-        old_value={
-            "scope_id": str(st.scope_id),
-            "ip_address": str(st.ip_address),
-            "mac_address": str(st.mac_address) if st.mac_address else None,
-            "duid": st.duid,
-            "hostname": st.hostname or "",
-        },
+        old_value=audit_deleted_row(st),
     )
 
 
@@ -1564,10 +1559,17 @@ async def _sync_trashed_static(
             _identity_label(linked),
             str(linked.ip_address),
         )
+        deleted_row = audit_deleted_row(linked)  # #883
         await db.delete(linked)
         await db.flush()
         _audit_static_change(
-            db, acting_user, "delete", static_id=deleted_id, mac=deleted_mac, ip=deleted_ip
+            db,
+            acting_user,
+            "delete",
+            static_id=deleted_id,
+            mac=deleted_mac,
+            ip=deleted_ip,
+            old_value=deleted_row,
         )
         return IPAMStaticSync(static=None, scope=scope, action="delete")
     try:
@@ -1685,6 +1687,7 @@ async def sync_static_for_ipam_row(
             _identity_label(linked),
             str(linked.ip_address),
         )
+        deleted_row = audit_deleted_row(linked)  # #883
         await db.delete(linked)
         await db.flush()
         _audit_static_change(
@@ -1694,6 +1697,7 @@ async def sync_static_for_ipam_row(
             static_id=deleted_id,
             mac=deleted_mac,
             ip=deleted_ip,
+            old_value=deleted_row,
         )
         return IPAMStaticSync(static=None, scope=scope, action="delete")
 
