@@ -1096,6 +1096,75 @@ def _format_forwarder(entry: str, opts: dict[str, Any]) -> str:
     return out
 
 
+# #6050 — a top-level ``dnssec-policy`` block as ``_render_dnssec_policies``
+# writes it: the only text copied out of named.conf for the second look, so no
+# key statement or include goes with it.
+_POLICY_BLOCK = re.compile(r'^dnssec-policy "([^"\n]+)" \{\n.*?^\};\n', re.MULTILINE | re.DOTALL)
+# For all of the policy checks together.
+_POLICY_CHECK_TIMEOUT_S = 30.0
+# Refused policies named in one report; the control plane keeps 2000 characters.
+_POLICY_REPORT_MAX = 5
+
+
+def _explain_silent_refusal(conf: str, scratch: Path, silent: str) -> str:
+    """What to report when ``named-checkconf`` refused ``conf`` without a word.
+
+    BIND 9.20 prints nothing when it refuses a ``dnssec-policy`` used by a zone
+    inside a ``view``, but gives its reason when the policy stands alone. So
+    each policy is checked in a file of its own, which also says which one it
+    is. ``silent`` is the report of the run that said nothing.
+    """
+    deadline = time.monotonic() + _POLICY_CHECK_TIMEOUT_S
+    refused: list[str] = []
+    total = unchecked = 0
+    for match in _POLICY_BLOCK.finditer(conf):
+        total += 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            unchecked += 1
+            continue
+        try:
+            with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+                path = Path(tmp) / "policy.conf"
+                path.write_text(match.group(0))
+                res = subprocess.run(
+                    ["named-checkconf", str(path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=remaining,
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            unchecked += 1
+            continue
+        if res.returncode < 0:
+            unchecked += 1
+        elif res.returncode > 0:
+            said = (res.stdout or "").strip() or (res.stderr or "").strip()
+            own_line = re.compile(rf"^{re.escape(str(path))}:\d+: ")
+            reason = "; ".join(own_line.sub("", line) for line in said.splitlines())
+            refused.append(
+                f'DNSSEC policy "{match.group(1)}" is refused: '
+                f"{reason or 'no reason given'}"
+            )
+    if refused:
+        more = len(refused) - _POLICY_REPORT_MAX
+        if more > 0:
+            refused[_POLICY_REPORT_MAX:] = [f"and {more} more refused policies"]
+        return "\n".join(refused)
+    if unchecked:
+        looked = f"{unchecked} of {total} DNSSEC policies could not be checked on their own"
+    elif total:
+        looked = f"each DNSSEC policy ({total}) is accepted on its own"
+    else:
+        looked = "the config defines no DNSSEC policy to check on its own"
+    return (
+        f"{silent}. named-checkconf gave no reason, and {looked}. Check what "
+        "changed last in this server group: its views, the zones in them, its "
+        "DNSSEC settings and its options"
+    )
+
+
 #: BIND 9.20's range for a ``dnssec-policy`` key lifetime in days (#3411),
 #: verified against named-checkconf 9.20.30: a negative count is not a
 #: duration, past 49710 days it no longer fits BIND's 32-bit seconds, and a KSK
@@ -4920,6 +4989,10 @@ class Bind9Driver(DriverBase):
                     f"no output (exit status {res.returncode}, "
                     f"command: named-checkconf {check_conf})"
                 )
+                # A refusal with no reason may be a dnssec-policy (#6050). A
+                # killed run refused nothing, so it gets no second look.
+                if res.returncode > 0:
+                    detail = _explain_silent_refusal(conf.read_text(), new_dir, detail)
             raise RuntimeError(f"named-checkconf failed: {detail}")
         self._check_zone_files(new_dir)
 

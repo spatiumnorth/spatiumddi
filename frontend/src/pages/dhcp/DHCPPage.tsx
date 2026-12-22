@@ -3065,6 +3065,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
           <option value="">All states</option>
           <option value="expired">Expired</option>
           <option value="released">Released</option>
+          <option value="declined">Declined</option>
           <option value="removed">Removed</option>
           <option value="superseded">Superseded</option>
         </select>
