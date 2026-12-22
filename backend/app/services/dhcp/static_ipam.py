@@ -91,7 +91,6 @@ __all__ = [
     "remove_ipam_for_scope_statics",
     "remove_ipam_for_static",
     "scope_alias_count",
-    "settle_overwrite_rows",
     "settle_planned_rows",
     "static_aliases",
     "sweep_orphaned_static_mirrors",
