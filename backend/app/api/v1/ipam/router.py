@@ -13826,6 +13826,10 @@ async def allocate_next_ip(
             space_id=subnet.space_id,
         )
         if warnings:
+            # As on the create: an address-set delegate learns that a name or
+            # MAC is taken, not by which address elsewhere (#2438).
+            if _subnet_write_is_scoped(current_user):
+                warnings = await _redact_foreign_collisions(db, current_user, subnet_id, warnings)
             raise _collision_http_exc(warnings)
 
     chosen = (
