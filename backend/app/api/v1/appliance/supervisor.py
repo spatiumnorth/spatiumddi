@@ -97,7 +97,7 @@ from app.core.auth_throttle import (
     refund_pairing_attempt,
 )
 from app.core.db_transient import is_transient_db_error
-from app.core.denial_audit import note_denial_audited
+from app.core.denial_audit import AgentAuthRefused, note_denial_audited
 from app.core.permissions import is_effective_superadmin, require_permission
 from app.core.responses import PlainTextStreamResponse
 from app.core.versions import includes_release, is_installed_target, upgrade_direction
@@ -784,7 +784,9 @@ REVOCATION_REVOKED = "revoked"
 REVOCATION_UNKNOWN = "unknown"
 
 
-def _heartbeat_refusal(row: Appliance | None) -> HTTPException | None:
+def _heartbeat_refusal(
+    row: Appliance | None, claimed_id: uuid.UUID | None = None
+) -> HTTPException | None:
     """The revocation refusal a heartbeat for ``row`` answers, or None.
 
     ``None`` row (no row the credential opens: deleted, or a token that is
@@ -793,16 +795,23 @@ def _heartbeat_refusal(row: Appliance | None) -> HTTPException | None:
     whose row was revoked or deleted while it was held answers exactly what
     a fresh heartbeat would, instead of 500ing on the response model."""
     if row is None:
-        return HTTPException(
+        return AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
             "Invalid appliance or session.",
             headers={REVOCATION_HEADER: REVOCATION_UNKNOWN},
+            agent="supervisor",
+            reason="unknown_appliance_or_session",
+            subject_id=claimed_id,
         )
     if row.state == APPLIANCE_STATE_REVOKED:
-        return HTTPException(
+        return AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
             "Appliance has been revoked. Re-authorize on the Fleet page to restore.",
             headers={REVOCATION_HEADER: REVOCATION_REVOKED},
+            agent="supervisor",
+            reason="revoked",
+            subject_id=row.id,
+            proven=True,
         )
     return None
 
@@ -929,9 +938,11 @@ async def self_register_bootstrap(
             token_presented=bool(body.bootstrap_token),
             source_ip=_client_ip(request),
         )
-        raise HTTPException(
+        raise AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
-            detail="Self-bootstrap unavailable on this host",
+            "Self-bootstrap unavailable on this host",
+            agent="supervisor",
+            reason="bad_bootstrap_token",
         )
 
     # Host role-config gate — read /etc/spatiumddi-host/role-config
@@ -1196,13 +1207,15 @@ async def supervisor_register(
             # keeps its pairing code and retries (#4433). Nothing here depends
             # on the code, so there is no oracle to protect.
             await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-            raise HTTPException(
+            raise AgentAuthRefused(
                 status.HTTP_403_FORBIDDEN,
                 {
                     "reason": exc.reason,
                     "message": _REGISTER_PROOF_MESSAGES.get(exc.reason, "Registration refused."),
                 },
                 headers={REGISTER_REFUSAL_HEADER: exc.reason},
+                agent="supervisor",
+                reason="registration_proof_refused",
             ) from None
         except RegisterProofUnavailable:
             await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
@@ -1244,9 +1257,12 @@ async def supervisor_register(
                     last_reported_version=existing.supervisor_version,
                 )
                 await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-                raise HTTPException(
+                raise AgentAuthRefused(
                     status.HTTP_403_FORBIDDEN,
                     _UNSIGNED_REGISTER_REFUSED,
+                    agent="supervisor",
+                    reason="unsigned_registration",
+                    subject_id=existing.id,
                 )
             try:
                 allowed, _ip_failures, _global_failures = await claim_pairing_attempt(client_ip)
@@ -1774,7 +1790,13 @@ async def supervisor_poll(
     valid = row is not None and verify_session_token(body.session_token, row.session_token_hash)
     if not valid:
         await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid appliance or session.")
+        raise AgentAuthRefused(
+            status.HTTP_403_FORBIDDEN,
+            "Invalid appliance or session.",
+            agent="supervisor",
+            reason="unknown_appliance_or_session",
+            subject_id=body.appliance_id,
+        )
 
     assert row is not None  # narrowed by valid above
 
@@ -2860,7 +2882,13 @@ async def _supervisor_heartbeat(
             appliance_id=str(body.appliance_id),
         )
         await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, exc.detail) from exc
+        raise AgentAuthRefused(
+            status.HTTP_401_UNAUTHORIZED,
+            exc.detail,
+            agent="supervisor",
+            reason="replayed_signature",
+            subject_id=body.appliance_id,
+        ) from exc
     except CertAuthFailed as exc:
         # #5175 — an expired cert is remembered so that, when the session
         # token below does not rescue the request, the refusal carries the
@@ -2894,9 +2922,13 @@ async def _supervisor_heartbeat(
         # claiming to be B).
         if cert_principal.appliance.id != body.appliance_id:
             await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-            raise HTTPException(
+            raise AgentAuthRefused(
                 status.HTTP_403_FORBIDDEN,
                 "Cert subject mismatch.",
+                agent="supervisor",
+                reason="cert_subject_mismatch",
+                subject_id=cert_principal.appliance.id,
+                proven=True,
             )
         row = cert_principal.appliance
     else:
@@ -2933,12 +2965,15 @@ async def _supervisor_heartbeat(
                 # its certificate is not, so the supervisor must not count a
                 # revocation strike. A deleted or revoked row keeps the marker
                 # below, so an expired cert never stops a teardown.
-                raise HTTPException(
+                raise AgentAuthRefused(
                     status.HTTP_403_FORBIDDEN,
                     cert_expired.detail,
                     headers=cert_expired.headers,
+                    agent="supervisor",
+                    reason="cert_expired",
+                    subject_id=row.id,
                 )
-            refusal = _heartbeat_refusal(None)
+            refusal = _heartbeat_refusal(None, body.appliance_id)
             assert refusal is not None
             raise refusal
 
@@ -3851,7 +3886,7 @@ async def _supervisor_heartbeat(
             # reported again next beat, never lost.
             answered_at = datetime.now(UTC)
             fresh = await db.get(Appliance, held_appliance_id, populate_existing=True)
-            refusal = _heartbeat_refusal(fresh)
+            refusal = _heartbeat_refusal(fresh, body.appliance_id)
             if refusal is not None:
                 logger.info(
                     "supervisor_heartbeat_refused_after_hold",
@@ -8818,16 +8853,27 @@ async def _cert_principal(request: Request, db: AsyncSession, *, body_streamed: 
 
             await defer_if_restoring(db, "the request")
         logger.warning("appliance.k8s_proxy.cert_auth_failed", reason=exc.reason)
-        raise HTTPException(exc.status_code, "Invalid appliance client cert.") from exc
+        raise AgentAuthRefused(
+            exc.status_code,
+            "Invalid appliance client cert.",
+            agent="supervisor",
+            reason="cert_rejected",
+        ) from exc
     if principal is None:
-        raise HTTPException(
+        raise AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
             "Cert headers required for kubeapi proxy.",
+            agent="supervisor",
+            reason="no_cert",
         )
     if principal.appliance.state != APPLIANCE_STATE_APPROVED:
-        raise HTTPException(
+        raise AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
             f"Appliance in state {principal.appliance.state!r}; proxy disabled.",
+            agent="supervisor",
+            reason="appliance_not_approved",
+            subject_id=principal.appliance.id,
+            proven=True,
         )
     return principal
 
@@ -9792,7 +9838,14 @@ async def pcap_upload(
             appliance_id=str(appliance.id),
             capture_id=str(capture_id),
         )
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid appliance client cert.")
+        raise AgentAuthRefused(
+            status.HTTP_403_FORBIDDEN,
+            "Invalid appliance client cert.",
+            agent="supervisor",
+            reason="body_signature_mismatch",
+            subject_id=appliance.id,
+            proven=True,
+        )
 
     if size == 0:
         # Stopped before the first packet flushed. Never leave a 0-byte file
