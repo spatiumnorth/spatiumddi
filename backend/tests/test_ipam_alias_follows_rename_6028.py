@@ -17,7 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPScope, DHCPServerGroup
 from app.models.dns import DNSRecord, DNSRecordOp, DNSZone
-from app.models.ipam import Subnet
+from app.models.ipam import IPAddress, Subnet
+from app.services.dns.ddns import apply_ddns_for_lease
+from tests.test_ddns_lease_rename_1618 import _setup as _ddns_subnet
 from tests.test_ipam_alias_cname_exclusive_2080 import _alloc, _setup
 
 ADDR = "10.98.5.31"
@@ -265,3 +267,95 @@ async def test_a_background_sync_of_a_nameless_address_trashes_the_cname_only(
 
     assert await _record(db_session, zone.id, "www") is None
     assert await _value(db_session, zone.id, "ftp") == ADDR
+
+
+@pytest.mark.asyncio
+async def test_a_cname_cannot_be_restored_by_hand_while_the_address_has_no_name(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Restored then, it would carry the name the address gave up, and answer for
+    whatever machine takes that name next."""
+    headers, sid, zone = await _setup(client, db_session)
+    ip_id = await _aliased(client, headers, sid)
+    rec = await _record(db_session, zone.id, "www")
+    assert rec is not None
+    rec_id = rec.id
+    await _put(client, headers, ip_id, hostname="")
+
+    r = await client.post(f"/api/v1/admin/trash/dns_record/{rec_id}/restore", headers=headers)
+
+    assert r.status_code == 409, r.text
+    assert "has no name" in r.json()["detail"]
+    assert await _value(db_session, zone.id, "www") is None
+
+    # Naming it is the way back.
+    await _put(client, headers, ip_id, hostname="h2")
+    assert await _value(db_session, zone.id, "www") == _fqdn("h2", zone)
+
+
+@pytest.mark.asyncio
+async def test_an_import_that_renames_and_a_bulk_zone_change_repoint_the_cname(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone = await _setup(client, db_session)
+    ip_id = await _aliased(client, headers, sid)
+
+    r = await client.post(
+        "/api/v1/ipam/import/addresses/commit",
+        headers=headers,
+        data={"subnet_id": sid, "strategy": "overwrite"},
+        files={"file": ("a.csv", f"address,hostname\n{ADDR},h-imported\n", "text/csv")},
+    )
+    assert r.status_code == 200, r.text
+    assert await _value(db_session, zone.id, "www") == _fqdn("h-imported", zone)
+
+    other = DNSZone(
+        group_id=zone.group_id,
+        name=f"o{uuid.uuid4().hex[:6]}.example.",
+        zone_type="primary",
+        kind="forward",
+        primary_ns="ns1.example.",
+        admin_email="admin.example.",
+    )
+    db_session.add(other)
+    await db_session.commit()
+    r = await client.post(
+        "/api/v1/ipam/addresses/bulk-edit",
+        headers=headers,
+        json={"ip_ids": [ip_id], "changes": {"dns_zone_id": str(other.id)}},
+    )
+    assert r.status_code == 200, r.text
+    # The alias stays in its zone and names the host where it now lives.
+    assert await _value(db_session, zone.id, "www") == _fqdn("h-imported", other)
+
+
+@pytest.mark.asyncio
+async def test_a_lease_that_renames_its_client_repoints_the_cname(db_session: AsyncSession) -> None:
+    _server, subnet, zone, ip = await _ddns_subnet(db_session, 87)
+    row = IPAddress(subnet_id=subnet.id, address=ip, status="dhcp", auto_from_lease=True)
+    db_session.add(row)
+    await db_session.flush()
+    assert await apply_ddns_for_lease(
+        db_session, subnet=subnet, ipam_row=row, client_hostname="lap-a"
+    )
+    db_session.add(
+        DNSRecord(
+            zone_id=zone.id,
+            name="www",
+            fqdn=_fqdn("www", zone),
+            record_type="CNAME",
+            value=_fqdn("lap-a", zone),
+            auto_generated=True,
+            ip_alias=True,
+            ip_address_id=row.id,
+        )
+    )
+    row.hostname = "lap-b"  # what the lease ingest stamps before its DDNS runs
+    await db_session.commit()
+
+    assert await apply_ddns_for_lease(
+        db_session, subnet=subnet, ipam_row=row, client_hostname="lap-b"
+    )
+    await db_session.commit()
+
+    assert await _value(db_session, zone.id, "www") == _fqdn("lap-b", zone)

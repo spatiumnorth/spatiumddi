@@ -1815,7 +1815,10 @@ names the host the address is being renamed from.
 free for another machine to take. The aliases go to the Trash, audited, and
 naming the address again in Edit IP publishes them under the new name. Where
 the name is cleared by something else (a reservation, an import), the CNAME
-aliases go to the Trash and the A / AAAA aliases stay.
+aliases go to the Trash and the A / AAAA aliases stay. While the address has no
+name, the Trash refuses to restore a CNAME alias by hand (409): it would carry
+the name given up. Naming the address in Edit IP is the way back, and answers
+409 itself when another record has taken an alias's name meanwhile.
 
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
