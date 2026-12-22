@@ -5,6 +5,9 @@ delivery log so the Copilot can answer "which webhooks do we have
 configured?", "is the SIEM webhook delivering successfully?", "what
 events can I subscribe to?".
 
+``find_audit_forward_targets`` covers the other outbound path: the email,
+webhook and syslog forwarding targets and their last delivery result (#6036).
+
 Secrets are NEVER returned — the HMAC signing key on each
 ``EventSubscription.secret_encrypted`` is folded into a boolean
 ``secret_set`` marker, matching the redaction pattern the REST
@@ -27,9 +30,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import is_effective_superadmin
+from app.models.audit_forward import AuditForwardTarget
 from app.models.auth import User
 from app.models.event_subscription import EventOutbox, EventSubscription
 from app.services.ai.tools.base import register_tool
+from app.services.forward_secrets import reveal, url_display
+from app.services.forward_status import delivery_state
 
 
 def _superadmin_gate(user: User) -> dict[str, Any] | None:
@@ -96,6 +102,65 @@ async def list_webhooks(
             "max_attempts": s.max_attempts,
         }
         for s in rows
+    ]
+
+
+class FindAuditForwardTargetsArgs(BaseModel):
+    failing_only: bool = Field(
+        default=False, description="True = only targets whose latest delivery failed."
+    )
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+def _destination(t: AuditForwardTarget) -> str:
+    """Where a target sends, without the secret part of a webhook URL."""
+    if t.kind == "syslog":
+        return f"{t.host}:{t.port} {t.protocol}"
+    if t.kind == "smtp":
+        return f"{t.smtp_host}:{t.smtp_port} {t.smtp_security}"
+    return url_display(reveal(t.url_encrypted, field="url", target=t.name))
+
+
+@register_tool(
+    name="find_audit_forward_targets",
+    permission="superadmin",
+    description=(
+        "List the email, webhook and syslog targets that alerts and audit "
+        "events are forwarded to, with each one's last delivery result: "
+        "delivery_state (ok / failing / not_tried / unconfirmed for UDP "
+        "syslog), last_success_at, last_failure_at, failing_since and "
+        "last_error. Answers 'are my alert emails arriving?'. Read-only; "
+        "no secrets surfaced."
+    ),
+    args_model=FindAuditForwardTargetsArgs,
+    category="webhooks",
+)
+async def find_audit_forward_targets(
+    db: AsyncSession, user: User, args: FindAuditForwardTargetsArgs
+) -> list[dict[str, Any]] | dict[str, Any]:
+    gate = _superadmin_gate(user)
+    if gate is not None:
+        return gate
+    stmt = select(AuditForwardTarget)
+    if args.failing_only:
+        stmt = stmt.where(AuditForwardTarget.failing_since.is_not(None))
+    stmt = stmt.order_by(AuditForwardTarget.name.asc()).limit(args.limit)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(t.id),
+            "name": t.name,
+            "kind": t.kind,
+            "enabled": t.enabled,
+            "destination": _destination(t),
+            "min_severity": t.min_severity,
+            "delivery_state": delivery_state(t),
+            "last_success_at": t.last_success_at.isoformat() if t.last_success_at else None,
+            "last_failure_at": t.last_failure_at.isoformat() if t.last_failure_at else None,
+            "failing_since": t.failing_since.isoformat() if t.failing_since else None,
+            "last_error": t.last_error,
+        }
+        for t in rows
     ]
 
 

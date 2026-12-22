@@ -547,6 +547,42 @@ about how severe the same event was. LEEF's `sev` is new — LEEF 2.0
 defines it as an integer 1–10, and a word there is not something QRadar
 can map, so it would have left every alert at default severity.
 
+**Delivery status (#6036).** Each target keeps its last delivery result:
+`last_success_at`, `last_failure_at`, `failing_since` and `last_error` (the
+sentence **Test** shows, with secrets removed). The API returns them with a
+`delivery_state`, the Settings list shows them, and so does the copilot tool
+`find_audit_forward_targets`.
+
+| `delivery_state` | Meaning |
+|---|---|
+| `ok` | The latest known result is a delivery. |
+| `failing` | The latest known result is a failure; `failing_since` is when the run of failures began. |
+| `not_tried` | Nothing has been sent since the target was added or its connection settings changed. |
+| `unconfirmed` | UDP syslog. UDP cannot confirm arrival, so it is never reported as working. A send that fails locally (the name does not resolve, no route) still shows `failing`. |
+
+- **Console notice.** A superadmin (the only user who can read the targets)
+  sees a notice on every page while an **enabled** target has been failing for
+  a minute or more with no success, so one lost delivery that the next one
+  makes good is never announced. It can take about two minutes to appear or
+  clear. It goes away after a successful delivery or **Test**, or when the
+  target is disabled or deleted. A target that fails and then has nothing more
+  to send stays failing until it next sends; use **Test**.
+- **Reset.** Changing how a target connects (kind, format, host, port,
+  protocol, TLS or SMTP settings, URL or a secret), or enabling it again,
+  clears the stored result. Renaming it or changing its filters does not.
+  Restoring a backup clears every stored result.
+- **Saving a target is itself an audit event**, sent to that target unless its
+  filters drop it, so a new result often appears right after a save.
+- **After an upgrade**, press **Test** on each email target (and any other you
+  rely on): a target that has sent nothing yet cannot be reported as failing.
+- **Limits.** Writes are merged and rate limited: a change of state is stored
+  within about five seconds, a time is refreshed at most once a minute, and a
+  process that stops in between can lose its last result. An event a target's
+  filters drop is not a delivery and changes nothing. The pre-multi-target
+  flat settings, used only when no target exists, keep no result. Events still
+  record `delivered_smtp: false` and the like, and the log line
+  `audit_forward_target_failed` is unchanged.
+
 **Per-target filters.**
 - `min_severity` — drop events below this bucket (info / warn /
   error / denied). Null = forward everything. Alert severities rank on
@@ -1544,6 +1580,7 @@ multi-target delivery with pluggable wire formats.
 - Multi-target syslog (UDP / TCP / TLS), HTTP webhook, SMTP email, Slack / Teams / Discord chat
 - Wire formats: RFC 5424 JSON, CEF, LEEF, RFC 3164, JSON lines
 - Per-target filters
+- Per-target delivery status, with a console notice while a target is failing
 
 ### Typed-event webhooks
 
