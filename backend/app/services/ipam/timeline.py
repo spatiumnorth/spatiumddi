@@ -5,10 +5,19 @@ own: the audit rows of the address and of the DNS records published for it,
 the DHCP leases (active and historic) on it, and the discovery sightings
 (``ip_mac_history`` plus the address's own ``last_seen_at``).
 
+Not every fact has a row of its own that says when it happened, so two kinds of
+event are derived from the current state on read. IPAM's publish path writes no
+``dns_record`` audit row (its audit row is the address's), so a linked record's
+publication, its last change and its move to the Trash come from the record's
+own timestamps wherever no audit row already reports them. And a lease the agent
+reports as released / expired / declined stays a ``dhcp_lease`` row with no
+history row, so its end comes from that row.
+
 Memory is bounded by construction. Every source runs its own query, ordered
 newest-first with the shared ``(timestamp, id)`` sort key, and fetches at most
 ``limit + 1`` rows; the handful of per-source lists are merge-sorted in Python
-and cut to ``limit``. History is therefore never loaded whole, and a page's
+and cut to ``limit``. History is therefore never loaded whole (the events derived
+from the linked DNS records are bounded by the number of those records), and a page's
 ``next_cursor`` is the sort key of its last event, applied again as a keyset
 bound by each source's query (so two events with the same timestamp are neither
 repeated nor skipped).
@@ -22,7 +31,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import String, and_, cast, collate, func, literal, or_, select
@@ -33,7 +42,7 @@ from app.core.permissions import type_level_allows, user_has_permission
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPLeaseHistory, DHCPScope
-from app.models.dns import DNSRecord
+from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress, IpMacHistory
 from app.services.audit_redact import redact_audit_value
 
@@ -45,6 +54,14 @@ MAX_EXPORT_LIMIT = 1000
 # DNS records published for one address are a handful; the cap only guards a
 # pathological row.
 _MAX_LINKED_RECORDS = 500
+# Lease states that mean the client no longer holds the address.
+_ENDED_LEASE_STATES = ("released", "expired", "declined")
+# A record's ``modified_at`` this close to its ``created_at`` is the same write.
+_SAME_WRITE = timedelta(seconds=1)
+# An audit row is stamped when its transaction flushes, ``created_at`` /
+# ``modified_at`` when it started: one inside this window reports that write.
+_AUDIT_BEFORE = timedelta(seconds=5)
+_AUDIT_AFTER = timedelta(seconds=60)
 
 
 @dataclass(frozen=True)
@@ -271,31 +288,65 @@ async def _dhcp_events(
     host = cast(literal(str(ip.address).split("/", 1)[0]), INET)
     out: list[TimelineEvent] = []
 
-    # A lease currently on the address: its grant time.
+    # A lease row on the address: its grant time and, once the agent reports it
+    # released / expired / declined, its end. The expiry sweep writes history
+    # for a lease and keeps the row for a while; history then tells both, so the
+    # row is left out rather than reported twice.
     grant_ts = func.coalesce(DHCPLease.starts_at, DHCPLease.last_seen_at)
-    key = _key("lease", DHCPLease.id)
-    stmt = (
-        select(DHCPLease)
+    # Kea's end time can still be in the future for a released lease, which was
+    # over by the time it was reported. LEAST skips a NULL ``ends_at``.
+    end_ts = func.least(DHCPLease.ends_at, DHCPLease.last_seen_at)
+    in_history = (
+        select(DHCPLeaseHistory.id)
         .where(
+            DHCPLeaseHistory.ip_address == host,
+            DHCPLeaseHistory.server_id == DHCPLease.server_id,
+            DHCPLeaseHistory.mac_address.is_not_distinct_from(DHCPLease.mac_address),
+            DHCPLeaseHistory.duid.is_not_distinct_from(DHCPLease.duid),
+            or_(
+                DHCPLeaseHistory.started_at == DHCPLease.starts_at,
+                # No start time reported (a pulled lease): the history row is
+                # this one if it was written after the row was last seen.
+                and_(
+                    DHCPLease.starts_at.is_(None),
+                    DHCPLeaseHistory.expired_at >= DHCPLease.last_seen_at,
+                ),
+            ),
+        )
+        .exists()
+    )
+    for label, ts_col, kind, extra in (
+        ("lease", grant_ts, "lease_granted", None),
+        ("lease_stop", end_ts, "lease_ended", DHCPLease.state.in_(_ENDED_LEASE_STATES)),
+    ):
+        key = _key(label, DHCPLease.id)
+        conds = [
             DHCPLease.ip_address == host,
             _lease_scope_clause(ip, DHCPLease.scope_id),
-            *_bounds(grant_ts, key, since, until, cursor),
+            ~in_history,
+            *_bounds(ts_col, key, since, until, cursor),
+        ]
+        if extra is not None:
+            conds.append(extra)
+        lease_stmt = (
+            select(DHCPLease, ts_col).where(*conds).order_by(ts_col.desc(), key.desc()).limit(take)
         )
-        .order_by(grant_ts.desc(), key.desc())
-        .limit(take)
-    )
-    for row in (await db.execute(stmt)).scalars():
-        out.append(
-            TimelineEvent(
-                id=f"lease:{row.id}",
-                ts=row.starts_at or row.last_seen_at,
-                source="dhcp",
-                kind="lease_granted",
-                title="Lease granted" + (f" to {row.mac_address}" if row.mac_address else ""),
-                detail={**_lease_detail(row), "state": row.state},
-                link={"type": "dhcp_lease", "id": str(row.id)},
+        for row, ts in (await db.execute(lease_stmt)).all():
+            if kind == "lease_granted":
+                title = "Lease granted" + (f" to {row.mac_address}" if row.mac_address else "")
+            else:
+                title = f"Lease {row.state}" + (f" ({row.mac_address})" if row.mac_address else "")
+            out.append(
+                TimelineEvent(
+                    id=f"{label}:{row.id}",
+                    ts=ts,
+                    source="dhcp",
+                    kind=kind,
+                    title=title,
+                    detail={**_lease_detail(row), "state": row.state},
+                    link={"type": "dhcp_lease", "id": str(row.id)},
+                )
             )
-        )
 
     # Leases that left the active set: when they started, and how they ended.
     for label, ts_col, kind in (
@@ -386,11 +437,115 @@ async def _discovery_events(
             title="Last seen" + (f" via {ip.last_seen_method}" if ip.last_seen_method else ""),
             detail={"method": ip.last_seen_method},
         )
-        in_range = (since is None or ev.ts >= since) and (until is None or ev.ts <= until)
-        after_cursor = cursor is None or ev.sort_key < cursor
-        if in_range and after_cursor:
+        if _in_page(ev, since, until, cursor):
             out.append(ev)
     return out
+
+
+async def _record_events(
+    db: AsyncSession,
+    records: list[Any],
+    since: datetime | None,
+    until: datetime | None,
+    cursor: tuple[datetime, str] | None,
+) -> list[TimelineEvent]:
+    """What the linked records' own timestamps say that no audit row does.
+
+    A record row holds only its current name and value, and one write time
+    beside its creation: earlier changes, and a record that was hard-deleted
+    (purged, or replaced by a republish), cannot be derived.
+    """
+    if not records:
+        return []
+    ids = [str(r.id) for r in records]
+    created_rows = select(AuditLog.resource_id).where(
+        AuditLog.resource_type == "dns_record",
+        AuditLog.resource_id.in_(ids),
+        AuditLog.action == "create",
+    )
+    audited_create = set((await db.execute(created_rows)).scalars())
+
+    # The one later write each record still has a time for.
+    later: dict[str, tuple[str, datetime]] = {}
+    for r in records:
+        if r.deleted_at is not None:
+            later[str(r.id)] = ("record_trashed", r.deleted_at)
+        elif r.modified_at - r.created_at > _SAME_WRITE:
+            later[str(r.id)] = ("record_changed", r.modified_at)
+    audited_later: set[str] = set()
+    if later:
+        near = select(AuditLog.resource_id).where(
+            AuditLog.resource_type == "dns_record",
+            or_(
+                *(
+                    and_(
+                        AuditLog.resource_id == rid,
+                        # The creation's own row says nothing of a later write.
+                        AuditLog.action != "create",
+                        AuditLog.timestamp >= ts - _AUDIT_BEFORE,
+                        AuditLog.timestamp <= ts + _AUDIT_AFTER,
+                    )
+                    for rid, (_kind, ts) in later.items()
+                )
+            ),
+        )
+        audited_later = set((await db.execute(near)).scalars())
+
+    out: list[TimelineEvent] = []
+    for r in records:
+        rid = str(r.id)
+        zone = r.zone_name.rstrip(".")
+        fqdn = zone if r.name == "@" else f"{r.name}.{zone}"
+        what = f"{r.record_type} {fqdn} → {r.value}"
+        found: list[tuple[str, datetime, str]] = []
+        if rid not in audited_create:
+            # A record changed since may have been published under another name.
+            changed = r.modified_at - r.created_at > _SAME_WRITE and r.deleted_at is None
+            title = f"DNS record published (now {what})" if changed else None
+            found.append(
+                ("record_published", r.created_at, title or f"DNS record published: {what}")
+            )
+        if rid in later and rid not in audited_later:
+            kind, ts = later[rid]
+            prefix = (
+                "DNS record moved to Trash: "
+                if kind == "record_trashed"
+                else "DNS record last changed, now "
+            )
+            found.append((kind, ts, prefix + what))
+        for kind, ts, title in found:
+            ev = TimelineEvent(
+                id=f"{kind}:{rid}",
+                ts=ts,
+                source="dns",
+                kind=kind,
+                title=title,
+                detail={
+                    "record_type": r.record_type,
+                    "name": r.name,
+                    "value": r.value,
+                    "zone": r.zone_name,
+                    "auto_generated": r.auto_generated,
+                },
+                link={"type": "dns_record", "id": rid},
+            )
+            if _in_page(ev, since, until, cursor):
+                out.append(ev)
+    return out
+
+
+def _in_page(
+    ev: TimelineEvent,
+    since: datetime | None,
+    until: datetime | None,
+    cursor: tuple[datetime, str] | None,
+) -> bool:
+    """``_bounds`` for an event built in Python rather than selected by SQL."""
+    return (
+        (since is None or ev.ts >= since)
+        and (until is None or ev.ts <= until)
+        and (cursor is None or ev.sort_key < cursor)
+    )
 
 
 async def build_timeline(
@@ -413,6 +568,12 @@ async def build_timeline(
     limit = max(1, min(limit, MAX_EXPORT_LIMIT))
     wanted = access.sources if sources is None else access.sources & sources
     bound = decode_cursor(cursor) if cursor else None
+    # A time given without an offset is UTC, as the database session reads it;
+    # the events built in Python compare it against aware timestamps.
+    if since is not None and since.tzinfo is None:
+        since = since.replace(tzinfo=UTC)
+    if until is not None and until.tzinfo is None:
+        until = until.replace(tzinfo=UTC)
     take = limit + 1
     events: list[TimelineEvent] = []
 
@@ -431,12 +592,32 @@ async def build_timeline(
             link_type=None,
         )
     if "dns" in wanted:
-        rec_stmt = select(DNSRecord.id).where(DNSRecord.ip_address_id == ip.id)
+        rec_stmt = (
+            select(
+                DNSRecord.id,
+                DNSRecord.name,
+                DNSRecord.record_type,
+                DNSRecord.value,
+                DNSRecord.auto_generated,
+                DNSRecord.created_at,
+                DNSRecord.modified_at,
+                DNSRecord.deleted_at,
+                DNSZone.name.label("zone_name"),
+            )
+            .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
+            .where(DNSRecord.ip_address_id == ip.id)
+        )
         if access.dns_zone_ids is not None:
             rec_stmt = rec_stmt.where(DNSRecord.zone_id.in_(access.dns_zone_ids))
         # A trashed record's history is still this address's history.
-        rec_stmt = rec_stmt.limit(_MAX_LINKED_RECORDS).execution_options(include_deleted=True)
-        record_ids = [str(r) for r in (await db.execute(rec_stmt)).scalars()]
+        rec_stmt = (
+            rec_stmt.order_by(DNSRecord.created_at.desc(), DNSRecord.id)
+            .limit(_MAX_LINKED_RECORDS)
+            .execution_options(include_deleted=True)
+        )
+        records = list((await db.execute(rec_stmt)).all())
+        events += await _record_events(db, records, since, until, bound)
+        record_ids = [str(r.id) for r in records]
         events += await _audit_events(
             db,
             source="dns",

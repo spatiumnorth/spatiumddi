@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
@@ -458,3 +458,251 @@ async def test_equal_timestamps_across_sources_page_without_loss(
         if not cursor:
             break
     assert len(seen) == 4 and len(set(seen)) == 4
+
+
+async def _timeline(
+    client: AsyncClient, ip_id: object, hdr: dict[str, str], **params: object
+) -> list[dict]:
+    r = await client.get(f"/api/v1/ipam/addresses/{ip_id}/timeline", params=params, headers=hdr)
+    assert r.status_code == 200, r.text
+    return r.json()["items"]
+
+
+@pytest.mark.asyncio
+async def test_record_published_by_ipam_is_a_dns_event(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """The publish path writes no ``dns_record`` audit row, so the publication
+    and a later rename come from the record itself."""
+    x, _y, _o = await _two_subnets(db_session)
+    group = DNSServerGroup(name=f"g-{uuid.uuid4().hex[:8]}", description="")
+    db_session.add(group)
+    await db_session.flush()
+    zone = DNSZone(
+        name="pub4733.test.",
+        zone_type="primary",
+        kind="forward",
+        group_id=group.id,
+        primary_ns="ns1.test.",
+        admin_email="hm.test.",
+    )
+    db_session.add(zone)
+    await db_session.flush()
+    x.dns_zone_id = str(zone.id)
+    x.dns_inherit_settings = False
+    await db_session.commit()
+    hdr = await _admin(db_session)
+    made = await client.post(
+        f"/api/v1/ipam/subnets/{x.id}/addresses",
+        json={"address": "10.0.5.40", "hostname": "first"},
+        headers=hdr,
+    )
+    assert made.status_code == 201, made.text
+    ip_id = made.json()["id"]
+
+    dns = await _timeline(client, ip_id, hdr, source="dns")
+    published = [e for e in dns if e["kind"] == "record_published"]
+    assert "DNS record published: A first.pub4733.test → 10.0.5.40" in [
+        e["title"] for e in published
+    ]
+    assert all(e["link"]["type"] == "dns_record" for e in published)
+    assert not [e for e in dns if e["kind"] != "record_published"]
+
+    # The same events in the export and the tool.
+    exported = await client.get(
+        f"/api/v1/ipam/addresses/{ip_id}/timeline/export",
+        params={"format": "json", "source": "dns"},
+        headers=hdr,
+    )
+    assert [e["id"] for e in exported.json()] == [e["id"] for e in dns]
+
+    # A user without DNS read sees nothing of it.
+    reader = await _user(db_session, [{"action": "read", "resource_type": "ip_address"}])
+    await db_session.commit()
+    assert not [e for e in await _timeline(client, ip_id, reader) if e["source"] == "dns"]
+
+    await _backdate_records(db_session, uuid.UUID(ip_id))
+    renamed = await client.put(
+        f"/api/v1/ipam/addresses/{ip_id}", json={"hostname": "second"}, headers=hdr
+    )
+    assert renamed.status_code == 200, renamed.text
+    titles = [e["title"] for e in await _timeline(client, ip_id, hdr, source="dns")]
+    assert "DNS record published (now A second.pub4733.test → 10.0.5.40)" in titles
+    assert "DNS record last changed, now A second.pub4733.test → 10.0.5.40" in titles
+
+
+async def _backdate_records(db: AsyncSession, ip_id: uuid.UUID) -> None:
+    await db.execute(
+        update(DNSRecord)
+        .where(DNSRecord.ip_address_id == ip_id)
+        .values(created_at=_at(1), modified_at=_at(1))
+    )
+    await db.commit()
+
+
+async def _linked(db: AsyncSession) -> tuple[IPAddress, DNSRecord]:
+    x, _y, _o = await _two_subnets(db)
+    ip = await _addr(db, x, "10.0.5.41")
+    _zone, rec = await _zone_and_record(db, ip)
+    rec.created_at = rec.modified_at = _at(1)
+    await db.commit()
+    return ip, rec
+
+
+async def _set_times(db: AsyncSession, rec: DNSRecord, **values: object) -> None:
+    await db.execute(update(DNSRecord).where(DNSRecord.id == rec.id).values(**values))
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_derived_record_events_never_repeat_an_audit_row(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    ip, rec = await _linked(db_session)
+    hdr = await _admin(db_session)
+
+    async def kinds() -> list[str]:
+        return [e["kind"] for e in await _timeline(client, ip.id, hdr, source="dns")]
+
+    assert await kinds() == ["record_published"]
+
+    # Changed with no audit row, then with one stamped moments after the write.
+    await _set_times(db_session, rec, modified_at=_at(10))
+    assert await kinds() == ["record_changed", "record_published"]
+    edit = _audit("dns_record", rec.id, 10)
+    edit.timestamp = _at(10) + timedelta(seconds=2)
+    db_session.add(edit)
+    await db_session.commit()
+    assert await kinds() == ["update", "record_published"]
+
+    # Trashed (a zone delete writes no per-record row) ...
+    await _set_times(db_session, rec, deleted_at=_at(30), modified_at=_at(30))
+    assert await kinds() == ["record_trashed", "update", "record_published"]
+    # ... and by a delete that did audit the record.
+    db_session.add(_audit("dns_record", rec.id, 30, "delete"))
+    await db_session.commit()
+    assert await kinds() == ["delete", "update", "record_published"]
+
+    # A creation that has its audit row is reported once, by that row.
+    db_session.add(_audit("dns_record", rec.id, 1, "create"))
+    await db_session.commit()
+    assert await kinds() == ["delete", "update", "create"]
+
+    # Purged: the record is gone and nothing is derived from it.
+    await db_session.execute(delete(DNSRecord).where(DNSRecord.id == rec.id))
+    await db_session.commit()
+    assert await kinds() == []
+
+
+async def _one_lease(
+    db: AsyncSession, state: str, ends: int, seen: int, ip_text: str = "10.0.5.42"
+) -> tuple[IPAddress, DHCPLease]:
+    x, _y, _o = await _two_subnets(db)
+    ip = await _addr(db, x, ip_text)
+    group = DHCPServerGroup(name=f"dg-{uuid.uuid4().hex[:6]}")
+    db.add(group)
+    await db.flush()
+    server = DHCPServer(
+        name=f"k-{uuid.uuid4().hex[:6]}",
+        driver="kea",
+        host="10.0.0.1",
+        port=67,
+        server_group_id=group.id,
+    )
+    db.add(server)
+    await db.flush()
+    lease = DHCPLease(
+        server_id=server.id,
+        ip_address=ip_text,
+        mac_address="aa:bb:cc:00:00:07",
+        state=state,
+        starts_at=_at(5),
+        ends_at=_at(ends),
+        last_seen_at=_at(seen),
+    )
+    db.add(lease)
+    await db.commit()
+    return ip, lease
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["released", "expired", "declined"])
+async def test_ended_current_lease_has_its_own_event(
+    db_session: AsyncSession, client: AsyncClient, state: str
+) -> None:
+    ip, lease = await _one_lease(db_session, state, ends=20, seen=25)
+    hdr = await _admin(db_session)
+    items = await _timeline(client, ip.id, hdr, source="dhcp")
+    assert [(e["kind"], datetime.fromisoformat(e["timestamp"])) for e in items] == [
+        ("lease_ended", _at(20)),
+        ("lease_granted", _at(5)),
+    ]
+    assert items[0]["title"] == f"Lease {state} (aa:bb:cc:00:00:07)"
+    window = await _timeline(
+        client, ip.id, hdr, since=_at(19).isoformat(), until=_at(21).isoformat(), source="dhcp"
+    )
+    assert [e["kind"] for e in window] == ["lease_ended"]
+
+    # History later holds the same lease: it is told once, from history.
+    db_session.add(
+        DHCPLeaseHistory(
+            server_id=lease.server_id,
+            ip_address="10.0.5.42",
+            mac_address="aa:bb:cc:00:00:07",
+            started_at=_at(5),
+            expired_at=_at(21),
+            lease_state="expired",
+        )
+    )
+    await db_session.commit()
+    items = await _timeline(client, ip.id, hdr, source="dhcp")
+    assert [(e["kind"], e["id"].split(":")[0]) for e in items] == [
+        ("lease_ended", "lease_end"),
+        ("lease_granted", "lease_start"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_release_reported_before_the_lease_end_time(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    ip, _lease = await _one_lease(db_session, "released", ends=600, seen=25)
+    hdr = await _admin(db_session)
+    newest = (await _timeline(client, ip.id, hdr, source="dhcp"))[0]
+    assert datetime.fromisoformat(newest["timestamp"]) == _at(25)
+
+
+@pytest.mark.asyncio
+async def test_derived_and_audit_events_sharing_a_time_page_once(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    ip, _lease = await _one_lease(db_session, "released", ends=5, seen=5)
+    _z, rec = await _zone_and_record(db_session, ip)
+    _z2, rec2 = await _zone_and_record(db_session, ip)
+    await _set_times(db_session, rec, created_at=_at(5), modified_at=_at(5))
+    await _set_times(db_session, rec2, created_at=_at(5), modified_at=_at(5), deleted_at=_at(5))
+    db_session.add_all(
+        [_audit("ip_address", ip.id, 5, "create"), _audit("ip_address", ip.id, 5, "update")]
+    )
+    await db_session.commit()
+    hdr = await _admin(db_session)
+    full = [e["id"] for e in await _timeline(client, ip.id, hdr, limit=200)]
+    # 2 audit rows, lease grant + end, 2 publications, 1 trashing.
+    assert len(full) == 7
+    url = f"/api/v1/ipam/addresses/{ip.id}/timeline"
+    seen: list[str] = []
+    cursor = None
+    for _ in range(10):
+        params: dict[str, object] = {"limit": 1}
+        if cursor:
+            params["cursor"] = cursor
+        page = (await client.get(url, params=params, headers=hdr)).json()
+        seen += [i["id"] for i in page["items"]]
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    assert seen == full
+
+    # A time without an offset is UTC, for derived events too.
+    naive = _at(5).replace(tzinfo=None).isoformat()
+    assert [e["id"] for e in await _timeline(client, ip.id, hdr, since=naive, until=naive)] == full

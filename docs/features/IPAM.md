@@ -2078,6 +2078,20 @@ Three IP enrichment columns landed in `2026.04.26-1` via migration
   1000 events. The Edit IP Address dialog has a "Timeline" button, and
   the Copilot tool `find_ip_timeline` is the same read. Not included:
   audit rows of other resources that merely mention the address.
+  - **Derived DNS events.** Publishing from IPAM writes no `dns_record`
+    audit row (the audit row is the address's), so for each linked record
+    the timeline adds, from the record itself, `record_published` at its
+    creation and, where no audit row reports it, `record_changed` at its
+    last write or `record_trashed`. A record keeps only its current name
+    and value: a publication changed since reads "published (now ...)",
+    earlier changes are not listed, and a record that was purged, or
+    removed and published again as a new one, is gone with its events.
+  - **Lease ends.** A lease reported released, expired or declined shows
+    a `lease_ended` event at the earlier of its end time and the last
+    report, until lease history holds it. A new grant to the same client
+    on the same server reuses the row, so that earlier end is not kept.
+    An expiry the agent reports leaves no history, and both its events go
+    when the expiry sweep removes the row.
 
 ### ✅ 15.15 Subnet operations — find-free / split / merge
 

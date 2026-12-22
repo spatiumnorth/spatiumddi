@@ -779,8 +779,8 @@ def _parse_ts(value: str | None) -> datetime | None:
     permission=("read", "ip_address"),
     description=(
         "What happened to one IP address, newest first: IPAM edits and status "
-        "changes, DNS record changes published for it, DHCP leases granted / "
-        "released / expired with the MAC and host name, and discovery "
+        "changes, DNS records published for it and their changes, DHCP leases "
+        "granted / released / expired with the MAC and host name, and discovery "
         "sightings (MAC first seen / changed, last seen). Use it for 'who "
         "had this IP at <time>' and 'what changed on this address'. Each "
         "source is returned only if the caller may read it; "

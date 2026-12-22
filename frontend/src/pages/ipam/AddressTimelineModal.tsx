@@ -34,8 +34,8 @@ function toIso(local: string): string | undefined {
 }
 
 /**
- * One chronological history of an address (#4733): IPAM changes, DNS record
- * changes, DHCP leases and discovery sightings, newest first. Only the sources
+ * One chronological history of an address (#4733): IPAM changes, DNS records
+ * and their changes, DHCP leases and discovery sightings, newest first. Only the sources
  * the caller may read are offered as filters.
  */
 export function AddressTimelineModal({
@@ -84,8 +84,8 @@ export function AddressTimelineModal({
       <div className="space-y-3">
         <p className="text-xs text-muted-foreground">
           Everything recorded about this address, newest first: IPAM changes,
-          DNS record changes, DHCP leases and discovery sightings. You see the
-          sources your role may read.
+          DNS records and their changes, DHCP leases and discovery sightings.
+          You see the sources your role may read.
         </p>
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {available.map((s) => (
