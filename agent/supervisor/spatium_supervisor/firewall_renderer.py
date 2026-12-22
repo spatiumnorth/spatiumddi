@@ -479,6 +479,7 @@ def render_drop_in(
         _emit_family_rule(
             lines, ha_v4, ha_v6, f"tcp dport {ha_port} accept", "role:dhcp-ha"
         )
+        tcp_ports.add(ha_port)
     # #4625 — BMP listener, scoped to the configured routers.
     bmp = _bmp_rule(role_assignment, roles)
     if bmp is not None:
@@ -487,7 +488,7 @@ def render_drop_in(
             lines.append("")
             lines.append("# ── Per-role service ports ─────────────────────────────")
         _emit_family_rule(lines, bmp_v4, bmp_v6, f"tcp dport {bmp_port} accept", "role:lg-bmp")
-        tcp_ports.add(ha_port)
+        tcp_ports.add(bmp_port)
     tcp_ports.update(role_tcp)
     udp_ports.update(role_udp)
 
