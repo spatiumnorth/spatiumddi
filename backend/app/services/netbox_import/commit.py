@@ -68,11 +68,13 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.ipam import CustomFieldDefinition, IPAddress, IPBlock, IPSpace, Subnet
 from app.models.ownership import Customer, Site
+from app.models.tenant import Tenant
 from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.router_naming import pick_unique_router_name
+from app.services.tenancy import find_space_by_name, session_scope
 
 from .canonical import (
     ConflictAction,
@@ -331,18 +333,6 @@ async def _find_vrf(db: AsyncSession, name: str, rd: str | None) -> VRF | None:
     return (await db.execute(select(VRF).where(VRF.name == name).limit(1))).scalars().first()
 
 
-async def _find_space(db: AsyncSession, name: str) -> IPSpace | None:
-    return (
-        (
-            await db.execute(
-                select(IPSpace).where(IPSpace.name == name, IPSpace.deleted_at.is_(None)).limit(1)
-            )
-        )
-        .scalars()
-        .first()
-    )
-
-
 async def _find_block(db: AsyncSession, space_id: uuid.UUID, cidr: str) -> IPBlock | None:
     return (
         (
@@ -413,13 +403,48 @@ async def _resolve_target_space(
             return None
         return await db.get(IPSpace, target_space_id)
     if space_name:
-        return await _find_space(db, space_name)
+        return await find_space_by_name(db, space_name)
     return None
 
 
 # --------------------------------------------------------------------------- #
 # detect_conflicts — per-entity collision report.
 # --------------------------------------------------------------------------- #
+
+
+async def tenant_target_warning(db: AsyncSession, target_space_id: uuid.UUID) -> str | None:
+    """The preview's warning for a single target space that a tenant owns."""
+    space = await db.get(IPSpace, target_space_id)
+    if space is None or space.tenant_id is None:
+        return None
+    tenant = await db.get(Tenant, space.tenant_id)
+    owner = tenant.name if tenant else str(space.tenant_id)
+    return (
+        f"Target IP space {space.name!r} belongs to tenant {owner!r}: "
+        "its users will see everything imported into it."
+    )
+
+
+async def tenant_name_warnings(db: AsyncSession, names: list[str]) -> list[str]:
+    """The preview's warnings for space names (one per VRF / section) that a
+    tenant's space holds too. The import does not use that space, so rows it
+    already holds are imported again; the operator needs to hear that before
+    the commit."""
+    if session_scope(db) is not None:
+        return []  # a tenant user's name lookup does find the tenant's space
+    rows = await db.execute(
+        select(IPSpace.name, Tenant.name)
+        .join(Tenant, Tenant.id == IPSpace.tenant_id)
+        .where(IPSpace.name.in_(names), IPSpace.deleted_at.is_(None))
+        .order_by(IPSpace.name, Tenant.name)
+    )
+    return [
+        f"Tenant {owner!r} has an IP space named {name!r}. This import does not write "
+        "into it: it uses (or makes) the install-wide space of that name, so rows the tenant's "
+        "space already holds are imported again. To import into the tenant's space, pick "
+        "it as the single target space."
+        for name, owner in rows.all()
+    ]
 
 
 async def detect_conflicts(
@@ -500,7 +525,7 @@ async def detect_conflicts(
 
     # Spaces — UNIQUE name (only synthesised under per_vrf).
     for sp in preview.spaces:
-        existing_space = await _find_space(db, sp.name)
+        existing_space = await find_space_by_name(db, sp.name)
         if existing_space is not None:
             out.append(
                 EntityConflict(
@@ -990,7 +1015,7 @@ async def _commit_space(
     customer_id: uuid.UUID | None,
 ) -> tuple[CommitEntityResult, uuid.UUID]:
     key = _space_key(imported.name)
-    existing = await _find_space(db, imported.name)
+    existing = await find_space_by_name(db, imported.name)
     if existing is not None:
         # Reuse an existing space — never trample it. Link the VRF /
         # customer only if the existing row has none, and only stamp

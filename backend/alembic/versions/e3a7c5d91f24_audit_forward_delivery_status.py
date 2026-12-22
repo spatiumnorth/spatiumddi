@@ -5,7 +5,7 @@ Adds ``last_success_at``, ``last_failure_at``, ``failing_since`` and
 reported, not that the target works.
 
 Revision ID: e3a7c5d91f24
-Revises: b7d4e1a93c52
+Revises: c4f8a1d96b37
 Create Date: 2026-12-21 00:00:00.000000
 """
 
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "e3a7c5d91f24"
-down_revision: str | None = "b7d4e1a93c52"
+down_revision: str | None = "c4f8a1d96b37"
 branch_labels = None
 depends_on = None
 

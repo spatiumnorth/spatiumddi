@@ -86,6 +86,7 @@ NAMED_CONF_SKELETON = """\
 {allow_recursion}    allow-query {{ {allow_query}; }};
 {allow_query_cache}    {allow_transfer}
 {blackhole}    dnssec-validation {dnssec};
+    trust-anchor-telemetry {trust_anchor_telemetry};
     key-directory "/var/cache/bind/keys";
     check-integrity no;
     version "none";
@@ -1975,7 +1976,8 @@ def _cgroup_cpu_quota(root: Path = Path("/sys/fs/cgroup")) -> float | None:
     cgroup v2 (``cpu.max``: ``<quota|max> <period>``) first, then v1
     (``cpu.cfs_quota_us``, -1 when unbounded). Anything unreadable or
     malformed reads as unbounded; ``_apply_workers`` still caps the pool at
-    ``_APPLY_WORKERS_MAX``, so a wrong read can never size it past that.
+    ``_APPLY_WORKERS_MAX``, so a wrong read can never size it past that, and
+    ``_named_worker_threads`` never asks for more than the CPUs named sees.
     """
     try:
         quota, period = (root / "cpu.max").read_text().split()[:2]
@@ -1996,12 +1998,30 @@ def _cgroup_cpu_quota(root: Path = Path("/sys/fs/cgroup")) -> float | None:
     return None
 
 
+def _affinity_cpus() -> int:
+    """CPUs this process may be scheduled on (sees cpusets, not a CFS quota)."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _named_worker_threads() -> int | None:
+    """The ``named -n`` value for this container, or None to leave it to named.
+
+    Without ``-n``, named starts one worker thread per CPU it detects, which
+    sees a cpuset but not a CFS quota, and a Kubernetes / Docker CPU limit is
+    a quota (#5975). With no quota, nothing is passed.
+    """
+    quota = _cgroup_cpu_quota()
+    if quota is None:
+        return None
+    return max(1, min(_affinity_cpus(), math.ceil(quota)))
+
+
 def _apply_workers() -> int:
     """How many per-zone steps of an apply may run at once (#2180)."""
-    try:
-        cpus = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        cpus = os.cpu_count() or 1
+    cpus = _affinity_cpus()
     quota = _cgroup_cpu_quota()
     if quota is not None:
         cpus = min(cpus, max(1, math.ceil(quota)))
@@ -3847,6 +3867,9 @@ class Bind9Driver(DriverBase):
             allow_transfer=allow_transfer_opt.rstrip(),
             blackhole=_render_blackhole(opts),
             dnssec=dnssec,
+            # #5976: BIND defaults to yes (RFC 8145 ``_ta-`` queries toward
+            # the root). The key is shipped only when the group opts in.
+            trust_anchor_telemetry="yes" if opts.get("trust_anchor_telemetry") else "no",
             forwarders=fwd_block,
             notify_block=_render_notify_block(opts),
             response_policy=response_policy_block,
@@ -7694,9 +7717,11 @@ class Bind9Driver(DriverBase):
                     note="did not spawn a second daemon",
                 )
                 return
-            self.daemon_pid = subprocess.Popen(
-                ["named", "-f", "-c", str(conf_path)]
-            ).pid
+            argv = ["named", "-f", "-c", str(conf_path)]
+            workers = _named_worker_threads()
+            if workers is not None:
+                argv += ["-n", str(workers)]
+            self.daemon_pid = subprocess.Popen(argv).pid
             alive = wait_for_daemon("named", self.daemon_pid)
         # ``wait_for_daemon`` also answers False on its visibility timeout (a
         # child still pre-``execve``, i.e. alive), so a False alone is not an
@@ -7708,7 +7733,8 @@ class Bind9Driver(DriverBase):
             # the exit, and from ``swap_and_reload`` the caller checks.
             log.error("named_exited_during_startup", pid=self.daemon_pid)
             return
-        log.info("named_started", pid=self.daemon_pid)
+        # ``workers`` None: no CPU quota, named counts the CPUs itself.
+        log.info("named_started", pid=self.daemon_pid, workers=workers)
 
     def _health_probes(self) -> list[tuple[str, str] | None]:
         """What to ask: one signed ``(key name, secret)`` per view named in the

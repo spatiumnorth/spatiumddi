@@ -113,7 +113,7 @@ from app.services.appliance.slot_image_target import (
     desired_slot_image_url,
     stamp_desired_slot_image,
 )
-from app.services.upgrades import chart_bump, preflight, redis_master, safety
+from app.services.upgrades import chart_bump, lb_exclusion, preflight, redis_master, safety
 
 # The classifier moved to kubeapi_retry (#2767) so the plan path shares it.
 from app.services.upgrades.kubeapi_retry import _kubeapi_transient
@@ -755,6 +755,13 @@ async def _step_drain(
 ) -> StepResult:
     """Evict every non-DS / non-terminal / non-mirror pod off the node.
 
+    #5764: first the node leaves the MetalLB VIPs while its web pod still
+    serves: ``lb_exclusion.withdraw`` sets the exclusion label and waits for
+    the withdrawal to reach the router. The label comes off again once the
+    eviction loop ends, however it ends (``lb_exclusion.restore``). Evicting
+    first left the node dropping new VIP connections for the 4 to 9 s the
+    router took to hear of it.
+
     The eviction loop:
       * List pods on the node.
       * Filter out DaemonSet-owned (--ignore-daemonsets), terminal
@@ -774,6 +781,20 @@ async def _step_drain(
         started_at=_now_iso(),
         detail={"node": node_name, "timeout_s": timeout_s},
     )
+    exclusion: dict[str, Any] = {}
+    step.detail["lb_exclusion"] = exclusion
+    try:
+        exclusion.update(await lb_exclusion.withdraw(node_name, drain_timeout_s=timeout_s))
+        return await _evict_node_pods(node_name, step, timeout_s=timeout_s)
+    finally:
+        # Unless nothing was written: a label that may have landed comes off
+        # (only ours: ``restore`` reads its value first).
+        if "skipped" not in exclusion:
+            exclusion.update(await lb_exclusion.restore(node_name))
+
+
+async def _evict_node_pods(node_name: str, step: StepResult, *, timeout_s: float) -> StepResult:
+    """``_step_drain``'s eviction loop, finishing ``step``."""
     deadline = time.monotonic() + timeout_s
     evicted: list[str] = []
     blocked: list[dict[str, Any]] = []

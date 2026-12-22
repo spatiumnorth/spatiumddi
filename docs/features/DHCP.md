@@ -803,6 +803,13 @@ reservations stayed live and un-stamped under a hidden parent:
 - and the approval-workflow preview reported a **zero blast radius** for a scope
   holding hundreds of reservations.
 
+The reservations of one deleted scope are checked against each other too (#6029).
+An address kept through the Trash can still be edited: a MAC or DUID that another
+of those reservations holds stays on the address, with a warning, and does not
+reach the reservation. If two of them already hold the same one, Restore answers
+409 naming both addresses; change it on whichever of the two is still in IPAM,
+then restore.
+
 Restore is conflict-checked per row: while the scope sat in the trash a live
 scope in the same group may have claimed one of its MACs, so
 `default_conflict_check` refuses the restore rather than resurrecting a
@@ -810,6 +817,14 @@ group-wide duplicate the create path would have refused. The two reservation
 uniqueness rules are **partial** unique indexes (`WHERE deleted_at IS NULL`), so
 a trashed reservation never holds the `(scope, mac)` / `(scope, ip)` slot against
 a live one.
+
+A reservation's address normally leaves IPAM with the scope and is re-created on
+Restore. One that something hangs off (a DNS alias, an E911 binding, a device
+descriptor) stays, and can be edited meanwhile. An edit by a user who may write
+reservations reaches the trashed reservation too (#5651). One that does not (no
+`write` / `delete` on `dhcp_static`, a MAC clash) stays on the address: Restore
+leaves the address as it is and warns that the restored reservation is out of
+step (#5925).
 
 ### Agentless write-through fires on the soft path (#616)
 
@@ -866,7 +881,7 @@ wholesale path:
 | Trash permanent-delete | `api/v1/admin/trash.py::permanent_delete_from_trash` |
 | Nightly purge sweep | `tasks/trash_purge.py::_release_ipam_mirrors` |
 | DHCP server-group delete | `services/ai/operations_risky.py::_apply_delete_group` |
-| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` |
+| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` (keeps the addresses something hangs off, as a scope going to the Trash does; see [MIGRATION.md](MIGRATION.md), #6000) |
 
 The row is released to `available` (not `allocated`): a leftover `allocated` row
 is skipped by the agent's lease-mirror refresh, so it would shadow a future

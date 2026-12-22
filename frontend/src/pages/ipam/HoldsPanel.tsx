@@ -12,7 +12,9 @@ import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { FormError } from "@/components/ui/form-error";
 import { FreshEdit } from "@/components/FreshEdit";
+import { useSpaceHolds } from "@/components/ipam/useSpaceHolds";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
 import {
   formatApiError,
   subnetHoldsApi,
@@ -42,7 +44,9 @@ function formatExpiry(iso: string | null): string {
 
 export function HoldsPanel({ block }: { block: IPBlock }) {
   const perms = usePermissions();
-  const canWrite = perms.can("write", "subnet");
+  // The hold routes refuse every tenant user (#5977).
+  const tenantRefusal = useTenantRefusal();
+  const canWrite = !tenantRefusal && perms.can("write", "subnet");
   const [dialog, setDialog] = useState<Dialog | null>(null);
   // A read that failed is not "no holds" (#5654): say so, never the empty state.
   // Second observer of the holds read below, only to see its error.
@@ -52,25 +56,7 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
   });
   const unread = !!readError && readData === undefined;
 
-  const { data: holds = [] } = useQuery({
-    queryKey: ["subnet-holds", block.space_id],
-    // The API answers one page; the overlap filter below needs every active
-    // hold of the space, so page through (#5695).
-    queryFn: async () => {
-      const PAGE = 1000;
-      const all: SubnetHold[] = [];
-      for (let offset = 0; ; offset += PAGE) {
-        const page = await subnetHoldsApi.list({
-          space_id: block.space_id,
-          status: "active",
-          limit: PAGE,
-          offset,
-        });
-        all.push(...page);
-        if (page.length < PAGE) return all;
-      }
-    },
-  });
+  const { data: holds = [] } = useSpaceHolds(block.space_id);
   // Every active hold that overlaps the block, whichever block it was made on
   // (#5695): the create refusal goes by overlap, so the panel must too.
   const mine = holds.filter(
