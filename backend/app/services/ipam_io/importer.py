@@ -1382,7 +1382,12 @@ def _count_dns_sync(result_obj: Any, canonical: str, ip: Any, published: bool) -
     (#2921); a name skipped for a reason an operator can act on is reported in
     ``errors``, as a sync that raised is. A subnet with no zone is the normal
     case and says nothing.
+    A CNAME alias the sync withdrew because the row took its name (#6028) is
+    reported there too.
     """
+    note = getattr(ip, "_dns_alias_note", None)
+    if note:
+        result_obj.errors.append(f"{canonical}: {note}")
     if published:
         result_obj.dns_synced += 1
         return

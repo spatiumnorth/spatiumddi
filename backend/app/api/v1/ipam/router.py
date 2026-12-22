@@ -114,6 +114,7 @@ from app.services.e911.delete_guard import (
 )
 from app.services.feature_modules import is_module_enabled, require_module
 from app.services.icons import resolve_ip_icon, validate_icon
+from app.services.integration_ownership import defer_audit
 from app.services.ipam.address_create_rules import (
     assert_address_unallocated,
     assert_not_boundary_address,
@@ -2727,7 +2728,12 @@ async def _create_alias_records(
 
 
 async def _withdraw_aliases(
-    db: AsyncSession, user: Any, ip: IPAddress, *, only: Collection[uuid.UUID] | None = None
+    db: AsyncSession,
+    user: Any,
+    ip: IPAddress,
+    *,
+    only: Collection[uuid.UUID] | None = None,
+    batch_id: uuid.UUID | None = None,
 ) -> int:
     """Take the address's aliases out of DNS without losing them (#2604).
 
@@ -2737,7 +2743,8 @@ async def _withdraw_aliases(
     record: the served zone loses them now, and naming or restoring the row
     brings them back (:func:`_aliases_to_restore`).
     Must run BEFORE ``_sync_dns_record(action="delete")``, which would
-    otherwise delete them for good. ``only`` limits it to those record IDs.
+    otherwise delete them for good. ``only`` limits it to those record IDs, and
+    ``batch_id`` files them apart from what naming the address brings back.
     ``user`` is None for a background sync. Returns how many were withdrawn.
     """
     query = select(DNSRecord).where(
@@ -2751,7 +2758,7 @@ async def _withdraw_aliases(
     if not rows:
         return 0
     now = datetime.now(UTC)
-    batch_id = orphan_alias_batch_id(ip.id)
+    batch_id = batch_id or orphan_alias_batch_id(ip.id)
     for rec in rows:
         zone = rec.zone
         if zone is not None and ipam_authors_zone(zone):
@@ -2768,7 +2775,10 @@ async def _withdraw_aliases(
         rec.deleted_at = now
         rec.deleted_by_user_id = user.id if user else None
         rec.deletion_batch_id = batch_id
-        db.add(
+        # Held to commit: this runs between DNS writes, and an audit row flushed
+        # here would take the audit-chain lock ahead of them (#3503).
+        defer_audit(
+            db,
             AuditLog(
                 user_id=user.id if user else None,
                 user_display_name=user.display_name if user else "system",
@@ -2779,7 +2789,7 @@ async def _withdraw_aliases(
                 resource_display=rec.fqdn,
                 old_value={"deletion_batch_id": str(batch_id), "alias_of": str(ip.id)},
                 result="success",
-            )
+            ),
         )
     await db.flush()
     return len(rows)
@@ -3256,6 +3266,8 @@ async def _own_alias_clashes(
     ip: IPAddress,
     zone_ids: list[uuid.UUID],
     forward_rtype: str,
+    *,
+    hostname: str | None = None,
 ) -> dict[uuid.UUID, DNSRecord]:
     """The address's own aliases that sit where its host record would go (#2106).
 
@@ -3267,10 +3279,13 @@ async def _own_alias_clashes(
     host's address record. Keyed by zone; a zone whose host record already
     carries this name is left to the existing row (a duplicate that predates
     this check is not a reason to retract the host).
+
+    ``hostname`` asks about a name the row does not carry yet.
     """
-    if not zone_ids or not ip.hostname or ip.id is None:
+    hostname = ip.hostname if hostname is None else hostname
+    if not zone_ids or not hostname or ip.id is None:
         return {}
-    name = ip.hostname.strip().rstrip(".").lower()
+    name = hostname.strip().rstrip(".").lower()
     res = await db.execute(
         select(DNSRecord).where(
             DNSRecord.ip_address_id == ip.id,
@@ -3301,9 +3316,11 @@ async def _own_alias_clashes(
     return clashes
 
 
-def _own_alias_clash_detail(ip: IPAddress, zone: DNSZone, alias: DNSRecord) -> str:
+def _own_alias_clash_detail(
+    ip: IPAddress, zone: DNSZone, alias: DNSRecord, *, hostname: str | None = None
+) -> str:
     """The 409 for naming an address after its own alias, in the #2080 voice."""
-    fqdn = f"{ip.hostname}.{zone.name.rstrip('.')}"
+    fqdn = f"{ip.hostname if hostname is None else hostname}.{zone.name.rstrip('.')}"
     host_rtype = "AAAA" if ":" in str(ip.address) else "A"
     if alias.record_type == "CNAME":
         what = (
@@ -3321,6 +3338,44 @@ def _own_alias_clash_detail(ip: IPAddress, zone: DNSZone, alias: DNSRecord) -> s
         f"{what}. Delete the alias first, or pick another hostname. A CNAME must be "
         "the only record at its name (RFC 1034 section 3.6.2, RFC 2181 section 10.1)."
     )
+
+
+async def own_alias_rename_refusal(
+    db: AsyncSession, ip: IPAddress, subnet: Subnet, hostname: str, *, user: User
+) -> str | None:
+    """Why naming the address ``hostname`` would be refused for one of its own
+    aliases (#6028), or None.
+
+    For a door that must answer before it writes anything and whose own sync is
+    best-effort (a DHCP reservation): the same clash, in the same zones and the
+    same words, as the strict sync behind Edit IP raises. A ``user`` who cannot
+    read the zone is told the rule, not the zone or the alias.
+    """
+    if not hostname.strip() or hostname == "gateway":
+        return None
+    primary = (
+        await address_own_forward_zone_id(db, ip)
+        or await _resolve_effective_zone(db, subnet)
+        or ip.forward_zone_id
+    )
+    zones: dict[uuid.UUID, DNSZone] = {}
+    for zone_id in forward_zone_ids_in_order(primary, ip.extra_zone_ids):
+        zone = await db.get(DNSZone, zone_id)
+        if zone is not None and zone.deleted_at is None and ipam_authors_zone(zone):
+            zones[zone_id] = zone
+    forward_rtype = "AAAA" if ":" in str(ip.address) else "A"
+    clashes = await _own_alias_clashes(db, ip, list(zones), forward_rtype, hostname=hostname)
+    for zone_id in zones:
+        alias = clashes.get(zone_id)
+        if alias is None:
+            continue
+        if not user_has_permission(user, "read", "dns_zone", str(zone_id)):
+            return (
+                f"{hostname} is already an alias of the address {ip.address}. Delete the "
+                "alias first, or pick another hostname."
+            )
+        return _own_alias_clash_detail(ip, zones[zone_id], alias, hostname=hostname)
+    return None
 
 
 async def _retract_host_records(db: AsyncSession, ip: IPAddress) -> bool:
@@ -3660,9 +3715,11 @@ async def _sync_dns_record(
     desired_zone_ids = authored_zone_ids
 
     # #2106 — a hostname that lands on one of the address's own aliases.
-    # Strict paths refuse it (409, before anything is written); a background
-    # path skips that zone and logs, so no duplicate row is written and no
-    # lease or batch fails over it.
+    # Strict paths refuse it (409, before anything is written). A background
+    # path cannot ask: it skips the zone of an A / AAAA alias, so no duplicate
+    # row is written and no lease or batch fails over it, and withdraws a
+    # CNAME alias that followed this address, so the host record can be
+    # written at its name (#6028).
     if ip.hostname != "gateway":
         alias_clashes = await _own_alias_clashes(db, ip, desired_zone_ids, forward_rtype)
         if alias_clashes:
@@ -3685,9 +3742,44 @@ async def _sync_dns_record(
                         status.HTTP_409_CONFLICT,
                         _own_alias_clash_detail(ip, clash_zone, first_alias),
                     )
-            # A CNAME alias is left to the #1441 skip in Phase 2, which also
-            # retracts the PTR (#1493: no PTR may name a CNAME) and reports
-            # the skip to the DDNS path. An A / AAAA alias already answers
+            if not strict:
+                # #6028 — left in place, the alias would block the host record
+                # (the #1441 skip in Phase 2) and the retraction of the old
+                # name and the PTR would leave the machine with no name at all.
+                # It follows the address, so the host record answers for it.
+                # One an operator pointed elsewhere is theirs, and is treated
+                # as anyone else's CNAME is.
+                following = {r.id for r in await _following_cname_aliases(db, ip, former_names)}
+                absorbed = [a for a in alias_clashes.values() if a.id in following]
+                absorbed = [a for a in absorbed if a.record_type == "CNAME"]
+                if absorbed:
+                    # A batch of their own, not the orphan one: naming or
+                    # restoring the address must not bring back a CNAME onto
+                    # the name it now holds.
+                    await _withdraw_aliases(
+                        db,
+                        refusal_user,
+                        ip,
+                        only=[a.id for a in absorbed],
+                        batch_id=uuid.uuid4(),
+                    )
+                    note = (
+                        f"CNAME alias {', '.join(sorted(a.fqdn for a in absorbed))} moved to "
+                        "the Trash: the address is now named that, and its own record "
+                        "answers there"
+                    )
+                    # Not a mapped column, lives for this request.
+                    ip._dns_alias_note = note  # type: ignore[attr-defined]
+                    logger.warning(
+                        "ipam_dns_cname_alias_withdrawn_for_hostname",
+                        address=str(ip.address),
+                        hostname=owner,
+                        aliases=[a.fqdn for a in absorbed],
+                    )
+            # A CNAME alias still there (a Sync DNS refusal it was skipped for,
+            # or one an operator pointed elsewhere) is left to the #1441 skip in
+            # Phase 2, which also retracts the PTR (#1493: no PTR may name a
+            # CNAME) and reports the skip to the DDNS path. An A / AAAA alias already answers
             # ``<hostname> -> address``, so dropping the zone retracts only
             # the old name: DNS ends up as a correct rename would leave it.
             dup_zones = {z for z, a in alias_clashes.items() if a.record_type != "CNAME"}

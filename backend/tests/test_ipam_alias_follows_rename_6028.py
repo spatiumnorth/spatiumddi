@@ -359,3 +359,267 @@ async def test_a_lease_that_renames_its_client_repoints_the_cname(db_session: As
     await db_session.commit()
 
     assert await _value(db_session, zone.id, "www") == _fqdn("lap-b", zone)
+
+
+# ── The address takes the name of its own CNAME alias ──────────────────────
+
+
+async def _cam(
+    client: AsyncClient, db: AsyncSession
+) -> tuple[dict[str, str], str, DNSZone, str, DHCPScope]:
+    """``cam-12`` with the CNAME aliases ``door-12`` and ``www``, in a subnet
+    that has a DHCP scope."""
+    headers, sid, zone = await _setup(client, db)
+    db.add(
+        DNSZone(
+            group_id=zone.group_id,
+            name="5.98.10.in-addr.arpa.",
+            zone_type="primary",
+            kind="reverse",
+            primary_ns="ns1.example.",
+            admin_email="admin.example.",
+        )
+    )
+    await db.commit()
+    r = await _alloc(
+        client,
+        headers,
+        sid,
+        ADDR,
+        "cam-12",
+        aliases=[
+            {"name": "door-12", "record_type": "CNAME"},
+            {"name": "www", "record_type": "CNAME"},
+        ],
+    )
+    assert r.status_code == 201, r.text
+    grp = DHCPServerGroup(name=f"g-{uuid.uuid4().hex[:6]}", description="")
+    db.add(grp)
+    await db.flush()
+    scope = DHCPScope(group_id=grp.id, subnet_id=uuid.UUID(sid), is_active=True)
+    db.add(scope)
+    await db.commit()
+    return headers, sid, zone, str(r.json()["id"]), scope
+
+
+async def _served(db: AsyncSession, ip_id: str) -> set[tuple[str, str]]:
+    """``(type, name-or-value)`` of the address's live records."""
+    rows = (
+        await db.execute(
+            select(DNSRecord)
+            .where(DNSRecord.ip_address_id == uuid.UUID(ip_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalars()
+    return {(r.record_type, r.value if r.record_type == "PTR" else r.name) for r in rows}
+
+
+async def _op_count(db: AsyncSession) -> int:
+    return len((await db.execute(select(DNSRecordOp.id))).all())
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_cannot_take_the_name_of_its_addresss_own_alias(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone, ip_id, scope = await _cam(client, db_session)
+    create = f"/api/v1/dhcp/scopes/{scope.id}/statics"
+    mac = "02:60:01:02:0a:0b"
+    edit = await client.put(
+        f"/api/v1/ipam/addresses/{ip_id}", headers=headers, json={"hostname": "door-12"}
+    )
+    assert edit.status_code == 409, edit.text
+    before, ops = await _served(db_session, ip_id), await _op_count(db_session)
+
+    r = await client.post(
+        create,
+        headers=headers,
+        json={"ip_address": ADDR, "mac_address": mac, "hostname": "Door-12"},
+    )
+    assert r.status_code == 409, r.text
+    assert (await client.get(create, headers=headers)).json() == []
+
+    # A reservation moved onto the address, carrying the alias's name.
+    r = await client.post(
+        create,
+        headers=headers,
+        json={
+            "ip_address": "10.98.5.40",
+            "mac_address": "02:60:01:02:0a:0c",
+            "hostname": "door-12",
+        },
+    )
+    assert r.status_code == 201, r.text
+    moved = f"/api/v1/dhcp/statics/{r.json()['id']}"
+    r = await client.put(moved, headers=headers, json={"ip_address": ADDR})
+    assert r.status_code == 409, r.text
+    assert await _served(db_session, ip_id) == before
+    assert (await client.delete(moved, headers=headers)).status_code == 204
+
+    r = await client.post(
+        create, headers=headers, json={"ip_address": ADDR, "mac_address": mac, "hostname": "cam-12"}
+    )
+    assert r.status_code == 201, r.text
+    static_url = f"/api/v1/dhcp/statics/{r.json()['id']}"
+    before, ops = await _served(db_session, ip_id), await _op_count(db_session)
+
+    r = await client.put(static_url, headers=headers, json={"hostname": "door-12"})
+
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == edit.json()["detail"]
+    assert await _served(db_session, ip_id) == before
+    assert await _op_count(db_session) == ops
+    (static,) = (await client.get(create, headers=headers)).json()
+    assert static["hostname"] == "cam-12"
+
+
+@pytest.mark.asyncio
+async def test_the_copilot_reservation_is_refused_the_same_name(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from fastapi import HTTPException
+
+    from app.models.auth import User
+    from app.services.ai.operations import CreateDHCPStaticArgs, _apply_create_dhcp_static
+
+    _headers, _sid, _zone, ip_id, scope = await _cam(client, db_session)
+    user = (await db_session.execute(select(User).where(User.is_superadmin))).scalars().first()
+    assert user is not None
+    before = await _served(db_session, ip_id)
+
+    with pytest.raises(HTTPException) as refused:
+        await _apply_create_dhcp_static(
+            db_session,
+            user,
+            CreateDHCPStaticArgs(
+                scope_id=str(scope.id),
+                ip_address=ADDR,
+                mac_address="02:60:01:02:0a:0b",
+                hostname="door-12",
+            ),
+        )
+    assert refused.value.status_code == 409
+    await db_session.rollback()
+    assert await _served(db_session, ip_id) == before
+
+
+@pytest.mark.asyncio
+async def test_a_sync_that_cannot_ask_publishes_the_host_in_the_aliass_place(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A DHCP import, pull or cutover writes the reservation and mirrors it."""
+    from app.models.dhcp import DHCPStaticAssignment
+    from app.services.dhcp.static_ipam import upsert_ipam_for_static
+
+    headers, _sid, zone, ip_id, scope = await _cam(client, db_session)
+    static = DHCPStaticAssignment(
+        scope_id=scope.id,
+        ip_address=ADDR,
+        mac_address="02:60:01:02:0a:0b",
+        hostname="door-12",
+    )
+    db_session.add(static)
+    await db_session.flush()
+    warnings: list[str] = []
+
+    await upsert_ipam_for_static(db_session, scope, static, warnings=warnings)
+    await db_session.commit()
+
+    ptr = ("PTR", _fqdn("door-12", zone))
+    assert await _served(db_session, ip_id) == {("A", "door-12"), ("CNAME", "www"), ptr}
+    assert await _value(db_session, zone.id, "www") == _fqdn("door-12", zone)
+    assert [op for op, _ in await _ops(db_session, zone.id, "door-12")][-2:] == ["delete", "create"]
+    (warning,) = warnings
+    assert "door-12" in warning and "Trash" in warning
+
+    # The withdrawn alias cannot come back beside the host record.
+    trashed = (
+        await db_session.execute(
+            select(DNSRecord.id)
+            .where(DNSRecord.record_type == "CNAME", DNSRecord.name == "door-12")
+            .execution_options(include_deleted=True)
+        )
+    ).scalar_one()
+    r = await client.post(f"/api/v1/admin/trash/dns_record/{trashed}/restore", headers=headers)
+    assert r.status_code == 409, r.text
+
+
+@pytest.mark.asyncio
+async def test_an_import_onto_the_aliass_name_publishes_the_host_and_says_so(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone, ip_id, _scope = await _cam(client, db_session)
+
+    r = await client.post(
+        "/api/v1/ipam/import/addresses/commit",
+        headers=headers,
+        data={"subnet_id": sid, "strategy": "overwrite"},
+        # A second row syncs after the withdrawal, in the same transaction.
+        files={
+            "file": ("a.csv", f"address,hostname\n{ADDR},door-12\n10.98.5.60,late\n", "text/csv")
+        },
+    )
+
+    assert r.status_code == 200, r.text
+    assert any("door-12" in e and "Trash" in e for e in r.json()["errors"]), r.text
+    assert await _served(db_session, ip_id) == {
+        ("A", "door-12"),
+        ("CNAME", "www"),
+        ("PTR", _fqdn("door-12", zone)),
+    }
+
+    # Nor does it block orphaning the address and restoring it.
+    r = await client.delete(f"/api/v1/ipam/addresses/{ip_id}", headers=headers)
+    assert r.status_code == 204, r.text
+    await _put(client, headers, ip_id, status="allocated")
+    assert await _value(db_session, zone.id, "www") == _fqdn("door-12", zone)
+
+
+@pytest.mark.asyncio
+async def test_a_lease_named_after_its_own_alias_stays_published(db_session: AsyncSession) -> None:
+    _server, subnet, zone, ip = await _ddns_subnet(db_session, 88)
+    row = IPAddress(subnet_id=subnet.id, address=ip, status="dhcp", auto_from_lease=True)
+    db_session.add(row)
+    await db_session.flush()
+    assert await apply_ddns_for_lease(
+        db_session, subnet=subnet, ipam_row=row, client_hostname="lap-a"
+    )
+    db_session.add(
+        DNSRecord(
+            zone_id=zone.id,
+            name="door",
+            fqdn=_fqdn("door", zone),
+            record_type="CNAME",
+            value=_fqdn("lap-a", zone),
+            auto_generated=True,
+            ip_alias=True,
+            ip_address_id=row.id,
+        )
+    )
+    row.hostname = "door"
+    await db_session.commit()
+
+    assert await apply_ddns_for_lease(
+        db_session, subnet=subnet, ipam_row=row, client_hostname="door"
+    )
+    await db_session.commit()
+
+    assert await _served(db_session, str(row.id)) == {
+        ("A", "door"),
+        ("PTR", _fqdn("door", zone)),
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_alias_cannot_be_added_at_the_addresss_own_name(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, _sid, _zone, ip_id, _scope = await _cam(client, db_session)
+
+    r = await client.post(
+        f"/api/v1/ipam/addresses/{ip_id}/aliases",
+        headers=headers,
+        json={"name": "CAM-12", "record_type": "CNAME"},
+    )
+
+    assert r.status_code == 409, r.text
