@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dhcp import DHCPPool, DHCPScope
 from app.models.ipam import IPAddress, Subnet
 from app.services.ipam.new_device import (
+    TYPED_SOURCES,
     MacObservationResult,
     classify_mac,
     is_locally_administered,
@@ -445,7 +446,9 @@ async def record_mac_observation(
     ``is_randomized`` flag. Subsequent sightings only bump ``last_seen`` + the
     ``source`` and never downgrade an operator-set ``acknowledged`` / ``known``
     classification; ``is_randomized`` is refreshed, since it derives from the
-    MAC alone (#5957). Returns a :class:`MacObservationResult` describing the
+    MAC alone (#5957). A row that was only typed (``TYPED_SOURCES``) has not
+    been seen until now, so ``first_seen`` restarts and it counts as a first
+    sighting (#6037). Returns a :class:`MacObservationResult` describing the
     outcome (so the caller can fire a ``device.first_seen`` event), or ``None``
     on a missing MAC.
 
@@ -464,6 +467,10 @@ async def record_mac_observation(
     row = (
         await db.execute(
             text("""
+                WITH prior AS (
+                    SELECT source FROM ip_mac_history
+                    WHERE ip_address_id = :ip_id AND mac_address = CAST(:mac AS macaddr)
+                )
                 INSERT INTO ip_mac_history
                     (id, ip_address_id, mac_address, first_seen, last_seen,
                      classification, source, is_randomized)
@@ -471,14 +478,21 @@ async def record_mac_observation(
                         :classification, :source, :is_randomized)
                 ON CONFLICT (ip_address_id, mac_address)
                 DO UPDATE SET last_seen = now(), source = :source,
+                              first_seen = CASE
+                                  WHEN ip_mac_history.source = ANY(:typed)
+                                  THEN now() ELSE ip_mac_history.first_seen END,
                               is_randomized = EXCLUDED.is_randomized
-                RETURNING (xmax = 0) AS inserted, classification
+                RETURNING
+                    (xmax = 0) OR EXISTS (SELECT 1 FROM prior WHERE source = ANY(:typed))
+                    AS inserted,
+                    classification
                 """),
             {
                 "ip_id": str(ip_id),
                 "mac": mac_address,
                 "classification": classification,
                 "source": source,
+                "typed": sorted(TYPED_SOURCES),
                 "is_randomized": is_randomized,
             },
         )
