@@ -74,9 +74,11 @@ export function RelationshipModal({
 }) {
   const editing = !!relationship;
   const members = report.members;
-  // Windows applies a load-balance share and a hot-standby role to the server
-  // the cmdlet runs on, so an edit runs on — and shows the values of — one
-  // named side. For a create that side is the server it is created on.
+  // Windows applies a load-balance share to the server the cmdlet runs on, so
+  // an edit runs on — and shows the values of — one named side. For a create
+  // that side is the server it is created on. A hot-standby role is chosen at
+  // create; a change INTO hot standby makes the server it runs on Active, and
+  // the role of an existing hot-standby pair cannot be changed (#6175).
   const editSide = relationship?.sides[0];
   const currentMode = relationship?.mode as DHCPFailoverMode | undefined;
   const [name, setName] = useState(relationship?.name ?? "");
@@ -123,6 +125,8 @@ export function RelationshipModal({
     );
   });
 
+  const roleFixed = editing && currentMode === "HotStandby";
+
   const action = useFailoverAction(groupId, (r) => {
     onDone(r);
     onClose();
@@ -148,13 +152,13 @@ export function RelationshipModal({
       auto_state_transition: relationship!.auto_state_transition ?? false,
       state_switch_interval_seconds:
         relationship!.state_switch_interval_seconds,
-      server_role: editSide?.server_role ?? "Active",
       reserve_percent: editSide?.reserve_percent ?? 5,
       load_balance_percent: editSide?.load_balance_percent ?? 50,
     };
-    const perMode = ["server_role", "reserve_percent", "load_balance_percent"];
+    const perMode = ["reserve_percent", "load_balance_percent"];
     const body: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(t)) {
+      if (k === "server_role") continue;
       if (k === "shared_secret") {
         if (v) body[k] = v;
       } else if (modeChanged && perMode.includes(k)) body[k] = v;
@@ -163,7 +167,12 @@ export function RelationshipModal({
     }
     if (modeChanged) body.mode = mode;
     if (Object.keys(body).length === 0) return null;
-    body.server_id = editSide?.server_id ?? null;
+    // The role picks the side the switch runs on: that one becomes Active.
+    const runsOn =
+      modeChanged && mode === "HotStandby" && role === "Standby"
+        ? relationship!.sides[1]
+        : editSide;
+    body.server_id = runsOn?.server_id ?? null;
     return body as DHCPFailoverRelationshipUpdate;
   };
   const mut = useMutation(
@@ -314,16 +323,29 @@ export function RelationshipModal({
             </Field>
           ) : (
             <div className="grid grid-cols-2 gap-3">
-              <Field label={`${sideName}'s role`}>
+              <Field
+                label={`${sideName}'s role`}
+                hint={
+                  roleFixed
+                    ? "Windows cannot change it. Delete the relationship and create it again."
+                    : undefined
+                }
+              >
                 <select
                   className={inputCls}
                   value={role}
+                  disabled={roleFixed}
                   onChange={(e) =>
                     setRole(e.target.value as "Active" | "Standby")
                   }
                 >
                   <option value="Active">Active</option>
-                  <option value="Standby">Standby</option>
+                  <option
+                    value="Standby"
+                    disabled={editing && relationship!.sides.length < 2}
+                  >
+                    Standby
+                  </option>
                 </select>
               </Field>
               <Field label="Reserve (%)">

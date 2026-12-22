@@ -381,38 +381,47 @@ async def update_relationship(
 ) -> FailoverActionResult:
     """``Set-DhcpServerv4Failover`` on one side.
 
-    Windows applies ``load_balance_percent`` and ``server_role`` to the server
-    the cmdlet runs on (the partner gets the complement), so a change carrying
-    either must say which side it means — ``server_id`` — or the same request
-    could make both partners Active depending on which side SpatiumDDI happened
-    to pick. Without those fields any drivable side will do.
+    Windows applies ``load_balance_percent`` to the server the cmdlet runs on
+    (the partner gets the complement), and a change into hot standby makes that
+    server the Active one, so either must say which side it means —
+    ``server_id`` — or the outcome would depend on which side SpatiumDDI
+    happened to pick. Otherwise any drivable side will do.
+
+    The cmdlet has no ``-ServerRole`` (#6175): ``server_role`` is accepted only
+    when it says what the result will be anyway, and is never sent.
     """
     sides, rows = await _relationship_sides(db, group, name)
     if not any(v is not None for v in changes.values()):
         raise WindowsServingRefused("Nothing to change.")
     new_mode = changes.get("mode")
+    switching = new_mode == "HotStandby" and new_mode != rows[0].mode
+    changes = dict(changes)
+    role = changes.pop("server_role", None)
     _validate_tuning(
         mode=new_mode,
-        server_role=changes.get("server_role"),
+        server_role=role,
         load_balance_percent=changes.get("load_balance_percent"),
         reserve_percent=changes.get("reserve_percent"),
         auto_state_transition=changes.get("auto_state_transition"),
         state_switch_interval_seconds=changes.get("state_switch_interval_seconds"),
-        # A role is needed when switching INTO hot standby; while already
-        # there, leaving it out leaves it as it is.
-        require_role=new_mode == "HotStandby" and new_mode != rows[0].mode,
+        require_role=False,
     )
-    per_side = (
-        changes.get("server_role") is not None or changes.get("load_balance_percent") is not None
-    )
+    per_side = switching or role is not None or changes.get("load_balance_percent") is not None
     if per_side and server_id is None:
         raise WindowsServingRefused(
-            "load_balance_percent and server_role are one side's values — say which side "
-            "with server_id."
+            "load_balance_percent and server_role are one side's values, and a change to "
+            "hot standby makes the server it runs on Active — say which side with server_id."
         )
     if server_id is not None:
-        server, _rel = _pick_side(sides, rows, server_id, "server the change runs on")
+        server, rel = _pick_side(sides, rows, server_id, "server the change runs on")
         _assert_manageable(server)
+        if role is not None and role != ("Active" if switching else rel.server_role):
+            raise WindowsServingRefused(
+                f"server_role '{role}' cannot be set on {server.name}. Windows cannot change "
+                f"the role of an existing hot-standby relationship (delete it and create it "
+                f"again), and a change into hot standby makes the server it runs on Active — "
+                f"give the server_id of the side that should be Active."
+            )
     else:
         runnable = [s for s in sides if failover_management_blocker(s) is None]
         if not runnable:
@@ -421,6 +430,8 @@ async def update_relationship(
                 or "No side of the relationship is manageable."
             )
         server = runnable[0]
+    if not any(v is not None for v in changes.values()):
+        raise WindowsServingRefused("Nothing to change.")
     result = await _run(server, "update_failover_relationship", name=name, **changes)
     others = [s for s in sides if s.id != server.id]
     warnings = await _refresh(db, server, result, others)
