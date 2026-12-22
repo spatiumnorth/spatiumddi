@@ -429,6 +429,7 @@ async def record_mac_observation(
     mac_address: str | None,
     *,
     source: str = "sweep",
+    seen_at: datetime | None = None,
 ) -> MacObservationResult | None:
     """Upsert an observed ``(ip_id, mac)`` into ``ip_mac_history`` (issue #369).
 
@@ -449,6 +450,11 @@ async def record_mac_observation(
     outcome (so the caller can fire a ``device.first_seen`` event), or ``None``
     on a missing MAC.
 
+    ``seen_at`` is when the MAC was seen, for a caller reporting something older
+    than now: a DHCP agent re-sends leases nobody has renewed (#6144).
+    ``last_seen`` never moves back, and an older sighting leaves the ``source``
+    of the newer one. ``first_seen`` is when the row was made either way.
+
     ``source`` is one of ``sweep`` / ``snmp`` / ``dhcp_lease`` / ``l2_sniff``.
     :func:`~app.services.ipam.mac_history.record_mac_history` writes the same
     column for the paths that give an address a MAC.
@@ -467,10 +473,15 @@ async def record_mac_observation(
                 INSERT INTO ip_mac_history
                     (id, ip_address_id, mac_address, first_seen, last_seen,
                      classification, source, is_randomized)
-                VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr), now(), now(),
+                VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr), now(),
+                        COALESCE(CAST(:seen_at AS timestamptz), now()),
                         :classification, :source, :is_randomized)
                 ON CONFLICT (ip_address_id, mac_address)
-                DO UPDATE SET last_seen = now(), source = :source,
+                DO UPDATE SET last_seen =
+                                  GREATEST(ip_mac_history.last_seen, EXCLUDED.last_seen),
+                              source = CASE
+                                  WHEN EXCLUDED.last_seen >= ip_mac_history.last_seen
+                                  THEN EXCLUDED.source ELSE ip_mac_history.source END,
                               is_randomized = EXCLUDED.is_randomized
                 RETURNING (xmax = 0) AS inserted, classification
                 """),
@@ -480,6 +491,7 @@ async def record_mac_observation(
                 "classification": classification,
                 "source": source,
                 "is_randomized": is_randomized,
+                "seen_at": seen_at,
             },
         )
     ).one()

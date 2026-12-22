@@ -363,6 +363,39 @@ def _utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
+#: #6144 — how far a Kea host's clock may be from this one before a lease's
+#: start time is read as old (a lease first reported) or as wrong (a stored
+#: start that lies in the future).
+_LEASE_CLOCK_SKEW = timedelta(minutes=5)
+
+
+def _lease_sighted(held_start: datetime | None, ev_start: datetime | None, now: datetime) -> bool:
+    """Does this report of a known lease show the client since the last one? (#6144)
+
+    The agent sends its whole lease table after a start and after an outage, so
+    a report alone says nothing about the client. Kea's start time (``cltt``)
+    moves on a grant and on a renewal, and stays otherwise. Both sides of the
+    comparison come from Kea's clock. A report with no start time carries no
+    evidence either way and counts, and so does one for a lease whose stored
+    start is in the future: that clock has since been corrected.
+    """
+    if held_start is None or ev_start is None:
+        return True
+    held = _utc(held_start)
+    return _utc(ev_start) > held or held > now + _LEASE_CLOCK_SKEW
+
+
+def _first_sighting(starts_at: datetime | None, now: datetime) -> datetime:
+    """When the client of a lease not yet known here was last seen (#6144).
+
+    Its start time when that is clearly in the past (an untouched lease in a
+    snapshot: a new server row, a restored database), else now.
+    """
+    if starts_at is not None and _utc(starts_at) < now - _LEASE_CLOCK_SKEW:
+        return _utc(starts_at)
+    return now
+
+
 def _lease_identity(
     ip: str, mac: str | None, duid: str | None, iaid: int | None
 ) -> tuple[Any, ...]:
@@ -1363,8 +1396,8 @@ async def agent_lease_events(
     # when the operator has opted in; keeps this hot ingestion path (up to 100
     # events/POST) at its current cost when the feature is off.
     watch_enabled = await is_module_enabled(db, "security.new_device_watch")
-    # (ipam_row, mac) pairs to classify after the mirror pass flushes ids.
-    to_observe: list[tuple[IPAddress, str]] = []
+    # (ipam_row, mac, seen at) to classify after the mirror pass flushes ids.
+    to_observe: list[tuple[IPAddress, str, datetime]] = []
 
     # ── Bulk preload (avoid the per-event N+1: this is the hottest DHCP
     # ingestion path, up to 100 events/POST). Three queries total instead
@@ -1556,6 +1589,8 @@ async def agent_lease_events(
     # their ids before we wire dhcp_lease_id on the IPAM mirror.
     upserted = 0
     stale: set[int] = set()
+    # #6144 — the latest start each lease has had, stored or in this batch.
+    latest_start: dict[tuple[Any, ...], datetime | None] = {}
     for idx, ev in enumerate(events):
         if ev.ip_address in in_trash:
             stale.add(idx)  # #3733: its scope is in the Trash
@@ -1598,7 +1633,7 @@ async def agent_lease_events(
                 starts_at=ev.starts_at,
                 ends_at=ev.ends_at,
                 expires_at=expires_at,
-                last_seen_at=now,
+                last_seen_at=_first_sighting(ev.starts_at, now),
                 # #844 — wire the scope FK at ingestion so downstream
                 # consumers (lease cleanup, mirror scoping) never have to
                 # fall back to the space-ambiguous CIDR match.
@@ -1606,7 +1641,9 @@ async def agent_lease_events(
             )
             db.add(lease)
             lease_by_key[key] = lease
+            latest_start[key] = ev.starts_at
         else:
+            held_start = latest_start.get(key, lease.starts_at)  # before this row
             # #5510: Kea's reclaimed copy of a lease carries an empty
             # host name; an expired/released row keeps the last name it
             # was seen with. A live lease's name still follows the wire.
@@ -1622,7 +1659,11 @@ async def agent_lease_events(
             lease.starts_at = ev.starts_at
             lease.ends_at = ev.ends_at
             lease.expires_at = expires_at
-            lease.last_seen_at = now
+            # #6144 — only a grant or a renewal is a sighting.
+            sighted = _lease_sighted(held_start, ev.starts_at, now)
+            if sighted:
+                lease.last_seen_at = now
+            latest_start[key] = (ev.starts_at if sighted else None) or held_start
             if lease.scope_id is None or lease.scope_id in trashed_scope_ids:
                 # Backfill legacy rows created before scope stamping (#844).
                 # #3733: and a row still naming a scope in the Trash goes to
@@ -1630,6 +1671,14 @@ async def agent_lease_events(
                 # the same subnet), which keeps the old scope's teardown off it.
                 lease.scope_id = _scope_for_ip(ev.ip_address)
         upserted += 1
+    # #6144 — a stored start never goes back. A restarted agent re-reads Kea's
+    # lease file oldest row first, over several batches, and a start left at an
+    # old row would make the next one look like a renewal. Restored here, so
+    # each event above still sees the lease as of its own row.
+    for key, started in latest_start.items():
+        if started is not None:
+            lease_by_key[key].starts_at = started
+
     try:
         await db.flush()
     except IntegrityError as exc:
@@ -1849,11 +1898,12 @@ async def agent_lease_events(
         row.status = "dhcp"
         row.auto_from_lease = True
         row.dhcp_lease_id = str(lease.id) if lease.id else None
-        # The lease IS the sighting. The pull path always stamped this
-        # (``pull_leases._refresh_lease_owned_row``); the agent path never
-        # did, so every Kea-sourced row read "Seen: Never" (#1141).
-        row.last_seen_at = now
-        row.last_seen_method = "dhcp"
+        # The lease IS the sighting (without it every Kea-sourced row read
+        # "Seen: Never", #1141), as of the client's last grant or renewal, not
+        # of this report (#6144). A later sighting on the row is kept.
+        if row.last_seen_at is None or lease.last_seen_at > row.last_seen_at:
+            row.last_seen_at = lease.last_seen_at
+            row.last_seen_method = "dhcp"
 
     # Subnets whose mirror rows were created / taken over / deleted in this
     # batch; recounted ONCE after the pass (#3345), never per lease.
@@ -1868,7 +1918,7 @@ async def agent_lease_events(
             status="dhcp",
             auto_from_lease=True,
             dhcp_lease_id=str(lease.id) if lease.id else None,
-            last_seen_at=now,
+            last_seen_at=lease.last_seen_at,
             last_seen_method="dhcp",
         )
 
@@ -2040,7 +2090,7 @@ async def agent_lease_events(
             # squatting a static IP is exactly worth flagging). Deferred until
             # after the flush below so new rows have ids.
             if watch_enabled and ipam_row is not None and ev.mac_address:
-                to_observe.append((ipam_row, ev.mac_address))
+                to_observe.append((ipam_row, ev.mac_address, lease.last_seen_at))
 
             # DDNS — mirrors services/dhcp/pull_leases.py. Only fires on
             # auto-from-lease rows inside DDNS-enabled subnets. Not here: a
@@ -2127,7 +2177,7 @@ async def agent_lease_events(
 
         await db.flush()
         first_seen: list[tuple[IPAddress, MacObservationResult]] = []
-        for ipam_row, mac in to_observe:
+        for ipam_row, mac, seen_at in to_observe:
             # A later released / expired / declined event in this same batch
             # deleted the row (the branch above), so there is no address left
             # to record the sighting against: its INSERT would only fail the
@@ -2142,7 +2192,9 @@ async def agent_lease_events(
             # pending, failed as a 500 the agent resends into the same failure.
             try:
                 async with db.begin_nested():
-                    result = await record_mac_observation(db, ipam_row.id, mac, source="dhcp_lease")
+                    result = await record_mac_observation(
+                        db, ipam_row.id, mac, source="dhcp_lease", seen_at=seen_at
+                    )
             except Exception as exc:  # noqa: BLE001
                 _reraise_if_database_gone(exc)
                 logger.warning(
