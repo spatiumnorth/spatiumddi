@@ -9,13 +9,18 @@ liveness check.
 
 from __future__ import annotations
 
+import fcntl
 import socket
+import struct
 import time
 from typing import Any
 
 #: How long a sniffer's ``start`` is given for its thread to fail on the socket
 #: open before it is called started.
 SNIFFER_SETTLE_SECONDS = 1.0
+
+_SIOCGIFFLAGS = 0x8913
+_IFF_UP = 0x1
 
 
 def load_layers() -> None:
@@ -62,15 +67,29 @@ def bind_relay_source_ports() -> None:
     _relay_ports_bound = True
 
 
+def interface_is_up(name: str) -> bool:
+    """Is the interface administratively up? False when it cannot be asked."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            reply = fcntl.ioctl(
+                sock.fileno(), _SIOCGIFFLAGS, struct.pack("256s", name.encode()[:15])
+            )
+    except OSError:
+        return False
+    return bool(struct.unpack_from("H", reply, 16)[0] & _IFF_UP)
+
+
 def sniff_interfaces(iface: str) -> list[str] | str | None:
     """What to hand ``AsyncSniffer(iface=...)`` for the configured ``iface``.
 
-    ``"any"`` is turned into the non-loopback interface names rather than
-    ``iface=None`` (scapy's "every interface" socket, whose frames scapy 2.8
-    types by a link layer of its own guessing). Loopback is left out: no
-    client frame arrives there. An interface that appears after start is not
-    watched until the agent restarts; ``None`` means the host has no interface
-    to name, and lets scapy pick its default.
+    ``"any"`` is turned into the names of the non-loopback interfaces that are
+    up, rather than ``iface=None`` (scapy's "every interface" socket, whose
+    frames scapy 2.8 types by a link layer of its own guessing). Loopback is
+    left out: no client frame arrives there. A down interface is left out too:
+    its socket fails with "Network is down", and that ends the whole sniffer
+    (#6146). An interface that appears or comes up after start is not watched
+    until the agent restarts; ``None`` means the host has no interface to name,
+    and lets scapy pick its default.
 
     The names come from the kernel's interface table, not ``/sys/class/net``:
     once the bonding driver is loaded that directory also holds the file
@@ -80,7 +99,9 @@ def sniff_interfaces(iface: str) -> list[str] | str | None:
     if iface != "any":
         return iface
     try:
-        names = sorted(n for _i, n in socket.if_nameindex() if n != "lo")
+        names = sorted(
+            n for _i, n in socket.if_nameindex() if n != "lo" and interface_is_up(n)
+        )
     except OSError:
         return None
     return names or None

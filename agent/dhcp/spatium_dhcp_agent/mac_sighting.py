@@ -255,10 +255,10 @@ class MacSightingShipper:
     ) -> None:
         self.cfg = cfg
         self.token_ref = token_ref
-        # Default interface "any" listens on every non-loopback interface (see
-        # scapy_sniff.sniff_interfaces), so it works on host networking too.
-        # Operators on bridge networks should set DHCP_MAC_SIGHTING_IFACE
-        # explicitly.
+        # Default interface "any" listens on every non-loopback interface that
+        # is up (see scapy_sniff.sniff_interfaces), so it works on host
+        # networking too. Operators on bridge networks should set
+        # DHCP_MAC_SIGHTING_IFACE explicitly.
         self.iface = iface or os.environ.get("DHCP_MAC_SIGHTING_IFACE") or "any"
         self._stop = threading.Event()
         self._state = _ShipperState()

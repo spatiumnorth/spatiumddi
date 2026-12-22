@@ -23,8 +23,9 @@ from spatium_dhcp_agent import (
 from spatium_dhcp_agent import scapy_sniff as ss
 
 
-def _interfaces(monkeypatch, *names: str) -> None:
+def _interfaces(monkeypatch, *names: str, down: tuple[str, ...] = ()) -> None:
     monkeypatch.setattr(ss.socket, "if_nameindex", lambda: list(enumerate(names, 1)))
+    monkeypatch.setattr(ss, "interface_is_up", lambda n: n not in down, raising=False)
 
 
 def test_any_names_the_interfaces(monkeypatch) -> None:
@@ -58,6 +59,20 @@ def test_a_file_in_sys_class_net_is_not_an_interface(monkeypatch) -> None:
     _interfaces(monkeypatch, "lo", "eth0", "bond0")
     assert ss.sniff_interfaces("any") == ["bond0", "eth0"]
     assert discover_watch.sniff_interfaces("any") == ["bond0", "eth0"]
+
+
+def test_a_down_interface_is_not_opened(monkeypatch) -> None:
+    """#6146 -- a down interface's socket fails with "Network is down", which
+    ends the whole sniffer, the interfaces that are up included."""
+    _interfaces(monkeypatch, "lo", "eth0", "eth1", "tunl0", down=("eth1", "tunl0"))
+    assert ss.sniff_interfaces("any") == ["eth0"]
+    # A name the operator gives is used as given.
+    assert ss.sniff_interfaces("eth1") == "eth1"
+
+
+def test_interface_is_up_asks_the_kernel() -> None:
+    assert ss.interface_is_up("lo") is True
+    assert ss.interface_is_up("nosuch-if0") is False
 
 
 def test_load_layers_registers_ethernet_in_a_fresh_interpreter() -> None:
