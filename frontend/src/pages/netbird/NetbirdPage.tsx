@@ -392,6 +392,7 @@ function InstanceModal({
     { apiUrl },
     instance && { apiUrl: instance.api_url },
     () => setApiKey(""),
+    instance && { stored: { verifyTls: instance.verify_tls }, verifyTls },
   );
   const mustEnter = reask.asks(instance?.api_key_present);
   const [spaceId, setSpaceId] = useState(instance?.ipam_space_id ?? "");

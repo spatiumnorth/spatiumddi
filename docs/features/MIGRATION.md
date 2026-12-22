@@ -529,7 +529,8 @@ live IPAM, DNS or DHCP, and never writes to the source (only `GET` is sent).
 Deleting a target deletes its mirror and nothing else.
 
 **Safe by default.** The password is Fernet-encrypted at rest and never
-returned; changing the URL or username requires re-entering it. TLS is verified
+returned; changing the URL or username, turning TLS verification off, or
+changing the CA bundle requires re-entering it. TLS is verified
 (optionally against a pasted CA bundle); turning verification off is an explicit
 per-source setting. Pulls are paged (`page_size` 50–1000), one request at a
 time with a short pause between pages, a 30 s request timeout, a per-kind object

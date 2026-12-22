@@ -54,7 +54,7 @@ from app.api.pagination import (
     paginate,
 )
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
-from app.api.v1._common import WinRMSettings, winrm_settings_from_blob
+from app.api.v1._common import WinRMSettings, verify_tls_from_blob, winrm_settings_from_blob
 from app.config import settings
 from app.core.agent_wake import (
     appliance_channel,
@@ -88,6 +88,10 @@ from app.core.permissions import (
 )
 from app.core.responses import CsvResponse, DnsZoneResponse, ZipResponse
 from app.core.stored_secret_guard import (
+    VERIFY_TLS_DEFAULTS,
+    WINRM_TLS_DEFAULTS,
+    require_secret_for_changed_connection,
+    require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
 )
@@ -1140,6 +1144,9 @@ class ServerResponse(BaseModel):
     # null otherwise). Lets the edit dialog show what is stored, so an
     # untouched save sends nothing and keeps it. Never carries the secrets.
     winrm_settings: WinRMSettings | None = None
+    # The stored certificate check of a technitium_api server with readable
+    # credentials (null otherwise), so the edit dialog shows what is stored.
+    verify_tls: bool | None = None
     is_agentless: bool
     # Agent-state fields used by the Server Detail modal — surfacing
     # these lets operators answer "what's this server doing right now"
@@ -1254,6 +1261,11 @@ class ServerResponse(BaseModel):
             winrm_settings=(
                 winrm_settings_from_blob(s.credentials_encrypted)
                 if s.driver == "windows_dns"
+                else None
+            ),
+            verify_tls=(
+                verify_tls_from_blob(s.credentials_encrypted)
+                if s.driver == "technitium_api"
                 else None
             ),
             is_agentless=is_agentless(s.driver),
@@ -3478,6 +3490,12 @@ async def update_server(
                 # value, so an edit that omits the TLS settings never resets
                 # them to the create defaults.
                 existing = decrypt_dict(server.credentials_encrypted)
+                require_secret_for_weaker_tls(
+                    existing,
+                    patch,
+                    secret="password",
+                    defaults=WINRM_TLS_DEFAULTS,
+                )
                 before_creds = dict(existing)
                 existing.update(patch)
                 server.credentials_encrypted = encrypt_dict(existing)
@@ -3553,7 +3571,18 @@ async def update_server(
                     secrets={"api_token": merged.get("api_token")},
                     blank_keeps=("api_token",),
                 )
-            merged.update(body.cloud_credentials)
+            patch = dict(body.cloud_credentials)
+            # A null keeps the stored setting. Stored, the driver would read it
+            # as "do not verify".
+            if patch.get("verify_tls", True) is None:
+                del patch["verify_tls"]
+            require_secret_for_weaker_tls(
+                merged,
+                patch,
+                secret="api_token",
+                defaults=VERIFY_TLS_DEFAULTS,
+            )
+            merged.update(patch)
             await _validate_driver_credentials(server.driver, merged)
             server.credentials_encrypted = encrypt_dict(merged)
             changes["cloud_credentials_set"] = True
@@ -3894,6 +3923,12 @@ async def test_windows_credentials_endpoint(
                     detail="Server has no stored credentials to merge against",
                 )
             existing = decrypt_dict(srv.credentials_encrypted)
+            require_secret_for_changed_connection(
+                SimpleNamespace(**{**WINRM_TLS_DEFAULTS, **existing, "host": srv.host}),
+                {**creds, "host": body.host},
+                destination=("host",),
+                secrets={"password": existing.get("password")},
+            )
             existing.update(creds)
             creds = existing
         creds.setdefault("transport", "ntlm")
@@ -3909,6 +3944,12 @@ async def test_windows_credentials_endpoint(
         if not srv.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
         creds = decrypt_dict(srv.credentials_encrypted)
+        require_secret_for_changed_connection(
+            srv,
+            {"host": body.host},
+            destination=("host",),
+            secrets={"password": creds.get("password")},
+        )
         host = body.host or srv.host
     else:
         raise HTTPException(

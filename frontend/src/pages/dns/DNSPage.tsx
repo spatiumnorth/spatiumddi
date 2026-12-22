@@ -501,7 +501,7 @@ const SELF_HOSTED_CRED_FIELDS: Record<string, CloudCredField[]> = {
       label: "Verify the TLS certificate",
       checkbox: true,
       checkboxDefault: true,
-      help: "Turn off only for a self-signed certificate you have no way to trust — the token is sent on every request. When editing, this shows the default rather than the stored value (credentials are never returned); the stored value is kept unless you tick or untick it.",
+      help: "Turn off only for a self-signed certificate you have no way to trust — the token is sent on every request.",
     },
   ],
 };
@@ -1728,6 +1728,10 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   const [cloudClearCreds, setCloudClearCreds] = useState(false);
 
   const hasExistingCreds = !!server?.has_credentials;
+  // What the certificate checkbox shows until it is touched: the stored
+  // setting where the API returns it (technitium_api), else verify.
+  const storedVerifyTLS =
+    server?.driver === driver ? (server?.verify_tls ?? true) : true;
 
   // #4135 — a moved host / port needs the stored WinRM password or API token
   // entered again (or cleared).
@@ -1741,6 +1745,20 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
         return rest;
       });
     },
+    driver === "windows_dns"
+      ? winSeed && {
+          stored: winSeed,
+          useTls: winUseTLS,
+          verifyTls: winVerifyTLS,
+          transport: winTransport,
+        }
+      : {
+          stored: { verifyTls: storedVerifyTLS },
+          verifyTls:
+            cloudCreds.verify_tls === undefined
+              ? storedVerifyTLS
+              : cloudCreds.verify_tls === "true",
+        },
   );
   const mustEnterWinPassword =
     driver === "windows_dns" &&
@@ -2557,7 +2575,11 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                       className="mt-0.5"
                       checked={
                         (cloudCreds[f.key] ??
-                          String(f.checkboxDefault ?? true)) === "true"
+                          String(
+                            f.key === "verify_tls"
+                              ? storedVerifyTLS
+                              : (f.checkboxDefault ?? true),
+                          )) === "true"
                       }
                       onChange={(e) =>
                         setCloudCreds((c) => ({
