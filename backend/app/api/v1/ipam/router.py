@@ -10,7 +10,7 @@ import re
 import secrets
 import string
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal, NamedTuple, cast
 
@@ -1545,10 +1545,15 @@ _BLOCK_NULL_IS_NOOP = frozenset(
 )
 
 
+def _sent_fields(body: BaseModel) -> dict[str, Any]:
+    """The fields a request body set, with their values."""
+    return {name: getattr(body, name) for name in body.model_fields_set}
+
+
 def _assert_scoped_item_bindings(
     user: Any,
     rtype: str,
-    body: BaseModel,
+    changes: Mapping[str, Any],
     row: Any,
     fields: tuple[str, ...],
     null_is_noop: frozenset[str] = frozenset(),
@@ -1556,13 +1561,14 @@ def _assert_scoped_item_bindings(
     """403 when a holder of a grant scoped to one ``rtype`` row changes a field
     that points it at another resource, or that its descendants inherit
     (#3039). Re-sending the current value passes, and so does a caller holding
-    the type-level write."""
+    the type-level write. ``changes`` is what the write would set: a request's
+    sent fields, or the columns a template apply would stamp."""
     if user_has_permission(user, "write", rtype):
         return
     for field in fields:
-        if field not in body.model_fields_set:
+        if field not in changes:
             continue
-        value = getattr(body, field)
+        value = changes[field]
         if value is None and field in null_is_noop:
             continue
         if _binding_value(value) != _binding_value(getattr(row, field, None)):
@@ -1635,6 +1641,49 @@ async def _assert_scoped_zones(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Permission denied: need 'write' on 'dns_zone' {zid}",
             )
+
+
+async def _assert_scoped_subnet_changes(
+    db: AsyncSession, user: Any, subnet: Subnet, changes: Mapping[str, Any]
+) -> None:
+    """403 when a caller without type-level subnet write (#2438) makes a change
+    to ``subnet`` that a grant scoped to it does not reach. ``changes`` is what
+    the write would set: a request's sent fields, or the columns a template
+    apply would stamp. ``subnet`` still holds the stored values."""
+    if not _subnet_write_is_scoped(user):
+        return
+    for field in _SUBNET_BINDING_FIELDS:
+        if field not in changes or (field == "block_id" and changes[field] is None):
+            continue  # a null block_id leaves the parent alone
+        if _binding_value(changes[field]) != _binding_value(getattr(subnet, field)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=scoped_grant_refusal(field, "subnet"),
+            )
+    # The switches are judged on the value the write will STORE, not only on
+    # what it names: ``ddns_enabled: true`` and a primary ``dns_zone_id`` clear
+    # DDNS / DNS inheritance in ``update_subnet``, whatever the request says
+    # about the switch itself.
+    for field, flips in (
+        ("dns_inherit_settings", bool(changes.get("dns_zone_id"))),
+        ("ddns_inherit_settings", changes.get("ddns_enabled") is True),
+    ):
+        stored = getattr(subnet, field)
+        if changes.get(field) is not None:
+            stored = changes[field]
+        if flips:
+            stored = False
+        if stored != getattr(subnet, field):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=scoped_grant_refusal(field, "subnet"),
+            )
+    await _assert_scoped_zones(
+        db,
+        user,
+        subnet,
+        [changes.get("dns_zone_id"), *(changes.get("dns_additional_zone_ids") or [])],
+    )
 
 
 async def _redact_foreign_collisions(
@@ -5813,7 +5862,12 @@ async def update_space(
     if space is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
     _assert_scoped_item_bindings(
-        current_user, "ip_space", body, space, _SPACE_BINDING_FIELDS, _SPACE_NULL_IS_NOOP
+        current_user,
+        "ip_space",
+        _sent_fields(body),
+        space,
+        _SPACE_BINDING_FIELDS,
+        _SPACE_NULL_IS_NOOP,
     )
     await _enforce_zone_token_scope(
         db,
@@ -6305,7 +6359,12 @@ async def update_block(
     if block is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
     _assert_scoped_item_bindings(
-        current_user, "ip_block", body, block, _BLOCK_BINDING_FIELDS, _BLOCK_NULL_IS_NOOP
+        current_user,
+        "ip_block",
+        _sent_fields(body),
+        block,
+        _BLOCK_BINDING_FIELDS,
+        _BLOCK_NULL_IS_NOOP,
     )
     await _enforce_zone_token_scope(
         db,
@@ -7215,11 +7274,6 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             detail="API token is bound to a specific subnet and cannot create new subnets",
         )
     _require_type_write(current_user, "subnet")
-    # GHSA-875w — a zone the new subnet is bound to must be one the token may
-    # write (zones it inherits from its block are not named here).
-    await _enforce_zone_token_scope(
-        db, current_user, None, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])]
-    )
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     if await db.get(IPSpace, body.space_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
@@ -7262,6 +7316,13 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             apply_template_on_create_subnet(template, body)
         except TemplateError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    # A zone the new subnet is bound to (including one a template
+    # filled in) must be one the token may write (zones it inherits from its
+    # block are not named here).
+    await _enforce_zone_token_scope(
+        db, current_user, None, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])]
+    )
 
     net = _parse_network(body.network)
     canonical = str(net)  # normalise e.g. "10.0.0.1/24" → "10.0.0.0/24"
@@ -8540,41 +8601,7 @@ async def update_subnet(
     # (block, customer, site, VLAN, DHCP / DNS servers) nor at a DNS zone it
     # does not already publish into: the grant names this subnet only.
     _require_type_write(current_user, "subnet", resource_id=subnet_id)
-    if _subnet_write_is_scoped(current_user):
-        for field in _SUBNET_BINDING_FIELDS:
-            if field not in body.model_fields_set or (
-                field == "block_id" and body.block_id is None
-            ):
-                continue  # a null block_id leaves the parent alone, as below
-            if _binding_value(getattr(body, field)) != _binding_value(getattr(subnet, field)):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=scoped_grant_refusal(field, "subnet"),
-                )
-        # The switches are judged on the value the update will STORE, not only
-        # on the body: ``ddns_enabled: true`` and a primary ``dns_zone_id``
-        # clear DDNS / DNS inheritance further down, whatever the body says
-        # about the switch itself.
-        for field, flips in (
-            ("dns_inherit_settings", bool(body.dns_zone_id)),
-            ("ddns_inherit_settings", body.ddns_enabled is True),
-        ):
-            stored = getattr(subnet, field)
-            if field in body.model_fields_set and getattr(body, field) is not None:
-                stored = getattr(body, field)
-            if flips:
-                stored = False
-            if stored != getattr(subnet, field):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=scoped_grant_refusal(field, "subnet"),
-                )
-        await _assert_scoped_zones(
-            db,
-            current_user,
-            subnet,
-            [body.dns_zone_id, *(body.dns_additional_zone_ids or [])],
-        )
+    await _assert_scoped_subnet_changes(db, current_user, subnet, _sent_fields(body))
     await _assert_dns_groups_exist(db, body.dns_group_ids, already=subnet.dns_group_ids)
 
     old_block_id = subnet.block_id
@@ -9989,6 +10016,9 @@ class DnsSyncSummaryResponse(BaseModel):
     stale: int
     total: int
     has_drift: bool
+    # As on the preview: why no drift does not mean the PTRs are all there.
+    reverse_zone_skipped_reason: str | None = None
+    reverse_view_gap: str | None = None
 
 
 @router.get(
@@ -10016,6 +10046,8 @@ async def dns_sync_summary(
         stale=stale,
         total=total,
         has_drift=total > 0,
+        reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
+        reverse_view_gap=report.reverse_view_gap,
     )
 
 

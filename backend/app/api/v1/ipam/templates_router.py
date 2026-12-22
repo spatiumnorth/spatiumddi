@@ -34,6 +34,7 @@ from app.services.ipam.templates import (
     carve_children,
     find_block_instances,
     find_subnet_instances,
+    planned_changes,
 )
 from app.services.ipam.zone_binding import (
     assert_zones_exist,
@@ -525,6 +526,37 @@ def _require_target_write(
         )
 
 
+async def _require_apply_rules(
+    db: DB, user: Any, template: IPAMTemplate, target: IPBlock | Subnet, *, force: bool
+) -> None:
+    """403 when stamping ``template`` onto ``target`` would make a change the
+    caller could not make by editing the block or subnet: the checks are the
+    ones ``update_block`` / ``update_subnet`` run, on the columns the apply
+    would change."""
+    from app.api.v1.ipam.router import (  # noqa: PLC0415 — router includes this module
+        _BLOCK_BINDING_FIELDS,
+        _assert_scoped_item_bindings,
+        _assert_scoped_subnet_changes,
+        _enforce_zone_token_scope,
+    )
+
+    changes = planned_changes(template, target, force=force)
+    zones = [changes.get("dns_zone_id"), *(changes.get("dns_additional_zone_ids") or [])]
+    if isinstance(target, Subnet):
+        await _enforce_zone_token_scope(db, user, target, zones)
+        await _assert_scoped_subnet_changes(db, user, target, changes)
+    else:
+        # No null-is-noop set: a null the apply stamps clears the column.
+        _assert_scoped_item_bindings(user, "ip_block", changes, target, _BLOCK_BINDING_FIELDS)
+        await _enforce_zone_token_scope(
+            db,
+            user,
+            None,
+            zones,
+            already=[target.dns_zone_id, *(target.dns_additional_zone_ids or [])],
+        )
+
+
 @router.post("/{template_id}/apply", response_model=TemplateApplyResponse)
 async def apply_template(
     template_id: uuid.UUID,
@@ -548,6 +580,7 @@ async def apply_template(
         _require_target_write(current_user, "ip_block", block.id)
         if body.carve_children and template.child_layout is not None:
             _require_target_write(current_user, "subnet")
+        await _require_apply_rules(db, current_user, template, block, force=body.force)
         try:
             written = apply_template_to_block(template, block, force=body.force)
         except TemplateError as exc:
@@ -594,6 +627,7 @@ async def apply_template(
     if subnet is None or subnet.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
     _require_target_write(current_user, "subnet", subnet.id)
+    await _require_apply_rules(db, current_user, template, subnet, force=body.force)
     try:
         written = apply_template_to_subnet(template, subnet, force=body.force)
     except TemplateError as exc:
@@ -655,6 +689,7 @@ async def reapply_all(
 
     async def _stamp_one(target: IPBlock | Subnet) -> bool:
         """Stamp one instance; True when that changed anything."""
+        await _require_apply_rules(db, current_user, template, target, force=True)
         if isinstance(target, IPBlock):
             written = apply_template_to_block(template, target, force=True)
             if template.child_layout is not None:
@@ -685,13 +720,13 @@ async def reapply_all(
             processed += 1
             if did_change:
                 changed += 1
-        except TemplateError as exc:
+        except (TemplateError, HTTPException) as exc:
             await db.refresh(target)
             skipped_rows.append(
                 TemplateReapplySkip(
                     target_id=target.id,
                     network=str(target.network),
-                    reason=str(exc),
+                    reason=str(exc.detail if isinstance(exc, HTTPException) else exc),
                 )
             )
     write_audit(

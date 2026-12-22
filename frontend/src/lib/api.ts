@@ -654,6 +654,9 @@ export interface DnsSyncSummary {
   stale: number;
   total: number;
   has_drift: boolean;
+  /** Why the counts say nothing about some PTRs, as on the preview. */
+  reverse_zone_skipped_reason?: string | null;
+  reverse_view_gap?: string | null;
 }
 
 export interface SubnetVLANRef {
@@ -6301,6 +6304,8 @@ export interface DNSServerOptions {
   recursion_enabled: boolean;
   allow_recursion: string[];
   dnssec_validation: string;
+  // #5976 — BIND9 RFC 8145 telemetry; off unless opted in.
+  trust_anchor_telemetry?: boolean;
   notify_enabled: string;
   also_notify: string[];
   allow_notify: string[];
