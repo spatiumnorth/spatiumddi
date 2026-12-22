@@ -1,7 +1,7 @@
 """BGP Looking Glass: BMP ingest (#4625)
 
 Revision ID: c7e2b9a4d158
-Revises: d5b9c2e7a416
+Revises: a6d2e8f1b573
 Create Date: 2026-12-21 12:00:00.000000
 
 Adds ``bgp_lg_bmp_router`` (the routers a collector accepts a BMP session
@@ -24,7 +24,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "c7e2b9a4d158"
-down_revision: Union[str, None] = "d5b9c2e7a416"
+down_revision: Union[str, None] = "a6d2e8f1b573"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
