@@ -42,7 +42,7 @@ import os
 import socket
 import struct
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -211,13 +211,25 @@ async def _send_ping(
                 await _wait_writable(loop, sock.fileno(), remaining)
 
 
+class SweepAborted(Exception):
+    """The caller no longer wants this subnet probed."""
+
+
 class _Pacer:
     """One sweep's draw on the shared neighbour budget."""
 
-    def __init__(self, max_start_wait: float | None, on_step: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        max_start_wait: float | None,
+        on_step: Callable[[], None],
+        first_in_line: bool,
+        still_wanted: Callable[[], Awaitable[bool]] | None,
+    ) -> None:
         self._budget = sweep_budget.get_budget()
         self._max_start_wait = max_start_wait
         self._on_step = on_step
+        self._first_in_line = first_in_line
+        self._still_wanted = still_wanted
 
     def close(self) -> None:
         self._budget.close()
@@ -236,7 +248,12 @@ class _Pacer:
                 hold(want),
                 # Only before the first ping: a sweep under way is finished.
                 self._max_start_wait if offset == 0 else None,
+                self._first_in_line,
             )
+            # Asked after the wait, right before the pings (#722): a long sweep
+            # must stop when the subnet is flagged or deleted under it.
+            if self._still_wanted is not None and not await self._still_wanted():
+                raise SweepAborted
             step = hosts[offset : offset + booking.count]
             offset += len(step)
             yield step, offset >= len(hosts)
@@ -400,12 +417,20 @@ def read_arp_table(path: str = "/proc/net/arp") -> dict[str, str]:
     return out
 
 
-async def sweep_subnet(cidr: str, *, max_start_wait: float | None = None) -> SweepResult | None:
+async def sweep_subnet(
+    cidr: str,
+    *,
+    max_start_wait: float | None = None,
+    first_in_line: bool = False,
+    still_wanted: Callable[[], Awaitable[bool]] | None = None,
+) -> SweepResult | None:
     """Run the ping sweep + ARP read for one subnet CIDR.
 
     Returns None when the subnet can't be swept (IPv6 or larger than
     ``MAX_SWEEP_HOSTS``). Raises ``SweepBusy``, having sent nothing, when other
-    sweeps would keep this one waiting longer than ``max_start_wait``."""
+    sweeps would keep this one waiting longer than ``max_start_wait``, and
+    ``SweepAborted`` when ``still_wanted`` says no before a step.
+    ``first_in_line`` is for a sweep an operator asked for."""
     hosts = enumerate_hosts(cidr)
     if hosts is None:
         return None
@@ -427,7 +452,7 @@ async def sweep_subnet(cidr: str, *, max_start_wait: float | None = None) -> Swe
     if hosts:
         # Read after every step: a long sweep's early entries can be gone again
         # by its end.
-        pacer = _Pacer(max_start_wait, read_arp)
+        pacer = _Pacer(max_start_wait, read_arp, first_in_line, still_wanted)
         try:
             icmp = await _icmp_sweep(hosts, _ICMP_TIMEOUT_S, pacer)
             if icmp is None:

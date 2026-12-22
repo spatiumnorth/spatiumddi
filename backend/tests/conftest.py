@@ -14,6 +14,7 @@ behaviour exactly.
 """
 
 import os
+import uuid
 from collections.abc import AsyncGenerator, Iterator
 from urllib.parse import urlsplit, urlunsplit
 
@@ -450,8 +451,11 @@ _RESTORE_LOCK_PATH = os.path.join(
 @pytest.fixture(autouse=True)
 def _fresh_sweep_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     """The discovery sweep's neighbour budget lives in Redis and outlasts a
-    test; give each one its own, in memory (#6123)."""
-    from app.services.ipam import sweep_budget
+    test; give each one its own, in memory (#6123). The dispatcher's list of
+    outstanding sweeps likewise gets its own keys."""
+    from app.services.ipam import sweep_budget, sweep_queue
+
+    monkeypatch.setattr(sweep_queue, "PREFIX", f"test:ipam-sweep:{uuid.uuid4().hex}:")
 
     budget = sweep_budget.LocalBudget()
     monkeypatch.setattr(sweep_budget, "get_budget", lambda: budget)

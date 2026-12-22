@@ -11,13 +11,16 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket as real_socket
+import time
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
+from app.models.ipam import Subnet
 from app.services.ipam import discovery, sweep_budget
 from tests.test_ipam_discovery import _make_subnet
 
@@ -244,3 +247,180 @@ def test_without_redis_the_budget_is_still_kept(monkeypatch: pytest.MonkeyPatch)
 
     assert booking is not None
     assert refused is None and wait > 50
+
+
+# ── Many subnets: the queue, not the slots, holds the backlog ───────
+
+
+async def _enabled_subnets(db: AsyncSession, count: int) -> list[uuid.UUID]:
+    ids = []
+    for _ in range(count):
+        subnet = await _make_subnet(db)
+        subnet.discovery_enabled = True
+        ids.append(subnet.id)
+    await db.commit()
+    return ids
+
+
+def _record_queued(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from app.tasks import ipam_discovery as task
+
+    queued: list[str] = []
+    monkeypatch.setattr(
+        task.run_subnet_discovery, "delay", lambda subnet_id, _at: queued.append(subnet_id)
+    )
+    return queued
+
+
+@pytest.mark.asyncio
+async def test_the_dispatcher_keeps_only_a_few_sweeps_on_the_queue(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One message per due subnet per minute buried the queue once a sweep
+    could take minutes."""
+    from app.services.ipam.sweep_queue import SweepQueue
+    from app.tasks import ipam_discovery as task
+
+    ids = await _enabled_subnets(db_session, 5)
+    oldest = await db_session.get(Subnet, ids[3])
+    assert oldest is not None
+    for i, subnet_id in enumerate(ids):
+        row = await db_session.get(Subnet, subnet_id)
+        assert row is not None
+        row.last_discovery_at = datetime.now(UTC) - timedelta(days=10 if i == 3 else 1)
+    await db_session.commit()
+    queued = _record_queued(monkeypatch)
+
+    assert await task._dispatch_due_async() == 2
+    assert queued[0] == str(ids[3])  # oldest first
+    # The next ticks add nothing while those two are out.
+    assert await task._dispatch_due_async() == 0
+    assert await task._dispatch_due_async() == 0
+    assert len(queued) == 2
+
+    SweepQueue().release(queued[0])
+    assert await task._dispatch_due_async() == 1
+    assert queued[2] == queued[0]  # still due and oldest: nothing stamped it
+
+
+@pytest.mark.asyncio
+async def test_a_failing_sweep_does_not_keep_its_place(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.ipam.sweep_queue import SweepQueue
+    from app.tasks import ipam_discovery as task
+
+    ids = await _enabled_subnets(db_session, 3)
+    queued = _record_queued(monkeypatch)
+    await task._dispatch_due_async()
+    first_two = list(queued)
+    for subnet_id in first_two:
+        SweepQueue().release(subnet_id, failed=True)
+
+    await task._dispatch_due_async()
+
+    assert set(queued[2:]) == {str(i) for i in ids} - set(first_two)
+
+
+def test_a_finished_scheduled_sweep_asks_for_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.ipam.sweep_queue import SweepQueue
+    from app.tasks import ipam_discovery as task
+
+    async def done(*_args: object) -> dict[str, object]:
+        return {"status": "ok"}
+
+    kicked: list[bool] = []
+    monkeypatch.setattr(task, "_run_subnet_discovery_async", done)
+    monkeypatch.setattr(task.dispatch_due_subnets, "delay", lambda: kicked.append(True))
+    subnet_id = str(uuid.uuid4())
+    SweepQueue().claim(subnet_id)
+
+    task.run_subnet_discovery.run(subnet_id, datetime.now(UTC).isoformat())
+    assert kicked == [True]
+    assert SweepQueue().waiting(subnet_id) is False
+    task.run_subnet_discovery.run(subnet_id)  # asked by hand: no part of this
+    assert kicked == [True]
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_a_sweep_asked_for_by_hand_gets_the_next_room(shared: bool) -> None:
+    budget: sweep_budget.LocalBudget | sweep_budget.RedisBudget
+    budget = (
+        sweep_budget.RedisBudget(f"test:ipam-sweep:{uuid.uuid4().hex}")
+        if shared
+        else sweep_budget.LocalBudget()
+    )
+    held, _ = budget.take(sweep_budget.TABLE_SHARE, 0.3)
+    assert held is not None
+
+    mine, wait = budget.take(64, 3.5, True)
+    assert mine is None and 0 < wait <= 0.3
+    time.sleep(0.4)  # room again
+    other, _ = budget.take(64, 3.5)
+    assert other is None  # the scheduled sweep stands back
+    mine, _ = budget.take(64, 3.5, True)
+    assert mine is not None
+    other, _ = budget.take(64, 3.5)
+    assert other is not None  # nobody waiting any more
+    if shared:
+        assert isinstance(budget, sweep_budget.RedisBudget)
+        assert budget._broken is False
+
+
+def test_the_budget_follows_what_the_node_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sweep_budget.settings, "appliance_mode", False)
+    monkeypatch.setattr(sweep_budget.settings, "ipam_sweep_neighbour_budget", 0)
+    assert sweep_budget.table_share() == 512
+    monkeypatch.setattr(sweep_budget.settings, "appliance_mode", True)
+    assert sweep_budget.table_share() == 4096
+    monkeypatch.setattr(sweep_budget.settings, "ipam_sweep_neighbour_budget", 1500)
+    assert sweep_budget.table_share() == 1500
+
+
+def test_without_redis_each_process_takes_only_a_part(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Four worker processes each booking the whole budget would fill the table."""
+    monkeypatch.setattr(sweep_budget.settings, "redis_url", "redis://127.0.0.1:1/0")
+
+    booking, _ = sweep_budget.RedisBudget().take(sweep_budget.TABLE_SHARE, 60.0)
+
+    assert booking is not None and booking.count == sweep_budget.TABLE_SHARE // 4
+
+
+# ── While a sweep runs ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("change", ["do_not_probe", "deleted"])
+@pytest.mark.asyncio
+async def test_a_sweep_stops_when_the_subnet_is_flagged_or_deleted(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from app.tasks import ipam_discovery as task
+
+    table = _wire(monkeypatch, set())
+    subnet = await _make_subnet(db_session, "10.66.16.0/20")
+    subnet_id = subnet.id
+    await db_session.commit()
+    sweep = asyncio.create_task(task._run_subnet_discovery_async(str(subnet_id)))
+    while not table.asked:
+        await asyncio.sleep(0.01)
+
+    # A sweep of minutes must not sit in an open transaction.
+    held = await db_session.scalar(
+        text(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+            "AND pid <> pg_backend_pid() AND state = 'idle in transaction'"
+        )
+    )
+    assert held == 0
+    if change == "do_not_probe":
+        subnet.do_not_probe = True
+    else:
+        subnet.deleted_at = datetime.now(UTC)
+    await db_session.commit()
+    outcome = await asyncio.wait_for(sweep, 10)
+
+    assert outcome["status"] == "skipped"
+    assert outcome["reason"] == ("do_not_probe" if change == "do_not_probe" else "subnet_missing")
+    assert len(table.asked) < 4094

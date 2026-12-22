@@ -1041,38 +1041,59 @@ default (`gc_thresh3`), shared by the node and all its containers. A full table
 drops further pings **without telling the sender**, so nothing could be listed
 as `not_probed`. The sweep therefore never asks faster than the table can take:
 
-- All sweeps share one budget of **512 addresses**, kept in Redis. A sweep books
-  up to 256 at a time.
+- All sweeps share one budget of addresses, kept in Redis: **512**, or **4096**
+  on the appliance, which raises its nodes' limits. A sweep books up to 256 at a
+  time. With Redis unreachable each worker process keeps a quarter of it.
 - A silent address is charged for 3.5 s, one that answered for 50 s, which is
   as long as Linux keeps its entry.
 
-Time for one sweep with no other running:
+Time for one sweep with no other running, at a budget of 512:
 
 | Subnet | Few addresses answer | Every address answers |
 |---|---|---|
 | /24 | 2 s | 2 s |
 | /23 | 2 s | 2 s |
 | /22 | 6.5 s | about 55 s |
-| /20 | 27 s | about 6 minutes |
+| /20 | 30 s | about 6 minutes |
 
-A larger subnet (/16 included) is not swept. Sweeps that run at once take turns,
-so together they take about as long as one after the other. One that could not
-start within 15 s is put back on the queue, to leave the worker free, and runs
-later; **Discover now** then answers later too.
+A larger subnet (/16 included) is not swept. On the appliance's budget a fully
+answering /20 takes under half a minute.
+
+**Many subnets.** The dispatcher keeps at most two scheduled sweeps queued or
+running, longest-unswept first, so a backlog never fills the queue or the
+worker. When there are more subnets than the budget can cover in the interval,
+each is simply swept less often. **Discover now** is not counted in the two and
+gets the next free part of the budget, so it does not wait behind the schedule.
+The budget cannot tell a subnet behind a router (which takes no entries) from
+one on the node's own network, so it limits both. As a guide, with 40 % of each
+/24 answering:
+
+| Routed or flat /24s | Every one swept once, budget 512 | Budget 4096 |
+|---|---|---|
+| 300 | about 1 hour | about 7 minutes |
+| 1000 | about 3 hours | about 25 minutes |
+
+A sweep stops before its next step when the subnet is marked do-not-probe or
+deleted, or, for a scheduled one, when its discovery is switched off.
 
 The nmap `subnet_sweep` preset paces itself and does not draw on this budget:
 on a flat /20 on the node's own network it can miss hosts.
 
-The budget is one for the whole installation, and it cannot tell a subnet behind
-a router (which takes no entries) from one on the node's own network. It also
-cannot see what else fills the table. A host that has much else to talk to on
-a flat network wants higher limits (the appliance ships 1024 / 4096 / 8192):
+**Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
+Compose, `worker.env` in the Helm chart) replaces the automatic value. Raise it
+when every swept subnet is behind a router, or when every node that runs a
+worker has `gc_thresh3` at least twice the value:
 
 ```
 net.ipv4.neigh.default.gc_thresh1 = 1024
 net.ipv4.neigh.default.gc_thresh2 = 4096
 net.ipv4.neigh.default.gc_thresh3 = 8192
 ```
+
+A value larger than the nodes can hold brings the silent misses back. The budget
+is one for the whole installation, and it cannot see what else fills the table:
+a host with much else to talk to on a flat network wants the higher limits above
+whatever the budget.
 
 ### Reconciliation Report
 
