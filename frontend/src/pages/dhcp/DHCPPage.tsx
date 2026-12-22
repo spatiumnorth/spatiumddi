@@ -516,6 +516,13 @@ function GroupDetailView({
   // groups in the sidebar doesn't bounce the operator off the tab they
   // were just working on.
   const [tab, setTab] = useSessionStateGroupTab(group.id);
+  // #5941 — a "version differs" link shows the servers, not whichever tab
+  // this group was last left on.
+  const [versionLink] = useVersionDiffersFilter();
+  useEffect(() => {
+    if (versionLink) setTab("servers");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const { enabled: moduleEnabled } = useFeatureModules();
   const raEnabled = moduleEnabled("ipv6.router_advertisements");
   const {
@@ -1272,7 +1279,7 @@ export function GroupServersList({
             return (
               <div
                 key={s.id}
-                className="flex items-center justify-between rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
                 onClick={() => onSelectServer(s)}
                 title="Click to view details"
               >
@@ -1349,7 +1356,7 @@ export function GroupServersList({
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-1 flex-shrink-0">
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
                   <AgentVersionCell server={s} className="mr-3" />
                   <AgentMemoryCell server={s} className="mr-2" />
                   {s.maintenance_mode ? (

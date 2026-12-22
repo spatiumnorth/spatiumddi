@@ -9490,6 +9490,9 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
             await stamp_version_skew(db, now)
     except Exception as exc:  # noqa: BLE001
         logger.warning("alert_version_skew_stamp_failed", error=str(exc))
+    # Committed now, not with the pass: the stamped rows are the ones agents'
+    # heartbeats update, and after an upgrade that is the whole fleet at once.
+    await db.commit()
 
     res = await db.execute(select(AlertRule).where(AlertRule.enabled.is_(True)))
     rules = list(res.scalars().all())

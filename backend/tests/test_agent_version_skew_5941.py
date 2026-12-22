@@ -25,9 +25,10 @@ from app.models.alerts import AlertEvent, AlertRule
 from app.models.auth import User
 from app.models.dhcp import DHCPServer, DHCPServerGroup
 from app.models.dns import DNSServer, DNSServerGroup
-from app.services import alerts
+from app.services import alerts, feature_modules
 from app.services.ai.tools.dhcp import ListDHCPServersArgs, list_dhcp_servers
 from app.services.ai.tools.dns import FindDnsServersArgs, find_dns_servers
+from tests.conftest import _TestSessionLocal
 
 _MIGRATION = (
     Path(__file__).resolve().parents[1]
@@ -293,3 +294,30 @@ async def test_migration_seeds_one_disabled_rule(db_session: AsyncSession) -> No
     assert not rule.enabled
     assert rule.threshold_days == 1
     assert rule.rule_type in alerts.RULE_TYPES
+
+
+async def test_the_clock_does_not_hold_a_server_row_locked_through_the_pass(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent's heartbeat updates its server row. The stamp is committed
+    before the rules run, so it does not wait for the whole pass."""
+    dns, _ = await _fleet(db_session)
+    real = feature_modules.get_enabled_modules
+    locked: list[int] = []
+
+    async def _during_the_pass(db: AsyncSession) -> Any:
+        async with _TestSessionLocal() as other:
+            rows = await other.execute(
+                select(DNSServer.id)
+                .where(DNSServer.group_id == dns.id)
+                .with_for_update(nowait=True)
+            )
+            locked.append(len(rows.all()))
+            await other.rollback()
+        return await real(db)
+
+    monkeypatch.setattr(feature_modules, "get_enabled_modules", _during_the_pass)
+
+    await alerts.evaluate_all(db_session)
+
+    assert locked == [5]

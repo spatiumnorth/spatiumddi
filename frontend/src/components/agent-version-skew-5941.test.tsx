@@ -4,7 +4,7 @@
  * #5941 — which DNS / DHCP agents run another release than the control plane:
  * the list column and filter, and the one-line summary that links to it.
  */
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -15,13 +15,15 @@ import { AgentVersionSkewList } from "@/components/AgentVersionSkewList";
 import { AgentVersionSummary } from "@/components/AgentVersionSummary";
 import { countSkew, skewSummaryText } from "@/lib/agentVersionSkew";
 import {
+  dhcpApi,
   versionApi,
   type DHCPServer,
+  type DHCPServerGroup,
   type DNSServer,
   type VersionInfo,
   type VersionSkew,
 } from "@/lib/api";
-import { GroupServersList } from "@/pages/dhcp/DHCPPage";
+import { DHCPPage, GroupServersList } from "@/pages/dhcp/DHCPPage";
 
 vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/hooks/usePermissions")>()),
@@ -31,6 +33,7 @@ vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  window.sessionStorage.clear();
 });
 
 function rows(...skews: VersionSkew[]) {
@@ -176,4 +179,52 @@ describe("the fleet-wide list", () => {
     await userEvent.click(screen.getByRole("button", { name: "edge" }));
     expect(onOpenGroup).toHaveBeenCalledWith("g1");
   });
+});
+
+describe("opening a group from a summary's link", () => {
+  // The whole DHCP page: slow to render while the other files run too.
+  it(
+    "shows the group's servers, not the tab it was left on",
+    { timeout: 15_000 },
+    async () => {
+      window.sessionStorage.setItem(
+        "dhcp.group.g1.tab",
+        JSON.stringify("scopes"),
+      );
+      // What the page itself remembers on arriving, which keeps a lone group
+      // from being selected for the operator.
+      window.sessionStorage.setItem(
+        "spatium.lastUrl.dhcp",
+        "/dhcp?version=differs",
+      );
+      vi.spyOn(dhcpApi, "listGroups").mockResolvedValue([
+        {
+          id: "g1",
+          name: "edge",
+          // Kea members: the group page has its tabs only then.
+          kea_member_count: 2,
+          servers: [],
+        } as unknown as DHCPServerGroup,
+      ]);
+      vi.spyOn(dhcpApi, "listServers").mockResolvedValue(
+        rows("same", "behind").map((r) => ({
+          ...r,
+          server_group_id: "g1",
+        })) as unknown as DHCPServer[],
+      );
+      show(<DHCPPage />, "/dhcp?version=differs");
+      const row = await screen.findByRole("listitem", {}, { timeout: 8000 });
+      await userEvent.click(within(row).getByRole("button", { name: "edge" }));
+      // The group's server rows, filtered: not its Scopes tab. (The sidebar
+      // tree names every server, so count the rows.)
+      const shown = await screen.findAllByTitle(
+        "Click to view details",
+        {},
+        { timeout: 8000 },
+      );
+      expect(shown).toHaveLength(1);
+      expect(shown[0].textContent).toContain("srv-behind-1");
+      expect(screen.getByTestId("search").textContent).toContain("group=g1");
+    },
+  );
 });

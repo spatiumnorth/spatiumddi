@@ -7402,7 +7402,7 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
         {shownServers.map((s) => (
           <div
             key={s.id}
-            className="flex items-center justify-between rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
             onClick={() => setDetailServer(s)}
             title="Click to view details"
           >
@@ -7475,7 +7475,7 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
               <AgentVersionCell server={s} className="mr-3" />
               <AgentMemoryCell server={s} className="mr-2" />
               {isCloudDriver(s.driver) && (
