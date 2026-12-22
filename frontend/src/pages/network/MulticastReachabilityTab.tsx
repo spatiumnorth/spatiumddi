@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, XCircle } from "lucide-react";
 
+import { ListReadError } from "@/components/ui/list-read-error";
 import { lookingGlassApi } from "@/lib/api";
 import { zebraBodyCls } from "@/lib/utils";
 
@@ -41,7 +42,7 @@ export function MulticastReachabilityTab() {
       </p>
       {error && (
         <p role="alert" className="text-sm text-destructive">
-          Failed to load reachability.
+          <ListReadError error={error} what="reachability" />
         </p>
       )}
 

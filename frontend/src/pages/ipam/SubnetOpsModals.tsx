@@ -25,6 +25,7 @@ import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
 } from "@/components/ui/use-draggable-modal";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { permissionGate } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
 import { formatCount } from "@/lib/format-count";
@@ -817,7 +818,7 @@ export function MergeSubnetSiblingPicker({
   onClose: () => void;
   onCommitted?: () => void;
 }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["merge-siblings", subnet.block_id],
     queryFn: () =>
       ipamApi.listSubnets({
@@ -856,7 +857,7 @@ export function MergeSubnetSiblingPicker({
         }
       >
         <p className="text-xs text-red-700">
-          Failed to load sibling subnets — try again later.
+          <ListReadError error={error} what="sibling subnets" />
         </p>
       </ModalShell>
     );

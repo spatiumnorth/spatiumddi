@@ -6238,6 +6238,8 @@ export interface DNSServer {
   api_port: number | null;
   /** Reported by the server's agent (#5336): read-only unless `is_agentless`. */
   roles: string[];
+  /** The driver renders its group's blocklists (#6052). */
+  applies_blocklists?: boolean;
   status: string;
   /** User-controlled pause. When false, health sweeps, the bi-directional
    * sync job, and record-op writes all skip this server. Separate from
@@ -7197,6 +7199,13 @@ export const dnsApi = {
   // Servers
   listServers: (groupId: string) =>
     api.get<DNSServer[]>(`/dns/groups/${groupId}/servers`).then((r) => r.data),
+  /** Would a `driver` server in this group leave its blocklists unapplied? */
+  blocklistCoverage: (groupId: string, driver: string) =>
+    api
+      .get<{
+        warning: string | null;
+      }>(`/dns/groups/${groupId}/blocklist-coverage`, { params: { driver } })
+      .then((r) => r.data),
   createServer: (
     groupId: string,
     data: Partial<DNSServer> & {
