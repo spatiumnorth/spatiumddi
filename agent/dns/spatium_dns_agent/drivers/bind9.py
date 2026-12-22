@@ -86,6 +86,7 @@ NAMED_CONF_SKELETON = """\
 {allow_recursion}    allow-query {{ {allow_query}; }};
 {allow_query_cache}    {allow_transfer}
 {blackhole}    dnssec-validation {dnssec};
+    trust-anchor-telemetry {trust_anchor_telemetry};
     key-directory "/var/cache/bind/keys";
     check-integrity no;
     version "none";
@@ -3866,6 +3867,9 @@ class Bind9Driver(DriverBase):
             allow_transfer=allow_transfer_opt.rstrip(),
             blackhole=_render_blackhole(opts),
             dnssec=dnssec,
+            # #5976: BIND defaults to yes (RFC 8145 ``_ta-`` queries toward
+            # the root). The key is shipped only when the group opts in.
+            trust_anchor_telemetry="yes" if opts.get("trust_anchor_telemetry") else "no",
             forwarders=fwd_block,
             notify_block=_render_notify_block(opts),
             response_policy=response_policy_block,

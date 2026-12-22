@@ -55,7 +55,7 @@ from app.services.dhcp.option_validation import (
 from app.services.dhcp.static_ipam import (
     plan_scope_overwrite,
     remove_ipam_for_scope_statics,
-    settle_overwrite_rows,
+    settle_planned_rows,
 )
 from app.services.import_savepoint import entity_savepoint
 from app.services.ipam.holds import hold_overlap_detail
@@ -683,7 +683,7 @@ async def _commit_one_scope(
     addresses_freed: list[str] = []
     if plan:
         await db.flush()
-        addresses_kept, addresses_freed = await settle_overwrite_rows(
+        addresses_kept, addresses_freed = await settle_planned_rows(
             db, plan, scope, statics, touched_subnets=touched_subnets, user=current_user
         )
 

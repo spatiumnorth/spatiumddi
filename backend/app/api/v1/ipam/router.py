@@ -9349,6 +9349,8 @@ class BlockMovePreviewResponse(BaseModel):
     descendant_blocks_trashed: int = 0
     descendant_subnets_count: int
     descendant_ip_addresses_total: int
+    # Active subnet holds that move with the block (#5997).
+    active_holds_count: int = 0
     reparent_chain_block_ids: list[str]
     integration_blockers: list[_MoveIntegrationBlocker]
     warnings: list[str]
@@ -9369,6 +9371,7 @@ class BlockMoveCommitResponse(BaseModel):
     subnets_moved: int
     addresses_in_moved_subtree: int
     reparented_block_ids: list[str]
+    holds_moved: int = 0
 
 
 async def _require_move_target_write(
@@ -9433,6 +9436,7 @@ async def move_block_preview(
         descendant_blocks_trashed=len(plan.descendant_block_ids) - live_descendants,
         descendant_subnets_count=len(plan.descendant_subnet_ids),
         descendant_ip_addresses_total=plan.descendant_ip_count,
+        active_holds_count=len(plan.hold_ids),
         reparent_chain_block_ids=plan.reparent_chain_block_ids,
         integration_blockers=[
             _MoveIntegrationBlocker(
@@ -9494,6 +9498,7 @@ async def move_block_commit(
                 "subnets_moved": result.subnets_moved,
                 "addresses_in_moved_subtree": result.addresses_in_moved_subtree,
                 "reparented_block_ids": result.reparented_block_ids,
+                "holds_moved": result.holds_moved,
             },
         )
     )
@@ -9509,6 +9514,7 @@ async def move_block_commit(
         subnets_moved=result.subnets_moved,
         addresses_in_moved_subtree=result.addresses_in_moved_subtree,
         reparented_block_ids=result.reparented_block_ids,
+        holds_moved=result.holds_moved,
     )
 
 

@@ -63,6 +63,9 @@ options {
     blackhole { {% for a in options.blackhole %}{{ a }}; {% endfor %}};
     {%- endif %}
     dnssec-validation {{ options.dnssec_validation }};
+    {#- #5976: RFC 8145 ``_ta-`` queries toward the root; BIND's default is
+        yes, ours is off unless the group opts in. #}
+    trust-anchor-telemetry {{ "yes" if options.trust_anchor_telemetry else "no" }};
     {#- #2935: nothing about the daemon over CHAOS queries. ``version.bind``
         answers "none" and ``hostname.bind`` is off; mirrors the agent
         renderer (``NAMED_CONF_SKELETON``). #}
