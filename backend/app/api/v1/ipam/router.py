@@ -10265,6 +10265,9 @@ class DnsSyncSummaryResponse(BaseModel):
     has_drift: bool
     # #6134 — not part of ``total``: see ``DnsSyncPreviewResponse.held_back``.
     held_back: int = 0
+    # As on the preview: why no drift does not mean the PTRs are all there.
+    reverse_zone_skipped_reason: str | None = None
+    reverse_view_gap: str | None = None
 
 
 @router.get(
@@ -10293,6 +10296,8 @@ async def dns_sync_summary(
         total=total,
         has_drift=total > 0,
         held_back=len(report.held_back),
+        reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
+        reverse_view_gap=report.reverse_view_gap,
     )
 
 

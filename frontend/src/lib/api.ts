@@ -667,6 +667,9 @@ export interface DnsSyncSummary {
   has_drift: boolean;
   /** #6134 — not part of ``total``; see ``DnsSyncPreview.held_back``. */
   held_back?: number;
+  /** Why the counts say nothing about some PTRs, as on the preview. */
+  reverse_zone_skipped_reason?: string | null;
+  reverse_view_gap?: string | null;
 }
 
 export interface SubnetVLANRef {

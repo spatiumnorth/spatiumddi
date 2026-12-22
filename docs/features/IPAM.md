@@ -66,9 +66,8 @@ zone or DHCP scope.
   window, escalating as it nears; a hold already past its expiry is critical.
   It resolves when the hold is released, converted or extended.
 
-Not yet: self-service requests for a hold through the request portal, an
-option to free expired holds automatically, and showing held CIDRs in the
-free-space band and treemap.
+Not yet: self-service requests for a hold through the request portal and an
+option to free expired holds automatically.
 
 ---
 

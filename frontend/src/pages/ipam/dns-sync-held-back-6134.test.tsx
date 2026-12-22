@@ -36,7 +36,8 @@ vi.mock("@/lib/api", async () => {
   return { ...actual, ...stubs };
 });
 
-const { BulkDeleteAddressesModal, DnsSyncModal } = await import("./IPAMPage");
+const { BulkDeleteAddressesModal, DnsSyncModal, SyncAllModal } =
+  await import("./IPAMPage");
 
 afterEach(() => {
   cleanup();
@@ -92,6 +93,35 @@ describe("Sync DNS held-back addresses (#6134)", () => {
       screen.getByText("10.1.0.6 (old)").closest("li")?.textContent,
     ).toContain("No records");
     expect(screen.queryByRole("checkbox")).toBeNull();
+    // Nothing is missing, but the dialog must not read as all published.
+    expect(screen.queryByText(/In sync/)).toBeNull();
+  });
+});
+
+describe("Sync All with held-back addresses (#6134)", () => {
+  it("counts them and draws no green In sync", async () => {
+    answers.ipamApi = {
+      dnsSyncSummary: () =>
+        Promise.resolve({
+          subnet_id: "sn-1",
+          missing: 0,
+          mismatched: 0,
+          stale: 0,
+          total: 0,
+          has_drift: false,
+          held_back: 2,
+        }),
+    };
+    answers.dhcpApi = { listScopesBySubnet: () => Promise.resolve([]) };
+    wrap(
+      <SyncAllModal
+        subnet={{ id: "sn-1", network: "10.1.0.0/24" } as never}
+        onOpenDnsDetails={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    await screen.findByText(/2 free addresses still carry/);
+    expect(screen.queryByText(/In sync/)).toBeNull();
   });
 });
 
