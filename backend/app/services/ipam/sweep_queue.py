@@ -45,6 +45,17 @@ FAILED_COOLDOWN_S = 600
 
 PREFIX = "spatium:ipam-sweep:"
 
+# Count and take in one step: the beat tick and a finished sweep dispatch at
+# the same moment.
+_TAKE = """
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+if redis.call('ZSCORE', KEYS[1], ARGV[3]) then return 0 end
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[4]) then return 0 end
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+return 1
+"""
+
 
 class SweepQueue:
     def __init__(self) -> None:
@@ -82,8 +93,28 @@ class SweepQueue:
             logger.debug("ipam.discovery.queue_unavailable", error=str(exc))
             return False
 
+    def take(self, subnet_id: str, ttl: float = QUEUED_TTL_S) -> bool:
+        """Take a free place. False when there is none, or the subnet has one."""
+        try:
+            now = time.time()
+            return bool(
+                self._redis().eval(
+                    _TAKE,
+                    1,
+                    self._outstanding,
+                    now,
+                    now + ttl,
+                    subnet_id,
+                    MAX_OUTSTANDING,
+                    max(QUEUED_TTL_S, RUNNING_TTL_S),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — any Redis failure
+            logger.debug("ipam.discovery.queue_unavailable", error=str(exc))
+            return True
+
     def claim(self, subnet_id: str, ttl: float = QUEUED_TTL_S) -> None:
-        """Take, or renew, a place."""
+        """Renew a place."""
         try:
             client = self._redis()
             client.zadd(self._outstanding, {subnet_id: time.time() + ttl})
@@ -98,8 +129,8 @@ class SweepQueue:
         except Exception as exc:  # noqa: BLE001 — any Redis failure
             logger.debug("ipam.discovery.queue_unavailable", error=str(exc))
             held = False
-        if not held and self.room() == 0:
-            return False
+        if not held:
+            return self.take(subnet_id, RUNNING_TTL_S)
         self.claim(subnet_id, RUNNING_TTL_S)
         return True
 

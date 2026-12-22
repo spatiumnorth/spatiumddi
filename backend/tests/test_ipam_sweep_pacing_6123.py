@@ -459,3 +459,21 @@ def test_an_old_backlog_does_not_fill_the_worker(monkeypatch: pytest.MonkeyPatch
     outcome = task.run_subnet_discovery.run(str(uuid.uuid4()), datetime.now(UTC).isoformat())
 
     assert outcome == {"status": "skipped", "reason": "no_place"}
+
+
+@pytest.mark.asyncio
+async def test_two_dispatchers_at_once_keep_to_the_places(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other dispatcher took the places after this one counted them."""
+    from app.services.ipam import sweep_queue
+    from app.tasks import ipam_discovery as task
+
+    await _enabled_subnets(db_session, 1)
+    queued = _record_queued(monkeypatch)
+    queue = sweep_queue.SweepQueue()
+    assert queue.take(str(uuid.uuid4())) and queue.take(str(uuid.uuid4()))
+    monkeypatch.setattr(sweep_queue.SweepQueue, "room", lambda _self: 2)
+
+    assert await task._dispatch_due_async() == 0
+    assert not queued

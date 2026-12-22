@@ -1062,7 +1062,8 @@ answering /20 takes under half a minute.
 **Many subnets.** The dispatcher keeps at most two scheduled sweeps queued or
 running, longest-unswept first, so a backlog never fills the queue or the
 worker. When there are more subnets than the budget can cover in the interval,
-each is simply swept less often. **Discover now** is not counted in the two and
+each is simply swept less often. A killed worker's places are free again within
+about two minutes, and one held for a lost queue message within five. **Discover now** is not counted in the two and
 gets the next free part of the budget, so it does not wait behind the schedule.
 The budget cannot tell a subnet behind a router (which takes no entries) from
 one on the node's own network, so it limits both. As a guide, with 40 % of each

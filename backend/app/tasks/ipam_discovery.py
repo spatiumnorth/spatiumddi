@@ -349,7 +349,8 @@ async def _dispatch_due_async() -> int:
                 if (await resolve_probe_policy(db, s)).blocked:
                     skipped_do_not_probe += 1
                     continue
-                queue.claim(str(s.id))
+                if not queue.take(str(s.id)):
+                    continue  # another dispatcher got there first
                 try:
                     run_subnet_discovery.delay(str(s.id), now.isoformat())
                     queued += 1
