@@ -482,6 +482,9 @@ DNSView
   forward_policy: first | only | null   -- null = the group's
   forward_transport: do53 | tls  -- the view's OWN transport (not the group's)
   forward_tls_hostname: str | null      -- DoT certificate name, when forward_transport = tls
+  deny_answer_private: bool      -- rebinding protection, default off (#4728)
+  deny_answer_ranges: [CIDR] | null     -- null = the built-in private/special-use preset
+  deny_answer_except_from: [domain] | null  -- domains where a private answer is intended
   zones: [DNSZone]               -- zones present in this view (may differ per view)
   order: int                     -- views are evaluated in order (first match wins)
 ```
@@ -1461,6 +1464,28 @@ view "guest" {
   server refuses (422) a view with forwarders, since those drivers have no
   per-view forwarding. This is per-view *default* forwarding; per-domain
   forwarding per view is a `forward` zone pinned to the view.
+- **A view can refuse answers that map a name to a private address**
+  ([#4728](https://github.com/spatiumnorth/spatiumddi/issues/4728), DNS
+  rebinding protection): with `deny_answer_private` on, the agent renders
+  `deny-answer-addresses { … } except-from { "…"; };` inside the `view {}`
+  block, and the view answers SERVFAIL when a remote server returns an address in
+  the list. It applies to answers fetched from other servers, never to zones the
+  view serves itself or to response-policy (RPZ) rewrites (checked against BIND
+  9.20). **Forward zones and the view's forwarders are remote answers**: an
+  internal server you forward a domain to that returns private addresses is
+  refused unless that domain is in `deny_answer_except_from`, so list every such
+  domain before turning this on. It is a per-view setting; a group with no views
+  has no rebinding protection. `deny_answer_ranges` empty (the default) means the built-in
+  preset: RFC 1918, RFC 6598 (CGNAT), loopback, link-local, `0.0.0.0/8`, IPv6
+  `::1`, ULA and `fe80::/10`; the NAT64 prefix is left out so DNS64 answers
+  survive. `deny_answer_except_from` lists domain names (plain names, no
+  wildcards) whose subtree may resolve to a private address, e.g. a partner
+  reached over a VPN. Both lists are validated to a closed grammar (CIDRs; domain
+  names) and the agent re-checks every element before it renders. Off by default,
+  so existing views render byte-identically. **BIND9 only**: a group that also
+  holds another driver refuses it (422). Not yet built: a log-only mode and a hit
+  log (BIND has no native dry-run), `deny-answer-aliases`, and a group-level
+  default.
 - **Deleting a view** leaves its zones in place (they fall back to being
   served from the remaining views) but any list scoped *only* to it stops
   applying anywhere.
@@ -4153,3 +4178,38 @@ minutes and starts with the stalest zones next time.
 `find_dns_delegation_health` Copilot tool (it reads the stored result and sends
 nothing). The alert `dns_delegation_unhealthy` (seeded **disabled**) raises one
 event per zone: critical for an error finding, warning for a lone warning.
+
+## 27. Dangling records (issue #4723)
+
+IPAM and DNS drift apart: a host is decommissioned and its IPAM row freed or
+deprecated, but its A / AAAA record, which arrived through an import, DDNS or a
+direct zone edit, keeps resolving. `GET /api/v1/dns/dangling-records` lists the
+forward records whose address IPAM says nobody holds, computed live from the
+signals SpatiumDDI already keeps:
+
+| Reason | Meaning |
+|---|---|
+| `no_subnet` | the address is in no live subnet, so IPAM knows nothing of it |
+| `unallocated` | in a subnet, but with no IPAM row or one marked `available` |
+| `decommissioned` | the IPAM row is `deprecated`, or its `decom_date` (#46) has arrived |
+| `dead` | the row is `allocated` but discovery (#23, as in the stale-IP report #45) has not seen it for `stale_days` (default 90); never-seen rows only with `include_never_seen=true` |
+
+A record is flagged only when **no** IPAM row for that address is healthy (the
+same address can live in two spaces). Filters: `group_id`, `zone_id`, `reason`;
+paged with `page` / `page_size`; `counts` tallies every flagged record per
+reason. Records in a view carry `view_id` / `view_name`. Records mirrored from
+an integration (Kubernetes, Tailscale, NetBird) or managed by a DNS pool are
+left out, since the next sync would re-create them. A zone-bound API token sees
+only its own zones. A `dead` verdict skips `auto_from_lease` rows and, for
+never-seen rows, subnets under `do_not_probe` (#722), set on the subnet itself
+or inherited from a block above it or from its IP space: discovery never probed
+them. The IPAM evidence fields (`ip_address_id`, `subnet`, `ip_status`, dates)
+are returned only to a caller who can also read `ip_address` and `subnet`; the
+reason is always returned.
+
+The report endpoint deletes nothing. The **Dangling records** page (DNS section)
+lets you tick rows, shows the exact records in a confirm dialog and then calls
+each zone's bulk-delete. To do it by API, send a
+zone's flagged `record_id`s to that zone's `POST .../records/bulk-delete`: it
+soft-deletes to Trash (one batch restore), retracts the records from the
+servers and audits each one. Also the `find_dangling_dns_records` Copilot tool.
