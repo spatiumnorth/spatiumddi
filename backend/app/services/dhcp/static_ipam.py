@@ -481,7 +481,7 @@ async def upsert_ipam_for_static(
     row.duid = st.duid
     # The MAC history dialog promises every MAC the address was given, and a
     # reservation gives one (#4848).
-    await record_mac_history(db, row.id, row.mac_address)
+    await record_mac_history(db, row.id, row.mac_address, source="dhcp_static")
     row.status = "static_dhcp"
     row.static_assignment_id = str(st.id)
     # A row taken over here may be a lease's mirror: the address a client

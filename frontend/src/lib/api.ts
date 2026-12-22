@@ -10882,7 +10882,15 @@ export const dhcpApi = {
 // queries on ``useFeatureModules().enabled("security.new_device_watch")``.
 
 export type NewDeviceClassification = "new" | "acknowledged" | "known";
-export type NewDeviceSource = "dhcp_lease" | "snmp" | "sweep" | "l2_sniff";
+export type NewDeviceSource =
+  | "dhcp_lease"
+  | "snmp"
+  | "sweep"
+  | "l2_sniff"
+  | "ipam"
+  | "dhcp_static"
+  | "unifi"
+  | "proxmox";
 
 export interface NewDeviceSummary {
   new_count: number;
