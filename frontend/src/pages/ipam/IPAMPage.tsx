@@ -4953,12 +4953,15 @@ function SyncMenu({
 function ReconciliationModal({
   subnet,
   canDiscover,
+  canEdit,
   onClose,
 }: {
   subnet: Subnet;
   /** #4117 — the sweep route takes write on subnets (type level); the
    *  report itself is a read. */
   canDiscover: boolean;
+  /** Whether any address row of this subnet offers Edit (#5928). */
+  canEdit: boolean;
   onClose: () => void;
 }) {
   const {
@@ -5001,7 +5004,9 @@ function ReconciliationModal({
         {
           key: "discovered_not_allocated",
           title: "Discovered, not allocated",
-          hint: "Live on the wire but never formally allocated. Promote via Edit, or leave as a heads-up.",
+          hint: canEdit
+            ? "Live on the wire but never formally allocated. Promote via Edit, or leave as a heads-up."
+            : "Live on the wire but never formally allocated.",
           rows: report.discovered_not_allocated,
           tone: "text-sky-600 dark:text-sky-400",
         },
@@ -8092,6 +8097,7 @@ export function SubnetDetail({
         <ReconciliationModal
           subnet={subnet}
           canDiscover={canWriteSubnets}
+          canEdit={subnetWritable || writableSets.length > 0}
           onClose={() => setShowReconcile(false)}
         />
       )}
