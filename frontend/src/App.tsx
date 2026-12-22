@@ -22,6 +22,7 @@ import { StaleIPReportPage } from "@/pages/ipam/StaleIPReportPage";
 import { DNSSECPoliciesPage } from "@/pages/dns/DNSSECPoliciesPage";
 import { DNSPage } from "@/pages/dns/DNSPage";
 import { DNSPoolsPage } from "@/pages/dns/DNSPoolsPage";
+import { DelegationHealthPage } from "@/pages/dns/DelegationHealthPage";
 import { VLANsPage } from "@/pages/vlans/VLANsPage";
 import { VRFsPage } from "@/pages/vrfs/VRFsPage";
 import { VRFDetailPage } from "@/pages/vrfs/VRFDetailPage";
@@ -47,6 +48,7 @@ import { AsnsPage } from "@/pages/network/AsnsPage";
 import { AsnDetailPage } from "@/pages/network/AsnDetailPage";
 import { AVFlowsPage } from "@/pages/network/AVFlowsPage";
 import { BACnetDevicesPage } from "@/pages/network/BACnetDevicesPage";
+import { LoRaWANPage } from "@/pages/network/LoRaWANPage";
 import { DICOMPage } from "@/pages/network/DICOMPage";
 import { E911Page } from "@/pages/network/E911Page";
 import { OTDevicesPage } from "@/pages/network/OTDevicesPage";
@@ -184,6 +186,10 @@ export default function App() {
         <Route path="ipam/plans/:id" element={<SubnetPlannerEditorPage />} />
         <Route path="dns" element={<DNSPage />} />
         <Route path="dns/pools" element={<DNSPoolsPage />} />
+        <Route
+          path="dns/delegation-health"
+          element={<DelegationHealthPage />}
+        />
         <Route path="dns/dnssec-policies" element={<DNSSECPoliciesPage />} />
         {/* Network section — Devices / VLANs / VRFs / ASNs. The old top-
             level /network and /vlans paths redirect here so existing
@@ -200,10 +206,11 @@ export default function App() {
         <Route path="network/asns" element={<AsnsPage />} />
         <Route path="network/asns/:id" element={<AsnDetailPage />} />
         {/* Vertical network-awareness surfaces (#543): AV over IP (#540),
-            BACnet/IP (#541), OT / industrial (#542). */}
+            BACnet/IP (#541), OT / industrial (#542), LoRaWAN (#4747). */}
         <Route path="network/av" element={<AVFlowsPage />} />
         <Route path="network/bacnet" element={<BACnetDevicesPage />} />
         <Route path="network/dicom" element={<DICOMPage />} />
+        <Route path="network/lorawan" element={<LoRaWANPage />} />
         <Route path="network/e911" element={<E911Page />} />
         <Route path="network/ot" element={<OTDevicesPage />} />
         <Route path="network/certificates" element={<CertificatesPage />} />

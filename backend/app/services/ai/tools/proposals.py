@@ -617,6 +617,7 @@ async def propose_archive_session(
 # surface.
 
 from app.services.ai.operations_writes import (  # noqa: E402
+    CloneConformityPolicyArgs,
     CommitDHCPImportArgs,
     CommitDNSImportArgs,
     CommitNetboxImportArgs,
@@ -685,6 +686,27 @@ async def propose_update_conformity_policy(
     return await _propose_via(
         db=db, user=user, operation_name="update_conformity_policy", args=args
     )
+
+
+@register_tool(
+    name="propose_clone_conformity_policy",
+    permission=("admin", "conformity"),
+    description=(
+        "Prepare a copy of a conformity policy (typically a built-in one) "
+        "as an editable, disabled custom policy. Pass policy_id and an "
+        "optional name; then use propose_update_conformity_policy to change "
+        "the copy. Operator clicks Approve."
+    ),
+    args_model=CloneConformityPolicyArgs,
+    writes=False,
+    category="compliance",
+    default_enabled=False,
+    module="compliance.conformity",
+)
+async def propose_clone_conformity_policy(
+    db: AsyncSession, user: User, args: CloneConformityPolicyArgs
+) -> dict[str, Any]:
+    return await _propose_via(db=db, user=user, operation_name="clone_conformity_policy", args=args)
 
 
 @register_tool(

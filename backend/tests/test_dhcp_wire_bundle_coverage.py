@@ -34,7 +34,7 @@ from dataclasses import fields
 from app.drivers.dhcp.base import ConfigBundle
 
 # Fields serialized into the agent wire bundle in
-# ``app/api/v1/dhcp/agents.py``. Adding one here is a claim that the agent
+# ``app/services/dhcp/agent_bundle.py``. Adding one here is a claim that the agent
 # receives it; the claim is checked below for the collections that carry
 # per-item state.
 SHIPPED: frozenset[str] = frozenset(
@@ -52,9 +52,13 @@ SHIPPED: frozenset[str] = frozenset(
         "lease_cache_max_age",  # → "server" block
         "kea_thread_pool_size",  # #980 → "server" block
         "kea_packet_logging",  # #980 → "server" block
+        "relay_info_retention",  # #54 → "server" block, only when True
         "radvd_conf",
         "ra_configs",
         "incremental",  # #3790
+        # #5704 → services/dhcp/agent_bundle.py (always sent, so False stops a
+        # running watch); the agent reads it in discover_watch.bundle_flag
+        "discover_watch",
     }
 )
 
@@ -78,7 +82,7 @@ def test_every_config_bundle_field_is_classified() -> None:
     assert not unclassified, (
         f"ConfigBundle fields {sorted(unclassified)} are neither in SHIPPED nor "
         "WITHHELD. If the agent needs the field, serialize it in "
-        "app/api/v1/dhcp/agents.py AND read it in the agent's render_kea.py, "
+        "app/services/dhcp/agent_bundle.py AND read it in the agent's render_kea.py, "
         "then add it to SHIPPED. If it is control-plane-only, add it to "
         "WITHHELD with the reason. Skipping this decision is what caused "
         "#430, #856 and #858."

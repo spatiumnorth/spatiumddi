@@ -1030,7 +1030,8 @@ class ListFirewallFeedsArgs(BaseModel):
     module="security.firewall_feeds",
     description=(
         "List SpatiumDDI-hosted firewall block-list feeds (#606). A feed-polling "
-        "firewall (FortiGate External Threat Feed, Cisco Security Intelligence) "
+        "firewall (FortiGate External Threat Feed, Cisco Security Intelligence, "
+        "F5 BIG-IP AFM feed list or external data group via ?format=) "
         "subscribes to a feed's token-scoped URL to enforce the block set with no "
         "write credentials held by SpatiumDDI. Each row carries id, name, "
         "description, enabled, kind, poll_count, and last_polled_at/ip so you can "

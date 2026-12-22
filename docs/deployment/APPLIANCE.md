@@ -203,6 +203,8 @@ and DHCP roles on every node you expect to keep serving during a failover.
 
 The installer's **hard disk floor is 32 GiB** for every role (raised from 24 GiB — issue #312: a 24 GiB disk left `/var` only ~7 GiB, and the Control plane's first boot tipped the kubelet DiskPressure threshold into an eviction storm). RAM has a hard floor as well, and the installer does not enforce it: the kubelet sets aside 2 GiB on every node (`kube-reserved` 1 GiB, `system-reserved` 512 MiB and the 512 MiB `memory.available` eviction threshold — #1124) and schedules pods only into what is left. A single-node control plane requests about 1.6 GiB, so it needs **at least 4 GiB of RAM** to start at all, and a DNS / DHCP appliance **at least 3 GiB**; below that the pods stay `Pending` on `Insufficient memory`. The serving roles add their own requests on top of that: BIND and Technitium 256Mi (BIND's is an eighth of its RAM-sized memory limit, so 256Mi up to a ~10 GB node and more above, #2223), Kea, PowerDNS and the looking-glass collector 128Mi each. They are sized above the pods' idle working sets because the kubelet evicts a pod running over its memory request before any pod within its request, whatever the PriorityClasses say (#1828). A single node with the control plane plus the DNS and DHCP roles therefore requests about 2 GiB, which uses up all the allocatable memory a 4 GiB node has. That includes an existing install: a slot upgrade to a release carrying #1124 on a smaller box comes back with nothing schedulable. 8 GiB remains the comfortable recommendation for a control plane. When the operator picks the **Control plane** role on a box below the recommended 40 GiB disk / 8 GiB RAM, `spatium-install` shows a soft sizing warning before proceeding (the lighter Appliance/agent role is fine at the 32 GiB floor and gets no warning). A headless preseed install skips that screen, so the same shortfall is a `WARN:` line in the install log instead of a refusal (#4661). Each control-plane **HA member** sizes the same as a standalone control plane (4 vCPU / 8 GiB) — every member runs a full api / worker / Postgres replica / Redis. SSD is strongly preferred for the etcd + Postgres write path; the installer's disk floor assumes the baked image set lands on the slots, not RAM.
 
+**DHCP DISCOVER flood alert needs no node-side setting (#5704).** Enabling the *DHCP DISCOVER flood* rule on **Admin → Alerts** is the whole switch: the control plane sends it to the `dhcp-kea` pod in its config bundle, and the pod starts counting DISCOVERs without a restart. Do not add `DHCP_DISCOVER_WATCH_ENABLED` to `global.extraEnv`, which goes to every service container and replaces the BIND9 pod as well. The pod already carries the `NET_RAW` capability the watch needs. If the rule is enabled and no agent reports the watch running, the rule's row says so; a Windows DHCP server cannot be watched.
+
 ### Appliance management surfaces (k3s-aware)
 
 The `/appliance` section in the SpatiumDDI UI talks to k3s directly via the api pod's mounted ServiceAccount:
@@ -569,8 +571,53 @@ the reference topologies are in
 - **PostgreSQL HA = CloudNativePG.** The operator-managed `Cluster` CR
   is the permanent appliance default (`postgresql.kind=cnpg`); instances
   scale with the committed member count (1 → 3/5/7, primary + streaming
-  replicas + automatic failover). Replication is asynchronous, so a
-  failover can lose the last few commits (RPO > 0). The CNPG **operator** pod itself is
+  replicas + automatic failover). Replication is asynchronous by default, so a
+  failover can lose the last few commits (RPO > 0). **Appliance → Cluster →
+  Database** opts in to synchronous replication (#1261, superadmin; needs at
+  least 2 control-plane members): `number` replicas must confirm each commit,
+  so a failover loses nothing. With durability *required* the database stops
+  accepting writes while fewer than `number` synchronous replicas are
+  available; *preferred* falls back to asynchronous instead. The seed
+  supervisor renders it as `postgresql.cnpg.synchronous`; if the cluster
+  later shrinks, `number` is lowered to fit and the block turns off below 2
+  members, so a demote or dead-node replace never fails the chart render.
+  With *required* durability, a demote that would leave fewer than `number + 1`
+  members is refused (422): every commit would wait on a standby that is gone,
+  sign-in and the supervisor's own heartbeat included, before the supervisor
+  could lower the block. Lower `number`, switch to *preferred*, or turn
+  synchronous replication off, first. *Preferred* is not refused: the
+  block is lowered (`number` reduced, or removed when one member stays) on the
+  `Cluster`, as its own patch, **before the primary can move off a leaving
+  member**. That move is triggered by the leaving member's own supervisor
+  firing its leave (its k3s stops, and CloudNativePG fails over from it within
+  seconds), so each leaving supervisor lowers the block itself, through its
+  own apiserver, and holds its leave until that succeeds, for at most 90 s (a
+  refusing webhook cannot wedge a demote: the leave then goes ahead and the
+  seed's own lowering stays the fallback). The seed supervisor does the same
+  patch on the heartbeat that carries the demote's target, and the demote
+  wakes the seed's and the leavers' heartbeat long-poll at once, so none of it
+  waits for the ~30 s heartbeat interval. A heartbeat that arrives after the
+  demote committed (a node is between two heartbeats for a few seconds of every
+  beat, and a wake reaches only a held one) is answered at once, not held: the
+  control plane compares the node's desired cluster role with the join state it
+  reports, and the seed's last answer with when the demote was stamped, and
+  re-reads the row after subscribing to the wake before it waits. Nothing changes with the setting off
+  or when the block already fits the target (3 → 2 with one replica). Otherwise the primary would keep naming standbys that
+  no longer stream, and CloudNativePG keeps counting them ready, so commits
+  would wait on them until the scale-down. The later shrink patch repeats the
+  lowering, which CloudNativePG's webhook requires. The patch goes to
+  *this node's own* apiserver (`HOST_IP:6443`, the supervisor pod's
+  `status.hostIP`; the `kubernetes` Service is only the fallback, as it also
+  balances onto the leaving members, whose k3s is going down just then) and is
+  retried within the same heartbeat (4 tries over about 15 s) on a refused
+  connection, a TLS failure or a 5xx (a 4xx answer, such as a webhook refusal,
+  is not retried), so it does not wait for a heartbeat that the blocked commits
+  would 503. A local apiserver that fails at connection level is skipped for
+  60 s, so a dead port costs one timeout, not one per call. An install already stuck (sign-in answers 503, the heartbeat 503s)
+  recovers by removing the block from the `Cluster` on the seed:
+  `k3s kubectl -n spatium patch clusters.postgresql.cnpg.io <cluster> --type=json
+  -p '[{"op":"remove","path":"/spec/postgresql/synchronous"}]'`. The waiting
+  commits go through at once and the supervisor finishes the shrink. The CNPG **operator** pod itself is
   pinned to a small Burstable footprint (`cnpg.resources`: 50m/128Mi
   requests, 500m/512Mi limits) so it isn't the first thing kubelet OOM-
   kills when the all-in-one control node gets tight — an unbounded
@@ -813,6 +860,12 @@ replacement is promoted), and re-creates the slot-image mirror's volume on
 a live node if the removed node held it. On a one-node control plane the
 api and worker roll out by retiring the old pod first, so each rollout there
 costs a brief api outage.
+
+A member whose leave was refused keeps everything a member has (#5632): its
+`spatium.io/role-control-plane` label, so control-plane pods and its own
+Postgres instance can still be placed on it, the node-local api, and the right
+to write the shared role chart. Its row reads `failed` with the reason until
+the next demote, which can be tried at once.
 
 A promote stamps a fresh transition id and time on the row, and the heartbeat
 hands the node the id and the promote's age (#1903). The node's join sidecar can
@@ -1706,7 +1759,22 @@ The fix:
 - **Role assignment** — pick a subset of `dns-bind9` / `dns-powerdns` / `dns-technitium` / `dhcp` / `observer`. DNS engines are mutually exclusive; chips for capabilities the supervisor doesn't advertise dim with a tooltip. DNS / DHCP group dropdowns appear conditionally on the selection.
 - **Firewall preview + operator override** — live preview of the role-driven profile (idle / dns-only / dhcp-only / dns-and-dhcp), always-open + per-role port summary, raw-nft textarea for operator overrides.
 - **OS & lifecycle** — installed appliance version, running + durable-default slots (with trial-boot chip), last upgrade state, Schedule OS upgrade form, Cancel pending upgrade (only until the host starts the apply: once the host reports it applying or staged it is refused with a 409, and a cancel sent before the host reported is confirmed by its next heartbeat, which records `appliance.upgrade_cancel_lost` and shows the running upgrade if the host had already started, #2021), Reboot host (with a double-confirm modal requiring an "I understand this will go offline" checkbox).
-- **Certificate** — serial, issued/expires timestamps. Re-key + Delete actions on the modal footer.
+- **Certificate** — serial, issued/expires timestamps for the supervisor certificate, and the node's **k3s API certificate** expiry beside it (also shown in the table's Cert column), with an in-progress renewal and the last failed attempt. Re-key + Delete actions on the modal footer.
+
+### k3s certificate renewal (#5368)
+
+k3s issues its client and server certificates for one year and renews them only when it starts, and nothing else restarts k3s on a node that is left alone: a quiet DNS or DHCP appliance that is neither rebooted nor slot-upgraded for a year would run into expired certificates. The appliance renews them itself.
+
+- Each supervisor reports **its own node's** k3s certificate expiry on the heartbeat: the earliest expiry among the node-local leaf certificates that only a k3s start renews (the kube-apiserver serving certificate on 6444, the client certificates under `server/tls`, the kubelet's under `agent`, and on a control-plane member etcd's), which expire one year after that node was installed or joined, and when they do the node goes NotReady and etcd refuses it. It is **not** the certificate served on port 6443: that is one certificate for the whole cluster (k3s keeps it in the `kube-system/k3s-serving` secret and every server serves it), and k3s renews it by itself while running, within 120 days of expiry, so it reads the same on every member, moves when another member restarts, and jumps a year ahead before any grant is due. The supervisor runs unprivileged and cannot read k3s's `server/tls`, so a root host helper, `spatiumddi-k3s-cert-expiry` (a systemd timer: 3 minutes after boot and every 6 hours, again right after every renewal, and after every k3s start, once at once and once 2 minutes later, so a member that has just joined shows its new date straight away), computes the earliest date with `openssl` and writes it, with the name of the certificate that is earliest, to `release-state/k3s-cert-expiry.json`, which the supervisor reads. Exactly the certificates `k3s certificate rotate` deletes and the next start regenerates are read (the CA certificates, which last ten years, and the shared 6443 certificate are not), so the date always moves when a renewal works. If the file is missing or unreadable nothing is reported and nothing is granted; there is no fallback to port 6443. Once the date is within **60 days** the control plane hands that node a renewal grant on the heartbeat response, each member on its own date.
+- The supervisor then asks the host (`spatiumddi-k3s-cert-rotate`, a root runner triggered like the other host runners) to stop `k3s.service`, run `k3s certificate rotate`, and start it again. k3s is always started again, even if the rotation failed.
+- **What the restart costs.** It is the same k3s restart a reboot does, without the reboot. `k3s.service` runs with `KillMode=process`, so the pods (DNS, DHCP, and on a control-plane node the api, worker and Postgres) keep running and serving while k3s is down. What stops for that minute or two is the node's Kubernetes API and kubelet: the node may read `NotReady`, nothing is scheduled or restarted on it, and on a single-node control plane Fleet actions that need the cluster wait until it is back.
+- **One node at a time.** The control plane holds at most one open grant across the fleet. The next node is granted only after the previous one reports a renewed certificate, or its grant times out (30 minutes). No grant is handed out while a rolling OS upgrade is running, nor to a node with a reboot, an OS upgrade (other than a failed one), an etcd snapshot restore or a cluster join / leave under way: each of those restarts k3s anyway.
+- **Control-plane members.** A member of a multi-node control plane is granted only while every other member has heartbeated in the last 5 minutes and has no reboot, upgrade or join under way, and no sooner than 10 minutes after another member's attempt ended, so the cluster never has a second etcd member down for this. A two-member control plane has no quorum to spare: its etcd is unavailable while either member's k3s is stopped, as it is during a reboot of either.
+- Only a supervisor that advertises the `k3s_cert_rotate` capability is granted, which is an appliance supervisor that ships the runner. A Docker or Kubernetes install's supervisor does not run k3s for itself and is never asked.
+- **Failure.** A failed or timed-out attempt is recorded on the node (Fleet shows the reason), audited as `appliance.k3s_cert_rotation_failed`, and retried no sooner than 6 hours later, so a node that cannot rotate is not restarted in a loop. Starting and finishing a renewal are audited as `appliance.k3s_cert_rotation_started` and `appliance.k3s_cert_rotated`.
+- The `k3s_api_cert_expiring` alert rule ("k3s certificate expiring", warning, 30 days) is created by default. It fires only when the renewal did not happen in the 30 days after it opened, and its message carries the last failure.
+
+Every appliance runs `k3s server` (an application appliance is its own single-node cluster, and a control-plane member joins as a server), so there is no agent-only k3s node whose kubelet certificates this would miss. A node that is rebooted or slot-upgraded renews as part of the restart, as before.
 
 ### Operator Copilot tools (#170 Wave D2)
 
@@ -2878,6 +2946,74 @@ carries no `mdadm` (anything built before #999 added it) is refused
 before GRUB is pointed at it: its initrd could not assemble the array,
 and the node would stop in the initramfs.
 
+### Putting /var on a separate disk (#3311)
+
+`/var` is the part of the appliance that grows: the k3s image store,
+PostgreSQL, Redis, logs, backups and slot images. The installer can keep
+the operating system on one disk and put `/var` on a second one, so a
+small fast OS disk can sit beside a large data disk. It is **opt-in**:
+the default stays one disk. Offered in the picker after the target disk
+(and after the RAID1 question) whenever a second eligible disk of at
+least 20 GiB exists; `var_disk:` preseeds it. An OS disk of 20 to 32 GiB
+is too small on its own, so for one of those the data disk is required
+rather than offered.
+
+| Layout | OS disk | Second disk |
+|---|---|---|
+| One disk (default) | `bios_boot` p1 (x86-64 only), `ESP` p2 512 MiB, `state` p3 256 MiB, `root_A` p4 8 GiB, `root_B` p5 8 GiB, `var` p6 the rest | none |
+| RAID1 mirror (`mirror_disk:`) | the same six partitions, `state` / `root_A` / `root_B` / `var` as md arrays across both disks | identical table; its own ESP (`ESP2`) |
+| Split (`var_disk:`) | p1 to p5 as above, **no p6**; the rest of the disk is left unallocated | `var` p1, the whole disk, GPT type Linux /var |
+
+On a split install `/var` is still mounted by `LABEL=var`, the same
+image-baseline `fstab` line every layout uses, so nothing about the A/B
+slot switch, `spatium-grub-render` or a rollback changes: slots are found
+by GPT name on the OS disk, and `/var` is found by label wherever it is.
+The second disk's filesystem is formatted with the label `var`; the
+first-boot and slot-upgrade code already reach it only through `/var`.
+
+**Refusals** (each stops the install before anything is written):
+
+- The data disk is the OS disk, by any name (a multipath LUN can wear two).
+- The data disk is smaller than 20 GiB.
+- The OS disk is smaller than 20 GiB. On a split install it carries only
+  the fixed partitions (1 MiB BIOS boot, 512 MiB ESP, 256 MiB STATE and two
+  8 GiB slots, about 16.8 GiB in all), so its floor drops from 32 GiB to
+  20 GiB. A disk between 20 and 32 GiB is accepted only together with a
+  data disk: the picker then asks for the data disk instead of offering it,
+  and an answer file needs `var_disk:`. On its own it is refused as before.
+
+**Sizing a control plane.** The control-plane sizing warning (the picker
+screen and the unattended log line) looks at the disk `/var` is on. On a
+split install that is the data disk, compared with 24 GiB, the `/var` a
+40 GiB single disk leaves; the OS disk is not judged by it.
+- The data disk is the live install medium, or is a member of someone
+  else's md array, or is one path of a multipath device. These are the
+  same hazard checks the OS disk gets.
+- `var_disk` together with `mirror_disk`. A mirrored data disk is not
+  supported in this pass; use one or the other.
+- A preseeded `var_disk` that does not exist or cannot be used. It is
+  never downgraded to a single-disk install, because that would put
+  `/var` on the OS disk the operator meant to keep it off.
+
+**If the data disk is missing at boot** the appliance does not boot
+normally: `/var` is never replaced silently by a directory on the OS
+disk. Reattach the disk, or reinstall.
+
+**Reinstall with Keep /var and STATE.** The reinstall offer works on a
+split install. The installer finds the data disk from the OS disk: the
+one other disk that carries a partition labelled `var` and nothing else.
+If two disks claim to be `/var`, or `var` shares its disk with other
+partitions, the offer is withheld and the full install is the only
+option. The data disk is never wiped on this path, and a split install
+can only be reinstalled as a split install (to move `/var` back to a
+single disk, take the full install). Moving `/var` to a new disk on an
+appliance that is already installed is not covered: that is a migration
+tool and a separate follow-up.
+
+The answer file the installer exports records `var_disk:`, and STATE
+carries `var_disk_by_id`. The console Disks row lists `/var` by its own
+mount, so a split install shows both disks without a change.
+
 ### Installing onto a multipath SAN LUN (#999 Part C3)
 
 The picker now lists multipath **maps** (`/dev/mapper/mpathX`) with
@@ -3619,6 +3755,32 @@ restore also holds an install-wide lock for its whole replay and migrate;
 the `wait-for-migrate` init container of api, worker and beat keeps
 waiting while it is held, even if the schema already reads their head.
 Pods of a release older than 1.0.1 do not have that check.
+
+**MetalLB in BGP mode across a rollback to 1.0.3 (#5702).** 1.1.0 writes
+`metallb.frrk8s.external` into the MetalLB values; 1.0.3's supervisor
+does not know the key and cannot delete it, and 1.0.3's MetalLB chart
+refuses `external: true` in every combination, so its helm job would fail
+on every try and the control-plane VIP would stay dead. So once a switch
+to a release older than 1.1.0 is accepted (the rollback, or Fleet's set
+next boot / set default), 1.1.0's supervisor writes `external: false` and
+stops writing `true` until the node reboots. Between the switch and the
+reboot the chart runs MetalLB's own BGP speaker, which takes over the
+session within a few seconds, so **an IPv4 VIP stays announced; an IPv6 VIP
+is not announced** in that window, because MetalLB's own speaker does not
+advertise IPv6 prefixes. 1.0.3's own supervisor turns BGP mode back on once
+it is up. The manual way round, which also works on a build
+without this hold: turn BGP mode off in Settings while still on 1.1.0, let
+MetalLB settle, switch and reboot, then turn BGP mode on again.
+
+Two other ways back to 1.0.3 have no such hold in 1.1.0 (#5708): Fleet's
+"Schedule OS upgrade" with an older image, and an upgrade trial that is not
+committed and reverts on the next reboot. With BGP mode on, either can boot
+1.0.3 into the dead-VIP state above. Use the manual way round before
+scheduling an older image. After an unplanned revert, booting 1.1.0 again
+brings the VIP back. That boot is a trial boot too, so if whatever kept the
+first trial from committing is still there, the next reboot goes back to
+1.0.3 again: once 1.1.0 is up and healthy, **Approve trial** in Fleet keeps
+the slot.
 
 **Agent keys across a rollback (#5111).** A release before 1.0.2 does not
 render the DNS and DHCP agent-key Secrets. They now carry

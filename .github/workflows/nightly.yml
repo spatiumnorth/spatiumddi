@@ -563,6 +563,7 @@ jobs:
     needs: [gate, appliance]
     if: needs.gate.outputs.should_build == 'true' && github.event.inputs.dry_run != 'true'
     permissions:
+      # gh release create / upload / edit on the nightly pre-release.
       contents: write
     steps:
       - name: Download appliance artifacts (per arch)
@@ -723,6 +724,7 @@ jobs:
     needs: [gate, appliance-publish]
     if: needs.gate.outputs.should_build == 'true' && github.event.inputs.dry_run != 'true'
     permissions:
+      # gh release delete --cleanup-tag removes old pre-releases and their tags.
       contents: write
     steps:
       - name: Delete nightly pre-releases older than 7 days
@@ -799,6 +801,7 @@ jobs:
     # the gate didn't cleanly decide to skip.
     if: always() && needs.gate.result != 'skipped' && needs.gate.outputs.should_build != 'false'
     permissions:
+      # contents: gh release create / edit; issues: gh issue create / comment on a failed build.
       contents: write
       issues: write
     steps:

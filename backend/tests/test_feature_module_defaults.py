@@ -64,6 +64,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "network.e911": False,
     "network.dicom": False,
     "network.ot": False,
+    "network.lorawan": False,
     "network.looking_glass": False,
     "ipam.address_sets": True,
     "ipv6.router_advertisements": False,
@@ -79,6 +80,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "tools.wake_scheduler": False,
     # ── DNS ─────────────────────────────────────────────────────────
     "dns.import": True,
+    "dns.content_filtering": False,
     "dns.dynamic_update_acl": True,
     # ── DHCP ────────────────────────────────────────────────────────
     "dhcp.import": True,
