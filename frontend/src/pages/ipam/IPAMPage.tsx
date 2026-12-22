@@ -5069,6 +5069,14 @@ function ReconciliationModal({
         {isLoading && (
           <p className="text-sm text-muted-foreground">Loading report…</p>
         )}
+        {!!report?.not_probed && (
+          <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            {countNoun(report.not_probed, "address", "addresses")} could not be
+            pinged in the last sweep, so{" "}
+            {report.not_probed === 1 ? "it is" : "they are"} not listed under
+            Allocated but not seen.
+          </p>
+        )}
         {report && (
           <div className="space-y-4">
             {buckets.map((b) => (

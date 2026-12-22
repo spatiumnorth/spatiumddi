@@ -1005,7 +1005,17 @@ Methods (run together per pass):
   worker's uid is outside `net.ipv4.ping_group_range`), it falls back
   to a TCP-connect probe across a small set of common ports — a
   connect success **or** a connection-refused (RST) both prove the host
-  is up. No raw sockets / CAP_NET_RAW required.
+  is up. No raw sockets / CAP_NET_RAW required. When the worker sits on the
+  swept network, a ping to an address nobody holds waits for ARP and keeps its
+  share of the socket's send buffer. The sweep waits for room and sends to the
+  same host again, so a mostly empty subnet takes longer: about 3 s per few
+  hundred empty addresses. The waiting is bounded (30 s plus 50 ms per host).
+  A host that could not be pinged, for that or for any other send error, is
+  logged (`ipam.discovery.hosts_not_pinged`), listed on the sweep's audit row
+  as `not_probed`, and not reported as `in_ipam_not_seen` while that sweep is
+  the latest one. The report gives their number as `not_probed`, and the
+  Reconciliation panel says it. The TCP fallback does the same for a connect
+  that never left the host (no route, for example).
 - **ARP scan** — reads the worker's own ARP cache (`/proc/net/arp`).
   Only useful for subnets the worker is L2-adjacent to, but it catches
   hosts that drop ICMP and enriches `mac_address`.
