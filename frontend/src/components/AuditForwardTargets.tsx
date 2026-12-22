@@ -652,6 +652,8 @@ function TargetModal({
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+      // Disabling or re-pointing a failing target takes it off the notice.
+      qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
       onClose();
     },
     onError: (e: unknown) => {

@@ -247,6 +247,21 @@ describe("Edit saves only what changed (#3926)", () => {
     expect(api.update).toHaveBeenCalledWith("t1", { enabled: false });
   });
 
+  it("reads the failure notice again after a save (#6036)", async () => {
+    await openEdit();
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    fireEvent.change(screen.getByDisplayValue("collector"), {
+      target: { value: "collector2" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("Save"));
+    });
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: ["forwarding-failing"],
+    });
+    invalidate.mockRestore();
+  });
+
   it("sends nothing when nothing changed", async () => {
     await openEdit();
     await act(async () => {

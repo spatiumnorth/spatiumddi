@@ -381,3 +381,52 @@ async def test_a_broken_status_write_never_fails_a_delivery(
     monkeypatch.setattr(forward_status, "_apply", _boom)
     target_id = await _target(db_session, port=listener.port)
     assert await _send(target_id, times=2) == ["delivered", "delivered"]
+
+
+async def test_a_nul_in_the_answer_is_still_stored(db_session: AsyncSession) -> None:
+    """The reason quotes the far end; PostgreSQL refuses a NUL in ``text``."""
+
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read(65536)
+        writer.write(
+            b"HTTP/1.1 500 X\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad\x00request"
+        )
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(answer, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    target_id = await _target(
+        db_session, kind="webhook", url_encrypted=encrypt_str(f"http://127.0.0.1:{port}/x")
+    )
+    assert await _send(target_id) == ["failed"]
+    server.close()
+    row = await _row(db_session, target_id)
+    assert row.failing_since is not None
+    assert row.last_error and "bad request" in row.last_error
+
+
+async def test_a_test_of_settings_edited_meanwhile_is_dropped(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = await _admin(db_session)
+    target_id = await _target(db_session, port=await _closed_port())
+    real = svc._deliver_to_target
+
+    async def edited_while_sending(target, payload, reasons=None):  # type: ignore[no-untyped-def]
+        outcome = await real(target, payload, reasons)
+        # Another operator saves a new port while this Test is on the wire.
+        async with AsyncSession(db_session.bind) as other:
+            await other.execute(
+                update(AuditForwardTarget)
+                .where(AuditForwardTarget.id == target_id)
+                .values(port=9999, modified_at=func.clock_timestamp())
+            )
+            await other.commit()
+        return outcome
+
+    monkeypatch.setattr(svc, "_deliver_to_target", edited_while_sending)
+    assert (await client.post(f"{_TARGETS}/{target_id}/test", headers=h)).status_code == 502
+    row = await _row(db_session, target_id)
+    assert row.port == 9999
+    assert row.failing_since is None and row.last_error is None

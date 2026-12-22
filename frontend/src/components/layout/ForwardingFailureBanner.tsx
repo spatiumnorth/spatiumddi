@@ -11,9 +11,9 @@ import { isRefused } from "@/lib/refusal";
  * Says that alerts or audit events are not getting out (#6036).
  *
  * The server names only enabled targets that have been failing for a minute
- * with no success since, so one lost delivery does not flash it. No dismiss:
- * it goes away on the next successful delivery or Test, or when the target is
- * disabled or removed.
+ * with no success since, so a delivery made good within that minute does not
+ * flash it. No dismiss: it goes away on the next successful delivery or Test,
+ * or when the target is disabled or removed.
  */
 export function ForwardingFailureBanner() {
   // The forwarding targets are superadmin-only, like the list in Settings.

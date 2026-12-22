@@ -47,8 +47,8 @@ logger = structlog.get_logger(__name__)
 #: A success or failure time already this fresh is not rewritten.
 REFRESH_S = 60
 #: How long a target must have been failing, with no success since, before the
-#: console notice names it. One lost delivery that the next one makes good
-#: never flashes a notice.
+#: console notice names it. One lost delivery that another makes good within
+#: this time is not announced.
 NOTICE_AFTER_S = 60
 #: Shortest time between two writes for one target from one process.
 MIN_WRITE_GAP_S = 5.0
@@ -77,6 +77,13 @@ _lock = threading.Lock()
 _pending: dict[str, _Outcome] = {}
 _writing: dict[str, float] = {}  # target id -> the writer's last sign of life
 _written: dict[str, float] = {}  # target id -> last write
+
+
+def _clean(error: str) -> str:
+    """``error`` as it can be stored. The text quotes what the far end sent,
+    and PostgreSQL refuses a NUL in ``text``: the write would fail and the
+    target would never read as failing."""
+    return "".join(c if c.isprintable() else " " for c in error)[:ERROR_MAX]
 
 
 def is_udp(kind: str, protocol: str | None) -> bool:
@@ -122,7 +129,7 @@ def report(target: dict[str, Any], *, ok: bool, error: str = "") -> None:
                 outcome.succeeded = now
             else:
                 outcome.failed = now
-                outcome.error = error[:ERROR_MAX]
+                outcome.error = _clean(error)
             if now - _writing.get(target_id, float("-inf")) < _WRITER_STALE_S:
                 return
             _writing[target_id] = now
@@ -162,8 +169,8 @@ async def _apply(
     db: AsyncSession, target_id: uuid.UUID, outcome: _Outcome, *, force: bool = False
 ) -> None:
     """Store ``outcome``, older half first. ``force`` (the Test button) skips
-    the once-a-minute and ordering conditions: it is the newest result there
-    is and the operator is waiting to see it."""
+    the once-a-minute and ordering conditions, not the edited-since one: it
+    is the newest result there is and the operator is waiting to see it."""
     now = time.monotonic()
     steps = sorted(
         (at, ok)
@@ -210,14 +217,16 @@ async def _apply(
 async def record_now(
     db: AsyncSession, row: AuditForwardTarget, *, ok: bool, error: str = ""
 ) -> None:
-    """Store a Test result on the caller's session and commit it."""
+    """Store a Test result on the caller's session and commit it. ``row`` is
+    the target as the Test read it: a result measured with settings edited
+    while it ran is dropped, like any other delivery's."""
     at = time.monotonic()
     outcome = _Outcome(
-        rev=None,  # a Test is stored whatever was edited meanwhile
+        rev=row.modified_at,
         udp=is_udp(row.kind, row.protocol),
         succeeded=at if ok else None,
         failed=None if ok else at,
-        error=error[:ERROR_MAX],
+        error=_clean(error),
     )
     try:
         await _apply(db, row.id, outcome, force=True)

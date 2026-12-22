@@ -562,9 +562,10 @@ sentence **Test** shows, with secrets removed). The API returns them with a
 
 - **Console notice.** A superadmin (the only user who can read the targets)
   sees a notice on every page while an **enabled** target has been failing for
-  a minute or more with no success, so one lost delivery that the next one
-  makes good is never announced. It can take about two minutes to appear or
-  clear. It goes away after a successful delivery or **Test**, or when the
+  a minute or more with no success, so one lost delivery that another makes
+  good within that minute is not announced. A target that succeeds again
+  within a minute of each failure is never announced; the list shows its
+  latest result. It can take about two minutes to appear or clear. It goes away after a successful delivery or **Test**, or when the
   target is disabled or deleted. A target that fails and then has nothing more
   to send stays failing until it next sends; use **Test**.
 - **Reset.** Changing how a target connects (kind, format, host, port,
