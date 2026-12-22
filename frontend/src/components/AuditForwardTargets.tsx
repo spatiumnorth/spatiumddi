@@ -320,8 +320,11 @@ export function AuditForwardTargets({
                 const ts = testState[t.id];
                 return (
                   <tr key={t.id}>
+                    {/* The result sits under the name: the table scrolls
+                        sideways, and the later columns are off screen. */}
                     <td className="whitespace-nowrap px-3 py-2 font-medium">
                       {t.name}
+                      <DeliveryResult target={t} />
                     </td>
                     <td className="whitespace-nowrap px-3 py-2">{t.kind}</td>
                     <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px]">
@@ -403,7 +406,6 @@ export function AuditForwardTargets({
                           {ts.msg}
                         </span>
                       )}
-                      <DeliveryResult target={t} />
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 text-right">
                       <div className="inline-flex items-center gap-1">
@@ -500,7 +502,7 @@ function DeliveryResult({ target: t }: { target: AuditForwardTarget }) {
   const failing = t.delivery_state === "failing";
   return (
     <div
-      className={`mt-1 w-56 whitespace-normal break-words text-[11px] ${
+      className={`mt-1 w-56 whitespace-normal break-words text-[11px] font-normal ${
         failing ? "text-red-700 dark:text-red-400" : "text-muted-foreground"
       }`}
     >

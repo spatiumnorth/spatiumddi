@@ -65,6 +65,14 @@ describe("Delivery result in the target list", () => {
     expect(screen.getByText("ConnectionRefusedError: refused")).toBeTruthy();
   });
 
+  it("puts the result beside the name, not in a column off screen", async () => {
+    await show({});
+    const result = screen.getByText(
+      "Nothing sent since it was added or changed",
+    );
+    expect(result.closest("td")?.textContent).toContain("collector");
+  });
+
   it("says when it last delivered", async () => {
     await show({
       delivery_state: "ok",
