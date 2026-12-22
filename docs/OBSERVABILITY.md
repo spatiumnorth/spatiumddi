@@ -465,6 +465,32 @@ the one function every target kind sends through, and on a copy: the
 stored audit row is unchanged. Typed-event webhook deliveries are
 redacted the same way.
 
+**Fields.** An audit event carries `id`, `timestamp`, `action`,
+`resource_type`, `resource_id`, `resource_display`, `result`,
+`user_id`, `user_display_name`, `auth_source`, `source_ip`,
+`changed_fields`, `old_value` and `new_value`. The JSON formats and a
+generic webhook send these names as they are.
+
+`source_ip` is the address the audit row holds: the client of the
+request, which behind a trusted reverse proxy is the proxy's
+`X-Real-IP`. It is `null` when the row has none. Not every row records
+an address: sign-in and account security events, refused requests and
+appliance registration do, while most ordinary create / update / delete
+rows do not, and neither does a change made by a worker or the
+scheduler. **Test** sends your own address.
+
+| Output | Where the source address goes |
+|---|---|
+| `rfc5424_json`, `rfc3164`, `json_lines`, generic webhook | `source_ip` |
+| `rfc5424_cef` | `src` for IPv4; `c6a2` with `c6a2Label=Source IPv6 Address` for IPv6 |
+| `rfc5424_leef` | `src` (IPv4 or IPv6) |
+| Slack, Teams, Discord | `… by <user> from <address>` |
+| Email | a `Source IP:` line, and the summary line above |
+
+CEF, LEEF, chat and email leave it out when there is none. CEF and LEEF
+also leave out a value that is not an IP address. Alert and digest
+events have no source address.
+
 **Transports.**
 - **Syslog UDP** — `socket.sendto`, fire-and-forget, one syscall.
 - **Syslog TCP** — `asyncio.open_connection`, 5 s connect timeout.

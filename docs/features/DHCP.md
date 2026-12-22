@@ -1672,14 +1672,22 @@ A renewal with an unchanged hostname writes nothing when the published records a
 
 Landed in `2026.04.26-1` via migration
 `f4e1d2a09b75_lease_history_and_nat`. The `dhcp_lease_history`
-table records every lease that ever expired, was reassigned to a
-different MAC, or got swept on absence-delete — gives operators a
+table records every lease that ended (expired, released, declined or
+removed) or was reassigned to a different MAC — gives operators a
 "who had this IP last week" audit trail when the live
 `dhcp_lease` row is gone.
 
-- Written from three sites: the `dhcp_lease_cleanup` expiry sweep,
-  the agent lease-event ingest path on MAC change, and
-  `pull_leases` on absence-delete.
+- Written by whichever path sees the end first: a Kea agent's lease report
+  (`released` / `expired` / `declined`, or `removed` when Kea deleted the
+  lease before its time, as `lease4-del` does),
+  the `dhcp_lease_cleanup` expiry sweep, a lease teardown (`removed`:
+  absence-delete, or a lease, scope or server delete) and the `pull_leases`
+  MAC change (`superseded`).
+- One row per server per lease, where a lease is one address, one client and
+  one start time. An agent re-reading its lease file, a replayed spool and the
+  sweep do not write it twice. Each member of a Kea HA pair records its own.
+- The expiry sweep deletes an ended `dhcp_lease` row (expired, released or
+  declined) 24 hours after its expiry, once history holds it.
 - Surfaced on the DHCP server detail as a new **Lease History**
   tab with filtering by MAC / IP / time window.
 - Daily prune task (`app.tasks.dhcp_lease_history_prune`) honours
