@@ -45,6 +45,7 @@ from app.models.dhcp import (
 )
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.services.dhcp.class_refs import reserved_name_reason
+from app.services.dhcp.normalize import distinct_client_id
 from app.services.dhcp.option_spelling import group_raw_codes
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
@@ -670,7 +671,7 @@ async def _commit_one_scope(
             ip_address=r.ip_address,
             mac_address=r.mac_address,
             hostname=r.hostname or "",
-            client_id=r.client_id,
+            client_id=distinct_client_id(r.mac_address, r.client_id),
             options_override=canonical_domain_options(r.options) if r.options else None,
             import_source=source,
             imported_at=now,

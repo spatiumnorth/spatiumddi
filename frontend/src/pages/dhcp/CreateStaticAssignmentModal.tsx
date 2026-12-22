@@ -189,7 +189,7 @@ function StaticModalForm({
           </Field>
           <Field
             label="Client ID"
-            hint="Optional DHCP client identifier override"
+            hint="Optional, kept for reference. Kea matches on the MAC address (or the DUID on IPv6)."
           >
             <input
               className={inputCls}

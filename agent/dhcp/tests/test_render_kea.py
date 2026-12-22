@@ -281,7 +281,9 @@ def test_reservation_omits_client_id_when_absent(wire_bundle: dict) -> None:
 
 
 def test_reservation_emits_client_id_when_present(wire_bundle: dict) -> None:
-    # A present client-id must still round-trip through the wire ScopeDef path.
+    # A present client-id must still round-trip through the wire ScopeDef path,
+    # for a reservation without a MAC (#6199: Kea takes one identifier).
+    wire_bundle["scopes"][0]["statics"][0]["mac_address"] = None
     wire_bundle["scopes"][0]["statics"][0]["client_id"] = "01:aa:bb:cc:dd"
     out = render(wire_bundle)
     resv = out["Dhcp4"]["subnet4"][0]["reservations"]

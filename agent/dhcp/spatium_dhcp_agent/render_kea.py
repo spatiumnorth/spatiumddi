@@ -921,15 +921,21 @@ def _reservation(res: dict[str, Any]) -> dict[str, Any]:
         norm = _normalize_mac_for_kea(str(raw_hw))
         if norm is not None:
             out["hw-address"] = norm
+    # #6199 — Kea takes exactly ONE identifier per reservation and refuses the
+    # whole config otherwise ("'hw-address' and 'client-id' are mutually
+    # exclusive"). The MAC wins, as in the backend driver; the others only
+    # stand in for a reservation without a usable MAC.
+    #
     # Guard on a truthy value, not key presence: the wire ScopeDef path
     # (``_scope_to_subnet``) always injects ``client_id`` (``None`` when the
     # static has none), and emitting ``"client-id": null`` makes kea-dhcp4
     # REJECT the whole config on reload ("unexpected null, expecting constant
-    # string" — issue #537). Mirrors the backend driver's ``if s.client_id``.
-    if res.get("client_id"):
-        out["client-id"] = res["client_id"]
-    if res.get("duid"):
-        out["duid"] = res["duid"]
+    # string" — issue #537).
+    if "hw-address" not in out:
+        if res.get("client_id"):
+            out["client-id"] = res["client_id"]
+        elif res.get("duid"):
+            out["duid"] = res["duid"]
     if "ip_address" in res or "ip" in res:
         out["ip-address"] = res.get("ip_address") or res.get("ip")
     if res.get("hostname"):

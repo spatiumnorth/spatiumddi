@@ -362,7 +362,10 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
                 ip_address=str(s.ip_address),
                 mac_address=str(s.mac_address) if s.mac_address is not None else None,
                 hostname=s.hostname or "",
-                client_id=s.client_id,
+                # #6199 — one identifier per reservation. Dropped here too, so
+                # an agent older than the renderer fix gets a config Kea loads,
+                # and the ETag moves off a bundle it has already refused.
+                client_id=None if s.mac_address is not None else s.client_id,
                 options_override=canonical_domain_options(s.options_override) or None,
                 duid=getattr(s, "duid", None),
             )

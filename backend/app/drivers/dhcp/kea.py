@@ -382,13 +382,17 @@ def _render_reservation(s: StaticAssignmentDef, *, address_family: str = "ipv4")
         else:
             r = {"hw-address": s.mac_address, "ip-addresses": [s.ip_address]}
     else:
+        # #6199 — Kea takes exactly ONE identifier per reservation and refuses
+        # the whole config otherwise. The MAC wins: it is what Kea's default
+        # ``host-reservation-identifiers`` looks up first, and what a v4
+        # reservation always has.
         r = {"ip-address": s.ip_address}
         if s.mac_address:
             r = {"hw-address": s.mac_address, **r}
+        elif s.client_id:
+            r["client-id"] = s.client_id
     if s.hostname:
         r["hostname"] = s.hostname
-    if s.client_id and address_family != "ipv6":
-        r["client-id"] = s.client_id
     if s.options_override:
         r["option-data"] = _render_option_data(s.options_override, address_family=address_family)
     return r

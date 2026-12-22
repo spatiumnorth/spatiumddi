@@ -546,7 +546,7 @@ DHCPStaticAssignment
   ip_address: inet              -- must fall inside the scope's subnet (422 if not — issue #619)
   mac_address: macaddr (nullable) -- primary identifier; required on a v4 scope, optional on a v6 one that has a duid (#3900)
   duid: str (nullable)          -- DHCPv6 DUID, canonical colon-hex; v6 scopes only (#368, #3900)
-  client_id: str (nullable)     -- DHCP client identifier (alternative to MAC)
+  client_id: str (nullable)     -- DHCP client identifier, kept for reference; Kea matches on the MAC (#6199)
   hostname: str
   description: str
   options_override: JSONB (nullable)  -- host-specific options
@@ -565,7 +565,7 @@ re-create it under the target scope.
 
 | Scope | Accepted identifiers | Kea renders |
 |---|---|---|
-| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` (+ `client-id` when set) |
+| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` only. Kea takes one identifier per reservation, so a stored `client_id` is not rendered |
 | IPv6 | a `duid`, a MAC, or both | `duid` when set, otherwise `hw-address` (Kea matches it via `host-reservation-identifiers`) |
 
 A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.

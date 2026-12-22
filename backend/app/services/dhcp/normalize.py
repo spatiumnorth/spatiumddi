@@ -19,12 +19,39 @@ import ipaddress
 
 from app.core.mac import canonicalize_mac
 
-__all__ = ["canonical_duid", "canonicalize_mac", "norm_duid", "norm_ip", "norm_mac"]
+__all__ = [
+    "canonical_duid",
+    "canonicalize_mac",
+    "distinct_client_id",
+    "norm_duid",
+    "norm_ip",
+    "norm_mac",
+]
 
 
 def norm_mac(mac: str) -> str:
     """Fold a MAC to bare lowercase hex, so ``00-15-5D-…`` == ``00:15:5d:…``."""
     return "".join(c for c in mac.lower() if c in "0123456789abcdef")
+
+
+def distinct_client_id(mac: str | None, client_id: str | None) -> str | None:
+    """``client_id``, or None when it only spells the reservation's MAC.
+
+    Every Windows DHCP reservation carries a ``ClientId``, and for an Ethernet
+    client it is the MAC itself (``aa-bb-cc-dd-ee-ff``, sometimes behind the
+    ``01`` hardware-type octet). It identifies nothing the MAC does not, so it
+    is not stored as a client identifier (#6199).
+    """
+    if not client_id:
+        return None
+    if mac:
+        bare = norm_mac(mac)
+        spelled = client_id.strip().lower()
+        for sep in ":-.":
+            spelled = spelled.replace(sep, "")
+        if bare and spelled in (bare, f"01{bare}"):
+            return None
+    return client_id
 
 
 def norm_ip(ip: str) -> str:

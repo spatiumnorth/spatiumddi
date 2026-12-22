@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.drivers.dhcp.windows import WindowsDHCPReadOnlyDriver
+from app.services.dhcp.normalize import distinct_client_id
 
 from .canonical import (
     ImportedPool,
@@ -64,7 +65,7 @@ def _scope_from_dict(raw: dict[str, Any]) -> ImportedScope | None:
                 ip_address=str(s["ip_address"]),
                 mac_address=mac,
                 hostname=str(s.get("hostname") or ""),
-                client_id=s.get("client_id"),
+                client_id=distinct_client_id(mac, s.get("client_id")),
             )
         )
     return ImportedScope(
