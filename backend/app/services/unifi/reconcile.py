@@ -911,7 +911,7 @@ async def _apply_addresses(
                     changed = True
                 if d.mac and (row.mac_address or "") != d.mac.lower():
                     row.mac_address = d.mac.lower()
-                    await record_mac_history(db, row.id, row.mac_address)
+                    await record_mac_history(db, row.id, row.mac_address, source="unifi")
                     changed = True
             if changed:
                 dirty_subnets.add(subnet.id)
@@ -945,7 +945,7 @@ async def _apply_addresses(
             db.add(new_row)
             if new_row.mac_address:
                 await db.flush()
-                await record_mac_history(db, new_row.id, new_row.mac_address)
+                await record_mac_history(db, new_row.id, new_row.mac_address, source="unifi")
             dirty_subnets.add(subnet.id)
             summary.addresses_created += 1
 

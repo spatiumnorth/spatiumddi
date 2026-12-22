@@ -134,3 +134,35 @@ def test_the_caller_still_distinguishes_stale_from_unreadable():
         for reader in readers
         for var in ("age", "created")
     ), "the timestamp read must be branched on explicitly, not '|| continue'd"
+
+
+#: One instant, as a daemon on UTC, UTC-5 and UTC+5:30 reports it (#5949).
+_ONE_INSTANT = (
+    "2026-09-07T19:29:21.886604167Z",
+    "2026-09-07T14:29:21.886604167-05:00",
+    "2026-09-08T00:59:21.886604167+05:30",
+    "2026-09-07T14:29:21-05:00",
+)
+
+#: ``date`` as BSD has it: no ``-d``, and ``-j -f <format> <value>``. Python's
+#: ``strptime`` reads ``%z`` as BSD does from ``+hhmm``; it refuses a stray
+#: suffix, so a colon or a ``Z`` left in the value fails as it would there.
+_BSD_DATE = """
+date() {
+    [ "$1 $2 $3" = "-u -j -f" ] || return 1
+    case "$5" in *:??[+-]??:??|*Z) return 1 ;; esac
+    python3 -c 'import sys, datetime as d
+print(int(d.datetime.strptime(sys.argv[2], sys.argv[1]).timestamp()))' "$4" "$5"
+}
+"""
+
+
+@pytest.mark.parametrize("stamp", _ONE_INSTANT)
+@pytest.mark.parametrize("dialect", ("", _BSD_DATE), ids=("gnu", "bsd"))
+def test_the_utc_offset_is_part_of_the_time(to_epoch, stamp, dialect):
+    """The offset used to be cut off with the fraction and ``Z`` appended, so
+    on a UTC-5 build host every image read five hours older than it was.
+    """
+    out = _run(f"{dialect}\n{to_epoch}\nrfc3339_to_epoch '{stamp}'")
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "1788809361"

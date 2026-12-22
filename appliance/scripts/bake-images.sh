@@ -253,16 +253,27 @@ resolve_source_tag() {
 # not to exist. Hence both dialects, and a loud report below when neither
 # works rather than a third silent skip.
 rfc3339_to_epoch() {
-    local ts="$1" out
+    local ts="$1" zone out
     # Docker emits nanosecond precision; BSD date cannot parse it and
-    # neither dialect needs it.
-    ts="${ts%.*}"
-    ts="${ts%Z}"
-    if out="$(date -u -d "${ts}Z" +%s 2>/dev/null)"; then
+    # neither dialect needs it. #5949: drop the fraction ONLY. The zone
+    # after it is part of the time: a daemon on local time reports
+    # ``-05:00``, not ``Z``, and reading that as UTC put every image's age
+    # out by the host's offset. No zone at all is read as UTC.
+    local re='^([^.]*T[0-9:]+)(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})?$'
+    [[ "$ts" =~ $re ]] || return 1
+    ts="${BASH_REMATCH[1]}"
+    zone="${BASH_REMATCH[3]:-Z}"
+    if out="$(date -u -d "${ts}${zone}" +%s 2>/dev/null)"; then
         echo "$out"
         return 0
     fi
-    if out="$(date -u -j -f '%Y-%m-%dT%H:%M:%S' "$ts" +%s 2>/dev/null)"; then
+    # BSD ``%z`` takes the offset as ``+hhmm``: no colon, and no ``Z``.
+    if [ "$zone" = "Z" ]; then
+        zone="+0000"
+    else
+        zone="${zone%:*}${zone#*:}"
+    fi
+    if out="$(date -u -j -f '%Y-%m-%dT%H:%M:%S%z' "${ts}${zone}" +%s 2>/dev/null)"; then
         echo "$out"
         return 0
     fi

@@ -811,6 +811,14 @@ uniqueness rules are **partial** unique indexes (`WHERE deleted_at IS NULL`), so
 a trashed reservation never holds the `(scope, mac)` / `(scope, ip)` slot against
 a live one.
 
+A reservation's address normally leaves IPAM with the scope and is re-created on
+Restore. One that something hangs off (a DNS alias, an E911 binding, a device
+descriptor) stays, and can be edited meanwhile. An edit by a user who may write
+reservations reaches the trashed reservation too (#5651). One that does not (no
+`write` / `delete` on `dhcp_static`, a MAC clash) stays on the address: Restore
+leaves the address as it is and warns that the restored reservation is out of
+step (#5925).
+
 ### Agentless write-through fires on the soft path (#616)
 
 Soft-delete means *stop serving*, and that has to hold on every backend. Kea
@@ -866,7 +874,7 @@ wholesale path:
 | Trash permanent-delete | `api/v1/admin/trash.py::permanent_delete_from_trash` |
 | Nightly purge sweep | `tasks/trash_purge.py::_release_ipam_mirrors` |
 | DHCP server-group delete | `services/ai/operations_risky.py::_apply_delete_group` |
-| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` |
+| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` (keeps the addresses something hangs off, as a scope going to the Trash does; see [MIGRATION.md](MIGRATION.md), #6000) |
 
 The row is released to `available` (not `allocated`): a leftover `allocated` row
 is skipped by the agent's lease-mirror refresh, so it would shadow a future

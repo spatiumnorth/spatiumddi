@@ -93,6 +93,12 @@ ExecStartPre=/bin/touch /var/lib/rancher/k3s/agent/images/.cache.json
 # appliance resumes no pulls. ``-``: a failure here never keeps k3s down;
 # firstboot's image check is the backstop.
 ExecStartPre=-/usr/local/bin/spatium-k3s-images clear-ingests
+# #5948 — an import or unpack cut off by k3s's exit also leaves a containerd
+# lease, which holds what it had written for 24 hours; a crash loop during the
+# first boot's import filled /var that way. No containerd is running here, so
+# every temporary lease it has is a dead process's: note the time and remove
+# them, from a transient unit, once the new containerd answers. Best effort.
+ExecStartPre=-/usr/local/bin/spatium-k3s-images drop-leases
 # #1215 — k3s re-applies every manifest each time it starts, which put the
 # first-boot certificate back over the api's in spatium-appliance-tls.
 # firstboot skips that manifest once the Secret exists, but only once k3s is
