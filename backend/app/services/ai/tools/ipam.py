@@ -111,6 +111,7 @@ class ListSpacesArgs(BaseModel):
 @register_tool(
     name="list_ip_spaces",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_space"),
     description=(
         "List IP spaces (top-level routing domains / VRFs). "
@@ -172,6 +173,7 @@ class ListBlocksArgs(BaseModel):
 @register_tool(
     name="list_ip_blocks",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_block"),
     description=(
         "List IP blocks (aggregate / supernet ranges). Each block "
@@ -255,6 +257,7 @@ class ListSubnetsArgs(BaseModel):
 @register_tool(
     name="list_subnets",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "List subnets — the routable units that own IP addresses. "
@@ -346,6 +349,7 @@ class FindSubnetsDecommissioningArgs(BaseModel):
 @register_tool(
     name="find_subnets_decommissioning",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "List subnets with a planned decommission date (issue #46) "
@@ -396,6 +400,72 @@ async def find_subnets_decommissioning(
     ]
 
 
+# ── find_subnet_forecasts ─────────────────────────────────────────────
+
+
+class FindSubnetForecastsArgs(BaseModel):
+    within_days: int = Field(
+        default=365,
+        ge=0,
+        le=3650,
+        description="Only subnets projected to be full within this many days (default 365).",
+    )
+    limit: int = Field(default=50, ge=1, le=500)
+
+
+@register_tool(
+    name="find_subnet_forecasts",
+    honours_token_binding=True,
+    permission=("read", "subnet"),
+    description=(
+        "Capacity forecast (issue #43): subnets whose utilisation trend over "
+        "the last 30 days projects them to reach 100% within N days "
+        "(default 365), soonest first. Use when the operator asks 'what is "
+        "about to run out of addresses?' or 'when will X be full?'. Each row "
+        "carries ``days_to_full``, ``forecast_full_date`` and the growth "
+        "rate in percentage points per day. Subnets with a flat or falling "
+        "trend, or under 14 daily snapshots of history, are not listed."
+    ),
+    args_model=FindSubnetForecastsArgs,
+    category="ipam",
+    writes=False,
+    default_enabled=True,
+    module=None,
+)
+async def find_subnet_forecasts(
+    db: AsyncSession, user: User, args: FindSubnetForecastsArgs
+) -> list[dict[str, Any]]:
+    from app.services.ipam.capacity_forecast import compute_capacity_forecasts
+
+    scoped = token_subnet_ids(user)
+    if scoped is not None and not scoped:
+        return []
+    rows = await compute_capacity_forecasts(
+        db, subnet_ids=list(scoped) if scoped is not None else None
+    )
+    out = []
+    for f in rows:
+        if f.days_to_full > args.within_days:
+            continue
+        if not token_allows_subnet(user, f.subnet_id):
+            continue
+        out.append(
+            {
+                "id": str(f.subnet_id),
+                "network": f.network,
+                "name": f.name,
+                "utilization_percent": f.utilization_percent,
+                "growth_percent_per_day": f.slope_percent_per_day,
+                "days_to_full": f.days_to_full,
+                "forecast_full_date": f.forecast_full_date.isoformat(),
+                "sample_count": f.sample_count,
+            }
+        )
+        if len(out) >= args.limit:
+            break
+    return out
+
+
 # ── get_subnet_summary ────────────────────────────────────────────────
 
 
@@ -406,6 +476,7 @@ class SubnetSummaryArgs(BaseModel):
 @register_tool(
     name="get_subnet_summary",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "Detailed summary for one subnet: status counts (allocated, "
@@ -473,6 +544,7 @@ class SubnetReconciliationArgs(BaseModel):
 @register_tool(
     name="find_subnet_reconciliation",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "IP-discovery reconciliation for one subnet (issue #23): which "
@@ -517,6 +589,7 @@ class SubnetUtilizationTrendArgs(BaseModel):
 @register_tool(
     name="get_subnet_utilization_trend",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "Daily IP-utilization history for one subnet (issue #44): a "
@@ -607,6 +680,7 @@ class FindStaleIPsArgs(BaseModel):
 @register_tool(
     name="find_stale_ips",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_address"),
     description=(
         "Address-space hygiene report (issue #45): allocated IPs that "
@@ -674,6 +748,7 @@ class FindIPArgs(BaseModel):
 @register_tool(
     name="find_ip",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_address"),
     description=(
         "Look up a single IP address by its dotted-decimal value "
@@ -879,6 +954,7 @@ class FindIPAddressesArgs(BaseModel):
 @register_tool(
     name="find_ip_addresses",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_address"),
     description=(
         "Search IP addresses ACROSS every subnet by substring (``q``), "
@@ -1256,6 +1332,7 @@ class CountResourcesArgs(BaseModel):
 
 @register_tool(
     name="count_ipam_resources",
+    tenant_aware=True,
     permission=("read", ("ip_space", "ip_block", "subnet", "ip_address")),
     description=(
         "Total counts of IPAM resources — spaces, blocks, subnets, IP "
@@ -1368,6 +1445,92 @@ async def find_address_sets(
     ]
 
 
+class FindSubnetHoldsArgs(BaseModel):
+    expired: bool | None = Field(
+        default=None, description="True: only active holds past their expiry date."
+    )
+    expiring_within_days: int | None = Field(
+        default=None, ge=0, le=3650, description="Only holds expiring within N days."
+    )
+    include_closed: bool = Field(default=False, description="Also list converted / released holds.")
+    limit: int = Field(default=200, ge=1, le=1000)
+
+
+@register_tool(
+    name="find_subnet_holds",
+    permission=("read", "subnet"),
+    description=(
+        "List CIDRs held for a future project (#4492): network, reason, owner, "
+        "expiry and whether the hold has expired. An expired hold still blocks "
+        "allocation until released or converted."
+    ),
+    args_model=FindSubnetHoldsArgs,
+    category="ipam",
+)
+async def find_subnet_holds(
+    db: AsyncSession, user: User, args: FindSubnetHoldsArgs
+) -> list[dict[str, Any]]:
+    from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+    from app.models.subnet_hold import SubnetHold  # noqa: PLC0415
+
+    now = datetime.now(UTC)
+    stmt = select(SubnetHold)
+    if not args.include_closed:
+        stmt = stmt.where(SubnetHold.status == "active")
+    if args.expired:
+        stmt = stmt.where(SubnetHold.expires_at.is_not(None), SubnetHold.expires_at <= now)
+    if args.expiring_within_days is not None:
+        stmt = stmt.where(
+            SubnetHold.expires_at.is_not(None),
+            SubnetHold.expires_at <= now + timedelta(days=args.expiring_within_days),
+        )
+    stmt = stmt.order_by(SubnetHold.network, SubnetHold.id).limit(args.limit)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(h.id),
+            "network": str(h.network),
+            "space_id": str(h.space_id),
+            "reason": h.reason,
+            "status": h.status,
+            "expires_at": h.expires_at.isoformat() if h.expires_at else None,
+            "expired": h.status == "active" and h.expires_at is not None and h.expires_at <= now,
+            "owner_user_id": str(h.owner_user_id) if h.owner_user_id else None,
+            "owner_group_id": str(h.owner_group_id) if h.owner_group_id else None,
+        }
+        for h in rows
+    ]
+
+
+class CountSubnetHoldsArgs(BaseModel):
+    pass
+
+
+@register_tool(
+    name="count_subnet_holds",
+    permission=("read", "subnet"),
+    description="Count of active subnet holds and how many are past their expiry date.",
+    args_model=CountSubnetHoldsArgs,
+    category="ipam",
+)
+async def count_subnet_holds(
+    db: AsyncSession, user: User, args: CountSubnetHoldsArgs
+) -> dict[str, Any]:
+    from datetime import UTC, datetime  # noqa: PLC0415
+
+    from app.models.subnet_hold import SubnetHold  # noqa: PLC0415
+
+    now = datetime.now(UTC)
+    rows = (
+        await db.execute(select(SubnetHold.expires_at).where(SubnetHold.status == "active"))
+    ).all()
+    return {
+        "active": len(rows),
+        "expired": sum(1 for (e,) in rows if e is not None and e <= now),
+    }
+
+
 class CountAddressSetsArgs(BaseModel):
     pass
 
@@ -1430,6 +1593,7 @@ class FindIPHygieneFindingsArgs(BaseModel):
 
 @register_tool(
     name="find_ip_hygiene_findings",
+    tenant_aware=True,
     permission=("read", "ip_address"),
     description=(
         "Fleet-wide IPAM hygiene findings (issue #369), in three buckets: "

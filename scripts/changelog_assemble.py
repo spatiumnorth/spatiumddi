@@ -44,6 +44,10 @@ Usage::
     scripts/changelog_assemble.py --check    # validate fragments only (CI)
     scripts/changelog_assemble.py --pending  # exit 1 if any fragment exists
 
+A bullet may carry an indented ``Screenshot: <route-id>`` (or ``Screenshot:
+none — <why>``) line for the release notes; ``--check`` validates the id and
+the fold turns the line into an HTML comment (``release_screenshots.py``).
+
 Pinned by ``backend/tests/test_changelog_assemble.py``. Stdlib only, so it
 runs on a bare runner and the host.
 """
@@ -54,6 +58,9 @@ import argparse
 import pathlib
 import re
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import release_screenshots as shots  # noqa: E402
 
 # The section headings fragments may use, in the order a missing one is
 # created under ``## Unreleased``. Matches the headings CHANGELOG.md has used
@@ -190,6 +197,7 @@ def parse_fragment(name: str, text: str) -> dict[str, list[str]]:
             lines.pop()
         if not lines:
             errors.append(f"{name}: '### {section}' has no entries")
+    errors += shots.validate(name, out, shots.route_ids())
     if not out and not errors:
         errors.append(f"{name}: no '### <Section>' heading (use one of: {', '.join(SECTIONS)})")
     if errors:
@@ -267,7 +275,9 @@ def assemble(changelog: str, fragments: list[tuple[str, str]]) -> str:
             continue
         block: list[str] = []
         for body in bodies:
-            block += [*body, ""]
+            # A ``  Screenshot: id`` line becomes an HTML comment, which
+            # GitHub does not render (release_screenshots.py, #5623).
+            block += [*(shots.to_comment(line) for line in body), ""]
         start, end = _unreleased_bounds(lines)
         at = _section_top(lines, start, end, section)
         # The block ends with a blank line; drop it when one already follows.

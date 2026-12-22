@@ -224,7 +224,8 @@ function GroupSidebar({
               qc.refetchQueries({ queryKey: ["dhcp-servers"] });
               qc.refetchQueries({ queryKey: ["dhcp-scopes"] });
             }}
-            title="Refresh"
+            title="Reload server groups, servers and scopes from the control plane. Changes nothing."
+            aria-label="Refresh"
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </button>
@@ -640,7 +641,7 @@ function GroupDetailView({
 
       {isKea && (
         <div className="border-b px-6 bg-card">
-          <div className="flex gap-1" {...tabListProps("Server sections")}>
+          <div className="flex gap-1" {...tabListProps("Group sections")}>
             <TabButton
               active={tab === "servers"}
               onClick={() => setTab("servers")}
@@ -1353,7 +1354,7 @@ export function GroupServersList({
                         setPausePrompt(s);
                       }}
                       className="inline-flex items-center gap-1 rounded border border-amber-600/40 bg-amber-500/10 px-1.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-                      title="Pause — enter maintenance mode"
+                      title="Asks for a reason, then stops config pushes to this server and mutes its stale-heartbeat alert. The service keeps running."
                       {...superadminGate}
                     >
                       <Pause className="h-3 w-3" />
@@ -1738,7 +1739,7 @@ export function ServerScopesTab({ groupId }: { groupId: string }) {
                               onClick={() => setDelScope(sc)}
                               className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
                               aria-label={`Delete scope ${sc.name}`}
-                              title="Delete scope"
+                              title="Delete this scope and its pools and reservations after you confirm; a superadmin can restore them from Trash. Its leases are released."
                               {...dhcpGate("delete", "dhcp_scope")}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -3416,7 +3417,10 @@ function ServerDetailView({
           </div>
         )}
         {adoptConflict && (
-          <div className="mt-3 flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+          <div
+            role="alert"
+            className="mt-3 flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
             <span>{adoptConflict}</span>
             <div className="flex flex-shrink-0 gap-1.5">
               <button
@@ -3441,7 +3445,10 @@ function ServerDetailView({
           </div>
         )}
         {syncBanner && (
-          <div className="mt-3 flex items-center justify-between gap-2 rounded border bg-muted/40 px-3 py-1.5 text-xs">
+          <div
+            role="status"
+            className="mt-3 flex items-center justify-between gap-2 rounded border bg-muted/40 px-3 py-1.5 text-xs"
+          >
             <span className="truncate">{syncBanner}</span>
             <button
               type="button"
@@ -3458,7 +3465,7 @@ function ServerDetailView({
       </div>
 
       <div className="border-b px-6 bg-card">
-        <div className="flex gap-1" {...tabListProps("Group sections")}>
+        <div className="flex gap-1" {...tabListProps("Server sections")}>
           {!groupOwnsConfig && (
             <>
               <TabButton
@@ -3572,7 +3579,7 @@ function deleteGroupDescription(
     held.length > 0
       ? ` The group's own configuration is deleted with it, none of it into Trash: ${held.join(", ")}.`
       : "";
-  return `Permanently delete group "${name}"? Scopes of this group already in Trash are deleted with it, with their pools and reservations, and can no longer be restored.${config} Its rogue-DHCP responder and router-advertisement records and allowlists go too. None of this can be restored.`;
+  return `Permanently delete group "${name}"? Scopes of this group already in Trash are deleted with it, with their pools and static assignments, and so are the addresses their reservations kept through the Trash, with their DNS aliases and the DNS records published for them, their OT devices, BACnet/IP devices and multicast memberships (their DICOM AEs are unlinked); they can no longer be restored. A scope cannot be purged while an E911 location binding names one of those addresses: remove the binding first.${config} Its rogue-DHCP responder and router-advertisement records and allowlists go too. None of this can be restored.`;
 }
 
 /** Delete Server Group (#1399). The server refuses a group that still holds
@@ -3953,6 +3960,9 @@ export function DHCPPage() {
         )}
         {selection?.type === "server" && effectiveServer && (
           <ServerDetailView
+            // One view per server: its tab is read once at mount, and a
+            // tab the next server does not draw would leave none current (#5647).
+            key={effectiveServer.id}
             server={effectiveServer}
             group={liveGroup}
             onEdit={() => setEditServer(effectiveServer)}

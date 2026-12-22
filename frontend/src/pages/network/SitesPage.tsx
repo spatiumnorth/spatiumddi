@@ -558,7 +558,7 @@ function SiteTreeRow({
           />
           <button
             type="button"
-            title="Move"
+            title="Choose a new parent for this site, or make it top-level."
             aria-label="Move"
             onClick={() => onMove(site)}
             className="ml-1 rounded p-1 hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
@@ -1124,7 +1124,7 @@ export function SitesPage() {
                     <td className="px-3 py-2 align-top text-right">
                       <button
                         type="button"
-                        title="Move"
+                        title="Choose a new parent for this site, or make it top-level."
                         aria-label="Move"
                         onClick={() => setMoving(s)}
                         className="rounded p-1 hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"

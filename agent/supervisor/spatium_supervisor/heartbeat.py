@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import time
 import uuid
@@ -141,7 +142,8 @@ def _is_control_plane_member() -> bool:
         was installed as a control-plane seed.
       * ``read_cluster_join_state()[0] == "ready"`` — an appliance
         that was promoted into the control plane and whose host
-        runner has reported the join completed.
+        runner has reported the join completed (or has refused its
+        leave since, #5632: such a node is still a member).
     """
     return appliance_state.is_control_plane_member()
 
@@ -155,6 +157,75 @@ def _is_control_plane_member() -> bool:
 _IN_CLUSTER_NODE_LOCAL_URL = (
     "http://spatium-control-spatiumddi-api-local.spatium.svc.cluster.local.:8000"
 )
+
+# #4430 — the same two Services over TLS. The api pod carries a TLS sidecar
+# (``api.tlsListener``) that serves the web-UI certificate on 8443; the
+# supervisor verifies it against the pin ``cp_tls`` already keeps. Plain http
+# above stays only as the upgrade-window fallback and for older supervisors.
+_IN_CLUSTER_NODE_LOCAL_TLS_URL = (
+    "https://spatium-control-spatiumddi-api-local.spatium.svc.cluster.local.:8443"
+)
+_IN_CLUSTER_CONTROL_PLANE_TLS_URL = (
+    "https://spatium-control-spatiumddi-api.spatium.svc.cluster.local.:8443"
+)
+_LOCAL_URLS = (_IN_CLUSTER_NODE_LOCAL_URL, _IN_CLUSTER_NODE_LOCAL_TLS_URL)
+_CLUSTER_TLS_URLS = (_IN_CLUSTER_NODE_LOCAL_TLS_URL, _IN_CLUSTER_CONTROL_PLANE_TLS_URL)
+
+#: Marker (under the state dir's ``tls/``) written by the first heartbeat that
+#: succeeded over the api's TLS listener. It ends the upgrade window for this
+#: node: from then on a failing TLS attempt never falls back to plain http.
+_API_TLS_SEEN = "api-tls-seen"
+#: How long after a TLS attempt found no listener (an api that predates
+#: ``api.tlsListener``) the supervisor stays on plain http before asking again.
+_API_TLS_RETRY_S = 300.0
+
+_api_tls: dict[str, Any] = {"seen": False, "http_until": 0.0}
+
+
+def _api_tls_seen(cfg: SupervisorConfig) -> bool:
+    if _api_tls["seen"]:
+        return True
+    if (Path(getattr(cfg, "state_dir", "/nonexistent")) / "tls" / _API_TLS_SEEN).exists():
+        _api_tls["seen"] = True
+    return bool(_api_tls["seen"])
+
+
+def _api_tls_active(cfg: SupervisorConfig) -> bool:
+    """Whether the in-cluster api is addressed over TLS right now: always once
+    a TLS heartbeat has succeeded, and otherwise unless the last attempt found
+    no listener (the rolling-upgrade window, see ``_API_TLS_RETRY_S``)."""
+    return _api_tls_seen(cfg) or time.monotonic() >= _api_tls["http_until"]
+
+
+def _note_api_tls_ok(cfg: SupervisorConfig) -> None:
+    if _api_tls["seen"]:
+        return
+    _api_tls["seen"] = True
+    try:
+        marker = Path(cfg.state_dir) / "tls" / _API_TLS_SEEN
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1\n", encoding="ascii")
+    except OSError as exc:
+        log.warning("supervisor.control_plane.api_tls_marker_unwritten", error=str(exc))
+    log.info("supervisor.control_plane.api_tls_active")
+
+
+def _note_api_tls_missing(cfg: SupervisorConfig) -> bool:
+    """A TLS attempt to the in-cluster api could not connect. Inside the upgrade
+    window (no TLS heartbeat has ever succeeded here) the api is taken to predate
+    the listener: stay on plain http for ``_API_TLS_RETRY_S``. Returns whether
+    that applied; after the window it never does."""
+    if _api_tls_seen(cfg):
+        return False
+    _api_tls["http_until"] = time.monotonic() + _API_TLS_RETRY_S
+    log.warning(
+        "supervisor.control_plane.api_tls_unavailable",
+        detail=(
+            "no TLS listener on the api yet (an api from before api.tlsListener, "
+            "i.e. mid rolling upgrade): using plain http node-locally for now"
+        ),
+    )
+    return True
 
 # Connection failures to the node-local Service before the supervisor stops
 # using it, and how long it then waits before trying it again. One is enough:
@@ -174,7 +245,7 @@ def note_local_api_result(url: str, ok: bool) -> None:
     ``ok`` is True for any HTTP answer (even a 5xx: the pod is there) and
     False for a connection-level failure. Calls to any other URL are ignored.
     """
-    if not url.startswith(_IN_CLUSTER_NODE_LOCAL_URL):
+    if not url.startswith(_LOCAL_URLS):
         return
     if ok:
         if _local_api["failures"] >= _LOCAL_API_FAIL_THRESHOLD:
@@ -218,7 +289,8 @@ def _effective_control_plane_url(cfg: SupervisorConfig) -> str:
     """Resolve the heartbeat target.
 
     Cluster members talk to the api pod on their own node through the
-    node-local Service (#3645), so the plain-http hop never leaves the node.
+    node-local Service (#3645), over TLS against the pinned certificate (#4430;
+    plain http only inside the rolling-upgrade window, see ``_api_tls_active``).
     While that node has no ready api pod, they use the configured
     ``CONTROL_PLANE_URL``, which goes over https against the pinned
     certificate (``cp_tls``), never plain http across the node LAN. A
@@ -230,9 +302,12 @@ def _effective_control_plane_url(cfg: SupervisorConfig) -> str:
     """
     if not _is_control_plane_member():
         return cfg.control_plane_url
+    tls = _api_tls_active(cfg)
     if _local_api_usable():
-        return _IN_CLUSTER_NODE_LOCAL_URL
-    fallback = cfg.control_plane_url or _IN_CLUSTER_CONTROL_PLANE_URL
+        return _IN_CLUSTER_NODE_LOCAL_TLS_URL if tls else _IN_CLUSTER_NODE_LOCAL_URL
+    fallback = cfg.control_plane_url or (
+        _IN_CLUSTER_CONTROL_PLANE_TLS_URL if tls else _IN_CLUSTER_CONTROL_PLANE_URL
+    )
     if not _local_api["fallback_logged"]:
         _local_api["fallback_logged"] = True
         log.warning("supervisor.control_plane.node_local_unavailable", fallback=fallback)
@@ -364,6 +439,10 @@ def _capabilities_payload() -> dict[str, Any]:
         # Registrations are signed with the supervisor's own key; once a row
         # has reported this, an unsigned registration of it is refused.
         "register_proof": True,
+        # #5368 — this appliance ships the spatiumddi-k3s-cert-rotate host
+        # runner and fires it on ``rotate_k3s_certs``; the control plane hands
+        # a renewal grant only to a node that says so.
+        "k3s_cert_rotate": appliance_state.detect_deployment_kind() == "appliance",
     }
     # Every baked appliance has every service image preloaded; the
     # control plane's role-checkbox UI uses these flags to gate
@@ -724,6 +803,139 @@ class _DemoteShrink:
 _demote_shrink = _DemoteShrink()
 
 
+class _LeaveSyncGate:
+    """#1261 — a demoted member does not start leaving until the synchronous
+    Postgres block no longer names it.
+
+    The leave (``maybe_fire_cluster_leave``) stops this node's k3s, and
+    CloudNativePG then moves the primary off it within seconds. If the block
+    still reads ``ANY n (leavers…)`` when that happens, the new primary names
+    standbys that no longer stream and every commit — sign-in, the seed's own
+    heartbeat — waits on them until the seed's next heartbeat lowers the block,
+    which the API cannot answer during the switchover. So the leaving member
+    lowers it itself, through its own apiserver (the seed does the same patch;
+    it is a merge patch, so both landing is a no-op), and only then fires the
+    leave. Bounded: after ``MAX_HOLD_S`` the leave goes ahead regardless, so a
+    webhook that refuses the patch cannot wedge a demote. A no-op when the
+    setting is off, when the heartbeat names no shrink, or when the block
+    already fits the target. Module state, like :class:`_DemoteShrink`: a
+    restart forgets the clock, which only lengthens the bound."""
+
+    MAX_HOLD_S = 90.0
+
+    def __init__(self) -> None:
+        self.since: float | None = None
+
+    def clear(self) -> None:
+        self.since = None
+
+    def hold(self, body_out: dict[str, Any], log: Any, now: float | None = None) -> bool:
+        """True when the leave must wait this tick."""
+        from . import k8s_api  # noqa: PLC0415
+
+        sync = body_out.get("desired_postgres_synchronous")
+        cp_size = body_out.get("control_plane_size")
+        target = body_out.get("control_plane_size_target")
+        if (
+            not (isinstance(sync, dict) and sync.get("enabled"))
+            or not isinstance(cp_size, int)
+            or not isinstance(target, int)
+            or not 1 <= target < cp_size
+        ):
+            return False
+        now = time.monotonic() if now is None else now
+        if self.since is None:
+            self.since = now
+        _changed, err = k8s_api.lower_cnpg_synchronous_with_retry(target)
+        if not err:
+            return False
+        if now - self.since >= self.MAX_HOLD_S:
+            log.warning(
+                "supervisor.heartbeat.cnpg_synchronous_leave_unheld",
+                error=err,
+                target=target,
+                waited_s=round(now - self.since),
+            )
+            return False
+        log.warning(
+            "supervisor.heartbeat.cnpg_synchronous_leave_held",
+            error=err,
+            target=target,
+        )
+        return True
+
+
+_leave_sync_gate = _LeaveSyncGate()
+
+
+class _LeavePrimaryGate:
+    """#5582: a demoted member does not start leaving until the Postgres primary
+    runs on a node that stays (``k8s_api.cnpg_primary_must_move``).
+
+    A demote cordons its nodes, and CloudNativePG's operator then moves the
+    primary off them: a switchover of seconds. The demote also wakes the leaving
+    members (#4539), and a leave stops its node's k3s within a second, which broke
+    the switchover off half way. Seen on a demote to one node: the operator ran on
+    a leaving node and went with it, so the old primary had stopped, nothing
+    promoted another, and nobody could sign in for 110 s; and the operator ran on
+    the node that stays, but spent a minute asking the instances that had gone
+    before it labelled the new primary for the ``-rw`` Service (85 s). Every
+    leaving member waits for that reason, not only the one with the primary.
+
+    It looks once a second, for up to ``TICK_WAIT_S`` within one tick (the next
+    heartbeat may be held for its whole interval), and goes on with the next.
+    Bounded: ``MAX_HOLD_S`` after this leave was first held, by the synchronous
+    gate or by this one, it goes ahead regardless, so a primary that cannot move
+    and an apiserver that does not answer cannot wedge a demote. Nothing is
+    written (#1005). Module state, like the gate above."""
+
+    MAX_HOLD_S = 90.0
+    TICK_WAIT_S = 20.0
+    POLL_S = 1.0
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._clock, self._sleep = clock, sleep
+        self.clear()
+
+    def clear(self) -> None:
+        self.since: float | None = None
+        self.given_up = False
+
+    def hold(self, log: Any, since: float | None = None) -> bool:
+        """True when the leave must wait this tick. ``since`` is when the
+        synchronous gate first saw this leave, if it did."""
+        from . import k8s_api  # noqa: PLC0415
+
+        if self.given_up:
+            return False
+        node_name = os.environ.get("NODE_NAME") or os.environ.get("APPLIANCE_HOSTNAME") or ""
+        tick_ends = self._clock() + self.TICK_WAIT_S
+        while reason := k8s_api.cnpg_primary_must_move(node_name):
+            now = self._clock()
+            if self.since is None:
+                self.since = now if since is None else since
+                log.info("supervisor.heartbeat.primary_leave_held", reason=reason)
+            if now - self.since >= self.MAX_HOLD_S:
+                self.given_up = True
+                log.warning(
+                    "supervisor.heartbeat.primary_leave_unheld",
+                    reason=reason,
+                    waited_s=round(now - self.since),
+                )
+                return False
+            if now >= tick_ends:
+                return True
+            self._sleep(self.POLL_S)
+        return False
+
+
+_leave_primary_gate = _LeavePrimaryGate()
+
+
 def _release_size(cp_size: int, hold: str, cnpg_instances: int) -> int:
     """#1313 — the control-plane size the spatium-control release renders.
 
@@ -754,6 +966,38 @@ def _carry_stranded(previous: set[str], evicted_now: list[str], outcome) -> set[
     if outcome.error is not None:
         return set(previous) | {str(n) for n in evicted_now}
     return set(outcome.pending_nodes)
+
+
+_KEY_HISTORY_PRUNE_INTERVAL_S = 600.0
+_last_key_history_prune_at: float | None = None
+
+
+def _prune_literal_agent_key_history(log: structlog.stdlib.BoundLogger) -> None:
+    """Drop rollout history (old ReplicaSets, ControllerRevisions) that still
+    holds an agent key as a literal env value, after the upgrade that moved
+    the keys into Secrets. At most every ten minutes, so a rollout that
+    finishes after the upgrade is still caught; quiet when nothing is left.
+    Logs kind, name and env names, never a value."""
+    global _last_key_history_prune_at
+    now = time.monotonic()
+    if (
+        _last_key_history_prune_at is not None
+        and now - _last_key_history_prune_at < _KEY_HISTORY_PRUNE_INTERVAL_S
+    ):
+        return
+    _last_key_history_prune_at = now
+    from . import k8s_api  # noqa: PLC0415
+
+    deleted, err = k8s_api.prune_literal_agent_key_history()
+    for kind, name, envs in deleted:
+        log.info(
+            "supervisor.heartbeat.agent_key_history_pruned",
+            kind=kind,
+            name=name,
+            env=envs,
+        )
+    if err:
+        log.warning("supervisor.heartbeat.agent_key_history_prune_failed", error=err)
 
 
 def _reclaim_stranded_redis(evicted_now: list[str], log: structlog.stdlib.BoundLogger) -> None:
@@ -850,6 +1094,7 @@ def _maybe_apply_firewall(
     vip_configured: bool = False,
     web_ui_allowed_cidrs: list[Any] | None = None,
     ssh_scope_cidrs: list[Any] | None = None,
+    keep_refusal: bool = False,
 ) -> None:
     """Render the firewall drop-in + write a trigger file the host
     runner picks up.
@@ -875,6 +1120,11 @@ def _maybe_apply_firewall(
     matches the last-applied hash. Operator's manual nft edits
     out-of-band → hash mismatches on next render → trigger fires →
     canonical state restored.
+
+    ``keep_refusal`` (#5481): the caller is rendering in-pod BECAUSE the
+    server's body was refused. The in-pod body being safe says nothing about
+    the server's, so the control-plane refusal marker must outlive this call;
+    only the server body being accepted clears it.
     """
     if appliance_state.detect_deployment_kind() != "appliance":
         return
@@ -918,11 +1168,12 @@ def _maybe_apply_firewall(
 
     # ── #593 — never render a body that firewalls this node out of raft ──
     #
-    # Membership is probed ONLY when the body lacks a peer rule. A healthy
-    # control-plane node's body always has one, so it never touches the kube
-    # API here; a node whose body has none pays exactly one 2s-bounded GET per
+    # Membership is probed ONLY when the body does not open 2380, 6443 and
+    # 10250 to the peers the control plane shipped (#5481). A healthy
+    # control-plane node's body always does, so it never touches the kube API
+    # here; a node whose body does not pays exactly one 2s-bounded GET per
     # heartbeat, which is the price of never trusting a stale "not a member".
-    if not firewall_peer_audit.body_opens_etcd_peers(body):
+    if not firewall_peer_audit.body_is_structurally_safe(body, cluster_peer_cidrs):
         is_etcd_member = firewall_peer_audit.local_node_is_etcd_member()
 
         # The live peer set, read once and shared by both defences below.
@@ -967,8 +1218,8 @@ def _maybe_apply_firewall(
             body, is_etcd_member=is_etcd_member, live_peers=live_peers
         ):
             reason = (
-                "rendered drop-in has no etcd peer rule but this node is a live "
-                "etcd member; keeping the last-good ruleset"
+                "rendered drop-in does not open 2380, 6443 and 10250 to every live "
+                "peer but this node is a live etcd member; keeping the last-good ruleset"
             )
             log.error(
                 "supervisor.firewall.refused_self_partition",
@@ -990,7 +1241,18 @@ def _maybe_apply_firewall(
         applied_hash = ""
 
     if applied_hash == body_hash:
-        appliance_state.clear_firewall_refusal()
+        if not keep_refusal:
+            appliance_state.clear_firewall_refusal()
+        # #5533 — already applied, but the runner's last verdict may be a stale
+        # error from a since-removed bad line; re-fire once to clear it.
+        if appliance_state.refire_firewall_if_status_stale(
+            _NFT_TRIGGER_PATH, body_hash, body
+        ):
+            log.info(
+                "supervisor.firewall.trigger_refired_stale_status",
+                profile=profile.name,
+                body_hash=body_hash[:12],
+            )
         return
 
     try:
@@ -1004,8 +1266,10 @@ def _maybe_apply_firewall(
         tmp.replace(_NFT_TRIGGER_PATH)
         # #593 — a body we were willing to write is, by construction, one that
         # doesn't partition us. Drop any refusal marker so a healed node stops
-        # reporting a divergence it no longer has.
-        appliance_state.clear_firewall_refusal()
+        # reporting a divergence it no longer has, unless the server's body is
+        # what was refused (#5481): that marker clears when the server body does.
+        if not keep_refusal:
+            appliance_state.clear_firewall_refusal()
         log.info(
             "supervisor.firewall.trigger_written",
             profile=profile.name,
@@ -1035,7 +1299,9 @@ def _dispatch_firewall(
     tested as the single decision they are: a refused server body must still
     leave the node converging on the in-pod render.
     """
-    use_bundle = _server_firewall_body_is_usable(fw_settings, log)
+    use_bundle = _server_firewall_body_is_usable(
+        fw_settings, log, cluster_peer_cidrs=cluster_peer_cidrs
+    )
 
     if use_bundle:
         if appliance_state.maybe_fire_firewall_reload(fw_settings):
@@ -1043,6 +1309,11 @@ def _dispatch_firewall(
                 "supervisor.heartbeat.firewall_trigger_fired", source="control-plane"
             )
     else:
+        # #5481 — a server body that was refused (as opposed to none offered)
+        # must stay recorded while the in-pod fallback applies, or the Fleet
+        # banner never sees it. ``_server_firewall_body_is_usable`` has already
+        # cleared or recorded the marker for this tick.
+        server_refused = isinstance(fw_settings, dict) and bool(fw_settings.get("config_hash"))
         # #5 fallback — control plane too old to render, firewall_enabled
         # still off, or its body refused by the #593 guard; render in-pod from
         # the same derived inputs. The in-pod render carries NO fleet-policy
@@ -1072,11 +1343,15 @@ def _dispatch_firewall(
             vip_configured=vip_configured,
             web_ui_allowed_cidrs=web_ui_allowed_cidrs,
             ssh_scope_cidrs=ssh_scope_cidrs,
+            keep_refusal=server_refused,
         )
 
 
 def _server_firewall_body_is_usable(
-    fw_settings: object, log: structlog.stdlib.BoundLogger
+    fw_settings: object,
+    log: structlog.stdlib.BoundLogger,
+    *,
+    cluster_peer_cidrs: list[Any] | None = None,
 ) -> bool:
     """#285 Phase 2a bundle-first dispatch, with the #593 guard (#5).
 
@@ -1092,8 +1367,11 @@ def _server_firewall_body_is_usable(
     to fall back on. The in-pod path can re-derive the peer set from live
     membership and produce a body that keeps this node in raft.
 
-    The structural test runs first, so a body that already opens 2380 — every
-    healthy control-plane node — costs no apiserver read.
+    The structural test runs first, so a body that opens 2380, 6443 and 10250
+    to every peer the control plane shipped — every healthy control-plane
+    node — costs no apiserver read. #5481: a body that opens the ports but not
+    to those peers (builtin rule 10 disabled, a ``firewall_extra`` line for one
+    address) is no longer waved through; it is judged against the live peers.
 
     #2774 — the decision is the SAME predicate the in-pod path uses
     (``would_self_partition`` over the live peer set), so the two paths cannot
@@ -1108,7 +1386,7 @@ def _server_firewall_body_is_usable(
         return False
 
     conf = str(fw_settings.get("firewall_conf") or "")
-    if firewall_peer_audit.body_opens_etcd_peers(conf):
+    if firewall_peer_audit.body_is_structurally_safe(conf, cluster_peer_cidrs):
         # A body we are willing to pipe is, by construction, one that keeps
         # this node in raft — drop any earlier refusal marker, or a node that
         # healed keeps reporting a divergence it no longer has. The in-pod
@@ -1129,8 +1407,8 @@ def _server_firewall_body_is_usable(
         return True
 
     reason = (
-        "server-rendered drop-in has no etcd peer rule but this node is a live "
-        "etcd member; re-deriving peers locally"
+        "server-rendered drop-in does not open 2380, 6443 and 10250 to every live "
+        "peer but this node is a live etcd member; re-deriving peers locally"
     )
     log.error(
         "supervisor.firewall.refused_self_partition",
@@ -1576,22 +1854,47 @@ def heartbeat_once(
     resp = None
     # #4428 — when this request leaves; a netif confirm must postdate the apply.
     request_sent_at = time.time()
-    # Two attempts at most: the node-local Service, then (when that had no
-    # answer) the fallback target, in the same call so a node whose api pod is
-    # away loses one connect timeout, not a whole heartbeat interval.
+    # Three attempts at most: the node-local Service over TLS, then (on a node
+    # whose api predates the TLS listener, #4430) the same Service over http,
+    # then (when that had no answer) the fallback target, in the same call so a
+    # node whose api pod is away loses one connect timeout, not a whole
+    # heartbeat interval.
     send = client
     retry_client: httpx.Client | None = None
-    for _attempt in range(2):
+    for _attempt in range(3):
         timeout = httpx.Timeout(read_timeout)
-        if url.startswith(_IN_CLUSTER_NODE_LOCAL_URL):
+        if url.startswith(_LOCAL_URLS):
             timeout = httpx.Timeout(read_timeout, connect=_LOCAL_API_CONNECT_TIMEOUT_S)
         try:
             resp = send.post(url, content=body_bytes, headers=headers, timeout=timeout)
         except httpx.HTTPError as exc:
+            # #4430 — a TLS attempt that could not CONNECT, before any TLS
+            # heartbeat has ever worked here, is an api without the listener
+            # (mid rolling upgrade), not a node without an api pod: retry the
+            # same Service over http and do not count it against the Service.
+            # A verification failure is never that (handled just below).
+            if (
+                url.startswith(_CLUSTER_TLS_URLS)
+                and not cp_tls.is_verification_failure(exc)
+                and not isinstance(exc, httpx.ReadTimeout)
+                and _note_api_tls_missing(cfg)
+            ):
+                log.warning("supervisor.heartbeat.failed", error=str(exc))
+                url = _effective_control_plane_url(cfg).rstrip("/") + url_path
+                if retry_client is not None:
+                    retry_client.close()
+                retry_client = _fallback_client(cfg, url)
+                if retry_client is None:
+                    return None
+                send = retry_client
+                continue
             # A read timeout means an api pod took the request; anything else
             # (refused, connect timeout, no endpoint, DNS) means the node-local
             # Service has none.
-            note_local_api_result(url, isinstance(exc, httpx.ReadTimeout))
+            # (A certificate failure did reach one, #4430: not "down".)
+            note_local_api_result(
+                url, isinstance(exc, httpx.ReadTimeout) or cp_tls.is_verification_failure(exc)
+            )
             # Transient network / DNS / timeout — don't count toward
             # revocation strikes. The control plane is unreachable, not
             # rejecting us; once it comes back the 200 path resumes.
@@ -1600,7 +1903,7 @@ def heartbeat_once(
             # pinned one. Re-pin if its CA vouches for the new one (a rotation),
             # refuse if not (an interception). The next heartbeat uses the result.
             if cp_tls.is_verification_failure(exc):
-                cp_tls.try_repin(cfg.state_dir, _effective_control_plane_url(cfg))
+                cp_tls.try_repin(cfg.state_dir, url)
                 if retry_client is not None:
                     retry_client.close()
                 return None
@@ -1621,6 +1924,8 @@ def heartbeat_once(
             send = retry_client
             continue
         note_local_api_result(url, True)
+        if url.startswith(_CLUSTER_TLS_URLS):
+            _note_api_tls_ok(cfg)
         break
     if retry_client is not None:
         retry_client.close()
@@ -1875,6 +2180,13 @@ def heartbeat_once(
         if appliance_state.maybe_fire_reboot(True):
             log.info("supervisor.heartbeat.reboot_trigger_fired")
 
+    # #5368 — the control plane's go to renew k3s's certificates (one node at
+    # a time, decided there). Fires once per grant id.
+    rotate_grant = body_out.get("k3s_cert_rotate_grant")
+    if body_out.get("rotate_k3s_certs") and isinstance(rotate_grant, int):
+        if appliance_state.maybe_fire_k3s_cert_rotate(rotate_grant):
+            log.info("supervisor.heartbeat.k3s_cert_rotate_fired", grant=rotate_grant)
+
     # Issue #165 — operator-set timezone. Empty / missing → no
     # override (host stays on install-time default). Non-empty +
     # different from the host runner's last-applied → trigger
@@ -1919,6 +2231,9 @@ def heartbeat_once(
     # Issue #157 — SSH authorized_keys + sshd config-reload trigger.
     if appliance_state.maybe_fire_ssh_reload(body_out.get("ssh_settings")):
         log.info("supervisor.heartbeat.ssh_trigger_fired")
+    # #5486 — the install-time keys we just reported are now in the bundle.
+    if appliance_state.ack_ssh_install_keys(body_out.get("ssh_settings")):
+        log.info("supervisor.heartbeat.ssh_install_keys_imported")
     # Issue #158 — systemd-resolved config-reload trigger.
     if appliance_state.maybe_fire_resolver_reload(body_out.get("resolver_settings")):
         log.info("supervisor.heartbeat.resolver_trigger_fired")
@@ -1958,9 +2273,20 @@ def heartbeat_once(
                 server_url=body_out.get("desired_k3s_server_url"),
             )
     elif desired_cluster_role == "none":
-        if appliance_state.maybe_fire_cluster_leave(desired_cluster_role):
+        # #1261 — lower the synchronous block before this node's k3s goes
+        # (CNPG moves the primary off it then), not after. Only while the
+        # leave has not started: once k3s is down there is no apiserver here.
+        # #5582: then wait until the primary runs on a node that stays.
+        if appliance_state.cluster_leave_pending() and (
+            _leave_sync_gate.hold(body_out, log)
+            or _leave_primary_gate.hold(log, since=_leave_sync_gate.since)
+        ):
+            pass
+        elif appliance_state.maybe_fire_cluster_leave(desired_cluster_role):
             log.info("supervisor.heartbeat.cluster_leave_trigger_fired")
     else:
+        _leave_sync_gate.clear()
+        _leave_primary_gate.clear()
         # #590 — no desired cluster role: the control plane settled this
         # episode (or gave up on it after a reported ``failed``). Two
         # cleanups, both of which make the NEXT promote work:
@@ -2057,6 +2383,31 @@ def heartbeat_once(
         # never report ready again.
         hold = _replace_hold.reason(_replace_names(body_out), cp_size)
         shrink = _demote_shrink.allow(body_out.get("demote_evict_node_names") or [], cp_size)
+        # #1261 — an accepted demote names its target (``cp_target``) while the
+        # leavers still count in ``cp_size``. Lower the synchronous block for
+        # it NOW, as its own patch ahead of everything else: once the leavers'
+        # standbys stop streaming, CNPG still counts them ready and every
+        # commit waits on them until the scale-down below lands. Skipped
+        # under a dead-node Replace hold (the replacement restores the count).
+        # It goes to this node's own apiserver and is retried here on a
+        # transient error (the leavers are tearing their k3s down just then),
+        # on the housekeeping worker, so the wait holds up nothing else.
+        cp_target = body_out.get("control_plane_size_target")
+        cp_target = cp_target if isinstance(cp_target, int) and 1 <= cp_target <= cp_size else None
+        if cp_target is not None and cp_target < cp_size and not hold:
+            sync_changed, sync_err = k8s_api.lower_cnpg_synchronous_with_retry(cp_target)
+            if sync_changed:
+                log.info(
+                    "supervisor.heartbeat.cnpg_synchronous_lowered",
+                    target=cp_target,
+                    committed=cp_size,
+                )
+            elif sync_err:
+                log.warning(
+                    "supervisor.heartbeat.cnpg_synchronous_lower_failed",
+                    error=sync_err,
+                    target=cp_target,
+                )
         pg_scale = k8s_api.patch_cnpg_instances(
             cp_size, scale_down=not hold, hold_reason=hold, shrink_past_unready=shrink
         )
@@ -2120,6 +2471,8 @@ def heartbeat_once(
                 mem_total_mib=k8s_api.sizing_memory_mib(cfg.state_dir),
                 cpu_count=k8s_api.node_cpu_count(),
                 cnpg_instances=cnpg_instances,
+                postgres_synchronous=body_out.get("desired_postgres_synchronous") or {},
+                cp_target=None if hold else cp_target,
             )
             if cp_changed:
                 log.info(
@@ -2142,6 +2495,7 @@ def heartbeat_once(
             bgp_enabled=ml_bgp_enabled,
             bgp_peers=list(ml_bgp_peers),
             bgp_advertisements=list(ml_bgp_advertisements),
+            hold_frrk8s_external=bool(body_out.get("metallb_hold_frrk8s_external")),
         )
         if bs_changed:
             log.info(
@@ -2327,6 +2681,8 @@ def heartbeat_once(
         # for the re-clone a person would do by hand (one instance at a time,
         # never the primary).
         _reclone_stuck_postgres(log)
+
+        _prune_literal_agent_key_history(log)
 
         # #590 — cluster DNS must survive a node loss. k3s's bundled
         # CoreDNS is a single replica that deterministically sits on the

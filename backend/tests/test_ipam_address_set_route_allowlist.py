@@ -43,6 +43,8 @@ _PER_ROW_CHECKS = ("_user_can_write_ip", "user_can_write_ip")
 _PER_ROW_HELPERS = {
     "_require_ip_writable": ipam_router._require_ip_writable,
     "_address_import_write_gate": ipam_io_router._address_import_write_gate,
+    # The bulk delete's body lives here since #717 (the route gates it, then calls it).
+    "_bulk_delete_addresses_impl": ipam_router._bulk_delete_addresses_impl,
 }
 
 
@@ -283,14 +285,15 @@ async def test_delegate_aliases_only_on_addresses_inside_its_set(
         headers=_h(token),
         json={"name": "web-out", "record_type": "CNAME"},
     )
-    assert r.status_code == 403, r.text
+    # A row the delegate can neither read nor write answers as an unknown id.
+    assert r.status_code == 404, r.text
     # In another subnet entirely: refused.
     r = await client.post(
         f"/api/v1/ipam/addresses/{w['foreign'].id}/aliases",
         headers=_h(token),
         json={"name": "web-far", "record_type": "CNAME"},
     )
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text
     names = (
         (await db_session.execute(select(DNSRecord.name).where(DNSRecord.zone_id == w["zone"].id)))
         .scalars()
@@ -310,7 +313,7 @@ async def test_delegate_aliases_only_on_addresses_inside_its_set(
     r = await client.delete(
         f"/api/v1/ipam/addresses/{w['outside'].id}/aliases/{keep_id}", headers=_h(token)
     )
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text
     rec = (
         await db_session.execute(
             select(DNSRecord)
@@ -439,7 +442,7 @@ async def test_delegate_still_edits_addresses_inside_its_set(
         headers=_h(token),
         json={"description": "not mine"},
     )
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text
     r = await client.post(
         f"/api/v1/ipam/subnets/{w['subnet'].id}/addresses",
         headers=_h(token),
@@ -473,7 +476,7 @@ async def test_a_disabled_address_sets_module_widens_nothing_3762(
         headers=_h(token),
         json={"description": "mine"},
     )
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text
     r = await client.post(
         f"/api/v1/ipam/subnets/{w['subnet'].id}/addresses",
         headers=_h(token),
@@ -481,7 +484,7 @@ async def test_a_disabled_address_sets_module_widens_nothing_3762(
     )
     assert r.status_code == 403, r.text
     r = await client.delete(f"/api/v1/ipam/addresses/{w['inside'].id}", headers=_h(token))
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text
 
     # Back on: the same grant works again.
     await feature_modules.set_module_enabled(db_session, "ipam.address_sets", True, user_id=None)
@@ -500,7 +503,15 @@ async def test_bulk_edit_says_why_a_delegate_row_was_skipped_3905(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     w = await _world(db_session)
-    token = await _delegate(db_session, w)
+    # Can read the subnet, so the row outside the set is skipped with a reason
+    # (a row it could not read at all is reported as not found instead).
+    token = await _user(
+        db_session,
+        [
+            {"action": "admin", "resource_type": "address_set", "resource_id": str(w["set"].id)},
+            {"action": "read", "resource_type": "subnet", "resource_id": str(w["subnet"].id)},
+        ],
+    )
     r = await client.post(
         "/api/v1/ipam/addresses/bulk-edit",
         headers=_h(token),

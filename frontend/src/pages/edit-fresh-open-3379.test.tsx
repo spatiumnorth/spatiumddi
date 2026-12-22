@@ -491,7 +491,7 @@ describe("Edit DHCP phone profile (#3379)", () => {
     fireEvent.click(one);
     save();
     await waitFor(() => expect(setScopes).toHaveBeenCalled());
-    expect(setScopes).toHaveBeenCalledWith("pp-1", ["sc-2"]);
+    expect(setScopes).toHaveBeenCalledWith("pp-1", ["sc-2"], ["sc-1", "sc-2"]);
     expect(update).not.toHaveBeenCalled();
   });
 

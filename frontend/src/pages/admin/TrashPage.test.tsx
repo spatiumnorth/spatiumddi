@@ -684,6 +684,17 @@ describe("Delete permanently names what goes with the row (#2602)", () => {
     expect(t).not.toMatch(/other row/);
   });
 
+  it("names the addresses a scope's reservations kept, and the E911 refusal (#5653)", async () => {
+    const t = await openDelete("dhcp_scope", 3);
+    expect(t).toMatch(/Its pools and static assignments/);
+    expect(t).toMatch(/addresses its reservations kept through the Trash/);
+    expect(t).toMatch(/DNS aliases/);
+    expect(t).toMatch(
+      /OT devices, BACnet\/IP devices and multicast memberships/,
+    );
+    expect(t).toMatch(/E911 location binding names one/);
+  });
+
   it("names a zone's records and pools", async () => {
     const t = await openDelete("dns_zone", 3);
     expect(t).toMatch(/All of its DNS records, its DNS pools/);
@@ -700,7 +711,9 @@ describe("Delete permanently names what goes with the row (#2602)", () => {
 
   it("names a space's plans, VLAN mappings and AV ranges, a block's not (#3894)", async () => {
     const space = await openDelete("ip_space", 1);
-    expect(space).toMatch(/subnet plans, VLAN mappings and AV reserved ranges/);
+    expect(space).toMatch(
+      /subnet plans, VLAN mappings, AV reserved ranges and subnet holds/,
+    );
     cleanup();
     const block = await openDelete("ip_block", 1);
     expect(block).not.toMatch(/subnet plans/);

@@ -36,6 +36,7 @@ from app.services.ai.operations import (
     CreateDNSZoneArgs,
     CreateIPAddressArgs,
     CreateMulticastGroupArgs,
+    CreateSubnetHoldArgs,
     ReprovisionLeaseArgs,
     RunNmapScanArgs,
     WakeHostArgs,
@@ -340,6 +341,30 @@ async def propose_create_address_set(
     return await _propose_via(db=db, user=user, operation_name="create_address_set", args=args)
 
 
+# ── propose_subnet_hold (issue #4492) ─────────────────────────────────
+
+
+@register_tool(
+    name="propose_subnet_hold",
+    permission=("write", "subnet"),
+    description=(
+        "Prepare a proposal to hold a CIDR for a future project (reason + "
+        "optional expiry). Operator must click Approve in the chat drawer. "
+        "Creates no subnet, placeholder addresses, reverse zone or DHCP; "
+        "subnet creation refuses the space until the hold is released. "
+        "Returns a kind='proposal' card; never call twice for the same change."
+    ),
+    args_model=CreateSubnetHoldArgs,
+    writes=False,
+    category="ipam",
+    default_enabled=True,
+)
+async def propose_subnet_hold(
+    db: AsyncSession, user: User, args: CreateSubnetHoldArgs
+) -> dict[str, Any]:
+    return await _propose_via(db=db, user=user, operation_name="create_subnet_hold", args=args)
+
+
 # ── propose_create_dns_record ─────────────────────────────────────────
 
 
@@ -592,6 +617,7 @@ async def propose_archive_session(
 # surface.
 
 from app.services.ai.operations_writes import (  # noqa: E402
+    CloneConformityPolicyArgs,
     CommitDHCPImportArgs,
     CommitDNSImportArgs,
     CommitNetboxImportArgs,
@@ -660,6 +686,27 @@ async def propose_update_conformity_policy(
     return await _propose_via(
         db=db, user=user, operation_name="update_conformity_policy", args=args
     )
+
+
+@register_tool(
+    name="propose_clone_conformity_policy",
+    permission=("admin", "conformity"),
+    description=(
+        "Prepare a copy of a conformity policy (typically a built-in one) "
+        "as an editable, disabled custom policy. Pass policy_id and an "
+        "optional name; then use propose_update_conformity_policy to change "
+        "the copy. Operator clicks Approve."
+    ),
+    args_model=CloneConformityPolicyArgs,
+    writes=False,
+    category="compliance",
+    default_enabled=False,
+    module="compliance.conformity",
+)
+async def propose_clone_conformity_policy(
+    db: AsyncSession, user: User, args: CloneConformityPolicyArgs
+) -> dict[str, Any]:
+    return await _propose_via(db=db, user=user, operation_name="clone_conformity_policy", args=args)
 
 
 @register_tool(

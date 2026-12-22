@@ -37,9 +37,11 @@ Only ``failed`` should page someone about their backups.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import secrets as secrets_mod
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -244,7 +246,10 @@ def _scratch_db_name(live_dbname: str) -> str:
     place where a bug would replay a backup over production, so it
     is asserted explicitly rather than reasoned about.
     """
-    name = f"{SCRATCH_DB_PREFIX}{secrets_mod.token_hex(6)}"
+    # The creation time rides in the name: pg_database has no creation
+    # timestamp, and the reaper needs one to leave a just-created database
+    # alone until its keeper connection is up (#5583).
+    name = f"{SCRATCH_DB_PREFIX}{int(time.time())}_{secrets_mod.token_hex(6)}"
     if name == live_dbname:
         raise DrillError("generated scratch database name collided with the live database")
     return name
@@ -374,8 +379,8 @@ async def _create_scratch_db(name: str, *, live_db_url: str) -> None:
     )
 
 
-async def _drop_scratch_db(name: str, *, live_db_url: str) -> None:
-    """Drop the scratch database, best-effort.
+async def _drop_scratch_db(name: str, *, live_db_url: str) -> bool:
+    """Drop the scratch database, best-effort. Returns whether it was dropped.
 
     Runs in a ``finally`` — a failure to clean up must not mask the
     drill's actual verdict, so this logs and returns rather than
@@ -385,7 +390,7 @@ async def _drop_scratch_db(name: str, *, live_db_url: str) -> None:
     """
     if not name.startswith(SCRATCH_DB_PREFIX):
         logger.error("restore_drill_refusing_drop", dbname=name)
-        return
+        return False
     try:
         await _run_maintenance_sql(
             f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)',
@@ -396,6 +401,81 @@ async def _drop_scratch_db(name: str, *, live_db_url: str) -> None:
         # Leaves a stray database behind. Surfaced loudly because it
         # needs manual cleanup, but never fatal to the drill result.
         logger.error("restore_drill_scratch_drop_failed", dbname=name, error=str(exc))
+        return False
+    return True
+
+
+# A scratch database younger than this is never reaped. It covers the gap
+# between CREATE DATABASE and the keeper connection (#5583), during which
+# the database exists with no backend. A crashed drill's database is
+# still collected once it is older than this.
+_REAP_GRACE_SECONDS = 300
+
+
+def _scratch_db_age_seconds(name: str, *, now: float) -> float | None:
+    """Age encoded in a scratch name (``<prefix><epoch>_<hex>``), or
+    ``None`` for a name without a timestamp (left by an older release)."""
+    stamp, sep, _rest = name[len(SCRATCH_DB_PREFIX) :].partition("_")
+    if not sep or not stamp.isdigit():
+        return None
+    return now - int(stamp)
+
+
+def _scratch_lock_key(name: str) -> int:
+    """Stable signed 64-bit advisory-lock key for a scratch database name."""
+    return int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
+
+
+async def _connect_maintenance(live_db_url: str) -> tuple[Any, Any]:
+    """Open a dedicated connection to the ``postgres`` maintenance database.
+
+    The advisory locks below live in this database, so the drill and the
+    reaper must both use it. It is a direct connection (``NullPool``), never
+    a transaction-pooled one: a session lock belongs to the backend, and a
+    pooler that hands the backend to another client would lose it.
+    """
+    engine = create_async_engine(_scratch_url(live_db_url, "postgres"), poolclass=NullPool)
+    try:
+        return engine, await engine.connect()
+    except Exception as exc:
+        await engine.dispose()
+        raise DrillError(f"could not connect to the maintenance database: {exc}") from exc
+
+
+async def _close_maintenance(engine: Any, conn: Any) -> None:
+    """Close the maintenance connection; Postgres then releases its session
+    locks, which is also what frees a killed drill's lock."""
+    try:
+        if conn is not None:
+            await conn.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("restore_drill_maintenance_close_failed", error=str(exc))
+    finally:
+        if engine is not None:
+            await engine.dispose()
+
+
+async def _acquire_scratch_lock(scratch_db: str, *, live_db_url: str) -> tuple[Any, Any]:
+    """Take the session advisory lock that says "a drill owns this scratch
+    database", on a connection of the drill's own (not the keeper: the
+    drill's ``DROP DATABASE ... WITH (FORCE)`` terminates that one).
+
+    Held from before CREATE DATABASE until after the DROP has committed.
+    Unlike a backend on the scratch database, it covers the stretch where the
+    database is still in ``pg_database`` with its last backend already gone
+    (#5637). A drill that is killed loses the connection, so the lock goes
+    with it and the reaper collects the database.
+    """
+    engine, conn = await _connect_maintenance(live_db_url)
+    try:
+        await conn.execute(
+            text("SELECT pg_advisory_lock(CAST(:k AS bigint))"),
+            {"k": _scratch_lock_key(scratch_db)},
+        )
+    except Exception as exc:
+        await _close_maintenance(engine, conn)
+        raise DrillError(f"could not take the scratch-database lock: {exc}") from exc
+    return engine, conn
 
 
 async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
@@ -410,13 +490,20 @@ async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
     killed drill would permanently add another copy until the volume
     filled. The fixed prefix exists precisely so this sweep is possible.
 
-    Liveness, not age, is the safety signal: a drill holds a keeper
-    connection to its scratch database from right after CREATE DATABASE
-    (before the dump is even written to disk) until just before the drop, so
-    "carries the prefix AND has no backend attached" cannot match a
-    drill that is still working. That avoids having to guess a safe age
-    threshold, and it stays correct however long a legitimate drill
-    runs.
+    Liveness is the safety signal, not age. A candidate carries the prefix
+    and has no backend attached; that alone cannot match a drill that is
+    still working, because the drill holds a keeper connection from right
+    after CREATE DATABASE. Two gaps remain, each closed separately:
+
+    * between CREATE DATABASE and the keeper connecting, a database whose
+      name-encoded creation time is within ``_REAP_GRACE_SECONDS`` is
+      skipped (#5583);
+    * while the drill's own ``DROP DATABASE ... WITH (FORCE)`` is running,
+      the keeper is already gone but the database is still listed
+      (#5637). The drill holds a session advisory lock keyed on the name
+      for its whole life, so the reaper takes the same lock per candidate
+      and skips any it cannot get, without a warning. The lock disappears
+      with a killed drill's connection, so that database is reaped.
     """
     listing = await _query_scalar(
         "SELECT string_agg(d.datname, ',') FROM pg_database d "
@@ -430,8 +517,40 @@ async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
     for name in names:
         if not name.startswith(SCRATCH_DB_PREFIX):
             continue
-        await _drop_scratch_db(name, live_db_url=live_db_url)
-        reaped.append(name)
+        age = _scratch_db_age_seconds(name, now=time.time())
+        if age is not None and age < _REAP_GRACE_SECONDS:
+            continue
+        engine, conn = await _connect_maintenance(live_db_url)
+        try:
+            got = (
+                await conn.execute(
+                    text("SELECT pg_try_advisory_lock(CAST(:k AS bigint))"),
+                    {"k": _scratch_lock_key(name)},
+                )
+            ).scalar()
+            if not got:
+                continue  # a drill owns it (possibly mid-DROP)
+            # Re-check under the lock: the drill may have dropped it since
+            # the listing, and a database that no longer exists is not an
+            # orphan.
+            orphan = (
+                await conn.execute(
+                    text(
+                        "SELECT count(*) FROM pg_database d WHERE d.datname = :n "
+                        "AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a "
+                        "WHERE a.datname = d.datname)"
+                    ),
+                    {"n": name},
+                )
+            ).scalar()
+            if not orphan:
+                continue
+            # A failed drop is already logged; leave it for the next sweep
+            # rather than reporting it as reaped.
+            if await _drop_scratch_db(name, live_db_url=live_db_url):
+                reaped.append(name)
+        finally:
+            await _close_maintenance(engine, conn)
     if reaped:
         logger.warning(
             "restore_drill_reaped_orphans",
@@ -453,13 +572,20 @@ async def _open_keeper(scratch_db: str, *, live_db_url: str) -> tuple[Any, Any]:
         raise
 
 
-async def _close_keeper(engine: Any, conn: Any) -> None:
-    """Release the connection that marks a scratch database as live."""
+async def _close_keeper(engine: Any, conn: Any, *, dropped: bool = False) -> None:
+    """Release the connection that marks a scratch database as live.
+
+    ``dropped``: the database was already force-dropped, which terminated
+    the connection, so a failing close is expected and not worth a warning.
+    """
     try:
         if conn is not None:
             await conn.close()
     except Exception as exc:  # noqa: BLE001
-        logger.warning("restore_drill_keeper_close_failed", error=str(exc))
+        if dropped:
+            logger.debug("restore_drill_keeper_close_after_drop", error=str(exc))
+        else:
+            logger.warning("restore_drill_keeper_close_failed", error=str(exc))
     finally:
         if engine is not None:
             await engine.dispose()
@@ -1182,8 +1308,11 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
         )
     base.scratch_db = scratch_db
 
+    # Own the scratch name for the drill's whole life (#5637): see
+    # ``_acquire_scratch_lock``. Released in the ``finally`` below, after the
+    # DROP, by closing this connection.
     try:
-        await _create_scratch_db(scratch_db, live_db_url=live_db_url)
+        lock_engine, lock_conn = await _acquire_scratch_lock(scratch_db, live_db_url=live_db_url)
     except DrillError as exc:
         return DrillOutcome(
             state="error",
@@ -1192,49 +1321,12 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
             manifest=manifest,
             scratch_db=scratch_db,
             assertions=assertions,
-            error=f"could not create the scratch database: {exc}",
+            error=str(exc),
         )
-
-    # Hold a backend on the scratch database from the moment it exists
-    # (#2272). ``reap_orphaned_scratch_dbs`` treats "no backend" as
-    # "orphaned", and until pg_restore connects there is none: writing the
-    # dump to a temp file takes minutes at the size cap. Closed in the
-    # ``finally`` below, before the DROP, which would otherwise be refused.
-    try:
-        keeper_engine, keeper_conn = await _open_keeper(scratch_db, live_db_url=live_db_url)
-    except Exception as exc:  # noqa: BLE001
-        await _drop_scratch_db(scratch_db, live_db_url=live_db_url)
-        return DrillOutcome(
-            state="error",
-            filename=newest.filename,
-            archive_bytes=len(archive_bytes),
-            manifest=manifest,
-            scratch_db=scratch_db,
-            assertions=assertions,
-            error=f"could not hold a connection on the scratch database: {exc}",
-        )
-
     try:
         try:
-            await _replay_into_scratch(
-                db_bytes,
-                dump_format=dump_format,
-                scratch_db=scratch_db,
-                live_db_url=live_db_url,
-            )
-        except BackupArchiveError as exc:
-            assertions.append(Assertion("dump_replays_cleanly", FAIL, str(exc)))
-            return base
-        assertions.append(Assertion("dump_replays_cleanly", PASS, f"replayed into {scratch_db}"))
-
-        try:
-            assertions.extend(
-                await asyncio.wait_for(
-                    _assert_against_scratch(_scratch_url(live_db_url, scratch_db)),
-                    timeout=_ASSERT_TIMEOUT_SECONDS,
-                )
-            )
-        except TimeoutError:
+            await _create_scratch_db(scratch_db, live_db_url=live_db_url)
+        except DrillError as exc:
             return DrillOutcome(
                 state="error",
                 filename=newest.filename,
@@ -1242,9 +1334,18 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
                 manifest=manifest,
                 scratch_db=scratch_db,
                 assertions=assertions,
-                error=f"post-replay assertions exceeded {_ASSERT_TIMEOUT_SECONDS}s",
+                error=f"could not create the scratch database: {exc}",
             )
+
+        # Hold a backend on the scratch database from the moment it exists
+        # (#2272). ``reap_orphaned_scratch_dbs`` treats "no backend" as
+        # "orphaned", and until pg_restore connects there is none: writing the
+        # dump to a temp file takes minutes at the size cap. Closed in the
+        # ``finally`` below, after the DROP (whose FORCE ends it).
+        try:
+            keeper_engine, keeper_conn = await _open_keeper(scratch_db, live_db_url=live_db_url)
         except Exception as exc:  # noqa: BLE001
+            await _drop_scratch_db(scratch_db, live_db_url=live_db_url)
             return DrillOutcome(
                 state="error",
                 filename=newest.filename,
@@ -1252,11 +1353,61 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
                 manifest=manifest,
                 scratch_db=scratch_db,
                 assertions=assertions,
-                error=f"post-replay assertions could not run: {exc}",
+                error=f"could not hold a connection on the scratch database: {exc}",
             )
+
+        try:
+            try:
+                await _replay_into_scratch(
+                    db_bytes,
+                    dump_format=dump_format,
+                    scratch_db=scratch_db,
+                    live_db_url=live_db_url,
+                )
+            except BackupArchiveError as exc:
+                assertions.append(Assertion("dump_replays_cleanly", FAIL, str(exc)))
+                return base
+            assertions.append(
+                Assertion("dump_replays_cleanly", PASS, f"replayed into {scratch_db}")
+            )
+
+            try:
+                assertions.extend(
+                    await asyncio.wait_for(
+                        _assert_against_scratch(_scratch_url(live_db_url, scratch_db)),
+                        timeout=_ASSERT_TIMEOUT_SECONDS,
+                    )
+                )
+            except TimeoutError:
+                return DrillOutcome(
+                    state="error",
+                    filename=newest.filename,
+                    archive_bytes=len(archive_bytes),
+                    manifest=manifest,
+                    scratch_db=scratch_db,
+                    assertions=assertions,
+                    error=f"post-replay assertions exceeded {_ASSERT_TIMEOUT_SECONDS}s",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return DrillOutcome(
+                    state="error",
+                    filename=newest.filename,
+                    archive_bytes=len(archive_bytes),
+                    manifest=manifest,
+                    scratch_db=scratch_db,
+                    assertions=assertions,
+                    error=f"post-replay assertions could not run: {exc}",
+                )
+        finally:
+            # ``WITH (FORCE)`` ends the keeper first, so from here until the
+            # DROP commits the database is listed with no backend. The
+            # advisory lock taken above (held until the outer ``finally``) is
+            # what keeps the reaper off it in that window (#5637); the keeper
+            # only covers the time before. The close is then quiet.
+            await _drop_scratch_db(scratch_db, live_db_url=live_db_url)
+            await _close_keeper(keeper_engine, keeper_conn, dropped=True)
     finally:
-        await _close_keeper(keeper_engine, keeper_conn)
-        await _drop_scratch_db(scratch_db, live_db_url=live_db_url)
+        await _close_maintenance(lock_engine, lock_conn)
 
     base.state = "failed" if any(a.status == FAIL for a in assertions) else "passed"
     return base

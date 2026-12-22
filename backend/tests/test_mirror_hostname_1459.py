@@ -345,6 +345,12 @@ async def test_renaming_off_an_illegal_name_still_retracts_it_on_windows(
         ):
             await _sync_dns_record(db_session, ip, subnet, backfill_reverse_zone=False)
         await db_session.flush()
+        # That release also published the owner in the case it was stored in;
+        # the sync folds it to lowercase since #5335.
+        rec = await db_session.get(DNSRecord, ip.dns_record_id)
+        assert rec is not None
+        rec.name = "Büro Drucker"
+        await db_session.flush()
         sent.clear()
         ip.hostname = "buero-drucker"
         await _sync_dns_record(db_session, ip, subnet, action="update", backfill_reverse_zone=False)
