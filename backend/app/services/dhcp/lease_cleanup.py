@@ -310,7 +310,7 @@ async def purge_lease(
     # An end already recorded (the agent's report, the sweep) is not written
     # again (#6051).
     recorded = await RecordedLeaseEnds.load(
-        db, server_ids=[lease.server_id], addresses=[lease.ip_address]
+        db, server_ids=[lease.server_id], leases=[(lease.ip_address, lease.starts_at)]
     )
     recorded.record(db, lease, lease_state="removed", expired_at=now)
     await db.delete(lease)

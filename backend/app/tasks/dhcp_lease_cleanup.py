@@ -140,7 +140,7 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
         recorded_ends = await RecordedLeaseEnds.load(
             db,
             server_ids=[lease.server_id for lease in locked],
-            addresses=[lease.ip_address for lease in locked],
+            leases=[(lease.ip_address, lease.starts_at) for lease in locked],
         )
         cleaned = 0
         freed_addresses: list[str] = []

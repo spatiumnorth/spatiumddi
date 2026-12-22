@@ -24,6 +24,7 @@ from app.core.security import create_access_token, hash_password
 from app.main import app
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPLeaseHistory, DHCPServer, DHCPServerGroup
+from app.services.dhcp.lease_history import RecordedLeaseEnds
 
 IP = "10.60.51.10"
 MAC = "aa:bb:cc:60:51:01"
@@ -351,3 +352,78 @@ async def test_history_is_read_once_per_batch(
 
     assert len(reads) == 1
     assert len(await _history(db_session, server)) == 100
+
+
+@pytest.mark.asyncio
+async def test_release_as_kea_reports_it_is_one_released_row(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The memfile's release row, its replay, then the lease-table snapshot,
+    which gives a released lease no start and its grant time as ``ends_at``."""
+    (server,) = await _servers(db_session)
+    start = datetime.now(UTC).replace(microsecond=0)
+    grant = _ev("active", start)
+    release = _ev("released", None, deleted=True)
+    snapshot = _ev("released", None, ends_at=start.isoformat(), expires_at=start.isoformat())
+    reclaimed = {**snapshot, "state": "expired"}
+
+    await _post(client, db_session, server, grant, release)
+    for later in (snapshot, snapshot, reclaimed, release):
+        await _post(client, db_session, server, later)
+
+    (row,) = await _history(db_session, server)
+    assert (row.lease_state, row.started_at) == ("released", start)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_of_a_released_lease_never_seen_is_recorded_once(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    (server,) = await _servers(db_session)
+    granted = (datetime.now(UTC) - timedelta(minutes=10)).replace(microsecond=0)
+    snapshot = _ev("released", None, ends_at=granted.isoformat(), expires_at=granted.isoformat())
+
+    for _ in range(3):
+        await _post(client, db_session, server, snapshot)
+
+    (row,) = await _history(db_session, server)
+    assert row.started_at == granted
+
+
+@pytest.mark.asyncio
+async def test_history_lookup_reads_only_the_starts_asked_for(
+    db_session: AsyncSession,
+) -> None:
+    """A short lease leaves hundreds of ends per address within retention."""
+    (server,) = await _servers(db_session)
+    now = datetime.now(UTC).replace(microsecond=0)
+    starts = [now - timedelta(hours=n) for n in range(1, 51)]
+    db_session.add_all(
+        DHCPLeaseHistory(
+            server_id=server.id,
+            ip_address=IP,
+            mac_address=MAC,
+            started_at=s,
+            expired_at=s + timedelta(minutes=5),
+            lease_state="expired",
+        )
+        for s in starts
+    )
+    await db_session.commit()
+    fetched: list[int] = []
+
+    def _count(_conn: Any, cursor: Any, statement: str, *_args: Any) -> None:
+        if "FROM dhcp_lease_history" in statement:
+            fetched.append(cursor.rowcount)
+
+    event.listen(Engine, "after_cursor_execute", _count)
+    try:
+        ends = await RecordedLeaseEnds.load(
+            db_session, server_ids=[server.id], leases=[(IP, starts[3])]
+        )
+    finally:
+        event.remove(Engine, "after_cursor_execute", _count)
+
+    assert fetched == [1]
+    lease = DHCPLease(server_id=server.id, ip_address=IP, mac_address=MAC, starts_at=starts[3])
+    assert ends.holds(lease)

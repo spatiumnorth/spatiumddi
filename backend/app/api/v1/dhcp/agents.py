@@ -1537,10 +1537,24 @@ async def agent_lease_events(
     # #6051 — the ends this batch reports that history already holds: read
     # once for the batch, after the lease rows are locked, so an expiry sweep
     # that recorded one has committed.
+    # An end is of the start its event reports, or, for a deletion record, of
+    # the start the row holds (from storage, or from an earlier event here).
+    ended_ips = {norm_ip(ev.ip_address) for ev in events if ev.deleted or ev.state != "active"}
     recorded_ends = await RecordedLeaseEnds.load(
         db,
         server_ids=[server.id],
-        addresses=[ev.ip_address for ev in events if ev.deleted or ev.state != "active"],
+        leases=[
+            (ip, started_at)
+            for ip, started_at in (
+                *(
+                    (norm_ip(ev.ip_address), ev.starts_at or ev.ends_at)
+                    for ev in events
+                    if not ev.deleted
+                ),
+                *((norm_ip(str(row.ip_address)), row.starts_at) for row in existing_leases),
+            )
+            if ip in ended_ips
+        ],
     )
 
     # Upsert every DHCPLease first, then a single flush so new rows get
@@ -1562,6 +1576,13 @@ async def agent_lease_events(
         expires_at = ev.expires_at or ev.ends_at
         lease = lease_by_key.get(key)
         cut_short = False
+        # #6051: Kea's lease table gives a released lease a lifetime of 0, so
+        # the snapshot reports it with no start time, and ``ends_at`` is the
+        # time it was granted. Keep the start the row has, or take that one:
+        # without it each later snapshot would record the same end again.
+        starts_at = ev.starts_at
+        if starts_at is None and ev.state != "active" and not ev.deleted:
+            starts_at = (lease.starts_at if lease is not None else None) or ev.ends_at
         if ev.deleted:
             # #1287 — a deletion record never creates a lease (re-provision
             # had just removed it) and never rewrites a listed one's start.
@@ -1588,7 +1609,7 @@ async def agent_lease_events(
                 client_id=ev.client_id,
                 user_class=ev.user_class,
                 state=ev.state,
-                starts_at=ev.starts_at,
+                starts_at=starts_at,
                 ends_at=ev.ends_at,
                 expires_at=expires_at,
                 last_seen_at=now,
@@ -1612,7 +1633,7 @@ async def agent_lease_events(
             lease.client_id = ev.client_id
             lease.user_class = ev.user_class
             lease.state = ev.state
-            lease.starts_at = ev.starts_at
+            lease.starts_at = starts_at
             lease.ends_at = ev.ends_at
             lease.expires_at = expires_at
             lease.last_seen_at = now
@@ -1625,14 +1646,18 @@ async def agent_lease_events(
         if ev.deleted or ev.state != "active":
             # #6051 — the lease ended: record who held the address, here, as
             # a later grant in this batch rewrites the row. A deletion record
-            # that cut the lease short was not an expiry (a release, or a
-            # ``lease4-del``). Kea's end time can lie ahead of a release or a
+            # that cut the lease short was not an expiry (``lease4-del``, or a
+            # release, which the agent marks ``released``). Kea's end time can lie ahead of a release or a
             # decline, which is over by the time it is reported.
             ends_at = lease.ends_at or lease.expires_at
             recorded_ends.record(
                 db,
                 lease,
-                lease_state="removed" if cut_short else lease.state,
+                lease_state=(
+                    "released"
+                    if ev.state == "released"
+                    else "removed" if cut_short else lease.state
+                ),
                 expired_at=(
                     min(_utc(ends_at), now)
                     if ends_at is not None and lease.starts_at is not None

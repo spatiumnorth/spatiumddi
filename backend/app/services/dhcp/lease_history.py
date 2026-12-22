@@ -27,7 +27,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dhcp import DHCPLease, DHCPLeaseHistory
@@ -56,6 +56,10 @@ class RecordedLeaseEnds:
 
     Loaded once for a whole batch (never a query per lease), then kept up to
     date by :meth:`record` so one batch cannot write the same end twice.
+
+    Only the ends of the start times asked about are read: a short lease
+    leaves hundreds of rows per address within the retention window, and a
+    batch of 100 addresses would otherwise fetch all of them.
     """
 
     def __init__(self) -> None:
@@ -68,14 +72,27 @@ class RecordedLeaseEnds:
         db: AsyncSession,
         *,
         server_ids: Iterable[uuid.UUID],
-        addresses: Iterable[Any],
+        leases: Iterable[tuple[Any, datetime | None]],
     ) -> RecordedLeaseEnds:
+        """Read the recorded ends of ``leases``, (address, start time) pairs.
+
+        A lease with no start time is matched on when its address last ended,
+        so every row of that address is read.
+        """
         ends = cls()
         servers = list(set(server_ids))
-        ips = sorted({str(a) for a in addresses})
+        wanted: dict[str, set[datetime | None]] = {}
+        for address, started_at in leases:
+            wanted.setdefault(str(address), set()).add(
+                None if started_at is None else _utc(started_at)
+            )
         if not servers:
             return ends
+        ips = sorted(wanted)
         for start in range(0, len(ips), _LOOKUP_CHUNK):
+            chunk = ips[start : start + _LOOKUP_CHUNK]
+            unstarted = [ip for ip in chunk if None in wanted[ip]]
+            starts = sorted({s for ip in chunk for s in wanted[ip] if s is not None})
             res = await db.execute(
                 select(
                     DHCPLeaseHistory.server_id,
@@ -87,7 +104,11 @@ class RecordedLeaseEnds:
                     DHCPLeaseHistory.expired_at,
                 ).where(
                     DHCPLeaseHistory.server_id.in_(servers),
-                    DHCPLeaseHistory.ip_address.in_(ips[start : start + _LOOKUP_CHUNK]),
+                    DHCPLeaseHistory.ip_address.in_(chunk),
+                    or_(
+                        DHCPLeaseHistory.started_at.in_(starts),
+                        DHCPLeaseHistory.ip_address.in_(unstarted),
+                    ),
                 )
             )
             for server_id, ip, mac, duid, iaid, started_at, expired_at in res.all():

@@ -1643,7 +1643,7 @@ removed) or was reassigned to a different MAC — gives operators a
 
 - Written by whichever path sees the end first: a Kea agent's lease report
   (`released` / `expired` / `declined`, or `removed` when Kea deleted the
-  lease before its time, which includes a release without lease affinity),
+  lease before its time, as `lease4-del` does),
   the `dhcp_lease_cleanup` expiry sweep, a lease teardown (`removed`:
   absence-delete, or a lease, scope or server delete) and the `pull_leases`
   MAC change (`superseded`).

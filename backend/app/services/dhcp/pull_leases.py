@@ -804,7 +804,7 @@ async def _pull_leases_core(
                 old_mac = str(existing.mac_address) if existing.mac_address else None
                 if old_mac and mac and old_mac.lower() != str(mac).lower():
                     recorded = await RecordedLeaseEnds.load(
-                        db, server_ids=[server.id], addresses=[ip]
+                        db, server_ids=[server.id], leases=[(ip, existing.starts_at)]
                     )
                     recorded.record(
                         db,
