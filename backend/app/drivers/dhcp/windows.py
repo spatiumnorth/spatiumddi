@@ -1695,15 +1695,19 @@ def _parse_leases(raw: str) -> list[dict[str, Any]]:
         client_id = item.get("ClientId") or ""
         if not ip or not client_id:
             continue
-        mac = _normalise_mac(client_id)
-        if mac is None:
-            continue
+        # #6194 — every live lease, MAC or not: one left out here reads to the
+        # reconciler as gone from the server, and its address as free.
+        mac, duid, iaid = _client_identity(client_id)
         out.append(
             {
                 "ip_address": str(ip),
                 "mac_address": mac,
+                "duid": duid,
+                "iaid": iaid,
                 "hostname": item.get("HostName") or None,
-                "client_id": client_id,
+                # Over the column's 255 characters it is left out; ``duid``
+                # still carries the identity.
+                "client_id": client_id if len(client_id) <= 255 else None,
                 "state": "active",
                 "expires_at": _parse_iso(item.get("LeaseExpiryTime")),
             }
@@ -1764,9 +1768,17 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
                 )
 
         statics: list[dict[str, Any]] = []
+        # Reservations SpatiumDDI cannot hold (it keys a DHCPv4 reservation on a
+        # MAC), so the sync can name them instead of dropping them in silence.
+        non_mac_statics: list[dict[str, str]] = []
         for r in item.get("reservations") or []:
             mac = _normalise_mac(r.get("client_id") or "")
-            if not r.get("ip_address") or mac is None:
+            if not r.get("ip_address"):
+                continue
+            if mac is None:
+                non_mac_statics.append(
+                    {"ip_address": r["ip_address"], "client_id": str(r.get("client_id") or "")}
+                )
                 continue
             statics.append(
                 {
@@ -1797,6 +1809,7 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
                 "options": options,
                 "pools": pools,
                 "statics": statics,
+                "non_mac_statics": non_mac_statics,
                 # Did the enumeration behind each list actually succeed? (#620)
                 # The reconciler absence-deletes what the wire stops reporting,
                 # so it must not read a blown-up enumeration's empty list as
@@ -2015,6 +2028,40 @@ def _normalise_mac(client_id: str) -> str | None:
     if not all(re.fullmatch(r"[0-9a-f]{2}", p) for p in parts):
         return None
     return ":".join(parts)
+
+
+# ``duid`` is ``String(400)``: 133 octets in colon form.
+_MAX_IDENTITY_OCTETS = 133
+
+
+def _client_identity(client_id: str) -> tuple[str | None, str | None, int | None]:
+    """``(mac, duid, iaid)`` for a Windows ``ClientId`` (#6194).
+
+    Windows shows option 61 (or the hardware address when a client sends none)
+    as dash-separated hex of any length:
+
+    * 6 octets, or 7 behind the ``01`` Ethernet type: the MAC.
+    * ``ff`` + 4 octets of IAID + a DUID: the RFC 4361 form that
+      systemd-networkd and others send. It carries no MAC.
+    * anything else (a bare DUID, a text identifier, a short ID): kept whole.
+
+    A lease with no MAC is keyed on ``duid``, so the last two forms put their
+    identity there. All ``None`` when the value is not hex or is too long to
+    store.
+    """
+    mac = _normalise_mac(client_id)
+    if mac is not None:
+        return mac, None, None
+    parts = re.split(r"[-:]", client_id.strip().lower())
+    if not all(re.fullmatch(r"[0-9a-f]{2}", p) for p in parts):
+        return None, None, None
+    iaid: int | None = None
+    # 3 octets is the shortest DUID RFC 8415 allows.
+    if parts[0] == "ff" and len(parts) >= 8:
+        iaid, parts = int("".join(parts[1:5]), 16), parts[5:]
+    if len(parts) > _MAX_IDENTITY_OCTETS:
+        return None, None, None
+    return None, ":".join(parts), iaid
 
 
 def _parse_iso(value: Any) -> datetime | None:

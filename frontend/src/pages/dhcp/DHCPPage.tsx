@@ -417,10 +417,10 @@ function GroupSidebar({
  * groups are single-vendor today (Kea OR Windows, not mixed), so the
  * `kea_member_count >= 1` test is sufficient.
  */
-/** A lease's client identity (#1141): the MAC for DHCPv4 (and for the
- * DHCPv6 leases Kea could derive one for), otherwise the DHCPv6 DUID. DUIDs
- * run to 40+ characters, so the cell truncates and the tooltip carries the
- * whole value and the IAID. */
+/** A lease's client identity (#1141): the MAC where there is one, otherwise
+ * the DUID (DHCPv6, and DHCPv4 clients that send one, #6194) or, for a DHCPv4
+ * client with neither, its client id. These run to 40+ characters, so the cell
+ * truncates and the tooltip carries the whole value and the IAID. */
 function LeaseClientId({
   mac,
   duid,
@@ -432,13 +432,15 @@ function LeaseClientId({
 }) {
   if (mac) return <>{mac}</>;
   if (!duid) return <span className="text-muted-foreground">—</span>;
-  const title = `DHCPv6 DUID ${duid}${iaid != null ? ` · IAID ${iaid}` : ""}`;
+  // A DUID comes with an IAID; a bare client id does not.
+  const label = iaid != null ? "DUID" : "Client ID";
+  const title = `${label} ${duid}${iaid != null ? ` · IAID ${iaid}` : ""}`;
   return (
     <span
       title={title}
       className="inline-block max-w-[16rem] truncate align-bottom"
     >
-      <span className="text-muted-foreground">DUID </span>
+      <span className="text-muted-foreground">{label} </span>
       {duid}
     </span>
   );
