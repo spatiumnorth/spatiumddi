@@ -52,7 +52,11 @@ from app.services.dhcp.option_validation import (
     rekey_raw_options,
     validate_options,
 )
-from app.services.dhcp.static_ipam import remove_ipam_for_scope_statics
+from app.services.dhcp.static_ipam import (
+    plan_scope_overwrite,
+    remove_ipam_for_scope_statics,
+    settle_overwrite_rows,
+)
 from app.services.import_savepoint import entity_savepoint
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
@@ -61,6 +65,7 @@ from app.services.ipam.utilization import recount_subnets_and_blocks
 from .canonical import (
     ConflictAction,
     ImportedClientClass,
+    ImportedReservation,
     ImportedScope,
     ImportPreview,
     ImportSource,
@@ -83,6 +88,10 @@ class CommitScopeResult:
     pools_created: int = 0
     reservations_created: int = 0
     error: str | None = None
+    # #6000 — the old scope's reservation addresses an Overwrite kept, and
+    # those it freed with their E911 binding deactivated (#3964).
+    addresses_kept: list[str] = field(default_factory=list)
+    addresses_freed: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -393,6 +402,47 @@ async def detect_conflicts(
     return out
 
 
+def _stored_reservations(scope: ImportedScope) -> list[ImportedReservation]:
+    """The reservations the commit stores: the first of each MAC and of each
+    address. The preview asks the same, so it never counts a dropped one as
+    reserving an address an Overwrite keeps (#6000)."""
+    seen_mac: set[str] = set()
+    seen_ip: set[str] = set()
+    out: list[ImportedReservation] = []
+    for r in scope.reservations:
+        if r.mac_address in seen_mac or r.ip_address in seen_ip:
+            continue
+        seen_mac.add(r.mac_address)
+        seen_ip.add(r.ip_address)
+        out.append(r)
+    return out
+
+
+async def describe_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
+    """Fill each live conflict with what an Overwrite of it would do to the
+    addresses of the scope's reservations (#6000). The preview's account only:
+    the commit plans again on the state it finds. Call after the ``drop_*``
+    checks, so only reservations the commit will store count as re-reserving.
+
+    Both import routes and this take a superadmin, who reads every subnet."""
+    reserved: dict[str, set[str]] = {}
+    for scope in preview.scopes:
+        try:
+            cidr = _canonical_cidr(scope.subnet_cidr)
+        except ValueError:
+            continue
+        reserved.setdefault(cidr, set()).update(r.ip_address for r in _stored_reservations(scope))
+    for c in preview.conflicts:
+        if c.existing_scope_id is None or c.soft_deleted:
+            continue
+        plan = await plan_scope_overwrite(
+            db, uuid.UUID(c.existing_scope_id), reserved.get(c.subnet_cidr, set())
+        )
+        c.overwrite_removes = [str(p.row.address) for p in plan if p.fate == "remove"]
+        c.overwrite_keeps = [str(p.row.address) for p in plan if p.fate not in ("remove", "free")]
+        c.overwrite_frees = [str(p.row.address) for p in plan if p.fate == "free"]
+
+
 async def _create_subnet(
     db: AsyncSession,
     *,
@@ -540,6 +590,7 @@ async def _commit_one_scope(
     # constraint at flush time.
     existing = await _existing_scope(db, target_group_id, subnet.id, include_deleted=True)
     overwrote = False
+    plan = []
     if existing is not None:
         if action == "skip":
             return CommitScopeResult(
@@ -569,9 +620,17 @@ async def _commit_one_scope(
         # IPAM mirrors have to be removed here or the addresses are stranded at
         # ``status="static_dhcp"`` pointing at rows Postgres has dropped (#618).
         # Delete the mirror rows (not just free them) so the IPs fold back into
-        # free gaps in the subnet view.
+        # free gaps in the subnet view. A row something hangs off is kept, as
+        # Delete Scope keeps it (#6000), and settled once the new scope exists.
+        plan = await plan_scope_overwrite(
+            db, existing.id, {r.ip_address for r in _stored_reservations(parsed)}
+        )
         await remove_ipam_for_scope_statics(
-            db, existing.id, touched_subnets=touched_subnets, user=current_user
+            db,
+            existing.id,
+            touched_subnets=touched_subnets,
+            keep_bound=True,
+            user=current_user,
         )
         await db.delete(existing)
         await db.flush()
@@ -604,27 +663,29 @@ async def _commit_one_scope(
         )
         pools_created += 1
 
-    res_created = 0
-    seen_mac: set[str] = set()
-    seen_ip: set[str] = set()
-    for r in parsed.reservations:
-        if r.mac_address in seen_mac or r.ip_address in seen_ip:
-            continue
-        seen_mac.add(r.mac_address)
-        seen_ip.add(r.ip_address)
-        db.add(
-            DHCPStaticAssignment(
-                scope_id=scope.id,
-                ip_address=r.ip_address,
-                mac_address=r.mac_address,
-                hostname=r.hostname or "",
-                client_id=r.client_id,
-                options_override=canonical_domain_options(r.options) if r.options else None,
-                import_source=source,
-                imported_at=now,
-            )
+    statics: list[DHCPStaticAssignment] = []
+    for r in _stored_reservations(parsed):
+        st = DHCPStaticAssignment(
+            scope_id=scope.id,
+            ip_address=r.ip_address,
+            mac_address=r.mac_address,
+            hostname=r.hostname or "",
+            client_id=r.client_id,
+            options_override=canonical_domain_options(r.options) if r.options else None,
+            import_source=source,
+            imported_at=now,
         )
-        res_created += 1
+        db.add(st)
+        statics.append(st)
+    res_created = len(statics)
+
+    addresses_kept: list[str] = []
+    addresses_freed: list[str] = []
+    if plan:
+        await db.flush()
+        addresses_kept, addresses_freed = await settle_overwrite_rows(
+            db, plan, scope, statics, touched_subnets=touched_subnets, user=current_user
+        )
 
     db.add(
         AuditLog(
@@ -643,6 +704,8 @@ async def _commit_one_scope(
                 "pools_created": pools_created,
                 "reservations_created": res_created,
                 "overwrote_existing": overwrote,
+                "addresses_kept": addresses_kept,
+                "addresses_freed": addresses_freed,
             },
         )
     )
@@ -657,6 +720,8 @@ async def _commit_one_scope(
         subnet_created=subnet_created,
         pools_created=pools_created,
         reservations_created=res_created,
+        addresses_kept=addresses_kept,
+        addresses_freed=addresses_freed,
     )
 
 

@@ -881,7 +881,7 @@ _FIREWALL_REFUSAL_SIDECAR = Path(
 
 #: #4707 — written by spatiumddi-firstboot when it committed a trial slot
 #: although the control chart never applied (the slot's migrate Job had run, so
-#: a revert was unsafe). Shipped in ``cluster_health`` for the Fleet drilldown.
+#: a revert was unsafe), or could not store that commit (#5973). Shipped in ``cluster_health`` for the Fleet drilldown.
 _CONTROL_NOT_CONVERGED_FILE = Path(
     "/var/lib/spatiumddi-host/release-state/control-plane-not-converged"
 )

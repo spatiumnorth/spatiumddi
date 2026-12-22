@@ -3561,7 +3561,14 @@ installer excludes both paths from the live-root copy.
    - Before the download, if `saved_entry` names the slot about to be
      overwritten (an unrebooted "Set as default" / rollback onto it),
      the runner sets the default back to the running slot, so step 5's
-     fallback is the release that works (#5721).
+     fallback is the release that works (#5721). It checks again
+     before the write and after it, so a "Set as default" sent while
+     the apply runs does not skip the trial boot (#5971). It also
+     clears `next_entry` if that names this slot, as it does after an
+     earlier image was staged and not booted (#5967).
+     While it runs, `set-default`, `set-next-boot` and `rollback` are
+     refused, from the console and a shell too, and without the ESP
+     mounted at `/boot/efi` it writes nothing.
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,
@@ -3570,7 +3577,11 @@ installer excludes both paths from the live-root copy.
 6. New slot boots. Before k3s starts, `k3s.service` clears
    containerd's unfinished content writes (`spatium-k3s-images
    clear-ingests`), so a write an earlier import left behind
-   cannot fail this boot's imports (#1630). k3s imports the new
+   cannot fail this boot's imports (#1630). It also has the
+   temporary containerd leases an earlier k3s run left removed
+   once the new containerd answers (`spatium-k3s-images
+   drop-leases`, #5948), so an import cut off by a restart does
+   not hold its copy for 24 hours. k3s imports the new
    tarballs. `spatiumddi-firstboot.service` waits for k3s's
    `/readyz` to answer `ok`. It then waits until k3s holds
    none of the tarballs open, which is how long each import

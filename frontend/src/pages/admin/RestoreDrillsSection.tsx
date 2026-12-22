@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -187,6 +187,22 @@ export function RestoreDrillsSection() {
         : false,
     retry: (n, err) => !isRefused(err) && n < 3,
   });
+
+  // The poll above reads the history only. A drill that ends also changes
+  // its target's "Latest verdict", "Run drill" and "Last proven", and those
+  // two reads do not poll, so read them again when a row stops running
+  // (#6106).
+  const wasRunning = useRef<string[]>([]);
+  useEffect(() => {
+    const running = (drillsQ.data ?? [])
+      .filter((d) => d.state === "running")
+      .map((d) => d.id);
+    const ended = wasRunning.current.some((id) => !running.includes(id));
+    wasRunning.current = running;
+    if (!ended) return;
+    void qc.invalidateQueries({ queryKey: ["backup-targets"] });
+    void qc.invalidateQueries({ queryKey: ["restore-drill-readiness"] });
+  }, [drillsQ.data, qc]);
 
   const runDrill = useMutation({
     mutationFn: (id: string) => backupTargetsApi.runDrill(id),
