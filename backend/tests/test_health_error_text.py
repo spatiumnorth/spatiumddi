@@ -157,6 +157,27 @@ async def test_failed_schema_read_shows_the_class_only(
     assert response.json()["checks"]["schema"] == "error: schema check failed: RuntimeError"
 
 
+class _Silent:
+    def __call__(self) -> Any:
+        raise TimeoutError()
+
+
+@pytest.mark.asyncio
+async def test_a_schema_read_error_without_text_still_answers_503(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _schema_at_head(session_factory: Any = None) -> Any:
+        return await real(session_factory=_Silent())
+
+    real = health.schema_at_head
+    monkeypatch.setattr(health, "schema_at_head", _schema_at_head)
+
+    response = await client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json()["checks"]["schema"] == "error: schema check failed: TimeoutError"
+
+
 @pytest.mark.asyncio
 async def test_platform_health_log_lines_are_redacted(
     client: AsyncClient, log: _Log, monkeypatch: pytest.MonkeyPatch

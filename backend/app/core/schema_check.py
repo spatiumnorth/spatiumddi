@@ -218,7 +218,7 @@ async def schema_at_head(session_factory=None) -> SchemaCheck:
         # does not exist". Other ProgrammingError shapes are real
         # config bugs — don't lump them into the cold-boot case.
         logger.warning("schema_check_failed", error=str(exc), expected_head=expected)
-        short = str(exc).splitlines()[0][:160]
+        short = (str(exc).splitlines() or [""])[0][:160]
         if "does not exist" in short:
             return SchemaCheck(
                 False,
@@ -236,7 +236,7 @@ async def schema_at_head(session_factory=None) -> SchemaCheck:
         )
     except Exception as exc:  # noqa: BLE001 — surface ANY exception
         logger.warning("schema_check_failed", error=str(exc), expected_head=expected)
-        short = str(exc).splitlines()[0][:160]
+        short = (str(exc).splitlines() or [""])[0][:160]
         return SchemaCheck(
             False,
             expected,
