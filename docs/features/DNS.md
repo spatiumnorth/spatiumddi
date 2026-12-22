@@ -2555,6 +2555,14 @@ most of these feed the IPAM / DNS / DHCP UI error banners directly.
   `backend/app/api/v1/dns/router.py:944` (create) / `:963` (update) — and
   the same validator on GSLB pool members at
   `backend/app/api/v1/dns/pool_router.py:140`. See §18.
+- **No NS record at a wildcard name**
+  ([#6098](https://github.com/spatiumnorth/spatiumddi/issues/6098)). `*` and
+  `*.x` are refused for NS (422 on every record write path; an import skips the
+  row and says so): a delegation cannot be a wildcard (RFC 4592), and BIND
+  refuses the whole zone that holds one. A pull from a server leaves it out
+  too. Every other record type is allowed at
+  a wildcard. A row stored earlier is left out of the zone by the BIND9 agent
+  and reported on the server (§18.2); it can be renamed or deleted.
 - **Bare-name rdata targets.** The target of a CNAME / MX / NS / SRV / PTR /
   DNAME record is validated as an FQDN. `422` at
   `backend/app/api/v1/dns/router.py:1133`.
@@ -2894,7 +2902,8 @@ server actually loads is written by the **agent**
 does not strip: a record whose owner is blank or contains whitespace or a
 control character, or whose value contains a newline or other control
 character, is **left out** and reported through the partial-apply channel,
-like a record whose rdata does not parse (#2510). Stripping would publish a
+like a record whose rdata does not parse (#2510). So is an NS record at a
+wildcard name (#6098), which BIND would refuse the whole zone over. Stripping would publish a
 different record than the one stored; a blank owner in particular renders a
 line that starts with whitespace, which BIND reads as another record at the
 previous owner.
