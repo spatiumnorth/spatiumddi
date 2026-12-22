@@ -114,6 +114,9 @@ def test_parser_reads_view_and_failure_and_bad_request() -> None:
         f"{_stamp()} notify: info: zone example.com/IN: sending notifies (serial 7)",
         f"{_stamp()} general: info: transfer of 'example.com/IN' is a rumour",
     ],
+    # The lines carry the current time: without fixed ids two xdist workers
+    # collect different test names.
+    ids=["empty", "query", "notify", "rumour"],
 )
 def test_parser_ignores_everything_else(line: str) -> None:
     assert bind9_parser.parse_transfer_line(line) is None
