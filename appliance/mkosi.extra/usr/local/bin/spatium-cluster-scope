@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""Keep the cluster's internal networks to the cluster's own nodes and pods.
+
+The appliance forwards packets for the cluster's internal networks (the pod
+and Service CIDRs) only between its own nodes and pods. A packet addressed to
+one of them is dropped unless it comes from this node, from its pods, or from
+another node of the same cluster.
+
+The rule runs in a ``prerouting`` hook at priority ``raw``, ahead of
+kube-proxy's DNAT, so it judges the destination the sender wrote: a Service
+address whose backend is a pod and one whose backend is a host process (which
+lands in ``input``, not ``forward``) are treated alike. Addresses of the node
+itself, its published ports and MetalLB addresses are not in those CIDRs and
+are never matched.
+
+It lives in its own table, ``inet spatium_cluster_scope``. /etc/nftables.conf
+replaces only ``inet filter``, so a reload of the appliance firewall leaves
+this table alone, and nothing in /etc/nftables.conf or /etc/nftables.d needs
+to change for it.
+
+Everything it needs is read from the node, at every run:
+
+* the CIDRs: k3s's config files, flannel's subnet.env and the cluster's
+  ServiceCIDR objects (an Additional node that joined a cluster pins none and
+  runs with the cluster's), with k3s's own defaults when nothing says.
+* the other nodes: the routes flannel (host-gw) installs, ``<peer's pod
+  subnet> via <peer's address>``. A node with no such route cannot answer that
+  peer's pods either, so trusting exactly these adds no window of its own.
+
+Usage: ``spatium-cluster-scope apply`` (once), ``watch`` (apply, then follow
+route changes), ``print`` (the ruleset, without applying it).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import os
+import select
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CONFIG = Path(os.environ.get("SPATIUM_K3S_CONFIG", "/etc/rancher/k3s/config.yaml"))
+DROPIN_DIR = Path(os.environ.get("SPATIUM_K3S_DROPIN_DIR", "/etc/rancher/k3s/config.yaml.d"))
+FLANNEL_ENV = Path(os.environ.get("SPATIUM_FLANNEL_SUBNET_ENV", "/run/flannel/subnet.env"))
+KUBECONFIG = Path(os.environ.get("SPATIUM_KUBECONFIG", "/etc/rancher/k3s/k3s.yaml"))
+K3S = os.environ.get("SPATIUM_K3S_BIN", "/usr/local/bin/k3s")
+# Root's own directory, not release-state: the api and the supervisor can write
+# there, and what is read here decides what the node accepts.
+STATE_FILE = Path(
+    os.environ.get("SPATIUM_CLUSTER_SCOPE_STATE", "/var/lib/spatium-cluster-scope/state.json")
+)
+
+TABLE = "spatium_cluster_scope"
+# k3s's own defaults, used only when neither its config nor the running
+# cluster names a network.
+DEFAULT_POD = ["10.42.0.0/16"]
+DEFAULT_SERVICE = ["10.43.0.0/16"]
+# Interfaces whose packets come from this node or its pods: loopback, the
+# flannel CNI bridge, and a flannel tunnel device (not used by host-gw).
+LOCAL_IFACES = ("lo", "cni0", "flannel*")
+# A route that names one of these protocols was not installed by flannel.
+FOREIGN_PROTOCOLS = {"static", "dhcp", "ra", "redirect", "kernel"}
+
+RESYNC_SECONDS = 10
+# How often the ServiceCIDRs are asked for again without a route change.
+SERVICE_REFRESH_SECONDS = 60
+
+
+def _networks(values: list[str]) -> list[str]:
+    """The valid CIDRs in ``values``, canonical, de-duplicated and sorted.
+
+    Anything else is dropped: these strings end up inside an nft script. A
+    zero-length prefix is refused, since it would name every destination.
+    """
+    out = set()
+    for value in values:
+        try:
+            net = ipaddress.ip_network(value.strip(), strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen:
+            out.add(str(net))
+    return sorted(out)
+
+
+def _scalar(text: str) -> str:
+    return text.split(" #", 1)[0].strip().strip("\"'")
+
+
+def configured_cidrs() -> tuple[list[str], list[str]]:
+    """``(cluster-cidr, service-cidr)`` as k3s's own config files set them:
+    config.yaml, then config.yaml.d in name order; a later file replaces a
+    key, ``key+:`` appends to it. Both list forms and comma pairs."""
+    found: dict[str, list[str]] = {"cluster-cidr": [], "service-cidr": []}
+    files = [CONFIG]
+    if DROPIN_DIR.is_dir():
+        files += sorted(DROPIN_DIR.glob("*.yaml"))
+    for path in files:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        current: list[str] | None = None
+        for line in lines:
+            item = line.strip()
+            if not item or item.startswith("#"):
+                continue
+            if current is not None and item.startswith("- "):
+                current.extend(_scalar(item[2:]).split(","))
+                continue
+            current = None
+            if line[0].isspace() or ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            append = key.endswith("+")
+            key = key.rstrip("+").strip()
+            if key not in found:
+                continue
+            if not append:
+                found[key] = []
+            value = _scalar(value)
+            if not value:
+                current = found[key]
+            else:
+                found[key].extend(_scalar(v) for v in value.strip("[]").split(","))
+    return _networks(found["cluster-cidr"]), _networks(found["service-cidr"])
+
+
+def flannel_cidrs() -> list[str]:
+    try:
+        text = FLANNEL_ENV.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    values = []
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key in ("FLANNEL_NETWORK", "FLANNEL_IPV6_NETWORK"):
+            values.extend(value.split(","))
+    return _networks(values)
+
+
+def cluster_service_cidrs() -> list[str] | None:
+    """The running cluster's ServiceCIDRs, or None when it cannot be asked
+    (no server on this node, apiserver not up)."""
+    if not KUBECONFIG.exists():
+        return None
+    try:
+        result = subprocess.run(
+            [
+                K3S,
+                "kubectl",
+                "--kubeconfig",
+                str(KUBECONFIG),
+                "--request-timeout=5s",
+                "get",
+                "servicecidrs.networking.k8s.io",
+                "-o",
+                "jsonpath={.items[*].spec.cidrs[*]}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return _networks(result.stdout.split()) or None
+
+
+def _ip_json(*args: str) -> list[dict]:
+    result = subprocess.run(
+        ["ip", "-j", *args], capture_output=True, text=True, timeout=10, check=True
+    )
+    return json.loads(result.stdout or "[]")
+
+
+def peers(pod_cidrs: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """``(pod subnets, node addresses, MAC addresses)`` of the other nodes.
+
+    Raises when the routing table cannot be read: the caller then keeps what
+    is loaded, rather than loading a ruleset with no peers.
+    """
+    pods = [ipaddress.ip_network(c) for c in pod_cidrs]
+    subnets: set[str] = set()
+    gateways: set[str] = set()
+    for family in ("-4", "-6"):
+        for route in _ip_json(family, "route", "show", "table", "main"):
+            gateway = route.get("gateway")
+            if not gateway or route.get("protocol") in FOREIGN_PROTOCOLS:
+                continue
+            try:
+                dst = ipaddress.ip_network(route.get("dst", ""), strict=False)
+                ipaddress.ip_address(gateway)
+            except ValueError:
+                continue
+            # A node's slice of a pod network, not the whole of it.
+            if any(
+                dst.version == net.version and dst.prefixlen > net.prefixlen and dst.subnet_of(net)
+                for net in pods
+            ):
+                subnets.add(str(dst))
+                gateways.add(gateway)
+    # The same nodes by hardware address: a peer's host process may send from
+    # another of its addresses (IPv6 source selection) than the one its route
+    # names.
+    macs: set[str] = set()
+    if gateways:
+        for neighbour in _ip_json("neigh", "show"):
+            mac = neighbour.get("lladdr", "")
+            if neighbour.get("dst") in gateways and len(mac) == 17:
+                macs.add(mac.lower())
+    return sorted(subnets), sorted(gateways), sorted(macs)
+
+
+def load_state() -> dict[str, list[str]]:
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return {
+            "pods": _networks(data.get("pods", [])),
+            "services": _networks(data.get("services", [])),
+        }
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"pods": [], "services": []}
+
+
+def save_state(state: dict[str, list[str]]) -> None:
+    """Remember what the running cluster said, for the next boot, when the
+    ruleset is loaded before flannel and the apiserver are up."""
+    try:
+        STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=STATE_FILE.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+        os.replace(tmp, STATE_FILE)
+    except OSError as exc:
+        logging.warning("could not write %s: %s", STATE_FILE, exc)
+
+
+def cluster_cidrs(ask_cluster: bool) -> tuple[list[str], list[str]]:
+    """The pod and Service networks to keep to the cluster.
+
+    What the config sets, plus what the running cluster says (or said, last
+    time it could be asked). The Service networks are asked for only when the
+    config sets none, which is the case on a node that joined a cluster.
+    """
+    pod_config, service_config = configured_cidrs()
+    state = load_state()
+    learned = dict(state)
+    flannel = flannel_cidrs()
+    if flannel:
+        learned["pods"] = flannel
+    if ask_cluster and not service_config:
+        live = cluster_service_cidrs()
+        if live:
+            learned["services"] = live
+    if learned != state:
+        save_state(learned)
+    pods = _networks(pod_config + learned["pods"]) or DEFAULT_POD
+    services = _networks(service_config + learned["services"]) or DEFAULT_SERVICE
+    return pods, services
+
+
+def _set(name: str, kind: str, elements: list[str], interval: bool) -> str:
+    body = f"    type {kind}\n"
+    if interval:
+        body += "    flags interval\n    auto-merge\n"
+    if elements:
+        body += f"    elements = {{ {', '.join(elements)} }}\n"
+    return f"  set {name} {{\n{body}  }}\n"
+
+
+def _v(values: list[str], version: int) -> list[str]:
+    return [v for v in values if ipaddress.ip_network(v, strict=False).version == version]
+
+
+def render(cidrs: list[str], subnets: list[str], gateways: list[str], macs: list[str]) -> str:
+    """One ``nft -f`` script that replaces the table in a single transaction."""
+    trusted = subnets + gateways
+    out = [
+        "# Generated by spatium-cluster-scope.\n",
+        f"add table inet {TABLE}\n",
+        f"delete table inet {TABLE}\n",
+        f"table inet {TABLE} {{\n",
+        _set("cluster4", "ipv4_addr", _v(cidrs, 4), True),
+        _set("cluster6", "ipv6_addr", _v(cidrs, 6), True),
+        _set("peers4", "ipv4_addr", _v(trusted, 4), True),
+        _set("peers6", "ipv6_addr", _v(trusted, 6), True),
+        _set("peer_macs", "ether_addr", macs, False),
+        "  chain prerouting {\n",
+        "    type filter hook prerouting priority raw; policy accept;\n",
+    ]
+    out += [f'    iifname "{name}" accept\n' for name in LOCAL_IFACES]
+    out += [
+        "    ip saddr @peers4 accept\n",
+        "    ip6 saddr @peers6 accept\n",
+        "    ether saddr @peer_macs accept\n",
+        # The node's own addresses are never matched, whatever the CIDRs say,
+        # so a wrong CIDR cannot cut the node off.
+        "    ip daddr @cluster4 fib daddr type != { local, broadcast, multicast } "
+        "counter drop\n",
+        "    ip6 daddr @cluster6 fib daddr type != { local, multicast } counter drop\n",
+        "  }\n",
+        "}\n",
+    ]
+    return "".join(out)
+
+
+def ruleset(ask_cluster: bool = True) -> str:
+    pods, services = cluster_cidrs(ask_cluster)
+    try:
+        found = peers(pods)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # With a table loaded, keep it. With none (boot), load the rule
+        # without peers rather than leave the networks to anyone; the
+        # watcher adds them, and the node's own addresses are never matched.
+        if _loaded():
+            raise
+        logging.warning("no peers yet, routes unreadable: %s", exc)
+        found = ([], [], [])
+    return render(pods + services, *found)
+
+
+def _loaded() -> bool:
+    return (
+        subprocess.run(
+            ["nft", "list", "table", "inet", TABLE],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def apply(text: str) -> bool:
+    result = subprocess.run(
+        ["nft", "-f", "-"],
+        input=text,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        # The transaction failed as a whole: what was loaded is still loaded.
+        logging.error("nft refused the ruleset: %s", result.stderr.strip())
+        return False
+    return True
+
+
+def watch() -> int:
+    """Apply, then re-apply on every route change (a node joining or leaving)
+    and whenever the table has gone (``nft flush ruleset``)."""
+    monitor = subprocess.Popen(["ip", "monitor", "route"], stdout=subprocess.PIPE)
+    assert monitor.stdout is not None
+    fd = monitor.stdout.fileno()
+    last = ""
+    asked_at = 0.0
+    changed = True
+    while True:
+        ask = changed or time.monotonic() - asked_at >= SERVICE_REFRESH_SECONDS
+        if ask:
+            asked_at = time.monotonic()
+        try:
+            text = ruleset(ask)
+            if (text != last or not _loaded()) and apply(text):
+                last = text
+                logging.info("applied")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            logging.warning("keeping what is loaded: %s", exc)
+        changed = bool(select.select([fd], [], [], RESYNC_SECONDS)[0])
+        if changed:
+            # One change is often several route messages: take them together.
+            time.sleep(0.3)
+            while select.select([fd], [], [], 0)[0]:
+                if not os.read(fd, 65536):
+                    logging.error("ip monitor ended")
+                    return 1
+
+
+def main(argv: list[str]) -> int:
+    logging.basicConfig(
+        format="spatium-cluster-scope: %(message)s",
+        level=logging.INFO,
+        stream=sys.stderr,
+    )
+    command = argv[0] if len(argv) == 1 else ""
+    if command == "watch":
+        return watch()
+    if command == "print":
+        sys.stdout.write(ruleset())
+        return 0
+    if command == "apply":
+        # At boot this runs before k3s: there is no cluster to ask.
+        return 0 if apply(ruleset(ask_cluster=False)) else 1
+    logging.error("usage: spatium-cluster-scope apply|watch|print")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
