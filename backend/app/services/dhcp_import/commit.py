@@ -57,6 +57,7 @@ from app.services.dhcp.static_ipam import (
     remove_ipam_for_scope_statics,
     settle_planned_rows,
 )
+from app.services.dhcp.subnet_choice import choose_group_subnet
 from app.services.import_savepoint import entity_savepoint
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
@@ -318,11 +319,33 @@ def _scope_error(exc: Exception) -> str:
     return str(exc)
 
 
-async def _find_subnet(db: AsyncSession, cidr: str, space_id: uuid.UUID | None) -> Subnet | None:
+class _AmbiguousSubnet(Exception):
+    """Several IP spaces hold the network and none is the target group's."""
+
+
+async def _find_subnet(
+    db: AsyncSession, cidr: str, space_id: uuid.UUID | None, group_id: uuid.UUID
+) -> Subnet | None:
+    """The IPAM subnet for ``cidr``. With no space picked and the network in
+    several, the group's own (#6200); raises rather than guess."""
     stmt = select(Subnet).where(Subnet.network == cidr, Subnet.deleted_at.is_(None))
     if space_id is not None:
         stmt = stmt.where(Subnet.space_id == space_id)
-    return (await db.execute(stmt.limit(1))).scalars().first()
+    found = list((await db.execute(stmt)).scalars().all())
+    if len(found) < 2:
+        return found[0] if found else None
+    scoped = set(
+        (await db.execute(select(DHCPScope.subnet_id).where(DHCPScope.group_id == group_id)))
+        .scalars()
+        .all()
+    )
+    chosen = await choose_group_subnet(db, group_id, found, scoped)
+    if chosen is None:
+        raise _AmbiguousSubnet(
+            f"{cidr} is in more than one IP space and none of them is this server group's. "
+            "Pick an IP space, or assign the right subnet to the group."
+        )
+    return chosen
 
 
 async def _existing_scope(
@@ -369,7 +392,10 @@ async def detect_conflicts(
             cidr = _canonical_cidr(raw)
         except ValueError:
             continue
-        subnet = await _find_subnet(db, cidr, ipam_space_id)
+        try:
+            subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+        except _AmbiguousSubnet:
+            continue  # nothing to show for it; the commit refuses the scope
         existing_scope_id: str | None = None
         pool_count = res_count = 0
         soft_deleted = False
@@ -568,7 +594,10 @@ async def _commit_one_scope(
     rollback so a failed scope doesn't poison the next one."""
     cidr = _canonical_cidr(parsed.subnet_cidr)
 
-    subnet = await _find_subnet(db, cidr, ipam_space_id)
+    try:
+        subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+    except _AmbiguousSubnet as exc:
+        return CommitScopeResult(subnet_cidr=cidr, action_taken="failed", error=str(exc))
     subnet_created = False
     if subnet is None:
         if ipam_space_id is None or ipam_block_id is None:

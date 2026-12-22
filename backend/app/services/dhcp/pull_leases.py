@@ -82,9 +82,10 @@ from app.models.dhcp import (
     DHCPPool,
     DHCPScope,
     DHCPServer,
+    DHCPServerGroup,
     DHCPStaticAssignment,
 )
-from app.models.ipam import IPAddress, Subnet
+from app.models.ipam import IPAddress, IPSpace, Subnet
 from app.services.dhcp.ipam_mirror import (
     insert_ipam_mirror_row,
     lease_hostname_suppressed_subnets,
@@ -97,6 +98,7 @@ from app.services.dhcp.static_ipam import (
     remove_ipam_for_gone_statics,
     upsert_ipam_for_static,
 )
+from app.services.dhcp.subnet_choice import choose_group_subnet
 from app.services.dhcp.windows_failover import (
     GroupObservations,
     Verdict,
@@ -631,6 +633,10 @@ async def _pull_leases_core(
             return result
 
     subnets = await _load_subnet_cache(db)
+    # #6200 — the same network in several IP spaces: decided once, before
+    # anything is written, for the scopes and the leases alike.
+    shared = await _shared_networks(db, server.server_group_id, subnets)
+    _warn_shared_networks(shared, wire_scopes, wire, result)
 
     # Phase 1 — topology (scopes + pools + reservations). Optional: only
     # runs for drivers that expose ``get_scopes``. For each scope whose
@@ -646,7 +652,7 @@ async def _pull_leases_core(
             if observations is not None and not _owns_scope(server, wscope, observations, result):
                 continue
             await _upsert_scope(
-                db, server, wscope, subnets, result, apply=apply, snapshot_at=snapshot_at
+                db, server, wscope, subnets, shared, result, apply=apply, snapshot_at=snapshot_at
             )
         # The reservation mirrors' subnets are in ``touched_subnet_ids`` and
         # recounted with the lease mirrors' after the pull, never here: the
@@ -701,10 +707,15 @@ async def _pull_leases_core(
     # makes a renewal wait for an expiry sweep that holds the row, so the
     # per-address read below (``populate_existing``) sees what the sweep
     # committed rather than a stale ``state='active'`` (#3624).
+    def lease_subnet(ip: str) -> Subnet | None:
+        found = _find_containing_subnet(ip, subnets, preferred_subnet_ids=preferred_subnet_ids)
+        if found is None:
+            return None
+        choice = shared.get(ipaddress.ip_network(str(found.network), strict=False))
+        return found if choice is None else choice.subnet
+
     wire_subnet = {
-        lease.get("ip_address"): _find_containing_subnet(
-            lease["ip_address"], subnets, preferred_subnet_ids=preferred_subnet_ids
-        )
+        lease.get("ip_address"): lease_subnet(lease["ip_address"])
         for lease in wire
         if lease.get("ip_address")
     }
@@ -728,9 +739,7 @@ async def _pull_leases_core(
         ).scalars():
             sid = scope_subnet_ids.get(held.scope_id) if held.scope_id else None
             if sid is None:
-                held_subnet = _find_containing_subnet(
-                    str(held.ip_address), subnets, preferred_subnet_ids=preferred_subnet_ids
-                )
+                held_subnet = lease_subnet(str(held.ip_address))
                 sid = held_subnet.id if held_subnet is not None else None
             if sid is not None:
                 mirror_keys.add((sid, norm_ip(str(held.ip_address))))
@@ -1013,9 +1022,7 @@ async def _pull_leases_core(
         # lease's scope FK when present, else longest-prefix match.
         stale_subnet_id = scope_subnet_ids.get(stale.scope_id) if stale.scope_id else None
         if stale_subnet_id is None:
-            stale_containing = _find_containing_subnet(
-                stale.ip_address, subnets, preferred_subnet_ids=preferred_subnet_ids
-            )
+            stale_containing = lease_subnet(str(stale.ip_address))
             stale_subnet_id = stale_containing.id if stale_containing else None
         if apply:
             # Shared teardown: revoke DDNS (best-effort) → delete the
@@ -1216,6 +1223,83 @@ async def _load_subnet_cache(db: AsyncSession) -> list[tuple[Subnet, ipaddress._
     return out
 
 
+@dataclass
+class _SharedNetwork:
+    """A network several IP spaces hold, and which subnet this group's is."""
+
+    subnet: Subnet | None  # None: cannot be told, so nothing is written
+    spaces: list[str]
+    group_name: str
+    # Spaces whose subnet also carries a scope of the group (an earlier
+    # duplicate) and is not the one chosen.
+    stray: list[str]
+
+
+async def _shared_networks(
+    db: AsyncSession,
+    group_id: Any,
+    subnets: list[tuple[Subnet, ipaddress._BaseNetwork]],
+) -> dict[ipaddress._BaseNetwork, _SharedNetwork]:
+    by_net: dict[ipaddress._BaseNetwork, list[Subnet]] = {}
+    for subnet, net in subnets:
+        by_net.setdefault(net, []).append(subnet)
+    duplicated = {net: found for net, found in by_net.items() if len(found) > 1}
+    if not duplicated:
+        return {}
+    scoped = set(await _load_scope_cache(db, group_id))
+    group = await db.get(DHCPServerGroup, group_id) if group_id else None
+    names = {
+        space_id: name
+        for space_id, name in (await db.execute(select(IPSpace.id, IPSpace.name))).all()
+    }
+    out: dict[ipaddress._BaseNetwork, _SharedNetwork] = {}
+    for net, found in duplicated.items():
+        chosen = await choose_group_subnet(db, group_id, found, scoped)
+        out[net] = _SharedNetwork(
+            subnet=chosen,
+            spaces=sorted(names.get(s.space_id, "?") for s in found),
+            group_name=group.name if group is not None else "",
+            stray=sorted(
+                names.get(s.space_id, "?") for s in found if s.id in scoped and s is not chosen
+            ),
+        )
+    return out
+
+
+def _warn_shared_networks(
+    shared: dict[ipaddress._BaseNetwork, _SharedNetwork],
+    wire_scopes: list[dict[str, Any]],
+    wire: list[dict[str, Any]],
+    result: PullLeasesResult,
+) -> None:
+    """Say once per network the server uses that it could not be placed."""
+    if not shared:
+        return
+    used: set[ipaddress._BaseNetwork] = set()
+    for wscope in wire_scopes:
+        cidr = wscope.get("subnet_cidr")
+        if cidr:
+            used.add(ipaddress.ip_network(cidr, strict=False))
+    addresses = [ipaddress.ip_address(x["ip_address"]) for x in wire if x.get("ip_address")]
+    used.update(net for net in shared if any(address in net for address in addresses))
+    for net in sorted(used & set(shared), key=str):
+        choice = shared[net]
+        where = ", ".join(choice.spaces)
+        if choice.subnet is None:
+            result.warnings.append(
+                f"scope {net}: this network is in IP spaces {where} and none of them can be "
+                f"told apart as server group {choice.group_name!r}'s, so nothing was imported "
+                f"or changed for it. Assign the right subnet (or its block or space) to that "
+                f"group."
+            )
+        elif choice.stray:
+            result.warnings.append(
+                f"scope {net}: server group {choice.group_name!r} also has a scope for it in IP "
+                f"space {', '.join(choice.stray)}, which is no longer refreshed. Deleting that "
+                f"scope would delete the scope on the Windows server too."
+            )
+
+
 async def _load_scope_cache(db: AsyncSession, group_id: Any) -> dict[Any, Any]:
     """Map ``subnet_id -> scope_id`` for active scopes served by this
     server's group. Windows leases have no scope backlink until we
@@ -1304,6 +1388,7 @@ async def _upsert_scope(
     server: DHCPServer,
     wscope: dict[str, Any],
     subnets: list[tuple[Subnet, ipaddress._BaseNetwork]],
+    shared: dict[ipaddress._BaseNetwork, _SharedNetwork],
     result: PullLeasesResult,
     *,
     apply: bool,
@@ -1312,7 +1397,8 @@ async def _upsert_scope(
     """Upsert one Windows-reported scope + its pools + its reservations.
 
     Matching: the scope's ``subnet_cidr`` must exactly match an existing
-    IPAM ``Subnet.network`` (prefix-length identical). No auto-create.
+    IPAM ``Subnet.network`` (prefix-length identical). No auto-create. A network
+    several IP spaces hold is placed by ``shared``, or left alone (#6200).
 
     Pools + statics are **diff-merged** against the wire, not replaced (#620).
     They used to be replaced: a Core ``DELETE`` of every pool + reservation
@@ -1340,10 +1426,12 @@ async def _upsert_scope(
         return
 
     matching_subnet: Subnet | None = None
-    for subnet, net in subnets:
-        if net == target:
-            matching_subnet = subnet
-            break
+    if target in shared:
+        matching_subnet = shared[target].subnet
+        if matching_subnet is None:
+            return  # warned by ``_warn_shared_networks``
+    else:
+        matching_subnet = next((s for s, net in subnets if net == target), None)
     if matching_subnet is None:
         result.scopes_skipped_no_subnet += 1
         return
