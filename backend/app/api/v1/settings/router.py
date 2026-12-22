@@ -4290,7 +4290,7 @@ async def delete_audit_target(target_id: uuid.UUID, current_user: SuperAdmin, db
 
 @router.post("/audit-forward-targets/{target_id}/test")
 async def test_audit_target(
-    target_id: uuid.UUID, current_user: SuperAdmin, db: DB
+    target_id: uuid.UUID, request: Request, current_user: SuperAdmin, db: DB
 ) -> dict[str, Any]:
     """Send a synthetic event to one target and report success / error.
 
@@ -4317,6 +4317,7 @@ async def test_audit_target(
         "user_id": str(current_user.id),
         "user_display_name": current_user.display_name,
         "auth_source": "local",
+        "source_ip": get_trusted_client_ip(request),
         "changed_fields": [],
         "old_value": None,
         "new_value": None,

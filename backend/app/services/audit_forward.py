@@ -40,6 +40,7 @@ See ``docs/OBSERVABILITY.md`` for the operator-facing view.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import re
 import socket
@@ -126,6 +127,10 @@ def _serialize(row: AuditLog) -> dict[str, Any]:
         "user_id": str(row.user_id) if row.user_id else None,
         "user_display_name": row.user_display_name,
         "auth_source": row.auth_source,
+        # The address the request came from, as the row holds it (#6069).
+        # ``None`` when the row records none: worker and beat changes, and
+        # the many handlers that do not set it.
+        "source_ip": str(row.source_ip) if row.source_ip else None,
         "changed_fields": row.changed_fields or [],
         "old_value": row.old_value,
         "new_value": row.new_value,
@@ -263,6 +268,21 @@ def _payload_syslog_severity(payload: dict[str, Any]) -> int:
     return _SEVERITY_SUCCESS
 
 
+def _payload_source_address(
+    payload: dict[str, Any],
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The source address for the CEF / LEEF address keys, which a collector
+    types as an IP: ``None`` when there is none or it does not parse, so the
+    key is left out. An IPv6 zone id (``%eth0``) is dropped."""
+    value = payload.get("source_ip")
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return None
+
+
 def _hostname() -> str:
     return socket.gethostname() or "spatiumddi"
 
@@ -337,10 +357,19 @@ def _render_cef(payload: dict[str, Any]) -> str:
         ]
     )
 
+    # CEF types ``src`` as an IPv4 address. An IPv6 one goes in the labelled
+    # custom field the dictionary reserves for the source.
+    address = _payload_source_address(payload)
+    ipv4 = str(address) if address is not None and address.version == 4 else None
+    ipv6 = str(address) if address is not None and address.version == 6 else None
+
     ext_fields: list[tuple[str, Any]] = [
         ("act", payload.get("action")),
         ("outcome", payload.get("result")),
         ("suser", payload.get("user_display_name")),
+        ("src", ipv4),
+        ("c6a2Label", "Source IPv6 Address" if ipv6 else None),
+        ("c6a2", ipv6),
         ("duser", payload.get("resource_display")),
         ("cs1Label", "resource_type"),
         ("cs1", payload.get("resource_type")),
@@ -421,6 +450,9 @@ def _render_leef(payload: dict[str, Any]) -> str:
         + _LEEF_DELIMITER
     )
 
+    # LEEF's ``src`` takes IPv4 or IPv6.
+    address = _payload_source_address(payload)
+
     fields: list[tuple[str, Any]] = [
         ("devTime", _payload_timestamp(payload)),
         # NUMERIC. LEEF 2.0 defines ``sev`` as an integer 1-10, so a
@@ -434,6 +466,7 @@ def _render_leef(payload: dict[str, Any]) -> str:
         ("outcome", payload.get("result")),
         ("usrName", payload.get("user_display_name")),
         ("userId", payload.get("user_id")),
+        ("src", str(address) if address is not None else None),
         ("resourceType", payload.get("resource_type")),
         ("resourceId", payload.get("resource_id")),
         ("resource", payload.get("resource_display")),
@@ -677,6 +710,8 @@ def _payload_summary_lines(payload: dict[str, Any]) -> tuple[str, str]:
     result = payload.get("result") or "success"
     title = f"{action} · {rtype}".strip(" ·")
     body = f"{rid} ({result}) by {user}".strip()
+    if payload.get("source_ip"):
+        body = f"{body} from {payload['source_ip']}"
     return title, body
 
 
@@ -908,6 +943,8 @@ def _smtp_subject_body(payload: dict[str, Any]) -> tuple[str, str]:
             f"Result: {payload.get('result', 'success')}",
             f"Timestamp: {payload.get('timestamp', '')}",
         ]
+        if payload.get("source_ip"):
+            body_lines.insert(3, f"Source IP: {payload['source_ip']}")
         if summary:
             body_lines.extend(["", summary])
     return subject, "\n".join(body_lines)
