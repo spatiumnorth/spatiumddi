@@ -138,6 +138,9 @@ UNGATED_BEAT_TASKS: Final[dict[str, str]] = {
     "app.tasks.upgrade_orchestrator.release_lingering_shared_tag_hold": (
         "core appliance upgrade orchestration"
     ),
+    "app.tasks.upgrade_orchestrator.release_expired_lb_exclusions": (
+        "core appliance upgrade orchestration: removes a drain's leftover MetalLB exclusion label"
+    ),
     "app.tasks.firewall_lint_scan.scan_firewall_extra": (
         "one-time advisory audit of stored firewall_extra values; DB-only, writes "
         "audit rows, never touches a host"
