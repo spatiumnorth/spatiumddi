@@ -23,6 +23,7 @@ from celery.signals import (
 )
 from celery.worker.consumer import Consumer
 from celery.worker.consumer.connection import Connection as ConnectionStep
+from kombu.transport.redis import QoS as RedisQoS
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 
@@ -1065,7 +1066,8 @@ REDIS_RESULT_CONNECT_TIMEOUT_S = 2.0
 # that lands on a dead Sentinel endpoint.
 REDIS_RESULT_STORE_RETRIES = 2
 # The worker's broker reconnect waits 1 s, then 2 s every time (kombu's own
-# default grows 2, 4, 6 ... up to 30 s).
+# default grows 2, 4, 6 ... up to 30 s). It is the longest wait itself: kombu
+# caps every wait at ``interval_max`` (#6068).
 CONSUMER_RECONNECT_INTERVAL_MAX_S = 2.0
 # Name resolution is not bounded by any socket timeout (#1754). The worker
 # pods run with ``dnsConfig`` options ``timeout:2 attempts:2``
@@ -1210,11 +1212,16 @@ class SpatiumConsumer(Consumer):
     binds them on the connection it is about to retry. A capped interval does
     not hammer Sentinel: each attempt is one master lookup, bounded by the
     Sentinel timeouts above (<= 3 s), so a worker sends at most one Sentinel
-    query per 2 s while no master exists. Side effect: celery's
-    ``broker_connection_max_retries`` (100) is now spent in roughly 3.5-8
-    minutes of continuous broker outage instead of ~45, after which the
-    worker exits and its restart policy brings it back; the k8s liveness
-    probe (5 x 30 s) restarts it sooner than either.
+    query per 2 s while no master exists.
+
+    The tries are not limited (``broker_connection_max_retries`` is None,
+    #6068). celery's 100 are about 200 s of these waits, less than the k8s
+    liveness probe allows a broker outage (``app.worker_liveness``), and a
+    worker that spends them with a task running does not exit: it waits for
+    the task, deaf, until the probe kills both. Exiting gains nothing either,
+    a restarted process only connects again. So the probe decides where there
+    is one, and on Docker Compose, where nothing restarts an unhealthy
+    container, the worker is back as soon as the broker is.
     """
 
     class Blueprint(Consumer.Blueprint):
@@ -1240,7 +1247,7 @@ class SpatiumConsumer(Consumer):
             conn.ensure_connection,
             interval_start=1,
             interval_step=1,
-            interval_max=CONSUMER_RECONNECT_INTERVAL_MAX_S - 1,
+            interval_max=CONSUMER_RECONNECT_INTERVAL_MAX_S,
         )
         return super().ensure_connected(conn)
 
@@ -1262,9 +1269,16 @@ class SpatiumConsumer(Consumer):
         being thrown away, so a failed restore is logged and the reconnect
         goes on; the message stays in kombu's unacked index and is
         redelivered by its visibility-timeout restore, as for a lost worker.
+
+        A task that is still running is acknowledged later, when it ends, and
+        celery sends that on the channel it was delivered on: the same
+        AttributeError, out of the event loop this time, stopped the worker
+        with exit code 1 (#6068). So the old channels' acknowledgements are
+        sent over a new connection instead.
         """
         connection = self.connection
         if connection is not None:
+            self._settle_over_a_new_connection(connection)
             real_close = connection.close
 
             def close_tolerating_failed_restore() -> None:
@@ -1279,9 +1293,49 @@ class SpatiumConsumer(Consumer):
             connection.close = close_tolerating_failed_restore
         super().on_connection_error_after_connected(exc)
 
+    def _settle_over_a_new_connection(self, connection: Any) -> None:
+        """Re-point ``ack`` / ``reject`` of a lost Redis connection's channels.
 
-# kombu's retry_over_time sleeps through fxrange(start, interval_max + start,
-# step), so interval_max=1 with start=1 yields 1, 2, 2, 2 ... seconds.
+        With Redis both are commands on two keys (``unacked`` and
+        ``unacked_index``) by delivery tag, so any connection can send them.
+        Without them a finished task stays unacknowledged and runs again after
+        the visibility timeout.
+        """
+        transport = getattr(connection, "transport", None)
+        for channel in list(getattr(transport, "channels", None) or ()):
+            qos = getattr(channel, "_qos", None)
+            if isinstance(qos, RedisQoS):
+                qos.ack = functools.partial(self._settle, requeue=False)
+                qos.reject = self._settle
+
+    def _settle(self, delivery_tag: str, requeue: bool = False) -> None:
+        """Remove a delivery from the unacked set, or put it back on its queue.
+
+        Nothing may raise: this runs as an event loop callback, where any
+        exception but a lost connection stops the worker. A failure leaves the
+        message unacknowledged, to be redelivered after the visibility timeout.
+        """
+        try:
+            with self.app.connection_for_write() as connection:
+                # ``channel()`` retries a lost broker once; ``default_channel``
+                # would go on retrying and hold up the event loop.
+                qos = connection.channel().qos
+                if requeue:
+                    qos.restore_by_tag(delivery_tag, leftmost=True)
+                else:
+                    qos._remove_from_indices(delivery_tag).execute()
+        except Exception as exc:  # noqa: BLE001 — see above
+            structlog.get_logger(__name__).warning(
+                "celery_late_ack_failed",
+                delivery_tag=delivery_tag,
+                requeue=requeue,
+                error=repr(exc),
+            )
+
+
+# None: never give up on the broker (#6068; SpatiumConsumer says why). celery
+# reads it for beat's connection too, which then waits instead of failing.
+celery_app.conf.broker_connection_max_retries = None
 celery_app.conf.worker_consumer = f"{__name__}:SpatiumConsumer"
 
 
