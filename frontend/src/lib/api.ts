@@ -18129,7 +18129,7 @@ export interface DHCPLeaseHistoryRow {
   client_id: string | null;
   started_at: string | null;
   expired_at: string;
-  // "expired" | "released" | "removed" | "superseded"
+  // "expired" | "released" | "declined" | "removed" | "superseded"
   lease_state: string;
   created_at: string;
 }
