@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import math
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -161,13 +162,10 @@ async def _run_subnet_discovery_async(
                 return await _skip_do_not_probe(db, subnet, probe)
 
             scheduled = dispatched_at is not None
-            queue = SweepQueue()
             stop: list[str | ProbeVerdict] = []
             was_enabled = subnet.discovery_enabled
 
             async def still_wanted() -> bool:
-                if scheduled:
-                    queue.claim(subnet_id_str)
                 # A session of its own: this one would hand back the rows it
                 # already holds.
                 async with factory() as check:
@@ -208,8 +206,6 @@ async def _run_subnet_discovery_async(
                     return await _skip_do_not_probe(db, subnet, why)
                 logger.info("ipam.discovery.stopped", subnet_id=subnet_id_str, reason=why)
                 return {"status": "skipped", "reason": why}
-            finally:
-                queue.close()
             await db.refresh(subnet)
             if sweep is None:
                 # IPv6 or larger than MAX_SWEEP_HOSTS — stamp the run so
@@ -280,8 +276,14 @@ def run_subnet_discovery(
     subnet — #4432)."""
     scheduled = dispatched_at is not None
     queue = SweepQueue()
+    if scheduled and not queue.start(subnet_id_str):
+        # More were queued than there are places: the dispatcher will ask again.
+        queue.close()
+        logger.info("ipam.discovery.no_place", subnet_id=subnet_id_str)
+        return {"status": "skipped", "reason": "no_place"}
     try:
-        outcome = asyncio.run(_run_subnet_discovery_async(subnet_id_str, dispatched_at))
+        with queue.renewing(subnet_id_str) if scheduled else nullcontext():
+            outcome = asyncio.run(_run_subnet_discovery_async(subnet_id_str, dispatched_at))
     except Exception:
         if scheduled:
             queue.release(subnet_id_str, failed=True)

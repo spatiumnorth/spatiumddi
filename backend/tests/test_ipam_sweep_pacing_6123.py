@@ -424,3 +424,38 @@ async def test_a_sweep_stops_when_the_subnet_is_flagged_or_deleted(
     assert outcome["status"] == "skipped"
     assert outcome["reason"] == ("do_not_probe" if change == "do_not_probe" else "subnet_missing")
     assert len(table.asked) < 4094
+
+
+def test_a_dead_workers_place_is_free_again_soon(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A running sweep renews a short lease; nothing renews a dead one's."""
+    from app.services.ipam import sweep_queue
+
+    monkeypatch.setattr(sweep_queue, "RUNNING_TTL_S", 0.4)
+    monkeypatch.setattr(sweep_queue, "HEARTBEAT_S", 0.1)
+    queue = sweep_queue.SweepQueue()
+    alive, dead = str(uuid.uuid4()), str(uuid.uuid4())
+    assert queue.start(alive) and queue.start(dead)
+    assert queue.room() == 0
+
+    with queue.renewing(alive):
+        time.sleep(0.8)
+        assert queue.room() == 1
+        assert queue.waiting(alive) and not queue.waiting(dead)
+
+
+def test_an_old_backlog_does_not_fill_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Messages queued by a release that kept no places (one per subnet per
+    minute) must not all start."""
+    from app.services.ipam.sweep_queue import SweepQueue
+    from app.tasks import ipam_discovery as task
+
+    async def never(*_args: object) -> dict[str, object]:
+        raise AssertionError("swept without a place")
+
+    monkeypatch.setattr(task, "_run_subnet_discovery_async", never)
+    SweepQueue().claim(str(uuid.uuid4()))
+    SweepQueue().claim(str(uuid.uuid4()))
+
+    outcome = task.run_subnet_discovery.run(str(uuid.uuid4()), datetime.now(UTC).isoformat())
+
+    assert outcome == {"status": "skipped", "reason": "no_place"}
