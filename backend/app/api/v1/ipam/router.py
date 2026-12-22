@@ -55,7 +55,7 @@ from app.core.update_nulls import apply_clear_list
 from app.models.address_set import AddressSet
 from app.models.audit import AuditLog
 from app.models.auth import User
-from app.models.dhcp import DHCPPool, DHCPScope, DHCPStaticAssignment
+from app.models.dhcp import DHCPStaticAssignment
 from app.models.dns import DNS_TTL_MAX, DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import (
     IP_ROLES,
@@ -85,6 +85,7 @@ from app.services.approvals.gate import gate_or_execute
 from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
+from app.services.dhcp.pool_ranges import subnet_served_ranges
 from app.services.dhcp.static_ipam import audit_static_removed, sync_static_for_ipam_row
 from app.services.dhcp.windows_writethrough import (
     push_statics_bulk_delete,
@@ -1825,30 +1826,15 @@ async def _remove_linked_statics(
 async def _load_dynamic_pool_ranges(
     db: AsyncSession, subnet_id: uuid.UUID
 ) -> list[tuple[int, int]]:
-    """Return ``[(start_int, end_int)]`` for every dynamic pool on this subnet.
+    """Return ``[(start_int, end_int)]`` for what the dynamic pools on this
+    subnet serve: ``excluded`` / ``reserved`` ranges inside them are cut out
+    (#6198).
 
-    Joins through ``DHCPScope`` because pools hang off scopes, not subnets.
     Returned as packed int tuples for cheap ``ip_int in range`` checks in
     the hot loop of ``allocate_next_ip`` / preview. IPv6 pools are
     represented the same way (``int(IPv6Address)`` fits in Python ints).
     """
-    rows = await db.execute(
-        select(DHCPPool.start_ip, DHCPPool.end_ip)
-        .join(DHCPScope, DHCPScope.id == DHCPPool.scope_id)
-        .where(DHCPScope.subnet_id == subnet_id)
-        .where(DHCPPool.pool_type == "dynamic")
-    )
-    out: list[tuple[int, int]] = []
-    for start_ip, end_ip in rows.all():
-        try:
-            s = int(ipaddress.ip_address(str(start_ip)))
-            e = int(ipaddress.ip_address(str(end_ip)))
-        except (ValueError, TypeError):
-            continue
-        if s > e:
-            s, e = e, s
-        out.append((s, e))
-    return out
+    return await subnet_served_ranges(db, subnet_id)
 
 
 def _ip_int_in_dynamic_pool(ip_int: int, ranges: list[tuple[int, int]]) -> bool:

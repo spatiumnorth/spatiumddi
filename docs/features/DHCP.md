@@ -399,6 +399,8 @@ DHCPPool
 > reservation state, and is served by the endpoints below (#913, corrected
 > in #917).
 
+**Ranges inside a dynamic pool (#6198).** A Windows DHCP import or topology pull stores a Windows scope as it is there: one `dynamic` range with its exclusions as `excluded` pools inside it. Kea has no exclusion ranges, so the Kea renderers cut every `excluded` and `reserved` range of the scope out of its dynamic pools; each remaining part keeps the pool's class and options, and a pool that is covered completely is not rendered. Next-free-address allocation, the discovery sweep and pool occupancy count the same way. A reservation inside an excluded range is still served. The pools API itself keeps refusing to create overlapping pools.
+
 **Range validation (#2500).** `start_ip` / `end_ip` must be valid IPs of the subnet's address family, `start_ip <= end_ip`, and both must lie inside the scope's subnet, for every range type (`dynamic`, `reserved`, `excluded`); otherwise the API answers 422 naming the subnet. Kea rejects a pool outside its subnet's prefix and the whole group stops converging. On update the merged range (stored row under the patch) is checked, but only when `start_ip` / `end_ip` is edited, so pools stored by the importers or the Windows topology pull (which write rows directly, not through this endpoint) stay editable for other fields.
 
 ### Pool occupancy over REST (issue #913)
@@ -418,7 +420,10 @@ GET /api/v1/dhcp/scopes/{scope_id}/pools/occupancy    # every pool, one call
 }
 ```
 
-`assigned` is the count of distinct in-range addresses **unavailable to
+`total` is the number of addresses the pool serves: its range less the
+scope's `excluded` / `reserved` ranges (#6198).
+
+`assigned` is the count of distinct served addresses **unavailable to
 a dynamic client**: active leases *unioned* with in-pool static
 reservations. Both halves matter and neither is obvious from outside:
 

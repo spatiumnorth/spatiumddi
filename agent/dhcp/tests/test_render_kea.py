@@ -257,9 +257,12 @@ def test_render_wire_shape_subnet_and_dynamic_pool(wire_bundle: dict) -> None:
     assert subs[0]["subnet"] == "10.20.0.0/21"
     # id is a stable positive int derived from the CIDR
     assert isinstance(subs[0]["id"], int) and subs[0]["id"] > 0
-    # Only the dynamic pool makes it through — excluded pools are
-    # IPAM-level and must not become Kea lease pools.
-    assert subs[0]["pools"] == [{"pool": "10.20.0.10 - 10.20.7.254"}]
+    # Excluded pools never become Kea lease pools, and the one inside the
+    # dynamic pool is cut out of it (#6198).
+    assert subs[0]["pools"] == [
+        {"pool": "10.20.0.10 - 10.20.0.99"},
+        {"pool": "10.20.0.111 - 10.20.7.254"},
+    ]
 
 
 def test_render_wire_shape_reservation_from_statics(wire_bundle: dict) -> None:

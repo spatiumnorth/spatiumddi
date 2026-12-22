@@ -30,6 +30,7 @@ from app.drivers.dhcp.base import (
     ScopeDef,
     StaticAssignmentDef,
 )
+from app.services.dhcp.pool_ranges import served_segments
 
 logger = structlog.get_logger(__name__)
 
@@ -324,10 +325,29 @@ def _render_option_data(
     return out
 
 
+def _render_dynamic_pools(
+    pools: Iterable[PoolDef], *, address_family: str = "ipv4"
+) -> list[dict[str, Any]]:
+    """Kea's ``pools``. Kea has no exclusions, so the scope's ``excluded`` and
+    ``reserved`` ranges are cut out of the dynamic pools (#6198); each part
+    keeps the pool's class and options. A pool nothing overlaps renders as
+    stored."""
+    pools = list(pools)
+    out: list[dict[str, Any]] = []
+    for pool in pools:
+        if pool.pool_type != "dynamic":
+            continue
+        rendered = _render_pool(pool, address_family=address_family)
+        segments = served_segments(pool, pools)
+        if segments is None:
+            out.append(rendered)
+            continue
+        address = type(ipaddress.ip_address(pool.start_ip))
+        out.extend({**rendered, "pool": f"{address(s)} - {address(e)}"} for s, e in segments)
+    return out
+
+
 def _render_pool(pool: PoolDef, *, address_family: str = "ipv4") -> dict[str, Any]:
-    # Kea expresses "excluded" / "reserved" pools indirectly via
-    # reservations + pool boundaries. We emit dynamic pools only; excluded
-    # ranges are conveyed to the agent as metadata for boundary splitting.
     d: dict[str, Any] = {"pool": f"{pool.start_ip} - {pool.end_ip}"}
     if pool.class_restriction:
         d["client-class"] = pool.class_restriction
@@ -413,7 +433,6 @@ def _render_scope(scope: ScopeDef) -> dict[str, Any]:
         serve_addresses = True
         serve_options = True
 
-    dynamic_pools = [p for p in scope.pools if p.pool_type == "dynamic"] if serve_addresses else []
     # DHCPv6 prefix delegation (issue #368) — pd-pools render only on a
     # stateful v6 subnet6. v4 / stateless / slaac never carry them.
     pd_pools = (
@@ -425,7 +444,7 @@ def _render_scope(scope: ScopeDef) -> dict[str, Any]:
         # Kea names the CIDR field "subnet" and the pool list "pools" in
         # both Dhcp4 and Dhcp6 modes.
         "subnet": scope.subnet_cidr,
-        "pools": [_render_pool(p, address_family=af) for p in dynamic_pools],
+        "pools": (_render_dynamic_pools(scope.pools, address_family=af) if serve_addresses else []),
         # A pure-SLAAC subnet has no DHCP role, so host reservations (which
         # assign addresses / host-specific options) are dropped too.
         "reservations": (

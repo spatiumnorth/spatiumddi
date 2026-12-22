@@ -4,13 +4,14 @@ Occupancy is computed from the mirrored ``DHCPLease`` rows rather than a
 per-driver statistics call, so it works identically for Kea and Windows
 DHCP (both pull active leases into ``dhcp_lease``) with no agent-protocol
 change. A dynamic pool's *assigned* count is the number of distinct
-addresses inside ``[start_ip, end_ip]`` that are unavailable to a dynamic
+addresses it serves (its range, less the scope's ``excluded`` / ``reserved``
+ranges, #6198) that are unavailable to a dynamic
 client: active-lease IPs **union** in-pool static reservations. Reservations
 are counted even when the reserved device is currently offline (no active
 lease) — the address is still withheld from the dynamic set, so counting
 leases alone under-reports exhaustion (#631). The union (not a sum) keeps a
 reserved-and-currently-online device from being double-counted. *Total* is
-the address count of the inclusive range.
+the count of served addresses.
 
 This is the data source for both the ``find_dhcp_pool_occupancy`` MCP tool
 and the ``dhcp_pool_exhaustion`` alert evaluator.
@@ -28,6 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dhcp import DHCPLease, DHCPPool, DHCPStaticAssignment
+from app.services.dhcp.pool_ranges import WITHHELD_POOL_TYPES, served_segments
 
 
 @dataclass(frozen=True)
@@ -62,69 +64,23 @@ def pool_total_addresses(start_ip: str, end_ip: str) -> int:
     return n if n > 0 else 0
 
 
-def _ints_in_range(ips: Iterable[object], start: int, end: int) -> set[int]:
-    """Distinct integer IPs from ``ips`` that fall inside ``[start, end]``.
-
-    Malformed / wrong-family values are skipped rather than raising, so a bad
-    row can't blow up occupancy.
-    """
-    out: set[int] = set()
-    for ip in ips:
-        try:
-            value = int(ipaddress.ip_address(str(ip)))
-        except (ValueError, TypeError):
-            continue
-        if start <= value <= end:
-            out.add(value)
-    return out
-
-
 async def compute_pool_occupancy(db: AsyncSession, pool: DHCPPool) -> PoolOccupancy:
-    """Return live occupancy for one pool.
-
-    ``assigned`` is the count of distinct in-range addresses that are
-    unavailable to a dynamic client: active-lease IPs union in-pool static
-    reservations (#631). Reservations are soft-delete-filtered by the global
-    ORM listener. Range membership is checked in Python (ints) rather than via
-    an INET SQL cast so leases + reservations share one comparison path.
-    """
-    total = pool_total_addresses(pool.start_ip, pool.end_ip)
-    if total == 0:
-        # Malformed / inverted / mixed-family range — skip the DB query
-        # entirely so a bad pool can't make occupancy blow up.
-        return PoolOccupancy(assigned=0, total=0)
-    start = int(ipaddress.ip_address(str(pool.start_ip)))
-    end = int(ipaddress.ip_address(str(pool.end_ip)))
-    lease_ips = (
-        (
-            await db.execute(
-                select(DHCPLease.ip_address)
-                .where(DHCPLease.scope_id == pool.scope_id)
-                .where(DHCPLease.state == "active")
-            )
-        )
-        .scalars()
-        .all()
-    )
-    reservation_ips = (
-        (
-            await db.execute(
-                select(DHCPStaticAssignment.ip_address).where(
-                    DHCPStaticAssignment.scope_id == pool.scope_id
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    occupied = _ints_in_range(lease_ips, start, end) | _ints_in_range(reservation_ips, start, end)
-    return PoolOccupancy(assigned=len(occupied), total=total)
+    """Return live occupancy for one pool. See :func:`compute_pool_occupancy_batch`."""
+    return (await compute_pool_occupancy_batch(db, [pool]))[pool.id]
 
 
 async def compute_pool_occupancy_batch(
     db: AsyncSession, pools: Sequence[DHCPPool]
 ) -> dict[uuid.UUID, PoolOccupancy]:
     """Occupancy for many pools in a single lease query (no N+1).
+
+    ``total`` is what the pool serves: the scope's ``excluded`` / ``reserved``
+    ranges inside it are not leasable, so they count in neither number (#6198).
+    ``assigned`` is the count of distinct served addresses that are unavailable
+    to a dynamic client: active-lease IPs union in-pool static reservations
+    (#631). Reservations are soft-delete-filtered by the global ORM listener.
+    Range membership is checked in Python (ints) rather than via an INET SQL
+    cast so leases + reservations share one comparison path.
 
     Fetches the distinct active-lease ``(scope_id, ip)`` pairs for every
     scope the pools live in with one query, then buckets them into pool
@@ -176,11 +132,33 @@ async def compute_pool_occupancy_batch(
     _bucket(lease_rows)
     _bucket(reservation_rows)
 
+    withheld_rows = (
+        (
+            await db.execute(
+                select(DHCPPool).where(
+                    DHCPPool.scope_id.in_(scope_ids),
+                    DHCPPool.pool_type.in_(WITHHELD_POOL_TYPES),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    withheld: dict[uuid.UUID, list[DHCPPool]] = {}
+    for row in withheld_rows:
+        withheld.setdefault(row.scope_id, []).append(row)
+
     for pool in valid:
-        start = int(ipaddress.ip_address(str(pool.start_ip)))
-        end = int(ipaddress.ip_address(str(pool.end_ip)))
-        assigned = sum(1 for v in by_scope.get(pool.scope_id, ()) if start <= v <= end)
-        result[pool.id] = PoolOccupancy(assigned=assigned, total=totals[pool.id])
+        segments = served_segments(pool, withheld.get(pool.scope_id, []))
+        if segments is None:
+            start = int(ipaddress.ip_address(str(pool.start_ip)))
+            end = int(ipaddress.ip_address(str(pool.end_ip)))
+            segments = [(start, end)]
+        assigned = sum(
+            1 for v in by_scope.get(pool.scope_id, ()) if any(s <= v <= e for s, e in segments)
+        )
+        total = sum(e - s + 1 for s, e in segments)
+        result[pool.id] = PoolOccupancy(assigned=assigned, total=total)
     return result
 
 

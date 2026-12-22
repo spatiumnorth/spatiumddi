@@ -610,6 +610,65 @@ def _dynamic_pool(p: dict[str, Any], *, address_family: str) -> dict[str, Any]:
     return out
 
 
+# Kea has no exclusion ranges, so the scope's ``excluded`` / ``reserved`` ones
+# are cut out of its dynamic pools here (#6198). Mirrors
+# ``_render_dynamic_pools`` in the backend driver and
+# ``app/services/dhcp/pool_ranges.py``.
+_WITHHELD_POOL_TYPES = ("excluded", "reserved")
+
+
+def _pool_bounds(p: dict[str, Any]) -> tuple[int, int] | None:
+    try:
+        a = int(ipaddress.ip_address(str(p["start_ip"])))
+        b = int(ipaddress.ip_address(str(p["end_ip"])))
+    except (KeyError, ValueError):
+        return None
+    return min(a, b), max(a, b)
+
+
+def _dynamic_pools(
+    pools: list[dict[str, Any]], *, address_family: str
+) -> list[dict[str, Any]]:
+    """Kea's ``pools`` for a scope. A pool that a withheld range overlaps is
+    rendered as the parts left of it, each with the pool's class and options;
+    one nothing overlaps renders as sent."""
+    withheld = sorted(
+        b
+        for p in pools
+        if p.get("pool_type") in _WITHHELD_POOL_TYPES
+        and (b := _pool_bounds(p)) is not None
+    )
+    out: list[dict[str, Any]] = []
+    for p in pools:
+        if (p.get("pool_type") or "dynamic") != "dynamic":
+            continue
+        rendered = _dynamic_pool(p, address_family=address_family)
+        bounds = _pool_bounds(p)
+        cuts = (
+            [(s, e) for s, e in withheld if s <= bounds[1] and e >= bounds[0]]
+            if bounds
+            else []
+        )
+        if bounds is None or not cuts:
+            out.append(rendered)
+            continue
+        low, end = bounds
+        segments: list[tuple[int, int]] = []
+        for s, e in cuts:
+            if e < low:
+                continue
+            if s > low:
+                segments.append((low, s - 1))
+            low = e + 1
+        if low <= end:
+            segments.append((low, end))
+        address = type(ipaddress.ip_address(str(p["start_ip"])))
+        out.extend(
+            {**rendered, "pool": f"{address(s)} - {address(e)}"} for s, e in segments
+        )
+    return out
+
+
 def _pd_pool_v6(p: dict[str, Any]) -> dict[str, Any] | None:
     """Render a DHCPv6 prefix-delegation pool dict (issue #368).
 
@@ -744,16 +803,12 @@ def _scope_to_subnet6(
         "id": _stable_subnet_id(cidr),
         "subnet": cidr,
     }
-    # Only dynamic pools become Kea lease pools; excluded/reserved ranges
-    # are IPAM-level bookkeeping. SLAAC / stateless subnets serve no pools.
+    # Only dynamic pools become Kea lease pools, less the excluded/reserved
+    # ranges inside them. SLAAC / stateless subnets serve no pools.
     if serve_addresses:
-        dyn = [
-            p
-            for p in (scope.get("pools") or [])
-            if (p.get("pool_type") or "dynamic") == "dynamic"
-        ]
-        if dyn:
-            out["pools"] = [_dynamic_pool(p, address_family="ipv6") for p in dyn]
+        pools = _dynamic_pools(scope.get("pools") or [], address_family="ipv6")
+        if pools:
+            out["pools"] = pools
         # Prefix-delegation pools (issue #368) — drop malformed rows.
         pd = [
             p
@@ -1007,15 +1062,11 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
         "id": _stable_subnet_id(cidr),
         "subnet": cidr,
     }
-    # Only dynamic pools are Kea lease pools; excluded/reserved ranges
-    # are IPAM-level bookkeeping and must NOT be offered as pools.
-    dyn = [
-        p
-        for p in (scope.get("pools") or [])
-        if (p.get("pool_type") or "dynamic") == "dynamic"
-    ]
-    if dyn:
-        out["pools"] = [_dynamic_pool(p, address_family="ipv4") for p in dyn]
+    # Only dynamic pools are Kea lease pools; excluded/reserved ranges must
+    # NOT be offered, on their own or inside a dynamic pool (#6198).
+    pools = _dynamic_pools(scope.get("pools") or [], address_family="ipv4")
+    if pools:
+        out["pools"] = pools
     opts = _options_from_mapping(scope.get("options"))
     if opts:
         out["option-data"] = opts
