@@ -547,11 +547,11 @@ Located at [`app/drivers/dns/windows.py`](https://github.com/spatiumnorth/spatiu
 | Rendering (`render_server_config`, etc.) | Returns empty string | SpatiumDDI does not write named.conf-style config for Windows DNS. |
 | `reload_*` | No-op | AD replication handles zone propagation across DCs. |
 
-Supported record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `PTR`, `SRV`, `NS`, `TLSA`.
+Supported record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `PTR`, `SRV`, `NS`, `TLSA`, `CAA`, `SSHFP`, `NAPTR`.
 
 ### 3.2 Path B — WinRM + PowerShell (credentials required)
 
-Activated when `DNSServer.credentials_encrypted` is set. Does **not** replace Path A for record writes; it complements it.
+Activated when `DNSServer.credentials_encrypted` is set. Record writes then go over WinRM instead of Path A.
 
 | Operation | Mechanism | Notes |
 |---|---|---|
@@ -560,7 +560,17 @@ Activated when `DNSServer.credentials_encrypted` is set. Does **not** replace Pa
 | Delete zone | `Remove-DnsServerZone -Name <n> -Force` | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
 | Pull records | `Get-DnsServerResourceRecord -ZoneName <n>` | Sidesteps AXFR ACLs on AD-integrated zones. Returns JSON that the driver normalises into `RecordData`. |
 | Test connection | `(Get-DnsServerSetting -All).BuildNumber` | Cheap probe used by the `POST /dns/test-windows-credentials` endpoint and the UI's Test button. |
-| Record writes | **Still RFC 2136** | PowerShell-per-record would be too slow for hot writes. |
+| Record writes | `Add-` / `Remove-DnsServerResourceRecord`, batched per zone | See below for TXT, NAPTR, CAA, SSHFP, TLSA and the apex NS. |
+
+**Writes never leave less than they found (#6163).** A write reads the records at `(name, type)`, removes them and adds the new set; if an add is refused it removes what it added and puts the old records back, then reports the failure.
+
+**Types the cmdlets cannot carry** live in [`drivers/dns/_windows_rrset.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/_windows_rrset.py), verified on Windows Server 2025:
+
+* `Get-DnsServerResourceRecord` returns only the **first string** of a TXT record, so TXT is read with `Resolve-DnsName` against the server itself; if the answer count does not match, the names are marked partial and never overwritten (#6166).
+* `-DescriptiveText` takes one string of at most 254 bytes. Longer TXT and NAPTR are added with `dnscmd /RecordAdd` and removed with `Remove-DnsServerResourceRecord -Name -RRType` (piping the records into `Remove-` silently does nothing for them).
+* CAA, SSHFP and TLSA are added with `-Type <n> -RecordData <hex>` and read back from the raw record data (#6167).
+* The apex NS set is only added to, and a deleted value removed, never the last one (#6156).
+* A single-label target is qualified against the zone before writing (#6162).
 
 ### 3.3 Credentials
 

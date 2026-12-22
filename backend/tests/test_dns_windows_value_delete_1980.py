@@ -51,13 +51,6 @@ def test_singular_hostname_types_compare_without_trailing_dot() -> None:
     assert "-eq 'mail.example.com'" in script
 
 
-def test_singular_txt_is_escaped_joined_and_case_sensitive() -> None:
-    script = _ps_apply_record(_del('"a\'b"', "TXT"))
-    # Joined the way the pull reads it, compared with -ceq (TXT is not a
-    # name), and the single quote doubled inside the PS literal.
-    assert "(@($_.RecordData.DescriptiveText) -join '') -ceq 'a''b'" in script
-
-
 def test_singular_cname_still_deletes_the_whole_name() -> None:
     assert "Where-Object" not in _ps_apply_record(_del("t.example.com.", "CNAME"))
 
@@ -74,7 +67,7 @@ def test_batch_delete_carries_the_value_and_filters() -> None:
     assert all(o["rm"] == 1 and o["m"] == [] for o in ops)
     assert "$_.dv" in script and "$rd=$_.RecordData" in script
     # Every value-matchable type has a branch; anything else keeps the record.
-    for t in ("'A'{", "'AAAA'{", "'NS'{", "'PTR'{", "'MX'{", "'TXT'{", "default{$false}"):
+    for t in ("'A'{", "'AAAA'{", "'NS'{", "'PTR'{", "'MX'{", "default{$false}"):
         assert t in script
 
 
