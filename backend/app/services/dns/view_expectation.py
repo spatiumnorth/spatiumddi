@@ -13,11 +13,15 @@ The rule is the bundle's own (:func:`~app.services.dns.pool_geo.records_for_view
 over :func:`~app.services.dns.tsig.zone_holding_views`). Records the read view
 does not hold are looked for in a view that does, read with that view's own
 transfer key, so leaving them out of the first comparison hides nothing.
+
+The first view is read with fallback keys for a server that has no view keys.
+On one that has them, a fallback's answer is another view's copy and is not
+used (:func:`read_first_view`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,8 +32,12 @@ from app.drivers.dns.base import RecordData, TsigKey
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSZone
 from app.services.dns.pool_geo import GeoSteering, build_geo_steering, records_for_view
 from app.services.dns.tsig import (
+    answered_badkey,
+    group_view_descriptors,
+    is_view_transfer_key,
     legacy_group_key,
     pull_zone_records_signed,
+    server_knows_any_key,
     view_transfer_key,
     zone_holding_views,
 )
@@ -47,6 +55,11 @@ class ViewExpectation:
     views: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: ``(view name, its transfer key)`` to read besides the first transfer.
     other_views: list[tuple[str, TsigKey]] = field(default_factory=list)
+    #: The same, when the first view cannot be read at all.
+    views_without_first: list[tuple[str, TsigKey]] = field(default_factory=list)
+    #: The transfer key of every other view the group renders, those holding
+    #: the zone first.
+    other_keys: list[TsigKey] = field(default_factory=list)
 
     def served_somewhere(self, rows: Sequence[DNSRecord]) -> list[DNSRecord]:
         """``rows`` without the members that must answer nobody (#2292)."""
@@ -82,13 +95,76 @@ async def view_expectation(
     if legacy is None:
         return expect
     live = expect.served_somewhere(rows)
-    covered = {r.id for r in expect.held_by(live, first_view)}
-    for name in expect.views:
-        held = {r.id for r in expect.held_by(live, name)}
-        if held - covered:
-            expect.other_views.append((name, view_transfer_key(legacy, name)))
-            covered |= held
+
+    def cover(covered: set[Any], names: Sequence[str]) -> list[tuple[str, TsigKey]]:
+        """The views to read for the records some of ``names`` holds and
+        ``covered`` does not."""
+        out: list[tuple[str, TsigKey]] = []
+        for name in names:
+            held = {r.id for r in expect.held_by(live, name)}
+            if held - covered:
+                out.append((name, view_transfer_key(legacy, name)))
+                covered |= held
+        return out
+
+    others = [name for name in expect.views if name != first_view]
+    expect.other_views = cover({r.id for r in expect.held_by(live, first_view)}, others)
+    expect.views_without_first = cover(set(), others)
+    others += [
+        str(vd["name"])
+        for vd in await group_view_descriptors(db, zone.group_id)
+        if str(vd["name"]) not in expect.views
+    ]
+    expect.other_keys = [view_transfer_key(legacy, name) for name in others]
     return expect
+
+
+async def read_first_view(
+    expect: ViewExpectation,
+    driver: Any,
+    server: DNSServer,
+    zone_name: str,
+    keys: Sequence[TsigKey | None],
+    view_name: str | None,
+    *,
+    pull: Callable[..., Awaitable[tuple[list[RecordData], TsigKey | None]]] | None = None,
+    **pull_kwargs: Any,
+) -> tuple[list[RecordData] | None, TsigKey | None]:
+    """The first transfer: ``(records, the key that read them)``, or
+    ``(None, None)`` when the view ``view_name`` cannot be read.
+
+    That is a server that answers BADKEY to this view's key and knows another
+    view's: it has view keys, so whatever a fallback key reads is another
+    view's copy. A server that knows none (an agent from before the view keys,
+    or one that has rendered no views yet) is read with the fallback as before.
+    ``pull`` is the transfer, :func:`~app.services.dns.tsig.pull_zone_records_signed`.
+    """
+    addressed = expect.addressed_view(server, view_name) is not None
+
+    async def view_is_unread() -> bool:
+        return await server_knows_any_key(
+            driver, server, zone_name, expect.other_keys, **pull_kwargs
+        )
+
+    try:
+        records, used = await (pull or pull_zone_records_signed)(
+            driver, server, zone_name, keys, view_name=view_name, **pull_kwargs
+        )
+    except Exception as exc:
+        # No fallback key read it either. With another view known to the
+        # server the caller still has that one to read and report.
+        if not (addressed and answered_badkey(exc) and await view_is_unread()):
+            raise
+    else:
+        if not addressed or is_view_transfer_key(used) or not await view_is_unread():
+            return records, used
+    logger.warning(
+        "dns.view_expectation.first_view_unread",
+        zone=zone_name,
+        server=str(server.id),
+        view=view_name,
+    )
+    return None, None
 
 
 async def read_other_views(
@@ -96,13 +172,15 @@ async def read_other_views(
     driver: Any,
     server: DNSServer,
     zone_name: str,
+    views: Sequence[tuple[str, TsigKey]] | None = None,
     **pull_kwargs: Any,
 ) -> tuple[dict[str, list[RecordData]], dict[str, str]]:
-    """``(view name -> records, view name -> error)`` for ``other_views``. A
-    view that cannot be read is reported, never compared."""
+    """``(view name -> records, view name -> error)`` for ``views``, which
+    defaults to ``expect.other_views``. A view that cannot be read is
+    reported, never compared."""
     wires: dict[str, list[RecordData]] = {}
     errors: dict[str, str] = {}
-    for name, key in expect.other_views:
+    for name, key in expect.other_views if views is None else views:
         try:
             wires[name], _ = await pull_zone_records_signed(
                 driver, server, zone_name, [key], view_name=name, **pull_kwargs
@@ -119,4 +197,4 @@ async def read_other_views(
     return wires, errors
 
 
-__all__ = ["ViewExpectation", "read_other_views", "view_expectation"]
+__all__ = ["ViewExpectation", "read_first_view", "read_other_views", "view_expectation"]

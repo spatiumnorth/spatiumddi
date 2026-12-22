@@ -60,6 +60,7 @@ from app.services.dns.tsig import (
 )
 from app.services.dns.view_expectation import (
     ViewExpectation,
+    read_first_view,
     read_other_views,
     view_expectation,
 )
@@ -755,16 +756,20 @@ async def pull_zone_from_server(
     task when the admin wants read-only sync; for the UI "Sync with server"
     button see ``sync_zone_with_server``.
     """
-    primary, driver, keys, view_name = await _resolve_primary_and_driver(db, zone)
-
-    on_wire, _key_used = await pull_zone_records_signed(
+    wire = await prepare_wire_read(db, zone)
+    primary, driver = wire.primary, wire.driver
+    on_wire, _key_used = await read_first_view(
+        wire.expect,
         driver,
         primary,
         zone.name,
-        keys,
-        view_name=view_name,
-        **await _fallback_kwargs(db, primary),
+        wire.keys,
+        wire.view_name,
+        pull=pull_zone_records_signed,
+        **wire.fallback,
     )
+    if on_wire is None:
+        raise _first_view_unread(zone.name, wire.view_name)
 
     db_rows_res = await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
     db_rows = list(db_rows_res.scalars().all())
@@ -1230,17 +1235,31 @@ async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None 
     )
 
 
+def _first_view_unread(zone_name: str, view_name: str | None) -> RuntimeError:
+    return RuntimeError(
+        f"The copy of {zone_name} in the DNS view {view_name!r} could not be read: the "
+        "server does not know that view's transfer key, though it knows another view's. "
+        "Nothing was imported or pushed. Check that the server's agent has applied its "
+        "current configuration."
+    )
+
+
 async def fetch_wire(wire: WireRead) -> None:
     """The network half: transfer the zone. Uses no session, so the caller can
     (and the scheduled task does) run it with none open."""
-    wire.on_wire, key_used = await pull_zone_records_signed(
+    wire.on_wire, key_used = await read_first_view(
+        wire.expect,
         wire.driver,
         wire.primary,
         wire.zone_name,
         wire.keys,
-        view_name=wire.view_name,
+        wire.view_name,
+        pull=pull_zone_records_signed,
         **wire.fallback,
     )
+    if wire.on_wire is None:
+        # #6024 — another view's copy is nothing to import from or push by.
+        raise _first_view_unread(wire.zone_name, wire.view_name)
     if is_view_transfer_key(key_used):
         wire.read_view = wire.expect.addressed_view(wire.primary, wire.view_name)
     if wire.read_view is not None:
