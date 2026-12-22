@@ -17,11 +17,38 @@ export interface LiveComparison {
   reason: string;
 }
 
+/**
+ * The octets of each character-string in TXT presentation form. `dig` writes a
+ * non-ASCII octet as `\DDD` where the simulator keeps the character, and a
+ * record may hold several strings, so the text itself is not comparable.
+ */
+function txtStrings(data: string): number[][] {
+  const utf8 = new TextEncoder();
+  const strings: number[][] = [];
+  for (const [, body] of data.matchAll(/"((?:\\.|[^"\\])*)"/g)) {
+    const octets: number[] = [];
+    for (const [token] of body.matchAll(/\\\d{3}|\\.|[^\\]+/gu)) {
+      if (/^\\\d{3}$/.test(token)) octets.push(Number(token.slice(1)));
+      else octets.push(...utf8.encode(token.replace(/^\\/, "")));
+    }
+    strings.push(octets);
+  }
+  return strings;
+}
+
+/** One spelling for an IPv6 address; anything else is returned as it came. */
+function canonicalV6(address: string): string {
+  try {
+    return new URL(`http://[${address}]/`).hostname.slice(1, -1);
+  } catch {
+    return address;
+  }
+}
+
 function rdata(type: string, data: string): string {
-  const joined = data.trim().split(/\s+/).join(" ");
-  const value =
-    type === "TXT" ? joined.replace(/^"|"$/g, "") : joined.toLowerCase();
-  return `${type} ${value}`;
+  if (type === "TXT") return `TXT ${JSON.stringify(txtStrings(data))}`;
+  const value = data.trim().split(/\s+/).join(" ").toLowerCase();
+  return `${type} ${type === "AAAA" ? canonicalV6(value) : value}`;
 }
 
 /** One `owner ttl IN TYPE data` line, or null. */
@@ -63,6 +90,21 @@ export function compareLive(
     ["recursion", "forward", "unknown", "delegation"].includes(sim.disposition)
   )
     return skip("The simulation does not compute this answer.");
+  const computed = sim.answers
+    .map(parseRecord)
+    .filter((r): r is string => r !== null);
+  // The server looks part of the answer up (a CNAME target outside the zones
+  // held here), so it may hold more records and end in another response code.
+  if (sim.partial) {
+    if (computed.every((r) => live.answers.includes(r)))
+      return skip(
+        "The records computed here are in the answer; the rest is not computed.",
+      );
+    return {
+      verdict: "differs",
+      reason: "A record computed here is missing from the server's answer.",
+    };
+  }
   const apex =
     !!sim.zone &&
     sim.qname === sim.zone.toLowerCase().replace(/\.$/, "") &&
@@ -74,10 +116,7 @@ export function compareLive(
       verdict: "differs",
       reason: `Simulated ${sim.rcode}, the server answered ${live.status}.`,
     };
-  const want = sim.answers
-    .map(parseRecord)
-    .filter((r): r is string => r !== null)
-    .sort();
+  const want = computed.sort();
   const got = [...live.answers].sort();
   if (want.join("\n") !== got.join("\n"))
     return {

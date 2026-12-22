@@ -4081,7 +4081,15 @@ The result names, in order, each with a one-line reason:
   excludes the client, and a referral to the root hints when only
   `allow-recursion` excludes it.
 
-A forward zone is REFUSED to a client that may not recurse. A forward zone
+Along a CNAME chain the first name a blocking rule covers decides the answer,
+and an exception on any name ends policy for the rest of the chain. The name a
+rewrite points at is not checked again. A geo-steering view gets no blocking
+list when the group also has operator views: none is rendered for it. When part
+of an answer has to be looked up elsewhere (a CNAME or DNAME target outside the
+zones held here), the response is marked `partial`.
+
+A forward zone is REFUSED to a client that may neither recurse nor read the
+cache; one that may only read the cache gets a referral. A forward zone
 with no forwarder, and a secondary or stub zone with no primary, are not served
 (the agent renders none) and are noted. The data of a **secondary or stub**
 zone lives on its primaries, so the answer is `UNKNOWN`, never a guessed

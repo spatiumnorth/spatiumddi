@@ -7178,6 +7178,8 @@ export interface DNSSimulation {
   steps: DNSSimulationStep[];
   view_trace: { view: string; matched: boolean; reason: string }[];
   notes: string[];
+  /** ``answers`` holds only the part computed from stored data. */
+  partial: boolean;
 }
 
 /** One DNSSEC key's public state (issue #49). No private material. */

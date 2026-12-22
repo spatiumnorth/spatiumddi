@@ -59,6 +59,11 @@ export function SimulateForm({ group }: { group: DNSServerGroup }) {
 
   return (
     <div className="space-y-3 text-sm">
+      <p className="text-xs text-muted-foreground">
+        The simulation cannot know DNSSEC validation, what the server has in its
+        cache (negative answers included), which networks <code>localnets</code>{" "}
+        stands for, or what another server answers for a name not held here.
+      </p>
       <form
         className="space-y-3"
         onSubmit={(e) => {
