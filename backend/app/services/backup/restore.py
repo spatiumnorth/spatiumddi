@@ -59,6 +59,7 @@ import asyncpg
 import structlog
 
 from app.core.restore_gate import RESTORE_LOCK_HOLDERS_SQL, RESTORE_LOCK_KEY
+from app.services import forward_status
 from app.services.backup import appliance_identity
 from app.services.backup.archive import (
     BackupArchiveError,
@@ -1540,6 +1541,14 @@ async def _apply_backup_restore_inner(
         await drop_readded_unmapped_columns(db_url)
     except Exception as exc:  # noqa: BLE001
         logger.error("backup_restore_unmapped_columns_drop_failed", error=str(exc))
+
+    # #6036 — a forwarding target's stored delivery result is the archive's,
+    # not this install's. Non-fatal; a put-back restores an older schema.
+    if not put_back and (restored_tables is None or "audit_forward_target" in restored_tables):
+        try:
+            await forward_status.clear_all(db_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("backup_restore_forward_status_clear_failed", error=str(exc))
 
     # Phase 7: cross-install secret rewrap. Walks every Fernet-
     # encrypted column + the backup_target.config JSONB blob and

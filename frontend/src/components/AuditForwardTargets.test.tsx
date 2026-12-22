@@ -83,6 +83,11 @@ const TARGET: AuditForwardTarget = {
   dns_query_sample_percent: 100,
   log_stream_dropped_total: 0,
   log_stream_last_drop_at: null,
+  delivery_state: "not_tried",
+  last_success_at: null,
+  last_failure_at: null,
+  failing_since: null,
+  last_error: null,
   created_at: "2026-10-01T00:00:00Z",
   modified_at: "2026-10-01T00:00:00Z",
 };
@@ -308,6 +313,21 @@ describe("Edit saves only what changed (#3926)", () => {
       fireEvent.click(screen.getByText("Save"));
     });
     expect(api.update).toHaveBeenCalledWith("t1", { enabled: false });
+  });
+
+  it("reads the failure notice again after a save (#6036)", async () => {
+    await openEdit();
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    fireEvent.change(screen.getByDisplayValue("collector"), {
+      target: { value: "collector2" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("Save"));
+    });
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: ["forwarding-failing"],
+    });
+    invalidate.mockRestore();
   });
 
   it("sends nothing when nothing changed", async () => {

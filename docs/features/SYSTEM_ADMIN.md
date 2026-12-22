@@ -341,6 +341,11 @@ minimum severity and resource type. A syslog target can additionally opt into:
 - the **DHCP activity log** (`stream_dhcp_activity_log`), filtered by server
   group, server and Kea message code.
 
+Each target shows its last delivery result (delivered, failing since when and
+why, not tried yet, or, for UDP syslog, cannot tell), and superadmins see a
+notice while an enabled target is failing. After an upgrade, press **Test** on
+each email target. Details: OBSERVABILITY.md §5.1, "Delivery status".
+
 Both streams are off by default. They forward the entries the DNS and DHCP
 agents already ship to the control plane, so they work the same on every
 install shape, and they are delivered best-effort from a bounded queue that
