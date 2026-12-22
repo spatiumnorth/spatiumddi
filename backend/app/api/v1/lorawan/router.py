@@ -50,8 +50,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ownership._audit import write_audit
 from app.core.permissions import require_permission, require_resource_permission
+from app.models.auth import User
 from app.models.ipam import IPAddress, IPSpace
 from app.models.lorawan import (
     LORAWAN_CHANNEL_PLANS,
@@ -97,7 +99,20 @@ router = APIRouter(
 
 LoRaWANGatewaySource = Literal["manual", "import"]
 LoRaWANChannelPlan = Literal[
-    "EU868", "US915", "CN470", "AU915", "AS923", "KR920", "IN865", "RU864", "EU433", "other"
+    "EU868",
+    "US915",
+    "CN470",
+    "AU915",
+    "AS923",
+    "AS923-1",
+    "AS923-2",
+    "AS923-3",
+    "AS923-4",
+    "KR920",
+    "IN865",
+    "RU864",
+    "EU433",
+    "other",
 ]
 
 # ── Schemas ─────────────────────────────────────────────────────────
@@ -984,7 +999,7 @@ async def get_gateway_by_address(
 # ── CSV import ──────────────────────────────────────────────────────
 
 
-async def _build_plan(db: AsyncSession, body: LoRaWANImportRequest) -> list[PlannedRow]:
+async def _build_plan(db: AsyncSession, user: User, body: LoRaWANImportRequest) -> list[PlannedRow]:
     if body.space_id is not None and (await db.get(IPSpace, body.space_id)) is None:
         raise HTTPException(status_code=422, detail="space_id not found")
     try:
@@ -996,7 +1011,11 @@ async def _build_plan(db: AsyncSession, body: LoRaWANImportRequest) -> list[Plan
     except LoRaWANImportError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return await plan_import(
-        db, parsed, overwrite_existing=body.overwrite_existing, space_id=body.space_id
+        db,
+        parsed,
+        may_see=lambda row: owner_may_know_address(user, row),
+        overwrite_existing=body.overwrite_existing,
+        space_id=body.space_id,
     )
 
 
@@ -1013,10 +1032,10 @@ def _rows_out(plan: list[PlannedRow]) -> list[LoRaWANImportRow]:
 )
 @read_only_post
 async def import_preview(
-    body: LoRaWANImportRequest, db: DB, _: CurrentUser
+    body: LoRaWANImportRequest, db: DB, user: CurrentUser
 ) -> LoRaWANImportPreviewResponse:
     """Parse and plan the CSV without writing anything."""
-    plan = await _build_plan(db, body)
+    plan = await _build_plan(db, user, body)
     return LoRaWANImportPreviewResponse(
         rows=_rows_out(plan),
         create_count=sum(1 for r in plan if r.action == "create"),
@@ -1036,7 +1055,7 @@ async def import_commit(
     body: LoRaWANImportRequest, db: DB, user: CurrentUser
 ) -> LoRaWANImportCommitResponse:
     """Apply the import. Valid rows land in one transaction; bad rows are reported."""
-    plan = await _build_plan(db, body)
+    plan = await _build_plan(db, user, body)
     try:
         outcome = await apply_plan(db, plan, user=user)
         await db.commit()

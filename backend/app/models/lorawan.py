@@ -134,6 +134,12 @@ LORAWAN_CHANNEL_PLANS: frozenset[str] = frozenset(
         "CN470",
         "AU915",
         "AS923",
+        # The four AS923 frequency-offset groups; plain "AS923" stays for a
+        # gateway whose group nobody recorded.
+        "AS923-1",
+        "AS923-2",
+        "AS923-3",
+        "AS923-4",
         "KR920",
         "IN865",
         "RU864",

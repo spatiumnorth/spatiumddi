@@ -1064,7 +1064,7 @@ function DICOMAESection({ addressId }: { addressId: string }) {
 //
 // The gateway anchored to this address. 404 means "not a gateway".
 
-function LoRaWANGatewaySection({ addressId }: { addressId: string }) {
+export function LoRaWANGatewaySection({ addressId }: { addressId: string }) {
   const { enabled, ready } = useFeatureModules();
   const canRead = usePermissions().can("read", "lorawan_gateway");
   const lorawanEnabled = ready && enabled("network.lorawan") && canRead;

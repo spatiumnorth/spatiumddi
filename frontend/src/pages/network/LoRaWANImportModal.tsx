@@ -29,6 +29,8 @@ const FIELDS: { key: keyof LoRaWANImportColumnMap; label: string }[] = [
   { key: "notes", label: "Notes" },
 ];
 
+type Delimiter = NonNullable<LoRaWANImportRequest["delimiter"]>;
+
 const ACTION_CLS: Record<string, string> = {
   create: "text-emerald-700 dark:text-emerald-400",
   update: "text-sky-700 dark:text-sky-400",
@@ -52,6 +54,7 @@ export function LoRaWANImportModal({
   });
   const [overwrite, setOverwrite] = useState(false);
   const [spaceId, setSpaceId] = useState("");
+  const [delimiter, setDelimiter] = useState<Delimiter>(",");
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<LoRaWANImportPreview | null>(null);
   const [committed, setCommitted] = useState<LoRaWANImportCommit | null>(null);
@@ -73,6 +76,7 @@ export function LoRaWANImportModal({
     column_map: Object.fromEntries(
       Object.entries(columnMap).filter(([, v]) => v.trim() !== ""),
     ) as unknown as LoRaWANImportColumnMap,
+    delimiter,
     overwrite_existing: overwrite,
     space_id: spaceId || undefined,
   });
@@ -124,6 +128,23 @@ export function LoRaWANImportModal({
             }}
             placeholder={"EUI,IP,Name\n00-80-00-00-A0-00-00-01,10.30.0.5,roof"}
           />
+        </Field>
+
+        <Field label="Delimiter">
+          <select
+            className={inputCls}
+            value={delimiter}
+            disabled={busy}
+            onChange={(e) => {
+              setDelimiter(e.target.value as Delimiter);
+              edited();
+            }}
+          >
+            <option value=",">Comma</option>
+            <option value=";">Semicolon</option>
+            <option value={"\t"}>Tab</option>
+            <option value="|">Pipe</option>
+          </select>
         </Field>
 
         <div>

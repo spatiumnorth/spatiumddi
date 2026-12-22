@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select
@@ -11,6 +13,7 @@ from app.models.audit import AuditLog
 from app.models.lorawan import LoRaWANGateway
 from app.services.ai.tools.lorawan import FindLoRaWANGatewaysArgs, find_lorawan_gateways
 from app.services.lorawan.registry import netid_prefix_range
+from tests._tenancy_helpers import make_side
 from tests.test_lorawan import (
     _auth,
     _make_ip,
@@ -242,3 +245,145 @@ async def test_copilot_finds_an_eui_written_with_separators(
     await db_session.commit()
     found = await find_lorawan_gateways(db_session, user, FindLoRaWANGatewaysArgs(**args))
     assert [g["gateway_eui"] for g in found] == ["aabbccddeeff0011"]
+
+
+async def test_import_resolves_only_addresses_the_caller_may_read(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A registry-only role must not learn what IPAM holds, or anchor to it."""
+    _, token = await _make_user_with_perm(
+        db_session, {"action": "admin", "resource_type": "lorawan_gateway"}
+    )
+    subnet = await _make_subnet(db_session)
+    ip = await _make_ip(db_session, subnet, "10.0.0.9")
+    ip.hostname = "not-for-you"
+    await db_session.commit()
+    body = {
+        "csv_text": "EUI,IP\n0000000000000001,10.0.0.9\n0000000000000002,10.0.0.10\n",
+        "column_map": {"gateway_eui": "EUI", "address": "IP"},
+    }
+
+    preview = await client.post(PREVIEW, headers=_auth(token), json=body)
+    assert preview.status_code == 200, preview.text
+    hidden, absent = preview.json()["rows"]
+    assert (hidden["action"], hidden["ip_address_id"]) == ("error", None)
+    assert hidden["reason"] == absent["reason"]
+    commit = await client.post(COMMIT, headers=_auth(token), json=body)
+    assert commit.json()["created"] == 0, commit.text
+    assert await _count(db_session) == 0
+
+
+async def test_import_resolves_within_a_subnet_scoped_read_grant(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    user, token = await _make_user_with_perm(
+        db_session, {"action": "admin", "resource_type": "lorawan_gateway"}
+    )
+    mine = await _make_subnet(db_session)
+    other = await _make_subnet(db_session)
+    wanted = await _make_ip(db_session, mine, "10.0.0.9")
+    await _make_ip(db_session, other, "10.0.0.9")
+    await db_session.refresh(user, ["groups"])
+    role = user.groups[0].roles[0]
+    role.permissions = [
+        *role.permissions,
+        {"action": "read", "resource_type": "subnet", "resource_id": str(mine.id)},
+    ]
+    await db_session.commit()
+    body = {
+        "csv_text": "EUI,IP\n0000000000000001,10.0.0.9\n",
+        "column_map": {"gateway_eui": "EUI", "address": "IP"},
+    }
+    preview = await client.post(PREVIEW, headers=_auth(token), json=body)
+    assert preview.json()["rows"][0]["ip_address_id"] == str(wanted.id), preview.text
+
+
+@pytest.mark.parametrize("overwrite", [False, True], ids=["keep", "overwrite"])
+async def test_gateway_registered_while_importing_is_409_not_overwritten(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    overwrite: bool,
+) -> None:
+    """Someone else registers the EUI after the plan was made."""
+    _, token = await _make_superadmin(db_session)
+    await db_session.commit()
+    lorawan_router = importlib.import_module("app.api.v1.lorawan.router")
+    real_plan = lorawan_router.plan_import
+
+    async def plan_then_race(db, parsed, **kwargs):
+        plan = await real_plan(db, parsed, **kwargs)
+        db_session.add(LoRaWANGateway(gateway_eui="0000000000000002", name="theirs"))
+        await db_session.commit()
+        return plan
+
+    monkeypatch.setattr(lorawan_router, "plan_import", plan_then_race)
+    resp = await client.post(
+        COMMIT,
+        headers=_auth(token),
+        json={
+            "csv_text": "EUI,Name\n0000000000000001,a\n0000000000000002,mine\n",
+            "column_map": {"gateway_eui": "EUI", "name": "Name"},
+            "overwrite_existing": overwrite,
+        },
+    )
+    assert resp.status_code == 409, resp.text
+    # The whole import rolled back and their row is as they left it.
+    rows = (await db_session.execute(select(LoRaWANGateway.name))).scalars().all()
+    assert rows == ["theirs"]
+
+
+@pytest.mark.parametrize(
+    ("typed", "stored"),
+    [("AS923", "AS923"), ("AS923-1", "AS923-1"), ("as923_2", "AS923-2"), ("AS 923-4", "AS923-4")],
+    ids=["plain", "group1", "group2", "group4"],
+)
+async def test_as923_groups_are_channel_plans(
+    client: AsyncClient, db_session: AsyncSession, typed: str, stored: str
+) -> None:
+    _, token = await _make_superadmin(db_session)
+    await db_session.commit()
+    resp = await client.post(
+        COMMIT,
+        headers=_auth(token),
+        json={
+            "csv_text": f"EUI;Plan\n0000000000000001;{typed}\n",
+            "column_map": {"gateway_eui": "EUI", "channel_plan": "Plan"},
+            "delimiter": ";",
+        },
+    )
+    assert resp.json()["created"] == 1, resp.text
+    listed = await client.get(
+        "/api/v1/lorawan/gateways", params={"channel_plan": stored}, headers=_auth(token)
+    )
+    assert [g["channel_plan"] for g in listed.json()["items"]] == [stored]
+
+
+async def test_blank_spreadsheet_rows_do_not_count_toward_the_cap(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, token = await _make_superadmin(db_session)
+    await db_session.commit()
+    rows = "".join(f"{i:016x}\n" for i in range(2000))
+    resp = await client.post(
+        PREVIEW,
+        headers=_auth(token),
+        json={
+            "csv_text": "EUI,Name\n" + ",\n" * 3 + rows,
+            "column_map": {"gateway_eui": "EUI"},
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["create_count"] == 2000
+
+
+async def test_tenant_user_cannot_reach_the_import(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    side = await make_side(db_session, "acme")
+    side.user.groups[0].roles[0].permissions = [{"action": "admin", "resource_type": "*"}]
+    await db_session.commit()
+    body = {"csv_text": "EUI\n0000000000000001\n", "column_map": {"gateway_eui": "EUI"}}
+    for url in (PREVIEW, COMMIT):
+        resp = await client.post(url, headers=side.headers, json=body)
+        assert resp.status_code == 403, resp.text

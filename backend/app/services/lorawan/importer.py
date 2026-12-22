@@ -21,7 +21,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -62,7 +62,8 @@ _CAPPED_FIELDS: tuple[str, ...] = ("name", "vendor", "model_name", "location")
 _MAX_FIELD_LEN = 255
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
-_PLANS_BY_TOKEN: dict[str, str] = {p.lower(): p for p in LORAWAN_CHANNEL_PLANS}
+# Looked up with every separator removed, so ``eu 868`` and ``as923_2`` match.
+_PLANS_BY_TOKEN: dict[str, str] = {_NON_ALNUM.sub("", p.lower()): p for p in LORAWAN_CHANNEL_PLANS}
 
 
 class LoRaWANImportError(ValueError):
@@ -173,7 +174,7 @@ def _parse_one(line: int, raw_row: Mapping[str, Any], headers: Mapping[str, str]
         fields["port"] = port
 
     if plan_cell := cell("channel_plan"):
-        plan = _PLANS_BY_TOKEN.get(_token(plan_cell).replace("_", ""))
+        plan = _PLANS_BY_TOKEN.get(_NON_ALNUM.sub("", plan_cell.lower()))
         if plan is None:
             return bad(
                 f"unknown channel plan {plan_cell!r} "
@@ -212,23 +213,33 @@ def parse_rows(
 
     rows: list[ParsedRow] = []
     for line, raw_row in enumerate(table.rows, start=1):
-        if line > MAX_IMPORT_ROWS:
+        # A spreadsheet's trailing ",,," rows are not data and do not count.
+        if not any((v or "").strip() for v in raw_row.values() if isinstance(v, str)):
+            continue
+        if len(rows) >= MAX_IMPORT_ROWS:
             raise LoRaWANImportError(
                 f"CSV has more than {MAX_IMPORT_ROWS} data rows; split the file"
             )
-        if not any((v or "").strip() for v in raw_row.values() if isinstance(v, str)):
-            continue
         rows.append(_parse_one(line, raw_row, headers))
     return rows
 
 
 async def _resolve_addresses(
-    db: AsyncSession, addresses: Sequence[str], space_id: uuid.UUID | None
+    db: AsyncSession,
+    addresses: Sequence[str],
+    space_id: uuid.UUID | None,
+    may_see: Callable[[IPAddress], bool],
 ) -> dict[str, list[uuid.UUID]]:
-    """Every live IPAM row per literal; an IP can exist in several spaces."""
+    """Every live IPAM row per literal that the caller may see.
+
+    An IP can exist in several spaces. A row ``may_see`` refuses reads like one
+    IPAM does not hold, so the
+    import neither confirms an address nor anchors to it (which would show
+    its hostname) for a caller with no IPAM read.
+    """
     if not addresses:
         return {}
-    stmt = select(IPAddress.id, IPAddress.address).where(
+    stmt = select(IPAddress).where(
         IPAddress.address.in_([cast(a, INET) for a in addresses]), live_subnet_clause()
     )
     if space_id is not None:
@@ -236,8 +247,9 @@ async def _resolve_addresses(
             Subnet.space_id == space_id
         )
     found: dict[str, list[uuid.UUID]] = {}
-    for row_id, row_address in (await db.execute(stmt)).all():
-        found.setdefault(str(row_address), []).append(row_id)
+    for row in (await db.execute(stmt)).scalars():
+        if may_see(row):
+            found.setdefault(str(row.address), []).append(row.id)
     return found
 
 
@@ -254,12 +266,13 @@ async def plan_import(
     db: AsyncSession,
     parsed: Sequence[ParsedRow],
     *,
+    may_see: Callable[[IPAddress], bool],
     overwrite_existing: bool = False,
     space_id: uuid.UUID | None = None,
 ) -> list[PlannedRow]:
     """Turn parsed rows into a create / update / skip / error plan. No writes."""
     resolved = await _resolve_addresses(
-        db, sorted({r.address for r in parsed if r.address}), space_id
+        db, sorted({r.address for r in parsed if r.address}), space_id, may_see
     )
     existing = await _existing_gateways(db, [r.gateway_eui for r in parsed if not r.error])
 
@@ -286,8 +299,8 @@ async def plan_import(
             matches = resolved.get(row.address, [])
             if not matches:
                 planned.reason = (
-                    "no IPAM address matches; allocate it in IPAM first, or leave the "
-                    "address blank"
+                    "no IPAM address you can read matches; allocate it in IPAM first, "
+                    "or leave the address blank"
                 )
                 continue
             if len(matches) > 1:
@@ -319,7 +332,12 @@ async def apply_plan(db: AsyncSession, plan: Sequence[PlannedRow], *, user: Any)
         skipped=sum(1 for r in plan if r.action == "skip"),
     )
     actionable = [r for r in plan if r.action in {"create", "update"}]
-    existing = await _existing_gateways(db, [r.gateway_eui for r in actionable])
+    # Only rows planned as updates may touch a registered gateway. A "create"
+    # whose EUI someone else registered since the plan hits the unique
+    # constraint, so it is never an overwrite nobody asked for.
+    existing = await _existing_gateways(
+        db, [r.gateway_eui for r in actionable if r.action == "update"]
+    )
 
     anchors = [r.ip_address_id for r in actionable if r.ip_address_id is not None]
     subnet_by_ip: dict[uuid.UUID, uuid.UUID] = {}
@@ -344,6 +362,7 @@ async def apply_plan(db: AsyncSession, plan: Sequence[PlannedRow], *, user: Any)
             outcome.created += 1
         else:
             old = {key: getattr(gateway, key) for key in row.fields}
+            old["seen_via"] = gateway.seen_via
             if row.ip_address_id is not None:
                 old["ip_address_id"] = str(gateway.ip_address_id) if gateway.ip_address_id else None
             row.action = "update"
@@ -359,7 +378,11 @@ async def apply_plan(db: AsyncSession, plan: Sequence[PlannedRow], *, user: Any)
 
     await db.flush()
     for row, gateway, action, old in written:
-        new_value: dict[str, Any] = {"gateway_eui": row.gateway_eui, **row.fields}
+        new_value: dict[str, Any] = {
+            "gateway_eui": row.gateway_eui,
+            "seen_via": gateway.seen_via,
+            **row.fields,
+        }
         if row.ip_address_id is not None:
             new_value["ip_address_id"] = str(row.ip_address_id)
         db.add(
