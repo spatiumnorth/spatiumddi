@@ -61,16 +61,12 @@
 #                      dedicated pass asserting the appliance's api / worker /
 #                      frontend retire first at one replica too, where the
 #                      blocking term rides on the OUTGOING pods (#1541),
-#                      and a scratch-chart pass over the helper itself: a
+#                      and a scratch-chart pass over the helper itself: the
+#                      render that demotes the api to one node surges first
+#                      (#5582), so the api keeps serving, and a
 #                      ROLLBACK at one replica surges first, so the newer
 #                      release keeps serving (#3780; ``lookup`` decides it,
-#                      which ``helm template`` cannot answer), and so does the
-#                      render that demotes the api to one node (#5582).
-#   demote-placement — dedicated pass over the appliance renders at one replica
-#                      and at three, with a negative control: the api pod a
-#                      demote leaves behind must not keep its successor off the
-#                      only node, while the several-node pods still keep to one
-#                      per node (#5582).
+#                      which ``helm template`` cannot answer).
 #   hpa-replicas     — every render, plus --require passes, a control and
 #                      negative controls: a workload an autoscaler scales
 #                      renders no ``spec.replicas`` (#3111), while the
@@ -94,6 +90,11 @@
 #                      rolls the seed's one frontend pod, which holds the
 #                      node's ports 80 and 443, before its replacement can
 #                      start: the seed refuses connections mid-promotion.
+#   demote-placement — dedicated pass over the appliance renders at one replica
+#                      and at three, with a negative control: the api pod a
+#                      demote leaves behind must not keep its successor off the
+#                      only node, while the several-node pods still keep to one
+#                      per node (#5582).
 #   shared-env       — dedicated umbrella render: api, worker and beat all carry
 #                      every variable in ``sharedEnv``, and APPLIANCE_VERSION
 #                      from ``applianceVersion`` (#2176); api and worker carry
