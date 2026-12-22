@@ -157,8 +157,10 @@ The screens, in order:
 
 The install itself takes a few minutes with a progress bar. The **Done**
 screen then shows where the web UI will be and asks you to **remove the
-install media before the reboot** — an eject is sent, but a VM with the ISO
-still attached boots straight back into the installer.
+install media**. **OK** restarts the machine at once, with no further prompt:
+unplug a USB stick as the screen goes blank. A DVD drive is told to eject,
+but a VM with the ISO still attached can boot straight back into the
+installer.
 
 ---
 
