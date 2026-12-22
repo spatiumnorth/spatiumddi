@@ -3861,9 +3861,7 @@ async def _supervisor_heartbeat(
                     # demote also moves the Postgres primary, and the hold
                     # outlives that. Go on holding and look again next pass.
                     try:
-                        changed = await db.get(
-                            Appliance, held_appliance_id, populate_existing=True
-                        )
+                        changed = await db.get(Appliance, held_appliance_id, populate_existing=True)
                         missed_wake = (
                             changed is None
                             or _heartbeat_refusal(changed) is not None
