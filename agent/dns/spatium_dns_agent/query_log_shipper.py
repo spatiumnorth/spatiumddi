@@ -7,6 +7,11 @@ This thread follows the file like ``tail -F``, batches up to
 ``MAX_BATCH`` lines or ``BATCH_INTERVAL`` seconds (whichever comes
 first), and POSTs to ``/api/v1/dns/agents/query-log-entries``.
 
+The same file carries BIND9's zone-transfer lines (``xfer-out`` and
+``security`` categories, #4495), whether or not query logging is on: the
+renderer always defines the channel. They ride this shipper, its batching
+and its outage spool unchanged; the control plane tells the shapes apart.
+
 Resilience:
 
 * If the file doesn't exist yet (operator hasn't enabled query
@@ -72,6 +77,21 @@ FILE_WAIT_INTERVAL = 5.0
 MAX_FLUSHES_PER_TICK = MAX_BUFFER_LINES // MAX_BATCH
 # How often the sampling rate is re-read from the cached bundle (#4730).
 RATE_REFRESH_INTERVAL = 30.0
+
+
+# named's ``security`` category (routed to this file for zone-transfer refusals,
+# #4495) also carries every DENIED QUERY, bad TSIG signature and refused update:
+# on a resolver under scan, orders of magnitude more lines than transfers. The
+# control plane would discard them, but only after they crossed the wire and
+# the outage spool, so they are dropped here, before the buffer. BIND has no
+# narrower category for a refused transfer; what it logs under ``security``
+# that is not about a transfer is never wanted.
+_SECURITY_NOISE_RE = re.compile(r"'[^']*' denied\b|request has invalid signature|\bsecurity:")
+
+
+def is_security_noise(line: str) -> bool:
+    """True for a ``security``-category line that is not a zone transfer."""
+    return "transfer" not in line and _SECURITY_NOISE_RE.search(line) is not None
 
 
 # #5596 — the readiness probe asks this name from loopback every few seconds.
@@ -239,9 +259,12 @@ class QueryLogShipper:
                 return
             if not line:
                 break
-            if is_health_probe_line(line):
+            line = line.rstrip("\n")
+            # Dropped before the sampler, so neither is counted as a query. A
+            # zone-transfer line passes both and the sampler always ships it.
+            if is_health_probe_line(line) or is_security_noise(line):
                 continue
-            for text, exact in self.sampler.process(line.rstrip("\n")):
+            for text, exact in self.sampler.process(line):
                 # Trim runaway buffers (control plane unreachable).
                 if len(self._buffer) >= MAX_BUFFER_LINES:
                     # Keep the most recent half — old lines are less

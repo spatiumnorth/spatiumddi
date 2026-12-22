@@ -9,7 +9,7 @@
   beside a sampled log (total, qtype, rcode, client, name).
 
 Revision ID: a4e7c91d3b58
-Revises: b3f7a2c9e615
+Revises: a6d2e8f1b573
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "a4e7c91d3b58"
-down_revision: str | None = "b3f7a2c9e615"
+down_revision: str | None = "a6d2e8f1b573"
 branch_labels: str | None = None
 depends_on: str | None = None
 

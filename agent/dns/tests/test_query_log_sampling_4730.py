@@ -201,3 +201,31 @@ def test_rate_change_ships_the_old_rate_batch_first(agent_cfg: AgentConfig) -> N
     assert qs.sampler.rate == 1
     assert [p["sample_rate"] for p in posts] == [10]
     assert len(posts[0]["lines"]) == 3 and posts[0]["counters"]["total"] == 25
+
+
+def test_sampling_ships_every_transfer_line_and_counts_no_noise(
+    agent_cfg: AgentConfig,
+) -> None:
+    """Zone-transfer lines (#4495) are evidence, never sampled out; the denied
+    queries beside them are dropped before the counters, as with sampling off."""
+    real = Path(__file__).parent / "fixtures" / "bind9_xfer_real_4495.log"
+    transfers = [ln for ln in real.read_text().splitlines() if "transfer" in ln]
+    assert len(transfers) > 1
+    noise = (
+        "10-Dec-2026 16:20:42.805 security: info: client @0x7f33 192.0.2.12#33479 "
+        "(example.com): query 'example.com/A/IN' denied"
+    )
+    log = agent_cfg.state_dir / "q.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("")
+    qs = _shipper(agent_cfg, [])
+    qs.sampler.set_rate(1000)
+    assert qs._open()
+    queries = [q(i) for i in range(50)]
+    with log.open("a") as fh:
+        fh.write("\n".join([*queries, noise, *transfers]) + "\n")
+    qs._read_available()
+    assert qs._buffer == [queries[0], *transfers]
+    assert qs._exact == [False, *([True] * len(transfers))]
+    counters = qs.sampler.take_counters()
+    assert counters is not None and counters["total"] == 50
