@@ -51,6 +51,7 @@ from typing import Any
 import structlog
 from sqlalchemy import exists, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.pool import NullPool
 
 from app.config import settings
@@ -1213,6 +1214,11 @@ async def _record_outcome(
     row.manifest = outcome.manifest
     row.scratch_db = outcome.scratch_db
     row.error = outcome.error
+    # Written even when None. A reaper in another process may have stamped its
+    # reason on this row (this drill's lock was lost, or never taken), and this
+    # session still holds the value it inserted, so it would see no change and
+    # leave "never finished" on a finished drill (#6039).
+    flag_modified(row, "error")
     row.finished_at = finished
     row.duration_ms = int((finished - started).total_seconds() * 1000)
 
