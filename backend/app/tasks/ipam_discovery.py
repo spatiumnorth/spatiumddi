@@ -37,7 +37,7 @@ from app.core.task_lock import single_flight
 from app.db import task_connect_args
 from app.models.audit import AuditLog
 from app.models.ipam import Subnet
-from app.services.ipam.discovery import reconcile_subnet, sweep_subnet
+from app.services.ipam.discovery import pack_ranges, reconcile_subnet, sweep_subnet
 from app.services.ipam.probe_policy import resolve_probe_policy
 
 logger = structlog.get_logger(__name__)
@@ -166,6 +166,12 @@ async def _run_subnet_discovery_async(
                     new_value={
                         "alive": len(sweep.alive),
                         "method": "icmp" if sweep.icmp_used else "tcp",
+                        # The reconciliation report reads these back (#6038).
+                        **(
+                            {"not_probed": pack_ranges(sweep.not_probed)}
+                            if sweep.not_probed
+                            else {}
+                        ),
                         **counts,
                     },
                 )
@@ -176,6 +182,7 @@ async def _run_subnet_discovery_async(
                 subnet_id=subnet_id_str,
                 network=str(subnet.network),
                 alive=len(sweep.alive),
+                not_probed=len(sweep.not_probed),
                 **counts,
             )
             return {"status": "ok", "alive": len(sweep.alive), **counts}
