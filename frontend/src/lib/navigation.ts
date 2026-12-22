@@ -59,6 +59,7 @@ import {
   ToggleLeft,
   Trash2,
   Truck,
+  Unlink,
   Upload,
   Users,
   UsersRound,
@@ -94,6 +95,9 @@ export interface NavEntry {
   /** Visible only to a caller holding ANY of these `[action, resource]`
    *  grants (#5071) — for a page whose own API is not behind a module. */
   anyPermission?: [string, string][];
+  /** Visible only to a caller holding EVERY one of these `[action, resource]`
+   *  grants — for a page whose API asks for each of them. */
+  allPermissions?: [string, string][];
   /** react-router `end` matching for the active state. */
   end?: boolean;
   /** Offered to a tenant user (#4263). Every other page reads install-wide
@@ -170,6 +174,17 @@ export const coreIpamNav: NavEntry[] = [
 // so it belongs beside DNS in the sidebar even though the route lives under
 // /admin.
 export const dnsSectionNav: NavEntry[] = [
+  {
+    label: "Dangling Records",
+    icon: Unlink,
+    to: "/dns/dangling",
+    module: "core.dns",
+    // The report asks for both (a record row carries its zone's name).
+    allPermissions: [
+      ["read", "dns_zone"],
+      ["read", "dns_record"],
+    ],
+  },
   { label: "DNS Pools", icon: Workflow, to: "/dns/pools", module: "core.dns" },
   {
     label: "Delegation health",
@@ -612,7 +627,12 @@ export const ALL_NAV_DESTINATIONS: NavDestination[] = NAV_SECTIONS.flatMap(
 export function navEntryVisible(
   entry: Pick<
     NavEntry,
-    "module" | "anyModule" | "anyPermission" | "tenant" | "tenantPermission"
+    | "module"
+    | "anyModule"
+    | "anyPermission"
+    | "allPermissions"
+    | "tenant"
+    | "tenantPermission"
   >,
   moduleEnabled: (id: string) => boolean,
   can: (action: string, resource: string) => boolean,
@@ -627,6 +647,11 @@ export function navEntryVisible(
     return false;
   if (entry.anyPermission && !entry.anyPermission.some(([a, r]) => can(a, r)))
     return false;
+  if (
+    entry.allPermissions &&
+    !entry.allPermissions.every(([a, r]) => can(a, r))
+  )
+    return false;
   if (entry.module && !moduleEnabled(entry.module)) return false;
   if (entry.anyModule && !entry.anyModule.some((m) => moduleEnabled(m)))
     return false;
@@ -637,7 +662,12 @@ export function navEntryVisible(
 export function filterNav<
   T extends Pick<
     NavEntry,
-    "module" | "anyModule" | "anyPermission" | "tenant" | "tenantPermission"
+    | "module"
+    | "anyModule"
+    | "anyPermission"
+    | "allPermissions"
+    | "tenant"
+    | "tenantPermission"
   >,
 >(
   items: T[],
