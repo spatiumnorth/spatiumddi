@@ -105,6 +105,9 @@ spec:
           resources:
             {{- toYaml .Values.beat.resources | nindent 12 }}
       {{- include "spatiumddi.controlPlaneNodeSelector" (merge (dict "componentNodeSelector" .Values.beat.nodeSelector) .) | nindent 6 }}
+      {{- /* #6101 — the default is merged under the value, so 0 (evict at
+             once) stays 0: ``default`` would replace it. */}}
+      {{- $beat := mergeOverwrite (dict "fastRescheduleSeconds" 30) (deepCopy .Values.beat) }}
       tolerations:
         # Reschedule the singleton fast on hard node loss (#272 Phase 4):
         # default eviction is ~300s; we cut it to fastRescheduleSeconds so
@@ -112,11 +115,11 @@ spec:
         - key: node.kubernetes.io/unreachable
           operator: Exists
           effect: NoExecute
-          tolerationSeconds: {{ .Values.beat.fastRescheduleSeconds | default 30 }}
+          tolerationSeconds: {{ $beat.fastRescheduleSeconds }}
         - key: node.kubernetes.io/not-ready
           operator: Exists
           effect: NoExecute
-          tolerationSeconds: {{ .Values.beat.fastRescheduleSeconds | default 30 }}
+          tolerationSeconds: {{ $beat.fastRescheduleSeconds }}
         {{- with .Values.beat.tolerations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

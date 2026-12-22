@@ -36,7 +36,9 @@ metadata:
   {{- end }}
 spec:
   backoffLimit: {{ .Values.migrate.backoffLimit }}
-  ttlSecondsAfterFinished: {{ .Values.migrate.ttlSecondsAfterFinished | default 600 }}
+  {{- /* #6101 — merged, not ``default``, so 0 (delete the finished Job at
+         once) stays 0. */}}
+  ttlSecondsAfterFinished: {{ (mergeOverwrite (dict "ttlSecondsAfterFinished" 600) (deepCopy .Values.migrate)).ttlSecondsAfterFinished }}
   template:
     metadata:
       labels:
