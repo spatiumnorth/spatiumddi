@@ -594,7 +594,7 @@ export interface DnsSyncMismatch {
   record_id: string;
   ip_id: string;
   ip_address: string;
-  record_type: "A" | "AAAA" | "PTR";
+  record_type: "A" | "AAAA" | "PTR" | "CNAME";
   zone_id: string;
   zone_name: string;
   current_name: string;
