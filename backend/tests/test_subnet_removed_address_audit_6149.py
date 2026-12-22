@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.audit_chain import verify_chain
 from tests.test_dhcp_static_readdress_live_lease import _superadmin_token
 
 pytestmark = pytest.mark.asyncio
@@ -170,3 +171,22 @@ async def test_an_import_overwrite_that_moves_the_gateway(
     )
     assert r.status_code == 200, r.text
     assert await _deletes(db_session) == old
+
+
+async def test_the_audit_chain_still_verifies(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h, space, block = await _space(db_session, "10.156.0.0/16")
+    sid = await _subnet(client, h, space, block, "10.156.1.0/24")
+    r = await client.put(
+        f"/api/v1/ipam/subnets/{sid}",
+        headers=h,
+        json={"gateway": "10.156.1.6", "manage_auto_addresses": True},
+    )
+    assert r.status_code == 200, r.text
+    assert sorted((await _deletes(db_session)).values()) == [
+        "10.156.1.0",
+        "10.156.1.1",
+        "10.156.1.255",
+    ]
+    assert (await verify_chain(db_session)).ok
