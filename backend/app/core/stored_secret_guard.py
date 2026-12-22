@@ -75,7 +75,8 @@ def weakened_tls(row: Any, changes: Mapping[str, Any]) -> list[str]:
         if not new_verify:
             out.append("verify_tls")
         elif "ca_bundle_pem" in changes and changes["ca_bundle_pem"] is not None:
-            if changes["ca_bundle_pem"].strip() != str(stored("ca_bundle_pem", "")).strip():
+            # ``str``: a free-form credential blob can carry a non-string.
+            if str(changes["ca_bundle_pem"]).strip() != str(stored("ca_bundle_pem", "")).strip():
                 out.append("ca_bundle_pem")
     if (
         wanted("transport", None) == "basic"
@@ -122,29 +123,37 @@ def release_block_sync_credentials(
     credentials: Mapping[str, Any],
     label: str,
 ) -> bool:
-    """Drop the stored block-sync write credentials when the target moves.
+    """Drop the stored block-sync write credentials when the target moves or
+    its certificate is checked less strictly (:func:`weakened_tls`).
 
     The write credential is set from the block-sync page, not from the
-    integration form, so an edit that moves the destination cannot carry it
-    again. It belonged to the old destination: it is cleared here (the
-    operator enters it again for the new one), and an armed target is refused
+    integration form, so such an edit cannot carry it again. It was entered for
+    the connection as it was: it is cleared here (the operator enters it again
+    for the new one), and an armed target is refused
     rather than left pushing with nothing, since disarming lifts what was
     pushed to the old destination. ``credentials`` maps each column to its
     empty value. Returns True when something was cleared.
     """
-    if not moved_destinations(row, changes, destination):
+    moved = moved_destinations(row, changes, destination)
+    weakened = weakened_tls(row, changes)
+    if not moved and not weakened:
         return False
     if not any(getattr(row, col) for col in credentials):
         return False
     if getattr(row, "block_sync_enabled", False):
-        raise HTTPException(
-            status_code=422,
-            detail=(
+        if moved:
+            detail = (
                 f"{label} changed while block sync is armed: disarm block sync first, "
                 "then enter its write credentials again for the new destination "
                 "(stored credentials are not re-sent to a different destination)"
-            ),
-        )
+            )
+        else:
+            detail = (
+                f"{weakened[0]} changed (the server's certificate is checked less strictly) "
+                "while block sync is armed: disarm block sync first, then enter its "
+                "write credentials again"
+            )
+        raise HTTPException(status_code=422, detail=detail)
     for col, empty in credentials.items():
         setattr(row, col, empty)
     return True
@@ -160,6 +169,7 @@ def require_secret_with_destination_change(
     transport: Iterable[str] = (),
     trust: Iterable[str] = (),
     blank_keeps: Iterable[str] = (),
+    labels: Mapping[str, str] | None = None,
 ) -> None:
     """422 when a destination field changes and a stored credential is kept.
 
@@ -190,7 +200,9 @@ def require_secret_with_destination_change(
     rule; a handler where ``""`` clears leaves the field out.
 
     TLS settings that weaken (:func:`weakened_tls`) count as a change too,
-    without being named in ``destination``.
+    without being named in ``destination``. ``labels`` maps a TLS setting's
+    name to what the request calls it, for a caller that translates its own
+    settings into the names :func:`weakened_tls` reads.
     """
     keeps_blank = set(blank_keeps)
     moved = moved_destinations(row, changes, destination, replaced)
@@ -223,7 +235,8 @@ def require_secret_with_destination_change(
                 raise HTTPException(
                     status_code=422,
                     detail=(
-                        f"{moved[0]} changed (the server's certificate is checked less "
+                        f"{(labels or {}).get(moved[0], moved[0])} changed "
+                        "(the server's certificate is checked less "
                         f"strictly): re-enter {name} in the same request"
                     ),
                 )

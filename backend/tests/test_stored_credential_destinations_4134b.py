@@ -696,3 +696,137 @@ async def test_ldap_turning_verification_off_needs_the_bind_password(
         json={"config": {**config, "tls_insecure": True}, "secrets": {"bind_password": "n"}},
     )
     assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("armed", [False, True])
+@pytest.mark.parametrize("name", ["opnsense", "panos", "unifi"])
+async def test_block_sync_write_credentials_do_not_follow_a_weaker_tls_check(
+    client: AsyncClient, db_session: AsyncSession, name: str, armed: bool
+) -> None:
+    h, rid, case = await _create(client, db_session, name)
+    row = await db_session.get(_model(name), uuid.UUID(rid))
+    assert row is not None
+    for col, val in WRITE[name].items():
+        setattr(row, col, val)
+    row.block_sync_enabled = armed
+    await db_session.commit()
+    url = f"{case['path']}/{rid}"
+    r = await client.put(url, headers=h, json={"verify_tls": True})  # nothing weaker
+    assert r.status_code == 200, r.text
+    await db_session.refresh(row)
+    assert all(getattr(row, c) == v for c, v in WRITE[name].items())
+    r = await client.put(url, headers=h, json={"verify_tls": False, case["secret"]: "fresh"})
+    await db_session.refresh(row)
+    if armed:
+        assert r.status_code == 422 and "armed" in r.json()["detail"], r.text
+        assert "verify_tls" in r.json()["detail"]
+        assert row.verify_tls is True
+        assert all(getattr(row, c) == v for c, v in WRITE[name].items())
+        return
+    assert r.status_code == 200, r.text
+    for col in WRITE[name]:
+        assert not getattr(row, col), col
+
+
+async def test_a_null_verify_tls_keeps_the_technitium_check_on(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _kind, driver, key, stored, _secret, _weaker = BLOBS["dns_technitium"]
+    h, server = await _server(db_session, "dns", driver, {**stored, "verify_tls": True})
+    r = await client.put(
+        _server_url("dns", server), headers=h, json={key: {"verify_tls": None}}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["verify_tls"] is True
+    await db_session.refresh(server)
+    assert decrypt_dict(server.credentials_encrypted)["verify_tls"] is True
+
+
+async def test_a_technitium_server_shows_its_stored_certificate_check(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _kind, driver, key, stored, _secret, _weaker = BLOBS["dns_technitium"]
+    h, server = await _server(db_session, "dns", driver, {**stored, "verify_tls": False})
+    url = _server_url("dns", server)
+    # Already off: sending it off again weakens nothing.
+    r = await client.put(url, headers=h, json={key: {"verify_tls": False}})
+    assert r.status_code == 200, r.text
+    assert r.json()["verify_tls"] is False
+    assert "tok-old" not in r.text
+
+
+async def test_renaming_a_dhcp_server_with_unreadable_credentials_still_works(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h, server = await _server(db_session, "dhcp", "windows_dhcp", WINRM)
+    server.credentials_encrypted = b"not a fernet token"
+    await db_session.commit()
+    r = await client.put(_server_url("dhcp", server), headers=h, json={"name": "renamed"})
+    assert r.status_code == 200, r.text
+
+
+async def test_a_non_text_ca_bundle_in_a_credential_is_refused_not_an_error(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _kind, driver, key, stored, secret, _weaker = BLOBS["dhcp_fortigate"]
+    h, server = await _server(db_session, "dhcp", driver, stored)
+    r = await client.put(_server_url("dhcp", server), headers=h, json={key: {"ca_bundle_pem": 5}})
+    assert r.status_code == 422 and secret in r.json()["detail"], r.text
+
+
+async def test_the_ldap_refusal_names_the_config_key(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin(db_session)
+    await db_session.commit()
+    config = {"host": "ldap.example.test", "use_ssl": True}
+    r = await client.post(
+        "/api/v1/auth-providers",
+        headers=h,
+        json={
+            "name": f"l-{uuid.uuid4().hex[:6]}",
+            "type": "ldap",
+            "config": config,
+            "secrets": {"bind_password": "pw-old"},
+        },
+    )
+    assert r.status_code == 201, r.text
+    url = f"/api/v1/auth-providers/{r.json()['id']}"
+    for change, named in (
+        ({"tls_insecure": True}, "tls_insecure"),
+        ({"use_ssl": False}, "use_ssl"),
+        ({"tls_ca_cert_file": "/etc/ssl/other.pem"}, "tls_ca_cert_file"),
+    ):
+        r = await client.put(url, headers=h, json={"config": {**config, **change}})
+        assert r.status_code == 422, (change, r.text)
+        assert r.json()["detail"].startswith(named), r.text
+        assert "/etc/ssl/other.pem" not in r.text
+    # Keys spelled out at their defaults, or an empty CA path, change nothing.
+    r = await client.put(
+        url,
+        headers=h,
+        json={
+            "config": {**config, "tls_insecure": False, "start_tls": False, "tls_ca_cert_file": ""}
+        },
+    )
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("name", sorted(TLS_CASES))
+async def test_an_edit_that_weakens_nothing_never_asks(
+    client: AsyncClient, db_session: AsyncSession, name: str
+) -> None:
+    h, rid, case = await _create_tls(client, db_session, name)
+    url = f"{case['path']}/{rid}"
+    stored = await _read(client, h, case["path"], rid)
+    bodies: list[dict[str, Any]] = [
+        {"name": f"renamed-{uuid.uuid4().hex[:6]}"},
+        {"description": "x", case["secret"]: ""},
+    ]
+    if "verify_tls" in TLS_CASES[name]:
+        bodies.append({"verify_tls": stored["verify_tls"], case["secret"]: ""})
+    if "ca_bundle_pem" in TLS_CASES[name]:
+        bodies.append({"ca_bundle_pem": ""})  # none stored
+    for body in bodies:
+        r = await client.put(url, headers=h, json=body)
+        assert r.status_code == 200, (body, r.text)

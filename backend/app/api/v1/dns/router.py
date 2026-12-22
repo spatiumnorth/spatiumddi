@@ -54,7 +54,7 @@ from app.api.pagination import (
     paginate,
 )
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
-from app.api.v1._common import WinRMSettings, winrm_settings_from_blob
+from app.api.v1._common import WinRMSettings, verify_tls_from_blob, winrm_settings_from_blob
 from app.config import settings
 from app.core.agent_wake import (
     appliance_channel,
@@ -1144,6 +1144,9 @@ class ServerResponse(BaseModel):
     # null otherwise). Lets the edit dialog show what is stored, so an
     # untouched save sends nothing and keeps it. Never carries the secrets.
     winrm_settings: WinRMSettings | None = None
+    # The stored certificate check of a technitium_api server with readable
+    # credentials (null otherwise), so the edit dialog shows what is stored.
+    verify_tls: bool | None = None
     is_agentless: bool
     # Agent-state fields used by the Server Detail modal — surfacing
     # these lets operators answer "what's this server doing right now"
@@ -1258,6 +1261,11 @@ class ServerResponse(BaseModel):
             winrm_settings=(
                 winrm_settings_from_blob(s.credentials_encrypted)
                 if s.driver == "windows_dns"
+                else None
+            ),
+            verify_tls=(
+                verify_tls_from_blob(s.credentials_encrypted)
+                if s.driver == "technitium_api"
                 else None
             ),
             is_agentless=is_agentless(s.driver),
@@ -3563,13 +3571,18 @@ async def update_server(
                     secrets={"api_token": merged.get("api_token")},
                     blank_keeps=("api_token",),
                 )
+            patch = dict(body.cloud_credentials)
+            # A null keeps the stored setting. Stored, the driver would read it
+            # as "do not verify".
+            if patch.get("verify_tls", True) is None:
+                del patch["verify_tls"]
             require_secret_for_weaker_tls(
                 merged,
-                body.cloud_credentials,
+                patch,
                 secret="api_token",
                 defaults=VERIFY_TLS_DEFAULTS,
             )
-            merged.update(body.cloud_credentials)
+            merged.update(patch)
             await _validate_driver_credentials(server.driver, merged)
             server.credentials_encrypted = encrypt_dict(merged)
             changes["cloud_credentials_set"] = True

@@ -729,10 +729,17 @@ def _require_secret_for_weaker_server_tls(server: DHCPServer, body: Any) -> None
     checks the connection less strictly."""
     from app.core.crypto import decrypt_dict  # noqa: PLC0415
 
-    if not server.credentials_encrypted:
-        return
-    stored = decrypt_dict(server.credentials_encrypted)
     windows = body.windows_credentials
+    # Read the blob only for an edit that sends credential settings, so a blob
+    # that cannot be decrypted never blocks a rename.
+    if not server.credentials_encrypted or not (
+        isinstance(windows, WindowsCredentialsInput) or body.cloud_credentials
+    ):
+        return
+    try:
+        stored = decrypt_dict(server.credentials_encrypted)
+    except ValueError:
+        return  # nothing readable is kept; the merge below reports it
     if isinstance(windows, WindowsCredentialsInput):
         require_secret_for_weaker_tls(
             stored,

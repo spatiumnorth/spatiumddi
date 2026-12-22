@@ -221,7 +221,8 @@ function ldapTlsOf(configJson: string) {
     return null;
   }
   return {
-    useTls: !!(cfg.use_ssl ?? true) || !!cfg.start_tls,
+    // Absent means on; an explicit null is off, as the API reads it.
+    useTls: (cfg.use_ssl === undefined || !!cfg.use_ssl) || !!cfg.start_tls,
     verifyTls: !cfg.tls_insecure,
     caPath: String(cfg.tls_ca_cert_file ?? "").trim(),
   };
