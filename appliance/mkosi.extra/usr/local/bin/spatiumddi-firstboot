@@ -2733,7 +2733,7 @@ commit_slot_if_healthy() {
     # even when an operator picked it in the GRUB menu and it came up.
     if grub-editenv "${grub_boot_dir}/grub/grubenv" list 2>/dev/null \
             | grep -qx "spatium_incomplete_${current_slot#slot_}=1"; then
-        echo "  WARN: the last image write to $current_slot did not complete — NOT committing it. Run the upgrade again." >&2
+        echo "  WARN: the last image write to $current_slot did not complete: NOT committing it. Run the upgrade again." >&2
         return 0
     fi
     echo "  trial boot detected (booted=$current_slot, durable=${saved:-unset})."

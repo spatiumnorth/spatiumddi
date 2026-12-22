@@ -4533,6 +4533,11 @@ def slot_switch_failure() -> dict | None:
     return data if isinstance(data, dict) and data.get("reason") else None
 
 
+def commit_failed(failure: dict | None, current: str) -> bool:
+    """The failed switch is the commit of the running slot."""
+    return bool(failure) and failure.get("action") == "set-default" and failure.get("slot") == current
+
+
 def slot_switch_failure_text(failure: dict) -> str:
     """What the Health screen says about a failed slot switch. A failed commit
     of the running slot is an approval the node has not carried out yet."""
@@ -4540,7 +4545,7 @@ def slot_switch_failure_text(failure: dict) -> str:
     slot = str(failure.get("slot") or "")
     lead = f"{what} {_slot_letter(slot)}".strip()
     slots = slot_info()
-    if what == "set-default" and slots and slot == slots[0] and slots[1] != slot:
+    if slots and slots[1] != slots[0] and commit_failed(failure, slots[0]):
         lead = ("Trial not committed: an approval stays pending until the node "
                 "commits it, and a reboot returns to the other slot")
     return f"{lead}\n{failure.get('at', '')}  {failure['reason']}"
@@ -4792,7 +4797,7 @@ def render_kpi_slot(state: "DashboardState") -> Panel:
         ulabel, ustyle = ustatus
         rows.append(Text(ulabel, style=ustyle))
         border = "yellow"
-    elif durable and durable != current and slot_switch_failure():
+    elif durable and durable != current and commit_failed(slot_switch_failure(), current):
         # #6074 — the commit was asked for and the node could not do it.
         rows.append(Text("TRIAL — commit failed · F7", style="bold bright_red"))
         border = "red"
@@ -6415,7 +6420,7 @@ def do_slot_rollback(console: Console, state: "DashboardState", saved) -> None:
     other_ver = state.slot_b_version if other == "slot_b" else state.slot_a_version
     trial = bool(durable and durable != current)
     if not trial and (not other_ver or other_ver == "incomplete"):
-        why = ("has an incomplete image write — run the upgrade again"
+        why = ("has an incomplete image write. Run the upgrade again"
                if other_ver else "is unstamped — nothing to roll back to")
         state.flash(f"Inactive slot {_slot_letter(other)} {why}", ttl=5)
         return

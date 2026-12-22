@@ -280,7 +280,7 @@ async def rollback(
         if target_version == INCOMPLETE_SLOT_VERSION:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                f"the last image write to {target} did not complete — run an OS upgrade "
+                f"the last image write to {target} did not complete. Run an OS upgrade "
                 "to write it again",
             )
         check = await check_release_can_run(

@@ -204,3 +204,44 @@ def test_a_commit_that_does_not_land_is_recorded_until_one_does(node) -> None:
     node.readonly_esp = False
     assert node.switch("set-default", "slot_b") == 0
     assert not node.failure.exists()
+
+
+def test_a_record_on_the_running_slot_is_cleared_before_the_other_is_written(node) -> None:
+    """Left there, GRUB would skip the running slot, the trial's fallback."""
+    node.env["spatium_incomplete_a"] = "1"
+    node.dd_rc = 1
+    with pytest.raises(subprocess.CalledProcessError):
+        node.apply()
+    assert "spatium_incomplete_a" not in node.env
+    assert node.env[KEY] == "1"
+
+
+def test_the_record_outlives_every_step_grub_needs_to_boot_the_slot(node, monkeypatch) -> None:
+    """A cut between the clear and the render would leave a slot that reads
+    good and that grub.cfg names by the filesystem UUID it no longer has."""
+    at_render: list[str | None] = []
+    run = node._run
+
+    def recording(argv, **kw):
+        if argv[0] == "spatium-grub-render":
+            at_render.append(node.env.get(KEY))
+        return run(argv, **kw)
+
+    monkeypatch.setattr(node.mod.subprocess, "run", recording)
+    assert node.apply() == 0
+    # Once with the record in place, once more to title the slot's version.
+    assert at_render == ["1", None]
+
+
+def test_the_mirror_spill_is_closed_when_the_record_cannot_be_stored(node, monkeypatch) -> None:
+    slots = node.mod.detect_active_inactive()
+    slots[1]["members"] = ["/dev/b1", "/dev/b2"]
+    closed: list[str] = []
+    monkeypatch.setattr(node.mod, "_xz_uncompressed_bytes", lambda p: 2)
+    monkeypatch.setattr(node.mod, "_device_bytes", lambda d: 1)
+    monkeypatch.setattr(node.mod, "_open_spill", lambda *a: ("/dev/mapper/x", "/dev/loop9"))
+    monkeypatch.setattr(node.mod, "_close_spill", lambda loop: closed.append(loop) or True)
+    node.readonly_esp = True
+    assert node.apply() == 3
+    assert closed == ["/dev/loop9"]
+    assert node.seen_at_write == {}

@@ -144,7 +144,7 @@ def test_the_health_screen_says_an_approval_is_pending(tmp_path: Path) -> None:
         json.dumps({"action": "set-default", "slot": "slot_b", "at": "T", "reason": "read-only"})
     )
     ns = _defined(
-        {"slot_switch_failure", "slot_switch_failure_text"},
+        {"slot_switch_failure", "slot_switch_failure_text", "commit_failed"},
         json=json,
         SLOT_SWITCH_FAILURE_FILE=record,
         slot_info=lambda: ("slot_b", "slot_a"),
@@ -184,3 +184,17 @@ def test_a_cancel_that_stopped_nothing_is_not_announced(tmp_path: Path) -> None:
     assert "was NOT cancelled: Failed to connect to bus" in text
     assert "cancelled." not in text.replace("NOT cancelled", "")
     assert trigger.exists() and not recorded
+
+
+@pytest.mark.parametrize(
+    "action, slot, expected",
+    [
+        ("set-default", "slot_b", True),
+        ("set-default", "slot_a", False),
+        ("set-next-boot", "slot_b", False),
+        ("rollback", "", False),
+    ],
+)
+def test_only_a_failed_commit_of_the_running_slot_reads_as_one(action, slot, expected) -> None:
+    ns = _defined({"commit_failed"})
+    assert ns["commit_failed"]({"action": action, "slot": slot}, "slot_b") is expected

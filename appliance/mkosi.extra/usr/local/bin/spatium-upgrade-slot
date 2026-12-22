@@ -1002,22 +1002,32 @@ def cmd_apply(args) -> int:
         # turns O_DIRECT off at the first write shorter than bs. The runner feeds
         # dd itself, through _paced_copy, so the write also keeps to
         # _WRITE_RATE_BYTES_PER_SECOND.
-        # #6071 — from the first byte until the write is verified, the slot
-        # holds neither its old image nor the new one. Record that first.
-        if not _set_slot_incomplete(inactive["partlabel"], True):
-            msg = ("could not record in grubenv that the slot is being written "
-                   "(is /boot/efi writable?); nothing written")
-            print(f"ERROR: {msg}", file=sys.stderr)
-            _write_progress("failed", None, msg)
-            return 3
-        sync_slot_versions()  # Fleet and the console read the sidecar
-
         _write_progress("writing", None, f"writing image to {inactive['partlabel']}")
         print(f"  writing → {target_dev} (paced to "
               f"{_WRITE_RATE_BYTES_PER_SECOND // (1024 * 1024)} MiB/s)")
         xz: subprocess.Popen | None = None
         dd: subprocess.Popen | None = None
         try:
+            # The running slot is the one known to boot, and the fallback of
+            # the trial that follows: a record left on it (picked by hand in
+            # the GRUB menu) would have GRUB skip it for the slot written here.
+            if (_slot_write_incomplete(active["partlabel"])
+                    and not _set_slot_incomplete(active["partlabel"], False)):
+                msg = ("could not clear grubenv's incomplete record of the running "
+                       "slot (is /boot/efi writable?); nothing written")
+                print(f"ERROR: {msg}", file=sys.stderr)
+                _write_progress("failed", None, msg)
+                return 3
+            # #6071 — from the first byte until the write is verified, the slot
+            # holds neither its old image nor the new one. Record that first.
+            if not _set_slot_incomplete(inactive["partlabel"], True):
+                msg = ("could not record in grubenv that the slot is being written "
+                       "(is /boot/efi writable?); nothing written")
+                print(f"ERROR: {msg}", file=sys.stderr)
+                _write_progress("failed", None, msg)
+                return 3
+            sync_slot_versions()  # Fleet and the console read the sidecar
+
             xz = subprocess.Popen(["xz", "--decompress", "--stdout", str(staged)],
                                   stdout=subprocess.PIPE)
             dd = subprocess.Popen(["dd", f"of={write_dev}", "bs=4M", "iflag=fullblock",
@@ -1222,8 +1232,40 @@ def cmd_apply(args) -> int:
         _write_progress("failed", None, msg)
         return 4
 
-    # #6071 — written and verified: flush everything, then, last, record the
-    # slot as complete. Any exit above leaves it recorded as incomplete.
+    # #395 — prefer the full renderer (one source of truth; can ship grub
+    # STRUCTURE changes such as #393's spatium_verbose=2 branch, not just
+    # UUID/label). Fall back to the surgical patches if the renderer is
+    # missing or returns non-zero (pre-#395 ESP, or a render-path bug)
+    # so apply never leaves grub.cfg unstamped.
+    def stamp_grub_cfg() -> None:
+        rendered = False
+        # Pass the UUIDs we KNOW (probed via blkid directly off the devices) so
+        # the renderer doesn't re-discover them through the possibly-stale
+        # udev/lsblk cache after the tune2fs UUID randomisation (#551).
+        render_cmd = ["spatium-grub-render"]
+        slot_uuids = {
+            active.get("partlabel", ""): active.get("uuid", ""),
+            inactive.get("partlabel", ""): new_uuid or inactive.get("uuid", ""),
+        }
+        ra_uuid, rb_uuid = slot_uuids.get("root_a"), slot_uuids.get("root_b")
+        if ra_uuid and rb_uuid:
+            render_cmd += ["--root-a-uuid", ra_uuid, "--root-b-uuid", rb_uuid]
+        try:
+            rc = subprocess.run(render_cmd, check=False).returncode
+            rendered = (rc == 0)
+        except FileNotFoundError:
+            rendered = False
+        if not rendered:
+            print("  spatium-grub-render unavailable/failed — using surgical patches as fallback")
+            if new_uuid:
+                _patch_grub_cfg_slot_uuid(inactive["partlabel"], new_uuid)
+            if new_version and new_version not in ("unstamped", "unreadable", "unknown"):
+                _patch_grub_cfg_slot_label(inactive["partlabel"], new_version)
+
+    # #6071 — the record goes last: the slot is bootable only once grub.cfg
+    # names its new filesystem. A cut before that leaves it incomplete.
+    stamp_grub_cfg()
+    _sync_mirror_esp()
     os.sync()
     if not _set_slot_incomplete(inactive["partlabel"], False):
         msg = (f"the image is written but grubenv still records {inactive['partlabel']} "
@@ -1232,40 +1274,9 @@ def cmd_apply(args) -> int:
         _write_progress("failed", None, msg)
         return 3
     _SWITCH_FAILURE_FILE.unlink(missing_ok=True)  # about the slot's old content
-
-    # Sync the sidecar FIRST so the renderer reads correct per-slot labels
-    # when it re-renders grub.cfg below. (Previously sync_slot_versions was
-    # called last; it must now precede the render — #395.)
+    # Now the slot can be read: its version goes to the sidecar and the menu.
     sync_slot_versions()
-
-    # #395 — prefer the full renderer (one source of truth; can ship grub
-    # STRUCTURE changes such as #393's spatium_verbose=2 branch, not just
-    # UUID/label). Fall back to the surgical patches if the renderer is
-    # missing or returns non-zero (pre-#395 ESP, or a render-path bug)
-    # so apply never leaves grub.cfg unstamped.
-    rendered = False
-    # Pass the UUIDs we KNOW (probed via blkid directly off the devices) so
-    # the renderer doesn't re-discover them through the possibly-stale
-    # udev/lsblk cache after the tune2fs UUID randomisation (#551).
-    render_cmd = ["spatium-grub-render"]
-    slot_uuids = {
-        active.get("partlabel", ""): active.get("uuid", ""),
-        inactive.get("partlabel", ""): new_uuid or inactive.get("uuid", ""),
-    }
-    ra_uuid, rb_uuid = slot_uuids.get("root_a"), slot_uuids.get("root_b")
-    if ra_uuid and rb_uuid:
-        render_cmd += ["--root-a-uuid", ra_uuid, "--root-b-uuid", rb_uuid]
-    try:
-        rc = subprocess.run(render_cmd, check=False).returncode
-        rendered = (rc == 0)
-    except FileNotFoundError:
-        rendered = False
-    if not rendered:
-        print("  spatium-grub-render unavailable/failed — using surgical patches as fallback")
-        if new_uuid:
-            _patch_grub_cfg_slot_uuid(inactive["partlabel"], new_uuid)
-        if new_version and new_version not in ("unstamped", "unreadable", "unknown"):
-            _patch_grub_cfg_slot_label(inactive["partlabel"], new_version)
+    stamp_grub_cfg()
 
     # Hostname continuity across the slot swap is handled by the STATE
     # partition + spatium-etc-render (#276): render sets the kernel

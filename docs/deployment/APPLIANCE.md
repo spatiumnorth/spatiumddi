@@ -3571,7 +3571,9 @@ installer excludes both paths from the live-root copy.
      mounted at `/boot/efi` it writes nothing.
    - Before the first byte, grubenv records the slot as incompletely
      written (`spatium_incomplete_a` / `_b`); the record is removed
-     last, once the image is written and checked (#6071). An apply
+     last, once the image is written, checked and named by `grub.cfg`
+     (#6071). The record of the running slot, if it has one, is cleared
+     before the write: it is the slot the trial falls back to. An apply
      that is killed, loses power or refuses the image leaves it: the
      slot reads "incomplete write", `set-default`, `set-next-boot` and
      `rollback` refuse it, and GRUB does not fall back to it. Run the
