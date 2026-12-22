@@ -79,6 +79,9 @@ class SchemaCheck(NamedTuple):
       rollback onto a newer database, #1227). ``False`` at head, when
       the DB is behind, and whenever that cannot be told, so a caller
       keying on it fails closed (#2777).
+    * ``public_detail`` — set when ``detail`` quotes an exception's message:
+      the same state in fixed words and the exception's class, for a reader
+      who has not signed in (``/health/ready``). ``None`` otherwise.
     """
 
     ok: bool
@@ -86,6 +89,7 @@ class SchemaCheck(NamedTuple):
     actual: str | None
     detail: str
     ahead: bool = False
+    public_detail: str | None = None
 
 
 # ── Bundled-head cache ─────────────────────────────────────────────
@@ -202,7 +206,9 @@ async def schema_at_head(session_factory=None) -> SchemaCheck:
 
     expected, head_err = expected_alembic_head()
     if head_err is not None:
-        return SchemaCheck(False, None, None, head_err)
+        return SchemaCheck(
+            False, None, None, head_err, public_detail="could not read the bundled alembic head"
+        )
     try:
         async with session_factory() as session:
             result = await session.execute(text("SELECT version_num FROM alembic_version"))
@@ -214,12 +220,30 @@ async def schema_at_head(session_factory=None) -> SchemaCheck:
         logger.warning("schema_check_failed", error=str(exc), expected_head=expected)
         short = str(exc).splitlines()[0][:160]
         if "does not exist" in short:
-            return SchemaCheck(False, expected, None, f"schema not initialised: {short}")
-        return SchemaCheck(False, expected, None, f"schema check failed: {short}")
+            return SchemaCheck(
+                False,
+                expected,
+                None,
+                f"schema not initialised: {short}",
+                public_detail="schema not initialised",
+            )
+        return SchemaCheck(
+            False,
+            expected,
+            None,
+            f"schema check failed: {short}",
+            public_detail=f"schema check failed: {type(exc).__name__}",
+        )
     except Exception as exc:  # noqa: BLE001 — surface ANY exception
         logger.warning("schema_check_failed", error=str(exc), expected_head=expected)
         short = str(exc).splitlines()[0][:160]
-        return SchemaCheck(False, expected, None, f"schema check failed: {short}")
+        return SchemaCheck(
+            False,
+            expected,
+            None,
+            f"schema check failed: {short}",
+            public_detail=f"schema check failed: {type(exc).__name__}",
+        )
     if row is None:
         return SchemaCheck(
             False, expected, None, "alembic_version row missing — migrate not stamped"

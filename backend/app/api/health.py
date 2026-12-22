@@ -14,11 +14,19 @@ from starlette import status
 from starlette.responses import JSONResponse
 
 from app.api.deps import OptionalUser
+from app.core.exc_text import describe_http_exc
 from app.core.schema_check import SchemaCheck, missing_from_database, schema_at_head
 from app.db import AsyncSessionLocal, ProbeSessionLocal
+from app.services.support_bundle.scrub import redact_secrets
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(tags=["health"])
+
+
+def _log_text(exc: BaseException) -> str:
+    """An exception's text for a log line, passed through the support
+    bundle's redaction. Response bodies name only the exception's class."""
+    return redact_secrets(describe_http_exc(exc))[0]
 
 
 # ── Schema-at-head check (issue #299 phase 1) ──────────────────────
@@ -141,11 +149,10 @@ async def _judge_newer_schema(
             tables, columns = await missing_from_database(session_factory=ProbeSessionLocal)
         except Exception as exc:  # noqa: BLE001
             # A read that could not run proves nothing: fail closed, keep nothing.
-            first = (str(exc).splitlines() or [""])[0][:160]
-            reason = f"{type(exc).__name__}: {first}"
+            logger.warning("readiness_schema_read_failed", error=_log_text(exc))
             return (
                 "error",
-                f"{newer}, and its tables and columns could not be checked: {reason}",
+                f"{newer}, and its tables and columns could not be checked: {type(exc).__name__}",
                 (),
             )
         missing = (*tables, *columns)
@@ -182,7 +189,7 @@ async def _check_schema_ready() -> tuple[str, str]:
     elif result.ahead and result.actual is not None and _schema_readiness.seen_head:
         verdict, detail, missing = await _judge_newer_schema(result.actual, result.expected)
     else:
-        verdict, detail = "error", result.detail
+        verdict, detail = "error", result.public_detail or result.detail
     _log_schema_change(verdict, detail, result, missing)
     return verdict, detail
 
@@ -201,6 +208,9 @@ async def readiness() -> JSONResponse:
     checked too but only reported: an unreachable Redis answers 200 with
     ``status: degraded`` and ``checks.redis: error: …`` (#5634), because
     the api serves without it.
+
+    A failed check names the exception's class only (``error:
+    ConnectionError``). The message goes to the log.
 
     Schema-at-head is the key check for the cold-boot + post-restore
     + mid-rolling-upgrade windows where Postgres is up + accepting
@@ -248,8 +258,8 @@ async def readiness() -> JSONResponse:
         checks["database"] = "error: timed out after 4s"
         healthy = False
     except Exception as exc:
-        logger.warning("readiness_check_failed", check="database", error=str(exc))
-        checks["database"] = f"error: {exc}"
+        logger.warning("readiness_check_failed", check="database", error=_log_text(exc))
+        checks["database"] = f"error: {type(exc).__name__}"
         healthy = False
 
     # Schema-at-head check. Only run when the DB connect succeeded —
@@ -290,14 +300,14 @@ async def readiness() -> JSONResponse:
         await cast(Awaitable[bool], r.ping())
         checks["redis"] = "ok"
     except Exception as exc:
-        logger.warning("readiness_check_failed", check="redis", error=str(exc))
+        logger.warning("readiness_check_failed", check="redis", error=_log_text(exc))
         # #5634 — degraded, not unready. The api serves without Redis: the
         # agent long-poll falls back to its 2 s DB poll, the login throttles
         # fail open, and only the features that fail closed by design
         # (step-up, MFA enrolment proof, E911 throttle) refuse for the
         # duration. Failing readiness here emptied the Service on every pod
         # at once for an outage the api survives.
-        checks["redis"] = f"error: {exc}"
+        checks["redis"] = f"error: {type(exc).__name__}"
         redis_degraded = True
 
     if healthy and checks.get("schema") == "ok":
@@ -406,7 +416,7 @@ async def platform_health(current_user: OptionalUser) -> JSONResponse:
     ``detail`` fields must never echo
     raw backend exception strings — those can leak DSNs, internal
     hostnames, driver versions, and stack-frame paths to an anonymous
-    caller. On error we log the full ``str(exc)`` server-side (where
+    caller. On error we log the message server-side (where
     operators can see it) and return only a fixed, generic detail
     string. The ``ok`` / ``error`` / ``warn`` status semantics are
     unchanged, so the per-component dots still render correctly.
@@ -440,7 +450,7 @@ async def platform_health(current_user: OptionalUser) -> JSONResponse:
     except Exception as exc:
         # SECURITY (#400 / M5): never echo str(exc) to this unauthenticated
         # endpoint — it can leak the Postgres DSN / host. Log it server-side.
-        logger.warning("platform_health_check_failed", component="postgres", error=str(exc))
+        logger.warning("platform_health_check_failed", component="postgres", error=_log_text(exc))
         components.append({"name": "postgres", "status": "error", "detail": "postgres error"})
 
     # Redis
@@ -470,7 +480,7 @@ async def platform_health(current_user: OptionalUser) -> JSONResponse:
     except Exception as exc:
         # SECURITY (#400 / M5): generic detail only — str(exc) would leak the
         # Redis URL / host to an unauthenticated caller.
-        logger.warning("platform_health_check_failed", component="redis", error=str(exc))
+        logger.warning("platform_health_check_failed", component="redis", error=_log_text(exc))
         components.append({"name": "redis", "status": "error", "detail": "redis error"})
 
     # Celery workers — `inspect().ping()` is a sync, broker-backed RPC
@@ -500,7 +510,9 @@ async def platform_health(current_user: OptionalUser) -> JSONResponse:
     except Exception as exc:  # noqa: BLE001
         # SECURITY (#400 / M5): generic detail only — str(exc) here can carry
         # the broker URL / host. Log the real error server-side.
-        logger.warning("platform_health_check_failed", component="celery-workers", error=str(exc))
+        logger.warning(
+            "platform_health_check_failed", component="celery-workers", error=_log_text(exc)
+        )
         ping = None
         workers_detail = "inspect error"
     else:
@@ -601,7 +613,9 @@ async def platform_health(current_user: OptionalUser) -> JSONResponse:
     except Exception as exc:
         # SECURITY (#400 / M5): generic detail only — str(exc) would leak the
         # Redis URL / internal state to an unauthenticated caller.
-        logger.warning("platform_health_check_failed", component="celery-beat", error=str(exc))
+        logger.warning(
+            "platform_health_check_failed", component="celery-beat", error=_log_text(exc)
+        )
         components.append({"name": "celery-beat", "status": "error", "detail": "celery-beat error"})
 
     rollup = "ok"

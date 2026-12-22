@@ -28,6 +28,10 @@ from redis.retry import Retry
 
 from app.config import settings
 
+# Imported for its effect too: it shortens redis-py's Sentinel errors, which
+# the worker's own broker connection logs.
+from app.core import redis_client  # noqa: F401
+
 # ── Broker connection pool bounds (GHSA-c58p-8cq9-g3gm) ─────────────────
 #
 # Every ``.delay()`` and every ``inspect`` broadcast checks a connection out

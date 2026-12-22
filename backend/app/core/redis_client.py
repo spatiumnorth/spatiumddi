@@ -38,12 +38,16 @@ missed again; the alternative is a 15th caller getting it wrong.
 from __future__ import annotations
 
 import asyncio
+import functools
+import re
 from typing import Any
 from urllib.parse import urlparse
 
 import redis as redis_sync
 import redis.asyncio as aioredis
+from redis.asyncio.sentinel import MasterNotFoundError as AsyncMasterNotFoundError
 from redis.asyncio.sentinel import Sentinel
+from redis.sentinel import MasterNotFoundError
 from redis.sentinel import Sentinel as SentinelSync
 
 from app.config import settings
@@ -53,6 +57,55 @@ _SENTINEL_SCHEMES = ("sentinel://", "redis+sentinel://")
 # Applied when a caller passes no ``socket_connect_timeout`` (#925). Matches
 # what the health checks already choose, so the codebase has one number.
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 2.0
+
+# The `` - SomeError('...')`` tail of each sentinel's entry in redis-py's
+# ``MasterNotFoundError``.
+_SENTINEL_ERROR_RE = re.compile(r" - (\w+Error\(.*?\))(?=, <|$)")
+
+
+def _short_master_message(service_name: str, exc: Exception) -> str:
+    """A short ``MasterNotFoundError`` message: the error per sentinel,
+    without redis-py's description of the client.
+
+    Built from the service name and the matched errors only, so a redis-py
+    that words its message differently leaves just the first part.
+    """
+    message = f"No master found for {service_name!r}"
+    errors = ", ".join(_SENTINEL_ERROR_RE.findall(str(exc)))
+    return f"{message} : {errors}" if errors else message
+
+
+def _quiet_master_errors() -> None:
+    """Shorten the error of both redis-py ``Sentinel`` classes (each raises
+    its own ``MasterNotFoundError``).
+
+    Done on the classes, so it also covers the clients kombu and the Celery
+    result backend build for themselves. The exception type is unchanged.
+    """
+    sync_discover = SentinelSync.discover_master
+    async_discover = Sentinel.discover_master
+
+    @functools.wraps(sync_discover)
+    def discover_master(self: Any, service_name: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return sync_discover(self, service_name, *args, **kwargs)
+        except MasterNotFoundError as exc:
+            raise MasterNotFoundError(_short_master_message(service_name, exc)) from None
+
+    @functools.wraps(async_discover)
+    async def discover_master_async(
+        self: Any, service_name: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        try:
+            return await async_discover(self, service_name, *args, **kwargs)
+        except AsyncMasterNotFoundError as exc:
+            raise AsyncMasterNotFoundError(_short_master_message(service_name, exc)) from None
+
+    SentinelSync.discover_master = discover_master  # type: ignore[method-assign]
+    Sentinel.discover_master = discover_master_async  # type: ignore[method-assign]
+
+
+_quiet_master_errors()
 
 
 def _with_default_timeouts(kwargs: dict[str, Any]) -> dict[str, Any]:
