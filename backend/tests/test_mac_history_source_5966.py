@@ -82,13 +82,14 @@ async def test_an_edit_is_not_a_presence_sighting(db_session: AsyncSession) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "source, method, signal",
-    [("sweep", "arp", "ping"), ("l2_sniff", "l2_sniff", "arp"), ("sweep", "nmap", "ping")],
+    [("sweep", "arp", "arp"), ("l2_sniff", "l2_sniff", "arp"), ("sweep", "nmap", "ping")],
 )
 async def test_a_save_does_not_hide_a_real_sighting(
     client: AsyncClient, db_session: AsyncSession, source: str, method: str, signal: str
 ) -> None:
     """The address's own stamp says ``l2_sniff`` after a sniff and ``nmap`` after
-    a later scan; presence reads neither, so only the history row vouches."""
+    a later scan; presence reads neither, so only the history row vouches. An
+    ``arp`` stamp is read, and is newer than the sweep's history row (#6100)."""
     headers = {"Authorization": f"Bearer {await _superadmin_token(db_session)}"}
     ip = await _ip(db_session)
     ip.mac_address = GLOBAL_MAC

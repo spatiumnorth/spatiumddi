@@ -18,13 +18,13 @@ OBSERVED_SOURCES = frozenset({"sweep", "snmp", "dhcp_lease", "l2_sniff"})
 async def record_mac_history(
     db: AsyncSession, ip_id: uuid.UUID, mac_address: str | None, *, source: str
 ) -> None:
-    """Upsert ``(ip_id, mac)`` in ``ip_mac_history``, bumping ``last_seen``.
+    """Upsert ``(ip_id, mac)`` in ``ip_mac_history``.
 
     Called from every path that gives an address a MAC (IPAM's create + update
     routes, the DHCP reservation mirror). The rule is "this IP currently has
-    MAC X" → upsert with ``last_seen = now()``. A MAC change leaves the prior
-    row alone with its earlier ``last_seen``, so the implicit history is the
-    set of distinct rows for the IP.
+    MAC X" → upsert with ``last_seen = now()``, except on a sighting's row (see
+    below). A MAC change leaves the prior row alone with its earlier
+    ``last_seen``, so the implicit history is the set of distinct rows for the IP.
 
     ``source`` names the caller's path: ``ipam`` (an address create or edit),
     ``dhcp_static`` (the reservation mirror), ``dhcp_lease`` (the lease pull),
@@ -32,7 +32,9 @@ async def record_mac_history(
     says a sweep found a MAC nobody swept (#5966). It never replaces the source
     of a real sighting (``OBSERVED_SOURCES``) with a write's: every IPAM save
     lands here, MAC changed or not, and the presence lookup would stop counting
-    the sighting. The lease pull is itself a sighting, so it does replace.
+    the sighting. Nor does a write move that row's ``last_seen``: the lookup
+    reads it as the time the MAC was seen, and a save would make an old sighting
+    new (#6100). The lease pull is itself a sighting, so it does both.
 
     A first-ever sighting is stamped with the new-device ``classification`` and
     ``is_randomized`` flag, the same as ``record_mac_observation`` (#5957);
@@ -60,7 +62,9 @@ async def record_mac_history(
             VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr), now(), now(),
                     :classification, :source, :is_randomized)
             ON CONFLICT (ip_address_id, mac_address)
-            DO UPDATE SET last_seen = now(),
+            DO UPDATE SET last_seen = CASE
+                              WHEN NOT :observed AND ip_mac_history.source = ANY(:sightings)
+                              THEN ip_mac_history.last_seen ELSE now() END,
                           source = CASE
                               WHEN NOT :observed AND ip_mac_history.source = ANY(:sightings)
                               THEN ip_mac_history.source ELSE EXCLUDED.source END,

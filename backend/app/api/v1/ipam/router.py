@@ -11538,8 +11538,8 @@ async def list_mac_history(
     The history is appended on every IP create/update where a MAC is
     present — see ``_record_mac_history``. Each entry carries the
     ``first_seen`` (initial insert) and ``last_seen`` (most recent
-    bump) timestamps; the spread tells operators how long the MAC
-    has been associated with the IP. Permission gate is the same
+    bump; a write does not bump a row the network has reported,
+    #6100) timestamps. Permission gate is the same
     ``read:ip_address`` the parent endpoint uses (router-level).
     """
     ip = await get_live_address(db, address_id)

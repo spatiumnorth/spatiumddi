@@ -1436,6 +1436,11 @@ subnet) and `freshness_s`.
   wins: the lease's own last report (`dhcp`), an address's discovery stamp
   (`arp` / `ping` / `snmp`) and `ip_mac_history` sightings. A MAC with no lease is
   not present, whatever else saw it.
+- **A sighting belongs to the MAC that was there.** An address's discovery stamp
+  stays when its MAC changes. It counts for the current MAC only if it is not
+  older than the first time that MAC was recorded on the address, and no other
+  MAC has been recorded there since. Saving an address does not move the time of
+  a sighting.
 - **Randomized MACs** (locally-administered bit set) carry `randomized: true`:
   the identity may rotate per network.
 - **Polled DHCP.** Leases from a Windows DHCP server arrive by polling, so their
