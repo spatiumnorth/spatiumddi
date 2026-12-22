@@ -856,6 +856,55 @@ export interface StaleIPEntry {
   subnet_name: string | null;
 }
 
+/** Dangling DNS records — A / AAAA pointing at an IP IPAM says nobody holds (#4723). */
+export type DanglingReason =
+  | "no_subnet"
+  | "unallocated"
+  | "decommissioned"
+  | "dead";
+
+export interface DanglingRecord {
+  record_id: string;
+  group_id: string;
+  zone_id: string;
+  zone_name: string;
+  view_id: string | null;
+  view_name: string | null;
+  name: string;
+  fqdn: string;
+  record_type: string;
+  value: string;
+  reason: DanglingReason;
+  ip_address_id: string | null;
+  subnet_id: string | null;
+  subnet: string | null;
+  ip_status: string | null;
+  decom_date: string | null;
+  last_seen_at: string | null;
+  days_stale: number | null;
+}
+
+export interface DanglingRecordReport {
+  generated_at: string;
+  stale_days: number;
+  include_never_seen: boolean;
+  counts: Record<DanglingReason, number>;
+  total: number;
+  page: number;
+  page_size: number;
+  items: DanglingRecord[];
+}
+
+export interface DanglingRecordParams {
+  group_id?: string;
+  zone_id?: string;
+  reason?: DanglingReason;
+  stale_days?: number;
+  include_never_seen?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
 /** Stale-IP report — allocated IPs nothing has seen in N days (issue #45). */
 export interface StaleIPReport {
   generated_at: string;
@@ -6499,6 +6548,12 @@ export interface DNSView {
   forward_policy: "first" | "only" | null;
   forward_transport: "do53" | "tls";
   forward_tls_hostname: string | null;
+  /** #4728 — rebinding protection (BIND9 only): refuse recursive answers that
+   *  map a name to a private address. `deny_answer_ranges` null = the built-in
+   *  preset; `deny_answer_except_from` lists domains where it is intended. */
+  deny_answer_private: boolean;
+  deny_answer_ranges: string[] | null;
+  deny_answer_except_from: string[] | null;
   /** #3551 — set on the list when the group's estimated named memory is at
    *  80 % or more of its agents' limit. */
   memory_warning?: string | null;
@@ -6643,6 +6698,33 @@ export interface DNSSecondaryHealthEntry {
 export interface DNSSecondaryHealthResponse {
   items: DNSSecondaryHealthEntry[];
   summary: Record<string, number>;
+}
+
+// ── Zone transfers (#4495) ───────────────────────────────────────────────────
+
+export type ZoneTransferResult = "started" | "completed" | "refused" | "failed";
+
+export interface ZoneTransferEntry {
+  id: number;
+  ts: string;
+  server_id: string | null;
+  server_name: string | null;
+  zone_name: string;
+  view: string | null;
+  client_ip: string | null;
+  client_port: number | null;
+  transfer_type: string | null;
+  result: ZoneTransferResult;
+  tsig_key: string | null;
+  serial: number | null;
+  bytes_sent: number | null;
+}
+
+export interface ZoneTransferList {
+  items: ZoneTransferEntry[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 // ── Zone server-state (per-server serial reporting) ──────────────────────────
@@ -7240,6 +7322,12 @@ export interface DNSSECPolicy {
 }
 
 export const dnsApi = {
+  // Cleanup preview (#4723): read-only. Delete a zone's flagged records with
+  // bulkDeleteRecords (soft delete, restorable from Trash).
+  getDanglingRecords: (params?: DanglingRecordParams) =>
+    api
+      .get<DanglingRecordReport>("/dns/dangling-records", { params })
+      .then((r) => r.data),
   // Server groups
   listGroups: () =>
     api.get<DNSServerGroup[]>("/dns/groups").then((r) => r.data),
@@ -7416,6 +7504,23 @@ export const dnsApi = {
   getServerZoneState: (serverId: string) =>
     api
       .get<DNSPerServerZoneStateResponse>(`/dns/servers/${serverId}/zone-state`)
+      .then((r) => r.data),
+  getZoneTransfers: (
+    groupId: string,
+    zoneId: string,
+    params: {
+      result?: ZoneTransferResult;
+      client_ip?: string;
+      hours?: number;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ) =>
+    api
+      .get<ZoneTransferList>(
+        `/dns/groups/${groupId}/zones/${zoneId}/transfers`,
+        { params },
+      )
       .then((r) => r.data),
   getZoneDelegationHealth: (groupId: string, zoneId: string) =>
     api

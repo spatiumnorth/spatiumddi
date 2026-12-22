@@ -1094,6 +1094,7 @@ def _maybe_apply_firewall(
     vip_configured: bool = False,
     web_ui_allowed_cidrs: list[Any] | None = None,
     ssh_scope_cidrs: list[Any] | None = None,
+    keep_refusal: bool = False,
 ) -> None:
     """Render the firewall drop-in + write a trigger file the host
     runner picks up.
@@ -1119,6 +1120,11 @@ def _maybe_apply_firewall(
     matches the last-applied hash. Operator's manual nft edits
     out-of-band → hash mismatches on next render → trigger fires →
     canonical state restored.
+
+    ``keep_refusal`` (#5481): the caller is rendering in-pod BECAUSE the
+    server's body was refused. The in-pod body being safe says nothing about
+    the server's, so the control-plane refusal marker must outlive this call;
+    only the server body being accepted clears it.
     """
     if appliance_state.detect_deployment_kind() != "appliance":
         return
@@ -1162,11 +1168,12 @@ def _maybe_apply_firewall(
 
     # ── #593 — never render a body that firewalls this node out of raft ──
     #
-    # Membership is probed ONLY when the body lacks a peer rule. A healthy
-    # control-plane node's body always has one, so it never touches the kube
-    # API here; a node whose body has none pays exactly one 2s-bounded GET per
+    # Membership is probed ONLY when the body does not open 2380, 6443 and
+    # 10250 to the peers the control plane shipped (#5481). A healthy
+    # control-plane node's body always does, so it never touches the kube API
+    # here; a node whose body does not pays exactly one 2s-bounded GET per
     # heartbeat, which is the price of never trusting a stale "not a member".
-    if not firewall_peer_audit.body_opens_etcd_peers(body):
+    if not firewall_peer_audit.body_is_structurally_safe(body, cluster_peer_cidrs):
         is_etcd_member = firewall_peer_audit.local_node_is_etcd_member()
 
         # The live peer set, read once and shared by both defences below.
@@ -1211,8 +1218,8 @@ def _maybe_apply_firewall(
             body, is_etcd_member=is_etcd_member, live_peers=live_peers
         ):
             reason = (
-                "rendered drop-in has no etcd peer rule but this node is a live "
-                "etcd member; keeping the last-good ruleset"
+                "rendered drop-in does not open 2380, 6443 and 10250 to every live "
+                "peer but this node is a live etcd member; keeping the last-good ruleset"
             )
             log.error(
                 "supervisor.firewall.refused_self_partition",
@@ -1234,7 +1241,8 @@ def _maybe_apply_firewall(
         applied_hash = ""
 
     if applied_hash == body_hash:
-        appliance_state.clear_firewall_refusal()
+        if not keep_refusal:
+            appliance_state.clear_firewall_refusal()
         # #5533 — already applied, but the runner's last verdict may be a stale
         # error from a since-removed bad line; re-fire once to clear it.
         if appliance_state.refire_firewall_if_status_stale(
@@ -1258,8 +1266,10 @@ def _maybe_apply_firewall(
         tmp.replace(_NFT_TRIGGER_PATH)
         # #593 — a body we were willing to write is, by construction, one that
         # doesn't partition us. Drop any refusal marker so a healed node stops
-        # reporting a divergence it no longer has.
-        appliance_state.clear_firewall_refusal()
+        # reporting a divergence it no longer has, unless the server's body is
+        # what was refused (#5481): that marker clears when the server body does.
+        if not keep_refusal:
+            appliance_state.clear_firewall_refusal()
         log.info(
             "supervisor.firewall.trigger_written",
             profile=profile.name,
@@ -1289,7 +1299,9 @@ def _dispatch_firewall(
     tested as the single decision they are: a refused server body must still
     leave the node converging on the in-pod render.
     """
-    use_bundle = _server_firewall_body_is_usable(fw_settings, log)
+    use_bundle = _server_firewall_body_is_usable(
+        fw_settings, log, cluster_peer_cidrs=cluster_peer_cidrs
+    )
 
     if use_bundle:
         if appliance_state.maybe_fire_firewall_reload(fw_settings):
@@ -1297,6 +1309,11 @@ def _dispatch_firewall(
                 "supervisor.heartbeat.firewall_trigger_fired", source="control-plane"
             )
     else:
+        # #5481 — a server body that was refused (as opposed to none offered)
+        # must stay recorded while the in-pod fallback applies, or the Fleet
+        # banner never sees it. ``_server_firewall_body_is_usable`` has already
+        # cleared or recorded the marker for this tick.
+        server_refused = isinstance(fw_settings, dict) and bool(fw_settings.get("config_hash"))
         # #5 fallback — control plane too old to render, firewall_enabled
         # still off, or its body refused by the #593 guard; render in-pod from
         # the same derived inputs. The in-pod render carries NO fleet-policy
@@ -1326,11 +1343,15 @@ def _dispatch_firewall(
             vip_configured=vip_configured,
             web_ui_allowed_cidrs=web_ui_allowed_cidrs,
             ssh_scope_cidrs=ssh_scope_cidrs,
+            keep_refusal=server_refused,
         )
 
 
 def _server_firewall_body_is_usable(
-    fw_settings: object, log: structlog.stdlib.BoundLogger
+    fw_settings: object,
+    log: structlog.stdlib.BoundLogger,
+    *,
+    cluster_peer_cidrs: list[Any] | None = None,
 ) -> bool:
     """#285 Phase 2a bundle-first dispatch, with the #593 guard (#5).
 
@@ -1346,8 +1367,11 @@ def _server_firewall_body_is_usable(
     to fall back on. The in-pod path can re-derive the peer set from live
     membership and produce a body that keeps this node in raft.
 
-    The structural test runs first, so a body that already opens 2380 — every
-    healthy control-plane node — costs no apiserver read.
+    The structural test runs first, so a body that opens 2380, 6443 and 10250
+    to every peer the control plane shipped — every healthy control-plane
+    node — costs no apiserver read. #5481: a body that opens the ports but not
+    to those peers (builtin rule 10 disabled, a ``firewall_extra`` line for one
+    address) is no longer waved through; it is judged against the live peers.
 
     #2774 — the decision is the SAME predicate the in-pod path uses
     (``would_self_partition`` over the live peer set), so the two paths cannot
@@ -1362,7 +1386,7 @@ def _server_firewall_body_is_usable(
         return False
 
     conf = str(fw_settings.get("firewall_conf") or "")
-    if firewall_peer_audit.body_opens_etcd_peers(conf):
+    if firewall_peer_audit.body_is_structurally_safe(conf, cluster_peer_cidrs):
         # A body we are willing to pipe is, by construction, one that keeps
         # this node in raft — drop any earlier refusal marker, or a node that
         # healed keeps reporting a divergence it no longer has. The in-pod
@@ -1383,8 +1407,8 @@ def _server_firewall_body_is_usable(
         return True
 
     reason = (
-        "server-rendered drop-in has no etcd peer rule but this node is a live "
-        "etcd member; re-deriving peers locally"
+        "server-rendered drop-in does not open 2380, 6443 and 10250 to every live "
+        "peer but this node is a live etcd member; re-deriving peers locally"
     )
     log.error(
         "supervisor.firewall.refused_self_partition",

@@ -134,9 +134,15 @@ def _query_log_channel_settings(opts: dict[str, Any]) -> tuple[str, str, str, st
     )
 
 
-def _query_log_head(opts: dict[str, Any]) -> str:
+def _query_log_head(opts: dict[str, Any], *, queries: bool = True) -> str:
+    """The ``logging {`` opener, the channel, and (``queries``) its categories.
+
+    ``queries=False`` defines the channel alone, for a group with query
+    logging off that still ships zone-transfer lines (#4495): a ``queries``
+    category in the config would switch query logging on when named starts.
+    """
     severity, category, print_sev, print_time = _query_log_channel_settings(opts)
-    return f"""\
+    head = f"""\
 logging {{
     channel queries_channel {{
         file "{_QUERY_LOG_FILE}" versions 5 size 50m;
@@ -145,9 +151,13 @@ logging {{
         print-severity {print_sev};
         print-time {print_time};
     }};
-    category queries {{ queries_channel; }};
-    category query-errors {{ queries_channel; }};
 """
+    if queries:
+        head += """\
+    category queries { queries_channel; };
+    category query-errors { queries_channel; };
+"""
+    return head
 
 
 #: ``response-policy`` options, shared by the global and per-view forms.
@@ -212,8 +222,28 @@ _RESPONSE_LOG_CATEGORY = """\
 """
 
 
+# Zone-transfer lines (issue #4495). A transfer served is logged to
+# ``xfer-out``; a refusal to ``security``, the category that also carries
+# every denied QUERY, so on a resolver under attack this file is busier than
+# the transfers alone would make it: the shipper drops those lines before its
+# buffer and spool (``is_security_noise``). Both keep their default destinations: before this they
+# went nowhere else, and an operator reading named's stderr must still find
+# them there. Same channel as the queries again, so the shipper that already
+# tails the file carries them and the outage spool (#1077) covers them.
+_XFER_LOG_CATEGORIES = """\
+    category xfer-out { queries_channel; default_syslog; default_debug; default_stderr; };
+    category security { queries_channel; default_syslog; default_debug; default_stderr; };
+"""
+
+
 def _render_logging_block(opts: dict[str, Any]) -> str:
-    """The ``logging { ... }`` statement, or empty when logging is off.
+    """The ``logging { ... }`` statement.
+
+    Always rendered: the zone-transfer categories (#4495) are collected whether
+    or not query logging is on, so a group with it off still defines the
+    channel the shipper tails, with just those. A ``queries`` category stays
+    out of such a config, because named reads its presence as a request to
+    log queries at start.
 
     Response logging is nested inside the query-log gate rather than
     standing on its own: the responses ride the ``queries_channel`` this
@@ -223,11 +253,11 @@ def _render_logging_block(opts: dict[str, Any]) -> str:
     422; this is the renderer-side half of the same rule.
     """
     if not bool(opts.get("query_log_enabled")):
-        return ""
+        return _query_log_head(opts, queries=False) + _XFER_LOG_CATEGORIES + "};\n"
     block = _query_log_head(opts) + _RPZ_LOG_CATEGORIES
     if bool(opts.get("response_log_enabled")):
         block += _RESPONSE_LOG_CATEGORY
-    return block + "};\n"
+    return block + _XFER_LOG_CATEGORIES + "};\n"
 
 
 def _render_query_log_option(opts: dict[str, Any]) -> str:
@@ -1101,6 +1131,50 @@ def _view_forwarders(
         f"forwarders {{ {'; '.join(tokens)}; }};\nforward {policy};\n",
         hostname,
     )
+
+
+_DENY_NAME_RE = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+    r"(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$"
+)
+
+
+def _view_deny_answers(view: dict[str, Any]) -> str:
+    """``deny-answer-addresses`` line(s) for a view's rebinding protection (#4728).
+
+    ``""`` unless the bundle carries a ``deny_answers`` block, so a view that
+    does not opt in renders byte-identically. The control plane validates both
+    lists, but they are spliced into ``named.conf``, so each element is checked
+    again here: an address or CIDR that ``ipaddress`` parses (re-emitted in its
+    canonical form, never the original text) and a plain domain name. An
+    element that fails is logged and dropped; a view left with no usable
+    address renders no filter rather than a half-formed statement.
+    """
+    block = view.get("deny_answers")
+    if not isinstance(block, dict):
+        return ""
+    addrs: list[str] = []
+    for raw in block.get("addresses") or []:
+        try:
+            text = str(raw).strip()
+            if "%" in text:  # an IPv6 zone id parses, but named.conf refuses it
+                raise ValueError(text)
+            addrs.append(str(ipaddress.ip_network(text, strict=False)))
+        except ValueError:
+            log.warning("bind9_deny_answer_address_skipped", view=view.get("name"), value=str(raw))
+    if not addrs:
+        return ""
+    names: list[str] = []
+    for raw in block.get("except_from") or []:
+        name = str(raw).strip().rstrip(".")
+        if _DENY_NAME_RE.match(name):
+            names.append(name.lower())
+        else:
+            log.warning("bind9_deny_answer_domain_skipped", view=view.get("name"), value=str(raw))
+    out = f"deny-answer-addresses {{ {'; '.join(addrs)}; }}"
+    if names:
+        out += f" except-from {{ {'; '.join(chr(34) + n + chr(34) for n in names)}; }}"
+    return out + ";\n"
 
 
 def _render_zone_tls_statements(
@@ -4331,6 +4405,9 @@ class Bind9Driver(DriverBase):
                 # group's from ``options {}``.
                 fwd_text, _fwd_host = _view_forwarders(view, opts)
                 fwd_lines = _indent(fwd_text) if fwd_text else ""
+                # #4728 — rebinding protection for this view's recursive answers.
+                deny_text = _view_deny_answers(view)
+                deny_lines = _indent(deny_text) if deny_text else ""
                 conf += (
                     f'view "{vname}" {{\n'
                     f"    match-clients {{ {match_clients}; }};\n"
@@ -4339,6 +4416,7 @@ class Bind9Driver(DriverBase):
                     f"{aq_line}"
                     f"{aqc_line}"
                     f"{fwd_lines}"
+                    f"{deny_lines}"
                     f"{_indent(body)}"
                     f"}};\n"
                 )
