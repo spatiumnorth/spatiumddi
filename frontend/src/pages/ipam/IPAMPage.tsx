@@ -8679,11 +8679,19 @@ export function DnsSyncModal({
               {data.missing.length === 0 &&
                 data.mismatched.length === 0 &&
                 data.stale.length === 0 &&
-                !result && (
+                !result &&
+                (data.reverse_zone_skipped_reason || data.reverse_view_gap ? (
+                  // Not a green check while PTRs are not where they are
+                  // looked up (#5927).
+                  <p className="text-sm text-amber-700 dark:text-amber-400">
+                    No drift in the records checked, but see the reverse zone
+                    warning above.
+                  </p>
+                ) : (
                   <p className="text-sm text-emerald-600">
                     ✓ In sync — no drift detected.
                   </p>
-                )}
+                ))}
 
               {/* Missing */}
               {data.missing.length > 0 && (
@@ -10313,7 +10321,7 @@ export function DhcpSyncModal({
 // per-row selection, so the modal just shows a drift summary and chains
 // into the full ``DnsSyncModal`` when the user clicks "Review DNS
 // changes…".
-function SyncAllModal({
+export function SyncAllModal({
   subnet,
   onOpenDnsDetails,
   onClose,
@@ -10356,11 +10364,24 @@ function SyncAllModal({
           {dnsLoading && (
             <p className="text-xs text-muted-foreground">Checking drift…</p>
           )}
-          {dnsSummary && !dnsSummary.has_drift && (
-            <p className="text-sm text-emerald-600 dark:text-emerald-400">
-              In sync — no DNS drift detected.
-            </p>
-          )}
+          {dnsSummary &&
+            !dnsSummary.has_drift &&
+            (dnsSummary.reverse_zone_skipped_reason ||
+            dnsSummary.reverse_view_gap ? (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-400">
+                <p className="font-medium">
+                  No drift in the records checked, but:
+                </p>
+                <p className="mt-1">
+                  {dnsSummary.reverse_zone_skipped_reason}{" "}
+                  {dnsSummary.reverse_view_gap}
+                </p>
+              </div>
+            ) : (
+              <p className="text-sm text-emerald-600 dark:text-emerald-400">
+                In sync — no DNS drift detected.
+              </p>
+            ))}
           {dnsSummary && dnsSummary.has_drift && (
             <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
               <p className="font-medium text-amber-700 dark:text-amber-400">

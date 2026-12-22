@@ -24,7 +24,8 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -219,6 +220,26 @@ def _apply_to_carrier(
         written.append("ddns_inherit_settings")
     target.applied_template_id = template.id
     return written
+
+
+# Every column ``_apply_to_carrier`` reads or writes on a carrier.
+_CARRIER_FIELDS: tuple[str, ...] = _TEMPLATE_FIELDS_COMMON + (
+    "dns_group_ids",
+    "dhcp_server_group_id",
+    "ddns_inherit_settings",
+    "applied_template_id",
+)
+
+
+def planned_changes(
+    template: IPAMTemplate, target: IPBlock | Subnet, *, force: bool
+) -> dict[str, Any]:
+    """The columns applying ``template`` to ``target`` would change, with their
+    new values. ``target`` is not touched, so the caller can check the write
+    before it happens."""
+    draft = SimpleNamespace(**{name: getattr(target, name) for name in _CARRIER_FIELDS})
+    written = _apply_to_carrier(template, cast("IPBlock | Subnet", draft), force=force)
+    return {name: getattr(draft, name) for name in written}
 
 
 def apply_template_to_block(

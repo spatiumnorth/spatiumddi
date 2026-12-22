@@ -159,7 +159,7 @@ async def _require_block_write(db: DB, user: User, block: IPBlock | None) -> Non
     needs ``write`` on that block, resource-scoped, beside the ``subnet``
     grant (#3425). Without it a subnet-only writer could hold, edit or
     release space in a block they cannot write and so block everyone else's
-    subnet creates there. A hold whose block is gone has nothing to check."""
+    subnet creates there. A hold whose block was purged has nothing to check."""
     if block is None:
         return
     from app.api.v1.ipam.router import require_target_block_write  # noqa: PLC0415
@@ -168,7 +168,10 @@ async def _require_block_write(db: DB, user: User, block: IPBlock | None) -> Non
 
 
 async def _hold_block(db: DB, row: SubnetHold) -> IPBlock | None:
-    return await db.get(IPBlock, row.block_id) if row.block_id is not None else None
+    # A block in the Trash is still the hold's block: a restore brings both back.
+    if row.block_id is None:
+        return None
+    return await db.get(IPBlock, row.block_id, execution_options={"include_deleted": True})
 
 
 async def _get(db: DB, hold_id: uuid.UUID) -> SubnetHold:

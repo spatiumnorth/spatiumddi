@@ -654,6 +654,9 @@ export interface DnsSyncSummary {
   stale: number;
   total: number;
   has_drift: boolean;
+  /** Why the counts say nothing about some PTRs, as on the preview. */
+  reverse_zone_skipped_reason?: string | null;
+  reverse_view_gap?: string | null;
 }
 
 export interface SubnetVLANRef {
@@ -1332,6 +1335,8 @@ export interface BlockMovePreviewResponse {
   descendant_blocks_trashed?: number;
   descendant_subnets_count: number;
   descendant_ip_addresses_total: number;
+  /** Active subnet holds that move with the block. */
+  active_holds_count?: number;
   reparent_chain_block_ids: string[];
   integration_blockers: BlockMoveIntegrationBlocker[];
   warnings: string[];
@@ -1352,6 +1357,7 @@ export interface BlockMoveCommitResponse {
   subnets_moved: number;
   addresses_in_moved_subtree: number;
   reparented_block_ids: string[];
+  holds_moved?: number;
 }
 
 // ── Free-space finder ──────────────────────────────────────────────────────
@@ -6308,6 +6314,8 @@ export interface DNSServerOptions {
   recursion_enabled: boolean;
   allow_recursion: string[];
   dnssec_validation: string;
+  // #5976 — BIND9 RFC 8145 telemetry; off unless opted in.
+  trust_anchor_telemetry?: boolean;
   notify_enabled: string;
   also_notify: string[];
   allow_notify: string[];
@@ -8598,6 +8606,10 @@ export interface DHCPImportScopeConflict {
   existing_reservation_count: number;
   soft_deleted: boolean;
   action: DHCPImportConflictAction;
+  /** What Overwrite does to the addresses of the scope's reservations. */
+  overwrite_removes?: string[];
+  overwrite_keeps?: string[];
+  overwrite_frees?: string[];
 }
 
 export interface DHCPImportPreview {
@@ -8625,6 +8637,8 @@ export interface DHCPImportCommitScope {
   pools_created: number;
   reservations_created: number;
   error: string | null;
+  addresses_kept?: string[];
+  addresses_freed?: string[];
 }
 
 export interface DHCPImportCommitResult {
@@ -9861,6 +9875,9 @@ export interface DHCPLeaseSyncResult {
   statics_synced: number;
   pools_removed?: number;
   statics_removed?: number;
+  /** #6025 — addresses of gone or moved reservations kept because a DNS
+   *  alias or a device record hangs off them. */
+  addresses_kept?: string[];
   mac_blocks_added?: number;
   mac_blocks_removed?: number;
   /** #1110 — scopes this server holds whose import belongs to another

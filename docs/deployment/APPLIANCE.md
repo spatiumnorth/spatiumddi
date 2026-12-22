@@ -3561,7 +3561,14 @@ installer excludes both paths from the live-root copy.
    - Before the download, if `saved_entry` names the slot about to be
      overwritten (an unrebooted "Set as default" / rollback onto it),
      the runner sets the default back to the running slot, so step 5's
-     fallback is the release that works (#5721).
+     fallback is the release that works (#5721). It checks again
+     before the write and after it, so a "Set as default" sent while
+     the apply runs does not skip the trial boot (#5971). It also
+     clears `next_entry` if that names this slot, as it does after an
+     earlier image was staged and not booted (#5967).
+     While it runs, `set-default`, `set-next-boot` and `rollback` are
+     refused, from the console and a shell too, and without the ESP
+     mounted at `/boot/efi` it writes nothing.
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,
