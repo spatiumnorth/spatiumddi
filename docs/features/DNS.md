@@ -133,6 +133,23 @@ it under the target group is a 404.
 Re-sending the server's current `group_id` is a no-op, so an idempotent PUT
 that echoes the whole row back is safe.
 
+**A server that applies no blocklists** (PowerDNS, Windows DNS, cloud DNS,
+`technitium_api`) may be moved or added into a group that has lists, and then
+answers for the listed names there
+([#6052](https://github.com/spatiumnorth/spatiumddi/issues/6052)). It is not
+refused, since a mixed group is allowed, but it is said:
+
+* the Edit / Add Server dialog, and the Fleet role form when the save moves an
+  appliance's DNS server, warn before saving. They ask
+  `GET /api/v1/dns/groups/{group_id}/blocklist-coverage?driver=…`;
+* the Operator Copilot's `assign_appliance_role` preview carries the same line;
+* the `PUT` answer lists it in `move_warnings`, and each server row carries
+  `applies_blocklists`;
+* the group's **Blocking Lists** tab names the servers that do not apply them.
+
+The warning counts enabled lists assigned to the group or to one of its views,
+and is empty for a user who may not read blocklists.
+
 The move is not just a column write. It also:
 
 * **Purges the server's `DNSServerZoneState` rows and its pending
