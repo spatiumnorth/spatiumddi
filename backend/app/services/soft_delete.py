@@ -1506,12 +1506,12 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                 .first()
             )
         if twin is not None:
-            same_mac = obj.mac_address is not None and str(twin.mac_address) == str(obj.mac_address)
-            held = f"MAC {obj.mac_address}" if same_mac else f"DUID {obj.duid}"
+            same_duid = bool(obj.duid) and twin.duid == obj.duid
+            held = f"DUID {obj.duid}" if same_duid else f"MAC {obj.mac_address}"
             return (
                 f"{held} is on both the reservation of {obj.ip_address} and that of "
-                f"{twin.ip_address} in this scope; change it on one of the two addresses "
-                "in IPAM, then restore this scope"
+                f"{twin.ip_address} in this scope; edit whichever of the two addresses is "
+                "still in IPAM and change that value there, then restore again"
             )
         if parent is not None and obj.mac_address is not None:
             clash = (

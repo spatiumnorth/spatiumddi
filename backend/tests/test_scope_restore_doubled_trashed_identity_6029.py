@@ -124,3 +124,36 @@ async def test_restore_writes_the_rows_before_the_best_effort_push(
     assert r.status_code == 200, r.text
     assert pending == []
     assert (await db_session.execute(select(IPAddress.id))).first() is not None
+
+
+@pytest.mark.asyncio
+async def test_restoring_the_subnet_of_a_doubled_scope_is_the_same_409(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The scope goes to the Trash with its subnet and comes back the same way."""
+    h = {"Authorization": f"Bearer {await _superadmin_token(db_session)}"}
+    grp, _ = await _group(db_session, servers=0)
+    subnet, scope = await _scope(db_session, grp)
+    await _reservation(db_session, scope)
+    db_session.add(
+        DHCPStaticAssignment(
+            scope_id=scope.id, ip_address=NEW, mac_address=MAC2, hostname="printer-8"
+        )
+    )
+    subnet_id = subnet.id
+    await db_session.commit()
+    r = await client.delete(f"/api/v1/ipam/subnets/{subnet_id}?force=true", headers=h)
+    assert r.status_code == 204, r.text
+    await db_session.execute(
+        update(DHCPStaticAssignment)
+        .values(mac_address=MAC2)
+        .execution_options(include_deleted=True, synchronize_session=False)
+    )
+    await db_session.commit()
+    db_session.expire_all()
+
+    r = await client.post(f"/api/v1/admin/trash/subnet/{subnet_id}/restore", headers=h)
+
+    assert r.status_code == 409, r.text
+    reasons = " ".join(c["reason"] for c in r.json()["detail"]["conflicts"])
+    assert OLD in reasons and NEW in reasons and MAC2 in reasons

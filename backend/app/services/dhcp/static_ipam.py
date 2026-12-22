@@ -1621,7 +1621,9 @@ async def _sync_trashed_static(
                 scope=scope,
                 warning=(
                     f"{_identity_name(shared, duid)} is already reserved for "
-                    f"{sibling.ip_address} in this deleted scope"
+                    f"{sibling.ip_address} in "
+                    f"{'this' if sibling.scope_id == linked.scope_id else 'another'} "
+                    "deleted scope"
                 ),
             )
         if clash is not None:
