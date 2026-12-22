@@ -2733,7 +2733,6 @@ async def _withdraw_aliases(
     ip: IPAddress,
     *,
     only: Collection[uuid.UUID] | None = None,
-    batch_id: uuid.UUID | None = None,
 ) -> int:
     """Take the address's aliases out of DNS without losing them (#2604).
 
@@ -2743,8 +2742,7 @@ async def _withdraw_aliases(
     record: the served zone loses them now, and naming or restoring the row
     brings them back (:func:`_aliases_to_restore`).
     Must run BEFORE ``_sync_dns_record(action="delete")``, which would
-    otherwise delete them for good. ``only`` limits it to those record IDs, and
-    ``batch_id`` files them apart from what naming the address brings back.
+    otherwise delete them for good. ``only`` limits it to those record IDs.
     ``user`` is None for a background sync. Returns how many were withdrawn.
     """
     query = select(DNSRecord).where(
@@ -2758,7 +2756,7 @@ async def _withdraw_aliases(
     if not rows:
         return 0
     now = datetime.now(UTC)
-    batch_id = batch_id or orphan_alias_batch_id(ip.id)
+    batch_id = orphan_alias_batch_id(ip.id)
     for rec in rows:
         zone = rec.zone
         if zone is not None and ipam_authors_zone(zone):
@@ -3654,7 +3652,9 @@ async def _sync_dns_record(
         else None
     )
     # #6028 — the names the address is leaving, read before anything moves.
-    former_names = {fqdn_key(ip.fqdn)} if ip.fqdn else set()
+    old_fqdn = ip.fqdn
+    former_names = {fqdn_key(old_fqdn)} if old_fqdn else set()
+    own_cname: DNSRecord | None = None
     if fqdn:
         ip.fqdn = fqdn
     elif primary_too_long or primary_unpublishable:
@@ -3742,46 +3742,19 @@ async def _sync_dns_record(
                         status.HTTP_409_CONFLICT,
                         _own_alias_clash_detail(ip, clash_zone, first_alias),
                     )
-            if not strict:
-                # #6028 — left in place, the alias would block the host record
-                # (the #1441 skip in Phase 2) and the retraction of the old
-                # name and the PTR would leave the machine with no name at all.
-                # It follows the address, so the host record answers for it.
-                # One an operator pointed elsewhere is theirs, and is treated
-                # as anyone else's CNAME is.
+            # #6028 — the address's own CNAME alias, still following it, at the
+            # name a sync that cannot refuse is renaming it to (held below).
+            # One an operator pointed elsewhere is theirs, and is treated as
+            # anyone else's CNAME is: the #1441 skip in Phase 2, which also
+            # retracts the PTR (#1493: no PTR may name a CNAME) and reports the
+            # skip to the DDNS path.
+            clash = alias_clashes.get(effective_zone_id) if effective_zone_id else None
+            if clash is not None and clash.record_type == "CNAME":
                 following = {r.id for r in await _following_cname_aliases(db, ip, former_names)}
-                absorbed = [a for a in alias_clashes.values() if a.id in following]
-                absorbed = [a for a in absorbed if a.record_type == "CNAME"]
-                if absorbed:
-                    # A batch of their own, not the orphan one: naming or
-                    # restoring the address must not bring back a CNAME onto
-                    # the name it now holds.
-                    await _withdraw_aliases(
-                        db,
-                        refusal_user,
-                        ip,
-                        only=[a.id for a in absorbed],
-                        batch_id=uuid.uuid4(),
-                    )
-                    note = (
-                        f"CNAME alias {', '.join(sorted(a.fqdn for a in absorbed))} moved to "
-                        "the Trash: the address is now named that, and its own record "
-                        "answers there"
-                    )
-                    # Not a mapped column, lives for this request.
-                    ip._dns_alias_note = note  # type: ignore[attr-defined]
-                    logger.warning(
-                        "ipam_dns_cname_alias_withdrawn_for_hostname",
-                        address=str(ip.address),
-                        hostname=owner,
-                        aliases=[a.fqdn for a in absorbed],
-                    )
-            # A CNAME alias still there (a Sync DNS refusal it was skipped for,
-            # or one an operator pointed elsewhere) is left to the #1441 skip in
-            # Phase 2, which also retracts the PTR (#1493: no PTR may name a
-            # CNAME) and reports the skip to the DDNS path. An A / AAAA alias already answers
-            # ``<hostname> -> address``, so dropping the zone retracts only
-            # the old name: DNS ends up as a correct rename would leave it.
+                own_cname = clash if clash.id in following else None
+            # An A / AAAA alias already answers ``<hostname> -> address``, so
+            # dropping the zone retracts only the old name: DNS ends up as a
+            # correct rename would leave it.
             dup_zones = {z for z, a in alias_clashes.items() if a.record_type != "CNAME"}
             if dup_zones:
                 logger.warning(
@@ -3808,6 +3781,33 @@ async def _sync_dns_record(
     )
     existing_records = list(result.scalars().all())
     former_names |= {fqdn_key(rec.fqdn) for rec in existing_records}
+
+    # #6028 — publishing is impossible and retracting the old name would leave
+    # the machine with none, its own alias pointing at nothing: keep the records,
+    # the PTR and the aliases as they are until that alias is gone.
+    if (
+        own_cname is not None
+        and existing_records
+        and not any(
+            r.zone_id == effective_zone_id and r.name.lower() == owner for r in existing_records
+        )
+    ):
+        ip.fqdn = old_fqdn
+        note = (
+            f"{own_cname.fqdn} is a CNAME alias of this address, so it can hold no address "
+            f"record: DNS was left as it was, at {(old_fqdn or '').rstrip('.')}. Delete the "
+            "alias, or pick another name"
+        )
+        # Not mapped columns, live for this request.
+        ip._dns_alias_note = note  # type: ignore[attr-defined]
+        ip._dns_skipped_cname = True  # type: ignore[attr-defined]
+        logger.warning(
+            "ipam_dns_name_held_by_own_alias",
+            address=str(ip.address),
+            hostname=owner,
+            alias=own_cname.fqdn,
+        )
+        return False
 
     if is_default_gateway_name:
         # Tear down any A/AAAA record that may have been published before the

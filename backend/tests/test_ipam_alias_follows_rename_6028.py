@@ -504,14 +504,15 @@ async def test_the_copilot_reservation_is_refused_the_same_name(
 
 
 @pytest.mark.asyncio
-async def test_a_sync_that_cannot_ask_publishes_the_host_in_the_aliass_place(
+async def test_a_sync_that_cannot_ask_keeps_the_old_name(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     """A DHCP import, pull or cutover writes the reservation and mirrors it."""
     from app.models.dhcp import DHCPStaticAssignment
     from app.services.dhcp.static_ipam import upsert_ipam_for_static
 
-    headers, _sid, zone, ip_id, scope = await _cam(client, db_session)
+    _headers, _sid, zone, ip_id, scope = await _cam(client, db_session)
+    before, ops = await _served(db_session, ip_id), await _op_count(db_session)
     static = DHCPStaticAssignment(
         scope_id=scope.id,
         ip_address=ADDR,
@@ -525,54 +526,30 @@ async def test_a_sync_that_cannot_ask_publishes_the_host_in_the_aliass_place(
     await upsert_ipam_for_static(db_session, scope, static, warnings=warnings)
     await db_session.commit()
 
-    ptr = ("PTR", _fqdn("door-12", zone))
-    assert await _served(db_session, ip_id) == {("A", "door-12"), ("CNAME", "www"), ptr}
-    assert await _value(db_session, zone.id, "www") == _fqdn("door-12", zone)
-    assert [op for op, _ in await _ops(db_session, zone.id, "door-12")][-2:] == ["delete", "create"]
+    assert await _served(db_session, ip_id) == before
+    assert await _value(db_session, zone.id, "www") == _fqdn("cam-12", zone)
+    assert await _op_count(db_session) == ops
     (warning,) = warnings
-    assert "door-12" in warning and "Trash" in warning
-
-    # The withdrawn alias cannot come back beside the host record.
-    trashed = (
-        await db_session.execute(
-            select(DNSRecord.id)
-            .where(DNSRecord.record_type == "CNAME", DNSRecord.name == "door-12")
-            .execution_options(include_deleted=True)
-        )
-    ).scalar_one()
-    r = await client.post(f"/api/v1/admin/trash/dns_record/{trashed}/restore", headers=headers)
-    assert r.status_code == 409, r.text
+    assert "door-12" in warning and "cam-12" in warning
 
 
 @pytest.mark.asyncio
-async def test_an_import_onto_the_aliass_name_publishes_the_host_and_says_so(
+async def test_an_import_onto_the_aliass_name_keeps_the_old_name_and_says_so(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    headers, sid, zone, ip_id, _scope = await _cam(client, db_session)
+    headers, sid, _zone, ip_id, _scope = await _cam(client, db_session)
+    before = await _served(db_session, ip_id)
 
     r = await client.post(
         "/api/v1/ipam/import/addresses/commit",
         headers=headers,
         data={"subnet_id": sid, "strategy": "overwrite"},
-        # A second row syncs after the withdrawal, in the same transaction.
-        files={
-            "file": ("a.csv", f"address,hostname\n{ADDR},door-12\n10.98.5.60,late\n", "text/csv")
-        },
+        files={"file": ("a.csv", f"address,hostname\n{ADDR},door-12\n", "text/csv")},
     )
 
     assert r.status_code == 200, r.text
-    assert any("door-12" in e and "Trash" in e for e in r.json()["errors"]), r.text
-    assert await _served(db_session, ip_id) == {
-        ("A", "door-12"),
-        ("CNAME", "www"),
-        ("PTR", _fqdn("door-12", zone)),
-    }
-
-    # Nor does it block orphaning the address and restoring it.
-    r = await client.delete(f"/api/v1/ipam/addresses/{ip_id}", headers=headers)
-    assert r.status_code == 204, r.text
-    await _put(client, headers, ip_id, status="allocated")
-    assert await _value(db_session, zone.id, "www") == _fqdn("door-12", zone)
+    assert any("door-12" in e and "left as it was" in e for e in r.json()["errors"]), r.text
+    assert await _served(db_session, ip_id) == before
 
 
 @pytest.mark.asyncio
@@ -598,16 +575,13 @@ async def test_a_lease_named_after_its_own_alias_stays_published(db_session: Asy
     )
     row.hostname = "door"
     await db_session.commit()
+    before = await _served(db_session, str(row.id))
 
-    assert await apply_ddns_for_lease(
-        db_session, subnet=subnet, ipam_row=row, client_hostname="door"
-    )
+    await apply_ddns_for_lease(db_session, subnet=subnet, ipam_row=row, client_hostname="door")
     await db_session.commit()
 
-    assert await _served(db_session, str(row.id)) == {
-        ("A", "door"),
-        ("PTR", _fqdn("door", zone)),
-    }
+    assert await _served(db_session, str(row.id)) == before
+    assert ("A", "lap-a") in before
 
 
 @pytest.mark.asyncio

@@ -1825,12 +1825,10 @@ holds nothing else, so Edit IP answers 409, and so does creating, renaming or
 moving a DHCP reservation onto such a name (REST and the Copilot), before
 anything is written. Delete the alias first, or pick another name. A sync that
 cannot ask (an import, a DHCP pull or cutover, a lease, a restore from Trash)
-publishes the host record instead: the CNAME alias at that name goes to the
-Trash, audited and logged, the name still answers with the same address, and the
-other aliases follow it. That alias does not come back by itself. A CNAME alias
-you pointed somewhere else is not withdrawn, and is treated like anyone else's
-CNAME: no record is written at that name. An import reports the withdrawal in
-its result.
+changes nothing in DNS instead: the address's records, PTR and aliases stay on
+the old name, and an import reports it in its result. Delete the alias and the
+next sync publishes the new name. A CNAME alias you pointed somewhere else is
+treated like anyone else's CNAME: no record is written at that name.
 
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
