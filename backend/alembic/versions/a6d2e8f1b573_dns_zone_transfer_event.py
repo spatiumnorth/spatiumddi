@@ -7,7 +7,7 @@ log line the agent ships. ``zone_id`` and ``server_id`` are SET NULL so a
 deleted zone or server leaves the evidence behind, attributed by name.
 
 Revision ID: a6d2e8f1b573
-Revises: b3f7a2c9e615
+Revises: d5b9c2e7a416
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import INET, UUID
 
 revision: str = "a6d2e8f1b573"
-down_revision: str | None = "b3f7a2c9e615"
+down_revision: str | None = "d5b9c2e7a416"
 branch_labels: str | None = None
 depends_on: str | None = None
 
