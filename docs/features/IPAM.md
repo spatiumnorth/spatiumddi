@@ -1840,6 +1840,12 @@ The address's own CNAME alias is treated the same way. Delete the alias and the
 next sync publishes the new name. A CNAME alias you pointed somewhere else is
 treated like anyone else's CNAME.
 
+A CNAME in an **additional zone** holds that zone only: the record there stays
+on the old name, with the aliases that follow it, while the other zones move.
+While an address is held, an alias added to it points at the name still
+published, and removing an additional zone from it still removes the record
+there. A bulk edit that leaves addresses held stays open until you close it.
+
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
 points it at the current name. It lists an address whose name a CNAME holds

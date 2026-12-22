@@ -1293,6 +1293,8 @@ async def compute_subnet_dns_drift(
         # that is published keeps all it has, so nothing else is offered for
         # it; one with nothing published just has no A / AAAA and no PTR.
         blocked_primary = False
+        # Names an additional zone still serves, which its aliases stay on.
+        kept_here: set[str] = set()
         for name_zone in [ip_zone, *extra_zones]:
             if (
                 name_zone is None
@@ -1335,6 +1337,7 @@ async def compute_subnet_dns_drift(
             if primary:
                 blocked_primary = True
             else:
+                kept_here |= {fqdn_key(r.fqdn) for r in held}
                 extra_zones = [z for z in extra_zones if z.id != name_zone.id]
                 primary_forward_records = [
                     r for r in primary_forward_records if r.zone_id != name_zone.id
@@ -1482,7 +1485,7 @@ async def compute_subnet_dns_drift(
         # ── CNAME aliases (#6028) ────────────────────────────────────────────
         if ip_zone and not unpublishable:
             host_zones = [ip_zone.name, *(z.name for z in extra_zones)]
-            current = host_names(ip.hostname.lower(), host_zones)
+            current = host_names(ip.hostname.lower(), host_zones) | kept_here
             for r in recs_by_ip.get(ip.id, []):
                 if not (r.ip_alias and r.record_type == "CNAME") or fqdn_key(r.value) in current:
                     continue

@@ -1385,6 +1385,10 @@ def _count_dns_sync(result_obj: Any, canonical: str, ip: Any, published: bool) -
     """
     if published:
         result_obj.dns_synced += 1
+        # #6090 — published, but an additional zone kept the old name.
+        held = getattr(ip, "_dns_cname_hold", None)
+        if held:
+            result_obj.errors.append(f"{canonical}: {held}")
         return
     reason = getattr(ip, "_dns_skip_reason", None)
     if reason:

@@ -4230,7 +4230,17 @@ async def _assert_static_hostname_fits_zone(
         db, scope, args.hostname, args.ip_address, user=user
     )
     if cname_err is not None:
-        raise HTTPException(status_code=409, detail=cname_err)
+        from app.services.refusal import HTTPRefusal  # noqa: PLC0415
+
+        # A failed portal request is read by its requester: no zone, no target.
+        raise HTTPRefusal(
+            409,
+            cname_err,
+            requester_text=(
+                f"{args.hostname} is taken by a CNAME record, so the reservation cannot "
+                "use that name. Pick another hostname."
+            ),
+        )
 
 
 async def _apply_create_dhcp_static(

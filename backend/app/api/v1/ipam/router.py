@@ -2684,6 +2684,16 @@ async def _create_alias_records(
     zone_domain = zone.name.rstrip(".")
     # Lower-cased like every DNS name derived from the hostname (#5335).
     primary_fqdn = f"{ip.hostname.strip().lower()}.{zone_domain}."
+    # #6090 — while a CNAME holds the address's name, its records are still at
+    # the old one: an alias of the new name would lead to the CNAME's target.
+    host = await db.get(DNSRecord, ip.dns_record_id) if ip.dns_record_id else None
+    if (
+        host is not None
+        and host.record_type in ("A", "AAAA")
+        and (host.name.lower() != ip.hostname.strip().lower() or host.zone_id != effective_zone_id)
+        and await _cname_at(db, zone, ip, "A")
+    ):
+        primary_fqdn = fqdn_key(host.fqdn)
     # Pick the correct default for secondary-A aliases based on the IP family.
     try:
         addr_obj = ipaddress.ip_address(str(ip.address))
@@ -3445,6 +3455,21 @@ async def hostname_cname_refusal(
     return None
 
 
+async def _has_own_ptr(db: AsyncSession, ip: IPAddress) -> bool:
+    """Whether IPAM has a PTR published for the address."""
+    return (
+        await db.scalar(
+            select(DNSRecord.id)
+            .where(
+                DNSRecord.ip_address_id == ip.id,
+                DNSRecord.auto_generated.is_(True),
+                DNSRecord.record_type == "PTR",
+            )
+            .limit(1)
+        )
+    ) is not None
+
+
 async def _retract_host_records(db: AsyncSession, ip: IPAddress) -> bool:
     """Retract the address's own auto-generated host records (A / AAAA + PTR).
 
@@ -3759,6 +3784,7 @@ async def _sync_dns_record(
     # #6090 — additional zones whose record stays on the old name, and the name.
     kept_zone_ids: set[uuid.UUID] = set()
     kept_names: set[str] = set()
+    cname_extra: list[tuple[DNSZone, str | None]] = []
     # One ordering for this and the drift check (#2107).
     desired_zone_ids = forward_zone_ids_in_order(effective_zone_id, ip.extra_zone_ids)
 
@@ -3860,13 +3886,42 @@ async def _sync_dns_record(
         not is_default_gateway_name
         and zone is not None
         and effective_zone_id in desired_zone_ids
-        and (existing_records or ip.dns_record_id is not None)
+        and (existing_records or ip.dns_record_id is not None or ip.reverse_zone_id is not None)
         and not any(
             r.zone_id == effective_zone_id and r.name.lower() == owner for r in existing_records
         )
         and await _cname_at(db, zone, ip, forward_rtype)
+        # A PTR alone is published too: an A alias may serve the host's name.
+        and (existing_records or ip.dns_record_id is not None or await _has_own_ptr(db, ip))
     ):
-        kept = sorted(existing_records, key=lambda r: r.zone_id != effective_zone_id)
+        # An additional zone the address is being taken out of still loses its
+        # record; the published host record itself stays wherever it is.
+        dropped = [
+            r
+            for r in existing_records
+            if ip.dns_record_id is not None
+            and r.id != ip.dns_record_id
+            and r.id not in skip_existing
+            and r.zone_id not in desired_zone_ids
+        ]
+        for record in dropped:
+            old_zone = await db.get(DNSZone, record.zone_id)
+            if old_zone is not None and ipam_authors_zone(old_zone):
+                await _enqueue_dns_op(
+                    db,
+                    old_zone,
+                    "delete",
+                    record.name,
+                    record.record_type,
+                    record.value,
+                    record.ttl,
+                    record_id=record.id,
+                )
+            await db.delete(record)
+        kept = sorted(
+            (r for r in existing_records if r not in dropped),
+            key=lambda r: r.zone_id != effective_zone_id,
+        )
         ip.fqdn = kept[0].fqdn if kept else old_fqdn
         # The zone asked for, so the next sync moves the records into it.
         ip.forward_zone_id = effective_zone_id
@@ -3967,6 +4022,8 @@ async def _sync_dns_record(
             if existing is None:
                 if await _cname_at(db, target_zone, ip, forward_rtype):
                     primary_cname_skip = primary_cname_skip or is_primary_zone
+                    if not is_primary_zone:
+                        cname_extra.append((target_zone, None))
                     continue
                 twin = await _linked_operator_record(
                     db, ip, desired_zone_id, name=owner, rtype=forward_rtype
@@ -4099,6 +4156,8 @@ async def _sync_dns_record(
                     # additional one.
                     kept_zone_ids.add(desired_zone_id)
                     kept_names.add(fqdn_key(existing.fqdn))
+                    if not is_primary_zone:
+                        cname_extra.append((target_zone, existing.fqdn))
                     primary_cname_skip = primary_cname_skip or is_primary_zone
                     continue
                 if name_changed or value_changed:
@@ -4183,6 +4242,13 @@ async def _sync_dns_record(
                         existing.ttl,
                     )
             forward_published = True
+
+    # #6090 — an additional zone held on its own is reported like the primary.
+    if cname_extra:
+        held_zone, held_fqdn = cname_extra[0]
+        ip._dns_cname_hold = _cname_hold_reason(  # type: ignore[attr-defined]
+            ip, held_zone, forward_rtype, refusal_user, kept=held_fqdn
+        )
 
     # #6028 — the CNAME aliases follow the name. Not when it is published
     # nowhere (unpublishable, too long, or a CNAME already holds it).
@@ -12100,7 +12166,15 @@ async def update_address(
                 skip_zone_ids=(
                     ()
                     if hostname_changed or brought_back
-                    else forward_zone_ids_in_order(ip.forward_zone_id, ip.extra_zone_ids)
+                    else forward_zone_ids_in_order(
+                        ip.forward_zone_id
+                        or (
+                            None
+                            if zone_changed
+                            else await _resolve_effective_zone(db, subnet_for_cname)
+                        ),
+                        ip.extra_zone_ids,
+                    )
                 ),
             )
             if held is not None:

@@ -12101,6 +12101,9 @@ export function BulkEditAddressesModal({
   const [editIcon, setEditIcon] = useState(false);
   const [icon, setIcon] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // #6090 — applied, with warnings still being read: closing finishes it.
+  const [applied, setApplied] = useState(false);
+  const close = applied ? onDone : onClose;
 
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
@@ -12274,12 +12277,22 @@ export function BulkEditAddressesModal({
             ? `; ${res.skipped.length} skipped` +
               (reasons.length > 0 ? `. ${reasons.join(" ")}` : ".")
             : ".";
+        const shown = warnings.slice(0, 5);
+        if (warnings.length > shown.length)
+          shown.push(
+            `And ${countNoun(warnings.length - shown.length, "more address", "more addresses")}; Sync DNS lists them all.`,
+          );
         setError(
-          [`${res.updated_count} updated${skipped}`, ...warnings].join(" "),
+          [`${res.updated_count} updated${skipped}`, ...shown].join(" "),
         );
-        // #516 — 1.2 s was too short to read the skipped-rows report (the
-        // only place it surfaces). Give the operator time to see it.
-        setTimeout(onDone, 4500);
+        if (warnings.length > 0) {
+          // The only place these are said: stays until the operator closes it.
+          setApplied(true);
+        } else {
+          // #516 — 1.2 s was too short to read the skipped-rows report (the
+          // only place it surfaces). Give the operator time to see it.
+          setTimeout(onDone, 4500);
+        }
       } else {
         onDone();
       }
@@ -12307,7 +12320,7 @@ export function BulkEditAddressesModal({
   return (
     <Modal
       title={`Bulk edit ${countNoun(ipIds.length, "IP address", "IP addresses")}`}
-      onClose={onClose}
+      onClose={close}
     >
       <div className="space-y-3">
         <p className="text-xs text-muted-foreground">
@@ -12554,17 +12567,19 @@ export function BulkEditAddressesModal({
         )}
         <div className="flex justify-end gap-2 pt-2">
           <button
-            onClick={onClose}
+            onClick={close}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
           >
-            Cancel
+            {applied ? "Close" : "Cancel"}
           </button>
           <button
             onClick={() => {
               setError(null);
               mutation.mutate();
             }}
-            disabled={!hasChanges || zonesPending || mutation.isPending}
+            disabled={
+              applied || !hasChanges || zonesPending || mutation.isPending
+            }
             title={
               zonesPending
                 ? "Waiting for the subnet's DNS zones to load"
