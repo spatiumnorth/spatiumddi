@@ -233,7 +233,7 @@ def _jsonb_nonempty(col: Any) -> Any:
 _DEFERRED_AUDIT_KEY = "integration_ownership_deferred_audit"
 
 
-def _defer_audit(db: AsyncSession, row: AuditLog) -> None:
+def defer_audit(db: AsyncSession, row: AuditLog) -> None:
     db.info.setdefault(_DEFERRED_AUDIT_KEY, []).append(row)
 
 
@@ -390,7 +390,7 @@ async def retire_vanished_subnet(
     }
     if reasons:
         setattr(subnet, own_fk, None)
-        _defer_audit(
+        defer_audit(
             db,
             AuditLog(
                 user_display_name="system",
@@ -419,7 +419,7 @@ async def retire_vanished_subnet(
         target_name = (
             await db.execute(select(target_model.name).where(target_model.id == target_id))
         ).scalar_one_or_none()
-        _defer_audit(
+        defer_audit(
             db,
             AuditLog(
                 user_display_name="system",
@@ -439,7 +439,7 @@ async def retire_vanished_subnet(
         )
         return True
     await retract_address_dns(db, subnet_ids=[subnet.id])
-    _defer_audit(
+    defer_audit(
         db,
         AuditLog(
             user_display_name="system",
@@ -1030,7 +1030,7 @@ async def _report_release(
     # Deferred to the commit like retire_vanished_subnet's rows: this runs
     # mid-sync, and an audit row added here would be autoflushed (taking the
     # audit-chain lock) before the sync's later DNS zone writes (#3556, #3503).
-    _defer_audit(
+    defer_audit(
         db,
         AuditLog(
             user_display_name="system",

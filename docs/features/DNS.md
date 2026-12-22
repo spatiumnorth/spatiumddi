@@ -2485,7 +2485,7 @@ Two scheduled reconciliation jobs complement the live sync path (`_sync_dns_reco
 
 ### 14.1 IPAM → DNS Reconciliation
 
-Catches drift between IPAM's expected records (every IP with a hostname + DNS zone pinned) and SpatiumDDI's DNS DB. Creates missing A/AAAA/PTR records and (optionally) updates mismatched ones.
+Catches drift between IPAM's expected records (every IP with a hostname + DNS zone pinned) and SpatiumDDI's DNS DB. Creates missing A/AAAA/PTR records and (optionally) updates mismatched ones, among them a CNAME alias of an address still pointing at a name the address no longer has ([IPAM.md](IPAM.md), #6028).
 
 | Setting | Default | Description |
 |---|---|---|

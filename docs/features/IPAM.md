@@ -1668,7 +1668,7 @@ This maps to the `PlatformSettings` singleton model defined in `SYSTEM_ADMIN.md 
 - Show a **Purge** (Trash) button that permanently deletes after a confirmation modal
 - `DELETE /ipam/addresses/{id}?permanent=true` hard-deletes immediately
 
-The address's host record and PTR are deleted when it becomes an orphan, and re-created on Restore. Its DNS aliases are **withdrawn, not deleted** (#2604): they leave the served zone, sit in Trash under one deletion batch per address, and come back on Restore, a CNAME re-pointed at the address's current name. A record that took an alias's name while the address was an orphan makes the Restore a 409 naming it. The trash retention purge leaves these aliases alone while the address is still an orphan; purging or permanently deleting the address deletes them for good. An address restored with no hostname leaves its aliases withdrawn.
+The address's host record and PTR are deleted when it becomes an orphan, and re-created on Restore. Its DNS aliases are **withdrawn, not deleted** (#2604): they leave the served zone, sit in Trash under one deletion batch per address, and come back on Restore, a CNAME re-pointed at the address's current name. A record that took an alias's name while the address was an orphan makes the Restore a 409 naming it. The trash retention purge leaves these aliases alone while the address is still an orphan; purging or permanently deleting the address deletes them for good. An address restored with no hostname leaves its aliases withdrawn. Clearing an address's hostname withdraws its aliases the same way (see "CNAME aliases follow the address's name").
 
 Note: the current implementation uses `status = "orphan"` instead of a `deleted_at` column. The spec's "Show deleted toggle" and "recycle bin" concept can be revisited in a future density pass.
 
@@ -1820,6 +1820,42 @@ Storage, allocation, and the UI paths support IPv6 today. Specifically:
   (which accepts `?mac_address=` to preview the EUI-64 candidate). Unit
   coverage lives in `backend/tests/test_ipv6_allocation.py`, pinning the
   RFC 4291 Appendix A worked example.
+
+### CNAME aliases follow the address's name (#6028)
+
+A CNAME alias names its address, so it is rewritten when that name changes: on
+a rename (Edit IP, a DHCP reservation's hostname, an import) and on a move to
+another DNS zone. The alias stays in its own zone and points at the address's
+name there, or in the address's primary zone when it has none there. The
+record update is queued with the host record's. An A / AAAA alias holds the
+address itself and is not touched.
+
+**An alias you pointed somewhere else stays there.** Once its value has been
+edited through the DNS record API, IPAM no longer rewrites it, unless it still
+names the host the address is being renamed from.
+
+**Clearing the hostname** leaves a CNAME nothing to name, and the old name is
+free for another machine to take. The aliases go to the Trash, audited, and
+naming the address again in Edit IP publishes them under the new name. Where
+the name is cleared by something else (a reservation, an import), the CNAME
+aliases go to the Trash and the A / AAAA aliases stay. While the address has no
+name, the Trash refuses to restore a CNAME alias by hand (409): it would carry
+the name given up. Naming the address in Edit IP is the way back, and answers
+409 itself when another record has taken an alias's name meanwhile.
+
+**An address cannot be named after its own alias.** A name that holds a CNAME
+holds nothing else, so Edit IP answers 409, and so does creating, renaming or
+moving a DHCP reservation onto such a name (REST and the Copilot), before
+anything is written. Delete the alias first, or pick another name. A sync that
+cannot ask (an import, a DHCP pull or cutover, a lease, a restore from Trash)
+changes nothing in DNS instead: the address's records, PTR and aliases stay on
+the old name, and an import reports it in its result. Delete the alias and the
+next sync publishes the new name. A CNAME alias you pointed somewhere else is
+treated like anyone else's CNAME: no record is written at that name.
+
+**Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
+covers aliases left behind before this behaviour. Ticking it (or auto-sync)
+points it at the current name.
 
 ### ✅ 15.7 IP Alias Refresh + Delete Confirmation
 
