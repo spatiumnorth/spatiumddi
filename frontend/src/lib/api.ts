@@ -9868,6 +9868,9 @@ export interface DHCPLeaseSyncResult {
   statics_synced: number;
   pools_removed?: number;
   statics_removed?: number;
+  /** #6025 — addresses of gone or moved reservations kept because a DNS
+   *  alias or a device record hangs off them. */
+  addresses_kept?: string[];
   mac_blocks_added?: number;
   mac_blocks_removed?: number;
   /** #1110 — scopes this server holds whose import belongs to another
