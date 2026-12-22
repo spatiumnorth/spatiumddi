@@ -1135,6 +1135,9 @@ All services expose:
 - Returns `200 {"status": "ok", "checks": {...}}` if ready to serve traffic
 - Returns `503` with failed check details if the database or the schema
   check fails
+- A failed check names the exception's class only (`error: ConnectionError`).
+  The message is in the api log (`readiness_check_failed`, or
+  `schema_check_failed` for a schema read).
 - **Redis is reported, not gated (#5634).** An unreachable Redis answers
   `200 {"status": "degraded", "checks": {"redis": "error: …", …}}`: the api
   serves without it (agent long-poll falls back to its 2 s database poll,
