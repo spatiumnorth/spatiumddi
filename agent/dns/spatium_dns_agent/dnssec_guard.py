@@ -83,18 +83,19 @@ def probe_records(zone: str, records: list[dict[str, Any]]) -> tuple[tuple[str, 
         name = name.removesuffix("." + zone.lower())
         return "@" if name in ("", zone.lower()) else name
 
-    cuts = [
-        relative(r)
-        for r in records
-        if str(r.get("type") or r.get("record_type")).upper() == "NS" and relative(r) != "@"
-    ]
+    cuts = {
+        relative(r) for r in records if str(r.get("type") or r.get("record_type")).upper() == "NS"
+    } - {"@"}
     out: list[tuple[str, str]] = []
     for record in records:
         rtype = str(record.get("type") or record.get("record_type")).upper()
         name = relative(record)
         if rtype not in _PROBE_TYPES or name == "@" or "*" in name:
             continue
-        if any(name == cut or name.endswith("." + cut) for cut in cuts):
+        # The name and each of its parents, so that a zone of many
+        # delegations does not cost its records times its cuts.
+        labels = name.split(".")
+        if any(".".join(labels[i:]) in cuts for i in range(len(labels))):
             continue
         out.append((f"{name}.{zone}", rtype))
         if len(out) == _PROBE_RECORDS:
@@ -104,9 +105,10 @@ def probe_records(zone: str, records: list[dict[str, Any]]) -> tuple[tuple[str, 
 
 def unsigned_answer(answer: Any) -> bool:
     """Whether an answer from a signed zone (asked with DO) lacks a signature:
-    the records themselves, or for a denial the NSEC / NSEC3 proving it."""
-    if answer.rcode() == dns.rcode.SERVFAIL:
-        return True
+    the records themselves, or for a denial the NSEC / NSEC3 proving it. A
+    SERVFAIL or a refusal says nothing about the signatures."""
+    if answer.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
+        return False
     if answer.answer:
         return not any(r.rdtype == dns.rdatatype.RRSIG for r in answer.answer)
     denial = (dns.rdatatype.NSEC, dns.rdatatype.NSEC3)
@@ -138,6 +140,8 @@ class _Zone:
     attempts: int = 0
     not_before: float = 0.0
     bare_since: float | None = None
+    #: A re-sign is asked for and the sync thread has not run it yet.
+    queued: bool = False
     #: While named lists signing work: since when, and the serial last seen.
     pending_since: float | None = None
     serial: int | None = None
@@ -213,21 +217,26 @@ class DnssecGuard:
         bundle, views = self.applied()
         if not bundle:
             return []
-        signed = {
+        # Every zone, not only the signed ones: a name signed in one view may
+        # be unsigned, or a secondary, in another.
+        zones = {
             (_zone_key_name(z.get("name")), z.get("view_name") or None): z
             for z in bundle.get("zones") or []
+        }
+        signed = {
+            key
+            for key, z in zones.items()
             if z.get("dnssec_enabled") and z.get("type", "primary") in {"primary", "master"}
         }
-        by_name = {name: z for (name, _view), z in signed.items()}
         if not signed or not self.driver.daemon_running():
             return []
         probes = {name: self.driver.view_probe(n) for n, name in enumerate(views)}
         out = []
         for zone, view in self.driver.rendered_zone_views():
             key = _zone_key_name(zone)
-            entry = signed.get((key, view)) or by_name.get(key)
-            if entry is None:
+            if (key, view) not in signed:
                 continue
+            entry = zones[(key, view)]
             name = zone.rstrip(".")
             out.append(
                 Target(
@@ -273,7 +282,7 @@ class DnssecGuard:
             return True
         for name, rtype in ((f"{_ABSENT_LABEL}.{t.zone}", "A"), *t.records):
             answer = self._query(t, name, rtype)
-            if answer is None or answer.rcode() == dns.rcode.REFUSED:
+            if answer is None:
                 continue
             # A referral is not this zone's data.
             if answer.rcode() == 0 and not answer.flags & dns.flags.AA:
@@ -333,6 +342,14 @@ class DnssecGuard:
         )
         return delay
 
+    def resigned(self, zones: list[tuple[str, str | None]]) -> None:
+        """The re-sign asked for has been run, or has failed: look again.
+        Until then a zone is neither asked for again nor called unrepaired,
+        however long an apply or a long-poll holds the sync thread."""
+        for zone, view in zones:
+            if z := self._zones.get(Target(zone, view).key):
+                z.queued, z.bare_since = False, None
+
     def _finish_moves(self) -> None:
         if self.rerender is None:
             return
@@ -372,6 +389,8 @@ class DnssecGuard:
         z = self._zones.setdefault(t.key, _Zone())
         if z.bare_since is None:
             z.bare_since = now
+        if z.queued:
+            return BARE_CONFIRM_SECONDS / 2
         if now - z.bare_since < BARE_CONFIRM_SECONDS:
             return BARE_CONFIRM_SECONDS / 2
         if self._pending(t) and self._signing(t, z, now):
@@ -384,6 +403,7 @@ class DnssecGuard:
         z.attempts += 1
         z.not_before = now + min(60.0 * 2 ** (z.attempts - 1), BACKOFF_MAX_SECONDS)
         z.bare_since = z.pending_since = z.serial = None
+        z.queued = True
         log.warning("dnssec_zone_unsigned", zone=t.label, attempt=z.attempts)
         stripped.append((t.zone, t.view))
         return BARE_CONFIRM_SECONDS / 2

@@ -1932,17 +1932,24 @@ _BUILTIN_DEFAULT_POLICY = (
 )
 
 
-def _key_states(zone: str, key_dir: str) -> list[dict[str, str]]:
-    """The ``.state`` file of each of a zone's keys, as ``{field: value}``."""
-    want = _zone_key_name(zone)
-    out: list[dict[str, str]] = []
+def _key_state_files(key_dir: str) -> dict[str, list[str]]:
+    """The ``.state`` file names in the key directory, by zone. One listing for
+    all zones: the directory holds every zone's keys."""
+    out: dict[str, list[str]] = {}
     try:
         names = os.listdir(key_dir)
     except OSError:
         return out
     for name in names:
-        if not name.endswith(".state") or _key_zone(name) != want:
-            continue
+        if name.endswith(".state") and (zone := _key_zone(name)) is not None:
+            out.setdefault(zone, []).append(name)
+    return out
+
+
+def _key_states(names: Iterable[str], key_dir: str) -> list[dict[str, str]]:
+    """Each of ``names``' ``.state`` files, as ``{field: value}``."""
+    out: list[dict[str, str]] = []
+    for name in names:
         try:
             text = Path(key_dir, name).read_text()
         except OSError:
@@ -1956,13 +1963,14 @@ def _key_states(zone: str, key_dir: str) -> list[dict[str, str]]:
     return out
 
 
-def _csk_move_in_progress(zone: str, algorithm: str, key_dir: str) -> bool:
-    """True while ``zone`` still has a KSK it has not retired and a separate ZSK
-    in its DNSKEY set, both of the CSK's ``algorithm``. Read from BIND's own key
-    state, so it holds across restarts. (A different algorithm is an algorithm
-    rollover, which the CSK signs in full anyway.)"""
+def _csk_move_in_progress(names: Iterable[str], algorithm: str, key_dir: str) -> bool:
+    """True while a zone, whose key state files are ``names``, still has a KSK
+    it has not retired and a separate ZSK in its DNSKEY set, both of the CSK's
+    ``algorithm``. Read from BIND's own key state, so it holds across restarts.
+    (A different algorithm is an algorithm rollover, which the CSK signs in full
+    anyway.)"""
     number = str(_DNSSEC_ALGO_NUM.get(algorithm.upper(), ""))
-    keys = [k for k in _key_states(zone, key_dir) if k.get("Algorithm") == number]
+    keys = [k for k in _key_states(names, key_dir) if k.get("Algorithm") == number]
     kept_ksk = any(
         k.get("KSK") == "yes" and k.get("ZSK") == "no" and k.get("GoalState") == "omnipresent"
         for k in keys
@@ -1986,7 +1994,10 @@ def _csk_move_policy(block: str) -> tuple[str, str] | None:
     indent, algorithm = m.group(1), m.group(2)
     ksk = f"{indent}ksk lifetime unlimited algorithm {algorithm};\n"
     moved = block[: m.start()] + ksk + block[m.start() :]
-    return moved.replace(name.group(1), _CSK_MOVE_PREFIX + name.group(1), 1), algorithm
+    # At the name's own position: a policy may be called "sec" or "policy",
+    # which the keyword in front of it contains.
+    at = name.start(1)
+    return moved[:at] + _CSK_MOVE_PREFIX + moved[at:], algorithm
 
 
 # How long ``swap_and_reload`` waits for named to report that it loaded the
@@ -7831,6 +7842,7 @@ class Bind9Driver(DriverBase):
         }
         self._csk_moves = {}
         blocks: dict[str, str] = {}
+        states = _key_state_files(DNSSEC_KEY_DIR)
         for zone in bundle.get("zones") or []:
             if not zone.get("dnssec_enabled") or zone.get("type", "primary") not in {
                 "primary",
@@ -7841,7 +7853,8 @@ class Bind9Driver(DriverBase):
             block = _BUILTIN_DEFAULT_POLICY if pol == "default" else custom.get(pol, "")
             move = _csk_move_policy(block)
             name = str(zone.get("name") or "")
-            if move is None or not _csk_move_in_progress(name, move[1], DNSSEC_KEY_DIR):
+            keys = states.get(_zone_key_name(name), [])
+            if move is None or not _csk_move_in_progress(keys, move[1], DNSSEC_KEY_DIR):
                 continue
             blocks[pol], self._csk_moves[_zone_key_name(name)] = move
         if self._csk_moves:
@@ -7855,10 +7868,13 @@ class Bind9Driver(DriverBase):
     def csk_moves_finished(self) -> frozenset[str]:
         """Zones rendered with a transition policy that have lost their old ZSK,
         so the next render gives them the CSK policy itself (#6011)."""
+        if not self._csk_moves:
+            return frozenset()
+        states = _key_state_files(DNSSEC_KEY_DIR)
         return frozenset(
             zone
             for zone, algorithm in self._csk_moves.items()
-            if not _csk_move_in_progress(zone, algorithm, DNSSEC_KEY_DIR)
+            if not _csk_move_in_progress(states.get(zone, []), algorithm, DNSSEC_KEY_DIR)
         )
 
     def csk_move_zones(self) -> frozenset[str]:
@@ -7868,10 +7884,15 @@ class Bind9Driver(DriverBase):
     def has_retired_key(self, zone: str) -> bool:
         """Whether one of ``zone``'s keys has been, or is being, taken out of
         use. A zone signed for the first time has none (#6011)."""
-        return any(k.get("GoalState") == "hidden" for k in _key_states(zone, DNSSEC_KEY_DIR))
+        names = _key_state_files(DNSSEC_KEY_DIR).get(_zone_key_name(zone), [])
+        return any(k.get("GoalState") == "hidden" for k in _key_states(names, DNSSEC_KEY_DIR))
 
     def resign_from_raw(self, zones: list[tuple[str, str | None]]) -> None:
         """Sign ``zones`` again from their raw copies, as a start does (#6011).
+
+        Every view's signed copy of a name is signed again (the key files are
+        shared). A copy the live config does not sign is left alone: it may have
+        been unsigned since the watch looked, or be another view's own.
 
         named keeps a signed zone's signed copy in memory and on disk, and a
         reload keeps both. So each zone is taken out of the configuration,
@@ -7885,18 +7906,29 @@ class Bind9Driver(DriverBase):
         original = conf.read_text()
         kept: list[str] = []
         files: set[str] = set()
+        taken: dict[tuple[str, str | None], str] = {}
+        view: str | None = None
         for line in original.splitlines(keepends=True):
+            if block := re.match(r'view "([^"]+)" \{', line):
+                view = block.group(1)
             m = re.match(r'\s*zone "([^"]+)" \{', line)
             if m is None or _zone_key_name(m.group(1)) not in names:
                 kept.append(line)
                 continue
+            key = _zone_key_name(m.group(1))
+            shared = re.search(r'\{ in-view "([^"]+)"; \};', line)
+            if shared and (key, shared.group(1)) in taken:
+                continue  # it goes with the copy it refers to
             path = re.search(r'\bfile "([^"]+)";', line)
-            if path:
+            if path and "dnssec-policy " in line:
                 files.add(path.group(1))
+                taken[(key, view)] = m.group(1)
+                continue
+            kept.append(line)
         if not files:
             return
         serials: dict[tuple[str, str | None], int] = {}
-        for zone, view in zones:
+        for (_key, view), zone in taken.items():
             scope = [zone, "in", view] if view else [zone]
             _rndc_run(base, "sync", *scope)
             rc, out, _err = _rndc_run(base, "zonestatus", *scope)

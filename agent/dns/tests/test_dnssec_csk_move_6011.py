@@ -9,6 +9,7 @@ against BIND 9.20.30; these tests pin what the agent does.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -239,9 +240,16 @@ class Driver:
         return self.finished
 
 
-def _guard(named: Named, clock: Clock, view: str | None = None):
+def _guard(named: Named, clock: Clock, view: str | None = None, runs: bool = True):
+    """``runs``: whether the sync thread carries out what is asked for."""
     asked: list[list[tuple[str, str | None]]] = []
-    g = guard_mod.DnssecGuard(Driver(), lambda: (None, []), resign=asked.append, clock=clock)
+
+    def resign(zones: list[tuple[str, str | None]]) -> None:
+        asked.append(zones)
+        if runs:
+            g.resigned(zones)
+
+    g = guard_mod.DnssecGuard(Driver(), lambda: (None, []), resign=resign, clock=clock)
     g.targets = lambda: [guard_mod.Target("ex.com", view)]  # type: ignore[method-assign]
     g.is_bare = lambda _t: named.bare  # type: ignore[method-assign]
     g._rndc = named.rndc  # type: ignore[method-assign]
@@ -352,7 +360,9 @@ _SIG = "{name} 60 IN RRSIG {covers} 13 2 60 20300101000000 20200101000000 1 ex.c
         # The apex was signed again by a later change, the denial chain was not.
         (_answer("NXDOMAIN", authority=_SIG.format(name="ex.com.", covers="SOA")), True),
         (_answer("NXDOMAIN", authority=_SIG.format(name="ex.com.", covers="NSEC")), False),
-        (_answer("SERVFAIL"), True),
+        # An overloaded or half-loaded named: unknown, never "unsigned".
+        (_answer("SERVFAIL"), False),
+        (_answer("REFUSED"), False),
     ],
 )
 def test_what_counts_as_unsigned(answer: Any, bare: bool) -> None:
@@ -463,3 +473,141 @@ def test_a_resign_runs_on_the_apply_thread() -> None:
     loop._take_resign()
     loop._take_resign()
     assert done == [[("ex.com", None)]]
+
+
+# ── found in review ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("policy", ["s", "sec", "dns", "policy"])
+def test_a_policy_named_like_the_keyword_keeps_the_keyword(policy: str) -> None:
+    block = (
+        f'dnssec-policy "{policy}" {{\n    keys {{\n'
+        "        csk lifetime unlimited algorithm ecdsap256sha256;\n    };\n};\n"
+    )
+    move = bind9._csk_move_policy(block)
+    assert move is not None
+    assert move[0].startswith(f'dnssec-policy "spatium-csk-move--{policy}" {{\n')
+
+
+def _targets(tmp_path: Path, bundle: dict[str, Any]) -> list[str]:
+    driver = Bind9Driver(state_dir=tmp_path)
+    views = [None] if not bundle.get("views") else [v["name"] for v in bundle["views"]]
+    driver.rendered_zone_views = lambda: [  # type: ignore[method-assign]
+        (z["name"].rstrip("."), view)
+        for view in views
+        for z in bundle["zones"]
+        if z["view_name"] == view
+    ]
+    driver.daemon_running = lambda: True  # type: ignore[method-assign]
+    g = guard_mod.DnssecGuard(driver, lambda: (bundle, [v for v in views if v]))
+    return [t.label for t in g.targets()]
+
+
+@pytest.mark.parametrize("other", [{"dnssec_enabled": False}, {"type": "secondary"}])
+def test_a_view_that_does_not_sign_a_name_is_not_watched(
+    tmp_path: Path, other: dict[str, Any]
+) -> None:
+    signed = {**_zone("ex.com.", None), "view_name": "lan"}
+    plain = {**_zone("ex.com.", None), "view_name": "wan", **other}
+    bundle = {"zones": [signed, plain], "views": [{"name": "lan"}, {"name": "wan"}]}
+    assert _targets(tmp_path, bundle) == ["ex.com (view lan)"]
+
+
+def test_a_delegation_heavy_zone_is_not_quadratic() -> None:
+    records = [
+        r
+        for i in range(20000)
+        for r in (
+            {"name": f"d{i}", "type": "NS", "value": f"ns.d{i}"},
+            {"name": f"ns.d{i}", "type": "A", "value": "192.0.2.1"},
+        )
+    ] + [{"name": "www", "type": "A", "value": "192.0.2.2"}]
+    started = time.monotonic()
+    assert guard_mod.probe_records("ex.com", records) == (("www.ex.com", "A"),)
+    assert time.monotonic() - started < 2.0
+
+
+def test_a_queued_resign_is_not_counted_as_a_failed_one() -> None:
+    named, clock = Named(), Clock()
+    g, asked = _guard(named, clock, runs=False)
+    # The sync thread is busy: nothing runs what was asked for.
+    _run(g, clock, 600)
+    assert len(asked) == 1 and g.unsigned == ()
+    g.resigned(asked[0])
+    _run(g, clock, 45)
+    assert len(asked) == 2 and g.unsigned == ("ex.com",)
+
+
+def test_the_apply_thread_says_when_a_resign_has_run() -> None:
+    import threading
+
+    from spatium_dns_agent.sync import SyncLoop
+
+    def fail(_self: Any, _zones: Any) -> None:
+        raise RuntimeError("named is not answering")
+
+    ran: list[Any] = []
+    loop = SyncLoop.__new__(SyncLoop)
+    loop._resign_wanted, loop._resign_lock = set(), threading.Lock()
+    loop.driver = type("D", (), {"resign_from_raw": fail})()
+    loop.dnssec_guard = type("G", (), {"resigned": lambda _s, z: ran.append(z)})()
+    loop.request_resign([("ex.com", None)])
+    loop._take_resign()
+    assert ran == [[("ex.com", None)]]
+
+
+def test_resign_moves_the_serial_of_every_copy_it_takes_and_no_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = Bind9Driver(state_dir=tmp_path)
+    rendered = tmp_path / "rendered"
+    rendered.mkdir()
+    lan, dmz, wan = (rendered / f"{v}.db" for v in ("lan", "dmz", "wan"))
+    for db in (lan, dmz, wan):
+        Path(f"{db}.signed").write_text("x")
+    signed = 'dnssec-policy "default"; inline-signing yes; '
+    text = (
+        f'view "lan" {{\n    zone "ex.com" {{ type master; file "{lan}"; {signed}}};\n}};\n'
+        f'view "guest" {{\n    zone "ex.com" {{ in-view "lan"; }};\n}};\n'
+        f'view "dmz" {{\n    zone "ex.com" {{ type master; file "{dmz}"; {signed}}};\n}};\n'
+        f'view "wan" {{\n    zone "ex.com" {{ type master; file "{wan}"; }};\n}};\n'
+        f'view "wan2" {{\n    zone "ex.com" {{ in-view "wan"; }};\n}};\n'
+    )
+    conf = rendered / "named.conf"
+    conf.write_text(text)
+    seen: list[tuple[str, ...]] = []
+    configs: list[str] = []
+
+    def rndc(_base: list[str], *args: str) -> tuple[int, str, str]:
+        seen.append(args)
+        if args == ("reconfig",):
+            configs.append(conf.read_text())
+        if args[0] == "zonestatus":
+            return 0, "serial: 5\nsigned serial: 41\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(bind9, "_rndc_run", rndc)
+    driver.resign_from_raw([("ex.com", "lan")])
+
+    assert 'file "' + str(lan) not in configs[0] and 'file "' + str(dmz) not in configs[0]
+    assert 'in-view "lan"' not in configs[0], "a reference to nothing is refused"
+    assert str(wan) in configs[0] and 'in-view "wan"' in configs[0]
+    assert configs[1] == text
+    assert {a[3:] for a in seen if a[:2] == ("signing", "-serial")} == {
+        ("ex.com", "in", "lan"),
+        ("ex.com", "in", "dmz"),
+    }
+    assert Path(f"{wan}.signed").exists() and not Path(f"{dmz}.signed").exists()
+
+
+def test_resign_leaves_a_zone_the_live_config_no_longer_signs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = Bind9Driver(state_dir=tmp_path)
+    (tmp_path / "rendered").mkdir()
+    text = f'zone "ex.com" {{ type master; file "{tmp_path}/ex.com.db"; }};\n'
+    (tmp_path / "rendered" / "named.conf").write_text(text)
+    seen: list[tuple[str, ...]] = []
+    monkeypatch.setattr(bind9, "_rndc_run", lambda _b, *a: seen.append(a) or (0, "", ""))
+    driver.resign_from_raw([("ex.com", None)])
+    assert seen == []

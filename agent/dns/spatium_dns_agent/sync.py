@@ -296,6 +296,8 @@ class SyncLoop:
     _draining = False
     _served_deferred_since: float | None = None
     _ops_touched_zones: set[str] | None = None
+    #: #6011 — the BIND9 signature watch; None for every other driver.
+    dnssec_guard: Any = None
 
     def __init__(
         self,
@@ -357,9 +359,8 @@ class SyncLoop:
         # poll must not read the degraded verdict as stale and clear it.
         self._zones_refused = False
         self.heartbeat.config_apply = self.apply_status
-        # #6011 — the BIND9 signature watch (set by the supervisor), and the
-        # warning this loop raised for what it could not repair.
-        self.dnssec_guard: Any = None
+        # #6011 — the warning this loop raised for what the BIND9 signature
+        # watch (set by the supervisor) could not repair.
         self._unsigned_status: ApplyStatus | None = None
         self._rerender_wanted = threading.Event()
         self._resign_wanted: set[tuple[str, str | None]] = set()
@@ -650,6 +651,9 @@ class SyncLoop:
             self.driver.resign_from_raw(sorted(zones, key=str))  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001 — the watch asks again
             log.exception("dnssec_resign_failed")
+        finally:
+            if self.dnssec_guard is not None:
+                self.dnssec_guard.resigned(sorted(zones, key=str))
 
     def applied_zones(self) -> tuple[dict[str, Any] | None, list[str]]:
         """The zones last applied and the view names, for the signature watch."""
