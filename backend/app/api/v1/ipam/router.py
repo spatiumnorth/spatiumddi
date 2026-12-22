@@ -1320,7 +1320,7 @@ async def _check_public_facing_warnings(
 
 async def _record_mac_history(db: AsyncSession, ip_id: uuid.UUID, mac_address: str | None) -> None:
     """Thin alias of :func:`app.services.ipam.mac_history.record_mac_history`."""
-    await record_mac_history(db, ip_id, mac_address)
+    await record_mac_history(db, ip_id, mac_address, source="ipam")
 
 
 def _enforce_token_scope(user: Any, resource_type: str, resource_id: uuid.UUID) -> None:

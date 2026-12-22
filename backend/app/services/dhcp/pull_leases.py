@@ -128,7 +128,7 @@ async def _refresh_lease_owned_row(
     mac_changed = (row.mac_address or "").lower() != str(mac or "").lower()
     row.mac_address = mac
     if mac_changed:
-        await record_mac_history(db, row.id, mac)
+        await record_mac_history(db, row.id, mac, source="dhcp_lease")
     if write_hostname and lease.get("hostname"):
         row.hostname = lease.get("hostname")
     row.last_seen_at = now
@@ -862,7 +862,7 @@ async def _pull_leases_core(
                 # it below.
                 ipam_row, created = await insert_ipam_mirror_row(db, candidate)
                 if created:
-                    await record_mac_history(db, ipam_row.id, mac)
+                    await record_mac_history(db, ipam_row.id, mac, source="dhcp_lease")
                     result.ipam_created += 1
                     touched_subnets.add(containing.id)
                 elif ipam_row.auto_from_lease:

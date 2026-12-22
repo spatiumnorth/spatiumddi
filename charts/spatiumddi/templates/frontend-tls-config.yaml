@@ -188,9 +188,16 @@ data:
 
         # Same nginx-local healthcheck as the :80 block, so a probe
         # pointed at either port answers without touching an upstream.
+        # #5722: and 503 once the pod is draining (the preStop hook's
+        # /tmp/spatium-draining), so the pod leaves the Service and MetalLB
+        # stops announcing the VIP from its node while nginx still serves.
+        # Must not diverge from frontend/default.conf.template.
         location = /nginx-health {
             access_log off;
             default_type text/plain;
+            if (-f /tmp/spatium-draining) {
+                return 503 "draining\n";
+            }
             return 200 "ok\n";
         }
 

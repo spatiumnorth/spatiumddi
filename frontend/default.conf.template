@@ -254,9 +254,19 @@ ${SPATIUM_REAL_IP_FROM}
 
     # Nginx-local healthcheck — answers without hitting any upstream,
     # so the frontend container's health reflects just nginx itself.
+    # #5722: and 503 once the pod is draining: the chart's preStop hook
+    # (more than one replica) creates /tmp/spatium-draining, so the readiness probe
+    # fails and the pod leaves the Service (MetalLB stops announcing the
+    # VIP from its node) while nginx still serves; nginx stops only when
+    # the hook's sleep ends. The liveness probe is not run once a pod is
+    # being deleted. Must not diverge from
+    # charts/spatiumddi/templates/frontend-tls-config.yaml.
     location = /nginx-health {
         access_log off;
         default_type text/plain;
+        if (-f /tmp/spatium-draining) {
+            return 503 "draining\n";
+        }
         return 200 "ok\n";
     }
 
