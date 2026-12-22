@@ -50,12 +50,18 @@ from app.services.dns.record_ops import (
 from app.services.dns.rrset import stamp_rrsets_for_ops
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.tsig import (
+    is_view_transfer_key,
     pull_zone_records_signed,
     resolve_group_transfer_key,
     resolve_transfer_vip,
     resolve_view_transfer_key,
     transfer_fallback_kwargs,
     transfer_needs_tsig,
+)
+from app.services.dns.view_expectation import (
+    ViewExpectation,
+    read_other_views,
+    view_expectation,
 )
 from app.services.technitium.rdata import (
     canonical_ip,
@@ -919,6 +925,7 @@ async def _additive_push(
     skip_apex_ns: bool = False,
     inline_only: bool = False,
     before_send: Callable[[], Awaitable[None]] | None = None,
+    wire: WireRead | None = None,
 ) -> PushResult:
     """For every DB row whose key isn't on the wire, send a create op via
     the driver. Errors are collected, not raised, so one bad record
@@ -933,9 +940,35 @@ async def _additive_push(
     ``before_send`` (#4808) is awaited right before the batch goes to the
     driver, once the serial bump and everything above it is written: the
     scheduled sync commits there, so the provider call holds no transaction.
+
+    A row is missing only from a copy that is meant to hold it (#6024): with
+    ``wire``, ``on_wire`` is the copy of ``wire.read_view`` when that is known
+    and ``wire.other_wires`` are the other views read, and a pool member that
+    must answer nobody (#2292) is never pushed.
     """
     rel = targets_are_relative(primary)
     on_wire_keys = {_key(r, zone.name, relative_targets=rel) for r in on_wire}
+
+    # row id -> the keys of each copy read that is meant to hold the row.
+    copies: dict[Any, list[set[RecordKey]]] = {}
+    if wire is None:
+        copies = {row.id: [on_wire_keys] for row in db_rows}
+    elif wire.read_view is None:
+        # Which view answered is not known, so a member limited to client
+        # networks cannot be judged missing. On a server with no views every
+        # record belongs in the one copy.
+        geo_views = primary.driver == "bind9" and getattr(primary, "agent_id", None) is not None
+        for row in wire.expect.served_somewhere(db_rows):
+            if not (geo_views and str(row.pool_member_id) in wire.expect.geo.member_view):
+                copies[row.id] = [on_wire_keys]
+    else:
+        served = wire.expect.served_somewhere(db_rows)
+        for row in wire.expect.held_by(served, wire.read_view):
+            copies[row.id] = [on_wire_keys]
+        for name, records in wire.other_wires.items():
+            keys = {_key(r, zone.name, relative_targets=rel) for r in records}
+            for row in wire.expect.held_by(served, name):
+                copies.setdefault(row.id, []).append(keys)
 
     pushed_records: list[dict[str, Any]] = []
     push_errors: list[str] = []
@@ -955,7 +988,10 @@ async def _additive_push(
         # ``sync_zone_with_server``.
         if skip_apex_ns and is_apex_ns(row, zone.name):
             continue
-        if _key(row, zone.name, relative_targets=rel) in on_wire_keys:
+        if row.id not in copies:
+            continue
+        key = _key(row, zone.name, relative_targets=rel)
+        if all(key in keys for keys in copies[row.id]):
             already_matched += 1
             continue
         candidate_rows.append(row)
@@ -1137,6 +1173,8 @@ async def restore_zone_records_to_server(
             include_deleted=True
         )
     rows = list((await db.execute(stmt)).scalars().all())
+    # A member scoped to a site with no subnets answers nobody (#2292).
+    rows = (await view_expectation(db, zone, rows, None)).served_somewhere(rows)
 
     on_wire: list[RecordData] = []
     if hasattr(driver, "pull_zone_records"):
@@ -1166,7 +1204,11 @@ class WireRead:
     view_name: str | None
     zone_name: str
     fallback: dict[str, Any]
+    expect: ViewExpectation
     on_wire: list[RecordData] | None = None
+    #: The view ``on_wire`` is known to be, or None.
+    read_view: str | None = None
+    other_wires: dict[str, list[RecordData]] = field(default_factory=dict)
 
 
 async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None = None) -> WireRead:
@@ -1174,6 +1216,9 @@ async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None 
     TSIG key(s) and the fallback address. Raises ``ValueError`` as
     :func:`_resolve_primary_and_driver` does."""
     primary, driver, keys, view_name = await _resolve_primary_and_driver(db, zone, server)
+    rows = list(
+        (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalars().all()
+    )
     return WireRead(
         primary=primary,
         driver=driver,
@@ -1181,13 +1226,14 @@ async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None 
         view_name=view_name,
         zone_name=zone.name,
         fallback=await _fallback_kwargs(db, primary),
+        expect=await view_expectation(db, zone, rows, view_name),
     )
 
 
 async def fetch_wire(wire: WireRead) -> None:
     """The network half: transfer the zone. Uses no session, so the caller can
     (and the scheduled task does) run it with none open."""
-    wire.on_wire, _key_used = await pull_zone_records_signed(
+    wire.on_wire, key_used = await pull_zone_records_signed(
         wire.driver,
         wire.primary,
         wire.zone_name,
@@ -1195,6 +1241,14 @@ async def fetch_wire(wire: WireRead) -> None:
         view_name=wire.view_name,
         **wire.fallback,
     )
+    if is_view_transfer_key(key_used):
+        wire.read_view = wire.expect.addressed_view(wire.primary, wire.view_name)
+    if wire.read_view is not None:
+        # #6024 — records the first view does not hold are looked for where
+        # they are served. A view that cannot be read gets nothing pushed.
+        wire.other_wires, _errors = await read_other_views(
+            wire.expect, wire.driver, wire.primary, wire.zone_name, **wire.fallback
+        )
 
 
 async def sync_zone_with_server(
@@ -1282,6 +1336,7 @@ async def sync_zone_with_server(
         apply=apply,
         skip_apex_ns=not read_sees_apex_ns,
         before_send=before_send,
+        wire=wire,
     )
 
     logger.info(
