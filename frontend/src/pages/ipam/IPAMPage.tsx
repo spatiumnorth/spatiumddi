@@ -9957,6 +9957,12 @@ type DhcpServerSyncState =
   | { status: "done"; result: DHCPLeaseSyncResult }
   | { status: "error"; error: string };
 
+/** What the reads behind the sync say about there being a server to ask. */
+type DhcpSyncLookup =
+  | { status: "loading" }
+  | { status: "failed"; error: unknown; what: string }
+  | { status: "ready"; emptyGroups: string[] };
+
 function useDhcpSync(subnetId: string, enabled: boolean) {
   const qc = useQueryClient();
   // #1068 — DHCP can be switched off wholesale; these reads 404 then.
@@ -9965,18 +9971,20 @@ function useDhcpSync(subnetId: string, enabled: boolean) {
   // reload before the real state is known.
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
   const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
-  const { data: scopes = [] } = useQuery({
+  const scopesQuery = useQuery({
     queryKey: ["dhcp-scopes-subnet", subnetId],
     queryFn: () => dhcpApi.listScopesBySubnet(subnetId),
     enabled: enabled && dhcpOn,
   });
-  const { data: servers = [] } = useQuery({
+  const serversQuery = useQuery({
     queryKey: ["dhcp-servers"],
     queryFn: () => dhcpApi.listServers(),
     // Shares the ["dhcp-servers"] key with the dashboard, so an ungated
     // 404 here would poison that cache entry for the whole app.
     enabled: enabled && dhcpOn,
   });
+  const scopes = scopesQuery.data ?? [];
+  const servers = serversQuery.data ?? [];
   // Under the group-centric model, a scope targets a group, and every
   // member of that group serves the subnet. Fan the sync out to every
   // DHCP server whose group is hosting any scope for this subnet.
@@ -9992,6 +10000,39 @@ function useDhcpSync(subnetId: string, enabled: boolean) {
     ),
   );
   const serverNames = new Map(servers.map((s) => [s.id, s.name]));
+  // Scope groups with nobody to sync from: named, since "no scope" is not it.
+  const emptyGroupIds = serversQuery.data
+    ? Array.from(scopeGroupIds).filter(
+        (id) => !servers.some((s) => s.server_group_id === id),
+      )
+    : [];
+  const groupsQuery = useQuery({
+    queryKey: ["dhcp-groups"],
+    queryFn: () => dhcpApi.listGroups(),
+    enabled: enabled && dhcpOn && emptyGroupIds.length > 0,
+  });
+  const emptyGroups = emptyGroupIds.map(
+    (id) => groupsQuery.data?.find((g) => g.id === id)?.name ?? id.slice(0, 8),
+  );
+  // An empty list means nothing until both reads have answered (#6084).
+  let lookup: DhcpSyncLookup = { status: "ready", emptyGroups };
+  if (!dhcpFeatureReady || (dhcpOn && scopesQuery.isPending)) {
+    lookup = { status: "loading" };
+  } else if (scopesQuery.isError && !scopesQuery.data) {
+    lookup = {
+      status: "failed",
+      error: scopesQuery.error,
+      what: "this subnet's DHCP scopes",
+    };
+  } else if (scopes.length > 0 && serversQuery.isPending) {
+    lookup = { status: "loading" };
+  } else if (scopes.length > 0 && !serversQuery.data) {
+    lookup = {
+      status: "failed",
+      error: serversQuery.error,
+      what: "the DHCP servers",
+    };
+  }
   const [state, setState] = useState<Map<string, DhcpServerSyncState>>(
     new Map(),
   );
@@ -10042,27 +10083,53 @@ function useDhcpSync(subnetId: string, enabled: boolean) {
     qc.invalidateQueries({ queryKey: ["dns-sync-summary", subnetId] });
   }, [allDone, qc, subnetId]);
 
-  return { serverIds, serverNames, state, allDone };
+  return { serverIds, serverNames, state, allDone, lookup };
 }
 
 function DhcpSyncSummaryBody({
   serverIds,
   serverNames,
   state,
+  lookup,
 }: {
   serverIds: string[];
   serverNames: Map<string, string>;
   state: Map<string, DhcpServerSyncState>;
+  lookup: DhcpSyncLookup;
 }) {
+  if (lookup.status === "loading") {
+    return (
+      <p className="text-sm text-muted-foreground">Checking DHCP scopes…</p>
+    );
+  }
+  if (lookup.status === "failed") {
+    return (
+      <p role="alert" className="text-sm">
+        <ListReadError error={lookup.error} what={lookup.what} />
+      </p>
+    );
+  }
+  const { emptyGroups } = lookup;
+  const emptyNote =
+    emptyGroups.length === 1
+      ? `server group “${emptyGroups[0]}” has no server`
+      : `server groups ${emptyGroups.map((n) => `“${n}”`).join(", ")} have no server`;
   if (serverIds.length === 0) {
     return (
       <p className="text-sm text-muted-foreground">
-        No DHCP scopes are attached to this subnet — nothing to sync.
+        {emptyGroups.length > 0
+          ? `This subnet has a DHCP scope, but ${emptyNote} — nothing to sync. Add a DHCP server to the group first.`
+          : "No DHCP scopes are attached to this subnet — nothing to sync."}
       </p>
     );
   }
   return (
     <div className="space-y-2">
+      {emptyGroups.length > 0 && (
+        <p className="text-xs text-muted-foreground">
+          Not synced: {emptyNote}.
+        </p>
+      )}
       {serverIds.map((serverId) => {
         const s = state.get(serverId) ?? { status: "pending" as const };
         const name = serverNames.get(serverId) ?? serverId.slice(0, 8);
@@ -10176,7 +10243,7 @@ export function DhcpSyncModal({
   subnetId: string;
   onClose: () => void;
 }) {
-  const { serverIds, serverNames, state, allDone } = useDhcpSync(
+  const { serverIds, serverNames, state, allDone, lookup } = useDhcpSync(
     subnetId,
     true,
   );
@@ -10186,6 +10253,7 @@ export function DhcpSyncModal({
         serverIds={serverIds}
         serverNames={serverNames}
         state={state}
+        lookup={lookup}
       />
       <div className="mt-4 flex justify-end">
         <button
@@ -10216,7 +10284,7 @@ function SyncAllModal({
   onOpenDnsDetails: () => void;
   onClose: () => void;
 }) {
-  const { serverIds, serverNames, state, allDone } = useDhcpSync(
+  const { serverIds, serverNames, state, allDone, lookup } = useDhcpSync(
     subnet.id,
     true,
   );
@@ -10239,6 +10307,7 @@ function SyncAllModal({
             serverIds={serverIds}
             serverNames={serverNames}
             state={state}
+            lookup={lookup}
           />
         </section>
 
