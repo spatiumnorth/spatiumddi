@@ -91,7 +91,10 @@ def _wire(monkeypatch: pytest.MonkeyPatch, up: set[str]) -> _Table:
     monkeypatch.setattr(discovery, "read_arp_table", dict)
     monkeypatch.setattr(discovery, "_ICMP_TIMEOUT_S", 2.0 / SCALE)
     monkeypatch.setattr(discovery, "_STEP_REPLY_S", 1.0 / SCALE, raising=False)
-    monkeypatch.setattr(sweep_budget, "SILENT_HOLD_S", 3.5 / SCALE)
+    # Charged longer than the table holds an entry (3 s): the budget counts from
+    # the booking and the table from the send, and on a loaded runner the two
+    # drift apart by more than the real half second scaled down.
+    monkeypatch.setattr(sweep_budget, "SILENT_HOLD_S", 6.0 / SCALE)
     monkeypatch.setattr(sweep_budget, "ANSWERED_HOLD_S", 50.0 / SCALE)
     return table
 

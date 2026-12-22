@@ -85,8 +85,13 @@ _TCP_CONCURRENCY = 128
 # the kernel waiting for ARP (about 3 s) and keeps its share of the send
 # buffer meanwhile, so a mostly empty subnet fills it.
 _SEND_RETRY_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS})
-# Asked for on the ICMP socket; the kernel caps it at ``net.core.wmem_max``.
-_ICMP_SNDBUF = 4 * 1024 * 1024
+# Asked for on the ICMP socket; the kernel caps it at ``net.core.wmem_max``
+# and then doubles it. Deliberately small (#6123): every ping to a silent
+# on-link address holds its share of this buffer until ARP gives up, so it also
+# limits how many neighbour entries one socket fills at once. ``wmem_max`` was
+# 212992 up to Linux 6.17 and is 4 MiB from 6.18, where asking for more let a
+# /22 go out in one burst and fill the node's table (1024 entries).
+_ICMP_SNDBUF = 212992
 # TCP connect errors that mean nothing left this host, so the target was never
 # asked. ``EHOSTUNREACH`` is not one: there it is what a failed ARP looks like.
 _TCP_NOT_SENT_ERRNOS = frozenset(

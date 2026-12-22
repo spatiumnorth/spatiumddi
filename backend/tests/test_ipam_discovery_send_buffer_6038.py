@@ -28,6 +28,7 @@ class _Socket:
         self._fail = fail
         self.attempts = 0
         self.sent: list[str] = []
+        self.options: dict[int, object] = {}
 
     def sendto(self, _packet: bytes, address: tuple[str, int]) -> None:
         self.attempts += 1
@@ -42,8 +43,8 @@ class _Socket:
     def setblocking(self, _flag: bool) -> None:
         pass
 
-    def setsockopt(self, *_args: object) -> None:
-        pass
+    def setsockopt(self, _level: int, option: int, value: object) -> None:
+        self.options[option] = value
 
     def close(self) -> None:
         for end in self._pair:
@@ -87,6 +88,14 @@ async def test_a_refused_send_is_repeated_for_the_same_host(
     fake, result = await _sweep(monkeypatch, fail)
     assert fake.sent == [f"192.0.2.{i}" for i in range(1, 255)]
     assert result.not_probed == set()
+
+
+@pytest.mark.asyncio
+async def test_the_send_buffer_asked_for_stays_small(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A newer kernel would grant a large one, and the burst it allows fills
+    the node's neighbour table (#6123)."""
+    fake, _result = await _sweep(monkeypatch, lambda _sock, _host: 0)
+    assert fake.options[real_socket.SO_SNDBUF] == 212992
 
 
 @pytest.mark.asyncio
