@@ -81,6 +81,21 @@ _TCP_CONCURRENCY = 128
 _SEND_RETRY_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS})
 # Asked for on the ICMP socket; the kernel caps it at ``net.core.wmem_max``.
 _ICMP_SNDBUF = 4 * 1024 * 1024
+# TCP connect errors that mean nothing left this host, so the target was never
+# asked. ``EHOSTUNREACH`` is not one: there it is what a failed ARP looks like.
+_TCP_NOT_SENT_ERRNOS = frozenset(
+    {
+        errno.ENETUNREACH,
+        errno.ENETDOWN,
+        errno.ENOBUFS,
+        errno.ENOMEM,
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.EADDRNOTAVAIL,
+        errno.EACCES,
+        errno.EPERM,
+    }
+)
 # Most time one sweep may spend getting its pings out: a flat part plus a part
 # per host, far above what a full ARP timeout per buffer-load needs.
 _SEND_BUDGET_BASE_S = 30.0
@@ -262,7 +277,9 @@ async def _icmp_sweep(hosts: list[str], timeout: float) -> tuple[set[str], set[s
     return alive, not_probed
 
 
-async def _tcp_alive(host: str, ports: tuple[int, ...], timeout: float) -> bool:
+async def _tcp_alive(host: str, ports: tuple[int, ...], timeout: float) -> bool | None:
+    """True / False for up / no answer, None when no connect could be sent."""
+    not_sent = 0
     for port in ports:
         try:
             fut = asyncio.open_connection(host, port)
@@ -278,22 +295,32 @@ async def _tcp_alive(host: str, ports: tuple[int, ...], timeout: float) -> bool:
             return True
         except ConnectionRefusedError:
             return True  # host up, port closed — still alive
-        except (TimeoutError, OSError):
+        except TimeoutError:
             continue
-    return False
+        except OSError as exc:
+            if exc.errno in _TCP_NOT_SENT_ERRNOS:
+                not_sent += 1
+    return None if not_sent == len(ports) else False
 
 
-async def _tcp_sweep(hosts: list[str], timeout: float, concurrency: int) -> set[str]:
+async def _tcp_sweep(
+    hosts: list[str], timeout: float, concurrency: int
+) -> tuple[set[str], set[str]]:
+    """TCP-connect sweep. Returns ``(alive, not_probed)``."""
     sem = asyncio.Semaphore(concurrency)
     alive: set[str] = set()
+    not_probed: set[str] = set()
 
     async def probe(host: str) -> None:
         async with sem:
-            if await _tcp_alive(host, _TCP_PROBE_PORTS, timeout):
+            up = await _tcp_alive(host, _TCP_PROBE_PORTS, timeout)
+            if up:
                 alive.add(host)
+            elif up is None:
+                not_probed.add(host)
 
     await asyncio.gather(*(probe(h) for h in hosts))
-    return alive
+    return alive, not_probed
 
 
 def read_arp_table(path: str = "/proc/net/arp") -> dict[str, str]:
@@ -334,7 +361,9 @@ async def sweep_subnet(cidr: str) -> SweepResult | None:
     if hosts:
         icmp = await _icmp_sweep(hosts, _ICMP_TIMEOUT_S)
         if icmp is None:
-            result.ping_alive = await _tcp_sweep(hosts, _TCP_TIMEOUT_S, _TCP_CONCURRENCY)
+            result.ping_alive, result.not_probed = await _tcp_sweep(
+                hosts, _TCP_TIMEOUT_S, _TCP_CONCURRENCY
+            )
         else:
             result.ping_alive, result.not_probed = icmp
             result.icmp_used = True
@@ -377,6 +406,9 @@ async def _last_sweep_not_probed(db: AsyncSession, subnet: Subnet) -> list[tuple
             AuditLog.resource_id == str(subnet.id),
             AuditLog.action == "discover",
             AuditLog.result == "success",
+            # "Discover now" writes a ``discover`` row of its own when it
+            # queues the sweep; only the sweep's row says what it reached.
+            AuditLog.new_value.has_key("alive"),
         )
         .order_by(AuditLog.timestamp.desc())
         .limit(1)
@@ -645,6 +677,8 @@ async def build_reconciliation_report(
         "network": str(subnet.network),
         "generated_at": now.isoformat(),
         "stale_minutes": stale_minutes,
+        # Addresses of the subnet the latest sweep sent nothing to.
+        "not_probed": sum(last - first + 1 for first, last in not_probed),
         "last_discovery_at": (
             subnet.last_discovery_at.isoformat() if subnet.last_discovery_at else None
         ),

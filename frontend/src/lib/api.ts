@@ -831,6 +831,8 @@ export interface SubnetReconciliation {
   generated_at: string;
   stale_minutes: number;
   last_discovery_at: string | null;
+  /** Addresses the latest sweep could not ping (#6038). */
+  not_probed: number;
   counts: {
     in_ipam_not_seen: number;
     discovered_not_allocated: number;

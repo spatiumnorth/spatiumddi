@@ -8,6 +8,7 @@ import socket as real_socket
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit import AuditLog
 from app.models.ipam import IPAddress
 from app.services.ipam import discovery
 from app.services.ipam.discovery import SweepResult, build_reconciliation_report
@@ -134,9 +135,50 @@ async def test_a_host_that_was_not_pinged_is_not_reported_as_unseen(
     assert (await task._run_subnet_discovery_async(str(subnet.id)))["status"] == "ok"
     report = await build_reconciliation_report(db_session, subnet)
     assert [e["address"] for e in report["in_ipam_not_seen"]] == ["192.0.2.10"]
+    assert report["not_probed"] == 3
+
+    # "Discover now" writes its own ``discover`` row before the sweep has run.
+    # It says nothing about what was reached, so it must not hide the last one.
+    db_session.add(
+        AuditLog(
+            user_display_name="operator",
+            action="discover",
+            resource_type="subnet",
+            resource_id=str(subnet.id),
+            resource_display=str(subnet.network),
+            result="success",
+        )
+    )
+    await db_session.commit()
+    report = await build_reconciliation_report(db_session, subnet)
+    assert report["not_probed"] == 3
 
     # The next sweep reaches everything, so they are reported again.
     left = set()
     assert (await task._run_subnet_discovery_async(str(subnet.id)))["status"] == "ok"
     report = await build_reconciliation_report(db_session, subnet)
     assert len(report["in_ipam_not_seen"]) == 3
+    assert report["not_probed"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("number", "not_sent"), [(errno.ENETUNREACH, True), (errno.EHOSTUNREACH, False)]
+)
+async def test_the_tcp_fallback_tells_no_route_from_no_answer(
+    monkeypatch: pytest.MonkeyPatch, number: int, not_sent: bool
+) -> None:
+    async def connect(_host: str, _port: int) -> None:
+        raise OSError(number, "refused")
+
+    async def no_icmp(_hosts: list[str], _timeout: float) -> None:
+        return None
+
+    monkeypatch.setattr(discovery.asyncio, "open_connection", connect)
+    monkeypatch.setattr(discovery, "_icmp_sweep", no_icmp)
+    monkeypatch.setattr(discovery, "read_arp_table", dict)
+    result = await discovery.sweep_subnet(CIDR)
+
+    assert result is not None
+    assert result.alive == set()
+    assert len(result.not_probed) == (254 if not_sent else 0)

@@ -1009,7 +1009,9 @@ Methods (run together per pass):
   A host that could not be pinged, for that or for any other send error, is
   logged (`ipam.discovery.hosts_not_pinged`), listed on the sweep's audit row
   as `not_probed`, and not reported as `in_ipam_not_seen` while that sweep is
-  the latest one.
+  the latest one. The report gives their number as `not_probed`, and the
+  Reconciliation panel says it. The TCP fallback does the same for a connect
+  that never left the host (no route, for example).
 - **ARP scan** — reads the worker's own ARP cache (`/proc/net/arp`).
   Only useful for subnets the worker is L2-adjacent to, but it catches
   hosts that drop ICMP and enriches `mac_address`.

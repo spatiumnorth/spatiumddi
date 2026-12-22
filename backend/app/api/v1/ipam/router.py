@@ -7795,6 +7795,9 @@ class ReconciliationReport(BaseModel):
     #: ``None`` when discovery has never run for this subnet — which is why
     #: an empty report must not read as "everything is reconciled".
     last_discovery_at: datetime | None = None
+    #: Addresses the latest sweep could not ping. Rows among them are left out
+    #: of ``in_ipam_not_seen``, so an empty bucket says nothing about them.
+    not_probed: int = 0
     counts: ReconciliationCounts
     in_ipam_not_seen: list[ReconciliationEntry]
     discovered_not_allocated: list[ReconciliationEntry]
