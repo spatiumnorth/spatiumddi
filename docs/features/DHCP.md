@@ -909,9 +909,10 @@ A reservation that **moves** to another address takes its aliases and device
 records with it (an A / AAAA alias is published again at the new address). If
 the new address already has its own OT device, or the same multicast
 membership, the old address is kept, with no name, for what could not move.
-The same applies when a reservation's address is edited here. A swap of two
-addresses has no order that keeps the two sets of records apart, so check them
-after one.
+The same applies when a reservation's address is edited here. Reservations that
+swap addresses (or rotate three or more) keep their own IPAM rows, which change
+address with them, so each host's aliases, device records, tags and description
+stay with that host.
 
 The poll runs unattended, so it says what it kept: `addresses_kept` in the
 **Sync leases** answer and in the sync's audit row, a

@@ -89,6 +89,7 @@ from app.services.dhcp.lease_cleanup import purge_lease
 from app.services.dhcp.lease_history import record_lease_history
 from app.services.dhcp.normalize import norm_ip, norm_mac
 from app.services.dhcp.static_ipam import (
+    exchange_mirror_rows,
     remove_ipam_for_gone_statics,
     upsert_ipam_for_static,
 )
@@ -1766,9 +1767,13 @@ async def _apply_moves(
     # Mirrors last, once every row is back in the index at its final address:
     # upsert_ipam_for_static re-points the mirror and re-syncs DNS, which is
     # right for a move — the record really did change address.
+    # A swap has no far end: its rows change address themselves.
+    exchanged: list[AuditLog] = []
+    await exchange_mirror_rows(db, scope, [st for st, _ in landable], sources, audits=exchanged)
     kept: list[str] = []
     for st in _far_end_first([st for st, _ in landable], sources):
         await upsert_ipam_for_static(db, scope, st, action="update", kept=kept)
+    db.add_all(exchanged)
     _note_kept(result, cidr, kept)
 
 
@@ -1777,7 +1782,7 @@ def _far_end_first(
 ) -> list[DHCPStaticAssignment]:
     """``movers`` (already at their new addresses) ordered so one whose new
     address another is leaving comes after that other. A swap has no such
-    order and keeps the one given."""
+    order and keeps the one given (``exchange_mirror_rows`` has settled it)."""
     leaving = {sources[id(st)]: st for st in movers}
     out: list[DHCPStaticAssignment] = []
     seen: set[int] = set()

@@ -337,3 +337,53 @@ async def test_sync_leases_names_the_addresses_it_kept(
         select(AuditLog).where(AuditLog.action == "dhcp.server.sync-leases")
     )
     assert logged.scalar_one().new_value["addresses_kept"] == [OLD]
+
+
+@pytest.mark.asyncio
+async def test_two_reservations_that_swap_keep_their_own_records(db_session: AsyncSession) -> None:
+    """A takes B's address and B takes A's: each host's aliases and devices go with it."""
+    ids = await _setup(db_session, alias=True, ot=True)
+    by = await _bystander(db_session, ids["scope_id"])
+    await _poll(db_session, ids["scope_id"], [(MAC, OLD, "printer-7"), by, (OTHER_MAC, NEW, "b")])
+    other = await _at(db_session, ids["subnet_id"], NEW)
+    assert other is not None
+    db_session.add(OTDevice(ip_address_id=other.id, ot_protocol="modbus", ot_role="plc"))
+    other.description = "host b"
+    zone = await db_session.scalar(
+        select(DNSRecord.zone_id).where(DNSRecord.ip_address_id == ids["row_id"])
+    )
+    db_session.add(
+        DNSRecord(
+            zone_id=zone,
+            name="ftp-b",
+            fqdn="ftp-b.za.example.",
+            record_type="A",
+            value=NEW,
+            ip_address_id=other.id,
+            ip_alias=True,
+            auto_generated=True,
+        )
+    )
+    await db_session.commit()
+    other_id = other.id
+
+    result = await _poll(
+        db_session, ids["scope_id"], [(MAC, NEW, "printer-7"), by, (OTHER_MAC, OLD, "b")]
+    )
+
+    assert result.errors == [] and result.addresses_kept == []
+    mine = await _at(db_session, ids["subnet_id"], NEW)
+    assert mine is not None and (mine.id, mine.hostname) == (ids["row_id"], "printer-7")
+    assert await _aliases(db_session, mine.id) == {("al1", "printer-7.za.example.")}
+    assert await _ot_on(db_session, mine.id)
+    theirs = await _at(db_session, ids["subnet_id"], OLD)
+    assert theirs is not None and (theirs.id, theirs.hostname) == (other_id, "b")
+    assert theirs.description == "host b"
+    assert await _aliases(db_session, theirs.id) == {("ftp-b", OLD)}
+    assert await _ot_on(db_session, theirs.id)
+    hosts = await db_session.execute(
+        select(DNSRecord.name, DNSRecord.value).where(
+            DNSRecord.record_type == "A", DNSRecord.name.in_(["printer-7", "b"])
+        )
+    )
+    assert set(hosts.tuples().all()) == {("printer-7", NEW), ("b", OLD)}

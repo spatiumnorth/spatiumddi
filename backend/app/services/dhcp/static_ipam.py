@@ -64,7 +64,7 @@ from app.services.dhcp.ipam_mirror import (
     lease_hostname_suppressed_subnets,
 )
 from app.services.dhcp.lease_cleanup import _load_subnet_cache, _resolve_lease_subnet_id
-from app.services.dhcp.normalize import canonical_duid
+from app.services.dhcp.normalize import canonical_duid, norm_ip
 from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
@@ -78,6 +78,7 @@ __all__ = [
     "LeaseHandover",
     "candidate_scopes_for_ipam_row",
     "detach_ipam_for_static",
+    "exchange_mirror_rows",
     "lock_static_rows",
     "plan_scope_overwrite",
     "publish_handover_ddns",
@@ -662,12 +663,10 @@ async def _carry_dependants(
     """
     if old.id == new.id or not await _rows_with_dependants(db, [old.id]):
         return True
-    from app.api.v1.ipam.router import _enqueue_dns_op  # noqa: PLC0415
     from app.models.bacnet import BACnetDevice  # noqa: PLC0415
     from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
     from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
-    from app.services.dns.sync_check import ipam_authors_zone  # noqa: PLC0415
 
     carried: list[str] = []
     aliases = (
@@ -684,15 +683,7 @@ async def _carry_dependants(
     for rec in aliases:
         rec.ip_address_id = new.id
         carried.append(f"{rec.record_type} {rec.fqdn}")
-        if rec.record_type not in ("A", "AAAA") or rec.value != str(old.address):
-            continue
-        zone = await db.get(DNSZone, rec.zone_id)
-        rec.value = str(new.address)
-        if zone is not None and ipam_authors_zone(zone):
-            for op, value in (("delete", str(old.address)), ("create", rec.value)):
-                await _enqueue_dns_op(
-                    db, zone, op, rec.name, rec.record_type, value, rec.ttl, record_id=rec.id
-                )
+        await _readdress_alias(db, rec, str(old.address), str(new.address))
     complete = True
     for model, label in (
         (BACnetDevice, "BACnet/IP device"),
@@ -735,6 +726,107 @@ async def _carry_dependants(
             )
         )
     return complete
+
+
+async def _readdress_alias(db: AsyncSession, rec: DNSRecord, was: str, now: str) -> None:
+    """Publish an A / AAAA alias of the address ``was`` again at ``now``. A CNAME
+    alias names the host and needs no change."""
+    from app.api.v1.ipam.router import _enqueue_dns_op  # noqa: PLC0415
+    from app.services.dns.sync_check import ipam_authors_zone  # noqa: PLC0415
+
+    if rec.record_type not in ("A", "AAAA") or rec.value != was:
+        return
+    zone = await db.get(DNSZone, rec.zone_id)
+    rec.value = now
+    if zone is not None and ipam_authors_zone(zone):
+        for op, value in (("delete", was), ("create", now)):
+            await _enqueue_dns_op(
+                db, zone, op, rec.name, rec.record_type, value, rec.ttl, record_id=rec.id
+            )
+
+
+async def exchange_mirror_rows(
+    db: AsyncSession,
+    scope: DHCPScope,
+    movers: list[DHCPStaticAssignment],
+    sources: dict[int, str],
+    *,
+    audits: list[AuditLog],
+) -> None:
+    """Let reservations that exchanged addresses (a swap, or a longer rotation)
+    keep their own IPAM rows, at their new addresses (#6025).
+
+    Moved one at a time, the first takes over the row the second is leaving, and
+    the aliases, device records and operator's columns of the two end up on one
+    host. So the rows change address instead. ``movers`` are already at their
+    new addresses; ``sources`` maps ``id(st)`` to the address each left. A ring
+    whose members do not each have exactly one mirror row at that address is
+    left as it was. ``upsert_ipam_for_static`` publishes the host records after.
+    """
+    from app.api.v1.ipam.router import _retract_host_records  # noqa: PLC0415
+    from app.services.lock_order import lock_zones_for_addresses  # noqa: PLC0415
+
+    leaving = {sources[id(st)]: st for st in movers}
+    rings: list[list[DHCPStaticAssignment]] = []
+    seen: set[int] = set()
+    for first in movers:
+        path: list[DHCPStaticAssignment] = []
+        st: DHCPStaticAssignment | None = first
+        while st is not None and id(st) not in seen:
+            seen.add(id(st))
+            path.append(st)
+            st = leaving.get(norm_ip(str(st.ip_address)))
+        if st in path:
+            rings.append(path[path.index(st) :])
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if not rings or subnet is None:
+        return
+
+    pairs: list[tuple[IPAddress, DHCPStaticAssignment]] = []
+    for ring in rings:
+        members: list[tuple[IPAddress, DHCPStaticAssignment]] = []
+        for st in ring:
+            rows = await lock_static_rows(db, st)
+            if len(rows) == 1 and (rows[0].subnet_id, rows[0].status) == (subnet.id, "static_dhcp"):
+                if norm_ip(str(rows[0].address)) == sources[id(st)]:
+                    members.append((rows[0], st))
+        if len(members) == len(ring):
+            pairs.extend(members)
+    if not pairs:
+        return
+
+    await lock_zones_for_addresses(
+        db,
+        publishing=[(subnet, row) for row, _ in pairs],
+        retracting=[row for row, _ in pairs],
+    )
+    was = {row.id: str(row.address) for row, _ in pairs}
+    for index, (row, _) in enumerate(pairs):
+        await _retract_host_records(db, row)
+        # Out of the way of (subnet, address), which is unique: no row is ever
+        # at the top of either address family.
+        top = ipaddress.ip_address(was[row.id]).max_prefixlen
+        address_type = ipaddress.IPv4Address if top == 32 else ipaddress.IPv6Address
+        row.address = str(address_type(2**top - 1 - index))
+    await db.flush()
+    for row, st in pairs:
+        row.address = str(st.ip_address)
+    await db.flush()
+    for row, st in pairs:
+        aliases = await db.execute(
+            select(DNSRecord).where(DNSRecord.ip_address_id == row.id, DNSRecord.ip_alias.is_(True))
+        )
+        for rec in aliases.scalars().all():
+            await _readdress_alias(db, rec, was[row.id], str(row.address))
+        audits.append(
+            _audit_mirror(
+                None,
+                "update",
+                row,
+                old={"address": was[row.id]},
+                new={"address": str(row.address)},
+            )
+        )
 
 
 async def _lock_move_zones(
