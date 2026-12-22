@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dns import DNSServer, DNSServerGroup, DNSView, DNSZone
-from app.models.metrics import DNSZoneMetricSample
+from app.models.metrics import DNSMetricSample, DNSZoneMetricSample
 from app.services.dns.agent_config import build_config_bundle
 from app.services.dns.agent_token import mint_agent_token
 from app.tasks.prune_metrics import _sweep_with_session
@@ -375,6 +375,31 @@ async def test_an_idle_zone_reads_zero_in_the_newest_bucket(
     r = await client.get(f"/api/v1/metrics/dns/zones?server_id={sid}&window=1h", headers=headers)
     points = r.json()["zones"][0]["points"]
     assert [(p["queries"], p["covered_seconds"]) for p in points] == [(600, 60), (0, 60)]
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeat_only_minute_does_not_read_a_busy_zone_as_idle(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers = await _user(db_session)
+    group, server = await _group(db_session)
+    await _zone(db_session, group, "a.example.", statistics_enabled=True)
+    agent, sid = _auth(server), server.id
+    await db_session.commit()
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    busy = [{"view": "_default", "zone": "a.example", "queries": 600}]
+    body = _report(now - timedelta(minutes=1), busy, queries_total=600)
+    url = "/api/v1/dns/agents/metrics"
+    assert (await client.post(url, json=body, headers=agent)).status_code == 200
+    # The heartbeat's memory sample for this minute, before the counters.
+    beat = {"memory": {"used_bytes": 1024, "daemon_rss_bytes": 512}}
+    r = await client.post("/api/v1/dns/agents/heartbeat", json=beat, headers=agent)
+    assert r.status_code == 200, r.text
+    assert await db_session.get(DNSMetricSample, (sid, now)) is not None
+
+    r = await client.get(f"/api/v1/metrics/dns/zones?server_id={sid}&window=1h", headers=headers)
+    points = r.json()["zones"][0]["points"]
+    assert [(p["queries"], p["covered_seconds"]) for p in points] == [(600, 60)]
 
 
 @pytest.mark.asyncio

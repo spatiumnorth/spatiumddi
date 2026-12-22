@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,8 @@ from app.models.metrics import DNSMetricSample, DNSZoneMetricSample
 COUNTERS = ("queries", "noerror", "nxdomain", "servfail")
 # Far below Postgres' bind-parameter limit at seven columns a row.
 _BATCH = 2000
+# The agent reports every 60 s, stamped with the minute it reports in.
+_REPORT_DUE = timedelta(seconds=90)
 
 
 def _norm(name: str) -> str:
@@ -124,8 +126,16 @@ async def zone_statistics_series(
     if rows:
         # A zone has a row only for the minutes it was asked something, so
         # which minutes were sampled comes from the server's own samples: an
-        # idle zone reads 0, not the rate of its last busy minute.
-        sampled_where = [DNSMetricSample.bucket_at >= since]
+        # idle zone reads 0, not the rate of its last busy minute. A heartbeat
+        # writes a minute's row (memory only, counters 0) before the counters
+        # arrive, so a young row without queries is not a sampled minute yet.
+        sampled_where = [
+            DNSMetricSample.bucket_at >= since,
+            or_(
+                DNSMetricSample.queries_total > 0,
+                DNSMetricSample.bucket_at < datetime.now(UTC) - _REPORT_DUE,
+            ),
+        ]
         if server_id is not None:
             sampled_where.append(DNSMetricSample.server_id == server_id)
         sampled = _binned(DNSMetricSample.bucket_at, bucket_seconds)
