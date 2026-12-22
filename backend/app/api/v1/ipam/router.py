@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.api.tenant_binding import TENANT_REFUSED_DETAIL
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
@@ -1635,6 +1636,14 @@ async def _assert_scoped_zones(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Permission denied: need 'write' on 'dns_zone' {zid}",
             )
+
+
+def _refuse_tenant_discovery(db: AsyncSession) -> None:
+    """Scheduled discovery probes the customer's network, so a tenant user may
+    not turn it on: the rule Discover now follows (#6027). The caller passes
+    only a change from off to on."""
+    if session_scope(db) is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=TENANT_REFUSED_DETAIL)
 
 
 async def _redact_foreign_collisions(
@@ -7215,6 +7224,8 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             detail="API token is bound to a specific subnet and cannot create new subnets",
         )
     _require_type_write(current_user, "subnet")
+    if body.discovery_enabled:
+        _refuse_tenant_discovery(db)
     # GHSA-875w — a zone the new subnet is bound to must be one the token may
     # write (zones it inherits from its block are not named here).
     await _enforce_zone_token_scope(
@@ -8540,6 +8551,9 @@ async def update_subnet(
     # (block, customer, site, VLAN, DHCP / DNS servers) nor at a DNS zone it
     # does not already publish into: the grant names this subnet only.
     _require_type_write(current_user, "subnet", resource_id=subnet_id)
+    # Re-sending a stored "on" is not turning it on.
+    if body.discovery_enabled and not subnet.discovery_enabled:
+        _refuse_tenant_discovery(db)
     if _subnet_write_is_scoped(current_user):
         for field in _SUBNET_BINDING_FIELDS:
             if field not in body.model_fields_set or (

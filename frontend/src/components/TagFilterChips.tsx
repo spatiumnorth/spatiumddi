@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Tag, X } from "lucide-react";
+import { TenantRefusedNote } from "@/components/tenant-refused";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { tagsApi } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { closePopupOnEscape } from "@/components/ui/use-draggable-modal";
@@ -71,10 +73,13 @@ export function TagFilterChips({
   const valuePrefix = typingValue ? input.slice(colonIdx + 1) : "";
   const keyPrefix = typingValue ? "" : input;
 
+  // The suggestion routes refuse every tenant user (#6027).
+  const tenantUser = useTenantUser();
+
   const keysQ = useQuery({
     queryKey: ["tag-keys", keyPrefix],
     queryFn: () => tagsApi.listKeys(keyPrefix || undefined, 50),
-    enabled: focused && !typingValue,
+    enabled: !tenantUser && focused && !typingValue,
     // Operators rarely invent new keys mid-session — generous cache
     // so each keystroke doesn't burn a request.
     staleTime: 30_000,
@@ -83,7 +88,7 @@ export function TagFilterChips({
   const valuesQ = useQuery({
     queryKey: ["tag-values", typedKey, valuePrefix],
     queryFn: () => tagsApi.listValues(typedKey!, valuePrefix || undefined, 50),
-    enabled: focused && typingValue && !!typedKey,
+    enabled: !tenantUser && focused && typingValue && !!typedKey,
     staleTime: 30_000,
   });
 
@@ -203,6 +208,11 @@ export function TagFilterChips({
         placeholder={value.length === 0 ? placeholder : ""}
         className="min-w-[8rem] flex-1 border-0 bg-transparent px-1 py-0.5 outline-none placeholder:text-muted-foreground/70"
       />
+      {focused && tenantUser && (
+        <div className="absolute left-0 right-0 top-full z-20 mt-1 rounded-md border bg-popover px-2 shadow-md">
+          <TenantRefusedNote what="Tag suggestions are" />
+        </div>
+      )}
       {focused && dropdownItems.length > 0 && (
         <div
           className="absolute left-0 right-0 top-full z-20 mt-1 max-h-64 overflow-auto rounded-md border bg-popover py-1 shadow-md"

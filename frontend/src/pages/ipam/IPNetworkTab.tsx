@@ -3,7 +3,9 @@ import { Link } from "react-router-dom";
 import { ExternalLink, Loader2, Network as NetworkIcon } from "lucide-react";
 
 import { networkApi } from "@/lib/api";
+import { TenantRefusedNote } from "@/components/tenant-refused";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { cn } from "@/lib/utils";
 import { FdbTypePill, humanTime } from "@/pages/network/_shared";
 
@@ -13,10 +15,12 @@ import { FdbTypePill, humanTime } from "@/pages/network/_shared";
 // tab body and also know whether to show a count badge on the tab pip.
 // eslint-disable-next-line react-refresh/only-export-components
 export function useNetworkContext(addressId: string | undefined) {
+  // The route refuses every tenant user (#6027).
+  const tenantUser = useTenantUser();
   return useQuery({
     queryKey: ["network-context", addressId],
     queryFn: () => networkApi.getAddressNetworkContext(addressId!),
-    enabled: !!addressId,
+    enabled: !tenantUser && !!addressId,
   });
 }
 
@@ -34,6 +38,9 @@ export function IPNetworkTab({ addressId }: { addressId: string }) {
   const { data: rows = [], isLoading, isError } = useNetworkContext(addressId);
   // Devices are added on /network behind write on network devices (#4588).
   const canAddDevice = usePermissions().can("write", "manage_network_devices");
+  const tenantUser = useTenantUser();
+
+  if (tenantUser) return <TenantRefusedNote what="Network discovery data is" />;
 
   if (isLoading) {
     return (

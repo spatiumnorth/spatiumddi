@@ -1026,7 +1026,10 @@ wide.
 
 A tenant user sees the IPAM surface (the console hides navigation they have no use for,
 and hides or disables the DHCP, address set, DNS alias, Sync DNS, hold, discovery, nmap,
-Wake and blocklist-check controls inside IPAM); every route that has not been made
+Wake and blocklist-check controls inside IPAM, along with the DNS and DHCP settings, the
+customer, site, provider, VRF, ASN, VLAN and custom field pickers, the subnet tabs and the
+address panels that read refused routes). A tenant user cannot turn a subnet's scheduled
+discovery on; every route that has not been made
 tenant-aware answers `403`. See
 [PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263) for how tenant and role combine and
 what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes and leases,

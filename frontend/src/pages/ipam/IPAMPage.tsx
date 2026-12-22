@@ -191,6 +191,10 @@ import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useTenantRefusal, useTenantUser } from "@/hooks/useTenantUser";
 import {
+  TenantRefusedNote,
+  TenantRefusedSelect,
+} from "@/components/tenant-refused";
+import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
 } from "@/components/ui/use-draggable-modal";
@@ -862,6 +866,8 @@ function CustomFieldsSection({
    */
   inheritedLabels?: Record<string, string>;
 }) {
+  // The definitions read refuses a tenant user: not "no custom fields" (#6027).
+  if (useTenantUser()) return <TenantRefusedNote what="Custom fields are" />;
   if (definitions.length === 0) return null;
   return (
     <>
@@ -1074,6 +1080,7 @@ export function CreateSpaceModal({ onClose }: { onClose: () => void }) {
   const own = useOwnershipModules();
   const qc = useQueryClient();
   const canReadVrfs = usePermissions().can("read", "vrf");
+  const tenantUser = useTenantUser();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [color, setColor] = useState<string | null>(null);
@@ -1212,7 +1219,7 @@ export function CreateSpaceModal({ onClose }: { onClose: () => void }) {
           <Field label="VRF">
             <VrfPicker className={inputCls} value={vrfId} onChange={setVrfId} />
             {/* The VRFs page reads the same list the picker may not (#3451). */}
-            {canReadVrfs && (
+            {canReadVrfs && !tenantUser && (
               <p className="mt-1 text-[11px] text-muted-foreground">
                 Manage VRFs (RD + import / export RTs) under{" "}
                 <a
@@ -1305,7 +1312,10 @@ function DnsSettingsSection({
   const primaryZoneSelectId = useId();
   // #1068 — mirror of the DHCP gate below; DNS can be switched off too.
   const { enabled: dnsFeature, ready: dnsFeatureReady } = useFeatureModules();
-  const dnsOn = dnsFeatureReady && dnsFeature("core.dns");
+  // The group, zone and effective-DNS reads refuse every tenant user, and so
+  // does a save that names one, so they get a note in place of the controls.
+  const tenantUser = useTenantUser();
+  const dnsOn = dnsFeatureReady && dnsFeature("core.dns") && !tenantUser;
   // The group list takes read on "dns_group" and a group's zone list read on
   // "dns_zone"; the IPAM Editor holds neither. Without them neither is asked
   // (#3466), and a stored group or zone reads as linked, never as "No groups
@@ -1333,7 +1343,7 @@ function DnsSettingsSection({
   const { data: blockDns, error: blockDnsError } = useQuery({
     queryKey: ["effective-dns-block", parentBlockId],
     queryFn: () => ipamApi.getEffectiveBlockDns(parentBlockId!),
-    enabled: !!parentBlockId,
+    enabled: !tenantUser && !!parentBlockId,
     staleTime: 30_000,
   });
 
@@ -1341,7 +1351,7 @@ function DnsSettingsSection({
   const { data: spaceDns, error: spaceDnsError } = useQuery({
     queryKey: ["effective-dns-space", fallbackSpaceId],
     queryFn: () => ipamApi.getEffectiveSpaceDns(fallbackSpaceId!),
-    enabled: !parentBlockId && !!fallbackSpaceId,
+    enabled: !tenantUser && !parentBlockId && !!fallbackSpaceId,
     staleTime: 30_000,
   });
 
@@ -1394,6 +1404,8 @@ function DnsSettingsSection({
   const inheritedFrom = effectiveDns?.inherited_from_block_id
     ? "a parent block"
     : null;
+
+  if (tenantUser) return <TenantRefusedNote what="DNS groups and zones are" />;
 
   return (
     <div className="space-y-2">
@@ -1630,7 +1642,9 @@ function DhcpSettingsSection({
   // still loading, so without it each of these fires once on a hard
   // reload before the real state is known.
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
-  const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
+  // As in DnsSettingsSection: every read here refuses a tenant user (#6027).
+  const tenantUser = useTenantUser();
+  const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp") && !tenantUser;
   // The server group list takes read on "dhcp_server", which the IPAM Editor
   // lacks: not asked without it (#3466), and a stored group reads as linked,
   // never as "No DHCP server groups configured.".
@@ -1672,6 +1686,8 @@ function DhcpSettingsSection({
     : effectiveDhcp?.inherited_from_space
       ? "the space"
       : null;
+
+  if (tenantUser) return <TenantRefusedNote what="DHCP server groups are" />;
 
   return (
     <div className="space-y-2">
@@ -1927,15 +1943,21 @@ function ProfilingSettingsSection({
  */
 function DiscoverySettingsSection({
   enabled,
+  storedEnabled = false,
   intervalMinutes,
   onEnabledChange,
   onIntervalChange,
 }: {
   enabled: boolean;
+  /** What the subnet holds now. A tenant user may keep or clear it, but not
+   *  turn it on (#6027). */
+  storedEnabled?: boolean;
   intervalMinutes: number;
   onEnabledChange: (v: boolean) => void;
   onIntervalChange: (v: number) => void;
 }) {
+  const tenantRefusal = useTenantRefusal();
+  const refusal = storedEnabled ? null : tenantRefusal;
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
@@ -1949,12 +1971,15 @@ function DiscoverySettingsSection({
           <input
             type="checkbox"
             checked={enabled}
+            disabled={!!refusal}
+            title={refusal ?? undefined}
             onChange={(e) => onEnabledChange(e.target.checked)}
             className="h-3.5 w-3.5"
           />
           Enabled
         </label>
       </div>
+      {refusal && <p className="text-xs text-muted-foreground">{refusal}</p>}
       {!enabled && (
         <p className="text-xs text-muted-foreground italic">
           When enabled, SpatiumDDI periodically pings this subnet (and reads the
@@ -2289,6 +2314,9 @@ export function DdnsSettingsSection({
   const inheriting = inherit === true && !!onInheritChange;
   const shown = inheriting && effective ? effective : null;
   const unknown = inheriting && !effective && effectiveUnreadable === true;
+  // The parent's settings and a domain override refuse a tenant user; the
+  // other fields are the subnet's own and the server takes them (#6027).
+  const tenantRefusal = useTenantRefusal();
   const shownEnabled = inheriting ? (effective?.enabled ?? false) : enabled;
   const shownPolicy = (shown?.hostname_policy as DdnsPolicy) ?? policy;
   const shownOverride = inheriting
@@ -2345,7 +2373,9 @@ export function DdnsSettingsSection({
           {effective
             ? `Inheriting from ${sourceText}: DDNS is ${effective.enabled ? "enabled" : "disabled"}.`
             : unknown
-              ? "The parent's DDNS settings are not visible to your role."
+              ? tenantRefusal
+                ? "The parent's DDNS settings are not available to tenant users."
+                : "The parent's DDNS settings are not visible to your role."
               : "Inheriting from the parent block or space."}
         </p>
       )}
@@ -2398,12 +2428,14 @@ export function DdnsSettingsSection({
                 onDomainOverrideChange(e.target.value.trim() || null)
               }
               placeholder="dhcp.corp.example.com"
-              disabled={disabled}
+              disabled={disabled || !!tenantRefusal}
+              title={tenantRefusal ?? undefined}
               className="w-full rounded-md border bg-background px-2 py-1 text-sm disabled:opacity-60"
             />
             <span className="mt-0.5 block text-[11px] text-muted-foreground">
-              Publish DDNS records into this zone instead of the subnet's
-              primary forward zone. Leave blank to use the subnet's zone.
+              {tenantRefusal
+                ? "A domain override is not available to tenant users."
+                : "Publish DDNS records into this zone instead of the subnet's primary forward zone. Leave blank to use the subnet's zone."}
             </span>
           </label>
           <label className="block text-xs">
@@ -2633,9 +2665,12 @@ function VlanPicker({
   current?: SubnetVLANRef | null;
 }) {
   const qc = useQueryClient();
+  // Every /vlans route refuses a tenant user (#6027).
+  const tenantUser = useTenantUser();
   const { data: routers = [] } = useQuery({
     queryKey: ["vlans", "routers"],
     queryFn: vlansApi.listRouters,
+    enabled: !tenantUser,
   });
 
   // Seed the router from the selected VLAN, if any (the record's own VLAN
@@ -2645,7 +2680,7 @@ function VlanPicker({
   const { data: selectedVlan } = useQuery({
     queryKey: ["vlans", "vlan", vlanRefId],
     queryFn: () => vlansApi.getVlan(vlanRefId as string),
-    enabled: !!vlanRefId && !routerId,
+    enabled: !tenantUser && !!vlanRefId && !routerId,
   });
   useEffect(() => {
     if (selectedVlan && !routerId) setRouterId(selectedVlan.router_id);
@@ -2654,7 +2689,7 @@ function VlanPicker({
   const { data: vlans = [] } = useQuery({
     queryKey: ["vlans", routerId],
     queryFn: () => vlansApi.listVlans(routerId),
-    enabled: !!routerId,
+    enabled: !tenantUser && !!routerId,
   });
 
   const [showInline, setShowInline] = useState(false);
@@ -2691,6 +2726,17 @@ function VlanPicker({
       setCreating(false);
     }
   }
+
+  if (tenantUser)
+    return (
+      <Field label="VLAN">
+        <TenantRefusedSelect
+          className={inputCls}
+          linked={!!vlanRefId}
+          linkedLabel={known ? `${known.vlan_id} — ${known.name}` : undefined}
+        />
+      </Field>
+    );
 
   return (
     <div className="space-y-2">
@@ -3099,6 +3145,8 @@ export function CreateSubnetModal({
   // the defaults, so the request then sends only what was typed.
   const cfPending = cfDefsFetching || parentFieldsFetching;
   const cfFailed = cfDefsFailed || parentFieldsFailed;
+  // A tenant user's definitions read is refused; the section says so (#6027).
+  const tenantUser = useTenantUser();
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
@@ -3576,7 +3624,7 @@ export function CreateSubnetModal({
       )}
 
       <FormError className="mt-3">{error}</FormError>
-      {cfFailed && !cfPending && (
+      {cfFailed && !cfPending && !tenantUser && (
         <p
           role="alert"
           className="mt-3 text-xs text-amber-600 dark:text-amber-400"
@@ -5856,7 +5904,10 @@ export function SubnetDetail({
   const { enabled: featureEnabled } = useFeatureModules();
   // #2100 — NAT mappings are a feature module; while it is off the subnet's
   // NAT tab, the per-address NAT badges and the mappings modal all go.
-  const natOn = useModuleOn("ipam.nat");
+  // The DHCP Pools, Aliases, Address Sets, NAT and BGP tabs show only routes
+  // that refuse a tenant user, so they are not offered one (#6027).
+  const tenantUser = useTenantUser();
+  const natOn = useModuleOn("ipam.nat") && !tenantUser;
   const [natModalIp, setNatModalIp] = useState<IPAddress | null>(null);
   const [selectedIpIds, setSelectedIpIds] = useState<Set<string>>(new Set());
   // Shift-click range select. ``onChange`` doesn't carry shiftKey, so we
@@ -6800,7 +6851,7 @@ export function SubnetDetail({
             >
               IP Addresses
             </button>
-            {dhcpOn && (
+            {dhcpOn && !tenantUser && (
               <button
                 {...tabProps(subnetTabsId, "dhcp", activeSubnetTab === "dhcp")}
                 onClick={() => setActiveSubnetTab("dhcp")}
@@ -6814,7 +6865,7 @@ export function SubnetDetail({
                 DHCP Pools
               </button>
             )}
-            {dnsOn && (
+            {dnsOn && !tenantUser && (
               <button
                 {...tabProps(
                   subnetTabsId,
@@ -6832,7 +6883,7 @@ export function SubnetDetail({
                 Aliases
               </button>
             )}
-            {addressSetsOn && (
+            {addressSetsOn && !tenantUser && (
               <button
                 {...tabProps(
                   subnetTabsId,
@@ -6879,7 +6930,7 @@ export function SubnetDetail({
             >
               Trend
             </button>
-            {featureEnabled("network.looking_glass") && (
+            {featureEnabled("network.looking_glass") && !tenantUser && (
               <button
                 {...tabProps(subnetTabsId, "bgp", activeSubnetTab === "bgp")}
                 onClick={() => setActiveSubnetTab("bgp")}
@@ -9828,6 +9879,7 @@ function EditSubnetModalForm({
           <div className={dhcpOn ? "border-t pt-4" : ""}>
             <DiscoverySettingsSection
               enabled={discoveryEnabled}
+              storedEnabled={subnet.discovery_enabled ?? false}
               intervalMinutes={discoveryIntervalMinutes}
               onEnabledChange={setDiscoveryEnabled}
               onIntervalChange={setDiscoveryIntervalMinutes}
@@ -13291,7 +13343,9 @@ export function SpaceVrfBadges({
   // and a space linked to a VRF says so rather than "not configured"
   // (#2704).
   const vrfPerms = usePermissions();
-  const canReadVrf = vrfPerms.can("read", "vrf");
+  // Refused to every tenant user, whatever their roles (#6027).
+  const tenantRefusal = useTenantRefusal();
+  const canReadVrf = !tenantRefusal && vrfPerms.can("read", "vrf");
   const { data: vrfs } = useQuery({
     queryKey: ["vrfs-picker"],
     queryFn: () => vrfsApi.list(),
@@ -13349,6 +13403,7 @@ export function SpaceVrfBadges({
         <span
           className="rounded border px-1.5 py-0.5"
           title={
+            tenantRefusal ??
             vrfPerms.unanswered ??
             "This space is linked to a VRF you may not read (vrf)"
           }
@@ -13387,7 +13442,8 @@ export function SpaceVrfBadges({
 
 function SpaceAsnBadge({ asnId }: { asnId: string }) {
   const perms = usePermissions();
-  const canRead = perms.can("read", "manage_asns");
+  const tenantRefusal = useTenantRefusal();
+  const canRead = !tenantRefusal && perms.can("read", "manage_asns");
   const { data } = useQuery({
     queryKey: ["asns-picker"],
     queryFn: () => asnsApi.list({ limit: 500 }),
@@ -13399,6 +13455,7 @@ function SpaceAsnBadge({ asnId }: { asnId: string }) {
       <span
         className="rounded border px-1.5 py-0.5"
         title={
+          tenantRefusal ??
           perms.unanswered ??
           "This space names an ASN you may not read (manage_asns)"
         }
@@ -13465,6 +13522,7 @@ function EditSpaceModalForm({
   const { can } = usePermissions();
   const canDeleteSpace = can("delete", "ip_space");
   const canReadVrfs = can("read", "vrf");
+  const tenantUser = useTenantUser();
   const qc = useQueryClient();
   const [name, setName] = useState(space.name);
   const [description, setDescription] = useState(space.description ?? "");
@@ -13793,7 +13851,7 @@ function EditSpaceModalForm({
           <Field label="VRF">
             <VrfPicker className={inputCls} value={vrfId} onChange={setVrfId} />
             {/* The VRFs page reads the same list the picker may not (#3451). */}
-            {canReadVrfs && (
+            {canReadVrfs && !tenantUser && (
               <p className="mt-1 text-[11px] text-muted-foreground">
                 Manage VRFs (RD + import / export RTs) under{" "}
                 <a
@@ -14048,6 +14106,8 @@ export function CreateBlockModal({
   // the defaults, so the request then sends only what was typed.
   const cfPending = cfDefsFetching || parentFieldsFetching;
   const cfFailed = cfDefsFailed || parentFieldsFailed;
+  // A tenant user's definitions read is refused; the section says so (#6027).
+  const tenantUser = useTenantUser();
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
@@ -14309,7 +14369,7 @@ export function CreateBlockModal({
       )}
 
       <FormError className="mt-3">{error}</FormError>
-      {cfFailed && !cfPending && (
+      {cfFailed && !cfPending && !tenantUser && (
         <p
           role="alert"
           className="mt-3 text-xs text-amber-600 dark:text-amber-400"
