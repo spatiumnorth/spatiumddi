@@ -14,6 +14,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.services.dns.soa_timers import agent_features
+
 MessageType = Literal[
     "auth",
     "auth-query",
@@ -45,7 +47,7 @@ def _valid_host(host: str) -> bool:
         pass
     if len(host) > 253:
         return False
-    return all(_HOST_LABEL.match(label) for label in host.rstrip(".").split("."))
+    return all(_HOST_LABEL.fullmatch(label) for label in host.rstrip(".").split("."))
 
 
 def _default_types() -> list[MessageType]:
@@ -118,6 +120,11 @@ class DnstapSettings(BaseModel):
             if self.format != "json":
                 raise ValueError("the raw dnstap format is for the file target only")
         return self
+
+
+def lacks_dnstap(features_header: str | None) -> bool:
+    """The agent's image cannot run dnstap. An older agent says nothing."""
+    return "no-dnstap" in agent_features(features_header)
 
 
 def bundle_block(stored: Any) -> dict[str, Any] | None:

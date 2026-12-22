@@ -18,7 +18,7 @@ from .admin_pusher import RndcStatusPoller
 from .bootstrap import ensure_token
 from .config import AgentConfig
 from .drivers.base import DriverBase
-from .drivers.bind9 import Bind9Driver
+from .drivers.bind9 import Bind9Driver, _in_view_map
 from .drivers.powerdns import PowerDNSDriver
 from .drivers.technitium import TechnitiumDriver
 from .heartbeat import HeartbeatClient
@@ -193,6 +193,9 @@ def run(cfg: AgentConfig) -> int:
             zones_selected=lambda: bool(
                 read_telemetry(tree).get("zone_statistics")
             ),
+            shared_zones=lambda: {
+                (view, zone) for zone, view in _in_view_map(tree)
+            },
         )
         query_log = QueryLogShipper(cfg, token_ref, spool=spools.get("query_log"))
         rndc_status = RndcStatusPoller(cfg, token_ref)

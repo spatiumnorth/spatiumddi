@@ -18,7 +18,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSServer, DNSView, DNSZone
-from app.models.metrics import DNSZoneMetricSample
+from app.models.metrics import DNSMetricSample, DNSZoneMetricSample
 
 COUNTERS = ("queries", "noerror", "nxdomain", "servfail")
 # Far below Postgres' bind-parameter limit at seven columns a row.
@@ -80,6 +80,12 @@ async def record_zone_samples(
     return len(values)
 
 
+def _binned(column: Any, bucket_seconds: int) -> Any:
+    return func.date_bin(
+        timedelta(seconds=bucket_seconds), column, datetime(2000, 1, 1, tzinfo=UTC)
+    ).label("bucket")
+
+
 async def zone_statistics_series(
     db: AsyncSession,
     *,
@@ -116,11 +122,24 @@ async def zone_statistics_series(
     ).all()
     points: dict[uuid.UUID, list[dict[str, Any]]] = {r.zone_id: [] for r in rows}
     if rows:
-        bucket = func.date_bin(
-            timedelta(seconds=bucket_seconds),
-            DNSZoneMetricSample.bucket_at,
-            datetime(2000, 1, 1, tzinfo=UTC),
-        ).label("bucket")
+        # A zone has a row only for the minutes it was asked something, so
+        # which minutes were sampled comes from the server's own samples: an
+        # idle zone reads 0, not the rate of its last busy minute.
+        sampled_where = [DNSMetricSample.bucket_at >= since]
+        if server_id is not None:
+            sampled_where.append(DNSMetricSample.server_id == server_id)
+        sampled = _binned(DNSMetricSample.bucket_at, bucket_seconds)
+        covered: dict[datetime, int] = {
+            r.bucket: int(r.samples)
+            for r in await db.execute(
+                select(
+                    sampled, func.count(func.distinct(DNSMetricSample.bucket_at)).label("samples")
+                )
+                .where(*sampled_where)
+                .group_by(sampled)
+            )
+        }
+        bucket = _binned(DNSZoneMetricSample.bucket_at, bucket_seconds)
         series = await db.execute(
             select(
                 DNSZoneMetricSample.zone_id,
@@ -131,13 +150,20 @@ async def zone_statistics_series(
             .join(DNSZone, DNSZone.id == DNSZoneMetricSample.zone_id)
             .where(*where, DNSZoneMetricSample.zone_id.in_(list(points)))
             .group_by(DNSZoneMetricSample.zone_id, bucket)
-            .order_by(bucket)
         )
+        counted: dict[tuple[uuid.UUID, datetime], int] = {}
         for r in series:
-            # The agent samples once a minute; the rate is over what was sampled.
-            points[r.zone_id].append(
-                {"t": r.bucket, "queries": int(r.queries), "covered_seconds": int(r.samples) * 60}
-            )
+            counted[(r.zone_id, r.bucket)] = int(r.queries)
+            covered[r.bucket] = max(covered.get(r.bucket, 0), int(r.samples))
+        for t in sorted(covered):
+            for zone_id, series_points in points.items():
+                series_points.append(
+                    {
+                        "t": t,
+                        "queries": counted.get((zone_id, t), 0),
+                        "covered_seconds": covered[t] * 60,
+                    }
+                )
     return {
         "zone_total": zone_total,
         "zones": [

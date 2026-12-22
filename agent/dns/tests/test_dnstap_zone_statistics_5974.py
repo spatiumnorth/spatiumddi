@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from spatium_dns_agent import dnstap, telemetry
+from spatium_dns_agent import dnstap, features, telemetry
 from spatium_dns_agent.config import AgentConfig
 from spatium_dns_agent.drivers.bind9 import Bind9Driver
 from spatium_dns_agent.metrics import MetricsPoller, _parse_zones
@@ -323,6 +323,20 @@ def _xml(udp: int, nx: int) -> bytes:
 </zones></view><view name="_bind"><zones/></view></views></statistics>""".encode()
 
 
+def _client_answering(answers: Any) -> type:
+    class _Client:
+        def __init__(self, **_: Any) -> None: ...
+        def __enter__(self) -> _Client:
+            return self
+
+        def __exit__(self, *_: Any) -> None: ...
+        def get(self, _url: str) -> Any:
+            body = next(answers)
+            return type("R", (), {"status_code": 200, "content": body})()
+
+    return _Client
+
+
 def test_parse_zones() -> None:
     parsed = _parse_zones(_xml(10, 2))
     assert parsed == {
@@ -337,18 +351,9 @@ def test_zone_deltas_only_while_selected(
     selected = [False]
     poller = MetricsPoller(agent_cfg, ["t"], zones_selected=lambda: selected[0])
     answers = iter([_xml(10, 2), _xml(16, 3), _xml(2, 0)])
-
-    class _Client:
-        def __init__(self, **_: Any) -> None: ...
-        def __enter__(self) -> _Client:
-            return self
-
-        def __exit__(self, *_: Any) -> None: ...
-        def get(self, _url: str) -> Any:
-            body = next(answers)
-            return type("R", (), {"status_code": 200, "content": body})()
-
-    monkeypatch.setattr("spatium_dns_agent.metrics.httpx.Client", _Client)
+    monkeypatch.setattr(
+        "spatium_dns_agent.metrics.httpx.Client", _client_answering(answers)
+    )
     assert poller._zone_deltas() == []  # not selected: not even polled
     selected[0] = True
     assert poller._zone_deltas() == []  # baseline
@@ -357,3 +362,118 @@ def test_zone_deltas_only_while_selected(
          "servfail": 0}
     ]
     assert poller._zone_deltas() == []  # counters fell: a restart, rebaseline
+
+
+# ── review follow-ups ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        _field(1, b"\x02"),  # type sent as bytes
+        _field(1, 2) + _field(14, 5),  # message sent as an integer
+        _field(1, 1) + _field(8, b"soon"),
+        _field(1, 1) + _field(9, b"x"),
+        _field(1, 1) + _field(3, b"udp") + _field(6, b"port"),
+    ],
+    ids=["type", "wire", "sec", "nsec", "port"],
+)
+def test_a_field_of_the_wrong_wire_type_is_not_an_error(message: bytes) -> None:
+    record = dnstap.decode(_field(14, message))
+    assert record is not None
+    json.dumps(record)
+
+
+def test_a_name_longer_than_a_dns_name_is_not_kept() -> None:
+    wire = struct.pack("!HHHHHH", 1, 0, 1, 0, 0, 0) + b"\x3f" + b"a" * 63
+    wire += (b"\x3f" + b"b" * 63) * 1000 + b"\0\0\x01\0\x01"
+    record = dnstap.decode(_field(14, _field(1, 1) + _field(10, wire)))
+    assert record is not None and record["qname"] == ""
+
+
+def test_lowering_file_keep_removes_the_extra_files(tmp_path: Path) -> None:
+    for keep in (6, 2):
+        target = dnstap._FileTarget(
+            tmp_path / "tap.log", dnstap.Settings(max_bytes=500, keep=keep)
+        )
+        for _ in range(60):
+            target.write([b"x" * 99 + b"\n"])
+        target.close()
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["tap.log", "tap.log.1"]
+    assert (tmp_path / "tap.log").stat().st_mode & 0o007 == 0
+
+
+def test_a_swap_under_the_watcher_does_not_switch_dnstap_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = tmp_path / "rendered"
+    tree.mkdir()
+    (tree / "named.conf").write_text("")
+    (tree / telemetry.TELEMETRY_FILE).write_text(
+        json.dumps({"dnstap": {"message_types": ["auth"]}})
+    )
+    real_stat = telemetry.os.stat
+
+    def swapped_after_the_look(path: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_stat(path, *args, **kwargs)
+        if str(path).endswith("named.conf") and tree.exists():
+            tree.rename(tmp_path / "rendered.prev")
+        return result
+
+    monkeypatch.setattr(telemetry.os, "stat", swapped_after_the_look)
+    data = telemetry.snapshot(tree)
+    assert data == {"dnstap": {"message_types": ["auth"]}}
+
+
+def test_a_shared_zone_is_counted_once(
+    agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # named lists an ``in-view`` zone under both views, with the same counters.
+    def xml(udp: int) -> bytes:
+        zone = (
+            '<zones><zone name="a.test"><counters type="rcode">'
+            f'<counter name="QryUDP">{udp}</counter></counters></zone></zones>'
+        )
+        return (
+            f'<statistics><views><view name="a">{zone}</view>'
+            f'<view name="b">{zone}</view></views></statistics>'
+        ).encode()
+
+    answers = iter([xml(1), xml(9)])
+    monkeypatch.setattr(
+        "spatium_dns_agent.metrics.httpx.Client", _client_answering(answers)
+    )
+    poller = MetricsPoller(
+        agent_cfg,
+        ["t"],
+        zones_selected=lambda: True,
+        shared_zones=lambda: {("b", "a.test")},
+    )
+    poller._zone_deltas()
+    assert [(z["view"], z["queries"]) for z in poller._zone_deltas()] == [("a", 8)]
+
+
+def test_a_large_selection_is_sent_in_several_reports(
+    agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    poller = MetricsPoller(agent_cfg, ["t"], zones_selected=lambda: True)
+    zones = [{"view": "_default", "zone": f"z{i}", "queries": 1} for i in range(4500)]
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(poller, "_poll_named", dict)
+    monkeypatch.setattr(poller, "_compute_delta", lambda _: {"queries_total": 7})
+    monkeypatch.setattr(poller, "_zone_deltas", lambda: zones)
+    monkeypatch.setattr(poller, "_report", lambda _, body: sent.append(dict(body)))
+    poller.tick()
+    assert [len(b["zones"]) for b in sent] == [2000, 2000, 500]
+    assert [b.get("queries_total") for b in sent] == [7, None, None]
+    assert all(len(json.dumps(b)) < 1024 * 1024 for b in sent)
+
+
+def test_the_agent_says_when_named_has_no_dnstap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(telemetry, "_support", True)
+    assert "no-dnstap" not in features.headers()[features.FEATURES_HEADER]
+    monkeypatch.setattr(telemetry, "_support", False)
+    monkeypatch.setattr(telemetry.shutil, "which", lambda _: "/usr/sbin/named")
+    assert features.headers()[features.FEATURES_HEADER].split(",")[-1] == "no-dnstap"

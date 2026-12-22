@@ -190,9 +190,10 @@ export function DnstapCard({
           <p className="text-xs text-muted-foreground">
             The records hold client addresses and the names they asked for.
             {form.target === "file"
-              ? " The file is /var/log/named/dnstap.log inside the DNS server's container; old files are rotated away."
+              ? " The file is /var/log/named/dnstap.log inside the DNS server's container: old files are rotated away, and all of them are lost when the container is recreated, as on an upgrade."
               : " They are sent unencrypted from each DNS server in the group to this address, so it must be reachable from them."}{" "}
-            Not available on the OpenShift (UBI) image.
+            The records of the first seconds after a configuration reload are
+            not captured. Not available on the OpenShift (UBI) image.
           </p>
         </>
       )}

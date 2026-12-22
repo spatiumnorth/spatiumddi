@@ -76,6 +76,10 @@ log = structlog.get_logger(__name__)
 STATS_URL = "http://127.0.0.1:8053/xml/v3/server"
 ZONES_URL = "http://127.0.0.1:8053/xml/v3/zones"
 
+# Zones in one report: the frontend proxy in front of the control plane refuses
+# a body over 1 MiB, and an entry is up to a few hundred bytes.
+ZONES_PER_REPORT = 2000
+
 # Per-zone column → the zone's counters that make it (#5974). A zone's
 # ``Requestv4`` / ``Requestv6`` stay 0 (requests are counted server-wide), so
 # its queries are those it answered, by transport.
@@ -192,6 +196,10 @@ def _parse_snapshot(xml_bytes: bytes) -> dict[str, int]:
     return out
 
 
+def _zone_key(view: str, zone: str) -> tuple[str, str]:
+    return view, zone.rstrip(".").lower()
+
+
 def _parse_zones(xml_bytes: bytes) -> dict[tuple[str, str], dict[str, int]]:
     """``(view, zone) → columns`` from the statistics channel's zone list.
 
@@ -229,6 +237,7 @@ class MetricsPoller:
         *,
         spool: Spool | None = None,
         zones_selected: Callable[[], bool] | None = None,
+        shared_zones: Callable[[], set[tuple[str, str]]] | None = None,
     ):
         self.cfg = cfg
         self.token_ref = token_ref
@@ -236,6 +245,9 @@ class MetricsPoller:
         self._prev: dict[str, int] | None = None
         # #5974 — asked each tick, so selecting a zone needs no restart.
         self._zones_selected = zones_selected or (lambda: False)
+        # ``(view, zone)`` referenced with ``in-view``: named lists that one
+        # zone, with its one set of counters, under every such view as well.
+        self._shared_zones = shared_zones or (lambda: set())
         self._prev_zones: dict[tuple[str, str], dict[str, int]] = {}
         # #1077 — no spool given (tests, ad-hoc callers) means a disabled one:
         # a failed bucket is dropped, exactly the pre-spool behaviour.
@@ -292,7 +304,10 @@ class MetricsPoller:
         current = _parse_zones(resp.content)
         prev, self._prev_zones = self._prev_zones, current
         out: list[dict[str, Any]] = []
+        shared = {_zone_key(*k) for k in self._shared_zones()} if current else set()
         for (view, zone), values in current.items():
+            if _zone_key(view, zone) in shared:
+                continue
             before = prev.get((view, zone))
             if before is None:
                 continue
@@ -324,11 +339,13 @@ class MetricsPoller:
         )
         zones = self._zone_deltas() if current is not None else []
         if delta is not None and zones:
-            delta["zones"] = zones
+            delta["zones"] = zones[:ZONES_PER_REPORT]
         if delta is not None:
             now = datetime.now(UTC).replace(microsecond=0)
             bucket = now.replace(second=(now.second // 60) * 60)
             self._report(bucket, delta)  # drains the backlog first
+            for start in range(ZONES_PER_REPORT, len(zones), ZONES_PER_REPORT):
+                self._report(bucket, {"zones": zones[start : start + ZONES_PER_REPORT]})
         elif len(self.shipper.spool):
             # No bucket this tick (first poll, counter reset, named down):
             # still give a queued backlog its chance to reach the control plane.

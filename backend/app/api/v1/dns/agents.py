@@ -104,6 +104,7 @@ from app.services.dns.agent_token import (
 )
 from app.services.dns.blocklist_pack import renders_packed_blocklists
 from app.services.dns.bundle_dirty import enqueue_renders, mark_bundles_dirty
+from app.services.dns.dnstap import lacks_dnstap
 from app.services.dns.new_object_defaults import add_group_with_defaults
 from app.services.dns.record_ops import (
     ack_op,
@@ -813,6 +814,7 @@ async def agent_register(
     server.last_seen_at = datetime.now(UTC)
     server.agent_renders_soa_timers = renders_soa_timers(agent_features)
     server.agent_reports_served_serials = reports_served_serials(agent_features)
+    server.agent_lacks_dnstap = lacks_dnstap(agent_features)
     await _set_packed_blocklists(db, server, agent_features)
 
     db.add(
@@ -1452,6 +1454,7 @@ async def agent_heartbeat(
         server.agent_reports_served_serials = reports_served_serials(
             request.headers.get(AGENT_FEATURES_HEADER)
         )
+        server.agent_lacks_dnstap = lacks_dnstap(request.headers.get(AGENT_FEATURES_HEADER))
         await _set_packed_blocklists(db, server, request.headers.get(AGENT_FEATURES_HEADER))
 
         # Phase 8f-2 — persist whatever slot state the agent reported. Only

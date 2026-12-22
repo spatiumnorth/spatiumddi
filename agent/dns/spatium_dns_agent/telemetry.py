@@ -11,6 +11,7 @@ per-zone counters.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -100,12 +101,46 @@ def write(tree: Path, bundle: dict[str, Any]) -> None:
     )
 
 
-def read(tree: Path) -> dict[str, Any]:
+def _parse(text: str) -> dict[str, Any]:
     try:
-        data = json.loads((tree / TELEMETRY_FILE).read_text())
-    except (OSError, ValueError):
+        data = json.loads(text)
+    except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def read(tree: Path) -> dict[str, Any]:
+    try:
+        return _parse((tree / TELEMETRY_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def snapshot(tree: Path) -> dict[str, Any] | None:
+    """What the live tree says, or None when there is no tree to read.
+
+    Both files are read through one directory handle: a swap renames the tree
+    away between two path lookups, which would read as "switched off".
+    """
+    try:
+        fd = os.open(tree, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return None
+    try:
+
+        def open_in_tree(name: str, flags: int) -> int:
+            return os.open(name, flags, dir_fd=fd)
+
+        os.stat("named.conf", dir_fd=fd)
+        try:
+            with open(TELEMETRY_FILE, opener=open_in_tree) as fh:
+                return _parse(fh.read())
+        except FileNotFoundError:
+            return {}
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
 
 
 class TelemetryWatcher:
@@ -125,8 +160,9 @@ class TelemetryWatcher:
     def tick(self) -> None:
         # A swap renames the tree away and the new one in; a tick that lands
         # between the two must not read as "switched off".
-        if (self.tree / "named.conf").exists():
-            self.collector.configure(read(self.tree).get("dnstap"))
+        data = snapshot(self.tree)
+        if data is not None:
+            self.collector.configure(data.get("dnstap"))
 
     def run(self) -> None:
         while not self._stop.is_set():
@@ -149,6 +185,7 @@ __all__ = [
     "named_supports_dnstap",
     "read",
     "render_dnstap_options",
+    "snapshot",
     "statistics_enabled",
     "write",
 ]

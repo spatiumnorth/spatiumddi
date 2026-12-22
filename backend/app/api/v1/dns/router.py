@@ -5104,6 +5104,27 @@ def _default_options(group_id: uuid.UUID) -> DNSServerOptions:
     return opts
 
 
+async def _dnstap_capability(db: DB, group_id: uuid.UUID) -> tuple[list[str], bool]:
+    """The group's BIND9 servers whose image cannot run dnstap (#5974), and
+    whether that is every BIND9 server it has."""
+    rows = (
+        await db.execute(
+            select(DNSServer.name, DNSServer.agent_lacks_dnstap)
+            .where(DNSServer.group_id == group_id, DNSServer.driver == "bind9")
+            .order_by(DNSServer.name)
+        )
+    ).all()
+    lacking = [name for name, lacks in rows if lacks]
+    return lacking, bool(rows) and len(lacking) == len(rows)
+
+
+def _dnstap_missing_note(lacking: list[str]) -> str:
+    return (
+        f"dnstap does not run on {', '.join(lacking)}: the image's named is built "
+        "without it (the UBI / OpenShift image)"
+    )
+
+
 async def _options_response(
     db: DB, group_id: uuid.UUID, opts: DNSServerOptions
 ) -> ServerOptionsResponse:
@@ -5117,6 +5138,15 @@ async def _options_response(
         for field, entry in option_support.group_support(members, opts).items()
     }
     out.options_unmanaged_note = option_support.unmanaged_note(members)
+    lacking, none_can = await _dnstap_capability(db, group_id)
+    stored_on = bool(opts.dnstap and opts.dnstap.get("enabled"))
+    if lacking and "dnstap" not in out.option_support:
+        out.option_support["dnstap"] = OptionSupportEntry(
+            state=option_support.NOT_APPLIED if none_can else option_support.PARTIAL,
+            drivers=[option_support.label("bind9")],
+            note=_dnstap_missing_note(lacking),
+            locked=none_can and not stored_on,
+        )
     if out.options_unmanaged_note is None:
         out.unapplied_warnings = [
             f"{option_support.label(driver)} does not apply {warning}"
@@ -5124,6 +5154,8 @@ async def _options_response(
             if driver != "technitium"
             for warning in option_support.stored_warnings(driver, opts)
         ]
+    if lacking and stored_on:
+        out.unapplied_warnings.append(_dnstap_missing_note(lacking) + ".")
     drivers = await _group_driver_names(db, group_id)
     if opts.dnssec_validation == "yes" and not opts.trust_anchors and "bind9" in drivers:
         out.dnssec_warnings.append(
@@ -5564,6 +5596,12 @@ async def _stage_options_update(
             ]
         if refused:
             raise HTTPException(422, option_support.refusal_message(driver, refused))
+    # #5974 — switching dnstap on where no BIND9 server could run it is
+    # refused; with only some of them unable, the options response says which.
+    if (changes.get("dnstap") or {}).get("enabled") and not (opts.dnstap or {}).get("enabled"):
+        lacking, none_can = await _dnstap_capability(db, group_id)
+        if none_can:
+            raise HTTPException(422, _dnstap_missing_note(lacking) + ".")
     resolver_before = alias_resolver(opts.forwarders, opts.forward_transport)
     forwarders_before = list(opts.forwarders or [])
     transport_before = opts.forward_transport

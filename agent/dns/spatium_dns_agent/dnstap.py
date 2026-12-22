@@ -144,6 +144,17 @@ def _fields(buf: bytes) -> dict[int, Any]:
     return out
 
 
+def _uint(message: dict[int, Any], number: int) -> int:
+    """A varint / fixed field, or 0 when it is absent or sent as bytes."""
+    value = message.get(number)
+    return value if isinstance(value, int) else 0
+
+
+def _blob(message: dict[int, Any], number: int) -> bytes:
+    value = message.get(number)
+    return value if isinstance(value, bytes) else b""
+
+
 def _question(wire: bytes) -> tuple[str, str]:
     """``(qname, qtype)`` of a DNS message's first question, or ``("", "")``."""
     if len(wire) < 12 or not wire[4] and not wire[5]:
@@ -156,7 +167,9 @@ def _question(wire: bytes) -> tuple[str, str]:
             pos += 1
             if not size:
                 break
-            if size > 63:  # a pointer cannot appear in the first question
+            # A pointer cannot appear in the first question, and a name is
+            # at most 255 octets.
+            if size > 63 or pos - 12 + size > 254:
                 return "", ""
             label = wire[pos : pos + size]
             if len(label) != size:
@@ -188,20 +201,22 @@ def decode(frame: bytes) -> dict[str, Any] | None:
         if not isinstance(raw, bytes):
             return None
         msg = _fields(raw)
-        kind = msg.get(1, 0)
+        kind = _uint(msg, 1)
         response = bool(kind) and kind % 2 == 0
-        wire = msg.get(14 if response else 10) or msg.get(10) or msg.get(14) or b""
-        sec = msg.get(12 if response else 8) or msg.get(8) or 0
-        nsec = msg.get(13 if response else 9) or 0
+        wire = (
+            _blob(msg, 14 if response else 10) or _blob(msg, 10) or _blob(msg, 14)
+        )
+        sec = _uint(msg, 12 if response else 8) or _uint(msg, 8)
+        nsec = _uint(msg, 13 if response else 9)
         ts = datetime.fromtimestamp(sec + nsec / 1e9, UTC)
         qname, qtype = _question(wire)
         record: dict[str, Any] = {
             "ts": ts.isoformat(timespec="microseconds"),
             "type": _TYPES.get(kind, f"type-{kind}"),
             "client": _address(msg.get(4)),
-            "client_port": msg.get(6),
+            "client_port": _uint(msg, 6) or None,
             "server": _address(msg.get(5)),
-            "protocol": _PROTOCOLS.get(msg.get(3, 0)),
+            "protocol": _PROTOCOLS.get(_uint(msg, 3)),
             "id": int.from_bytes(wire[:2], "big") if len(wire) >= 2 else None,
             "qname": qname,
             "qtype": qtype,
@@ -330,8 +345,14 @@ class _FileTarget:
     def _header(self) -> bytes:
         return _control(_CTRL_START, CONTENT_TYPE) if self.settings.format == "dnstap" else b""
 
+    def _create(self, mode: str) -> Any:
+        # Query data: not readable by other users.
+        return open(  # noqa: SIM115 — held for the target's life
+            self.path, mode, opener=lambda p, flags: os.open(p, flags, 0o640)
+        )
+
     def _open(self) -> None:
-        self._fh = self.path.open("ab")
+        self._fh = self._create("ab")
         self._size = self._fh.tell()
         if self._size == 0:
             self._size = self._fh.write(self._header())
@@ -349,13 +370,16 @@ class _FileTarget:
 
     def _rotate(self) -> None:
         self.close()
+        # A lowered ``file_keep`` leaves files the shift below never reaches.
+        for n in range(self.settings.keep, 10):
+            self.path.with_name(f"{self.path.name}.{n}").unlink(missing_ok=True)
         for n in range(self.settings.keep - 1, 0, -1):
             src = self.path if n == 1 else self.path.with_name(f"{self.path.name}.{n - 1}")
             if src.exists():
                 os.replace(src, self.path.with_name(f"{self.path.name}.{n}"))
         if self.settings.keep == 1:
             self.path.unlink(missing_ok=True)
-        self._fh = self.path.open("wb")
+        self._fh = self._create("wb")
         self._size = self._fh.write(self._header())
 
     def write(self, items: list[bytes]) -> None:
@@ -371,9 +395,9 @@ class _FileTarget:
         fh, self._fh = self._fh, None
         if fh is not None:
             try:
-                if self.settings.format == "dnstap":
-                    fh.write(_control(_CTRL_STOP))
-                fh.close()
+                with fh:  # closed even when the last write fails (disk full)
+                    if self.settings.format == "dnstap":
+                        fh.write(_control(_CTRL_STOP))
             except OSError:
                 pass
 
@@ -641,7 +665,7 @@ class DnstapCollector:
                 target.write(batch)
                 self.counts["written"] += len(batch)
                 failing = False
-            except (OSError, ValueError) as e:
+            except Exception as e:  # noqa: BLE001 — a dead writer drops all
                 self.counts["dropped"] += len(batch)
                 if not failing:
                     log.warning(

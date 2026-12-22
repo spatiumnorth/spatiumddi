@@ -355,3 +355,74 @@ async def test_thousands_of_zones_in_one_report_and_the_prune(
     result = await _sweep_with_session(db_session)
     assert result["dns_zone_removed"] == 5
     assert await db_session.scalar(select(func.count()).select_from(DNSZoneMetricSample)) == 3000
+
+
+@pytest.mark.asyncio
+async def test_an_idle_zone_reads_zero_in_the_newest_bucket(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers = await _user(db_session)
+    group, server = await _group(db_session)
+    await _zone(db_session, group, "a.example.", statistics_enabled=True)
+    agent, sid = _auth(server), server.id
+    await db_session.commit()
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    busy = [{"view": "_default", "zone": "a.example", "queries": 600}]
+    url = "/api/v1/dns/agents/metrics"
+    for body in (_report(now - timedelta(minutes=30), busy), _report(now)):
+        assert (await client.post(url, json=body, headers=agent)).status_code == 200
+
+    r = await client.get(f"/api/v1/metrics/dns/zones?server_id={sid}&window=1h", headers=headers)
+    points = r.json()["zones"][0]["points"]
+    assert [(p["queries"], p["covered_seconds"]) for p in points] == [(600, 60), (0, 60)]
+
+
+@pytest.mark.asyncio
+async def test_dnstap_is_refused_and_reported_where_named_cannot_run_it(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers = await _user(db_session)
+    group, server = await _group(db_session)
+    gid = group.id
+    agent = _auth(server)
+    await db_session.commit()
+    url = f"/api/v1/dns/groups/{gid}/options"
+
+    beat = "/api/v1/dns/agents/heartbeat"
+    r = await client.post(
+        beat, json={}, headers={**agent, "X-Spatium-Agent-Features": "soa-timers,no-dnstap"}
+    )
+    assert r.status_code == 200, r.text
+    r = await client.put(url, json={"dnstap": _DNSTAP}, headers=headers)
+    assert r.status_code == 422, r.text
+    assert "ns1" in r.text
+    support = (await client.get(url, headers=headers)).json()["option_support"]["dnstap"]
+    assert (support["state"], support["locked"]) == ("not_applied", True)
+
+    # A second server that can run it: allowed, and the other is named.
+    db_session.add(
+        DNSServer(
+            group_id=gid, name="ns2", driver="bind9", host="ns2", port=53, agent_id=uuid.uuid4()
+        )
+    )
+    await db_session.commit()
+    r = await client.put(url, json={"dnstap": _DNSTAP}, headers=headers)
+    assert r.status_code == 200, r.text
+    body = (await client.get(url, headers=headers)).json()
+    assert body["option_support"]["dnstap"]["state"] == "partial"
+    assert any("ns1" in w for w in body["unapplied_warnings"])
+
+
+@pytest.mark.asyncio
+async def test_a_collector_host_with_a_line_break_is_422(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers = await _user(db_session)
+    group, _ = await _group(db_session)
+    await db_session.commit()
+    r = await client.put(
+        f"/api/v1/dns/groups/{group.id}/options",
+        json={"dnstap": {"enabled": True, "target": "tcp", "host": "c\n.test", "port": 1}},
+        headers=headers,
+    )
+    assert r.status_code == 422, r.text

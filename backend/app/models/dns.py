@@ -434,6 +434,11 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # base64 runs of domains: it sent ``packed-blocklists`` in
     # ``X-Spatium-Agent-Features`` on its last register or heartbeat. False for
     # an agent of an older release, which is sent one JSON object per entry.
+    # #5974 — the agent says its ``named`` is built without dnstap (the UBI
+    # image), so the group's dnstap setting does nothing on this server.
+    agent_lacks_dnstap: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     agent_renders_packed_blocklists: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
