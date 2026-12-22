@@ -3991,11 +3991,12 @@ async def _sync_dns_record(
     ):
         # An additional zone the address is being taken out of still loses its
         # record; the published host record itself stays wherever it is.
+        # ``dns_record_id`` is None when nothing is published in the address's
+        # own zone, and then every record is an additional zone's (#6205).
         dropped = [
             r
             for r in existing_records
-            if ip.dns_record_id is not None
-            and r.id != ip.dns_record_id
+            if r.id != ip.dns_record_id
             and r.id not in skip_existing
             and r.zone_id not in desired_zone_ids
         ]
@@ -4017,10 +4018,17 @@ async def _sync_dns_record(
             (r for r in existing_records if r not in dropped),
             key=lambda r: r.zone_id != effective_zone_id,
         )
-        ip.fqdn = kept[0].fqdn if kept else old_fqdn
+        # With the last record gone and no PTR, nothing is left on a former name.
+        published = bool(kept) or await _has_own_ptr(db, ip)
+        if kept:
+            ip.fqdn = kept[0].fqdn
+        elif published:
+            ip.fqdn = old_fqdn
         # The zone asked for, so the next sync moves the records into it.
         ip.forward_zone_id = effective_zone_id
-        reason = _cname_hold_reason(ip, zone, forward_rtype, refusal_user, kept=ip.fqdn)
+        reason = _cname_hold_reason(
+            ip, zone, forward_rtype, refusal_user, kept=ip.fqdn if published else None
+        )
         ip._dns_cname_hold = reason  # type: ignore[attr-defined]
         ip._dns_skip_reason = reason  # type: ignore[attr-defined]
         ip._dns_skipped_cname = True  # type: ignore[attr-defined]
@@ -10416,6 +10424,9 @@ class DnsSyncSummaryResponse(BaseModel):
     missing: int
     mismatched: int
     stale: int
+    # #6205 — names held by a CNAME, the preview's ``blocked`` rows. Counted in
+    # ``total`` and ``has_drift``: their records are not what IPAM says.
+    blocked: int
     total: int
     has_drift: bool
     # As on the preview: why no drift does not mean the PTRs are all there.
@@ -10440,12 +10451,14 @@ async def dns_sync_summary(
     missing = len(report.missing)
     mismatched = len(report.mismatched)
     stale = len(report.stale)
-    total = missing + mismatched + stale
+    blocked = len(report.blocked)
+    total = missing + mismatched + stale + blocked
     return DnsSyncSummaryResponse(
         subnet_id=subnet_id,
         missing=missing,
         mismatched=mismatched,
         stale=stale,
+        blocked=blocked,
         total=total,
         has_drift=total > 0,
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
@@ -12146,8 +12159,8 @@ async def update_address(
             ],
             already=[ip.forward_zone_id, *(ip.extra_zone_ids or [])],
         )
-    # "Touched" means CHANGED, not merely present: the Edit dialog sends its
-    # hostname, MAC and zone on every Save, so presence alone re-ran every
+    # "Touched" means CHANGED, not merely present: a client may send the whole
+    # row back (the Edit dialog did), so presence alone re-ran every
     # collision check and an untouched Save of a row that already shared a MAC
     # or hostname (stored with a confirmation) was refused again (#2467).
     hostname_changed = "hostname" in touched and (body.hostname or None) != (ip.hostname or None)
@@ -12379,8 +12392,8 @@ async def update_address(
                 refusal_user=current_user,
             )
         except HTTPException as exc:
-            # The Edit dialog sends its hostname on every Save, so the sync
-            # runs on an edit of an unrelated field too. A name a later rule
+            # A client may send the unchanged hostname along with another
+            # field, so the sync runs on that edit too. A name a later rule
             # refuses (#2918: an underscore label in the zone's own name;
             # #2072: past 253 characters) must not block such an edit (the
             # #1228 / #2467 changed-fields rule): the refusal comes before

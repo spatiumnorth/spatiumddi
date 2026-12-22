@@ -1834,9 +1834,11 @@ the zone). Bulk allocate counts such a name as a name collision.
 What cannot be asked (a bulk zone change, an import, a DHCP pull or cutover, a
 lease, a restore from Trash) keeps the address's records, PTR and aliases on
 the **old name** until the new one can be published, and reports it where it
-has a result to report it in. Delete the CNAME and the next Sync DNS,
-auto-sync or save publishes the new name and removes the old records. An
-address with nothing published yet publishes nothing, neither A / AAAA nor PTR.
+has a result to report it in. Delete the CNAME and the next Sync DNS or
+auto-sync, or a save that changes the hostname, the zone or the additional
+zones, publishes the new name and removes the old records; a save of another
+field does not. An address with nothing published yet publishes nothing,
+neither A / AAAA nor PTR.
 A lease whose client asks for a CNAME's name keeps the name the address is
 already published under.
 
@@ -1858,7 +1860,10 @@ there. A bulk edit that leaves addresses held stays open until you close it.
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
 points it at the current name. It lists an address whose name a CNAME holds
 under **Name held by a CNAME**, with the reason, and offers nothing to create,
-change or remove for it.
+change or remove for it at that name. The address list reads it as out of sync,
+with the reason on hover, and the subnet's out-of-sync line and **Sync All**
+count it. `GET /ipam/subnets/{id}/dns-sync/summary` reports these in `blocked`,
+and includes them in `total` and `has_drift`.
 
 ### ✅ 15.7 IP Alias Refresh + Delete Confirmation
 

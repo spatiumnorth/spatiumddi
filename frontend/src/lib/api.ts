@@ -666,6 +666,8 @@ export interface DnsSyncSummary {
   missing: number;
   mismatched: number;
   stale: number;
+  /** Names held by a CNAME (the preview's ``blocked``), counted in ``total``. */
+  blocked?: number;
   total: number;
   has_drift: boolean;
   /** Why the counts say nothing about some PTRs, as on the preview. */

@@ -6048,7 +6048,13 @@ export function SubnetDetail({
     // Sync DNS is about to delete these records, so the row is not "in sync"
     // (#2101). ``ip_id`` is null for records whose address is gone.
     ...(dnsDrift?.stale.flatMap((s) => (s.ip_id ? [s.ip_id] : [])) ?? []),
+    // A CNAME holds the name, so its record is not published (#6205).
+    ...(dnsDrift?.blocked?.map((b) => b.ip_id) ?? []),
   ]);
+  // Sync DNS applies nothing for these, so the row says why instead.
+  const heldReasons = new Map(
+    dnsDrift?.blocked?.map((b) => [b.ip_id, b.reason]),
+  );
   const subnetHasDnsZone = !!(
     dnsDrift?.forward_zone_id ||
     dnsDrift?.reverse_zone_id ||
@@ -6762,6 +6768,8 @@ export function SubnetDetail({
                     ` · ${dnsDriftSummary.mismatched} mismatched`}
                   {dnsDriftSummary.missing > 0 &&
                     ` · ${dnsDriftSummary.missing} missing`}
+                  {!!dnsDriftSummary.blocked &&
+                    ` · ${dnsDriftSummary.blocked} held by a CNAME`}
                 </span>
               </div>
               <button
@@ -7817,7 +7825,10 @@ export function SubnetDetail({
                                   ) : dnsState === "out-of-sync" ? (
                                     <span
                                       className="inline-flex items-center gap-1 text-xs text-amber-600"
-                                      title={`DNS records are missing or differ${canDnsSync ? " — open Sync DNS to reconcile" : ""}`}
+                                      title={
+                                        heldReasons.get(addr.id) ??
+                                        `DNS records are missing or differ${canDnsSync ? " — open Sync DNS to reconcile" : ""}`
+                                      }
                                     >
                                       <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-500" />
                                       out of sync
@@ -8664,7 +8675,10 @@ export function DnsSyncModal({
                   </p>
                   <ul className="mt-1 space-y-1">
                     {data.blocked!.map((b) => (
-                      <li key={`${b.ip_id}:${b.zone_id}`} className="break-all">
+                      <li
+                        key={`${b.ip_id}:${b.zone_id}`}
+                        className="break-words"
+                      >
                         <span className="font-mono">{b.ip_address}</span>{" "}
                         {b.reason}
                       </li>
@@ -10371,6 +10385,8 @@ export function SyncAllModal({
               <p className="mt-1 text-muted-foreground">
                 {dnsSummary.missing} missing · {dnsSummary.mismatched}{" "}
                 mismatched · {dnsSummary.stale} stale
+                {!!dnsSummary.blocked &&
+                  ` · ${dnsSummary.blocked} held by a CNAME`}
               </p>
               <p className="mt-2 text-muted-foreground">
                 DNS sync needs per-record confirmation — open the detail view to

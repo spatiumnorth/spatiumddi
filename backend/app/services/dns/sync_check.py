@@ -1295,6 +1295,8 @@ async def compute_subnet_dns_drift(
         blocked_primary = False
         # Names an additional zone still serves, which its aliases stay on.
         kept_here: set[str] = set()
+        # The names a CNAME holds: no alias can be pointed at one (#6205).
+        held_names: set[str] = set()
         for name_zone in [ip_zone, *extra_zones]:
             if (
                 name_zone is None
@@ -1309,10 +1311,10 @@ async def compute_subnet_dns_drift(
             ):
                 continue
             primary = ip_zone is not None and name_zone.id == ip_zone.id
+            held_names.add(fqdn_key(f"{ip.hostname.lower()}.{name_zone.name}"))
             held = [r for r in ip_forward_records if primary or r.zone_id == name_zone.id]
-            published = (
-                f"{held[0].name}.{_fwd_zone_name(held[0].zone_id).rstrip('.')}" if held else None
-            )
+            # The record's own name: its zone may be one no address names now.
+            published = held[0].fqdn.rstrip(".") if held else None
             reason = (
                 f"{ip.hostname.lower()}.{name_zone.name.rstrip('.')} holds a CNAME, so no "
                 f"{forward_rtype} record can be published there. "
@@ -1493,7 +1495,7 @@ async def compute_subnet_dns_drift(
                 if alias_zone is None or not ipam_authors_zone(alias_zone):
                     continue
                 target = cname_alias_target(ip.hostname.lower(), alias_zone.name, host_zones)
-                if target != fqdn_key(f"{r.name}.{alias_zone.name}"):
+                if target not in held_names and target != fqdn_key(f"{r.name}.{alias_zone.name}"):
                     stray_aliases.append((ip, r, alias_zone, target))
 
         # ── Reverse PTR ──────────────────────────────────────────────────────
