@@ -35,6 +35,7 @@ import {
   formatApiError,
 } from "@/lib/api";
 import { cascadeList } from "@/lib/delete-cascade";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -978,7 +979,10 @@ function BulkAllocateModal({
 
         {preview && (
           <div className="rounded-md border">
-            <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-1.5 text-xs">
+            <div
+              role="status"
+              className="flex items-center justify-between border-b bg-muted/30 px-3 py-1.5 text-xs"
+            >
               <span className="font-medium">
                 Preview — {preview.length} address(es)
                 {conflictCount > 0 && (
@@ -1235,7 +1239,10 @@ export function MulticastGroupsPage() {
         {/* Sub-tab bar — switches between the groups list (default)
             and the PIM-domain registry. URL param ``?tab=domains``
             keeps the choice deep-linkable. */}
-        <div className="flex gap-1 border-b">
+        <div
+          className="flex gap-1 border-b"
+          {...tabListProps("Multicast sections")}
+        >
           <TabPill
             active={tab === "groups"}
             onClick={() => selectTab("groups")}
@@ -1348,6 +1355,7 @@ function TabPill({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={cn(
         "border-b-2 px-3 py-2 text-sm font-medium transition-colors -mb-px",

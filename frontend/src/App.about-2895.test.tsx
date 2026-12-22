@@ -18,6 +18,9 @@ vi.mock("@/hooks/usePublicSettings", async () => ({
   ...(await vi.importActual<object>("@/hooks/usePublicSettings")),
   useBrandDocumentTitle: () => undefined,
 }));
+vi.mock("@/hooks/useTenantUser", () => ({
+  useTenantUserState: () => ({ tenantUser: false, ready: true }),
+}));
 vi.mock("@/hooks/useFeatureModules", () => ({
   useFeatureModules: () => ({ enabled: () => true }),
 }));

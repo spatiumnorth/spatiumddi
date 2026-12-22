@@ -3587,7 +3587,11 @@ installer excludes both paths from the live-root copy.
 6. New slot boots. Before k3s starts, `k3s.service` clears
    containerd's unfinished content writes (`spatium-k3s-images
    clear-ingests`), so a write an earlier import left behind
-   cannot fail this boot's imports (#1630). k3s imports the new
+   cannot fail this boot's imports (#1630). It also has the
+   temporary containerd leases an earlier k3s run left removed
+   once the new containerd answers (`spatium-k3s-images
+   drop-leases`, #5948), so an import cut off by a restart does
+   not hold its copy for 24 hours. k3s imports the new
    tarballs. `spatiumddi-firstboot.service` waits for k3s's
    `/readyz` to answer `ok`. It then waits until k3s holds
    none of the tarballs open, which is how long each import

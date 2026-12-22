@@ -233,7 +233,11 @@ export function BulkAllocateModal({
 
   // Pull effective DNS so we can populate the zone dropdown with just the
   // zones that actually apply to this subnet (mirrors AddAddressModal).
-  const { data: effectiveDns, isFetching: effectiveFetching } = useQuery({
+  const {
+    data: effectiveDns,
+    isFetching: effectiveFetching,
+    isError: effectiveFailed,
+  } = useQuery({
     queryKey: ["effective-dns-subnet", subnet.id],
     queryFn: () => ipamApi.getEffectiveSubnetDns(subnet.id),
     // Always re-read on open: Edit Subnet can have moved the primary zone
@@ -662,6 +666,11 @@ export function BulkAllocateModal({
                   <p className="mt-1 text-xs text-muted-foreground">
                     A records are published in this subnet&apos;s DNS zone. Your
                     permissions do not list DNS zones, so its name is not shown.
+                  </p>
+                ) : effectiveFailed ? (
+                  // A refused read says nothing about what is pinned (#5977).
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    This subnet&apos;s DNS zone could not be read.
                   </p>
                 ) : (
                   <p className="mt-1 text-xs text-muted-foreground">

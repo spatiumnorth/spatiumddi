@@ -8591,6 +8591,10 @@ export interface DHCPImportScopeConflict {
   existing_reservation_count: number;
   soft_deleted: boolean;
   action: DHCPImportConflictAction;
+  /** What Overwrite does to the addresses of the scope's reservations. */
+  overwrite_removes?: string[];
+  overwrite_keeps?: string[];
+  overwrite_frees?: string[];
 }
 
 export interface DHCPImportPreview {
@@ -8618,6 +8622,8 @@ export interface DHCPImportCommitScope {
   pools_created: number;
   reservations_created: number;
   error: string | null;
+  addresses_kept?: string[];
+  addresses_freed?: string[];
 }
 
 export interface DHCPImportCommitResult {
@@ -10882,7 +10888,15 @@ export const dhcpApi = {
 // queries on ``useFeatureModules().enabled("security.new_device_watch")``.
 
 export type NewDeviceClassification = "new" | "acknowledged" | "known";
-export type NewDeviceSource = "dhcp_lease" | "snmp" | "sweep" | "l2_sniff";
+export type NewDeviceSource =
+  | "dhcp_lease"
+  | "snmp"
+  | "sweep"
+  | "l2_sniff"
+  | "ipam"
+  | "dhcp_static"
+  | "unifi"
+  | "proxmox";
 
 export interface NewDeviceSummary {
   new_count: number;
