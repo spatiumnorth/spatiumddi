@@ -20,6 +20,8 @@ import type { DNSServer, DNSServerGroup, DNSZone } from "@/lib/api";
 
 const calls = new Map<string, number>();
 let status = 403;
+/** Once true the read is answered, as after the permission is granted. */
+let granted = false;
 
 /** The timed reads, and how many times one opening asks each. */
 const READS: Record<string, number> = {
@@ -58,6 +60,16 @@ vi.mock("@/lib/api", async () => {
                   return Promise.resolve({ is_superadmin: false, grants: [] });
                 if (k === "versionApi.get")
                   return Promise.resolve({ appliance_mode: false });
+                if (granted && k === "dnsApi.getServerZoneState")
+                  return Promise.resolve({
+                    summary: {
+                      total: 0,
+                      in_sync: 0,
+                      drift: 0,
+                      not_reported: 0,
+                    },
+                    zones: [],
+                  });
                 return k in READS
                   ? Promise.reject({ response: { status, data: {} } })
                   : pending();
@@ -186,6 +198,7 @@ const CASES: {
 
 beforeEach(() => {
   calls.clear();
+  granted = false;
   localStorage.clear();
   sessionStorage.clear();
   vi.useFakeTimers();
@@ -228,5 +241,21 @@ describe("timed reads and a refusal (#6125)", () => {
     status = 500;
     await held(ui, open);
     expect(calls.get(read)).toBeGreaterThan(READS[read]!);
+  });
+
+  it("asks and polls again once reopened with the permission", async () => {
+    status = 403;
+    const read = "dnsApi.getServerZoneState";
+    await held(server, tab(/^Zones/));
+    expect(calls.get(read)).toBe(1);
+
+    granted = true;
+    await act(async () => tab(/^Sync/)());
+    await act(async () => tab(/^Zones/)());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(65_000);
+    });
+    // The reopen, then two ticks of the 30 s timer.
+    expect(calls.get(read)).toBe(4);
   });
 });
