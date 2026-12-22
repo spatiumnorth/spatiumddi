@@ -279,6 +279,25 @@ on the state it finds:
 
 A scope in the Trash cannot be overwritten (#5815).
 
+### Whether imported scopes are enabled (#6197)
+
+A Windows DHCP server is read live and is still serving its scopes, so a
+Windows import creates them **disabled**: nothing reaches Kea until a scope
+is enabled, and two servers never answer one subnet by accident. Enable each
+scope once Windows has stopped answering it, or let the
+[guided cutover](#windows--spatiumddi-cutover-756) do both: it expects the
+imported scope to be disabled.
+
+To enable them on commit instead, tick **Enable the imported scopes on
+commit**, or send `enable_scopes: true` to
+`POST /dhcp/import/windows/commit`; do that only if no client can reach both
+servers. A scope that is disabled on Windows stays disabled either way. A Kea
+or ISC file import keeps each scope's state from the file, as before;
+unticking the box (`enable_scopes: false`) imports them disabled.
+
+**Overwrite** never disables a scope that is already enabled here unless the
+scopes are being enabled from the source, whose state they then take.
+
 ### Not imported
 
 - **Live leases** — transient, unrelated to config, and would race with

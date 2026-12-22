@@ -123,22 +123,22 @@ async def _import_from_windows(
         headers=headers,
     )
     assert preview.status_code == 200, preview.text
+    commit_body = {
+        "target_group_id": str(group.id),
+        "ipam_space_id": str(space.id),
+        "ipam_block_id": str(block.id),
+        "plan": preview.json(),
+        **commit_extra,
+    }
     commit = await client.post(
-        "/api/v1/dhcp/import/windows/commit",
-        json={
-            "target_group_id": str(group.id),
-            "ipam_space_id": str(space.id),
-            "ipam_block_id": str(block.id),
-            "plan": preview.json(),
-            **commit_extra,
-        },
-        headers=headers,
+        "/api/v1/dhcp/import/windows/commit", json=commit_body, headers=headers
     )
     assert commit.status_code == 200, commit.text
     assert commit.json()["total_scopes_failed"] == 0, commit.text
     return {
         "headers": headers,
         "preview": preview.json(),
+        "commit_body": commit_body,
         "commit": commit.json(),
         "group_id": group.id,
         "kea": kea,

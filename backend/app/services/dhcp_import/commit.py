@@ -93,6 +93,8 @@ class CommitScopeResult:
     # those it freed with their E911 binding deactivated (#3964).
     addresses_kept: list[str] = field(default_factory=list)
     addresses_freed: list[str] = field(default_factory=list)
+    # #6197 — whether the written scope is enabled; None when none was written.
+    is_active: bool | None = None
 
 
 @dataclass
@@ -530,11 +532,12 @@ def _scope_kwargs(
     subnet_id: uuid.UUID,
     source: ImportSource,
     now: datetime,
+    is_active: bool,
 ) -> dict[str, Any]:
     return dict(
         group_id=group_id,
         subnet_id=subnet_id,
-        is_active=parsed.is_active,
+        is_active=is_active,
         name=parsed.name or "",
         description=parsed.description or "",
         address_family=parsed.address_family,
@@ -562,6 +565,7 @@ async def _commit_one_scope(
     current_user: User,
     now: datetime,
     touched_subnets: set[uuid.UUID],
+    enable: bool,
 ) -> CommitScopeResult:
     """Apply one parsed scope: resolve its IPAM subnet, honour the
     operator's skip/overwrite choice on an existing scope, then create
@@ -592,6 +596,10 @@ async def _commit_one_scope(
     existing = await _existing_scope(db, target_group_id, subnet.id, include_deleted=True)
     overwrote = False
     plan = []
+    # #6197 — asked to enable, a scope takes the source's state. Otherwise a
+    # new one is created disabled, and an overwritten one keeps the state it
+    # has here: a re-import never takes a serving scope out of service.
+    is_active = parsed.is_active if enable else False
     if existing is not None:
         if action == "skip":
             return CommitScopeResult(
@@ -633,13 +641,20 @@ async def _commit_one_scope(
             keep_bound=True,
             user=current_user,
         )
+        if not enable:
+            is_active = existing.is_active
         await db.delete(existing)
         await db.flush()
         overwrote = True
 
     scope = DHCPScope(
         **_scope_kwargs(
-            parsed, group_id=target_group_id, subnet_id=subnet.id, source=source, now=now
+            parsed,
+            group_id=target_group_id,
+            subnet_id=subnet.id,
+            source=source,
+            now=now,
+            is_active=is_active,
         )
     )
     db.add(scope)
@@ -705,6 +720,7 @@ async def _commit_one_scope(
                 "pools_created": pools_created,
                 "reservations_created": res_created,
                 "overwrote_existing": overwrote,
+                "is_active": is_active,
                 "addresses_kept": addresses_kept,
                 "addresses_freed": addresses_freed,
             },
@@ -719,6 +735,7 @@ async def _commit_one_scope(
         scope_id=str(scope.id),
         subnet_id=str(subnet.id),
         subnet_created=subnet_created,
+        is_active=is_active,
         pools_created=pools_created,
         reservations_created=res_created,
         addresses_kept=addresses_kept,
@@ -810,12 +827,18 @@ async def commit_import(
     ipam_block_id: uuid.UUID | None,
     conflict_actions: dict[str, ConflictAction],
     current_user: User,
+    enable_scopes: bool | None = None,
 ) -> CommitResult:
     """Apply ``preview`` to the DB inside per-scope savepoints.
 
     ``conflict_actions`` is keyed by the scope's canonical CIDR.
     Scopes the operator left untouched default to ``skip`` on conflict
-    (don't trample an existing scope) and plain-create otherwise."""
+    (don't trample an existing scope) and plain-create otherwise.
+
+    ``enable_scopes`` (#6197): whether imported scopes are enabled as the
+    source has them. None picks by source: a Windows DHCP server is read
+    live and is still serving, so its scopes are created disabled; a Kea or
+    ISC file keeps each scope's own state."""
     grp = (
         await db.execute(select(DHCPServerGroup).where(DHCPServerGroup.id == target_group_id))
     ).scalar_one_or_none()
@@ -894,6 +917,8 @@ async def commit_import(
     # after every scope, not per scope (#3354). A scope whose savepoint rolled
     # back may leave its subnet here: recounting an unchanged subnet is a no-op.
     touched_subnets: set[uuid.UUID] = set()
+    enable = preview.source != "windows_dhcp" if enable_scopes is None else enable_scopes
+    held_back = 0
     for parsed in preview.scopes:
         try:
             cidr = _canonical_cidr(parsed.subnet_cidr)
@@ -920,6 +945,7 @@ async def commit_import(
                     current_user=current_user,
                     now=now,
                     touched_subnets=touched_subnets,
+                    enable=enable,
                 )
         except Exception as exc:  # noqa: BLE001 — operator-facing error capture
             result = CommitScopeResult(
@@ -928,6 +954,14 @@ async def commit_import(
                 error=_scope_error(exc),
             )
         results.append(result)
+        if result.is_active is False and parsed.is_active:
+            held_back += 1
+    if held_back:
+        warnings.append(
+            f"{held_back} scope(s) were imported disabled, so SpatiumDDI does not serve "
+            "them yet. Enable each one once the source server has stopped answering for "
+            "it, or move it with the guided Windows cutover, which does both."
+        )
     await recount_subnets_and_blocks(db, touched_subnets)
     # Every scope above has already committed, so this commits only the recount.
     # It must not ride on _commit_client_classes' commit: that one runs only
