@@ -7,16 +7,19 @@ no ``delete`` row of their own: only the subnet's row was written.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import Awaitable
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy import select
+from httpx import AsyncClient, Response
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.audit_chain import verify_chain
+from tests.conftest import _TestSessionLocal
 from tests.test_dhcp_static_readdress_live_lease import _superadmin_token
 
 pytestmark = pytest.mark.asyncio
@@ -190,3 +193,66 @@ async def test_the_audit_chain_still_verifies(
         "10.156.1.255",
     ]
     assert (await verify_chain(db_session)).ok
+
+
+async def _while_another_removes(
+    subnet_id: str, addresses: list[str], request: Awaitable[Response]
+) -> Response:
+    """Run ``request`` against a concurrent transaction that has deleted
+    ``addresses`` and commits only once the request is waiting on them."""
+    async with _TestSessionLocal() as other, _TestSessionLocal() as watch:
+        await other.execute(
+            delete(IPAddress).where(
+                IPAddress.subnet_id == uuid.UUID(subnet_id), IPAddress.address.in_(addresses)
+            )
+        )
+        task = asyncio.ensure_future(request)
+        waiting = text(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        )
+        for _ in range(200):
+            if task.done() or await watch.scalar(waiting):
+                break
+            await watch.rollback()
+            await asyncio.sleep(0.05)
+        await other.commit()
+        return await task
+
+
+@pytest.mark.parametrize(
+    ("net", "body", "gone"),
+    [
+        ("10.157", {"gateway": "10.157.1.6"}, ["10.157.1.1"]),
+        ("10.158", {"manage_auto_addresses": True}, ["10.158.1.0", "10.158.1.255"]),
+    ],
+)
+async def test_a_row_a_concurrent_request_removed_is_not_reported_twice(
+    client: AsyncClient, db_session: AsyncSession, net: str, body: dict, gone: list[str]
+) -> None:
+    h, space, block = await _space(db_session, f"{net}.0.0/16")
+    sid = await _subnet(client, h, space, block, f"{net}.1.0/24")
+    r = await _while_another_removes(
+        sid, gone, client.put(f"/api/v1/ipam/subnets/{sid}", headers=h, json=body)
+    )
+    assert r.status_code == 200, r.text
+    assert await _deletes(db_session) == {}
+
+
+async def test_an_import_does_not_report_a_row_removed_meanwhile(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h, space, block = await _space(db_session, "10.159.0.0/16")
+    sid = await _subnet(client, h, space, block, "10.159.1.0/24")
+    r = await _while_another_removes(
+        sid,
+        ["10.159.1.1"],
+        client.post(
+            "/api/v1/ipam/import/commit",
+            headers=h,
+            files={"file": ("s.csv", b"network,gateway\n10.159.1.0/24,10.159.1.9\n", "text/csv")},
+            data={"space_id": space, "strategy": "overwrite"},
+        ),
+    )
+    assert r.status_code == 200, r.text
+    assert await _deletes(db_session) == {}

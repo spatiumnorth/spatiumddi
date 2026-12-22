@@ -151,6 +151,7 @@ from app.services.ipam.subnet_placeholders import (
     gateway_target_problem,
     has_boundary_rows,
     holds_placeholder_rows,
+    lock_if_still_there,
 )
 from app.services.ipam.utilization import (
     block_allocated,
@@ -8806,12 +8807,9 @@ async def update_subnet(
     # with the subnet's below, after the last zone write (#3503).
     removed_address_audits: list[AuditLog] = []
     if manages_gateway_row:
-        if old_gateway_row is not None:
-            # The row before the zones the sync locks (``lock_order``, #3723):
-            # a permanent zone delete takes them in that order (#3691).
-            await db.execute(
-                select(IPAddress.id).where(IPAddress.id == old_gateway_row.id).with_for_update()
-            )
+        # The row before the zones the sync locks (``lock_order``, #3723):
+        # deleting it last took them the other way round from a zone delete.
+        if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
             await _sync_dns_record(db, old_gateway_row, subnet, action="delete")
             removed_address_audits.append(address_delete_audit(current_user, old_gateway_row))
             await db.delete(old_gateway_row)
@@ -8843,11 +8841,15 @@ async def update_subnet(
         is_v6 = isinstance(net, ipaddress.IPv6Network)
         if net.prefixlen < (127 if is_v6 else 31):
             auto_statuses = {"network", "broadcast"}
+            # Locked, so of two concurrent removals only one sees each row.
             existing_result = await db.execute(
-                select(IPAddress).where(
+                select(IPAddress)
+                .where(
                     IPAddress.subnet_id == subnet.id,
                     IPAddress.status.in_(auto_statuses),
                 )
+                .order_by(IPAddress.id)
+                .with_for_update()
             )
             existing_auto = existing_result.scalars().all()
 

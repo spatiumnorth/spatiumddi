@@ -87,6 +87,14 @@ def address_delete_audit(user: Any, row: IPAddress) -> AuditLog:
     )
 
 
+async def lock_if_still_there(db: AsyncSession, row: IPAddress) -> bool:
+    """Lock ``row`` before removing it, or ``False`` when a concurrent request
+    already has: the second of two gateway moves read the row before the first
+    committed, and would report a delete it did not make (#6149)."""
+    stmt = select(IPAddress.id).where(IPAddress.id == row.id).with_for_update()
+    return await db.scalar(stmt) is not None
+
+
 async def registry_referenced_ip_ids(
     db: AsyncSession, ids: Collection[uuid.UUID]
 ) -> set[uuid.UUID]:

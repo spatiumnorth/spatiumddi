@@ -63,6 +63,7 @@ from app.services.ipam.subnet_placeholders import (
     gateway_target_problem,
     has_boundary_rows,
     holds_placeholder_rows,
+    lock_if_still_there,
     subnet_kind_for,
 )
 from app.services.ipam_io.parser import ParsedPayload
@@ -733,7 +734,7 @@ async def commit_import(
                 if vxlan_id is not None:
                     existing.vxlan_id = vxlan_id
                 gateway_delete: AuditLog | None = None  # #6149
-                if old_gateway_row is not None:
+                if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
                     await _sync_dns_record(db, old_gateway_row, existing, action="delete")
                     gateway_delete = address_delete_audit(current_user, old_gateway_row)
                     await db.delete(old_gateway_row)
