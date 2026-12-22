@@ -16,6 +16,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const updateAssignments = vi.fn();
+const edit = vi.fn();
 const list = vi.fn();
 const get = vi.fn();
 
@@ -32,6 +33,7 @@ vi.mock("@/lib/api", async () => {
       list: (...a: unknown[]) => list(...a),
       get: (...a: unknown[]) => get(...a),
       updateAssignments: (...a: unknown[]) => updateAssignments(...a),
+      edit: (...a: unknown[]) => edit(...a),
     },
     dnsApi: {
       ...actual.dnsApi,
@@ -159,7 +161,7 @@ describe("blocklist assignment deltas (#3737)", () => {
   });
 
   it("Edit's scope section sends only the view ticks that changed", async () => {
-    updateAssignments.mockResolvedValue({});
+    edit.mockResolvedValue({});
     const views = [
       { id: "v1", name: "inside", group_id: "g1", match_clients: [] },
       { id: "v2", name: "outside", group_id: "g1", match_clients: [] },
@@ -181,10 +183,17 @@ describe("blocklist assignment deltas (#3737)", () => {
     );
     await userEvent.click(screen.getByRole("checkbox", { name: /outside/ }));
     await userEvent.click(screen.getByRole("button", { name: /^Save/ }));
-    await waitFor(() => expect(updateAssignments).toHaveBeenCalled());
-    expect(updateAssignments).toHaveBeenCalledWith("l1", {
-      add_view_ids: ["v2"],
-      remove_view_ids: ["v1"],
-    });
+    await waitFor(() => expect(edit).toHaveBeenCalled());
+    // One request carries the list and its scope (#5430): a refused scope
+    // must store none of the list's own edits.
+    expect(edit).toHaveBeenCalledWith(
+      "l1",
+      {},
+      {
+        add_view_ids: ["v2"],
+        remove_view_ids: ["v1"],
+      },
+    );
+    expect(updateAssignments).not.toHaveBeenCalled();
   });
 });

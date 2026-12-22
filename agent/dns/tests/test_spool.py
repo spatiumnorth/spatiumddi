@@ -572,7 +572,7 @@ def test_heartbeat_carries_spool_status(agent_cfg: AgentConfig, monkeypatch) -> 
     manager.get("query_log").append({"lines": ["x"]})
     hb = HeartbeatClient(agent_cfg, ["tok"], spool_manager=manager)
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _CapturingClient(sent))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _CapturingClient(sent))
     hb.send_once()
     spool = sent[0]["spool"]
     assert spool["enabled"] is True
@@ -589,7 +589,7 @@ def test_heartbeat_survives_a_failing_spool_status(agent_cfg: AgentConfig, monke
 
     hb = HeartbeatClient(agent_cfg, ["tok"], spool_manager=_Broken())  # type: ignore[arg-type]
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _CapturingClient(sent))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _CapturingClient(sent))
     hb.send_once()
     assert len(sent) == 1
     assert "spool" not in sent[0]
@@ -598,7 +598,7 @@ def test_heartbeat_survives_a_failing_spool_status(agent_cfg: AgentConfig, monke
 def test_heartbeat_without_manager_omits_spool(agent_cfg: AgentConfig, monkeypatch) -> None:
     hb = HeartbeatClient(agent_cfg, ["tok"])
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _CapturingClient(sent))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _CapturingClient(sent))
     hb.send_once()
     assert "spool" not in sent[0]
 
@@ -622,7 +622,7 @@ def test_heartbeat_drops_spool_field_when_an_old_control_plane_422s_it(
             return httpx.Response(200, json={}, request=req)
 
     hb = HeartbeatClient(agent_cfg, ["tok"], spool_manager=build_spool_manager(agent_cfg))
-    monkeypatch.setattr(hb, "_client", lambda: _OldCP(sent))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _OldCP(sent))
     hb.send_once()
     assert ["spool" in b for b in sent] == [True, False]
     hb.send_once()

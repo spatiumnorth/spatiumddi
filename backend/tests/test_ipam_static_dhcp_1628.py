@@ -791,3 +791,108 @@ async def _make_linked_row(
     assert sync.action == "create", sync
     await db_session.commit()
     return "10.80.0.78"
+
+
+async def _trash_scope_and_statics(db: AsyncSession, scope_id: uuid.UUID) -> None:
+    """What a scope's soft delete leaves: scope + reservation stamped, the
+    address kept live (an alias keeps it, #4870)."""
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC)
+    scope = (
+        await db.execute(
+            select(DHCPScope)
+            .where(DHCPScope.id == scope_id)
+            .execution_options(include_deleted=True)
+        )
+    ).scalar_one()
+    scope.deleted_at = now
+    for st in (
+        (await db.execute(select(DHCPStaticAssignment).execution_options(include_deleted=True)))
+        .scalars()
+        .all()
+    ):
+        st.deleted_at = now
+    await db.commit()
+
+
+async def _trashed_statics(db: AsyncSession) -> list[DHCPStaticAssignment]:
+    db.expire_all()
+    res = await db.execute(select(DHCPStaticAssignment).execution_options(include_deleted=True))
+    return list(res.scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_edit_reaches_reservation_in_trash_5651(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, headers = await _admin(db_session)
+    subnet = await _subnet(db_session)
+    scope = await _scope(db_session, subnet)
+    scope_id = scope.id
+    await db_session.commit()
+    created = await client.post(
+        f"/api/v1/ipam/subnets/{subnet.id}/addresses",
+        headers=headers,
+        json={
+            "address": "10.80.0.60",
+            "hostname": "host-1",
+            "status": "static_dhcp",
+            "mac_address": MAC,
+        },
+    )
+    assert created.status_code == 201, created.text
+    row_id = created.json()["id"]
+    await _trash_scope_and_statics(db_session, scope_id)
+
+    new_mac = "aa:bb:cc:dd:ee:09"
+    resp = await client.put(
+        f"/api/v1/ipam/addresses/{row_id}",
+        headers=headers,
+        json={"mac_address": new_mac, "hostname": "host-2"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["dhcp_static_warning"] is None
+    statics = await _trashed_statics(db_session)
+    assert len(statics) == 1
+    assert statics[0].deleted_at is not None
+    assert str(statics[0].mac_address) == new_mac
+    assert statics[0].hostname == "host-2"
+    row = await db_session.get(IPAddress, uuid.UUID(row_id))
+    assert row is not None
+    assert str(row.mac_address) == new_mac
+    assert row.static_assignment_id == str(statics[0].id)
+
+
+@pytest.mark.asyncio
+async def test_status_change_removes_reservation_in_trash_5651(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, headers = await _admin(db_session)
+    subnet = await _subnet(db_session)
+    scope = await _scope(db_session, subnet)
+    scope_id = scope.id
+    await db_session.commit()
+    created = await client.post(
+        f"/api/v1/ipam/subnets/{subnet.id}/addresses",
+        headers=headers,
+        json={
+            "address": "10.80.0.61",
+            "hostname": "host-1",
+            "status": "static_dhcp",
+            "mac_address": MAC,
+        },
+    )
+    assert created.status_code == 201, created.text
+    row_id = created.json()["id"]
+    await _trash_scope_and_statics(db_session, scope_id)
+
+    resp = await client.put(
+        f"/api/v1/ipam/addresses/{row_id}", headers=headers, json={"status": "allocated"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["dhcp_static_warning"] is None
+    assert await _trashed_statics(db_session) == []
+    row = await db_session.get(IPAddress, uuid.UUID(row_id))
+    assert row is not None
+    assert row.static_assignment_id is None

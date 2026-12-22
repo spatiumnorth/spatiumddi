@@ -203,7 +203,11 @@ describe("a cleared hostname leaves no name in the dialogs (#3210)", () => {
 
   it("the purge confirmation names only the IP too", () => {
     const src = readFileSync(join(__dirname, "IPAMPage.tsx"), "utf8");
-    expect(src).toMatch(/return a\.hostname \? a\.fqdn \|\| a\.hostname : "";/);
+    // #5675: the name is shown in the hostname's typed case; still none
+    // without a hostname.
+    expect(src).toMatch(
+      /return a\.hostname \? displayHost\(a\.hostname, a\.fqdn\) : "";/,
+    );
   });
 });
 

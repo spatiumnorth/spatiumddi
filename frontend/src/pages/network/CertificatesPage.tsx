@@ -24,6 +24,7 @@ import { useFeatureModules } from "@/hooks/useFeatureModules";
 import {
   TLS_CERT_STATES,
   fmtDateTime,
+  nextRunLabel,
   tlsStateCls,
 } from "@/lib/tls-cert-state";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
@@ -539,7 +540,7 @@ function CertDetailModal({
             {fmtDateTime(t.last_checked_at)}
           </DetailRow>
           <DetailRow label="Next check">
-            {fmtDateTime(t.next_check_at)}
+            {nextRunLabel(t.enabled, fmtDateTime, t.next_check_at)}
           </DetailRow>
           {t.last_error && (
             <DetailRow label="Last error">
@@ -1062,7 +1063,7 @@ export function CertificatesPage() {
                   >
                     <button
                       type="button"
-                      title="Probe now"
+                      title="Connects to this target over TLS now and reads its certificate, instead of waiting for the next scheduled check."
                       aria-label="Probe now"
                       disabled={probeNow.isPending}
                       onClick={() => probeNow.mutate(t.id)}

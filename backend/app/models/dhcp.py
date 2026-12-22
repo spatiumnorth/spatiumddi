@@ -320,6 +320,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # older than 2.7, so upgrading an HA pair one node at a time breaks HA
     # mid-run. NULL = not reported yet (treat as UNKNOWN, never as "old").
     kea_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # #3790 — the Kea subnet ids the agent has applied, as last reported on the
+    # heartbeat. A member of an HA pair only ever carries subnets its partner
+    # also has, so each member's bundle names the other's set
+    # (``ConfigBundle.incremental``). NULL = never reported (older agent, or no
+    # apply yet): UNKNOWN, never "no subnets".
+    applied_subnet_ids: Mapped[list[int] | None] = mapped_column(JSONB, nullable=True)
 
     # ── #882 last config-apply verdict ────────────────────────────────────
     #
@@ -368,6 +374,13 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     daemon_status_since: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # #5704 — whether the agent's DISCOVER watch (the ``dhcp_discover_flood``
+    # alert's only data source) is actually counting, as last reported on the
+    # heartbeat: ``running`` | ``off`` (not asked for) | ``failed`` (asked for,
+    # but the sniffer could not start -- no CAP_NET_RAW, or no scapy). NULL =
+    # never reported (an older agent, or an agentless driver, which cannot
+    # watch): UNKNOWN, never "off".
+    discover_watch_state: Mapped[str | None] = mapped_column(String(20), nullable=True)
     agent_approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     agent_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
 

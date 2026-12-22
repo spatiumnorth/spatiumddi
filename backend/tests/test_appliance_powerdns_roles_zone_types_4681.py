@@ -125,3 +125,89 @@ async def test_copilot_assign_refuses_powerdns_for_group_zone(db_session: AsyncS
         db_session, u, AssignApplianceRoleArgs(appliance_id=str(a.id), roles=["dns-bind9"])
     )
     assert ok.ok, ok.detail
+
+
+@pytest.mark.asyncio
+async def test_roles_save_to_powerdns_refused_for_group_views(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5799 — a group with a view is refused too."""
+    from app.models.dns import DNSView
+
+    _u, h = await _superadmin(db_session)
+    a, g = await _setup(db_session, None)
+    db_session.add(DNSView(group_id=g.id, name="internal", match_clients=["10.0.0.0/8"]))
+    await db_session.commit()
+    r = await client.put(
+        f"/api/v1/appliance/appliances/{a.id}/roles",
+        json={"roles": ["dns-powerdns"]},
+        headers=h,
+    )
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    assert "Views are not supported on a powerdns server" in detail and "internal" in detail
+
+
+@pytest.mark.asyncio
+async def test_refused_roles_save_leaves_appliance_unchanged_5799(
+    db_session: AsyncSession,
+) -> None:
+    """The handler assigns the roles before it refuses. Prove the 422 leaves
+    nothing behind with production's session lifecycle: every request gets its
+    own session, closed (rolled back) without a commit, and the row is then
+    read from a different session."""
+    from httpx import ASGITransport
+
+    from app.db import get_db
+    from app.main import app
+    from app.models.dns import DNSView
+    from tests.conftest import _TestSessionLocal
+
+    _u, h = await _superadmin(db_session)
+    a, g = await _setup(db_session, None)
+    db_session.add(DNSView(group_id=g.id, name="internal", match_clients=["10.0.0.0/8"]))
+    await db_session.commit()
+
+    async def per_request_session():
+        async with _TestSessionLocal() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = per_request_session
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            r = await c.put(
+                f"/api/v1/appliance/appliances/{a.id}/roles",
+                json={"roles": ["dns-powerdns"]},
+                headers=h,
+            )
+    finally:
+        app.dependency_overrides.clear()
+    assert r.status_code == 422, r.text
+    async with _TestSessionLocal() as fresh:
+        row = await fresh.get(Appliance, a.id)
+        assert row is not None
+        assert row.assigned_roles == ["dns-bind9"]
+        assert row.assigned_dns_group_id == g.id
+
+
+@pytest.mark.asyncio
+async def test_copilot_assign_refuses_powerdns_for_group_views_5799(
+    db_session: AsyncSession,
+) -> None:
+    from app.models.dns import DNSView
+    from app.services.ai.operations import (
+        AssignApplianceRoleArgs,
+        _apply_assign_appliance_role,
+        _preview_assign_appliance_role,
+    )
+
+    u, _h = await _superadmin(db_session)
+    a, g = await _setup(db_session, None)
+    db_session.add(DNSView(group_id=g.id, name="internal", match_clients=["10.0.0.0/8"]))
+    await db_session.commit()
+    args = AssignApplianceRoleArgs(appliance_id=str(a.id), roles=["dns-powerdns"])
+    preview = await _preview_assign_appliance_role(db_session, u, args)
+    assert not preview.ok
+    assert "Views are not supported on a powerdns server" in (preview.detail or "")
+    with pytest.raises(ValueError, match="Views are not supported"):
+        await _apply_assign_appliance_role(db_session, u, args)

@@ -1,0 +1,3 @@
+### Added
+
+- Two-person approval now covers the bulk address delete. With `governance.approvals` on, a `bulk_delete` policy on `ip_address` (optionally with a minimum row count, compared with the number of addresses selected) makes `POST /ipam/addresses/bulk-delete` return `202` with a pending change request and delete nothing; approving it deletes the list as the approver, and a list that changed since the request was filed is refused. The bulk-delete dialog says the request was submitted and links to it. A new `change_request_pending` alert rule (seeded enabled, silent while the module is off) opens one event per request waiting for an approver and resolves it when the request is decided, through the rule's existing syslog, webhook and SMTP channels. (#717)

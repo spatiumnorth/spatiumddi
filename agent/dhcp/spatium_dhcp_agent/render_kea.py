@@ -1396,8 +1396,13 @@ def render(
     lease_file_v6: str | None = None,
     v6_unicast: list[tuple[str, str]] | None = None,
     ha_tls_dir: str = DEFAULT_HA_TLS_DIR,
+    extra_hooks: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Render a ConfigBundle into a Kea config document.
+
+    ``extra_hooks`` are additional ``hooks-libraries`` entries for the DHCPv4
+    daemon (the subnet_cmds / host_cmds hooks, #3790). The caller passes only
+    libraries the image carries: Kea refuses a config naming a missing one.
 
     Always returns BOTH a ``{"Dhcp4": {...}}`` and a ``{"Dhcp6": {...}}``
     block — the agent container runs kea-dhcp4 AND kea-dhcp6 always-on
@@ -1493,10 +1498,23 @@ def render(
     if _global_max_age is not None:
         dhcp4["cache-max-age"] = int(_global_max_age)
 
+    # #54 — the group has a class that tests option 82 (relay4). The relay is
+    # not in the path of a unicast renewal, so the renewal carries no option
+    # 82 and no longer matches the class; Kea then NAKs any lease from a pool
+    # restricted to it. ``stash-agent-options`` replays the relay information
+    # kept on the lease, and that is only kept with ``store-extended-info``.
+    # Measured on kea-dhcp4 3.0.3: both are needed, either one alone still
+    # NAKs. Dhcp4 only; both keys default to false, so nothing is emitted for
+    # a group without such a class (or from a control plane that predates it).
+    if server.get("relay_info_retention"):
+        dhcp4["stash-agent-options"] = True
+        dhcp4["store-extended-info"] = True
+
     # HA hook — only present when the control plane pins this server to
     # a DHCPFailoverChannel. Kea rejects a config that references
     # ``libdhcp_ha.so`` without matching ``libdhcp_lease_cmds.so``, so
     # the lease_cmds hook above is load-bearing here too.
+    dhcp4["hooks-libraries"].extend(extra_hooks or [])
     failover = bundle.get("failover")
     if isinstance(failover, dict) and failover.get("peers"):
         dhcp4["hooks-libraries"].append(_ha_hook(failover, ha_tls_dir))

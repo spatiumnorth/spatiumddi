@@ -252,7 +252,11 @@ async def _covering_reverse_zones(
     silently. The covering zone owns those names: none is made, and the PTR
     pick already writes into it when it is a primary. The most specific
     covering zone wins. A zone IPAM made for ANOTHER subnet is not an owner
-    (it is that subnet's, shared by the rules of #844 / #1066)."""
+    (it is that subnet's, shared by the rules of #844 / #1066), unless that
+    subnet is a live, non-overlapping sibling in this subnet's own IP space
+    (#5670): a Split hands the parent's wide zone to its first child, and the
+    other children's PTRs are still in it, so a zone made inside it would
+    empty their reverse lookups."""
     wanted: dict[str, list[str]] = {}
     for name in names:
         labels = name.rstrip(".").split(".")
@@ -271,11 +275,29 @@ async def _covering_reverse_zones(
         .scalars()
         .all()
     )
+    other_ids = {
+        z.linked_subnet_id
+        for z in rows
+        if z.is_auto_generated and z.linked_subnet_id not in (None, subnet.id)
+    }
+    siblings: set[uuid.UUID] = set()
+    if other_ids:
+        mine = ipaddress.ip_network(str(subnet.network), strict=False)
+        for other in (await db.execute(select(Subnet).where(Subnet.id.in_(other_ids)))).scalars():
+            net = ipaddress.ip_network(str(other.network), strict=False)
+            if other.space_id == subnet.space_id and not (
+                net.version == mine.version and net.overlaps(mine)
+            ):
+                siblings.add(other.id)
     usable = [
         z
         for z in rows
         if _serves_view(z, view_id)
-        and not (z.is_auto_generated and z.linked_subnet_id not in (None, subnet.id))
+        and not (
+            z.is_auto_generated
+            and z.linked_subnet_id not in (None, subnet.id)
+            and z.linked_subnet_id not in siblings
+        )
     ]
     out: dict[str, DNSZone] = {}
     for name, candidates in wanted.items():
@@ -793,8 +815,9 @@ async def surviving_sharer(
     *,
     exclude_ids: frozenset[uuid.UUID] = frozenset(),
 ) -> uuid.UUID | None:
-    """The id of another live subnet whose addresses fall inside the network
-    ``zone`` covers — a /25 beside the one being deleted in an aggregated /24
+    """The id of another live subnet whose network overlaps the one ``zone``
+    covers (inside it, or wider than it: a /23 under a /24 zone, #5669) — a
+    /25 beside the one being deleted in an aggregated /24
     zone and that the zone can be handed to (:func:`_would_resolve_to_zone`:
     same DNS group and view, never an overlapping subnet of another IP space)
     — or ``None``. Such a zone must outlive the subnet: it is re-linked
@@ -812,7 +835,7 @@ async def surviving_sharer(
             text(
                 "SELECT id FROM subnet WHERE id != CAST(:sid AS uuid) "
                 "AND id != ALL(CAST(:excl AS uuid[])) "
-                "AND deleted_at IS NULL AND network <<= CAST(:covered AS cidr) "
+                "AND deleted_at IS NULL AND network && CAST(:covered AS cidr) "
                 "ORDER BY (space_id = CAST(:space AS uuid)) DESC, network, id"
             ),
             {

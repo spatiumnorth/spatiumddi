@@ -45,3 +45,43 @@ def _api_tls_upgrade_window(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setitem(heartbeat._api_tls, "seen", False)
     monkeypatch.setitem(heartbeat._api_tls, "http_until", float("inf"))
+
+
+class FakeSecrets:
+    """In-memory stand-in for the kubeapi Secrets the role apply writes (the
+    agents' keys, kept out of the HelmChart CR). ``store`` maps
+    ``(namespace, name)`` to the ``stringData`` last applied."""
+
+    def __init__(self) -> None:
+        self.store: dict[tuple[str, str], dict[str, str]] = {}
+        self.applied: list[tuple[str, str]] = []
+
+    def apply_secret(self, name, string_data, *, namespace="kube-system"):
+        self.store[(namespace, name)] = dict(string_data)
+        self.applied.append((namespace, name))
+        return True, None
+
+    def delete_secret(self, name, namespace="kube-system"):
+        self.store.pop((namespace, name), None)
+        return True, None
+
+    def read_values_secret(self, name, key, *, namespace="kube-system"):
+        import yaml
+
+        raw = self.store.get((namespace, name), {}).get(key)
+        return (yaml.safe_load(raw) or {}) if raw else {}
+
+    def values(self, name: str, key: str = "values.yaml", namespace: str = "kube-system") -> dict:
+        return self.read_values_secret(name, key, namespace=namespace)
+
+
+@pytest.fixture(autouse=True)
+def fake_secrets(monkeypatch: pytest.MonkeyPatch) -> FakeSecrets:
+    """The role apply writes the agents' keys to a Secret before the HelmChart;
+    tests that stub the kubeapi piecemeal did not stub that, so give every test
+    a store. A test reads what was written through the returned object."""
+    fake = FakeSecrets()
+    monkeypatch.setattr(k8s_api, "apply_secret", fake.apply_secret)
+    monkeypatch.setattr(k8s_api, "delete_secret", fake.delete_secret)
+    monkeypatch.setattr(k8s_api, "read_values_secret", fake.read_values_secret)
+    return fake

@@ -1,3 +1,5 @@
+import { DualServedBanner } from "./DualServedBanner";
+import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
@@ -152,6 +154,7 @@ import {
   type IpDnsState,
 } from "@/lib/gatewayDns";
 import { CustomFieldMultiSelect } from "@/components/CustomFieldMultiSelect";
+import { TenantChip } from "@/components/TenantChip";
 import { GatewayHostnameNote } from "@/components/GatewayHostnameNote";
 import { cn, selectedRowClass, swatchTintCls, zebraBodyCls } from "@/lib/utils";
 import { withoutEmptyValues } from "@/lib/withoutEmptyValues";
@@ -239,6 +242,7 @@ import { PlanAllocationModal } from "@/components/ipam/PlanAllocationModal";
 import { AggregationCandidatesBadge } from "@/components/ipam/AggregationSuggestions";
 import { toLocalInputValue } from "@/lib/localTime";
 import { FreeSpaceTreemap } from "@/components/ipam/FreeSpaceTreemap";
+import { DaysToFull } from "@/components/ipam/DaysToFull";
 import { SubnetUtilizationHistory } from "@/components/ipam/SubnetUtilizationHistory";
 import {
   ContextMenu,
@@ -402,7 +406,7 @@ export function ImportedChip({
             setConfirming(true);
           }}
           aria-label={`Remove import metadata from this ${kind}`}
-          title="Remove import metadata"
+          title={`Clear this ${kind}'s import provenance fields after you confirm. The ${kind} itself is unchanged.`}
           {...permissionGate(
             writable,
             kind === "block" ? NEEDS_BLOCK_WRITE : NEEDS_SUBNET_WRITE,
@@ -2564,7 +2568,8 @@ function AdditionalZonesPicker({
           type="button"
           onClick={moveAllLeft}
           disabled={disabled || rightFiltered.length === 0}
-          title="Remove all (filtered)"
+          title="Remove every zone shown in the Selected list (respects its filter) from the additional zones."
+          aria-label="Remove all (filtered)"
           className="rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-40"
         >
           ▲▲
@@ -2573,7 +2578,8 @@ function AdditionalZonesPicker({
           type="button"
           onClick={moveLeft}
           disabled={disabled || rightPick.size === 0}
-          title="Remove selected"
+          title="Remove the zones you picked in the Selected list from the additional zones."
+          aria-label="Remove selected"
           className="rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-40"
         >
           ▲
@@ -2585,7 +2591,8 @@ function AdditionalZonesPicker({
           type="button"
           onClick={moveRight}
           disabled={disabled || leftPick.size === 0}
-          title="Add selected"
+          title="Add the zones you picked in the Available list as additional DDNS zones."
+          aria-label="Add selected"
           className="rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-40"
         >
           ▼
@@ -2594,7 +2601,8 @@ function AdditionalZonesPicker({
           type="button"
           onClick={moveAllRight}
           disabled={disabled || leftFiltered.length === 0}
-          title="Add all (filtered)"
+          title="Add every zone shown in the Available list (respects its filter) as additional DDNS zones."
+          aria-label="Add all (filtered)"
           className="rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-40"
         >
           ▼▼
@@ -3732,7 +3740,7 @@ function InlineStatusSelect({
     <span
       onClick={enterEdit}
       onDoubleClick={enterEdit}
-      title="Click to change status"
+      title="Click to pick a different status for this address; it is saved as soon as you choose."
       className="cursor-pointer"
     >
       <StatusBadge status={status} />
@@ -3799,7 +3807,10 @@ function CollisionWarningBanner({
   warnings: CollisionWarning[];
 }) {
   return (
-    <div className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs">
+    <div
+      role="alert"
+      className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs"
+    >
       <p className="mb-1 font-medium text-amber-700 dark:text-amber-400">
         Heads up — this assignment conflicts with existing IPs:
       </p>
@@ -5084,6 +5095,8 @@ function ReconciliationModal({
 const NEEDS_SPACE_WRITE = "Requires write permission on IP spaces";
 const NEEDS_BLOCK_WRITE = "Requires write permission on IP blocks";
 const NEEDS_SUBNET_WRITE = "Requires write permission on subnets";
+const NEEDS_ADDRESS_READ_TO_EDIT =
+  "Opening an address's edit form needs read permission on IP addresses";
 const NEEDS_ADDRESS_WRITE =
   "Requires write permission on this subnet or on an address set in it";
 // A scan is started with write and watched with read: a role holding only
@@ -5127,11 +5140,10 @@ function selectionDeleteGateFor(
 }
 
 // The IPAM router's gate for an address delete and Bulk delete
-// (``DELETE /addresses/{id}``, ``POST /addresses/bulk-delete``): ``delete`` on
-// ``subnet`` at the type level — the subnet owns its addresses
-// (``_IPAM_ROUTE_TYPES`` in ``api/v1/ipam/router.py``, #3058) — or any
-// ``delete`` grant on an address set, scoped or not (the ``_ADDRESS_SET_ROUTES``
-// admit, ``has_any_grant_for``). The handler then wants write on the row AND a
+// (``DELETE /addresses/{id}``, ``POST /addresses/bulk-delete``): any ``delete``
+// grant on ``subnet`` or on an address set, scoped or not (the
+// ``_ADDRESS_SET_ROUTES`` / ``_SUBNET_ADDRESS_ROUTES`` admits,
+// ``has_any_grant_for``, #103 / #5338). The handler then wants write on the row AND a
 // delete grant covering it: delete on its subnet, or on an address set that
 // contains it. This is the coarse test; a row's own delete is decided by
 // ``permitsDeleteIp`` where the subnet's sets are known.
@@ -5186,7 +5198,7 @@ function canDeleteInIpam(perms: {
   hasAnyGrantFor: (action: string, type: string) => boolean;
 }): boolean {
   return (
-    perms.can("delete", "subnet") ||
+    perms.hasAnyGrantFor("delete", "subnet") ||
     perms.hasAnyGrantFor("delete", "address_set")
   );
 }
@@ -5650,19 +5662,32 @@ export function SubnetDetail({
     addressInSetRanges(writableRanges, address);
 
   // The full per-IP write decision used by gray-out + checkbox + menu.
-  // #3902: editing an existing address, bulk edit and the allocation tools are
-  // routes a grant scoped to this one subnet does not reach (only PUT
-  // /subnets/{id} and POST /subnets/{id}/addresses are on its instance list),
-  // so the subnet half is the type-level write, as the server asks.
+  // Editing an existing address and bulk edit are routes the server admits to
+  // a grant scoped to this one subnet (#5338): its handlers check the grant
+  // against the address's subnet, as the create does. The allocation tools
+  // (next free, bulk allocate, import) are not on that list (#3902), so
+  // ``subnetTypeWritable`` still gates those.
   const subnetTypeWritable = perms.can("write", "subnet");
   const permitsWriteIp = (address: string): boolean =>
-    subnetTypeWritable || ipInWritableSet(address);
+    subnetWritable || ipInWritableSet(address);
 
-  // The same for removing the row: delete on subnets, or a delete grant on
-  // an address set that contains the address (the server asks the same). The
-  // subnet half is type-level: the delete routes' gate takes no grant scoped
-  // to one subnet (they are not on its instance allow-list).
-  const subnetDeletable = perms.can("delete", "subnet");
+  // The Edit dialog starts with a read of the address by id, which the server
+  // answers to a type-level ``ip_address`` read, or to a read scoped to this
+  // one subnet when the caller has no type-level subnet read (#5206, #3058).
+  // A type-level subnet read alone lists the rows but cannot open one (#5700),
+  // so the controls that open the dialog say which grant is missing instead.
+  const canReadAddressById =
+    perms.can("read", "ip_address") ||
+    (!perms.can("read", "subnet") && perms.can("read", "subnet", subnet.id));
+  const editFormGate = permissionGate(
+    canReadAddressById,
+    NEEDS_ADDRESS_READ_TO_EDIT,
+  );
+
+  // The same for removing the row: delete on this subnet (type-level or
+  // scoped to it, #5338), or a delete grant on an address set that contains
+  // the address (the server asks the same).
+  const subnetDeletable = perms.can("delete", "subnet", subnet.id);
   const deletableSets = addressSets.filter((s) =>
     perms.can("delete", "address_set", s.id),
   );
@@ -5733,7 +5758,9 @@ export function SubnetDetail({
   const [editingAddress, setEditingAddress] = useState<IPAddress | null>(null);
   const [viewingAddress, setViewingAddress] = useState<IPAddress | null>(null);
   // #1287 — re-provision a lease-mirror row onto a static address.
-  const [reprovisionIp, setReprovisionIp] = useState<string | null>(null);
+  const [reprovisionAddr, setReprovisionAddr] = useState<IPAddress | null>(
+    null,
+  );
   const [scanFromDetail, setScanFromDetail] = useState<IPAddress | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   // Per-user sticky toggle to hide the protocol-padding rows (network /
@@ -6386,6 +6413,7 @@ export function SubnetDetail({
           </button>
         </div>
       )}
+      <DualServedBanner subnetId={subnet.id} enabled={dhcpOn} />
       {/* Header */}
       <div className="border-b">
         {/* Top bar: breadcrumb + actions */}
@@ -6846,8 +6874,7 @@ export function SubnetDetail({
                 onClick={() => setShowBulkDelete(true)}
                 className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-background px-2.5 py-1 text-xs text-destructive hover:bg-destructive/10 disabled:opacity-40"
                 {...permissionGate(
-                  canAllocateBulk &&
-                    (subnetDeletable || deletableSets.length > 0),
+                  canAllocate && (subnetDeletable || deletableSets.length > 0),
                   NEEDS_ADDRESS_DELETE,
                 )}
               >
@@ -7020,7 +7047,7 @@ export function SubnetDetail({
                   {visibleRows.map((row) => {
                     if (row.kind !== "ip") return null;
                     const addr = row.addr;
-                    const host = addr.fqdn || addr.hostname || "";
+                    const host = displayHost(addr.hostname, addr.fqdn);
                     return (
                       <button
                         key={`m-${addr.id}`}
@@ -7548,7 +7575,10 @@ export function SubnetDetail({
                                     display={
                                       addr.fqdn ? (
                                         <span className="font-mono text-xs">
-                                          {addr.fqdn}
+                                          {displayHost(
+                                            addr.hostname,
+                                            addr.fqdn,
+                                          )}
                                         </span>
                                       ) : addr.hostname ? (
                                         <span className="text-muted-foreground">
@@ -7810,7 +7840,8 @@ export function SubnetDetail({
                                           }
                                           disabled={restoreAddr.isPending}
                                           className="rounded p-1 text-xs text-muted-foreground hover:text-green-600"
-                                          title="Restore (mark as allocated)"
+                                          title="Mark this orphaned address as allocated again."
+                                          aria-label="Restore (mark as allocated)"
                                         >
                                           <RefreshCw className="h-3.5 w-3.5" />
                                         </button>
@@ -7819,7 +7850,7 @@ export function SubnetDetail({
                                             setConfirmPurgeAddr(addr)
                                           }
                                           className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
-                                          title="Permanently delete"
+                                          title="Permanently delete this orphaned address after you confirm. This cannot be undone."
                                           aria-label={`Permanently delete ${addr.address}`}
                                           // #3392 — the purge is a DELETE: as
                                           // the right-click Delete Forever….
@@ -7851,6 +7882,7 @@ export function SubnetDetail({
                                         className="rounded p-1 text-muted-foreground hover:text-foreground"
                                         title={`Edit ${addr.address}`}
                                         aria-label={`Edit ${addr.address}`}
+                                        {...editFormGate}
                                       >
                                         <Pencil className="h-3.5 w-3.5" />
                                       </button>
@@ -7905,6 +7937,7 @@ export function SubnetDetail({
                                 <ContextMenuSeparator />
                                 <ContextMenuItem
                                   onSelect={() => setEditingAddress(addr)}
+                                  {...editFormGate}
                                 >
                                   Edit…
                                 </ContextMenuItem>
@@ -7965,9 +7998,7 @@ export function SubnetDetail({
                                 </ContextMenuItem>
                                 {perms.isSuperadmin && (
                                   <ContextMenuItem
-                                    onSelect={() =>
-                                      setReprovisionIp(addr.address)
-                                    }
+                                    onSelect={() => setReprovisionAddr(addr)}
                                   >
                                     Re-provision to static…
                                   </ContextMenuItem>
@@ -8121,10 +8152,12 @@ export function SubnetDetail({
           onClose={() => setEditingAddress(null)}
         />
       )}
-      {reprovisionIp && (
+      {reprovisionAddr && (
         <ReprovisionAddressModal
-          ip={reprovisionIp}
-          onClose={() => setReprovisionIp(null)}
+          ip={reprovisionAddr.address}
+          mac={reprovisionAddr.mac_address}
+          leaseId={reprovisionAddr.dhcp_lease_id}
+          onClose={() => setReprovisionAddr(null)}
         />
       )}
       {viewingAddress && (
@@ -8142,6 +8175,7 @@ export function SubnetDetail({
               isReadOnly(viewingAddress.status)
             ) && permitsWriteIp(viewingAddress.address)
           }
+          editFormGate={editFormGate}
           onClose={() => setViewingAddress(null)}
           onEdit={() => {
             const a = viewingAddress;
@@ -8476,7 +8510,10 @@ export function DnsSyncModal({
 
         <div className="flex-1 overflow-auto px-5 py-4 space-y-5">
           {backfillResult && backfillResult.created.length > 0 && (
-            <div className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs">
+            <div
+              role="status"
+              className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs"
+            >
               Backfill created {backfillResult.created.length} reverse zone
               {backfillResult.created.length === 1 ? "" : "s"}:{" "}
               <span className="font-mono">
@@ -8542,6 +8579,11 @@ export function DnsSyncModal({
                   {data.reverse_zone_skipped_reason && (
                     <p className="mt-1 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-amber-700 dark:text-amber-400">
                       {data.reverse_zone_skipped_reason}
+                    </p>
+                  )}
+                  {data.reverse_view_gap && (
+                    <p className="mt-1 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-amber-700 dark:text-amber-400">
+                      {data.reverse_view_gap}
                     </p>
                   )}
                 </div>
@@ -8826,6 +8868,7 @@ export function OrphansModal({
             <div className="flex items-center gap-3 border-b px-3 py-2 bg-muted/30 text-xs">
               <input
                 type="checkbox"
+                aria-label="Select all orphans"
                 checked={selected.size === orphans.length}
                 onChange={toggleAll}
               />
@@ -8848,7 +8891,7 @@ export function OrphansModal({
                     {o.address}
                   </span>
                   <span className="flex-1 truncate text-xs text-muted-foreground">
-                    {o.fqdn || o.hostname || "—"}
+                    {displayHost(o.hostname, o.fqdn) || "—"}
                   </span>
                   {o.mac_address && (
                     <span className="font-mono text-xs text-muted-foreground">
@@ -9183,6 +9226,9 @@ function EditSubnetModalForm({
     },
   });
   const hasAutoAddresses = autoAddressProbe ?? true;
+  // A multicast subnet takes no network / broadcast rows (#5833); the box
+  // stays usable only to remove stray ones.
+  const noBoundaryRows = subnet.kind === "multicast" && !hasAutoAddresses;
   const [autoAddresses, setAutoAddresses] = useState<boolean | null>(null);
   // Use detected value as the default; allow override
   const effectiveAutoAddresses =
@@ -9625,6 +9671,7 @@ function EditSubnetModalForm({
               type="checkbox"
               className="mt-0.5 h-4 w-4 rounded"
               checked={effectiveAutoAddresses}
+              disabled={noBoundaryRows}
               onChange={(e) => setAutoAddresses(e.target.checked)}
             />
             <div>
@@ -9632,9 +9679,11 @@ function EditSubnetModalForm({
                 Network / Broadcast records
               </span>
               <p className="text-xs text-muted-foreground">
-                {effectiveAutoAddresses
-                  ? "Network and broadcast addresses are present. Uncheck to remove them (e.g. for loopbacks or P2P links)."
-                  : "Network and broadcast addresses are not present. Check to add them."}
+                {noBoundaryRows
+                  ? "A multicast subnet holds group addresses, not endpoints, so it has no network or broadcast records."
+                  : effectiveAutoAddresses
+                    ? "Network and broadcast addresses are present. Uncheck to remove them (e.g. for loopbacks or P2P links)."
+                    : "Network and broadcast addresses are not present. Check to add them."}
               </p>
             </div>
           </label>
@@ -12558,13 +12607,22 @@ export function BulkDeleteAddressesModal({
   const qc = useQueryClient();
   const [permanent, setPermanent] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Queued for two-person approval (#717): not an error, and nothing was
+  // deleted, so the dialog stays open on a link to the request.
+  const [queued, setQueued] = useState(false);
   const chosen = (addresses ?? []).filter((a) => ipIds.includes(a.id));
   const named = chosen.slice(0, RECORDS_SHOWN);
   const unnamed = ipIds.length - named.length;
 
   const mutation = useMutation({
     mutationFn: () => ipamApi.bulkDeleteAddresses({ ip_ids: ipIds, permanent }),
-    onSuccess: (res) => {
+    onSuccess: (resp) => {
+      if (handleApprovalQueued(resp)) {
+        setQueued(true);
+        qc.invalidateQueries({ queryKey: CHANGE_REQUEST_QUERY_KEY });
+        return;
+      }
+      const res = resp.data;
       qc.invalidateQueries({
         queryKey: subnetId ? ["addresses", subnetId] : ["addresses"],
       });
@@ -12658,19 +12716,28 @@ export function BulkDeleteAddressesModal({
             {error}
           </p>
         )}
+        {queued && (
+          <p role="status" className="text-xs text-muted-foreground">
+            {APPROVAL_QUEUED_MESSAGE} Nothing has been deleted.{" "}
+            <Link to="/admin/change-requests" className="underline">
+              View the change request
+            </Link>
+            .
+          </p>
+        )}
         <div className="flex justify-end gap-2 pt-2">
           <button
             onClick={onClose}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
           >
-            Cancel
+            {queued ? "Close" : "Cancel"}
           </button>
           <button
             onClick={() => {
               setError(null);
               mutation.mutate();
             }}
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || queued}
             className={cn(
               "rounded-md px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50",
               permanent
@@ -12902,7 +12969,7 @@ function rowHost(a: {
   hostname?: string | null;
   fqdn?: string | null;
 }): string {
-  return a.hostname ? a.fqdn || a.hostname : "";
+  return a.hostname ? displayHost(a.hostname, a.fqdn) : "";
 }
 
 /** "192.168.0.22 (printer-3.corp.example.com)", or the bare IP when the row
@@ -16372,6 +16439,7 @@ export function BlockDetailView({
                               percent={s.utilization_percent}
                               uncountable={isUncountable(s.total_ips)}
                             />
+                            <DaysToFull subnetId={s.id} />
                           </td>
                           <td className="px-4 py-2 text-right tabular-nums text-muted-foreground">
                             {subnetSizeLabel(s.total_ips, s.network)}
@@ -17425,6 +17493,7 @@ export function SpaceTableView({
                             percent={s.utilization_percent}
                             uncountable={isUncountable(s.total_ips)}
                           />
+                          <DaysToFull subnetId={s.id} />
                         </td>
                         <td className="px-4 py-2 text-right tabular-nums text-muted-foreground">
                           {subnetSizeLabel(s.total_ips, s.network)}
@@ -18087,6 +18156,7 @@ export function SpaceSection({
               >
                 {space.name}
               </span>
+              <TenantChip tenantId={space.tenant_id} />
               <CustomerChip customerId={space.customer_id} />
             </button>
           </div>
@@ -18438,12 +18508,12 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
   const [showBulkDelete, setShowBulkDelete] = useState(false);
   const perms = usePermissions();
   const canDeleteIpam = canDeleteInIpam(perms);
-  // ``POST /addresses/bulk-edit`` lets through write on subnets at the type
-  // level or, for an address-set delegate (#103), a write grant on any
-  // address set; its handler then skips each address the caller cannot
-  // write. Anyone else is refused at the gate (#3423).
+  // ``POST /addresses/bulk-edit`` lets through any write grant on subnets or
+  // on address sets, scoped to one or not (#103, #5338); its handler then
+  // skips each address the caller cannot write. Anyone else is refused at the
+  // gate (#3423).
   const canBulkEdit =
-    perms.can("write", "subnet") ||
+    perms.hasAnyGrantFor("write", "subnet") ||
     perms.hasAnyGrantFor("write", "address_set");
 
   const params = {
@@ -18688,7 +18758,7 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
                           {it.address}
                         </span>
                         <span className="w-40 truncate text-muted-foreground">
-                          {it.fqdn || it.hostname || "—"}
+                          {displayHost(it.hostname, it.fqdn) || "—"}
                         </span>
                         <span className="w-32 truncate font-mono text-xs text-muted-foreground">
                           {it.mac_address || "—"}
@@ -19152,7 +19222,7 @@ export function IPAMPage() {
             <button
               onClick={() => setShowImport(true)}
               className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-40"
-              title="Import subnets"
+              title="Import subnets from a CSV, JSON or XLSX file. You see a preview before anything is created."
               aria-label="Import subnets"
               {...disabledBecause(
                 !spaces || spaces.length === 0,

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth_throttle import (
@@ -113,6 +113,19 @@ def _denied_row(
         error_detail=reason,
         new_value={"stepup_method": stepup_method(user)},
     )
+
+
+def refuse_api_token_auth(request: Request) -> None:
+    """403 when the caller authenticated with an API token (#4738).
+
+    Collecting a rotated successor secret must need an interactive session:
+    otherwise a leaked token could renew itself forever.
+    """
+    if getattr(request.state, "api_token_id", None) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Collecting a rotated secret needs an interactive session, not an API token.",
+        )
 
 
 async def require_operator_stepup(

@@ -63,6 +63,7 @@ const ROLE_OPTIONS = [
   "dns-powerdns",
   "dns-technitium",
   "dhcp",
+  "looking-glass",
   "observer",
   "custom",
   "control-plane",
@@ -1534,6 +1535,7 @@ const LAYER_LABELS: { key: string; label: string }[] = [
   { key: "control_plane", label: "Control-plane derived" },
   { key: "overlay", label: "Fleet / appliance overlay" },
   { key: "firewall_extra", label: "Operator override (firewall_extra)" },
+  { key: "logging", label: "Dropped-packet log" },
 ];
 
 function EffectiveSection() {

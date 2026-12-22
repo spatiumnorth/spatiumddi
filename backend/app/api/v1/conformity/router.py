@@ -8,7 +8,7 @@ Three groups of routes:
   ``enabled`` / ``eval_interval_hours`` / ``severity`` /
   ``fail_alert_rule_id`` updates but reject changes to identity
   fields (``name``, ``framework``, ``check_kind``, etc.) — operators
-  who want a different shape clone the row first.
+  who want a different shape ``POST /policies/{id}/clone`` the row first (#5419).
 * ``/conformity/results`` — read-only history. Filterable by policy /
   resource / status / since.
 * ``/conformity/summary`` — per-framework rollup for the Platform
@@ -33,14 +33,17 @@ from app.api.deps import DB, CurrentUser
 from app.core.content_disposition import content_disposition
 from app.core.permissions import user_has_permission
 from app.core.responses import PdfResponse
+from app.core.update_nulls import resolve_update_changes
 from app.models.audit import AuditLog
 from app.models.conformity import ConformityPolicy, ConformityResult
 from app.services import alerts as alert_service
+from app.services.api_token_scopes import token_write
 from app.services.conformity import evaluate_policy
 from app.services.conformity.checks import (
     CHECK_CATALOG,
     CHECK_REGISTRY,
 )
+from app.services.conformity.clone import clone_policy_row
 from app.services.conformity.current import (
     current_status_counts,
     retire_pass_if_rescoped,
@@ -117,7 +120,7 @@ class PolicyCreate(BaseModel):
 
 
 class PolicyUpdate(BaseModel):
-    name: str | None = Field(default=None, max_length=255)
+    name: str | None = Field(default=None, min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=2000)
     framework: str | None = Field(default=None, max_length=40)
     reference: str | None = Field(default=None, max_length=80)
@@ -319,6 +322,59 @@ async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -
     return p
 
 
+class PolicyClone(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=255)
+
+
+@router.post(
+    "/policies/{policy_id}/clone",
+    response_model=PolicyResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+@token_write("Creates a new conformity policy row copied from an existing one")
+async def clone_policy(
+    policy_id: uuid.UUID,
+    db: DB,
+    current_user: CurrentUser,
+    body: PolicyClone | None = None,
+) -> ConformityPolicy:
+    """Copy a policy (usually a built-in) into an editable custom one (#5419).
+
+    The copy carries framework, target, filter, check and args; it is
+    never built-in, and starts disabled so it cannot raise alerts until
+    the operator has adjusted and enabled it.
+    """
+    _require_admin(current_user)
+    src = await db.get(ConformityPolicy, policy_id)
+    if src is None:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    p = clone_policy_row(src, body.name if body else None)
+    name = p.name
+    db.add(p)
+    await db.flush()
+    db.add(
+        AuditLog(
+            action="create",
+            resource_type="conformity_policy",
+            resource_id=str(p.id),
+            resource_display=name,
+            user_id=current_user.id,
+            user_display_name=current_user.username,
+            result="success",
+            new_value={
+                "cloned_from": str(src.id),
+                "name": name,
+                "framework": p.framework,
+                "check_kind": p.check_kind,
+                "target_kind": p.target_kind,
+            },
+        )
+    )
+    await db.commit()
+    await db.refresh(p)
+    return p
+
+
 @router.patch("/policies/{policy_id}", response_model=PolicyResponse)
 async def update_policy(
     policy_id: uuid.UUID,
@@ -330,7 +386,22 @@ async def update_policy(
     p = await db.get(ConformityPolicy, policy_id)
     if p is None:
         raise HTTPException(status_code=404, detail="Policy not found")
-    payload = body.model_dump(exclude_unset=True)
+    payload = resolve_update_changes(
+        body,
+        clearable={"reference", "fail_alert_rule_id"},
+        non_nullable={
+            "name",
+            "description",
+            "framework",
+            "severity",
+            "target_kind",
+            "target_filter",
+            "check_kind",
+            "check_args",
+            "enabled",
+            "eval_interval_hours",
+        },
+    )
     if p.is_builtin:
         offending = sorted(set(payload) - _BUILTIN_MUTABLE_FIELDS)
         if offending:
@@ -339,7 +410,8 @@ async def update_policy(
                 detail=(
                     "Built-in policies only accept updates to "
                     f"{sorted(_BUILTIN_MUTABLE_FIELDS)}; rejected: {offending}. "
-                    "Clone the policy first to change identity fields."
+                    "Clone the policy (POST /conformity/policies/{id}/clone) first to "
+                    "change identity fields."
                 ),
             )
     changed: dict[str, Any] = {}
@@ -384,7 +456,8 @@ async def delete_policy(policy_id: uuid.UUID, db: DB, current_user: CurrentUser)
             status_code=400,
             detail=(
                 "Built-in policies cannot be deleted. Disable instead "
-                "(PATCH enabled=false) or clone before editing."
+                "(PATCH enabled=false) or clone it (POST /conformity/policies/{id}/clone) "
+                "to author an editable variant."
             ),
         )
     name = p.name
