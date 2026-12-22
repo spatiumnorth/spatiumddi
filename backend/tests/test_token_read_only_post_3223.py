@@ -54,6 +54,7 @@ EXPECTED_READ_ONLY_POSTS: frozenset[str] = frozenset(
         "/api/v1/logs/dhcp-activity",
         "/api/v1/logs/dns-queries",
         "/api/v1/logs/dns-queries/analytics",
+        "/api/v1/lorawan/gateways/import/preview",
         "/api/v1/multicast/groups/bulk-allocate/preview",
         "/api/v1/ot/devices/import/preview",
         "/api/v1/presence",
