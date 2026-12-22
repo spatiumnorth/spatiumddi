@@ -127,6 +127,33 @@ def _emit_family_rule(
         lines.append(f'ip6 saddr {{ {", ".join(v6)} }} {rule_suffix} comment "{comment}-v6"')
 
 
+def _emit_pod_rule(
+    lines: list[str],
+    v4: list[str],
+    v6: list[str],
+    rule_suffix: str,
+    comment: str,
+    *,
+    has_peers: bool,
+) -> None:
+    """``_emit_family_rule`` for pod and Service sources: tied to the pod
+    bridge, where this node's pods arrive.
+
+    Another node's pod reaches this node's address masqueraded to that node's
+    address over IPv4, so the peer rules cover it. k3s does not masquerade
+    IPv6: there it arrives on the LAN from its pod address, so with peers the
+    IPv6 rule names no interface (spatium-cluster-scope refuses the addresses
+    that are not a peer's).
+    """
+    if v4:
+        lines.append(
+            f'iifname "cni0" ip saddr {{ {", ".join(v4)} }} {rule_suffix} comment "{comment}-v4"'
+        )
+    if v6:
+        tie = "" if has_peers else 'iifname "cni0" '
+        lines.append(f'{tie}ip6 saddr {{ {", ".join(v6)} }} {rule_suffix} comment "{comment}-v6"')
+
+
 def _dhcp_ha_rule(
     role_assignment: dict[str, Any], roles: list[str]
 ) -> tuple[int, list[str], list[str]] | None:
@@ -293,29 +320,18 @@ def compile_firewall_body(
             _emit_family_rule(
                 lines, peer_v4, peer_v6, f"tcp dport {etcd_kubelet} accept", "k3s-peer"
             )
-        api_v4, api_v6 = _split_families(
-            list(cluster_peer_cidrs or [])
-            + list(pod_cidrs or [])
-            + list(service_cidrs or [])
-            + list(kubeapi_cidrs)
-        )
-        if api_v4 or api_v6:
-            _emit_family_rule(
-                lines,
-                api_v4,
-                api_v6,
-                f"tcp dport {_K3S_APISERVER_TCP} accept",
-                "kubeapi",
-            )
-        kubelet_v4, kubelet_v6 = _split_families(list(pod_cidrs or []) + list(service_cidrs or []))
-        if kubelet_v4 or kubelet_v6:
-            _emit_family_rule(
-                lines,
-                kubelet_v4,
-                kubelet_v6,
-                f"tcp dport {_K3S_KUBELET_TCP} accept",
-                "kubelet",
-            )
+        # apiserver 6443 — peers ∪ kubeapi_expose from any interface, pod ∪
+        # svc from the pod bridge.
+        api_v4, api_v6 = _split_families(list(cluster_peer_cidrs or []) + list(kubeapi_cidrs))
+        pods_v4, pods_v6 = _split_families(list(pod_cidrs or []) + list(service_cidrs or []))
+        has_peers = bool(peer_v4 or peer_v6)
+        api_port = f"tcp dport {_K3S_APISERVER_TCP} accept"
+        _emit_family_rule(lines, api_v4, api_v6, api_port, "kubeapi")
+        _emit_pod_rule(lines, pods_v4, pods_v6, api_port, "kubeapi-pods", has_peers=has_peers)
+        # kubelet 10250 — pod ∪ svc (peers are covered by the k3s-peer rule
+        # above). Emitted whenever this is a CP node, single or HA.
+        kubelet_port = f"tcp dport {_K3S_KUBELET_TCP} accept"
+        _emit_pod_rule(lines, pods_v4, pods_v6, kubelet_port, "kubelet", has_peers=has_peers)
         if (peer_v4 or peer_v6) and cp_member_count >= 2 and vip_configured:
             _emit_family_rule(
                 lines,

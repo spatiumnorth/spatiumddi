@@ -1,12 +1,26 @@
 #!/usr/bin/env python3
-"""Keep the cluster's internal networks to the cluster's own nodes and pods.
+"""Forward only what the cluster needs, and keep its internal networks to it.
 
 The appliance forwards packets for the cluster's internal networks (the pod
 and Service CIDRs) only between its own nodes and pods. A packet addressed to
 one of them is dropped unless it comes from this node, from its pods, or from
 another node of the same cluster, or answers a connection one of those opened.
 
-The rule runs in a ``prerouting`` hook at priority ``mangle``: after connection
+It forwards nothing else between the networks it is attached to. k3s needs
+``ip_forward``, and /etc/nftables.conf leaves ``forward`` open for kube-proxy
+and flannel, so the ``forward`` chain here (policy drop) lets through only:
+what pods send, replies and related errors, packets a DNAT rule rewrote (a
+NodePort, hostPort or MetalLB address, whatever node or host process backs
+it), and other nodes of the cluster reaching pods. It runs after ``filter``
+priority, so a REJECT from kube-proxy is still sent first; a drop is final
+whatever the other tables accept.
+
+The same table refuses a connection to the apiserver or kubelet port from
+outside the node with a pod or Service source address, unless that address is
+another node's. The role drop-in ties those accepts to ``cni0`` but for IPv6
+on a multi-node cluster cannot: a peer's pods arrive from their own addresses.
+
+The rule for the pod and Service networks runs in a ``prerouting`` hook at priority ``mangle``: after connection
 tracking, so that a reply is known as one, and ahead of kube-proxy's DNAT, so
 it judges the destination the sender wrote. A Service address whose backend is
 a pod and one whose backend is a host process (which lands in ``input``, not
@@ -32,6 +46,7 @@ Everything it needs is read from the node, at every run:
 To turn it off on one node, for troubleshooting, create the file ``disabled``
 next to the state file (/var/lib/spatium-cluster-scope/disabled); the watcher
 removes the table within seconds, and loads it again once the file is gone.
+That is also the switch for a node that is meant to route between networks.
 
 Usage: ``spatium-cluster-scope apply`` (once), ``watch`` (apply, then follow
 route changes), ``print`` (the ruleset, without applying it).
@@ -71,6 +86,8 @@ DEFAULT_SERVICE = ["10.43.0.0/16"]
 LOCAL_IFACES = ("lo", "cni0", "flannel*")
 # A route that names one of these protocols was not installed by flannel.
 FOREIGN_PROTOCOLS = {"static", "dhcp", "ra", "redirect", "kernel"}
+# The apiserver and the kubelet, which the role drop-in opens to pod sources.
+CLUSTER_PORTS = "{ 6443, 10250 }"
 
 RESYNC_SECONDS = 10
 # How often the ServiceCIDRs are asked for again without a route change, and
@@ -312,11 +329,32 @@ def render(cidrs: list[str], subnets: list[str], gateways: list[str], macs: list
         "    ip saddr @peers4 accept\n",
         "    ip6 saddr @peers6 accept\n",
         "    ether saddr @peer_macs accept\n",
+        # Whoever is left is neither this node, a pod of it nor another node.
+        f"    ip saddr @cluster4 fib daddr type local tcp dport {CLUSTER_PORTS} "
+        "counter drop\n",
+        f"    ip6 saddr @cluster6 fib daddr type local tcp dport {CLUSTER_PORTS} "
+        "counter drop\n",
         # The node's own addresses are never matched, whatever the CIDRs say,
         # so a wrong CIDR cannot cut the node off.
         "    ip daddr @cluster4 fib daddr type != { local, broadcast, multicast } "
         "counter drop\n",
         "    ip6 daddr @cluster6 fib daddr type != { local, multicast } counter drop\n",
+        "  }\n",
+        "  chain forward {\n",
+        "    type filter hook forward priority filter + 10; policy drop;\n",
+    ]
+    out += [f'    iifname "{name}" accept\n' for name in LOCAL_IFACES if name != "lo"]
+    out += [
+        "    ct state established,related accept\n",
+        # Published ports and addresses, including one whose backend is on
+        # another node and leaves by the interface it came in on.
+        "    ct status dnat accept\n",
+        # Another node's pods and processes, to pods (host-gw routes).
+        "    ip saddr @peers4 ip daddr @cluster4 accept\n",
+        "    ip6 saddr @peers6 ip6 daddr @cluster6 accept\n",
+        "    ether saddr @peer_macs ip daddr @cluster4 accept\n",
+        "    ether saddr @peer_macs ip6 daddr @cluster6 accept\n",
+        "    counter\n",
         "  }\n",
         "}\n",
     ]
