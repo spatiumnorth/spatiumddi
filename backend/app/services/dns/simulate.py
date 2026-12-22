@@ -14,16 +14,21 @@ state and with no query sent anywhere:
    agent renders (``dns_blocklist_match`` documents them): an exact owner beats
    a wildcard, the closest wildcard beats a farther one, an exception
    (``rpz-passthru``) for ``N`` covers ``N`` and ``*.N`` and drops a block of
-   the same owner;
+   the same owner. A list's policy override and the merged zone's options
+   (#3575) are read through the bundle builder's own helpers;
 4. the answer: the authoritative RRset, a CNAME, NODATA, NXDOMAIN, a referral,
    a forward, or recursion.
 
 Every stage appends a :class:`Step` with a one-line reason, and a miss says
 where it fell through. Read-only: nothing here writes, probes or publishes.
+A client the group's ``blackhole`` list matches gets no response at all.
+
 Limits, stated in ``notes`` when they bite: ``localnets`` cannot be evaluated
 (the server's interface networks are not known here), RFC 2308 negative-cache
 and DNSSEC are not modelled, and RPZ is applied as BIND does to a recursive
-(RD) query.
+(RD) query. The data of a secondary or stub zone lives on its primaries, so it
+is reported as unknown. The rules are BIND9's: a group with other drivers is
+said so in the notes.
 """
 
 from __future__ import annotations
@@ -45,6 +50,7 @@ from app.models.dns import (
     DNSBlockListEntry,
     DNSBlockListException,
     DNSRecord,
+    DNSServer,
     DNSServerGroup,
     DNSServerOptions,
     DNSTSIGKey,
@@ -52,6 +58,7 @@ from app.models.dns import (
     DNSZone,
 )
 from app.services.dns.agent_config import effective_recursion
+from app.services.dns.named_conf_validation import split_zone_forwarders
 from app.services.dns.pool_geo import (
     build_geo_steering,
     build_view_descriptors,
@@ -63,12 +70,20 @@ from app.services.dns_blocklist import (
     effective_lists_for_group,
     effective_lists_for_view,
     exception_domains,
+    rpz_zone_options,
 )
 
 _MAX_ACL_DEPTH = 8
 _MAX_CNAME_HOPS = 8
-#: TTL of an RPZ local-data rewrite (the zone file's ``$TTL``).
-_RPZ_TTL = 60
+#: TTL of the records in an RPZ zone file (its ``$TTL``), and BIND's default
+#: ``max-policy-ttl``, which caps it on the wire unless a list sets another.
+_RPZ_ZONE_TTL = 60
+_RPZ_DEFAULT_MAX_POLICY_TTL = 5
+#: ``rcode`` of a query the server never answers (blackhole, RPZ drop).
+NO_RESPONSE = "NO RESPONSE"
+#: ``rcode`` of an answer the control plane does not hold.
+UNKNOWN = "UNKNOWN"
+_HELD_ELSEWHERE = ("secondary", "slave", "stub")
 SINKHOLE_V4 = "0.0.0.0"
 SINKHOLE_V6 = "::"
 
@@ -104,7 +119,8 @@ class Simulation(BaseModel):
     qname: str
     qtype: str
     view: str | None
-    #: authoritative | rpz | forward | recursion | refused | delegation
+    #: authoritative | rpz | forward | recursion | refused | delegation |
+    #: dropped (no response) | unknown (the data is not held here)
     disposition: str
     rcode: str
     answers: list[str]
@@ -269,6 +285,7 @@ class _RpzHit:
     rdatas: list[tuple[str, str]]  # empty for passthru / nxdomain
     nxdomain: bool
     passthru: bool
+    drop: bool = False
 
 
 async def _rpz_lookup(db: AsyncSession, lists: list[Any], qname: str) -> _RpzHit | None:
@@ -278,7 +295,9 @@ async def _rpz_lookup(db: AsyncSession, lists: list[Any], qname: str) -> _RpzHit
     ids = [bl.id for bl in enabled]
     order = {bl.id: i for i, bl in enumerate(enabled)}
     names = {bl.id: bl.name for bl in enabled}
-    modes = {bl.id: (bl.block_mode, bl.sinkhole_ip) for bl in enabled}
+    # The list's RPZ policy override wins over ``block_mode`` (#3575), exactly
+    # as the bundle ships each entry.
+    modes = {bl.id: (bl.effective_block_mode, bl.sinkhole_ip) for bl in enabled}
 
     # Owners the agent writes that could cover qname, most specific first: the
     # name itself, then ``*.<ancestor>`` from the closest ancestor out.
@@ -372,16 +391,20 @@ async def _rpz_lookup(db: AsyncSession, lists: list[Any], qname: str) -> _RpzHit
                     nxdomain=False,
                     passthru=False,
                 )
+            # ``nodata`` (CNAME *.) and ``drop`` (CNAME rpz-drop.) come from a
+            # list's policy override; anything else is NXDOMAIN (CNAME .).
+            mode = block_mode if block_mode in ("nodata", "drop") else "nxdomain"
             return _RpzHit(
                 rule=RpzRule(
                     list_name=names[list_id],
                     rule=owner,
                     action="block",
-                    block_mode="nxdomain",
+                    block_mode=mode,
                 ),
                 rdatas=[],
-                nxdomain=True,
+                nxdomain=mode == "nxdomain",
                 passthru=False,
+                drop=mode == "drop",
             )
     return None
 
@@ -570,6 +593,39 @@ def _answer_in_zone(
     return _ZoneAnswer("authoritative", "SERVFAIL", answers, "CNAME chain longer than 8 hops")
 
 
+def _not_served(zone: DNSZone) -> str | None:
+    """Why the BIND9 agent renders no ``zone`` statement for ``zone``, or None
+    when it does: a forward zone with no forwarder it can use, a secondary or
+    stub zone with no primary."""
+    if zone.zone_type == "forward":
+        if not split_zone_forwarders([str(f) for f in (zone.forwarders or [])])[0]:
+            return "it has no usable forwarder"
+    elif zone.zone_type in _HELD_ELSEWHERE and not [m for m in (zone.masters or []) if m]:
+        return "it names no primary server"
+    return None
+
+
+async def _driver_note(db: AsyncSession, group_id: uuid.UUID) -> str | None:
+    """Say so when the group has servers these rules do not describe."""
+    drivers = set(
+        (await db.execute(select(DNSServer.driver).where(DNSServer.group_id == group_id))).scalars()
+    )
+    others = sorted(drivers - {"bind9"})
+    if not others:
+        return None
+    if "bind9" in drivers:
+        return (
+            f"This group also has {', '.join(others)} server(s). The simulation follows BIND9; "
+            "those servers may answer differently."
+        )
+    return (
+        f"This group's servers run {', '.join(others)}, not BIND9. The simulation follows "
+        "BIND9's rules and reads only the records held here: views, access lists and "
+        "blocking lists may not apply there, and what the provider or server really answers "
+        "is not known."
+    )
+
+
 # ── driver ───────────────────────────────────────────────────────────────────
 
 
@@ -655,6 +711,8 @@ async def simulate_query(
 
     steps: list[Step] = []
     trace: list[ViewTrace] = []
+    if driver_note := await _driver_note(db, group.id):
+        ctx.note(driver_note)
 
     def done(
         *,
@@ -682,6 +740,21 @@ async def simulate_query(
             view_trace=trace,
             notes=ctx.notes,
         )
+
+    # 0. blackhole: BIND drops a matching client before any other ACL is read.
+    blackhole = [str(x) for x in (opts.blackhole or [])] if opts is not None else []
+    if blackhole:
+        res, why = _match_list(blackhole, ctx)
+        if res is True:
+            steps.append(
+                Step(
+                    stage="blackhole",
+                    outcome="dropped",
+                    reason=f"blackhole {_fmt_list(blackhole)} matched {why}: the server sends "
+                    "no response at all",
+                )
+            )
+            return done(view=None, disposition="dropped", rcode=NO_RESPONSE)
 
     # 1. view
     chosen: dict[str, Any] | None = None
@@ -782,6 +855,9 @@ async def simulate_query(
         for cand in cands:
             for z in by_name.get(cand, []):
                 if allow_zone is not None and not allow_zone(z.id):
+                    continue
+                if why_not := _not_served(z):
+                    ctx.note(f"Zone {z.name} is not served: {why_not}.")
                     continue
                 recs_all = list(
                     (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == z.id)))
@@ -928,8 +1004,22 @@ async def simulate_query(
     rpz_on = rec_ok and cache_ok
 
     # 4. response policy
+    if chosen is None or chosen.get("id") is None:
+        lists = await effective_lists_for_group(db, group.id)
+    else:
+        lists = await effective_lists_for_view(db, chosen["id"])
+    # The zone options of the merged policy zone, as the bundle ships them.
+    rpz_options = rpz_zone_options(lists)
+    rpz_ttl = min(
+        _RPZ_ZONE_TTL, int(rpz_options.get("max_policy_ttl", _RPZ_DEFAULT_MAX_POLICY_TTL))
+    )
+    # ``recursive-only no`` also rewrites queries the server would not recurse
+    # for. A name it may not even look up (no zone, no cache) is still REFUSED.
+    rpz_applies = rpz_on or (
+        rpz_options.get("recursive_only") is False and (zone is not None or cache_ok)
+    )
     hit: _RpzHit | None = None
-    if not rpz_on:
+    if not rpz_applies:
         steps.append(
             Step(
                 stage="rpz",
@@ -938,10 +1028,6 @@ async def simulate_query(
             )
         )
     else:
-        if chosen is None or chosen.get("id") is None:
-            lists = await effective_lists_for_group(db, group.id)
-        else:
-            lists = await effective_lists_for_view(db, chosen["id"])
         hit = await _rpz_lookup(db, lists or [], q)
         if hit is None:
             steps.append(
@@ -966,7 +1052,17 @@ async def simulate_query(
             )
         else:
             r = hit.rule
-            what = "NXDOMAIN" if hit.nxdomain else ", ".join(f"{t} {v}" for t, v in hit.rdatas)
+            if hit.drop:
+                what = "nothing (the query is dropped)"
+            elif hit.nxdomain:
+                what = "NXDOMAIN"
+            elif hit.rdatas:
+                what = ", ".join(f"{t} {v}" for t, v in hit.rdatas)
+            else:
+                what = "NODATA"
+            if ede := rpz_options.get("ede"):
+                if ede != "none" and not hit.drop:
+                    what += f", with Extended DNS Error '{ede}'"
             steps.append(
                 Step(
                     stage="rpz",
@@ -974,11 +1070,11 @@ async def simulate_query(
                     reason=f"list {r.list_name}, rule {r.rule}: answers {what}",
                 )
             )
-            if hit.nxdomain:
+            if hit.nxdomain or hit.drop:
                 return done(
                     view=view_name,
                     disposition="rpz",
-                    rcode="NXDOMAIN",
+                    rcode=NO_RESPONSE if hit.drop else "NXDOMAIN",
                     zone=zone.name if zone else None,
                     rpz=r,
                 )
@@ -986,11 +1082,11 @@ async def simulate_query(
             follow: str | None = None
             for rtype, val in hit.rdatas:
                 if rtype == "CNAME":
-                    ans.append(f"{q}. {_RPZ_TTL} IN CNAME {val}")
+                    ans.append(f"{q}. {rpz_ttl} IN CNAME {val}")
                     follow = val.rstrip(".").lower()
                 elif rtype == qtype:
-                    ans.append(f"{q}. {_RPZ_TTL} IN {rtype} {val}")
-            if follow is not None:
+                    ans.append(f"{q}. {rpz_ttl} IN {rtype} {val}")
+            if follow is not None and qtype != "CNAME":
                 # BIND resolves the rewrite's CNAME target in the same view: a
                 # name a local zone holds is answered from it.
                 chased = await _chase(follow, qtype, find_zone, admits)
@@ -1058,7 +1154,38 @@ async def simulate_query(
         ctx.note("The answer depends on the live internet / upstream; nothing is computed for it.")
         return done(view=view_name, disposition="recursion", rcode="NOERROR", rpz=rpz_rule)
 
+    if zone.zone_type in _HELD_ELSEWHERE:
+        primaries = ", ".join(str(m) for m in zone.masters)
+        steps.append(
+            Step(
+                stage="answer",
+                outcome="unknown",
+                reason=f"{zone.name} is a {zone.zone_type} zone: its data comes from "
+                f"{primaries} and is not held here",
+            )
+        )
+        ctx.note("Use a live query to see what the server holds for this zone.")
+        return done(
+            view=view_name, disposition="unknown", rcode=UNKNOWN, zone=zone.name, rpz=rpz_rule
+        )
+
     if zone.zone_type == "forward":
+        # Forwarding is recursion: a client that may not recurse is refused.
+        if not rec_ok:
+            steps.append(
+                Step(
+                    stage="answer",
+                    outcome="refused",
+                    reason=f"{zone.name} is a forward zone and {rec_why}: REFUSED",
+                )
+            )
+            return done(
+                view=view_name,
+                disposition="refused",
+                rcode="REFUSED",
+                zone=zone.name,
+                rpz=rpz_rule,
+            )
         fwd = [str(f) for f in (zone.forwarders or [])]
         steps.append(
             Step(
@@ -1105,8 +1232,8 @@ async def simulate_query(
         reason = f"{reason}; {chased.reason}" if chased.reason else reason
         if chased.unresolved:
             ctx.note(
-                f"The CNAME target {za.follow} is outside every zone this view serves; the "
-                "server resolves it by recursion and the answer also holds that data."
+                f"The answer for the CNAME target {za.follow} is not computed ({chased.reason}); "
+                "the server looks it up and the answer also holds that data."
             )
     steps.append(Step(stage="answer", outcome=rcode, reason=reason))
     return done(
@@ -1147,8 +1274,10 @@ async def _chase(name: str, qtype: str, find_zone: Any, admits: Any) -> _Chased:
                 f"{zone.name} (holding {name}) does not admit the client by allow-query, "
                 "so the chain is not followed",
             )
-        if zone.zone_type == "forward":
-            return _Chased(answers, "NOERROR", f"{name} falls in forward zone {zone.name}", True)
+        if zone.zone_type == "forward" or zone.zone_type in _HELD_ELSEWHERE:
+            return _Chased(
+                answers, "NOERROR", f"{name} falls in {zone.zone_type} zone {zone.name}", True
+            )
         za = _answer_in_zone(zone.name, zone.ttl, recs, name, qtype, zone.primary_ns)
         answers += za.answers
         if za.follow is None:

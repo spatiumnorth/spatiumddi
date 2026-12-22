@@ -38,6 +38,7 @@ import {
   Network,
   Package,
   Power,
+  Radar,
   Radio,
   Route as RouteIcon,
   Router as RouterIcon,
@@ -323,6 +324,12 @@ export const toolsNav: NavEntry[] = [
     module: "security.block_sync",
   },
   { label: "CIDR Calculator", icon: Calculator, to: "/tools/cidr" },
+  {
+    label: "DNS Simulator",
+    icon: Radar,
+    to: "/tools/dns-simulator",
+    module: "core.dns",
+  },
   {
     label: "Firewall Feeds",
     icon: Rss,

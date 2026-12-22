@@ -24,6 +24,7 @@ from app.models.dns import (
     DNSBlockListEntry,
     DNSBlockListException,
     DNSRecord,
+    DNSServer,
     DNSServerGroup,
     DNSServerOptions,
     DNSTSIGKey,
@@ -217,11 +218,11 @@ async def test_rpz_sinkhole_and_redirect_answers(db_session: AsyncSession) -> No
         sinkhole_ip="192.0.2.99",
     )
     r = await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname="track.test")
-    assert r.answers == ["track.test. 60 IN A 192.0.2.99"]
+    assert r.answers == ["track.test. 5 IN A 192.0.2.99"]
     r6 = await simulate_query(
         db_session, group_id=g.id, client_ip="10.0.0.1", qname="track.test", qtype="AAAA"
     )
-    assert r6.answers == ["track.test. 60 IN AAAA ::"]
+    assert r6.answers == ["track.test. 5 IN AAAA ::"]
     # exact entry: a subdomain is not covered
     sub = await simulate_query(
         db_session, group_id=g.id, client_ip="10.0.0.1", qname="x.track.test"
@@ -538,7 +539,7 @@ async def test_rpz_redirect_target_in_a_local_zone_is_chased(db_session: AsyncSe
     await db_session.flush()
     r = await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname="search.test")
     assert r.answers == [
-        "search.test. 60 IN CNAME www.safe.test.",
+        "search.test. 5 IN CNAME www.safe.test.",
         "www.safe.test. 3600 IN A 192.0.2.77",
     ]
 
@@ -676,3 +677,132 @@ async def test_mcp_tool_matches_rest_and_checks_permission(db_session: AsyncSess
         SimulateDNSQueryArgs(client_ip="10.0.0.1", name="www.mcp.test", group_id=str(g.id)),
     )
     assert out["answers"] == ["www.mcp.test. 3600 IN A 192.0.2.60"]
+
+
+@pytest.mark.asyncio
+async def test_list_policy_override_decides_the_block_answer(db_session: AsyncSession) -> None:
+    """#3575: ``rpz_policy`` replaces ``block_mode`` in what the agent renders."""
+    g = await _group(db_session)
+    await _blocklist(db_session, "nd", [("nd.test", False)], groups=[g], rpz_policy="nodata")
+    await _blocklist(db_session, "dr", [("dr.test", False)], groups=[g], rpz_policy="drop")
+    await _blocklist(
+        db_session,
+        "nx",
+        [("nx.test", False)],
+        groups=[g],
+        block_mode="sinkhole",
+        rpz_policy="nxdomain",
+    )
+
+    async def ask(name: str):
+        return await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname=name)
+
+    r = await ask("nd.test")
+    assert (r.disposition, r.rcode, r.answers) == ("rpz", "NOERROR", [])
+    assert r.rpz is not None and r.rpz.block_mode == "nodata"
+    r = await ask("dr.test")
+    assert (r.disposition, r.rcode) == ("rpz", "NO RESPONSE")
+    r = await ask("nx.test")
+    assert (r.rcode, r.answers) == ("NXDOMAIN", [])
+
+
+@pytest.mark.asyncio
+async def test_rewrite_ttl_is_capped_by_max_policy_ttl(db_session: AsyncSession) -> None:
+    g = await _group(db_session)
+    bl = await _blocklist(
+        db_session, "sink", [("s.test", False)], groups=[g], block_mode="sinkhole"
+    )
+
+    async def ask():
+        return await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname="s.test")
+
+    # BIND's default max-policy-ttl is 5 s, under the zone file's 60.
+    assert (await ask()).answers == ["s.test. 5 IN A 0.0.0.0"]
+    bl.rpz_max_policy_ttl = 3600
+    await db_session.flush()
+    assert (await ask()).answers == ["s.test. 60 IN A 0.0.0.0"]
+    bl.rpz_ede = "blocked"
+    await db_session.flush()
+    assert "Extended DNS Error 'blocked'" in next(
+        s.reason for s in (await ask()).steps if s.stage == "rpz"
+    )
+
+
+@pytest.mark.asyncio
+async def test_recursive_only_no_rewrites_for_a_client_that_may_not_recurse(
+    db_session: AsyncSession,
+) -> None:
+    g = await _group(db_session)
+    v = await _view(db_session, g, "all", ["any"], 0, recursion=False)
+    await _zone(db_session, g, "a.test.", v, [("www", "A", "192.0.2.1")])
+    bl = await _blocklist(
+        db_session, "l", [("www.a.test", False), ("gone.example", False)], groups=[g]
+    )
+
+    async def ask(name: str):
+        return await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname=name)
+
+    assert (await ask("www.a.test")).rcode == "NOERROR"
+    bl.rpz_recursive_only = False
+    await db_session.flush()
+    assert (await ask("www.a.test")).rcode == "NXDOMAIN"
+    # A name no zone holds is still refused before any policy.
+    assert (await ask("gone.example")).rcode == "REFUSED"
+
+
+@pytest.mark.asyncio
+async def test_blackholed_client_gets_no_response(db_session: AsyncSession) -> None:
+    g = await _group(db_session)
+    await _zone(db_session, g, "a.test.", None, [("www", "A", "192.0.2.1")])
+    db_session.add(DNSServerOptions(group_id=g.id, blackhole=["!10.0.0.9", "10.0.0.0/24"]))
+    await db_session.flush()
+
+    async def ask(ip: str):
+        return await simulate_query(db_session, group_id=g.id, client_ip=ip, qname="www.a.test")
+
+    r = await ask("10.0.0.5")
+    assert (r.disposition, r.rcode, r.answers) == ("dropped", "NO RESPONSE", [])
+    assert r.steps[0].stage == "blackhole"
+    assert (await ask("10.0.0.9")).rcode == "NOERROR"
+
+
+@pytest.mark.asyncio
+async def test_data_held_elsewhere_is_unknown_not_nxdomain(db_session: AsyncSession) -> None:
+    g = await _group(db_session)
+    await _zone(db_session, g, "sec.test.", zone_type="secondary", masters=["192.0.2.9"])
+    await _zone(db_session, g, "stub.test.", zone_type="stub", masters=["192.0.2.9"])
+    await _zone(db_session, g, "apex.test.", None, [("c", "CNAME", "x.sec.test.")])
+
+    for name in ("x.sec.test", "x.stub.test"):
+        r = await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname=name)
+        assert (r.disposition, r.rcode, r.answers) == ("unknown", "UNKNOWN", [])
+
+    r = await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname="c.apex.test")
+    assert any("secondary zone sec.test." in n for n in r.notes)
+
+
+@pytest.mark.asyncio
+async def test_forward_zone_needs_recursion_and_a_forwarder(db_session: AsyncSession) -> None:
+    g = await _group(db_session)
+    await _zone(db_session, g, "fwd.test.", zone_type="forward", forwarders=["192.0.2.9"])
+    await _zone(db_session, g, "empty.test.", zone_type="forward", forwarders=[])
+
+    async def ask(ip: str, name: str):
+        return await simulate_query(db_session, group_id=g.id, client_ip=ip, qname=name)
+
+    assert (await ask("10.0.0.1", "a.fwd.test")).disposition == "forward"
+    # 203.0.113.0/24 is outside the default allow-recursion.
+    assert (await ask("203.0.113.5", "a.fwd.test")).rcode == "REFUSED"
+    # The agent renders no zone without a forwarder: the name is recursed for.
+    r = await ask("10.0.0.1", "a.empty.test")
+    assert (r.disposition, r.zone) == ("recursion", None)
+    assert any("empty.test. is not served" in n for n in r.notes)
+
+
+@pytest.mark.asyncio
+async def test_other_drivers_are_said_to_be_unmodelled(db_session: AsyncSession) -> None:
+    g = await _group(db_session)
+    db_session.add(DNSServer(group_id=g.id, name="w1", driver="windows_dns", host="192.0.2.4"))
+    await db_session.flush()
+    r = await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname="a.test")
+    assert any("windows_dns, not BIND9" in n for n in r.notes)
