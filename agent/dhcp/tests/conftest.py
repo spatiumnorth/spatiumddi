@@ -51,3 +51,24 @@ def _reset_reauth_state() -> Iterator[None]:
     bootstrap._reset_reauth_state()
     yield
     bootstrap._reset_reauth_state()
+
+
+class FakeListenSocket:
+    """Stands in for the packet socket, which needs ``CAP_NET_RAW``."""
+
+    closed = False
+
+    def __init__(self, iface: str, bpf_filter: str) -> None:
+        self.wanted = iface
+        self.filter = bpf_filter
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def _no_packet_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spatium_dhcp_agent import scapy_sniff
+
+    monkeypatch.setattr(scapy_sniff, "open_listen_socket", FakeListenSocket)
+    monkeypatch.setattr(scapy_sniff._follower, "add", lambda _sock: None)

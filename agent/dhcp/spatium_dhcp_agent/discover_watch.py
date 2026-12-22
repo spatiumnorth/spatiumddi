@@ -46,8 +46,10 @@ from .push import CPPoster, disabled_spool, late_bound
 from .scapy_sniff import (
     SNIFFER_SETTLE_SECONDS,
     bind_relay_source_ports,
+    close_sniffer,
+    open_sniffer,
     report_sniffer_died,
-    sniff_interfaces,
+    report_sniffer_failure,
     sniffer_alive,
 )
 from .spool import Shipper, Spool
@@ -243,16 +245,16 @@ class DiscoverWatchShipper:
             log.warning("discover_watch_scapy_missing", error=str(exc))
             return False
         try:
-            self._sniffer = AsyncSniffer(
-                iface=sniff_interfaces(self.iface),
-                filter="udp and dst port 67",
-                prn=self._on_packet,
-                store=False,
+            self._sniffer = open_sniffer(
+                AsyncSniffer,
+                self.iface,
+                "udp and dst port 67",
+                self._on_packet,
             )
             self._sniffer.start()
         except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "discover_watch_sniffer_start_failed", iface=self.iface, error=str(exc)
+            report_sniffer_failure(
+                log, "discover_watch_sniffer_start_failed", exc, self.iface
             )
             self._sniffer = None
             return False
@@ -315,7 +317,7 @@ class DiscoverWatchShipper:
             self._stop.wait(timeout=1.0)
         if self._sniffer is not None:
             try:
-                self._sniffer.stop()
+                close_sniffer(self._sniffer)
             except Exception as exc:  # noqa: BLE001
                 log.debug("discover_watch_sniffer_stop_failed", error=str(exc))
         self.sniffing = False
