@@ -1008,8 +1008,7 @@ Methods (run together per pass):
   is up. No raw sockets / CAP_NET_RAW required. When the worker sits on the
   swept network, a ping to an address nobody holds waits for ARP and keeps its
   share of the socket's send buffer. The sweep waits for room and sends to the
-  same host again, so a mostly empty subnet takes longer: about 3 s per few
-  hundred empty addresses. The waiting is bounded (30 s plus 50 ms per host).
+  same host again (for each step at most 30 s plus 50 ms per host).
   A host that could not be pinged, for that or for any other send error, is
   logged (`ipam.discovery.hosts_not_pinged`), listed on the sweep's audit row
   as `not_probed`, and not reported as `in_ipam_not_seen` while that sweep is
@@ -1032,6 +1031,48 @@ Reconciliation writes (`services/ipam/discovery.reconcile_subnet`):
 Operator-locked rows (`user_modified_at` set) keep their status; a
 sweep only refreshes their `last_seen_at`. Subnets larger than a /20
 (`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped.
+
+#### Pacing: the neighbour table (#6123)
+
+To ping an address on its own network, a host asks ARP for it and holds a
+neighbour table entry. Where the worker reaches the LAN through its node
+(appliance, Kubernetes, Compose) that is the node's table: 1024 entries by
+default (`gc_thresh3`), shared by the node and all its containers. A full table
+drops further pings **without telling the sender**, so nothing could be listed
+as `not_probed`. The sweep therefore never asks faster than the table can take:
+
+- All sweeps share one budget of **512 addresses**, kept in Redis. A sweep books
+  up to 256 at a time.
+- A silent address is charged for 3.5 s, one that answered for 50 s, which is
+  as long as Linux keeps its entry.
+
+Time for one sweep with no other running:
+
+| Subnet | Few addresses answer | Every address answers |
+|---|---|---|
+| /24 | 2 s | 2 s |
+| /23 | 2 s | 2 s |
+| /22 | 6.5 s | about 55 s |
+| /20 | 27 s | about 6 minutes |
+
+A larger subnet (/16 included) is not swept. Sweeps that run at once take turns,
+so together they take about as long as one after the other. One that could not
+start within 15 s is put back on the queue, to leave the worker free, and runs
+later; **Discover now** then answers later too.
+
+The nmap `subnet_sweep` preset paces itself and does not draw on this budget:
+on a flat /20 on the node's own network it can miss hosts.
+
+The budget is one for the whole installation, and it cannot tell a subnet behind
+a router (which takes no entries) from one on the node's own network. It also
+cannot see what else fills the table. A host that has much else to talk to on
+a flat network wants higher limits (the appliance ships 1024 / 4096 / 8192):
+
+```
+net.ipv4.neigh.default.gc_thresh1 = 1024
+net.ipv4.neigh.default.gc_thresh2 = 4096
+net.ipv4.neigh.default.gc_thresh3 = 8192
+```
 
 ### Reconciliation Report
 

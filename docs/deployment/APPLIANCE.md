@@ -1532,6 +1532,16 @@ PriorityClass order, and `dns-bind9` runs in `spatium-service`, the highest
 of the three (#983), so the control plane is evicted before it: the limit,
 not eviction, is what stops it.
 
+### Neighbour (ARP) table (#6123)
+
+A node has one neighbour table, shared with every pod, and the Linux default
+limit of 1024 entries (`gc_thresh3`) is reached on a flat /22. A full table
+drops packets to new neighbours without an error to the sender and logs
+`neighbor table overflow`. The image raises the three limits to 1024 / 4096 /
+8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep does not rely
+on it: it stays within 512 entries on any host
+([IPAM.md](../features/IPAM.md#ip-discovery)).
+
 ### What is deliberately not set
 
 `disable-network-policy: true` stays on. The old rationale ("single node,

@@ -128,7 +128,7 @@ async def test_a_host_that_was_not_pinged_is_not_reported_as_unseen(
     await db_session.commit()
     left = {"192.0.2.250", "192.0.2.251", "192.0.2.253"}
 
-    async def sweep(_network: str) -> SweepResult:
+    async def sweep(_network: str, **_kwargs: object) -> SweepResult:
         return SweepResult(not_probed=left, icmp_used=True)
 
     monkeypatch.setattr(task, "sweep_subnet", sweep)
@@ -171,7 +171,7 @@ async def test_the_tcp_fallback_tells_no_route_from_no_answer(
     async def connect(_host: str, _port: int) -> None:
         raise OSError(number, "refused")
 
-    async def no_icmp(_hosts: list[str], _timeout: float) -> None:
+    async def no_icmp(*_args: object) -> None:
         return None
 
     monkeypatch.setattr(discovery.asyncio, "open_connection", connect)

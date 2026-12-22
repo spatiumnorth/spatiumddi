@@ -448,6 +448,17 @@ _RESTORE_LOCK_PATH = os.path.join(
 
 
 @pytest.fixture(autouse=True)
+def _fresh_sweep_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The discovery sweep's neighbour budget lives in Redis and outlasts a
+    test; give each one its own, in memory (#6123)."""
+    from app.services.ipam import sweep_budget
+
+    budget = sweep_budget.LocalBudget()
+    monkeypatch.setattr(sweep_budget, "get_budget", lambda: budget)
+    monkeypatch.setattr(sweep_budget, "_local", sweep_budget.LocalBudget())
+
+
+@pytest.fixture(autouse=True)
 def _serialise_restore_replays(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     import asyncio
     import fcntl

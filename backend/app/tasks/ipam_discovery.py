@@ -23,6 +23,7 @@ refreshes ``last_seen_at``.
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -39,6 +40,7 @@ from app.models.audit import AuditLog
 from app.models.ipam import Subnet
 from app.services.ipam.discovery import pack_ranges, reconcile_subnet, sweep_subnet
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.sweep_budget import SweepBusy
 
 logger = structlog.get_logger(__name__)
 
@@ -46,6 +48,12 @@ logger = structlog.get_logger(__name__)
 # is hashtext(subnet_id); this int just separates the keyspace from any other
 # two-int advisory lock in the app.
 _DISCOVERY_LOCK_NS = 0x1DA_D15C  # "IPAM DISC"
+
+
+# Longest a sweep holds its worker slot waiting for other sweeps before its first
+# ping; past that it is queued again instead (#6123).
+_MAX_START_WAIT_S = 15.0
+_MAX_BUSY_DEFERS = 1000
 
 
 async def _run_subnet_discovery_async(
@@ -137,7 +145,13 @@ async def _run_subnet_discovery_async(
                     "do_not_probe": probe.as_dict(),
                 }
 
-            sweep = await sweep_subnet(str(subnet.network))
+            try:
+                sweep = await sweep_subnet(str(subnet.network), max_start_wait=_MAX_START_WAIT_S)
+            except SweepBusy as busy:
+                logger.info(
+                    "ipam.discovery.deferred", subnet_id=subnet_id_str, wait_s=round(busy.wait)
+                )
+                return {"status": "deferred", "reason": "sweeps_busy", "wait": busy.wait}
             if sweep is None:
                 # IPv6 or larger than MAX_SWEEP_HOSTS — stamp the run so
                 # the dispatcher doesn't re-pick it every tick, but do no
@@ -199,13 +213,16 @@ async def _run_subnet_discovery_async(
 )
 @single_flight(lambda subnet_id_str, dispatched_at=None: subnet_id_str)
 def run_subnet_discovery(
-    self: Any, subnet_id_str: str, dispatched_at: str | None = None  # noqa: ARG001
+    self: Any, subnet_id_str: str, dispatched_at: str | None = None
 ) -> dict[str, Any]:
     """Sweep one subnet + reconcile. Invoked on-demand and by the beat
     dispatcher (which passes ``dispatched_at``, an ISO timestamp, so a copy
     queued behind a running sweep skips once that sweep has stamped the
     subnet — #4432)."""
-    return asyncio.run(_run_subnet_discovery_async(subnet_id_str, dispatched_at))
+    outcome = asyncio.run(_run_subnet_discovery_async(subnet_id_str, dispatched_at))
+    if outcome.get("status") == "deferred":
+        raise self.retry(countdown=math.ceil(outcome["wait"]), max_retries=_MAX_BUSY_DEFERS)
+    return outcome
 
 
 async def _dispatch_due_async() -> int:
