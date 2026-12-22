@@ -9,3 +9,4 @@
   and the `find_ip_timeline` Copilot tool read data that is already
   collected, and each source is returned only to a caller who may read
   it elsewhere.
+  Screenshot: none — the timeline is a dialog inside Edit IP Address, not a page of its own
