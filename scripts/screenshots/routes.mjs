@@ -284,4 +284,11 @@ export const routes = [
     cropTo: { text: "Answered by", up: 2 },
     cropPad: 6,
   },
+  {
+    // The report over the demo seed: corp.example.com's A records, against IPAM.
+    name: "dns-dangling-records",
+    path: "/dns/dangling",
+    waitFor: "h1, h2",
+    steps: [{ waitFor: { css: "table tbody tr" } }],
+  },
 ];
