@@ -439,19 +439,19 @@ async def test_a_reservation_cannot_take_the_name_of_its_addresss_own_alias(
     assert r.status_code == 409, r.text
     assert (await client.get(create, headers=headers)).json() == []
 
-    # A reservation moved onto the address, carrying the alias's name.
+    # A reservation moved onto the address, taking the alias's name.
     r = await client.post(
         create,
         headers=headers,
         json={
             "ip_address": "10.98.5.40",
             "mac_address": "02:60:01:02:0a:0c",
-            "hostname": "door-12",
+            "hostname": "spare",
         },
     )
     assert r.status_code == 201, r.text
     moved = f"/api/v1/dhcp/statics/{r.json()['id']}"
-    r = await client.put(moved, headers=headers, json={"ip_address": ADDR})
+    r = await client.put(moved, headers=headers, json={"ip_address": ADDR, "hostname": "door-12"})
     assert r.status_code == 409, r.text
     assert await _served(db_session, ip_id) == before
     assert (await client.delete(moved, headers=headers)).status_code == 204
@@ -548,7 +548,7 @@ async def test_an_import_onto_the_aliass_name_keeps_the_old_name_and_says_so(
     )
 
     assert r.status_code == 200, r.text
-    assert any("door-12" in e and "left as it was" in e for e in r.json()["errors"]), r.text
+    assert any("door-12" in e and "holds a CNAME" in e for e in r.json()["errors"]), r.text
     assert await _served(db_session, ip_id) == before
 
 

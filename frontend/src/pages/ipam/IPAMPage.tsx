@@ -8595,11 +8595,29 @@ export function DnsSyncModal({
               {data.missing.length === 0 &&
                 data.mismatched.length === 0 &&
                 data.stale.length === 0 &&
+                !data.blocked?.length &&
                 !result && (
                   <p className="text-sm text-emerald-600">
                     ✓ In sync — no drift detected.
                   </p>
                 )}
+
+              {/* #6090 — listed, never applied: a CNAME holds the name. */}
+              {(data.blocked?.length ?? 0) > 0 && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                  <p className="font-semibold">
+                    Name held by a CNAME ({data.blocked!.length})
+                  </p>
+                  <ul className="mt-1 space-y-1">
+                    {data.blocked!.map((b) => (
+                      <li key={`${b.ip_id}:${b.zone_id}`} className="break-all">
+                        <span className="font-mono">{b.ip_address}</span>{" "}
+                        {b.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {/* Missing */}
               {data.missing.length > 0 && (
@@ -12245,13 +12263,19 @@ export function BulkEditAddressesModal({
       qc.invalidateQueries({ queryKey: ["blocks"] });
       if (subnetId)
         qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
-      if (res.skipped.length > 0) {
+      const warnings = res.warnings ?? [];
+      if (res.skipped.length > 0 || warnings.length > 0) {
         // Say why (#3905): a delegate's rows outside its address set are not
-        // "system/orphan rows". Older servers send no reasons.
+        // "system/orphan rows". Older servers send no reasons. A row whose DNS
+        // could not follow the edit is said too (#6090).
         const reasons = [...new Set(Object.values(res.skipped_reasons ?? {}))];
+        const skipped =
+          res.skipped.length > 0
+            ? `; ${res.skipped.length} skipped` +
+              (reasons.length > 0 ? `. ${reasons.join(" ")}` : ".")
+            : ".";
         setError(
-          `${res.updated_count} updated; ${res.skipped.length} skipped` +
-            (reasons.length > 0 ? `. ${reasons.join(" ")}` : "."),
+          [`${res.updated_count} updated${skipped}`, ...warnings].join(" "),
         );
         // #516 — 1.2 s was too short to read the skipped-rows report (the
         // only place it surfaces). Give the operator time to see it.

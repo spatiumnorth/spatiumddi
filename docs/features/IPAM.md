@@ -1820,19 +1820,31 @@ name, the Trash refuses to restore a CNAME alias by hand (409): it would carry
 the name given up. Naming the address in Edit IP is the way back, and answers
 409 itself when another record has taken an alias's name meanwhile.
 
-**An address cannot be named after its own alias.** A name that holds a CNAME
-holds nothing else, so Edit IP answers 409, and so does creating, renaming or
-moving a DHCP reservation onto such a name (REST and the Copilot), before
-anything is written. Delete the alias first, or pick another name. A sync that
-cannot ask (an import, a DHCP pull or cutover, a lease, a restore from Trash)
-changes nothing in DNS instead: the address's records, PTR and aliases stay on
-the old name, and an import reports it in its result. Delete the alias and the
+**An address cannot be named after a CNAME** (#1441, #6090), its own alias or
+anyone else's: a name that holds a CNAME holds nothing else. Creating an
+address, Next available, Edit IP, and creating, renaming or moving a DHCP
+reservation (REST and the Copilot) answer 409 before anything is written,
+naming the record that holds the name (only the rule, to a user who cannot read
+the zone). Bulk allocate counts such a name as a name collision.
+
+What cannot be asked (a bulk zone change, an import, a DHCP pull or cutover, a
+lease, a restore from Trash) keeps the address's records, PTR and aliases on
+the **old name** until the new one can be published, and reports it where it
+has a result to report it in. Delete the CNAME and the next Sync DNS,
+auto-sync or save publishes the new name and removes the old records. An
+address with nothing published yet publishes nothing, neither A / AAAA nor PTR.
+A lease whose client asks for a CNAME's name keeps the name the address is
+already published under.
+
+The address's own CNAME alias is treated the same way. Delete the alias and the
 next sync publishes the new name. A CNAME alias you pointed somewhere else is
-treated like anyone else's CNAME: no record is written at that name.
+treated like anyone else's CNAME.
 
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
-points it at the current name.
+points it at the current name. It lists an address whose name a CNAME holds
+under **Name held by a CNAME**, with the reason, and offers nothing to create,
+change or remove for it.
 
 ### ✅ 15.7 IP Alias Refresh + Delete Confirmation
 
