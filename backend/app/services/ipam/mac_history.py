@@ -37,8 +37,13 @@ async def record_mac_history(
     source of a real sighting (``OBSERVED_SOURCES``), nor moves its
     ``last_seen``: every IPAM save lands here, MAC changed or not, and the save's
     time would read as the time the MAC answered (#6037). The lease pull is
-    itself a sighting, so it does both. It also restarts ``first_seen`` on a row
-    that was only typed, as :func:`record_mac_observation` does.
+    itself a sighting, so it does both.
+
+    A typed write (``TYPED_SOURCES``) does not replace a mirror's source either:
+    the row would drop out of the new-device queue as merely typed, and a mirror
+    only writes again when the MAC changes. When anything else reports a row that
+    was only typed, ``first_seen`` restarts, as in
+    :func:`record_mac_observation`.
 
     A first-ever sighting is stamped with the new-device ``classification`` and
     ``is_randomized`` flag, the same as ``record_mac_observation`` (#5957);
@@ -70,11 +75,14 @@ async def record_mac_history(
                               WHEN NOT :observed AND ip_mac_history.source = ANY(:sightings)
                               THEN ip_mac_history.last_seen ELSE now() END,
                           first_seen = CASE
-                              WHEN :observed AND ip_mac_history.source = ANY(:typed)
+                              WHEN NOT :typed_write AND ip_mac_history.source = ANY(:typed)
                               THEN now() ELSE ip_mac_history.first_seen END,
                           source = CASE
                               WHEN NOT :observed AND ip_mac_history.source = ANY(:sightings)
-                              THEN ip_mac_history.source ELSE EXCLUDED.source END,
+                              THEN ip_mac_history.source
+                              WHEN :typed_write AND ip_mac_history.source <> ALL(:typed)
+                              THEN ip_mac_history.source
+                              ELSE EXCLUDED.source END,
                           is_randomized = EXCLUDED.is_randomized
             """),
         {
@@ -85,6 +93,7 @@ async def record_mac_history(
             "observed": source in OBSERVED_SOURCES,
             "sightings": sorted(OBSERVED_SOURCES),
             "typed": sorted(TYPED_SOURCES),
+            "typed_write": source in TYPED_SOURCES,
             "is_randomized": is_locally_administered(mac_address),
         },
     )

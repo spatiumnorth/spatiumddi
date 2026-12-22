@@ -157,3 +157,61 @@ async def test_e911_does_not_infer_a_mac_from_a_typed_row(db_session: AsyncSessi
     await db_session.commit()
     mac, _ = await _mac_from_ip(db_session, "10.57.0.5", now, subnet=None)
     assert mac == GLOBAL_MAC
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mirror", ["unifi", "proxmox"])
+async def test_a_save_does_not_turn_a_mirrored_mac_into_a_typed_one(
+    db_session: AsyncSession, mirror: str
+) -> None:
+    ip = await _ip(db_session)
+    ip.status = "dhcp"
+    await db_session.flush()
+    await record_mac_history(db_session, ip.id, GLOBAL_MAC, source=mirror)
+    # An address save or a reservation writes the same MAC again.
+    await record_mac_history(db_session, ip.id, GLOBAL_MAC, source="ipam")
+    await record_mac_history(db_session, ip.id, GLOBAL_MAC, source="dhcp_static")
+    await db_session.commit()
+
+    ((_, _, message),) = await _matching_new_mac_seen_subjects(db_session, NEW_MAC)
+    assert f"(source: {mirror})" in message
+    mac, _ = await _mac_from_ip(db_session, "10.57.0.5", datetime.now(UTC), subnet=None)
+    assert mac == GLOBAL_MAC
+
+
+@pytest.mark.asyncio
+async def test_a_typed_mac_a_mirror_then_reports_is_first_seen_then(
+    db_session: AsyncSession,
+) -> None:
+    ip = await _ip(db_session)
+    ip.status = "dhcp"
+    await db_session.flush()
+    await record_mac_history(db_session, ip.id, GLOBAL_MAC, source="ipam")
+    row = await _hist(db_session, ip)
+    then = await _age(db_session, row, days=30)
+
+    await record_mac_history(db_session, ip.id, GLOBAL_MAC, source="unifi")
+    await db_session.commit()
+    await db_session.refresh(row)
+    assert row.first_seen > then
+    ((_, _, message),) = await _matching_new_mac_seen_subjects(db_session, NEW_MAC)
+    assert "(source: unifi)" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spelling", ["00:11:22:33:44:AA", "00-11-22-33-44-aa", "0011.2233.44aa", "0011223344AA"]
+)
+async def test_every_spelling_of_a_typed_mac_is_the_same_row(
+    db_session: AsyncSession, spelling: str
+) -> None:
+    ip = await _ip(db_session)
+    ip.status = "dhcp"
+    await db_session.flush()
+    await record_mac_history(db_session, ip.id, spelling, source="ipam")
+    assert await _matching_new_mac_seen_subjects(db_session, NEW_MAC) == []
+
+    result = await record_mac_observation(db_session, ip.id, "00:11:22:33:44:aa")
+    await db_session.commit()
+    assert result is not None and result.is_first_seen_new
+    assert len(await _matching_new_mac_seen_subjects(db_session, NEW_MAC)) == 1

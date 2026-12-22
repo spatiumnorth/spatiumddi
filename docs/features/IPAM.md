@@ -1049,7 +1049,7 @@ classification layer:
 | Column | Meaning |
 |---|---|
 | `classification` | `new` (never seen — raises the alert) · `acknowledged` (operator dismissed this `(ip, mac)`) · `known` (allowlisted, or on an allocated/reserved/static IP) |
-| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting, nor moves its `last_seen`. A MAC only typed (`ipam`, `dhcp_static`) is not in the `new` queue, its counts or the alert; when it is first seen its `first_seen` restarts |
+| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting, nor moves its `last_seen`, and a typed write (`ipam`, `dhcp_static`) never replaces `unifi` or `proxmox` either. A MAC only typed (`ipam`, `dhcp_static`) is not in the `new` queue, its counts or the alert; when it is first seen its `first_seen` restarts |
 | `is_randomized` | the MAC's locally-administered (privacy-randomised) bit is set — flagged, and skipped by the default alert so reconnecting phones don't storm |
 
 **Detection sources** (all route through

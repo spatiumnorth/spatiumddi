@@ -11533,12 +11533,13 @@ class MacHistoryEntry(BaseModel):
 async def list_mac_history(
     address_id: uuid.UUID, current_user: CurrentUser, db: DB
 ) -> list[MacHistoryEntry]:
-    """List every distinct MAC ever observed on this IP, newest first.
+    """List every distinct MAC seen on or written to this IP, newest first.
 
     The history is appended on every IP create/update where a MAC is
     present — see ``_record_mac_history``. Each entry carries the
-    ``first_seen`` (initial insert) and ``last_seen`` (most recent
-    bump) timestamps; the spread tells operators how long the MAC
+    ``first_seen`` (initial insert, or the first sighting of a MAC
+    that was only typed) and ``last_seen`` (the latest sighting, or
+    the latest write when there was none) timestamps; the spread tells operators how long the MAC
     has been associated with the IP. Permission gate is the same
     ``read:ip_address`` the parent endpoint uses (router-level).
     """
@@ -11784,10 +11785,10 @@ async def update_address(
     # ``reserved_until`` can't accidentally trip the sweeper later.
     if "status" in changes and ip.status != "reserved":
         ip.reserved_until = None
-    # On every successful update, if the row carries a MAC, bump
-    # the history. Touching the MAC triggers a new (or refreshed)
-    # row; leaving it alone refreshes ``last_seen`` for the
-    # existing observation.
+    # On every successful update, if the row carries a MAC, record it.
+    # Touching the MAC adds (or refreshes) a row; leaving it alone
+    # refreshes ``last_seen`` unless the MAC has been seen on the
+    # network, whose time a save does not move (#6037).
     if ip.mac_address:
         await _record_mac_history(db, ip.id, str(ip.mac_address))
     if soft_field_actually_changed:
