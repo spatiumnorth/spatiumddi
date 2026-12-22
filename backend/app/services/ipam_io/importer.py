@@ -56,6 +56,7 @@ from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
+    address_delete_audit,
     boundary_rows,
     create_placeholder_rows,
     find_untouched_gateway_row,
@@ -731,8 +732,10 @@ async def commit_import(
                     existing.vlan_id = vlan_id
                 if vxlan_id is not None:
                     existing.vxlan_id = vxlan_id
+                gateway_delete: AuditLog | None = None  # #6149
                 if old_gateway_row is not None:
                     await _sync_dns_record(db, old_gateway_row, existing, action="delete")
+                    gateway_delete = address_delete_audit(current_user, old_gateway_row)
                     await db.delete(old_gateway_row)
                     await db.flush()
                 if gateway:
@@ -749,6 +752,8 @@ async def commit_import(
                     existing.custom_fields = merged
                 if tags:
                     existing.tags = {**(existing.tags or {}), **tags}
+                if gateway_delete is not None:
+                    db.add(gateway_delete)
                 db.add(
                     AuditLog(
                         user_id=current_user.id,

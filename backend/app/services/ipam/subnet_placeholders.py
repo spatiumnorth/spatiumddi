@@ -24,6 +24,7 @@ from typing import Any
 from sqlalchemy import ColumnElement, and_, exists, false, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit import AuditLog
 from app.models.dhcp import DHCPStaticAssignment
 from app.models.ipam import IPAddress, Subnet
 from app.services.ipam.address_create_rules import reclaim_available_row
@@ -65,6 +66,25 @@ def boundary_rows(net: IPNetwork, kind: str | None = "unicast") -> list[tuple[st
 GATEWAY_STATUS = "reserved"
 GATEWAY_DESCRIPTION = "Gateway"
 GATEWAY_HOSTNAME = "gateway"
+
+
+def address_delete_audit(user: Any, row: IPAddress) -> AuditLog:
+    """The ``delete`` row for an address a subnet operation removes by itself:
+    an old Gateway, network or broadcast row (#6149), in the shape of the other
+    address deletes. Build it before the row is deleted, and add it to the
+    session only after the operation's last zone write: the flush of an audit
+    row takes the audit-chain lock, which comes after zone rows (#3503)."""
+    return AuditLog(
+        user_id=getattr(user, "id", None),
+        user_display_name=getattr(user, "display_name", "system"),
+        auth_source=getattr(user, "auth_source", "system"),
+        action="delete",
+        resource_type="ip_address",
+        resource_id=str(row.id),
+        resource_display=str(row.address),
+        old_value={"address": str(row.address), "status": row.status},
+        result="success",
+    )
 
 
 async def registry_referenced_ip_ids(
