@@ -107,6 +107,7 @@ from app.services.dhcp.ipam_mirror import (
     lease_hostname_suppressed_subnets,
 )
 from app.services.dhcp.lease_cleanup import address_still_held
+from app.services.dhcp.lease_history import RecordedLeaseEnds
 from app.services.dhcp.normalize import canonical_duid, norm_duid, norm_ip, norm_mac
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import keep_row_if_bound
@@ -1533,6 +1534,15 @@ async def agent_lease_events(
                 return True
         return False
 
+    # #6051 — the ends this batch reports that history already holds: read
+    # once for the batch, after the lease rows are locked, so an expiry sweep
+    # that recorded one has committed.
+    recorded_ends = await RecordedLeaseEnds.load(
+        db,
+        server_ids=[server.id],
+        addresses=[ev.ip_address for ev in events if ev.deleted or ev.state != "active"],
+    )
+
     # Upsert every DHCPLease first, then a single flush so new rows get
     # their ids before we wire dhcp_lease_id on the IPAM mirror.
     upserted = 0
@@ -1551,6 +1561,7 @@ async def agent_lease_events(
         # — which filters `expires_at IS NOT NULL` — can never reap the row.
         expires_at = ev.expires_at or ev.ends_at
         lease = lease_by_key.get(key)
+        cut_short = False
         if ev.deleted:
             # #1287 — a deletion record never creates a lease (re-provision
             # had just removed it) and never rewrites a listed one's start.
@@ -1562,6 +1573,7 @@ async def agent_lease_events(
             lease.state = "expired"
             if lease.ends_at is None or _utc(lease.ends_at) > now:
                 lease.ends_at = now
+                cut_short = True
             if lease.expires_at is None or _utc(lease.expires_at) > now:
                 lease.expires_at = now
             lease.last_seen_at = now
@@ -1610,6 +1622,23 @@ async def agent_lease_events(
                 # the live scope its address resolves to now (a new scope on
                 # the same subnet), which keeps the old scope's teardown off it.
                 lease.scope_id = _scope_for_ip(ev.ip_address)
+        if ev.deleted or ev.state != "active":
+            # #6051 — the lease ended: record who held the address, here, as
+            # a later grant in this batch rewrites the row. A deletion record
+            # that cut the lease short was not an expiry (a release, or a
+            # ``lease4-del``). Kea's end time can lie ahead of a release or a
+            # decline, which is over by the time it is reported.
+            ends_at = lease.ends_at or lease.expires_at
+            recorded_ends.record(
+                db,
+                lease,
+                lease_state="removed" if cut_short else lease.state,
+                expired_at=(
+                    min(_utc(ends_at), now)
+                    if ends_at is not None and lease.starts_at is not None
+                    else now
+                ),
+            )
         upserted += 1
     try:
         await db.flush()

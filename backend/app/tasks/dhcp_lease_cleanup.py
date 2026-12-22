@@ -34,7 +34,7 @@ from app.services.dhcp.lease_cleanup import (
     tear_down_scope_leases,
     trashed_scopes_with_leases,
 )
-from app.services.dhcp.lease_history import record_lease_history
+from app.services.dhcp.lease_history import RecordedLeaseEnds
 from app.services.dhcp.normalize import norm_ip
 from app.services.dns.record_ops import purge_trashed_address_records
 
@@ -59,12 +59,18 @@ EXPIRY_GRACE = timedelta(minutes=5)
 
 # How long a lease may sit in ``expired`` before the row itself is hard-deleted.
 # Agent-based (Kea) drivers have no absence-delete reconciler — pull_leases only
-# runs for agentless drivers, and the agent's expired-event branch drops just
-# the IPAM mirror — so expired lease rows would otherwise linger in the DHCP
-# view forever (#478). Kept generous so a recent expiry stays visible for a day;
-# lease *history* is permanent regardless, so deleting the live row loses
-# nothing and a renewal just creates a fresh active row.
+# runs for agentless drivers, and the agent's ended-lease branch drops just
+# the IPAM mirror — so ended lease rows (``expired``, and ``released`` /
+# ``declined``, #6051) would otherwise linger in the DHCP view forever (#478).
+# Counted from the lease's expiry, and kept generous so a recent end stays
+# visible for a day. The end is in lease history (kept for
+# ``dhcp_lease_history_retention_days``) before the live row goes: whoever saw
+# it end wrote it, and the sweep writes it for a row nobody did. A renewal just
+# creates a fresh active row.
 EXPIRED_DELETE_GRACE = timedelta(hours=24)
+
+# The ended states the second pass deletes.
+_ENDED_STATES = ("expired", "released", "declined")
 
 
 def _write_order(subnet_id: Any, address: Any) -> tuple[str, int, int, str]:
@@ -104,7 +110,7 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
         # the lock is granted, and the sweep leaves it alone instead of
         # stamping the renewed lease ``expired``.
         #
-        # #3624 — the second pass's rows (``expired`` past the longer grace)
+        # #3624 — the second pass's rows (ended, past the longer grace)
         # are locked in the same statement, not when their DELETE flushes. That
         # flush came after the DDNS revokes below, which hold zone rows: a
         # lease-events batch renewing one of those leases holds its row, then
@@ -118,7 +124,10 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
                 DHCPLease.expires_at.is_not(None),
                 or_(
                     and_(DHCPLease.state == "active", DHCPLease.expires_at < cutoff),
-                    and_(DHCPLease.state == "expired", DHCPLease.expires_at < delete_cutoff),
+                    and_(
+                        DHCPLease.state.in_(_ENDED_STATES),
+                        DHCPLease.expires_at < delete_cutoff,
+                    ),
                 ),
             )
             .order_by(DHCPLease.id)
@@ -126,6 +135,13 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
             .execution_options(populate_existing=True)
         )
         locked = list(res.scalars().all())
+        # #6051: the ends already in history (the agent reports them, and its
+        # replays can put a swept lease back), read once for the whole pass.
+        recorded_ends = await RecordedLeaseEnds.load(
+            db,
+            server_ids=[lease.server_id for lease in locked],
+            addresses=[lease.ip_address for lease in locked],
+        )
         cleaned = 0
         freed_addresses: list[str] = []
         touched_subnets: set[Any] = set()  # recounted once below (#3345)
@@ -150,7 +166,7 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
         resolved: list[tuple[DHCPLease, Any]] = []
         for lease in locked:
             if lease.state != "active":
-                continue  # already expired: only the second pass wants it
+                continue  # already ended: only the second pass wants it
             resolved.append((lease, await _resolve_lease_subnet_id(db, lease, subnet_cache)))
         resolved.sort(key=lambda pair: _write_order(pair[1], pair[0].ip_address))
 
@@ -161,7 +177,7 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
             # the time-based sweep label (vs ``removed`` from the
             # pull-leases absence-delete branch) so consumers can tell
             # the two apart.
-            record_lease_history(db, lease, lease_state="expired", expired_at=now_ts)
+            recorded_ends.record(db, lease, lease_state="expired", expired_at=now_ts)
             lease.state = "expired"
             # Remove the mirrored IPAM row if auto_from_lease — but only
             # within this lease's owning subnet. An address-only lookup
@@ -222,15 +238,22 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
             freed_addresses.append(str(row.address))
             cleaned += 1
 
-        # Second pass — hard-delete leases that have sat in ``expired`` past the
-        # longer grace so they stop lingering in the DHCP view (#478). History
-        # was already stamped when the lease flipped to expired, and the mirror
-        # was dropped above / by the agent, so this only removes the dead row.
-        # Taken from the rows locked above (#3624): every one is ``expired``
+        # Second pass — hard-delete leases that ended and are past the longer
+        # grace, so they stop lingering in the DHCP view (#478). The mirror was
+        # dropped above / by the agent, so this only removes the dead row.
+        # History normally holds the end already; a row ended before the agent's
+        # report wrote one (#6051) is recorded now, its last chance.
+        # Taken from the rows locked above (#3624): every one has ended
         # by now, including a lease the first pass has just expired, as before.
         deleted = 0
         for lease in locked:
             if lease.expires_at is not None and lease.expires_at < delete_cutoff:
+                recorded_ends.record(
+                    db,
+                    lease,
+                    lease_state=lease.state,
+                    expired_at=min(lease.ends_at or lease.expires_at, now_ts),
+                )
                 await db.delete(lease)
                 deleted += 1
 

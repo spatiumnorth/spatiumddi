@@ -39,7 +39,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
 from app.models.ipam import IPAddress, Subnet
-from app.services.dhcp.lease_history import record_lease_history
+from app.services.dhcp.lease_history import RecordedLeaseEnds
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import keep_row_if_bound
 from app.services.integration_ownership import INTEGRATION_OWNERSHIP_FKS
@@ -225,8 +225,8 @@ async def purge_lease(
       3. revoke any DDNS the mirror published (best-effort; a DNS hiccup must
          never block the delete) BEFORE deleting the mirror,
       4. delete the mirror,
-      5. stamp ``removed`` lease history (reads the lease's fields, so before
-         the delete),
+      5. stamp ``removed`` lease history, unless the lease's end is recorded
+         already (reads the lease's fields, so before the delete),
       6. delete the lease row.
 
     Steps 2–4 are skipped while anything else still holds an active lease on
@@ -307,7 +307,12 @@ async def purge_lease(
 
     # Stamp history before the row goes away. ``removed`` signals
     # "operator/server purged the lease" vs ``expired`` (time-based sweep).
-    record_lease_history(db, lease, lease_state="removed", expired_at=now)
+    # An end already recorded (the agent's report, the sweep) is not written
+    # again (#6051).
+    recorded = await RecordedLeaseEnds.load(
+        db, server_ids=[lease.server_id], addresses=[lease.ip_address]
+    )
+    recorded.record(db, lease, lease_state="removed", expired_at=now)
     await db.delete(lease)
     if mirror_removed and touched_subnets is None and sid is not None:
         await recount_subnets_and_blocks(db, [sid])
