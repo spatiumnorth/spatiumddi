@@ -415,6 +415,8 @@ async def compute_zone_drift(
     expect = await view_expectation(db, zone, db_rows, view_name)
     # server_id -> {view name: why it could not be read}.
     unread_views: dict[str, dict[str, str]] = {}
+    # server_id -> the views whose copy alone holds some of its extra records.
+    extra_views: dict[str, set[str]] = {}
 
     async def _drift_for_server(srv: DNSServer) -> ServerDrift:
         entry = ServerDrift(
@@ -503,9 +505,7 @@ async def compute_zone_drift(
         on_wire = without_agent_ns_glue(on_wire, srv, zone.name, db_keys)
         on_wire = without_server_apex_ns(on_wire, srv, zone.name, db_keys)
         wire_by_key = {_key(r, zone.name, relative_targets=rel): r for r in on_wire}
-        entry.extra_on_server = [
-            _to_drift_record(r) for k, r in wire_by_key.items() if k not in db_keys
-        ]
+        extra = {k: r for k, r in wire_by_key.items() if k not in db_keys}
         # What this copy is meant to hold (#6024): the answering view's records
         # when that view is known, else every record the server serves at all.
         live = expect.served_somewhere(db_rows_cmp)
@@ -521,12 +521,21 @@ async def compute_zone_drift(
                 expect, driver, srv, zone.name, **pull_kwargs
             )
             for name, records in wires.items():
-                have = {_key(r, zone.name, relative_targets=rel) for r in records}
+                _, records = _compare_apex_ns(db_rows, records, zone.name)
+                records = without_agent_ns_glue(records, srv, zone.name, db_keys)
+                records = without_server_apex_ns(records, srv, zone.name, db_keys)
+                have = {_key(r, zone.name, relative_targets=rel): r for r in records}
+                # This copy is in hand, so a record only it serves shows too.
+                for k, wired in have.items():
+                    if k not in db_keys and k not in extra:
+                        extra[k] = wired
+                        extra_views.setdefault(entry.server_id, set()).add(name)
                 for r in expect.held_by(live, name):
                     k = _key(r, zone.name, relative_targets=rel)
                     checked.add(k)
                     if k not in have:
                         missing[k] = r
+        entry.extra_on_server = [_to_drift_record(r) for r in extra.values()]
         entry.missing_on_server = [_to_drift_record(r) for r in missing.values()]
         entry.in_sync = len(checked - set(missing))
         return entry
@@ -581,10 +590,23 @@ async def compute_zone_drift(
             "they may appear as missing here even when the server is correct."
         )
     for s in report.servers:
-        if unread := unread_views.get(s.server_id):
+        if names := extra_views.get(s.server_id):
             report.warnings.append(
-                f"{s.server_name}: the copy of this zone in {', '.join(sorted(unread))} "
-                "could not be read, so the records served only there were not checked."
+                f"{s.server_name}: some of the records listed as extra are served only in "
+                f"{', '.join(sorted(names))}."
             )
+        if unread := unread_views.get(s.server_id):
+            message = (
+                f"the copy of this zone in {', '.join(sorted(unread))} could not be read, "
+                "so the records served only there were not checked."
+            )
+            report.warnings.append(f"{s.server_name}: {message}")
+            # "ok" reads as "every saved record is being served", which was
+            # not established.
+            if s.status == "ok":
+                s.status = "error"
+                s.error = f"Nothing differs in what was read, but {message} " + "; ".join(
+                    f"{name}: {why}" for name, why in sorted(unread.items())
+                )
 
     return report

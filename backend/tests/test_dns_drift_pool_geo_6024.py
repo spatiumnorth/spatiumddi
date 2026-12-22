@@ -199,11 +199,35 @@ async def test_a_view_that_cannot_be_read_is_named(
 
     report, entry = await _drift(db_session, group, zone)
 
-    assert entry.status == "ok"
+    # Not "ok": that would claim the records served only there are served.
+    assert entry.status == "error"
+    assert "spatium-geo-1" in (entry.error or "") and "transfer refused" in entry.error
     (warning,) = report.warnings
     assert "spatium-geo-1" in warning and "not checked" in warning
     result = await pull_mod.sync_zone_with_server(db_session, zone)
     assert result.push.pushed == 0
+
+
+async def test_an_extra_record_in_another_views_copy_is_reported(
+    db_session: AsyncSession, monkeypatch: Any
+) -> None:
+    group, server, zone = await _group(db_session)
+    await _pool_with_members(
+        db_session,
+        group,
+        zone,
+        [{"address": "192.0.2.80"}, {"address": "192.0.2.81", "serving_cidrs": _CLIENTS}],
+    )
+    fake = await _serve(db_session, server, zone, monkeypatch)
+    fake.copies["spatium-geo-1"].append(
+        {"name": "stale", "type": "A", "value": "192.0.2.99", "ttl": 30}
+    )
+
+    report, entry = await _drift(db_session, group, zone)
+
+    assert entry.status == "drift", entry
+    assert [r.value for r in entry.extra_on_server] == ["192.0.2.99"]
+    assert any("spatium-geo-1" in w for w in report.warnings)
 
 
 async def test_a_record_scoped_to_another_operator_view_is_not_drift(
