@@ -60,7 +60,9 @@ from __future__ import annotations
 
 import random
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -72,6 +74,17 @@ from .spool import Shipper, Spool
 log = structlog.get_logger(__name__)
 
 STATS_URL = "http://127.0.0.1:8053/xml/v3/server"
+ZONES_URL = "http://127.0.0.1:8053/xml/v3/zones"
+
+# Per-zone column → the zone's counters that make it (#5974). A zone's
+# ``Requestv4`` / ``Requestv6`` stay 0 (requests are counted server-wide), so
+# its queries are those it answered, by transport.
+_ZONE_COUNTERS: dict[str, tuple[str, ...]] = {
+    "queries": ("QryUDP", "QryTCP"),
+    "noerror": ("QrySuccess", "QryNxrrset", "QryReferral"),
+    "nxdomain": ("QryNXDOMAIN",),
+    "servfail": ("QrySERVFAIL",),
+}
 
 # Column → the SPELLINGS of that column, in order of preference. Each
 # spelling is one or more BIND counter names that are summed; the first
@@ -179,6 +192,35 @@ def _parse_snapshot(xml_bytes: bytes) -> dict[str, int]:
     return out
 
 
+def _parse_zones(xml_bytes: bytes) -> dict[tuple[str, str], dict[str, int]]:
+    """``(view, zone) → columns`` from the statistics channel's zone list.
+
+    With ``zone-statistics none`` in ``options`` only the selected zones keep
+    counters, and only those carry any here."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as e:
+        log.warning("dns_zone_metrics_parse_error", error=str(e))
+        return {}
+    out: dict[tuple[str, str], dict[str, int]] = {}
+    for view in root.iterfind("views/view"):
+        for zone in view.iterfind("zones/zone"):
+            counters: dict[str, int] = {}
+            for el in zone.iterfind("counters[@type='rcode']/counter"):
+                try:
+                    counters[el.get("name", "")] = int((el.text or "0").strip())
+                except ValueError:
+                    continue
+            if not counters:
+                continue
+            key = (view.get("name", ""), zone.get("name", ""))
+            out[key] = {
+                col: sum(counters.get(n, 0) for n in names)
+                for col, names in _ZONE_COUNTERS.items()
+            }
+    return out
+
+
 class MetricsPoller:
     def __init__(
         self,
@@ -186,11 +228,15 @@ class MetricsPoller:
         token_ref: list[str],
         *,
         spool: Spool | None = None,
+        zones_selected: Callable[[], bool] | None = None,
     ):
         self.cfg = cfg
         self.token_ref = token_ref
         self._stop = threading.Event()
         self._prev: dict[str, int] | None = None
+        # #5974 — asked each tick, so selecting a zone needs no restart.
+        self._zones_selected = zones_selected or (lambda: False)
+        self._prev_zones: dict[tuple[str, str], dict[str, int]] = {}
         # #1077 — no spool given (tests, ad-hoc callers) means a disabled one:
         # a failed bucket is dropped, exactly the pre-spool behaviour.
         if spool is None:
@@ -230,6 +276,33 @@ class MetricsPoller:
             delta[col] = d
         return delta
 
+    def _zone_deltas(self) -> list[dict[str, Any]]:
+        """This interval's counters of the selected zones, or none."""
+        if not self._zones_selected():
+            self._prev_zones = {}
+            return []
+        try:
+            with httpx.Client(timeout=10.0) as c:
+                resp = c.get(ZONES_URL)
+        except httpx.HTTPError as e:
+            log.debug("dns_zone_metrics_fetch_err", error=str(e))
+            return []
+        if resp.status_code != 200:
+            return []
+        current = _parse_zones(resp.content)
+        prev, self._prev_zones = self._prev_zones, current
+        out: list[dict[str, Any]] = []
+        for (view, zone), values in current.items():
+            before = prev.get((view, zone))
+            if before is None:
+                continue
+            delta = {col: values[col] - before[col] for col in values}
+            # A restart or reload zeroed the counters: rebaseline.
+            if any(d < 0 for d in delta.values()) or not any(delta.values()):
+                continue
+            out.append({"view": view, "zone": zone, **delta})
+        return out
+
     def _post(self, payload: dict) -> int:
         with self._cp_client() as c:
             resp = c.post(
@@ -239,14 +312,19 @@ class MetricsPoller:
             )
         return resp.status_code
 
-    def _report(self, bucket_at: datetime, delta: dict[str, int]) -> str:
+    def _report(self, bucket_at: datetime, delta: dict[str, Any]) -> str:
         """Send one bucket now, or queue it behind any backlog."""
         return self.shipper.ship({"bucket_at": bucket_at.isoformat(), **delta})
 
     def tick(self) -> None:
         """One poll: snapshot, delta, report — or just drain the backlog."""
         current = self._poll_named()
-        delta = self._compute_delta(current) if current is not None else None
+        delta: dict[str, Any] | None = (
+            self._compute_delta(current) if current is not None else None
+        )
+        zones = self._zone_deltas() if current is not None else []
+        if delta is not None and zones:
+            delta["zones"] = zones
         if delta is not None:
             now = datetime.now(UTC).replace(microsecond=0)
             bucket = now.replace(second=(now.second // 60) * 60)

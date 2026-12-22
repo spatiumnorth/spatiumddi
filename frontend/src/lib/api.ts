@@ -6320,7 +6320,21 @@ export interface DNSServer {
   modified_at: string;
 }
 
+export interface DnstapSettings {
+  enabled: boolean;
+  message_types: string[];
+  target: "file" | "tcp" | "syslog";
+  host: string;
+  port: number | null;
+  format: "json" | "dnstap";
+  sample_rate: number;
+  zones: string[];
+  file_max_mb: number;
+  file_keep: number;
+}
+
 export interface DNSServerOptions {
+  dnstap: DnstapSettings | null;
   id: string | null; // null until the group's options are first saved (#3302)
   group_id: string;
   forwarders: string[];
@@ -6552,6 +6566,7 @@ export interface DNSZone {
   linked_subnet_id: string | null;
   domain_id?: string | null;
   dnssec_enabled: boolean;
+  statistics_enabled: boolean;
   // #1762 — signed on a group with more than one DNS server, each signing
   // with its own keys (validating resolvers SERVFAIL on the mismatch).
   dnssec_multi_signer?: boolean;
@@ -13734,6 +13749,24 @@ export interface DNSMetricsPoint {
   rate_slipped: number;
 }
 
+export interface DNSZoneStats {
+  zone_id: string;
+  name: string;
+  view: string | null;
+  queries: number;
+  noerror: number;
+  nxdomain: number;
+  servfail: number;
+  points: { t: string; queries: number; covered_seconds: number }[];
+}
+
+export interface DNSZoneStatsSeries {
+  window: MetricsWindow;
+  bucket_seconds: number;
+  zone_total: number;
+  zones: DNSZoneStats[];
+}
+
 export interface DNSMetricsSeries {
   window: MetricsWindow;
   bucket_seconds: number;
@@ -13776,6 +13809,10 @@ export interface DHCPMetricsSeries {
 }
 
 export const metricsApi = {
+  dnsZoneStats: (params: { window?: MetricsWindow; server_id?: string } = {}) =>
+    api
+      .get<DNSZoneStatsSeries>("/metrics/dns/zones", { params })
+      .then((r) => r.data),
   dnsTimeseries: (
     params: { window?: MetricsWindow; server_id?: string } = {},
   ) =>

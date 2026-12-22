@@ -28,6 +28,8 @@ from .oom_watch import STABLE_SECONDS, OomWatch, cgroup_memory_limit_bytes, is_o
 from .query_log_shipper import QueryLogShipper
 from .spool import SpoolManager
 from .sync import SyncLoop, clear_ready_marker
+from .telemetry import TelemetryWatcher
+from .telemetry import read as read_telemetry
 
 log = structlog.get_logger(__name__)
 
@@ -173,8 +175,25 @@ def run(cfg: AgentConfig) -> int:
     query_log: QueryLogShipper | None = None
     rndc_status: RndcStatusPoller | None = None
     ingest: IngestWorker | None = None
+    telemetry_watcher: TelemetryWatcher | None = None
     if cfg.driver == "bind9":
-        metrics = MetricsPoller(cfg, token_ref, spool=spools.get("metrics"))
+        tree = cfg.state_dir / Bind9Driver.rendered_dir_name
+        # #5974 — follows the live tree: the dnstap reader runs only while the
+        # group has dnstap on.
+        telemetry_watcher = TelemetryWatcher(tree)
+        threads.append(
+            threading.Thread(
+                target=telemetry_watcher.run, name="telemetry", daemon=True
+            )
+        )
+        metrics = MetricsPoller(
+            cfg,
+            token_ref,
+            spool=spools.get("metrics"),
+            zones_selected=lambda: bool(
+                read_telemetry(tree).get("zone_statistics")
+            ),
+        )
         query_log = QueryLogShipper(cfg, token_ref, spool=spools.get("query_log"))
         rndc_status = RndcStatusPoller(cfg, token_ref)
         # Ingest-back for externally-injected DDNS records (issue #641).
@@ -233,6 +252,8 @@ def run(cfg: AgentConfig) -> int:
             query_log.stop()
         if rndc_status is not None:
             rndc_status.stop()
+        if telemetry_watcher is not None:
+            telemetry_watcher.stop()
         if ingest is not None:
             ingest.stop()
 

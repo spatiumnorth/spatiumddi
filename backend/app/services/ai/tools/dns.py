@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import uuid
 from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import dns.exception
@@ -44,6 +45,7 @@ from app.services.dns.blocklist_feed_health import feed_sync_state
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
 from app.services.dns.zone_apex import served_apex_for_zones
+from app.services.dns.zone_statistics import zone_statistics_series
 from app.services.dns_blocklist_match import match_domain
 from app.services.icons import attach_record_icons, refresh_overrides
 
@@ -168,6 +170,7 @@ async def list_dns_zones(db: AsyncSession, user: User, args: ListZonesArgs) -> l
             "name": z.name,
             "zone_type": z.zone_type,
             "kind": z.kind,
+            "statistics_enabled": z.statistics_enabled,
             "group_id": str(z.group_id),
             "view_id": str(z.view_id) if z.view_id else None,
             "ttl": z.ttl,
@@ -367,6 +370,49 @@ class FindDnsServersArgs(BaseModel):
         ),
     )
     limit: int = Field(default=200, ge=1, le=1000)
+
+
+class FindDnsZoneStatisticsArgs(BaseModel):
+    server_id: uuid.UUID | None = Field(
+        default=None, description="Only this DNS server; all servers when omitted."
+    )
+    hours: int = Field(default=24, ge=1, le=168, description="How far back to total.")
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+@register_tool(
+    name="find_dns_zone_statistics",
+    honours_token_binding=True,
+    permission=("read", "dns_group"),
+    description=(
+        "Query counts per DNS zone (queries, NOERROR, NXDOMAIN, SERVFAIL), "
+        "busiest first. Only zones with per-zone statistics switched on "
+        "(``statistics_enabled``, BIND9) are counted; an empty answer means "
+        "none is, or no sample has arrived yet (agents report once a minute)."
+    ),
+    args_model=FindDnsZoneStatisticsArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_dns_zone_statistics(
+    db: AsyncSession, user: User, args: FindDnsZoneStatisticsArgs
+) -> dict[str, Any]:
+    data = await zone_statistics_series(
+        db,
+        since=datetime.now(UTC) - timedelta(hours=args.hours),
+        bucket_seconds=3600,
+        server_id=args.server_id,
+        zone_ids=token_zone_ids(user),
+        limit=args.limit,
+    )
+    return {
+        "zone_total": data["zone_total"],
+        "hours": args.hours,
+        "zones": [
+            {**{k: v for k, v in z.items() if k != "points"}, "zone_id": str(z["zone_id"])}
+            for z in data["zones"]
+        ],
+    }
 
 
 @register_tool(
@@ -1517,6 +1563,7 @@ async def find_dns_rate_limit_settings(
                 "rrl_responses_per_second": 15,
                 "rrl_window": 15,
                 "rrl_slip": 2,
+                "dnstap": None,
                 "rrl_qps_scale": None,
                 "rrl_exempt_clients": [],
                 "rrl_log_only": False,
@@ -1541,6 +1588,7 @@ async def find_dns_rate_limit_settings(
             "group_id": str(g.id),
             "group_name": g.name,
             "options_row_exists": True,
+            "dnstap": o.dnstap,
             "rrl_enabled": o.rrl_enabled,
             "rrl_responses_per_second": o.rrl_responses_per_second,
             "rrl_window": o.rrl_window,

@@ -1020,6 +1020,11 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     also_notify: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     allow_notify: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
 
+    # #5974 — dnstap for the group's BIND9 servers, or NULL (never set). The
+    # shape is ``services.dns.dnstap.DnstapSettings``; only ``enabled`` rows
+    # reach the bundle.
+    dnstap: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
     # Query / Transfer ACLs
     allow_query: Mapped[list] = mapped_column(JSONB, nullable=False, default=lambda: ["any"])
     allow_query_cache: Mapped[list] = mapped_column(
@@ -1431,6 +1436,11 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     admin_email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
 
     is_auto_generated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # #5974 — keep BIND9 per-zone counters (``zone-statistics full``) and
+    # graph them in the server's Stats tab.
+    statistics_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     linked_subnet_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("subnet.id", ondelete="SET NULL"), nullable=True
     )
