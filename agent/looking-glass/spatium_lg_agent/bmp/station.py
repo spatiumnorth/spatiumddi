@@ -27,7 +27,15 @@ import structlog
 from ..bootstrap import reauthenticate
 from ..config import AgentConfig
 from . import wire
-from .rib import Budget, CapExceeded, Neighbour, RouterRib, format_prefix, route_entry
+from .rib import (
+    Budget,
+    CapExceeded,
+    Neighbour,
+    RouterRib,
+    Table,
+    format_prefix,
+    route_entry,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -38,11 +46,23 @@ MAX_PARSE_ERRORS = 100
 # After a router exceeds its path limit, how long it is refused.
 CAP_HOLD_SECONDS = 300.0
 BATCH = 2000
+# Bytes of routes per request. The control plane is often reached through the
+# web UI's nginx, which refuses an ``/api/`` body over 1 MiB, and 2,000 paths
+# with their communities can be well over that. Halved on a 413, never below
+# the floor.
+BATCH_BYTES = 768 * 1024
+MIN_BATCH_BYTES = 16 * 1024
+# A session replaced this soon after it opened is not a router restarting.
+YOUNG_SESSION_SECONDS = 60.0
 STATUS_INTERVAL = 30.0
 # Re-check a table's row count against the control plane this often, so a
 # restored or edited database is noticed.
 VERIFY_INTERVAL = 600.0
 _YIELD_EVERY = 200
+# What a pass over one router's changes came to.
+_DONE = "done"
+_MORE = "more"
+_FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -94,6 +114,15 @@ class Router:
         self.last_peer_up = 0.0
         self.blocked_until = 0.0
         self.status_due = True
+        self.last_status = 0.0
+        # While the control plane refuses this router's reports, wait longer
+        # between attempts; the other routers are not held up.
+        self.retry_delay = 0.0
+        self.retry_at = 0.0
+
+    def back_off(self) -> None:
+        self.retry_delay = min(30.0, max(2.0, self.retry_delay * 2))
+        self.retry_at = time.monotonic() + self.retry_delay
 
     def disconnected(self, error: str | None) -> None:
         self.writer = None
@@ -174,11 +203,12 @@ class BMPStation:
         self._server: asyncio.Server | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
+        self._config_wake: asyncio.Event | None = None
         self._stop = threading.Event()
         self._pending: list[dict[str, Any]] | None = None
         self._pending_lock = threading.Lock()
-        self._last_status = 0.0
-        # While the control plane fails, wait longer between attempts.
+        self.batch_bytes = BATCH_BYTES
+        # While the control plane is unreachable, wait longer between attempts.
         self._retry_delay = 0.0
         self._retry_at = 0.0
         self._refused: dict[str, float] = {}
@@ -195,10 +225,13 @@ class BMPStation:
         self._poke()
 
     def _poke(self) -> None:
-        loop, wake = self._loop, self._wake
-        if loop is not None and wake is not None:
-            with contextlib.suppress(RuntimeError):  # loop already closed
-                loop.call_soon_threadsafe(wake.set)
+        loop = self._loop
+        if loop is None:
+            return
+        for event in (self._wake, self._config_wake):
+            if event is not None:
+                with contextlib.suppress(RuntimeError):  # loop already closed
+                    loop.call_soon_threadsafe(event.set)
 
     def run(self) -> None:
         asyncio.run(self.main())
@@ -206,22 +239,44 @@ class BMPStation:
     async def main(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
+        self._config_wake = asyncio.Event()
+        config_task: asyncio.Task[None] | None = None
         try:
+            await self._apply_config()
+            # Beside the sync, so a removed router is shut out at once however
+            # long a push to the control plane takes.
+            config_task = asyncio.create_task(self._config_loop())
             while not self._stop.is_set():
+                more = False
                 try:
-                    await self._apply_config()
-                    await self.sync_once()
+                    more = await self.sync_once()
                 except Exception:
                     log.exception("bmp_sync_cycle_failed")
+                if more:
+                    await asyncio.sleep(0)
+                    continue
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._wake.wait(), timeout=2.0)
                     # A burst of Peer Ups becomes one status report.
                     await asyncio.sleep(0.2)
                 self._wake.clear()
         finally:
+            if config_task is not None:
+                config_task.cancel()
             for router in self.routers.values():
                 router.close("collector stopping")
             await self._close_listener()
+
+    async def _config_loop(self) -> None:
+        assert self._config_wake is not None
+        while not self._stop.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._config_wake.wait(), timeout=2.0)
+            self._config_wake.clear()
+            try:
+                await self._apply_config()  # also retries a failed listen
+            except Exception:
+                log.exception("bmp_config_apply_failed")
 
     # ── Config ───────────────────────────────────────────────────────────
 
@@ -243,7 +298,9 @@ class BMPStation:
                         )
                     router.config, router.rib.views = new, new.views
                     router.rib.max_routes = new.max_routes
-                else:
+                elif new != router.config:
+                    # Only a change to this router lifts its path-limit hold:
+                    # the bundle also arrives for every unrelated change.
                     router.config = new
                     router.rib.max_routes = new.max_routes
                     router.blocked_until = 0.0
@@ -321,14 +378,21 @@ class BMPStation:
                 )
             writer.close()
             return
+        warning = None
         if router.writer is not None:
             # One session per router; the newer one wins (a restarted router
             # leaves a dead connection behind).
+            if now - router.connected_at < YOUNG_SESSION_SECONDS:
+                warning = (
+                    "a new connection replaced a session that had just opened: "
+                    "two devices may be connecting from this address"
+                )
+                log.warning("bmp_session_replaced_early", source=address)
             router.close("replaced by a new connection")
         _keepalive(writer)
         router.writer = writer
         router.state = "connected"
-        router.error = None
+        router.error = warning
         router.connected_at = router.last_peer_up = now
         router.rib.stats = {}
         router.status_due = True
@@ -463,61 +527,80 @@ class BMPStation:
                 status=resp.status_code,
                 body=resp.text[:300],
             )
-            return None
+            if resp.status_code == 413:
+                return {"too_large": True}
+            # A gateway error means the api is away; anything else is about
+            # this request, and the other routers' are still worth sending.
+            return None if resp.status_code in (502, 503, 504) else {"failed": True}
         data: dict[str, Any] = resp.json()
         return data
 
-    async def sync_once(self) -> None:
+    async def sync_once(self) -> bool:
+        """One pass over every router: its status when due, then at most one
+        batch per table, so a router that never stops changing cannot hold up
+        the others. True = there is more to send now."""
         if not self.routers or time.monotonic() < self._retry_at:
-            return
-        async with self._client() as client:
-            now = time.monotonic()
-            needs_ids = any(
-                nb.up and (nb.since is None or nb.peer_id is None)
-                for r in self.routers.values()
-                for nb in r.rib.neighbours.values()
-            )
-            due = any(r.status_due for r in self.routers.values())
-            if (
-                due or needs_ids or now - self._last_status >= STATUS_INTERVAL
-            ) and not await self._send_status(client, now):
-                self._back_off()
-                return
-            for router in list(self.routers.values()):
-                for nb in list(router.rib.neighbours.values()):
-                    if not await self._send_routes(client, nb):
-                        self._back_off()
-                        return
-            self._retry_delay = 0.0
-
-    def _back_off(self) -> None:
-        self._retry_delay = min(30.0, max(2.0, self._retry_delay * 2))
-        self._retry_at = time.monotonic() + self._retry_delay
-
-    async def _send_status(self, client: httpx.AsyncClient, now: float) -> bool:
-        routers = list(self.routers.values())
-        reports = [r.report(now) for r in routers]
-        epochs = {
-            (r.config.router_id, nb.key): nb.epoch
-            for r in routers
-            for nb in r.rib.neighbours.values()
-        }
-        for r in routers:
-            r.status_due = False
-        data = await self._post(client, "status", {"routers": reports})
-        if data is None:
-            for r in routers:
-                r.status_due = True
             return False
-        self._last_status = now
-        by_id = {r.config.router_id: r for r in routers}
+        more = False
+        async with self._client() as client:
+            for router in list(self.routers.values()):
+                now = time.monotonic()
+                if now < router.retry_at:
+                    continue
+                outcome = await self._sync_router(client, router, now)
+                if outcome is None:  # unreachable: no point trying the rest
+                    self._retry_delay = min(30.0, max(2.0, self._retry_delay * 2))
+                    self._retry_at = time.monotonic() + self._retry_delay
+                    return False
+                self._retry_delay = 0.0
+                if outcome == _FAILED:
+                    router.back_off()
+                    continue
+                router.retry_delay = 0.0
+                more = more or outcome == _MORE
+        return more
+
+    async def _sync_router(
+        self, client: httpx.AsyncClient, router: Router, now: float
+    ) -> str | None:
+        """``_DONE`` / ``_MORE`` / ``_FAILED``, or None when unreachable."""
+        needs_ids = any(
+            nb.up and (nb.since is None or nb.peer_id is None)
+            for nb in router.rib.neighbours.values()
+        )
+        if (
+            router.status_due
+            or needs_ids
+            or now - router.last_status >= STATUS_INTERVAL
+        ):
+            outcome = await self._send_status(client, router, now)
+            if outcome != _DONE:
+                return outcome
+        more = False
+        for nb in list(router.rib.neighbours.values()):
+            outcome = await self._send_routes(client, nb)
+            if outcome is None or outcome == _FAILED:
+                return outcome
+            more = more or outcome == _MORE
+        return _MORE if more else _DONE
+
+    async def _send_status(
+        self, client: httpx.AsyncClient, router: Router, now: float
+    ) -> str | None:
+        report = router.report(now)
+        epochs = {nb.key: nb.epoch for nb in router.rib.neighbours.values()}
+        router.status_due = False
+        data = await self._post(client, "status", {"routers": [report]})
+        if data is None or data.get("failed") or data.get("too_large"):
+            router.status_due = True
+            return None if data is None else _FAILED
+        router.last_status = now
         for item in data.get("neighbours") or []:
-            router = by_id.get(item["router_id"])
-            if router is None:
+            if item["router_id"] != router.config.router_id:
                 continue
             key = (item["peer_type"], item["distinguisher"], item["address"])
             nb = router.rib.neighbours.get(key)
-            if nb is None or epochs.get((item["router_id"], key)) != nb.epoch:
+            if nb is None or epochs.get(key) != nb.epoch:
                 continue
             if item.get("created") and nb.peer_id is not None:
                 nb.resync()  # the row was deleted under us
@@ -525,27 +608,22 @@ class BMPStation:
             if nb.since is None:
                 nb.since = data["server_time"]
         # A de-configured neighbour is reported once.
-        for router in routers:
-            for key, nb in list(router.rib.neighbours.items()):
-                if nb.deconfigured and (router.config.router_id, key) in epochs:
-                    del router.rib.neighbours[key]
-        return True
+        for key, nb in list(router.rib.neighbours.items()):
+            if nb.deconfigured and key in epochs:
+                del router.rib.neighbours[key]
+        return _DONE
 
-    async def _send_routes(self, client: httpx.AsyncClient, nb: Neighbour) -> bool:
-        """Push one neighbour's changes. False = the control plane is unhappy."""
+    async def _send_routes(
+        self, client: httpx.AsyncClient, nb: Neighbour
+    ) -> str | None:
+        """Push one batch of each of a neighbour's changed tables."""
+        more = False
         for view, table in list(nb.tables.items()):
-            while nb.up and nb.peer_id and nb.since and table.dirty:
+            if not (nb.up and nb.peer_id and nb.since):
+                break
+            if table.dirty:
                 epoch = nb.epoch
-                keys = [table.dirty.pop() for _ in range(min(BATCH, len(table.dirty)))]
-                routes, withdrawn = [], []
-                for key in keys:
-                    attrs = table.routes.get(key)
-                    if attrs is None:
-                        withdrawn.append(
-                            {"prefix": format_prefix(key), "path_id": key[2]}
-                        )
-                    else:
-                        routes.append(route_entry(key, attrs))
+                keys, routes, withdrawn = _take_batch(table, self.batch_bytes)
                 ok = await self._post(
                     client,
                     "routes",
@@ -556,16 +634,22 @@ class BMPStation:
                         "withdrawn": withdrawn,
                     },
                 )
-                if ok is None or ok.get("gone"):
+                if ok is None or any(k in ok for k in ("gone", "failed", "too_large")):
                     if nb.epoch == epoch:
                         table.dirty.update(keys)
                     if ok is None:
-                        return False
-                    nb.since = None  # ask for the neighbour's row again
-                    return True
+                        return None
+                    if ok.get("gone"):
+                        nb.since = None  # ask for the neighbour's row again
+                        return _DONE
+                    if ok.get("too_large") and self.batch_bytes > MIN_BATCH_BYTES:
+                        self.batch_bytes = max(MIN_BATCH_BYTES, self.batch_bytes // 2)
+                        return _MORE
+                    return _FAILED
                 if nb.epoch != epoch:
-                    return True
-            if not (nb.up and nb.peer_id and nb.since) or table.dirty:
+                    return _DONE
+            if table.dirty:
+                more = True
                 continue
             now = time.monotonic()
             first = table.sweep_pending and nb.dump_complete(view, now)
@@ -582,18 +666,18 @@ class BMPStation:
                 {"peer_id": nb.peer_id, "rib_view": view, "sweep_before": nb.since},
             )
             if data is None:
-                return False
+                return None
             if data.get("gone"):
                 nb.since = None
-                return True
+                return _DONE
+            if data.get("failed") or data.get("too_large"):
+                return _FAILED
             if nb.epoch != epoch:
-                return True
-            if data.get("rejected"):
-                table.sweep_pending = False
-                table.last_sweep = now
-                continue
+                return _DONE
             table.sweep_pending = False
             table.last_sweep = now
+            if data.get("rejected"):
+                continue
             # Only meaningful if nothing moved while we asked.
             if (
                 not table.dirty
@@ -607,8 +691,43 @@ class BMPStation:
                     control_plane=data["active_count"],
                 )
                 nb.resync()
-                return True
-        return True
+                return _DONE
+        return _MORE if more else _DONE
+
+
+def _entry_size(entry: dict[str, Any]) -> int:
+    """About how many bytes ``entry`` takes in the request body."""
+    size = 260 + 12 * len(entry["as_path"])
+    for name in ("communities", "large_communities", "ext_communities"):
+        size += sum(len(value) + 4 for value in entry[name])
+    return size
+
+
+def _take_batch(
+    table: Table, budget: int
+) -> tuple[list[wire.Nlri], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Up to ``BATCH`` changed paths, and no more than ``budget`` bytes of
+    them (one path always goes)."""
+    keys: list[wire.Nlri] = []
+    routes: list[dict[str, Any]] = []
+    withdrawn: list[dict[str, Any]] = []
+    size = 0
+    while table.dirty and len(keys) < BATCH:
+        key = table.dirty.pop()
+        attrs = table.routes.get(key)
+        if attrs is None:
+            entry = {"prefix": format_prefix(key), "path_id": key[2]}
+            cost = 80
+        else:
+            entry = route_entry(key, attrs)
+            cost = _entry_size(entry)
+        if keys and size + cost > budget:
+            table.dirty.add(key)
+            break
+        size += cost
+        keys.append(key)
+        (withdrawn if attrs is None else routes).append(entry)
+    return keys, routes, withdrawn
 
 
 def _keepalive(writer: asyncio.StreamWriter) -> None:

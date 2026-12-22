@@ -269,6 +269,11 @@ class SyncLoop:
                     "token_invalid" if resp.status_code == 401 else "collector_missing"
                 ),
             )
+            if resp.status_code == 404 and self.bmp is not None:
+                # The module is off (its routes answer 404) or this collector
+                # was deleted: take no more BMP until a bundle names a router.
+                # Before the re-registration, which waits while that lasts.
+                self.bmp.set_routers([])
             reauthenticate(self.cfg, self.token_ref, headers["Authorization"][7:])
             self._current_etag = None
             return

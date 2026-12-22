@@ -94,6 +94,8 @@ async def _started(routers) -> tuple[BMPStation, FakeControlPlane]:
 async def _until(st: BMPStation, predicate, timeout=5.0) -> None:
     for _ in range(int(timeout / 0.02)):
         st._retry_at = 0.0
+        for router in st.routers.values():
+            router.retry_at = 0.0
         await st.sync_once()
         if predicate():
             return
