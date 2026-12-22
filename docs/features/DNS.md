@@ -705,6 +705,7 @@ DNSTrustAnchor
 - **PowerDNS / Technitium / agentless drivers:** have no equivalent, so adding a trust anchor to a group with such a server is a 422. Values are validated (zone name, algorithm 1-255, key tag, base64 key) because they land verbatim in `named.conf`
 - The root DNSSEC trust anchor (ICANN KSK) is pre-loaded automatically when `dnssec_validation: auto`
 - UI shows DNSSEC chain validation status for each zone
+- **Trust-anchor telemetry (#5976).** `DNSServerOptions.trust_anchor_telemetry: bool`, default `false`. BIND9 renders `trust-anchor-telemetry no;` unless it is on; BIND's own default is `yes`, which sends a `_ta-<key tags>` query toward the root about once a day (RFC 8145) so the root operators can measure readiness for a root key rollover. Toggle: the group's Options tab, *DNSSEC Validation* card. PowerDNS and Technitium send no such query, so turning it on for a group with one of them is a 422. See [PRIVACY.md](../PRIVACY.md) §3.5. `root-key-sentinel` is left at BIND's default: it answers a client's test names and sends nothing
 
 > **Validation vs. signing.** The setting above controls whether the
 > server *validates* answers as a resolver. *Signing* your own zones is a

@@ -3315,6 +3315,10 @@ export function ServerDetailView({
           scopeBits.push(
             `${countNoun(result.statics_removed, "reservation")} removed`,
           );
+        if (result.addresses_kept?.length)
+          scopeBits.push(
+            `kept ${result.addresses_kept.join(", ")} (records attached)`,
+          );
         // #1110 — shared with another Windows member that imports them.
         if (result.scopes_deferred)
           scopeBits.push(
