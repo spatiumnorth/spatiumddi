@@ -23416,6 +23416,54 @@ export interface LoRaWANNetIDListResponse {
   offset: number;
 }
 
+export interface LoRaWANImportColumnMap {
+  gateway_eui: string;
+  address?: string;
+  name?: string;
+  vendor?: string;
+  model_name?: string;
+  location?: string;
+  channel_plan?: string;
+  port?: string;
+  notes?: string;
+}
+
+export interface LoRaWANImportRequest {
+  csv_text: string;
+  column_map: LoRaWANImportColumnMap;
+  delimiter?: "," | ";" | "\t" | "|";
+  overwrite_existing?: boolean;
+  space_id?: string;
+}
+
+export interface LoRaWANImportRow {
+  line: number;
+  gateway_eui: string;
+  action: "create" | "update" | "skip" | "error";
+  reason: string;
+  address: string;
+  ip_address_id: string | null;
+  fields: Record<string, unknown>;
+}
+
+export interface LoRaWANImportPreview {
+  rows: LoRaWANImportRow[];
+  create_count: number;
+  update_count: number;
+  skip_count: number;
+  error_count: number;
+  max_rows: number;
+}
+
+export interface LoRaWANImportCommit {
+  rows: LoRaWANImportRow[];
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: number;
+  gateway_ids: string[];
+}
+
 export const lorawanApi = {
   listNetIDs: (params?: { limit?: number; offset?: number; tag?: string[] }) =>
     api
@@ -23456,6 +23504,14 @@ export const lorawanApi = {
       .patch<LoRaWANGateway>(`/lorawan/gateways/${id}`, data)
       .then((r) => r.data),
   removeGateway: (id: string) => api.delete(`/lorawan/gateways/${id}`),
+  importPreview: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportPreview>("/lorawan/gateways/import/preview", data)
+      .then((r) => r.data),
+  importCommit: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportCommit>("/lorawan/gateways/import/commit", data)
+      .then((r) => r.data),
   // 404 = "no LoRaWAN gateway recorded for this IP" — a normal answer.
   byAddress: (ipAddressId: string) =>
     api

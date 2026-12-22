@@ -352,7 +352,24 @@ A NetID's top 3 bits are its Type (0 to 7). Per the LoRa Alliance Backend Interf
 
 ### Gateways
 
-A gateway is keyed on its 64-bit EUI, stored as 16 lower-case hex characters, and unique in the database. Its IPAM address is optional on purpose: a gateway can be catalogued before its backhaul address exists, and the conformity check below lists it until it is anchored. Deleting the IPAM address unlinks the gateway rather than deleting it. The channel plan (EU868, US915 and so on) is declared metadata only.
+A gateway is keyed on its 64-bit EUI, stored as 16 lower-case hex characters, and unique in the database. Search accepts the EUI with or without `:` / `-` separators. Its IPAM address is optional on purpose: a gateway can be catalogued before its backhaul address exists, and the conformity check below lists it until it is anchored. Deleting the IPAM address unlinks the gateway rather than deleting it. The channel plan (EU868, US915 and so on) is declared metadata only. An address that has a gateway shows it in the IP detail panel.
+
+`seen_via` records where a gateway's values came from: `manual` or `import`.
+
+### CSV import
+
+`POST /api/v1/lorawan/gateways/import/preview` plans the file and writes nothing; `.../commit` takes the same body and applies it. Both need write on `lorawan_gateway`. The **Import** button on the LoRaWAN page drives them.
+
+- Map a column onto `gateway_eui` (required), `address`, `name`, `vendor`, `model_name`, `location`, `channel_plan`, `port` or `notes`. Header matching ignores case and separators.
+- The EUI is the join key. A registered EUI is skipped unless `overwrite_existing` is set, and then only the mapped, filled cells change.
+- A blank address leaves the gateway unanchored. An address IPAM does not hold, or one that exists in several IP spaces (pass `space_id`), is a row error.
+- A bad row is reported and the others still import, in one transaction. A file holds at most 2000 rows.
+
+```csv
+EUI,IP,Name,Plan
+00-80-00-00-A0-00-00-01,10.30.0.5,roof,EU868
+00800000a0000002,,spare,
+```
 
 ### Conformity
 
