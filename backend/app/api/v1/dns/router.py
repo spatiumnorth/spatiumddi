@@ -164,6 +164,7 @@ from app.services.appliance.group_names import (
 from app.services.appliance.tls import certificate_store_location
 from app.services.approvals.gate import gate_or_execute
 from app.services.dns import (
+    answer_filter,
     dnssec_policy_support,
     dnssec_signers,
     option_support,
@@ -181,6 +182,7 @@ from app.services.dns.cname_conflict import (
     types_conflict,
     views_overlap,
 )
+from app.services.dns.dangling_records import build_dangling_record_report
 from app.services.dns.delegation import (
     compute_delegation,
     find_parent_zone,
@@ -477,6 +479,8 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /groups/{group_id}/zones/{zone_id}/delegate-from-parent": ("dns_zone", "dns_record"),
     # records
     "GET /groups/{group_id}/records": _R,
+    # a record row carries its zone's name and id, so the report needs both
+    "GET /dangling-records": ("dns_zone", "dns_record"),
     "GET /groups/{group_id}/zones/{zone_id}/records": _R,
     "POST /groups/{group_id}/zones/{zone_id}/records": _R,
     "PUT /groups/{group_id}/zones/{zone_id}/records/{record_id}": _R,
@@ -1704,6 +1708,11 @@ class ViewCreate(BaseModel):
     forward_policy: str | None = None
     forward_transport: str = "do53"
     forward_tls_hostname: str | None = Field(default=None, max_length=255)
+    # Rebinding protection (#4728), BIND9 only: refuse recursive answers that
+    # map a name to a private address. ``ranges`` None = the built-in preset.
+    deny_answer_private: bool = False
+    deny_answer_ranges: list[str] | None = None
+    deny_answer_except_from: list[str] | None = None
 
     @field_validator("forward_policy")
     @classmethod
@@ -1729,6 +1738,9 @@ class ViewUpdate(BaseModel):
     forward_policy: str | None = None
     forward_transport: str | None = None
     forward_tls_hostname: str | None = Field(default=None, max_length=255)
+    deny_answer_private: bool | None = None
+    deny_answer_ranges: list[str] | None = None
+    deny_answer_except_from: list[str] | None = None
 
     @field_validator("forward_policy")
     @classmethod
@@ -1756,6 +1768,9 @@ class ViewResponse(BaseModel):
     forward_policy: str | None = None
     forward_transport: str = "do53"
     forward_tls_hostname: str | None = None
+    deny_answer_private: bool = False
+    deny_answer_ranges: list[str] | None = None
+    deny_answer_except_from: list[str] | None = None
     # #3551 — set on ``GET /groups/{id}/views`` when the group's estimated
     # named memory is at 80 % or more of its agents' limit: each view that
     # applies a blocklist loads its own copy of it.
@@ -6676,13 +6691,61 @@ async def _validated_view_fields(
             # Same grammar as the group's forwarders (#1244), in the canonical
             # ``ip[@port]`` spelling the agent splits on.
             changes["forwarders"] = validate_zone_forwarders(body.forwarders)
+        # #4728 — both lists reach named.conf, so a closed grammar each.
+        if getattr(body, "deny_answer_ranges", None):
+            changes["deny_answer_ranges"] = answer_filter.validate_answer_ranges(
+                body.deny_answer_ranges or []
+            )
+        if getattr(body, "deny_answer_except_from", None):
+            changes["deny_answer_except_from"] = answer_filter.validate_except_from(
+                body.deny_answer_except_from or []
+            )
     except ViewValidationError as exc:
         raise HTTPException(
             status_code=422,
             detail={"field": exc.field, "value": exc.value, "message": str(exc)},
         ) from exc
     await _check_view_forwarders(group_id, body, changes, view, db)
+    await _check_view_answer_filter(group_id, body, changes, view, db)
     return changes
+
+
+async def _check_view_answer_filter(
+    group_id: uuid.UUID,
+    body: ViewCreate | ViewUpdate,
+    changes: dict[str, Any],
+    view: DNSView | None,
+    db: DB,
+) -> None:
+    """422 rebinding protection a group cannot render faithfully (#4728).
+
+    Only BIND9 has ``deny-answer-addresses``: PowerDNS authoritative does not
+    recurse, Technitium has no equivalent, and the agentless drivers write
+    zones only. Turning it on in a group holding any other driver would store
+    a setting that does nothing, so it is refused. Empty lists are stored as
+    NULL (the preset / no exceptions). Only a change to one of the three
+    fields is held to the gate, so a view stored before it stays editable.
+    """
+    fields = ("deny_answer_private", "deny_answer_ranges", "deny_answer_except_from")
+    touched = {f for f in fields if f in body.model_fields_set}
+    for f in ("deny_answer_ranges", "deny_answer_except_from"):
+        if f in touched and not changes.get(f):
+            changes[f] = None
+    if not touched:
+        return
+    on = body.deny_answer_private if "deny_answer_private" in touched else None
+    if on is None:
+        on = bool(getattr(view, "deny_answer_private", False)) if view is not None else False
+    if not on:
+        return
+    others = sorted(set(await _group_driver_names(db, group_id)) - {"bind9"})
+    if others:
+        raise HTTPException(
+            422,
+            "Rebinding protection is only supported by BIND9, but this group also runs "
+            f"{', '.join(others)}, which has no equivalent. Move those servers to their "
+            "own group, or leave it off.",
+        )
 
 
 async def _check_view_forwarders(
@@ -6819,6 +6882,8 @@ async def update_view(
             "forwarders",
             "forward_policy",
             "forward_tls_hostname",
+            "deny_answer_ranges",
+            "deny_answer_except_from",
         },
         non_nullable={
             "name",
@@ -6828,6 +6893,7 @@ async def update_view(
             "recursion",
             "order",
             "forward_transport",
+            "deny_answer_private",
         },
     )
     changes.update(await _validated_view_fields(group_id, body, db, view))
@@ -11586,6 +11652,82 @@ class GroupRecordResponse(BaseModel):
     pool_member_id: uuid.UUID | None = None
     created_at: datetime
     modified_at: datetime
+
+
+class DanglingRecord(BaseModel):
+    record_id: str
+    group_id: str
+    zone_id: str
+    zone_name: str
+    view_id: str | None
+    view_name: str | None
+    name: str
+    fqdn: str
+    record_type: str
+    value: str
+    # no_subnet | unallocated | decommissioned | dead
+    reason: str
+    ip_address_id: str | None
+    subnet_id: str | None
+    subnet: str | None
+    ip_status: str | None
+    decom_date: str | None
+    last_seen_at: str | None
+    days_stale: int | None
+
+
+class DanglingRecordReport(BaseModel):
+    generated_at: str
+    stale_days: int
+    include_never_seen: bool
+    counts: dict[str, int]
+    total: int
+    page: int
+    page_size: int
+    items: list[DanglingRecord]
+
+
+@router.get("/dangling-records", response_model=DanglingRecordReport)
+async def get_dangling_records(
+    db: DB,
+    current_user: CurrentUser,
+    group_id: uuid.UUID | None = Query(None),
+    zone_id: uuid.UUID | None = Query(None),
+    reason: Literal["no_subnet", "unallocated", "decommissioned", "dead"] | None = Query(None),
+    stale_days: int = Query(90, ge=1, le=3650),
+    include_never_seen: bool = Query(False),
+    page: int = Query(1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(100, ge=1, le=MAX_PAGE_SIZE),
+) -> DanglingRecordReport:
+    """A / AAAA records pointing at an IP IPAM says nobody holds (#4723).
+
+    Reasons: ``no_subnet`` (in no subnet), ``unallocated`` (no row or
+    ``available``), ``decommissioned`` (``deprecated`` or ``decom_date``
+    reached) and ``dead`` (``allocated`` but not seen for ``stale_days``;
+    never-seen rows only with ``include_never_seen``). Read-only: this is the
+    cleanup preview. Delete a zone's flagged records with that zone's
+    ``POST .../records/bulk-delete``, which soft-deletes to Trash, retracts the
+    records from the servers and audits. Records mirrored from an integration
+    or managed by a DNS pool are not listed.
+    """
+    return DanglingRecordReport.model_validate(
+        await build_dangling_record_report(
+            db,
+            stale_days=stale_days,
+            include_never_seen=include_never_seen,
+            group_id=group_id,
+            zone_id=zone_id,
+            reason=reason,
+            # A zone-bound token's report covers its own zones only.
+            zone_ids=_zone_token_id_filter(current_user),
+            # The IPAM evidence is IPAM data: without read on addresses and
+            # subnets the caller gets the reason only.
+            include_ipam_detail=type_level_allows(current_user, "read", "ip_address")
+            and type_level_allows(current_user, "read", "subnet"),
+            page=page,
+            page_size=page_size,
+        )
+    )
 
 
 @router.get(

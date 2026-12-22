@@ -7,7 +7,7 @@ import ipaddress
 import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import dns.exception
 import dns.resolver
@@ -1067,6 +1067,77 @@ async def list_dns_records(
     ]
 
 
+# ── find_dangling_dns_records (#4723) ─────────────────────────────────
+
+
+class FindDanglingDNSRecordsArgs(BaseModel):
+    reason: Literal["no_subnet", "unallocated", "decommissioned", "dead"] | None = Field(
+        default=None,
+        description=(
+            "Only this reason: no_subnet (IP in no subnet), unallocated (no IPAM row "
+            "or 'available'), decommissioned (deprecated / decom_date reached), "
+            "dead (allocated but not seen for stale_days). Default: all."
+        ),
+    )
+    stale_days: int = Field(
+        default=90, ge=1, le=3650, description="Days unseen before an allocated IP is 'dead'."
+    )
+    include_never_seen: bool = Field(
+        default=False,
+        description="Also count allocated IPs discovery never saw as 'dead'. Off by default.",
+    )
+    zone_id: str | None = Field(default=None, description="Restrict to one zone by UUID.")
+    group_id: str | None = Field(default=None, description="Restrict to one server group UUID.")
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+@register_tool(
+    name="find_dangling_dns_records",
+    honours_token_binding=True,
+    permission=("read", "dns_record"),
+    description=(
+        "DNS hygiene (#4723): A / AAAA records whose IP address IPAM says "
+        "nobody holds — in no subnet, unallocated, decommissioned "
+        "(deprecated or decom_date reached) or dead (allocated but not "
+        "seen by discovery for stale_days). Returns per-reason counts and "
+        "a page of records with zone, view and the IPAM evidence. Use for "
+        "'which DNS records point at IPs we freed?' or 'what is left "
+        "after we decommissioned X?'. Read-only, and it is the cleanup "
+        "preview: records are deleted from the zone's Records tab or the "
+        "bulk-delete route (soft delete, restorable from Trash). "
+        "Integration-mirrored and pool-managed records are not listed."
+    ),
+    args_model=FindDanglingDNSRecordsArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_dangling_dns_records(
+    db: AsyncSession, user: User, args: FindDanglingDNSRecordsArgs
+) -> dict[str, Any]:
+    # The REST twin lists zone names too, so it needs ``dns_zone`` as well.
+    if (denied := _missing_read(user, "dns_zone", "dns_record")) is not None:
+        return denied
+    from app.services.dns.dangling_records import build_dangling_record_report  # noqa: PLC0415
+
+    try:
+        zone_uuid = uuid.UUID(args.zone_id) if args.zone_id else None
+        group_uuid = uuid.UUID(args.group_id) if args.group_id else None
+    except (ValueError, TypeError):
+        return {"error": "zone_id and group_id must be UUIDs"}
+    return await build_dangling_record_report(
+        db,
+        stale_days=args.stale_days,
+        include_never_seen=args.include_never_seen,
+        group_id=group_uuid,
+        zone_id=zone_uuid,
+        reason=args.reason,
+        zone_ids=token_zone_ids(user),
+        include_ipam_detail=_missing_read(user, "ip_address", "subnet") is None,
+        page=1,
+        page_size=args.limit,
+    )
+
+
 # ── export_dns_zone_records (#2139) ───────────────────────────────────
 
 
@@ -1404,7 +1475,9 @@ class ListDNSViewsArgs(BaseModel):
         "any per-view allow_query / allow_query_cache overrides, and the "
         "view's own default forwarders (forwarders / forward_policy / "
         "forward_transport / forward_tls_hostname; null forwarders inherit "
-        "the group's). "
+        "the group's), and rebinding protection (deny_answer_private, "
+        "deny_answer_ranges, deny_answer_except_from; null ranges = the built-in "
+        "private-address preset). "
         "Use for 'which views does the corp group have?' or 'what "
         "clients does the internal view match?'."
     ),
@@ -1438,6 +1511,9 @@ async def list_dns_views(
             "forward_policy": v.forward_policy,
             "forward_transport": v.forward_transport,
             "forward_tls_hostname": v.forward_tls_hostname,
+            "deny_answer_private": v.deny_answer_private,
+            "deny_answer_ranges": v.deny_answer_ranges,
+            "deny_answer_except_from": v.deny_answer_except_from,
         }
         for v in rows
     ]
