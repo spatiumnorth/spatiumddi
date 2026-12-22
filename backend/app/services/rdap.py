@@ -29,6 +29,8 @@ from typing import Any
 import httpx
 import structlog
 
+from app.services.dns.name_scope import to_a_label
+
 logger = structlog.get_logger(__name__)
 
 # Per-call ceiling: 10 s for the response, 15 s total transport budget
@@ -80,7 +82,9 @@ async def _get_bootstrap() -> dict[str, str]:
                 resp = await client.get(_BOOTSTRAP_URL)
             if resp.status_code != 200:
                 raise RuntimeError(f"bootstrap http {resp.status_code}")
-            payload = resp.json()
+            services = resp.json()["services"]
+            if not isinstance(services, list):
+                raise TypeError("bootstrap 'services' is not a list")
         except Exception as exc:  # noqa: BLE001 — fall back to stale cache
             logger.info(
                 "rdap_bootstrap_fetch_failed",
@@ -95,7 +99,7 @@ async def _get_bootstrap() -> dict[str, str]:
         # tld → first-https-url (preferred) | first-url so a single
         # lookup is a dict access.
         new_map: dict[str, str] = {}
-        for entry in payload.get("services", []):
+        for entry in services:
             if not (
                 isinstance(entry, list)
                 and len(entry) == 2
@@ -168,7 +172,8 @@ def _domain_to_tld(name: str) -> str | None:
     per-TLD; ``co.uk`` itself is served by the ``uk`` RDAP base.
     """
     parts = [p for p in name.strip().rstrip(".").lower().split(".") if p]
-    return parts[-1] if parts else None
+    # The bootstrap is keyed by A-labels; a name may be typed as U-labels.
+    return to_a_label(parts[-1]) if parts else None
 
 
 def _parse_rdap_datetime(value: Any) -> datetime | None:
@@ -370,7 +375,7 @@ async def lookup_domain(name: str) -> dict[str, Any] | None:
         )
         return None
 
-    url = f"{base}domain/{target}"
+    url = f"{base}domain/{'.'.join(to_a_label(p) for p in target.split('.'))}"
 
     try:
         async with httpx.AsyncClient(

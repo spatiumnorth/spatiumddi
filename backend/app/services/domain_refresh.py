@@ -171,7 +171,7 @@ async def refresh_one_domain(
         # A row that was never looked up has nothing to drift from.
         if not domain.actual_nameservers:
             domain.nameserver_drift = False
-        # One reason per scope. "not under a delegated top-level domain" is
+        # One reason per scope. "not in the list of top-level domains" is
         # true of `.lan` and FALSE of the other two: `example.com` is under
         # `.com` and `10.in-addr.arpa` under `.arpa`, both delegated. They
         # are skipped because nothing *registers* them, which is a different
@@ -195,9 +195,12 @@ async def refresh_one_domain(
                 "is no registration to look up."
             )
         elif skip_scope == "undelegated":
+            # Our TLD list is a snapshot, so say only what it and IANA show.
+            tld = domain.name.rstrip(".").rsplit(".", 1)[-1]
             reason = (
-                f"{domain.name} is not under a delegated top-level domain — "
-                "there is no registry to query."
+                f"{domain.name}: .{tld} is not in SpatiumDDI's list of top-level "
+                "domains and IANA names no RDAP server for it, so there is nothing "
+                "to query."
             )
         else:
             tld = domain.name.rstrip(".").rsplit(".", 1)[-1]

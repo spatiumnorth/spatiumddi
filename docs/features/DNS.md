@@ -3916,7 +3916,12 @@ port-43 WHOIS, which is not built
 
 `whois_na_reason` on every domain read says which case an `n/a` row is:
 `reserved`, `reverse`, `undelegated` or `no_rdap_service`. It is null in
-every other state.
+every other state. `undelegated` means the TLD is not in SpatiumDDI's
+own list, so the page says that and not that the TLD is undelegated: a TLD
+delegated since the list was cut, with no RDAP server, reads the same way.
+
+An IDN TLD typed in its own script is matched in its `xn--` form, which is
+the only form IANA lists, both for the scope and for the RDAP lookup.
 
 The privacy improvement survives that: an internal-only name like
 `corp.lan` still reaches no registry. The bootstrap is a cached GET of one

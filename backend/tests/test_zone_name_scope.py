@@ -608,7 +608,7 @@ async def test_rdap_is_skipped_for_a_name_with_no_registry(
     assert d.whois_state == "n/a"
     assert result.rdap_reachable is False
     assert result.skipped_reason is not None
-    assert "delegated" in result.skipped_reason
+    assert "list of top-level domains" in result.skipped_reason
     # The attempt is still stamped so the beat sweep paces itself instead of
     # re-selecting the row every tick.
     assert d.whois_last_checked_at is not None
@@ -733,10 +733,10 @@ async def test_rdap_service_state_distinguishes_absent_from_unknown(
     [
         # example.com IS under .com, a delegated TLD. Saying otherwise is
         # simply false, and it is the message the operator reads.
-        ("example.com", "reserved special-use", "not under a delegated"),
-        ("10.in-addr.arpa", "reverse-lookup", "not under a delegated"),
-        # Only the genuinely-undelegated case gets that sentence.
-        ("corp.lan", "not under a delegated", "reserved special-use"),
+        ("example.com", "reserved special-use", "list of top-level domains"),
+        ("10.in-addr.arpa", "reverse-lookup", "list of top-level domains"),
+        # Only a name whose TLD we do not list gets that sentence.
+        ("corp.lan", "list of top-level domains", "reserved special-use"),
     ],
 )
 async def test_the_skip_reason_names_the_right_cause(

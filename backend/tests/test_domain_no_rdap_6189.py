@@ -6,6 +6,7 @@ The bootstrap is faked at ``_get_bootstrap`` so the real decision between
 
 from __future__ import annotations
 
+import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -21,8 +22,27 @@ from app.models.auth import User
 from app.models.domain import Domain
 from app.models.feature_module import FeatureModule
 from app.services import feature_modules, rdap
+from app.services.dns.name_scope import classify_zone_name
+from app.services.domain_refresh import refresh_one_domain
 
 _LOADED = {"com": "https://rdap.example/"}
+
+
+def _fake_iana(monkeypatch: pytest.MonkeyPatch, body: object) -> None:
+    class _Client:
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def get(self, _url: str) -> httpx.Response:
+            return httpx.Response(200, content=json.dumps(body))
+
+    monkeypatch.setattr(rdap.httpx, "AsyncClient", _Client)
 
 
 def _bootstrap(monkeypatch: pytest.MonkeyPatch, value: dict[str, str]) -> None:
@@ -214,3 +234,57 @@ async def test_copilot_tools_say_why(
         db_session, None, LookupWhoisDomainArgs(name="educause.edu")  # type: ignore[arg-type]
     )
     assert "no RDAP server for .edu" in out["error"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        "maintenance",
+        None,
+        {"services": None},
+        {"services": {"com": "x"}},
+        {"services": []},
+    ],
+    ids=["list", "string", "null", "services-null", "services-object", "services-empty"],
+)
+@pytest.mark.parametrize("stale", [True, False], ids=["stale", "cold"])
+async def test_wrong_shaped_200_keeps_the_last_good_list(
+    monkeypatch: pytest.MonkeyPatch, body: object, stale: bool
+) -> None:
+    _fake_iana(monkeypatch, body)
+    monkeypatch.setattr(rdap, "_bootstrap_cache", dict(_LOADED) if stale else None)
+    monkeypatch.setattr(rdap, "_bootstrap_fetched_at", None)
+
+    assert await rdap.rdap_service_state("educause.edu") == ("absent" if stale else "unknown")
+    assert await rdap.rdap_service_state("example.com") == ("available" if stale else "unknown")
+
+
+@pytest.mark.parametrize("name", ["example.游戏", "example.xn--unup4y"], ids=["u-label", "a-label"])
+async def test_idn_tld_finds_its_registry_in_either_form(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    async def _get() -> dict[str, str]:
+        return {**_LOADED, "xn--unup4y": "https://rdap.example/"}
+
+    monkeypatch.setattr(rdap, "_get_bootstrap", _get)
+
+    assert await rdap.rdap_service_state(name) == "available"
+    assert classify_zone_name(name).scope == "public"
+
+
+async def test_undelegated_reason_does_not_claim_what_the_list_cannot_know(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A TLD delegated after the TLD list was cut reads "undelegated" here."""
+    _bootstrap(monkeypatch, _LOADED)
+    d = Domain(name="example.newtld")
+    db_session.add(d)
+    await db_session.flush()
+
+    result = await refresh_one_domain(d, interval_hours=24, tlds=frozenset({"com"}))
+
+    assert result.skipped_reason == (
+        "example.newtld: .newtld is not in SpatiumDDI's list of top-level domains "
+        "and IANA names no RDAP server for it, so there is nothing to query."
+    )

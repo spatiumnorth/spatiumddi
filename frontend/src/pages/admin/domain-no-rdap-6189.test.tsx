@@ -80,7 +80,7 @@ describe("a domain whose registry has no RDAP service (#6189)", () => {
       "The registry for .edu offers no RDAP service, so expiry and registrar are not available.";
     // The state row and the WHOIS tab.
     expect(screen.getAllByText(why)).toHaveLength(2);
-    expect(screen.queryByText(/Not under a delegated/)).toBeNull();
+    expect(screen.queryByText(/not in SpatiumDDI's list/)).toBeNull();
     expect(screen.queryByText("In sync")).toBeNull();
     expect(screen.getByText("Not checked")).toBeTruthy();
   });
@@ -92,5 +92,17 @@ describe("a domain whose registry has no RDAP service (#6189)", () => {
         .length,
     ).toBeGreaterThan(0);
     expect(screen.getAllByText("Old Registrar").length).toBeGreaterThan(0);
+  });
+
+  it("does not call a TLD undelegated on the word of its own list", async () => {
+    await open({
+      name: "example.newtld",
+      name_scope: "undelegated",
+      whois_na_reason: "undelegated",
+    });
+    expect(
+      screen.getAllByText(/^\.newtld is not in SpatiumDDI's list/),
+    ).toHaveLength(2);
+    expect(screen.queryByText(/Not under a delegated/)).toBeNull();
   });
 });
