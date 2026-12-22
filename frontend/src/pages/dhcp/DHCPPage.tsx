@@ -1465,10 +1465,15 @@ function ScopeDeleteModal({
     queryFn: () => (groupId ? dhcpApi.listServers(groupId) : []),
     enabled: !!groupId,
   });
+  const { data: deletePreview } = useQuery({
+    queryKey: ["dhcp-scope-delete-preview", scope.id],
+    queryFn: () => dhcpApi.previewDeleteScope(scope.id),
+  });
   const copy = scopeDeleteCopy(
     scope.name || scope.id.slice(0, 8),
     pools.length,
     statics.length,
+    deletePreview?.alias_count,
   );
   const windowsNote = groupServers.some((s) => s.driver === "windows_dhcp")
     ? " The scope is also removed from the Windows DHCP server via WinRM."
@@ -2022,6 +2027,17 @@ export function ServerPoolsOrStaticsTab({
       setDelStatic(null);
     },
   });
+  // #6135 — name the aliases that leave DNS with the reservation.
+  const delPreview = useQuery({
+    queryKey: ["dhcp-static-delete-preview", delStatic?.item.id],
+    queryFn: () => dhcpApi.previewDeleteStatic(delStatic!.item.id),
+    enabled: !!delStatic,
+    gcTime: 0,
+    retry: false,
+  });
+  const delAliases = delPreview.data
+    ? aliasReferences(delPreview.data)
+    : undefined;
   const canManageStatics =
     kind === "statics" && perms.can("write", "dhcp_static");
   const canDeleteStatics =
@@ -2306,6 +2322,18 @@ export function ServerPoolsOrStaticsTab({
         <DeleteConfirmModal
           title="Delete Static Assignment"
           description={`Delete reservation ${delStatic.item.ip_address} (${delStatic.item.mac_address ?? delStatic.item.duid})?`}
+          referencesTitle={
+            delAliases
+              ? "These DNS aliases of the address go to the Trash:"
+              : delPreview.isError
+                ? "DNS aliases:"
+                : undefined
+          }
+          references={
+            delPreview.isError
+              ? ["They could not be read. Any the address has go to the Trash."]
+              : delAliases
+          }
           onConfirm={() => delMut.mutate(delStatic)}
           onClose={() => {
             setDelStatic(null);
@@ -2322,6 +2350,24 @@ export function ServerPoolsOrStaticsTab({
       )}
     </div>
   );
+}
+
+/** The list the reservation delete confirm shows: the aliases the caller may
+ *  read by name, the rest as a count. */
+function aliasReferences(preview: {
+  alias_count: number;
+  aliases: { fqdn: string; record_type: string }[];
+}): string[] | undefined {
+  if (!preview.alias_count) return undefined;
+  const lines = preview.aliases.map(
+    (a) => `${a.fqdn.replace(/\.$/, "")} ${a.record_type}`,
+  );
+  const hidden = preview.alias_count - lines.length;
+  if (hidden > 0)
+    lines.push(
+      `${hidden} DNS alias${hidden === 1 ? "" : "es"} you do not have permission to view`,
+    );
+  return lines;
 }
 
 export function ClientClassesTab({ groupId }: { groupId: string }) {

@@ -12584,6 +12584,8 @@ export function BulkDeleteAddressesModal({
   const chosen = (addresses ?? []).filter((a) => ipIds.includes(a.id));
   const named = chosen.slice(0, RECORDS_SHOWN);
   const unnamed = ipIds.length - named.length;
+  // #6135 — the list above is capped, so the aliases are also totalled.
+  const aliasTotal = chosen.reduce((n, a) => n + (a.alias_count ?? 0), 0);
 
   const mutation = useMutation({
     mutationFn: () => ipamApi.bulkDeleteAddresses({ ip_ids: ipIds, permanent }),
@@ -12664,6 +12666,13 @@ export function BulkDeleteAddressesModal({
               <li className="text-muted-foreground">and {unnamed} more</li>
             )}
           </ul>
+        )}
+        {aliasTotal > 0 && (
+          <p className="text-xs">
+            {countNoun(aliasTotal, "DNS alias", "DNS aliases")} of these
+            addresses {aliasTotal === 1 ? "leaves" : "leave"} DNS with them
+            {permanent ? ", deleted for good" : ""}.
+          </p>
         )}
         <label className="flex items-center gap-2 text-xs">
           <input

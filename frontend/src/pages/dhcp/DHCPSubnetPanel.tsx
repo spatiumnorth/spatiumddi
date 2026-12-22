@@ -231,6 +231,11 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
   const [showAddPool, setShowAddPool] = useState(false);
   const [editScope, setEditScope] = useState(false);
   const [deleteScope, setDeleteScope] = useState(false);
+  const { data: deletePreview } = useQuery({
+    queryKey: ["dhcp-scope-delete-preview", scope.id],
+    queryFn: () => dhcpApi.previewDeleteScope(scope.id),
+    enabled: deleteScope,
+  });
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
 
   // #4637 — the Auditor and Compliance Editor read scopes but not pools, so
@@ -406,6 +411,7 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
             scope.name || scope.id.slice(0, 8),
             pools.length,
             statics.length,
+            deletePreview?.alias_count,
           )}
           onConfirm={() => delMut.mutate()}
           onClose={() => {

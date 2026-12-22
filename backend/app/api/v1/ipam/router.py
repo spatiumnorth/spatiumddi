@@ -2733,6 +2733,8 @@ async def _withdraw_aliases(
     ip: IPAddress,
     *,
     only: Collection[uuid.UUID] | None = None,
+    batch_id: uuid.UUID | None = None,
+    detach: bool = False,
 ) -> int:
     """Take the address's aliases out of DNS without losing them (#2604).
 
@@ -2744,6 +2746,10 @@ async def _withdraw_aliases(
     Must run BEFORE ``_sync_dns_record(action="delete")``, which would
     otherwise delete them for good. ``only`` limits it to those record IDs.
     ``user`` is None for a background sync. Returns how many were withdrawn.
+
+    A deleted DHCP reservation (#6135) passes its own ``batch_id``, which no
+    restore of the address brings back, and ``detach``, which unlinks the
+    trashed records from the row (``orphan_aliases.freed_alias_batch_id``).
     """
     query = select(DNSRecord).where(
         DNSRecord.ip_address_id == ip.id,
@@ -2756,7 +2762,7 @@ async def _withdraw_aliases(
     if not rows:
         return 0
     now = datetime.now(UTC)
-    batch_id = orphan_alias_batch_id(ip.id)
+    batch_id = batch_id or orphan_alias_batch_id(ip.id)
     for rec in rows:
         zone = rec.zone
         if zone is not None and ipam_authors_zone(zone):
@@ -2773,6 +2779,8 @@ async def _withdraw_aliases(
         rec.deleted_at = now
         rec.deleted_by_user_id = user.id if user else None
         rec.deletion_batch_id = batch_id
+        if detach:
+            rec.ip_address_id = None
         # Held to commit: this runs between DNS writes, and an audit row flushed
         # here would take the audit-chain lock ahead of them (#3503).
         defer_audit(

@@ -1,0 +1,3 @@
+### Fixed
+
+- **Deleting a DHCP reservation no longer leaves its host name on the freed address, and no longer deletes its DNS aliases unannounced** (#6134, #6135): the address becomes available without the name, MAC or DUID, so Sync DNS and auto-sync no longer publish the deleted host again (addresses freed earlier that still carry a MAC or DUID are not reported as missing either). Its aliases go to the Trash, the delete confirmation and a new delete-preview endpoint list them, and they can be restored once the address is in use under the same name again. Scope delete confirmations count the aliases on reserved addresses.

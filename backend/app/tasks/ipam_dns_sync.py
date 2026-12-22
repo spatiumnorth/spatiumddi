@@ -708,9 +708,10 @@ async def _reconcile_subnet_records(db: Any, subnet_ids: list[Any]) -> tuple[int
             )
             continue
         # A freed address (a reservation deleted while the zone sat in the
-        # Trash keeps its row, status "available", and its old name) is not one
-        # the restore publishes: #3186 took its record out of the zone's batch
-        # on purpose, and this must not put it back.
+        # Trash keeps its row, status "available"; one freed before #6134 keeps
+        # its old name too) is not one the restore publishes: #3186 took its
+        # record out of the zone's batch on purpose, and this must not put it
+        # back.
         create_ids = [i for u in units for i in u.create_ip_ids]
         if create_ids:
             freed = set(

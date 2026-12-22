@@ -44,7 +44,7 @@ from typing import Any
 
 import structlog
 from fastapi import HTTPException
-from sqlalchemy import or_, select, text
+from sqlalchemy import String, cast, func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,6 +66,7 @@ from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
 from app.services.ipam.mac_history import record_mac_history
+from app.services.ipam.orphan_aliases import freed_alias_batch_id
 from app.services.ipam.utilization import recount_subnets_and_blocks
 
 logger = structlog.get_logger(__name__)
@@ -81,6 +82,8 @@ __all__ = [
     "remirror_scope_statics",
     "remove_ipam_for_scope_statics",
     "remove_ipam_for_static",
+    "scope_alias_count",
+    "static_aliases",
     "sweep_orphaned_static_mirrors",
     "sync_static_for_ipam_row",
     "upsert_ipam_for_static",
@@ -663,6 +666,12 @@ async def detach_ipam_for_static(
 
     Also tears down the forward A (DNS sync with action=delete).
 
+    The address's DNS aliases go to the Trash (#6135, ``freed_alias_batch_id``).
+
+    A freed row (no live lease takes it over) keeps the operator's columns and loses what the reservation put
+    on it: the name, MAC and DUID (#6134). Left on it, the name was reported as
+    a missing record and Sync DNS published the deleted host again.
+
     The row is freed to ``available`` (not ``allocated``): the IP no longer
     holds a reservation, and — crucially — a leftover ``allocated`` /
     ``auto_from_lease=False`` row is skipped by the agent's lease-mirror refresh
@@ -695,7 +704,7 @@ async def detach_ipam_for_static(
     reservation itself is deleted: DDNS lets a reservation's hostname win, so
     publishing while it still exists would put its name back on the row.
     """
-    from app.api.v1.ipam.router import _sync_dns_record  # noqa: PLC0415
+    from app.api.v1.ipam.router import _sync_dns_record, _withdraw_aliases  # noqa: PLC0415
 
     handovers: list[LeaseHandover] = []
 
@@ -705,6 +714,14 @@ async def detach_ipam_for_static(
     suppressed = await lease_hostname_suppressed_subnets(db, subnet_ids={r.subnet_id for r in rows})
     for row in rows:
         subnet_row = await db.get(Subnet, row.subnet_id)
+        # #6135 — before the sync below, which deletes aliases for good.
+        await _withdraw_aliases(
+            db,
+            user,
+            row,
+            batch_id=freed_alias_batch_id(row.subnet_id, row.address, row.hostname),
+            detach=True,
+        )
         if subnet_row is not None:
             try:
                 await _sync_dns_record(db, row, subnet_row, action="delete")
@@ -714,6 +731,13 @@ async def detach_ipam_for_static(
         row.static_assignment_id = None
         if row.status == "static_dhcp":
             lease = await _live_lease_at(db, row) if to_status == "available" else None
+            if to_status == "available" and lease is None:
+                # #6134 — the reserved host goes with its reservation. A lease
+                # taking the row over keeps its own rules for the name (#2269).
+                row.hostname = ""
+                row.fqdn = None
+                row.mac_address = None
+                row.duid = None
             if lease is not None:
                 _mirror_lease_onto(
                     row,
@@ -980,6 +1004,43 @@ async def remove_ipam_for_static(
         removed += 1
     db.add_all(audits)
     return removed
+
+
+async def static_aliases(db: AsyncSession, st: DHCPStaticAssignment) -> list[DNSRecord]:
+    """The DNS aliases deleting ``st`` sends to the Trash (#6135)."""
+    res = await db.execute(
+        select(DNSRecord)
+        .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
+        .where(
+            IPAddress.static_assignment_id == str(st.id),
+            DNSRecord.auto_generated.is_(True),
+            DNSRecord.ip_alias.is_(True),
+        )
+        .order_by(DNSRecord.fqdn, DNSRecord.record_type)
+    )
+    return list(res.scalars().all())
+
+
+async def scope_alias_count(db: AsyncSession, scope_ids: list[uuid.UUID]) -> int:
+    """How many DNS aliases sit on the addresses these scopes' reservations hold."""
+    if not scope_ids:
+        return 0
+    reservations = select(cast(DHCPStaticAssignment.id, String)).where(
+        DHCPStaticAssignment.scope_id.in_(scope_ids)
+    )
+    res = await db.execute(
+        select(func.count())
+        .select_from(DNSRecord)
+        .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
+        .where(
+            IPAddress.static_assignment_id.in_(reservations),
+            DNSRecord.auto_generated.is_(True),
+            DNSRecord.ip_alias.is_(True),
+            DNSRecord.deleted_at.is_(None),
+        )
+        .execution_options(include_deleted=True)
+    )
+    return int(res.scalar_one())
 
 
 async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:

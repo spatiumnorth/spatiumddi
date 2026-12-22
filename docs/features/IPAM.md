@@ -1830,6 +1830,12 @@ the old name, and an import reports it in its result. Delete the alias and the
 next sync publishes the new name. A CNAME alias you pointed somewhere else is
 treated like anyone else's CNAME: no record is written at that name.
 
+**Deleting a DHCP reservation** sends all of the address's aliases, A / AAAA
+ones too, to the Trash, and frees the address without its name. They do not come
+back by themselves; see [DHCP.md](DHCP.md) for when the Trash restores them
+(#6135). Sync DNS reports no record as missing for an `available` address that
+still carries a client's MAC or DUID (#6134).
+
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
 points it at the current name.

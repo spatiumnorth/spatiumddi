@@ -6,7 +6,8 @@ Drift buckets:
 - **missing**:    IPAM expects an A or PTR record (allocated IP with hostname
                   + an effective forward/reverse zone), but no record exists
                   (either ``ip.dns_record_id`` is NULL, or it points to a row
-                  that was deleted out-of-band).
+                  that was deleted out-of-band). Not an ``available`` address
+                  still carrying a released client's MAC or DUID (#6134).
 - **mismatched**: A record exists for the IP but its name/value differs from
                   what IPAM would create today (e.g. hostname was renamed but
                   the record didn't update, or someone edited the record
@@ -1554,6 +1555,17 @@ async def compute_subnet_dns_drift(
             )
         )
 
+    # #6134 — a free address that still carries a client's MAC or DUID was
+    # released by its holder (before #6134, a deleted DHCP reservation left the
+    # name too): publishing it again would answer for a host that is gone. An
+    # ``available`` address with a name alone (one an operator typed) is still
+    # published.
+    released = {
+        ip.id
+        for ip in ips
+        if ip.status == "available" and (ip.mac_address or ip.duid) and not ip.auto_from_lease
+    }
+    report.missing = [m for m in report.missing if m.ip_id not in released]
     report.missing = await _drop_operator_held(db, report.missing)
     return report
 
