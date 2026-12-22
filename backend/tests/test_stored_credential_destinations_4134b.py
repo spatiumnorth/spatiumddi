@@ -733,9 +733,7 @@ async def test_a_null_verify_tls_keeps_the_technitium_check_on(
 ) -> None:
     _kind, driver, key, stored, _secret, _weaker = BLOBS["dns_technitium"]
     h, server = await _server(db_session, "dns", driver, {**stored, "verify_tls": True})
-    r = await client.put(
-        _server_url("dns", server), headers=h, json={key: {"verify_tls": None}}
-    )
+    r = await client.put(_server_url("dns", server), headers=h, json={key: {"verify_tls": None}})
     assert r.status_code == 200, r.text
     assert r.json()["verify_tls"] is True
     await db_session.refresh(server)
