@@ -48,6 +48,7 @@ from app.config import settings
 from app.core.permissions import is_effective_superadmin
 from app.models.audit import AuditLog
 from app.services import agent_psk
+from app.services.api_token_scopes import token_write
 
 logger = structlog.get_logger(__name__)
 
@@ -249,6 +250,7 @@ def _audit_overlap(
     summary="Open a key overlap, before changing the key (superadmin + step-up)",
     dependencies=[Depends(require_superadmin), Depends(refuse_api_token_auth)],
 )
+@token_write("Opens an agent key overlap; API tokens are refused by the route itself")
 async def open_key_overlap(
     kind: agent_psk.AgentKind, body: RevealRequest, current_user: CurrentUser, db: DB
 ) -> KindRotationStatus:
@@ -277,6 +279,7 @@ async def open_key_overlap(
     summary="End a key overlap: the previous key stops registering (superadmin + step-up)",
     dependencies=[Depends(require_superadmin), Depends(refuse_api_token_auth)],
 )
+@token_write("Ends an agent key overlap; API tokens are refused by the route itself")
 async def end_key_overlap(
     kind: agent_psk.AgentKind, body: EndOverlapRequest, current_user: CurrentUser, db: DB
 ) -> KindRotationStatus:
