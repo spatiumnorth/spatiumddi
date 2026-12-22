@@ -803,6 +803,12 @@ reservations stayed live and un-stamped under a hidden parent:
 - and the approval-workflow preview reported a **zero blast radius** for a scope
   holding hundreds of reservations.
 
+The reservations of one deleted scope are checked against each other too (#6029).
+An address kept through the Trash can still be edited: a MAC or DUID that another
+of those reservations holds stays on the address, with a warning, and does not
+reach the reservation. If two of them already hold the same one, Restore answers
+409 naming both addresses; change it on either address, then restore.
+
 Restore is conflict-checked per row: while the scope sat in the trash a live
 scope in the same group may have claimed one of its MACs, so
 `default_conflict_check` refuses the restore rather than resurrecting a

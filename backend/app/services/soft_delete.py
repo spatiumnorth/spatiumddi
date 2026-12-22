@@ -1479,6 +1479,40 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
         # Only within the reservation's address family, as on the create path
         # (#3900): a dual-stack host's v4 and v6 reservations share its MAC.
         # A DUID-only DHCPv6 reservation has no MAC to clash on.
+        # The reservations restored with it are still in the Trash, so the
+        # live check below does not see them; a MAC or DUID doubled within
+        # one scope breaks its unique index as the rows come back (#6029).
+        identity: list[Any] = []
+        if obj.mac_address is not None:
+            identity.append(DHCPStaticAssignment.mac_address == obj.mac_address)
+        if obj.duid:
+            identity.append(DHCPStaticAssignment.duid == obj.duid)
+        twin = None
+        if identity and obj.deletion_batch_id is not None:
+            twin = (
+                (
+                    await db.execute(
+                        select(DHCPStaticAssignment)
+                        .where(
+                            DHCPStaticAssignment.scope_id == obj.scope_id,
+                            DHCPStaticAssignment.deletion_batch_id == obj.deletion_batch_id,
+                            DHCPStaticAssignment.id != obj.id,
+                            or_(*identity),
+                        )
+                        .execution_options(include_deleted=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+        if twin is not None:
+            same_mac = obj.mac_address is not None and str(twin.mac_address) == str(obj.mac_address)
+            held = f"MAC {obj.mac_address}" if same_mac else f"DUID {obj.duid}"
+            return (
+                f"{held} is on both the reservation of {obj.ip_address} and that of "
+                f"{twin.ip_address} in this scope; change it on one of the two addresses "
+                "in IPAM, then restore this scope"
+            )
         if parent is not None and obj.mac_address is not None:
             clash = (
                 await db.execute(
