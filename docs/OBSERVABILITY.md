@@ -440,9 +440,21 @@ AuditLog
   Trash, a purge from Trash, a cascade and an import keep their summary rows.
 - **A value not stored whole** is named in `_incomplete_fields` inside the same
   `old_value` or `new_value`: it was cut at 2,048 characters, or held something
-  redacted. A secret-named field has no value at all, only `<field>_set`. So an
-  old value is the whole value only when its field is a key of `old_value` and is
-  not named in `old_value._incomplete_fields`.
+  redacted. A secret-named field has no value at all, only `<field>_set`. The
+  edits and deletes above always put `_incomplete_fields` in `old_value`, empty
+  when everything is whole; a row without it was written by an earlier release,
+  or by a writer that records a summary (an import, the reservation sync), and
+  nothing says its old values are complete. So an old value is the whole value
+  only when `old_value._incomplete_fields` exists, the field is a key of
+  `old_value` and it is not named there.
+- **Forward targets and webhooks** receive these rows as stored. An IPAM update
+  row carries only the fields that changed, not the whole request, and a
+  permanent delete carries the whole row. A very large row (hundreds of long
+  custom fields, say) can exceed what one UDP syslog datagram holds (about
+  64 KB) and is then not delivered to a UDP target; use TCP or TLS.
+- **Compliance-change alerts** find a permanently deleted address's subnet in
+  `old_value`, so one fires per address deleted from a PCI, HIPAA or
+  internet-facing subnet.
 - **Personal data.** Because of the two rules above, a row can hold whatever the
   operator stored on the object: host names, MAC addresses and DUIDs,
   descriptions, tags, custom fields and owner ids. It is kept as long as the

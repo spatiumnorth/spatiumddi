@@ -3,9 +3,14 @@ shared helper (#883).
 
 A handler that writes its own ``old_value`` records whichever fields its author
 thought of, and a later undo can put back only those. This reads the source of
-every ``action="update"`` audit write in those routers: it must spread
+every ``action="update"`` audit write in those routers, whatever wrapper writes
+it: it must spread
 ``audit_diff`` / ``audit_row_diff`` (or be built by ``_audit_row_update``), or be
 listed below with the reason its hand-written values are whole.
+
+It reads the routers only: update rows written by services (imports, the
+reservation sync, DDNS, Copilot operations) are not checked. Their ``old_value``
+has no ``_incomplete_fields`` key, so an undo does not read them as whole.
 """
 
 from __future__ import annotations
@@ -18,13 +23,12 @@ API = Path(__file__).resolve().parents[1] / "app" / "api" / "v1"
 # IPAM rows are compared column by column: a hand-built ``before`` handed to
 # ``audit_diff`` is exactly the partial list this guards against.
 _HELPERS = {
-    "ipam": {"audit_row_diff"},
+    "ipam": {"audit_row_diff", "_diff_as_stored"},
     "dns": {"audit_diff", "audit_row_diff"},
     "dhcp": {"audit_diff", "audit_row_diff"},
 }
 # A function that builds the kwargs itself, so ``**name(...)`` of it counts too.
 _WRAPPERS = {"_server_audit_kwargs", "_audit_kwargs"}
-_AUDIT_CALLS = {"AuditLog", "_audit", "write_audit"}
 
 _STATUS_ONLY = "a status transition: the status is the only column it sets"
 # Not on the undo plan's list of types; an undo of these is not offered.
@@ -38,6 +42,7 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("ipam/templates_router.py", "update_template"): _NO_UNDO,
     ("dns/router.py", "update_record"): "the icon-only branch: one column, old and new",
     ("dns/router.py", "replace_zone_update_acl"): "the whole ACL, old and new",
+    ("dns/router.py", "update_scheduled_change"): _NO_UNDO,
     ("dns/blocklist_router.py", "update_blocklist"): _NO_UNDO,
     ("dns/blocklist_router.py", "edit_blocklist"): _NO_UNDO,
     ("dns/blocklist_router.py", "update_assignments"): _NO_UNDO,
@@ -54,9 +59,20 @@ def _name(node: ast.expr) -> str:
 
 
 def _is_update(call: ast.Call) -> bool:
+    """Whether ``call`` writes an update audit row, under whatever wrapper name:
+    an audit-named call given ``"update"``, or any call given ``action="update"``
+    beside ``resource_type`` or ``old_value``. A conditional action
+    (``"update" if x else "create"``) counts."""
     values = [k.value for k in call.keywords if k.arg == "action"]
-    values += call.args[1:2] if _name(call.func) == "_audit" else []
-    return any(isinstance(v, ast.Constant) and v.value == "update" for v in values)
+    if "audit" in _name(call.func).lower():
+        values += call.args
+    elif not {"resource_type", "old_value"} & {k.arg for k in call.keywords}:
+        return False
+    return any(
+        isinstance(node, ast.Constant) and node.value == "update"
+        for value in values
+        for node in ast.walk(value)
+    )
 
 
 def _uses_helper(call: ast.Call, helpers: set[str], diffs: set[str]) -> bool:
@@ -78,19 +94,16 @@ def _partial_writes(source: str, helpers: set[str]) -> list[str]:
         if not isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
         # ``diff = audit_row_diff(...)`` then ``**diff``.
-        diffs = {
-            t.id
-            for node in ast.walk(func)
-            if isinstance(node, ast.Assign)
-            and isinstance(node.value, ast.Call)
-            and _name(node.value.func) in helpers
-            for t in node.targets
-            if isinstance(t, ast.Name)
-        }
+        diffs: set[str] = set()
+        for node in ast.walk(func):
+            if not isinstance(node, ast.Assign):
+                continue
+            value = node.value.value if isinstance(node.value, ast.Await) else node.value
+            if isinstance(value, ast.Call) and _name(value.func) in helpers:
+                diffs.update(t.id for t in node.targets if isinstance(t, ast.Name))
         for node in ast.walk(func):
             if (
                 isinstance(node, ast.Call)
-                and _name(node.func) in _AUDIT_CALLS
                 and _is_update(node)
                 and not _uses_helper(node, helpers, diffs)
             ):
@@ -101,7 +114,7 @@ def _partial_writes(source: str, helpers: set[str]) -> list[str]:
 def test_update_handlers_record_old_values_through_the_helper() -> None:
     offenders: set[tuple[str, str]] = set()
     for area, helpers in _HELPERS.items():
-        for path in sorted((API / area).glob("*.py")):
+        for path in sorted((API / area).rglob("*.py")):
             rel = f"{area}/{path.name}"
             offenders.update((rel, fn) for fn in _partial_writes(path.read_text(), helpers))
     new = sorted(offenders - set(ALLOWED))
@@ -126,5 +139,20 @@ async def fine(user, db, row, before):
     diff = audit_row_diff(before, row)
     db.add(_audit(user, "update", "subnet", "1", "x", **diff))
     write_audit(db, action="update", **audit_row_diff(before, row))
+
+async def new_wrapper(user, db, row, body):
+    _record_change_audit(db, user, "update", row)
+
+async def another_wrapper(user, db, row, body):
+    _log(db, action="update", old_value={"name": row.name})
+
+async def either(user, db, row, created):
+    write_audit(db, action="create" if created else "update")
 """
-    assert _partial_writes(source, {"audit_row_diff"}) == ["update_thing", "update_other"]
+    assert _partial_writes(source, {"audit_row_diff"}) == [
+        "update_thing",
+        "update_other",
+        "new_wrapper",
+        "another_wrapper",
+        "either",
+    ]

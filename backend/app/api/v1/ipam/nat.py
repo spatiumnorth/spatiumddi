@@ -37,7 +37,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.pagination import MAX_PAGE
 from app.api.v1.dhcp._audit import write_audit
 from app.core.permissions import require_resource_permission, user_has_permission
-from app.core.update_nulls import audit_row_diff, stored_values
+from app.core.update_nulls import audit_row_diff, lock_stored_values
 from app.models.ipam import IPAddress, NATMapping, Subnet
 from app.services.ipam.live_address import get_live_address
 
@@ -539,7 +539,7 @@ async def update_nat_mapping(
             ),
         )
 
-    before = stored_values(row)
+    before = await lock_stored_values(db, row)
     for key, value in patch.items():
         setattr(row, key, value)
 

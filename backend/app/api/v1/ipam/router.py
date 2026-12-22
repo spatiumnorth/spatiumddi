@@ -52,9 +52,11 @@ from app.core.permissions import (
     user_has_permission,
 )
 from app.core.update_nulls import (
+    AUDIT_INCOMPLETE_KEY,
     apply_clear_list,
     audit_deleted_row,
     audit_row_diff,
+    lock_stored_values,
     stored_values,
 )
 from app.models.address_set import AddressSet
@@ -4321,6 +4323,14 @@ def _audit(
     )
 
 
+async def _diff_as_stored(db: AsyncSession, row: Any, before: dict[str, Any]) -> dict[str, Any]:
+    """``audit_row_diff`` against ``row`` read back, so a value sent in another
+    spelling (a time zone, an address) is recorded as the column stores it."""
+    await db.flush()
+    await db.refresh(row, attribute_names=list(before))
+    return audit_row_diff(before, row)
+
+
 async def _audit_row_update(
     db: AsyncSession,
     user: Any,
@@ -4331,13 +4341,11 @@ async def _audit_row_update(
     **extra: Any,
 ) -> AuditLog:
     """The audit row for an edit of ``row``: old -> new of every column that
-    moved since ``before`` (``stored_values``), read back as stored (#883).
+    moved since ``before`` (``lock_stored_values``), read back as stored (#883).
 
     ``extra`` is request detail that is not a column (``new_value`` only).
     """
-    await db.flush()
-    await db.refresh(row, attribute_names=list(before))
-    diff = audit_row_diff(before, row)
+    diff = await _diff_as_stored(db, row, before)
     if extra:
         diff["new_value"] = {**(diff["new_value"] or {}), **extra}
     return _audit(user, "update", resource_type, str(row.id), display, **diff)
@@ -5859,7 +5867,7 @@ async def update_space(
     )
     await _assert_dns_groups_exist(db, body.dns_group_ids, already=space.dns_group_ids)
 
-    before = stored_values(space)
+    before = await lock_stored_values(db, space)
     # Rename uniqueness pre-check (#491): the partial unique index on name
     # would otherwise raise a raw IntegrityError → 500 on a colliding rename.
     if body.name is not None and body.name != space.name:
@@ -6356,7 +6364,7 @@ async def update_block(
             creating=False,
         )
 
-    before = stored_values(block)
+    before = await lock_stored_values(db, block)
 
     # Handle parent_block_id (reparent) separately so we can run validation and
     # rollups. `parent_block_id` appearing in `model_fields_set` means the caller
@@ -8301,7 +8309,7 @@ async def deprecate_stale_ips(
                 "ip_address",
                 str(ip.id),
                 str(ip.address),
-                old_value={"status": old_status},
+                old_value={"status": old_status, AUDIT_INCOMPLETE_KEY: []},
                 new_value={
                     "status": "deprecated",
                     "reason": "stale_ip_deprecate",
@@ -8672,7 +8680,7 @@ async def update_subnet(
             creating=False,
         )
 
-    before = stored_values(subnet)
+    before = await lock_stored_values(db, subnet)
     exclude_fields = {
         "manage_auto_addresses",
         "dns_group_ids",
@@ -11626,7 +11634,7 @@ async def update_address(
         new_status, str(new_mac) if new_mac else None, new_duid, str(ip.address)
     )
 
-    before = stored_values(ip)
+    before = await lock_stored_values(db, ip)
     old_status = ip.status
 
     # Collision check — only on fields the client actually touched. We use
@@ -12332,7 +12340,7 @@ async def delete_address(
                 "ip_address",
                 str(ip.id),
                 str(ip.address),
-                old_value={"status": old_status},
+                old_value={"status": old_status, AUDIT_INCOMPLETE_KEY: []},
                 new_value={"status": "orphan"},
                 changed_fields=["status"],
             )
@@ -13660,7 +13668,7 @@ async def bulk_edit_subnets(
             not_found.append(sid)
             continue
 
-        before = stored_values(subnet)
+        before = await lock_stored_values(db, subnet)
         for field, value in changes.items():
             if field in ("tags", "custom_fields"):
                 value = _merge_dict_patch(getattr(subnet, field, None), value)
@@ -14186,7 +14194,7 @@ async def _bulk_delete_addresses_impl(
                     "ip_address",
                     str(ip.id),
                     str(ip.address),
-                    old_value={"status": old_status},
+                    old_value={"status": old_status, AUDIT_INCOMPLETE_KEY: []},
                     new_value={"status": "orphan", "batch_id": str(batch_id)},
                     changed_fields=["status"],
                 )
@@ -14384,6 +14392,17 @@ async def bulk_edit_addresses(
             )
         return set_gate_cache[sid]
 
+    # #883 — hold the rows from before their old values are read, in id order
+    # and ahead of any zone (``app.services.lock_order``). Lease mirrors are
+    # skipped below, and the lease path needs them.
+    await db.execute(
+        select(IPAddress)
+        .where(IPAddress.id.in_([ip.id for ip in rows if not ip.auto_from_lease]))
+        .order_by(IPAddress.id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
+
     # A zone re-assignment edit fans the same op out to one new zone across
     # every selected IP — batch per zone so an agentless Windows-DNS primary
     # takes one WinRM round trip instead of one per IP (issue #341).
@@ -14451,7 +14470,7 @@ async def bulk_edit_addresses(
                 )
                 continue
 
-            before = stored_values(ip)
+            before = stored_values(ip)  # locked above
             for k, v in scalar_changes.items():
                 setattr(ip, k, v)
             # Mirror single-edit (#509): moving off "reserved" clears the TTL so
@@ -14513,7 +14532,12 @@ async def bulk_edit_addresses(
                     address=str(ip.address),
                     warning=dhcp_sync.warning,
                 )
-            diff = audit_row_diff(before, ip)
+            # Only a time can be sent in another spelling than it is stored
+            # in (its time zone); reading every row back would cost 2 queries.
+            if "reserved_until" in scalar_changes:
+                diff = await _diff_as_stored(db, ip, before)
+            else:
+                diff = audit_row_diff(before, ip)
             diff["new_value"] = {**(diff["new_value"] or {}), "batch_id": str(batch_id)}
             audit_rows.append(
                 _audit(current_user, "update", "ip_address", str(ip.id), str(ip.address), **diff)

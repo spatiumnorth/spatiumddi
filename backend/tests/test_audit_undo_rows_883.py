@@ -15,9 +15,10 @@ from typing import Any
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.ipam import router as ipam_router
 from app.core.update_nulls import (
     AUDIT_INCOMPLETE_KEY,
     AUDIT_VALUE_MAX_CHARS,
@@ -30,6 +31,7 @@ from app.models.audit import AuditLog
 from app.models.dhcp import DHCPPool, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSTSIGKey
 from app.models.ipam import IPAddress, IPBlock, IPSpace, NATMapping, Subnet
+from tests.conftest import _TestSessionLocal
 from tests.test_address_edit_trashed_reservation_5651 import _setup_trashed
 from tests.test_audit_update_old_values_883 import _scope
 from tests.test_dns_untouched_save_2463 import _setup
@@ -77,7 +79,7 @@ async def _assert_rebuilds(
     db: AsyncSession, model: type, deleted: dict[str, Any], audit: AuditLog
 ) -> None:
     old = audit.old_value
-    assert old is not None and AUDIT_INCOMPLETE_KEY not in old, old
+    assert old is not None and old[AUDIT_INCOMPLETE_KEY] == [], old
     assert set(deleted) <= set(old), set(deleted) - set(old)
     db.add(model(**_decode(model, old)))
     await db.commit()
@@ -99,7 +101,8 @@ async def _assert_update_recorded(
     assert row.old_value is not None and row.new_value is not None
     assert {k: row.old_value[k] for k in moved} == {k: audit_value(before[k]) for k in moved}
     assert {k: row.new_value[k] for k in moved} == {k: audit_value(after[k]) for k in moved}
-    assert set(row.old_value) == moved
+    assert set(row.old_value) == moved | {AUDIT_INCOMPLETE_KEY}
+    assert row.old_value[AUDIT_INCOMPLETE_KEY] == []
     return row
 
 
@@ -157,7 +160,7 @@ def test_a_value_not_stored_whole_is_named() -> None:
 
 def test_a_whole_value_is_not_named() -> None:
     out = audit_diff({"a": uuid.uuid4(), "b": None}, {"a": uuid.uuid4(), "b": [1, 2]})
-    assert AUDIT_INCOMPLETE_KEY not in out["old_value"]
+    assert out["old_value"][AUDIT_INCOMPLETE_KEY] == []
     assert AUDIT_INCOMPLETE_KEY not in out["new_value"]
 
 
@@ -371,7 +374,7 @@ async def test_subnet_bulk_edit_keeps_old_tags_as_data(
     )
     assert r.status_code == 200, r.text
     row = await _assert_update_recorded(db_session, Subnet, "subnet", sid, before, {"tags"})
-    assert row.old_value == {"tags": {"keep": "1"}}
+    assert row.old_value == {"tags": {"keep": "1"}, AUDIT_INCOMPLETE_KEY: []}
     assert row.changed_fields == ["tags"]
 
 
@@ -596,6 +599,101 @@ async def test_an_edit_reaching_a_trashed_reservation_records_old_and_new(
     row = (await _audits(db_session, "update", "dhcp_static_assignment"))[-1]
     assert row.changed_fields is not None and row.old_value is not None
     assert {"mac_address", "hostname"} <= set(row.changed_fields)
-    assert set(row.old_value) == set(row.changed_fields)
+    assert set(row.old_value) == {*row.changed_fields, AUDIT_INCOMPLETE_KEY}
     assert row.new_value is not None and row.new_value["hostname"] == "host-2"
     assert row.new_value["in_trash"] is True
+
+
+# ── what a later undo relies on ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("kind", "model", "rtype", "hook"),
+    [
+        ("space", IPSpace, "ip_space", "_assert_dns_groups_exist"),
+        ("block", IPBlock, "ip_block", "_assert_dns_groups_exist"),
+        ("subnet", Subnet, "subnet", "_assert_dns_groups_exist"),
+        ("address", IPAddress, "ip_address", "_require_ip_writable"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_change_committed_by_another_session_is_not_attributed_to_this_edit(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    model: type,
+    rtype: str,
+    hook: str,
+) -> None:
+    w = await _ipam(client, db_session)
+    if kind == "address":
+        rid = await _address(client, w, "10.64.1.10")
+        url = f"/api/v1/ipam/addresses/{rid}"
+    else:
+        rid = w[kind]["id"]
+        url = f"/api/v1/ipam/{kind}s/{rid}"
+    original = getattr(ipam_router, hook)
+
+    async def _then_someone_else_saves(*args: Any, **kwargs: Any) -> Any:
+        out = await original(*args, **kwargs)
+        async with _TestSessionLocal() as other:
+            await other.execute(
+                update(model).where(model.id == uuid.UUID(rid)).values(description="theirs")
+            )
+            await other.commit()
+        return out
+
+    monkeypatch.setattr(ipam_router, hook, _then_someone_else_saves)
+    r = await client.put(url, headers=w["h"], json={"tags": {"mine": "1"}})
+    assert r.status_code == 200, r.text
+    row = (await _audits(db_session, "update", rtype, rid))[-1]
+    assert row.changed_fields == ["tags"]
+
+    # The same field: the old value is the one this save really replaced.
+    r = await client.put(url, headers=w["h"], json={"description": "mine"})
+    assert r.status_code == 200, r.text
+    row = (await _audits(db_session, "update", rtype, rid))[-1]
+    assert row.old_value["description"] == "theirs"
+
+
+@pytest.mark.asyncio
+async def test_bulk_edits_record_the_value_as_stored(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A later undo compares the live value with ``new_value``."""
+    w = await _ipam(client, db_session)
+    aid = await _address(client, w, "10.64.1.10")
+    r = await client.post(
+        "/api/v1/ipam/addresses/bulk-edit",
+        headers=w["h"],
+        json={
+            "ip_ids": [aid],
+            "changes": {"status": "reserved", "reserved_until": "2027-01-01T05:00:00+05:00"},
+        },
+    )
+    assert r.status_code == 200, r.text
+    row = (await _audits(db_session, "update", "ip_address", aid))[-1]
+    live = await _row(db_session, IPAddress, aid)
+    assert row.new_value["reserved_until"] == audit_value(live.reserved_until)
+
+
+@pytest.mark.asyncio
+async def test_a_new_row_says_its_values_were_checked_even_when_all_are_whole(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Rows written before #883 have no ``_incomplete_fields`` key, so its
+    presence is what tells a later undo the old values are whole."""
+    w = await _ipam(client, db_session)
+    aid = await _address(client, w, "10.64.1.10")
+    await client.put(f"/api/v1/ipam/addresses/{aid}", headers=w["h"], json={"description": "d"})
+    row = (await _audits(db_session, "update", "ip_address", aid))[-1]
+    assert row.old_value[AUDIT_INCOMPLETE_KEY] == []
+    r = await client.delete(f"/api/v1/ipam/addresses/{aid}", headers=w["h"])
+    assert r.status_code == 204, r.text
+    row = (await _audits(db_session, "update", "ip_address", aid))[-1]
+    assert row.old_value == {"status": "allocated", AUDIT_INCOMPLETE_KEY: []}
+    r = await client.delete(f"/api/v1/ipam/addresses/{aid}?permanent=true", headers=w["h"])
+    assert r.status_code == 204, r.text
+    row = (await _audits(db_session, "delete", "ip_address", aid))[-1]
+    assert row.old_value[AUDIT_INCOMPLETE_KEY] == []

@@ -92,6 +92,7 @@ from app.core.stored_secret_guard import (
     sent_server_credential,
 )
 from app.core.update_nulls import (
+    AUDIT_INCOMPLETE_KEY,
     apply_clear_list,
     audit_deleted_row,
     audit_diff,
@@ -12352,7 +12353,7 @@ async def update_record(
                 resource_id=str(record.id),
                 resource_display=record.fqdn,
                 changed_fields=["icon"],
-                old_value={"icon": before_icon},
+                old_value={"icon": before_icon, AUDIT_INCOMPLETE_KEY: []},
                 new_value={"icon": record.icon},
                 result="success",
             )
