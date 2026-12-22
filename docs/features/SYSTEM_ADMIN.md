@@ -331,7 +331,9 @@ Settings → Audit Event Forwarding; see [OBSERVABILITY.md §5.1](../OBSERVABILI
 A target is a syslog collector (UDP / TCP / TLS, RFC 5424 JSON / CEF / LEEF,
 RFC 3164 or JSON lines), a webhook (generic, Slack, Teams, Discord) or an SMTP
 relay, and several can run at once (for example a local Loki and a remote
-SIEM). Every target carries the audit log and alert events, filtered by
+SIEM). An email target with STARTTLS or SSL checks the relay's certificate and
+host name; give it a private CA in **CA Certificate** (OBSERVABILITY.md §5.1,
+including the upgrade note). Every target carries the audit log and alert events, filtered by
 minimum severity and resource type. A syslog target can additionally opt into:
 
 - the **DNS query log** (`stream_dns_query_log`), filtered by server group,
