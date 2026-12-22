@@ -14,7 +14,6 @@ from starlette import status
 from starlette.responses import JSONResponse
 
 from app.api.deps import OptionalUser
-from app.core.exc_text import describe_http_exc
 from app.core.schema_check import SchemaCheck, missing_from_database, schema_at_head
 from app.db import AsyncSessionLocal, ProbeSessionLocal
 from app.services.support_bundle.scrub import redact_secrets
@@ -26,7 +25,7 @@ router = APIRouter(tags=["health"])
 def _log_text(exc: BaseException) -> str:
     """An exception's text for a log line, passed through the support
     bundle's redaction. Response bodies name only the exception's class."""
-    return redact_secrets(describe_http_exc(exc))[0]
+    return redact_secrets(f"{type(exc).__name__}: {exc}")[0]
 
 
 # ── Schema-at-head check (issue #299 phase 1) ──────────────────────
