@@ -781,8 +781,11 @@ so there is no private-key custody.
   copy and served under a later serial. BIND signs the zone again from the
   unsigned one only where there is nothing sound to start from: the pair does
   not load (`named-compilezone -j` is asked, because named answers SERVFAIL for
-  a zone started on a mismatched or cut-off pair), the watch above marked it,
-  or no copy is left. The agent then logs
+  a zone started on a mismatched or cut-off pair), the journal is shorter than
+  its header says (named loads such a journal and applies half of its last
+  change), a signature in it was made by a key whose private file is gone
+  (named would serve the old records for good), the watch above marked it, or
+  no copy is left. The agent then logs
   `bind9_signed_zone_starts_without_signed_copy` with the last serial it could
   find (a journal's end, an older copy) and serves past it. Where it finds none,
   which can happen on the first start after an upgrade from 1.1.0, the zone's

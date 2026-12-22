@@ -93,11 +93,23 @@ class Named:
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
 
+def _key(keys: Path, tag: int, ds: str = "hidden") -> None:
+    """A key BIND holds for the zone: its state file and its private half. The
+    tag holds dots, so the two names are spelled out."""
+    stem = f"K{ZONE}.+013+{tag:05d}"
+    (keys / f"{stem}.state").write_text(
+        f"KSK: yes\nDNSKEYState: omnipresent\nDSState: {ds}\n"
+    )
+    (keys / f"{stem}.private").write_text("Private-key-format: v1.3\n")
+
+
 @pytest.fixture
 def named(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Named:
     stub = Named()
     keys = tmp_path / "keys"
     keys.mkdir()
+    for tag in stub.signers:
+        _key(keys, tag)
     monkeypatch.setattr(bind9, "DNSSEC_KEY_DIR", str(keys))
     monkeypatch.setattr(bind9.shutil, "which", lambda name: f"/usr/sbin/{name}")
     monkeypatch.setattr(bind9.subprocess, "run", stub)
@@ -125,7 +137,7 @@ def _journal(end: int) -> bytes:
     head = b";BIND LOG V9.2\n\x00"
     for value in (end - 1, 64, end, 128):
         head += value.to_bytes(4, "big")
-    return head + b"\x00" * 32
+    return head + b"\x00" * 96  # past the end offset, 128
 
 
 def _signed(tree: Path, end: int = 9, file: str = FILE) -> dict[str, int]:
@@ -222,9 +234,7 @@ def test_a_dnskey_set_the_parent_cannot_follow_is_signed_again(
     """A KSK whose DS the parent may hold does not sign the DNSKEY set
     (#6011): a start mended that, and still has to."""
     for tag in (111, 222):
-        (tmp_path / "keys" / f"K{ZONE}.+013+{tag:05d}.state").write_text(
-            "KSK: yes\nDNSKEYState: omnipresent\nDSState: omnipresent\n"
-        )
+        _key(tmp_path / "keys", tag, "omnipresent")
     drv = _driver(tmp_path, monkeypatch)
     _apply(drv, _bundle())
     files = _signed(tmp_path / "rendered")
@@ -232,6 +242,44 @@ def test_a_dnskey_set_the_parent_cannot_follow_is_signed_again(
     _apply(drv, _bundle())
     assert _inodes(tmp_path / "rendered") == files
     named.signers = (222,)
+    _apply(drv, _bundle())
+    assert _inodes(tmp_path / "rendered") == {}
+
+
+def test_a_copy_signed_by_a_key_that_is_gone_is_signed_again(
+    tmp_path: Path, named: Named, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """named cannot bring such a copy up to date, so it would serve the old
+    records for good."""
+    drv = _driver(tmp_path, monkeypatch)
+    _apply(drv, _bundle())
+    _signed(tmp_path / "rendered")
+    (tmp_path / "keys" / f"K{ZONE}.+013+00111.private").unlink()
+    _apply(drv, _bundle(www="192.0.2.2"))
+    assert _inodes(tmp_path / "rendered") == {}
+
+
+def test_a_copy_without_a_signed_dnskey_set_is_signed_again(
+    tmp_path: Path, named: Named, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drv = _driver(tmp_path, monkeypatch)
+    _apply(drv, _bundle())
+    _signed(tmp_path / "rendered")
+    named.signers = ()
+    _apply(drv, _bundle())
+    assert _inodes(tmp_path / "rendered") == {}
+
+
+def test_a_journal_cut_short_is_left_behind(
+    tmp_path: Path, named: Named, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """named loads a journal cut inside its last transaction and applies half
+    of it, so it is not asked."""
+    drv = _driver(tmp_path, monkeypatch)
+    _apply(drv, _bundle())
+    _signed(tmp_path / "rendered")
+    journal = tmp_path / "rendered" / (FILE + ".signed.jnl")
+    os.truncate(journal, 90)  # its header says it ends at 128
     _apply(drv, _bundle())
     assert _inodes(tmp_path / "rendered") == {}
 
@@ -344,3 +392,18 @@ def test_a_serial_that_cannot_be_written_leaves_the_render(
     monkeypatch.setattr(bind9, "_write_new_inode", full)
     drv.validate()
     assert _soa_serial(tmp_path / "rendered.new" / FILE) == 5
+
+
+def test_a_start_does_not_read_a_zone_the_render_did_not_change(
+    tmp_path: Path, named: Named, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The carried copy is past the raw file's serial as a rule, so every signed
+    zone of a start gets here: two reads of each would be paid for nothing."""
+    drv = _driver(tmp_path, monkeypatch)
+    _apply(drv, _bundle())
+    _signed(tmp_path / "rendered")
+    named.calls.clear()
+    _apply(drv, _bundle())
+    assert _soa_serial(tmp_path / "rendered" / FILE) == 9
+    read = [c for c in named.calls if "raw" not in c and "-o" in c]
+    assert read == []

@@ -3233,10 +3233,9 @@ def _signed_serial(zname: str, signed: Path, scratch: Path) -> int | None:
     return None
 
 
-def _journal_end_serial(path: Path) -> int | None:
-    """The serial a BIND journal ends at, read from its header: the last one
-    named wrote there, whether or not the zone file it extends is still beside
-    it. None for no journal, an empty one, or a file that is not one."""
+def _journal_end(path: Path) -> tuple[int, int] | None:
+    """The serial and file offset a BIND journal's header says it ends at.
+    None for no journal, an empty one, or a file that is not one."""
     try:
         with path.open("rb") as fh:
             head = fh.read(32)
@@ -3245,15 +3244,34 @@ def _journal_end_serial(path: Path) -> int | None:
     # magic[16], then begin and end, each (serial, offset), big-endian.
     if len(head) < 32 or not head.startswith(b";BIND LOG V9"):
         return None
-    if not int.from_bytes(head[28:32], "big"):
+    offset = int.from_bytes(head[28:32], "big")
+    if not offset:
         return None
-    return int.from_bytes(head[24:28], "big")
+    return int.from_bytes(head[24:28], "big"), offset
+
+
+def _journal_end_serial(path: Path) -> int | None:
+    """The last serial named wrote to a journal, whether or not the zone file
+    it extends is still beside it."""
+    end = _journal_end(path)
+    return end[0] if end else None
+
+
+def _journal_cut_short(path: Path) -> bool:
+    """A journal shorter than its own header says. BIND still loads one cut
+    inside its last transaction, and applies the part that is there: the
+    signatures that transaction removed stay removed, and those it added are
+    missing."""
+    end = _journal_end(path)
+    return end is not None and _file_size(path) < end[1]
 
 
 class _SignedCopy(NamedTuple):
     serial: int | None
     #: The key tags that sign the DNSKEY set in it.
     dnskey_signers: frozenset[int]
+    #: The key tags of every signature in it.
+    signers: frozenset[int]
 
 
 def _read_signed_copy(zname: str, signed: Path, scratch: Path) -> _SignedCopy | None:
@@ -3263,7 +3281,10 @@ def _read_signed_copy(zname: str, signed: Path, scratch: Path) -> _SignedCopy | 
     ``named-compilezone -j`` gives named's own verdict: a journal that does not
     reach back to the copy's serial ("journal out of sync with zone"), a cut-off
     copy or a cut-off journal fail here, and named answers SERVFAIL for a zone
-    started on any of them."""
+    started on any of them. A journal cut short is refused here: that one named
+    does load."""
+    if _journal_cut_short(signed.with_name(signed.name + _NAMED_JOURNAL_SUFFIX)):
+        return None
     fd, tmp_name = tempfile.mkstemp(prefix=".signed-", suffix=".tmp", dir=scratch)
     os.close(fd)
     out = Path(tmp_name)
@@ -3275,17 +3296,22 @@ def _read_signed_copy(zname: str, signed: Path, scratch: Path) -> _SignedCopy | 
         )
         if res.returncode != 0:
             return None
+        dnskey_signers: set[int] = set()
         signers: set[int] = set()
         with out.open(errors="replace") as fh:
             for line in fh:
-                if "DNSKEY" not in line:
+                if "RRSIG" not in line:
                     continue
-                # owner ttl IN RRSIG DNSKEY alg labels ttl expire incept tag ...
+                # owner ttl IN RRSIG covered alg labels ttl expire incept tag ...
                 parts = line.split()
-                signs_dnskey = parts[3:5] == ["RRSIG", "DNSKEY"]
-                if signs_dnskey and len(parts) > 10 and parts[10].isdigit():
-                    signers.add(int(parts[10]))
-        return _SignedCopy(_soa_serial(out), frozenset(signers))
+                if len(parts) <= 10 or parts[3] != "RRSIG" or not parts[10].isdigit():
+                    continue
+                signers.add(int(parts[10]))
+                if parts[4] == "DNSKEY":
+                    dnskey_signers.add(int(parts[10]))
+        return _SignedCopy(
+            _soa_serial(out), frozenset(dnskey_signers), frozenset(signers)
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
     finally:
@@ -3307,6 +3333,17 @@ def _keys_the_parent_may_name(names: Iterable[str], key_dir: str) -> set[int]:
                 and key.get("DSState") in ("rumoured", "omnipresent", "unretentive")
             ):
                 out.add(int(tag))
+    return out
+
+
+def _keys_named_can_sign_with(names: Iterable[str], key_dir: str) -> set[int]:
+    """The tags of those of a zone's keys whose private half is readable."""
+    out: set[int] = set()
+    for name in names:
+        stem = name.removesuffix(".state")
+        tag = stem.rpartition("+")[2]
+        if tag.isdigit() and os.access(Path(key_dir) / (stem + ".private"), os.R_OK):
+            out.add(int(tag))
     return out
 
 
@@ -5138,7 +5175,7 @@ class Bind9Driver(DriverBase):
         compares equal and is left alone. A zone whose records changed, or
         whose control plane serial is the later one, keeps the render's."""
         live = self.state_dir / self.rendered_dir_name
-        primary = getattr(self, "_primary_rels", set())
+        primary: set[str] = getattr(self, "_primary_rels", set())
         for zv in _zone_views_under(new_dir):
             rel = _zone_rel(*zv)
             if rel not in primary or not (live / rel).is_file():
@@ -5687,13 +5724,20 @@ class Bind9Driver(DriverBase):
                 reason = "served_unsigned"
                 if rel not in unsigned:
                     copy = _read_signed_copy(zname, signed, new_dir)
+                    keys = key_states.get(_zone_key_name(zname), [])
                     if copy is None:
                         reason = "unreadable"
-                    elif _keys_the_parent_may_name(
-                        key_states.get(_zone_key_name(zname), []), DNSSEC_KEY_DIR
-                    ) - set(copy.dnskey_signers):
-                        # Signed, but not by a key the parent's DS names
-                        # (#6011): signing it again from the raw zone mends it.
+                    elif copy.signers - _keys_named_can_sign_with(keys, DNSSEC_KEY_DIR):
+                        # named cannot bring such a copy up to date: it serves
+                        # the old records, and every later change is lost.
+                        reason = "key_missing"
+                    elif not copy.dnskey_signers or (
+                        _keys_the_parent_may_name(keys, DNSSEC_KEY_DIR)
+                        - copy.dnskey_signers
+                    ):
+                        # Not signed by any key, or not by one the parent's DS
+                        # names (#6011): signing it again from the raw zone
+                        # mends it.
                         reason = "dnskey_not_signed"
                     else:
                         source, carried = tree, copy.serial
@@ -6172,15 +6216,22 @@ class Bind9Driver(DriverBase):
             # (record ops carry the serial, #2835), and a third party's
             # change to named's data moves named's serial past the render's.
             return
-        if state is None:
-            read = _named_zone_state(zname, live, new_dir)
-            state = read if isinstance(read, _NamedZoneState) else None
-        merged = _named_zone_state(zname, staged, new_dir)
-        same = (
-            state is not None
-            and isinstance(merged, _NamedZoneState)
-            and _record_set(merged) == _record_set(state)
+        # A carried signed copy is past the raw file's serial as a rule, so at
+        # a start this is every signed zone: where the staged file is the live
+        # one byte for byte (``_keep_live_serials``), there is nothing to read.
+        same = not live.with_name(live.name + ".jnl").exists() and _same_file_bytes(
+            staged, live
         )
+        if not same:
+            if state is None:
+                read = _named_zone_state(zname, live, new_dir)
+                state = read if isinstance(read, _NamedZoneState) else None
+            merged = _named_zone_state(zname, staged, new_dir)
+            same = (
+                state is not None
+                and isinstance(merged, _NamedZoneState)
+                and _record_set(merged) == _record_set(state)
+            )
         target = served if same else (served + 1) % 2**32 or 1
         if _set_rendered_serial(staged, target):
             log.info(

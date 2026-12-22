@@ -14,7 +14,10 @@ earlier serial than it had served, without signatures until it was done.
   it signed at the same serial, from the same signed copy;
 * so does a restart after SIGKILL;
 * records changed while the agent was down are served, signed, later;
-* a cut-off journal is left behind and the zone is signed again, not failed;
+* a cut-off journal is left behind and the zone is signed again, not failed,
+  also one short of a single byte, which named itself loads and half applies;
+* where the private half of the zone's key is gone the copy is left behind, so
+  a change made meanwhile is still served;
 * in a group with views, a record change after a restart reloads that zone
   alone (#6140).
 
@@ -114,6 +117,19 @@ def _signed() -> bool:
 
     r = _ask(f"www.{_ZONE}", "A")
     return r is not None and any(x.rdtype == dns.rdatatype.RRSIG for x in r.answer)
+
+
+def _apex_signed() -> bool:
+    import dns.rdatatype
+
+    r = _ask(_ZONE, "DNSKEY")
+    return r is not None and any(x.rdtype == dns.rdatatype.RRSIG for x in r.answer)
+
+
+def _key_dir() -> str:
+    from spatium_dns_agent.drivers import bind9
+
+    return bind9.DNSSEC_KEY_DIR
 
 
 def _www() -> str:
@@ -218,6 +234,26 @@ def restarts(state: Path) -> None:
     check("the zone is served, signed", _signed(), _www())
     _wait(lambda: (_serial() or 0) >= served, 10)
     check("the serial is not back", _serial() >= served, f"{served} -> {_serial()}")
+
+    print("\n=== a journal one byte short ===")
+    _wait(_signed)
+    _resign(state)
+    served = _serial()
+    _stop(driver)
+    journal.write_bytes(journal.read_bytes()[:-1])
+    driver = _start(state, _bundle("192.0.2.2", other=2, serial=6))
+    _wait(lambda: _apex_signed() and (_serial() or 0) >= served, 20)
+    check("the DNSKEY set is signed", _apex_signed())
+    check("the serial is not back", _serial() >= served, f"{served} -> {_serial()}")
+
+    print("\n=== the private key is gone ===")
+    _resign(state)
+    _stop(driver)
+    for key in Path(_key_dir()).glob("K*.private"):
+        key.unlink()
+    driver = _start(state, _bundle("192.0.2.3", other=2, serial=7))
+    _wait(lambda: _www() == "192.0.2.3")
+    check("the change is served", _www() == "192.0.2.3", _www())
     _stop(driver)
 
 
