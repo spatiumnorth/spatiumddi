@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Live check: a signed zone comes through an agent restart (#6139, #6138).
+
+Runs INSIDE the built bind9 agent image, as ``spatium``, like
+``live_dynamic_restart_check.py``: it drives the real :class:`Bind9Driver`
+through ``apply_config`` against a real ``named``.
+
+What it proves. named keeps an inline-signed zone's signed copy and journal
+beside the zone's file, and every apply swaps the whole rendered directory.
+A start then found no signed copy, and signed the zone afresh: under an
+earlier serial than it had served, without signatures until it was done.
+
+* after re-signing and two applies that leave the zone alone, a restart serves
+  it signed at the same serial, from the same signed copy;
+* so does a restart after SIGKILL;
+* records changed while the agent was down are served, signed, later;
+* a cut-off journal is left behind and the zone is signed again, not failed;
+* in a group with views, a record change after a restart reloads that zone
+  alone (#6140).
+
+Exits non-zero on the first failed expectation. Never skips.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+_ZONE = "signed.example."
+_SECRET = "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MDE="
+_FAILURES: list[str] = []
+
+
+def check(label: str, ok: bool, detail: str = "") -> None:
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}{f'  — {detail}' if detail else ''}")
+    if not ok:
+        _FAILURES.append(label)
+
+
+def _bundle(
+    www: str = "192.0.2.1", other: int = 0, serial: int = 5, view: str | None = None
+) -> dict:
+    def zone(name: str, address: str, signed: bool, serial: int) -> dict:
+        out = {
+            "name": name,
+            "type": "primary",
+            "ttl": 3600,
+            "serial": serial,
+            "dnssec_enabled": signed,
+            "update_acl": [],
+            "allow_transfer": None,
+            "records": [{"name": "www", "type": "A", "value": address, "ttl": 300}],
+        }
+        if view:
+            out["view_name"] = view
+        return out
+
+    bundle = {
+        "options": {
+            "forwarders": [],
+            "recursion_enabled": False,
+            "allow_query": ["any"],
+            "dnssec_validation": "no",
+        },
+        "tsig_keys": [
+            {"name": "spatium-group", "secret": _SECRET, "algorithm": "hmac-sha256"}
+        ],
+        "zones": [zone(_ZONE, www, True, serial)]
+        + [zone(f"other{i}.example.", "192.0.2.100", False, 1) for i in range(other)],
+    }
+    if view:
+        bundle["views"] = [{"name": view, "match_clients": ["any"], "recursion": False}]
+    return bundle
+
+
+def _rndc_keys(state: Path) -> None:
+    """What the image entrypoint does on first boot, into this state dir."""
+    subprocess.run(
+        ["rndc-confgen", "-a", "-k", "spatium-rndc", "-A", "hmac-sha256"]
+        + ["-c", str(state / "rndc.key")],
+        check=True,
+        capture_output=True,
+    )
+    (state / "rndc.conf").write_text(
+        'options {\n    default-server 127.0.0.1;\n    default-key    "spatium-rndc";\n};\n'
+        f'include "{state / "rndc.key"}";\n'
+    )
+
+
+def _ask(name: str, rtype: str):
+    import dns.message
+    import dns.query
+
+    query = dns.message.make_query(name, rtype, want_dnssec=True)
+    try:
+        return dns.query.tcp(query, "127.0.0.1", timeout=3)
+    except Exception:  # noqa: BLE001 — not answering yet
+        return None
+
+
+def _serial() -> int | None:
+    r = _ask(_ZONE, "SOA")
+    return r.answer[0][0].serial if r is not None and r.answer else None
+
+
+def _signed() -> bool:
+    import dns.rdatatype
+
+    r = _ask(f"www.{_ZONE}", "A")
+    return r is not None and any(x.rdtype == dns.rdatatype.RRSIG for x in r.answer)
+
+
+def _www() -> str:
+    r = _ask(f"www.{_ZONE}", "A")
+    if r is None:
+        return "no answer"
+    return ",".join(x.to_text() for rr in r.answer if rr.rdtype == 1 for x in rr)
+
+
+def _wait(ready, timeout: float = 30) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline and not ready():
+        time.sleep(0.2)
+
+
+def _rndc(state: Path, *args: str) -> None:
+    subprocess.run(
+        ["rndc", "-c", str(state / "rndc.conf"), *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _resign(state: Path, *scope: str) -> None:
+    """Stands in for named's own re-signing: only the signed serial moves."""
+    for _ in range(3):
+        _rndc(state, "sign", _ZONE, *scope)
+        time.sleep(1)
+
+
+def _stop(driver, sig: int = signal.SIGTERM) -> None:
+    pid = driver.daemon_pid
+    if not pid:
+        return
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        return
+    deadline = time.time() + 15
+    while time.time() < deadline and driver.daemon_running():
+        time.sleep(0.2)
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+
+
+def _start(state: Path, bundle: dict):
+    from spatium_dns_agent.drivers.bind9 import Bind9Driver
+
+    driver = Bind9Driver(state_dir=state)
+    driver.apply_config(bundle)
+    _wait(lambda: _serial() is not None)
+    return driver
+
+
+def _inode(path: Path) -> int | None:
+    return path.stat().st_ino if path.exists() else None
+
+
+def restarts(state: Path) -> None:
+    print("\n=== re-signed, two other applies, restart ===")
+    driver = _start(state, _bundle())
+    _wait(_signed)
+    check("signed to begin with", _signed())
+    _resign(state)
+    for n in (1, 2):
+        driver.apply_config(_bundle(other=n))
+    copy = state / "rendered" / "zones" / f"{_ZONE}db.signed"
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        name = signal.Signals(sig).name
+        served, inode = _serial(), _inode(copy)
+        _stop(driver, sig)
+        driver = _start(state, _bundle(other=2))
+        check(f"{name}: signed at the first answer", _signed())
+        check(
+            f"{name}: the same serial", _serial() == served, f"{served} -> {_serial()}"
+        )
+        check(
+            f"{name}: the same signed copy", inode is not None and _inode(copy) == inode
+        )
+        _resign(state)
+
+    print("\n=== records changed while down ===")
+    served = _serial()
+    _stop(driver)
+    driver = _start(state, _bundle("192.0.2.2", other=2, serial=6))
+    _wait(lambda: _www() == "192.0.2.2")
+    check("the change is served, signed", _www() == "192.0.2.2" and _signed(), _www())
+    check("under a later serial", _serial() > served, f"{served} -> {_serial()}")
+
+    print("\n=== a cut-off journal ===")
+    _resign(state)
+    served = _serial()
+    _stop(driver)
+    journal = copy.with_name(copy.name + ".jnl")
+    check("there is a journal to cut", journal.exists())
+    if journal.exists():
+        journal.write_bytes(journal.read_bytes()[:200])
+    driver = _start(state, _bundle("192.0.2.2", other=2, serial=6))
+    _wait(_signed)
+    check("the zone is served, signed", _signed(), _www())
+    _wait(lambda: (_serial() or 0) >= served, 10)
+    check("the serial is not back", _serial() >= served, f"{served} -> {_serial()}")
+    _stop(driver)
+
+
+def views(state: Path) -> None:
+    print("\n=== views: a change after a restart reloads one zone (#6140) ===")
+
+    def bundle(address: str, serial: int) -> dict:
+        b = _bundle(view="v1", other=1, serial=5)
+        other = b["zones"][1]
+        other["serial"] = serial
+        other["records"][0]["value"] = address
+        return b
+
+    driver = _start(state, bundle("192.0.2.100", 1))
+    _wait(_signed)
+    _resign(state, "IN", "v1")
+    _stop(driver)
+    driver = _start(state, bundle("192.0.2.100", 1))
+    reloaded: list[int] = []
+    reload = driver._reload_rendered_zones
+
+    def counted(base, only=None, already_frozen=()):
+        reloaded.append(len(only or ()))
+        return reload(base, only, already_frozen)
+
+    driver._reload_rendered_zones = counted
+    for n in (1, 2):
+        driver.apply_config(bundle(f"192.0.2.{100 + n}", 1 + n))
+    check("one zone each time", reloaded == [1, 1], str(reloaded))
+    _stop(driver)
+
+
+def main() -> int:
+    from spatium_dns_agent.drivers import bind9
+
+    # The image entrypoint's work, which this check runs without.
+    Path(bind9.DNSSEC_KEY_DIR).mkdir(parents=True, exist_ok=True)
+    for step in (restarts, views):
+        state = Path(
+            tempfile.mkdtemp(prefix="signed-", dir="/var/lib/spatium-dns-agent")
+        )
+        _rndc_keys(state)
+        try:
+            step(state)
+        finally:
+            subprocess.run(["pkill", "-9", "named"], check=False)
+            time.sleep(1)
+            shutil.rmtree(state, ignore_errors=True)
+    print(f"\n{'FAILED: ' + ', '.join(_FAILURES) if _FAILURES else 'all passed'}")
+    return 1 if _FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
