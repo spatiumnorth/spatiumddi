@@ -116,6 +116,7 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             dnssec_validation=effective_dnssec_validation(
                 opts_row.dnssec_validation, server.driver, len(opts_row.trust_anchors or ())
             ),
+            trust_anchor_telemetry=bool(opts_row.trust_anchor_telemetry),
             notify_enabled=opts_row.notify_enabled,
             also_notify=tuple(opts_row.also_notify or ()),
             allow_notify=tuple(opts_row.allow_notify or ()),
@@ -344,7 +345,9 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             recs = tuple(_record_data(r) for r in records_for_view(all_records, vd, geo))
             zones.append(_zone_data(z, recs, vd["name"]))
 
-    # Blocklists: one RPZ zone per view if views present, plus group-level.
+    # Blocklists: with operator views, one RPZ zone per view that draws on a
+    # list; the group's zone without views, and for the geo views + catch-all,
+    # which have no zone of their own (#6081).
     blocklists: list[EffectiveBlocklistData] = []
     if view_rows:
         for v in view_rows:
@@ -353,7 +356,7 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
                 blocklists.append(
                     _to_blocklist_data(eff, f"spatium-blocklist-{v.name}.rpz.", view_name=v.name)
                 )
-    else:
+    if not view_rows or geo.active:
         eff = await build_effective_for_group(db, server.group_id)
         if eff.entries:
             blocklists.append(_to_blocklist_data(eff, "spatium-blocklist.rpz."))

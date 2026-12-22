@@ -105,6 +105,7 @@ export function MoveBlockModal({
       qc.invalidateQueries({ queryKey: ["blocks"] });
       qc.invalidateQueries({ queryKey: ["spaces"] });
       qc.invalidateQueries({ queryKey: ["subnets"] });
+      qc.invalidateQueries({ queryKey: ["subnet-holds"] });
       onCommitted(result);
     },
     onError: (err: unknown) => setCommitError(formatApiError(err)),
@@ -240,6 +241,10 @@ export function MoveBlockModal({
                   {preview.descendant_subnets_count === 1 ? "" : "s"},{" "}
                   {preview.descendant_ip_addresses_total} IP address
                   {preview.descendant_ip_addresses_total === 1 ? "" : "es"}.
+                  {(preview.active_holds_count ?? 0) > 0 &&
+                    ` ${preview.active_holds_count} active subnet hold${
+                      preview.active_holds_count === 1 ? " moves" : "s move"
+                    } with it.`}
                   {(preview.descendant_blocks_trashed ?? 0) > 0 &&
                     ` ${preview.descendant_blocks_trashed} more block${
                       preview.descendant_blocks_trashed === 1 ? "" : "s"

@@ -1,7 +1,7 @@
 import { certNoteForReader } from "./certNote";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { copyOrAlert } from "@/lib/clipboard";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import {
@@ -1216,11 +1216,23 @@ function AcmeStatusBlock() {
   });
 
   const latest = data && data.length ? data[0] : null;
+  const live = !!latest && isLiveOrder(latest.status);
+
+  // The certificate an order issues lands in the list below, which does not
+  // poll: read it again when the order ends (#6106).
+  const qc = useQueryClient();
+  const wasLive = useRef(false);
+  useEffect(() => {
+    if (wasLive.current && !live) {
+      void qc.invalidateQueries({ queryKey: ["appliance", "tls"] });
+    }
+    wasLive.current = live;
+  }, [live, qc]);
+
   if (!latest) return null;
 
   const tone = ORDER_TONE[latest.status];
   const Icon = tone.icon;
-  const spinning = isLiveOrder(latest.status);
   const manual = latest.manual_challenges ?? [];
   const awaitingManual = latest.status === "processing" && manual.length > 0;
 
@@ -1233,7 +1245,7 @@ function AcmeStatusBlock() {
         <span
           className={`inline-flex items-center gap-1 font-medium ${tone.cls}`}
         >
-          <Icon className={`h-3.5 w-3.5 ${spinning ? "animate-spin" : ""}`} />
+          <Icon className={`h-3.5 w-3.5 ${live ? "animate-spin" : ""}`} />
           {tone.label}
         </span>
         <span className="font-mono text-muted-foreground">
@@ -1265,7 +1277,7 @@ function AcmeStatusBlock() {
           {latest.last_error}
         </p>
       )}
-      {spinning && !awaitingManual && (
+      {live && !awaitingManual && (
         <p className="mt-2 text-muted-foreground">
           Solving the
           {latest.challenge_type === "http-01" ? " HTTP-01" : " DNS-01"}{" "}

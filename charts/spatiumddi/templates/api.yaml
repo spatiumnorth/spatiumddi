@@ -275,8 +275,12 @@ spec:
             - name: run-udev
               mountPath: /run/udev
               readOnly: true
+            # #5972 — HostToContainer: on a mirrored node missing its first disk
+            # the ESP is mounted here after boot (#5713, or by hand), and under
+            # private propagation this pod would keep the empty directory.
             - name: boot-efi
               mountPath: /boot/efi-host
+              mountPropagation: HostToContainer
               readOnly: true
             {{- end }}
           {{- end }}

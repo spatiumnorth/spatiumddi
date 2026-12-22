@@ -86,6 +86,7 @@ NAMED_CONF_SKELETON = """\
 {allow_recursion}    allow-query {{ {allow_query}; }};
 {allow_query_cache}    {allow_transfer}
 {blackhole}    dnssec-validation {dnssec};
+    trust-anchor-telemetry {trust_anchor_telemetry};
     key-directory "/var/cache/bind/keys";
     check-integrity no;
     version "none";
@@ -1095,6 +1096,75 @@ def _format_forwarder(entry: str, opts: dict[str, Any]) -> str:
     return out
 
 
+# #6050 — a top-level ``dnssec-policy`` block as ``_render_dnssec_policies``
+# writes it: the only text copied out of named.conf for the second look, so no
+# key statement or include goes with it.
+_POLICY_BLOCK = re.compile(r'^dnssec-policy "([^"\n]+)" \{\n.*?^\};\n', re.MULTILINE | re.DOTALL)
+# For all of the policy checks together.
+_POLICY_CHECK_TIMEOUT_S = 30.0
+# Refused policies named in one report; the control plane keeps 2000 characters.
+_POLICY_REPORT_MAX = 5
+
+
+def _explain_silent_refusal(conf: str, scratch: Path, silent: str) -> str:
+    """What to report when ``named-checkconf`` refused ``conf`` without a word.
+
+    BIND 9.20 prints nothing when it refuses a ``dnssec-policy`` used by a zone
+    inside a ``view``, but gives its reason when the policy stands alone. So
+    each policy is checked in a file of its own, which also says which one it
+    is. ``silent`` is the report of the run that said nothing.
+    """
+    deadline = time.monotonic() + _POLICY_CHECK_TIMEOUT_S
+    refused: list[str] = []
+    total = unchecked = 0
+    for match in _POLICY_BLOCK.finditer(conf):
+        total += 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            unchecked += 1
+            continue
+        try:
+            with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+                path = Path(tmp) / "policy.conf"
+                path.write_text(match.group(0))
+                res = subprocess.run(
+                    ["named-checkconf", str(path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=remaining,
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            unchecked += 1
+            continue
+        if res.returncode < 0:
+            unchecked += 1
+        elif res.returncode > 0:
+            said = (res.stdout or "").strip() or (res.stderr or "").strip()
+            own_line = re.compile(rf"^{re.escape(str(path))}:\d+: ")
+            reason = "; ".join(own_line.sub("", line) for line in said.splitlines())
+            refused.append(
+                f'DNSSEC policy "{match.group(1)}" is refused: '
+                f"{reason or 'no reason given'}"
+            )
+    if refused:
+        more = len(refused) - _POLICY_REPORT_MAX
+        if more > 0:
+            refused[_POLICY_REPORT_MAX:] = [f"and {more} more refused policies"]
+        return "\n".join(refused)
+    if unchecked:
+        looked = f"{unchecked} of {total} DNSSEC policies could not be checked on their own"
+    elif total:
+        looked = f"each DNSSEC policy ({total}) is accepted on its own"
+    else:
+        looked = "the config defines no DNSSEC policy to check on its own"
+    return (
+        f"{silent}. named-checkconf gave no reason, and {looked}. Check what "
+        "changed last in this server group: its views, the zones in them, its "
+        "DNSSEC settings and its options"
+    )
+
+
 #: BIND 9.20's range for a ``dnssec-policy`` key lifetime in days (#3411),
 #: verified against named-checkconf 9.20.30: a negative count is not a
 #: duration, past 49710 days it no longer fits BIND's 32-bit seconds, and a KSK
@@ -1975,7 +2045,8 @@ def _cgroup_cpu_quota(root: Path = Path("/sys/fs/cgroup")) -> float | None:
     cgroup v2 (``cpu.max``: ``<quota|max> <period>``) first, then v1
     (``cpu.cfs_quota_us``, -1 when unbounded). Anything unreadable or
     malformed reads as unbounded; ``_apply_workers`` still caps the pool at
-    ``_APPLY_WORKERS_MAX``, so a wrong read can never size it past that.
+    ``_APPLY_WORKERS_MAX``, so a wrong read can never size it past that, and
+    ``_named_worker_threads`` never asks for more than the CPUs named sees.
     """
     try:
         quota, period = (root / "cpu.max").read_text().split()[:2]
@@ -1996,12 +2067,30 @@ def _cgroup_cpu_quota(root: Path = Path("/sys/fs/cgroup")) -> float | None:
     return None
 
 
+def _affinity_cpus() -> int:
+    """CPUs this process may be scheduled on (sees cpusets, not a CFS quota)."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _named_worker_threads() -> int | None:
+    """The ``named -n`` value for this container, or None to leave it to named.
+
+    Without ``-n``, named starts one worker thread per CPU it detects, which
+    sees a cpuset but not a CFS quota, and a Kubernetes / Docker CPU limit is
+    a quota (#5975). With no quota, nothing is passed.
+    """
+    quota = _cgroup_cpu_quota()
+    if quota is None:
+        return None
+    return max(1, min(_affinity_cpus(), math.ceil(quota)))
+
+
 def _apply_workers() -> int:
     """How many per-zone steps of an apply may run at once (#2180)."""
-    try:
-        cpus = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        cpus = os.cpu_count() or 1
+    cpus = _affinity_cpus()
     quota = _cgroup_cpu_quota()
     if quota is not None:
         cpus = min(cpus, max(1, math.ceil(quota)))
@@ -3847,6 +3936,9 @@ class Bind9Driver(DriverBase):
             allow_transfer=allow_transfer_opt.rstrip(),
             blackhole=_render_blackhole(opts),
             dnssec=dnssec,
+            # #5976: BIND defaults to yes (RFC 8145 ``_ta-`` queries toward
+            # the root). The key is shipped only when the group opts in.
+            trust_anchor_telemetry="yes" if opts.get("trust_anchor_telemetry") else "no",
             forwarders=fwd_block,
             notify_block=_render_notify_block(opts),
             response_policy=response_policy_block,
@@ -4897,6 +4989,10 @@ class Bind9Driver(DriverBase):
                     f"no output (exit status {res.returncode}, "
                     f"command: named-checkconf {check_conf})"
                 )
+                # A refusal with no reason may be a dnssec-policy (#6050). A
+                # killed run refused nothing, so it gets no second look.
+                if res.returncode > 0:
+                    detail = _explain_silent_refusal(conf.read_text(), new_dir, detail)
             raise RuntimeError(f"named-checkconf failed: {detail}")
         self._check_zone_files(new_dir)
 
@@ -7694,9 +7790,11 @@ class Bind9Driver(DriverBase):
                     note="did not spawn a second daemon",
                 )
                 return
-            self.daemon_pid = subprocess.Popen(
-                ["named", "-f", "-c", str(conf_path)]
-            ).pid
+            argv = ["named", "-f", "-c", str(conf_path)]
+            workers = _named_worker_threads()
+            if workers is not None:
+                argv += ["-n", str(workers)]
+            self.daemon_pid = subprocess.Popen(argv).pid
             alive = wait_for_daemon("named", self.daemon_pid)
         # ``wait_for_daemon`` also answers False on its visibility timeout (a
         # child still pre-``execve``, i.e. alive), so a False alone is not an
@@ -7708,7 +7806,8 @@ class Bind9Driver(DriverBase):
             # the exit, and from ``swap_and_reload`` the caller checks.
             log.error("named_exited_during_startup", pid=self.daemon_pid)
             return
-        log.info("named_started", pid=self.daemon_pid)
+        # ``workers`` None: no CPU quota, named counts the CPUs itself.
+        log.info("named_started", pid=self.daemon_pid, workers=workers)
 
     def _health_probes(self) -> list[tuple[str, str] | None]:
         """What to ask: one signed ``(key name, secret)`` per view named in the

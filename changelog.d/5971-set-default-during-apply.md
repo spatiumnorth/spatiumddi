@@ -1,0 +1,3 @@
+### Fixed
+
+- **Appliance: a Set as default sent during a slot upgrade no longer skips the trial boot** ([#5971](https://github.com/spatiumnorth/spatiumddi/issues/5971)) — made while the image was downloading or being written, it left grub's default on the new slot, so the reboot ran it with no trial and no fall-back. The upgrade now puts the default back on the running slot before it writes and again before the next boot is armed, Set as default and Boot once onto the slot being written answer 409 while the node's upgrade runs, the console and command line refuse them too, and a switch the node has not taken yet is dropped, with an audit entry.

@@ -103,9 +103,14 @@ def _state(raw: str, valid_lifetime: int) -> str:
     The row's ``expire`` is the lease's last-client-time (``cltt + 0``), i.e.
     its START, so a deletion row also carries no usable times; see
     ``_is_deletion``.
+
+    A client's release is also a lifetime-0 row, but with ``state`` 3
+    (measured on Kea 3.2.1 with lease affinity, as ``render_kea`` configures
+    it). It stays a deletion, and says "released" so lease history does too
+    (#6051).
     """
     if valid_lifetime == 0:
-        return "expired"
+        return "released" if raw.strip() == "3" else "expired"
     return _STATE_MAP.get(raw.strip(), "active")
 
 

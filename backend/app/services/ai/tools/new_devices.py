@@ -49,7 +49,8 @@ class FindNewDevicesArgs(BaseModel):
     description=(
         "List recently first-seen MAC addresses (new-device / arpwatch review "
         "queue). Each row has the IP, subnet, MAC, OUI vendor, source (dhcp_lease "
-        "/ snmp / sweep / l2_sniff), classification, randomised flag, and "
+        "/ snmp / sweep / l2_sniff / ipam / dhcp_static / unifi / proxmox), "
+        "classification, randomised flag, and "
         "first/last-seen times. Defaults to unacknowledged new devices in the "
         "last 7 days. Use this to answer 'what new devices showed up?'."
     ),
