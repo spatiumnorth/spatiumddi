@@ -4377,7 +4377,9 @@ async def test_audit_target(
     filter it out in the collector if they want. Doesn't land in
     ``audit_log`` — this is explicit probe traffic, not an audit.
     """
-    row = await db.get(AuditForwardTarget, target_id)
+    # Every column read now: ``record_now`` compares ``modified_at`` with the
+    # value the Test was made with, and cannot lazy-load it later.
+    row = await db.get(AuditForwardTarget, target_id, populate_existing=True)
     if row is None:
         raise HTTPException(status_code=404, detail="Target not found")
 
