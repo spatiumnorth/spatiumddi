@@ -28,6 +28,10 @@ from redis.retry import Retry
 
 from app.config import settings
 
+# Imported for its effect too: it shortens redis-py's Sentinel errors, which
+# the worker's own broker connection logs.
+from app.core import redis_client  # noqa: F401
+
 # ── Broker connection pool bounds (GHSA-c58p-8cq9-g3gm) ─────────────────
 #
 # Every ``.delay()`` and every ``inspect`` broadcast checks a connection out
@@ -410,6 +414,12 @@ celery_app.conf.update(
         # version (#1710) — a roll finished node by node instead.
         "upgrade-shared-tag-hold-release": {
             "task": "app.tasks.upgrade_orchestrator.release_lingering_shared_tag_hold",
+            "schedule": schedule(run_every=60.0),
+        },
+        # Every 60 s, take the MetalLB exclusion label off a node whose drain
+        # never took it off itself, once its expiry has passed (#5764).
+        "upgrade-lb-exclusion-release": {
+            "task": "app.tasks.upgrade_orchestrator.release_expired_lb_exclusions",
             "schedule": schedule(run_every=60.0),
         },
         # Every 60 s, re-drive a `running` rolling upgrade whose drive is

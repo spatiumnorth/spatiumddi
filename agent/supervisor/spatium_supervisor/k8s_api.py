@@ -4084,6 +4084,10 @@ _CNPG_OPERATOR_SPREAD_TERM = {
 #: Two replicas plus the surge pod a pod-template rollout adds while the old
 #: pods still hold their nodes.
 _CNPG_OPERATOR_REQUIRED_MIN_NODES = 3
+#: #5682: how many old operator pods a rollout may stop at once below three
+#: nodes. The Deployment's default 25% rounds down to zero of two, and even
+#: one is not enough when the only Ready pod is the one in the way.
+_CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE = "100%"
 
 
 def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
@@ -4116,9 +4120,26 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
       without one. While fewer than three nodes are Ready and uncordoned the
       change is deferred to a later heartbeat, as ``ensure_coredns_ha``
       defers its own.
-    * **fewer**: the term is removed, which is the chart's own template.
-      Never deferred: a preferred-only rollout can always place its surge
-      pod.
+    * **fewer**: the term is removed, which is the chart's own template,
+      and in the same patch the Deployment may stop both old pods at once
+      (``maxUnavailable: 100%``). Never deferred.
+
+    #5682: removing the term starts a rollout too, and the pods it replaces
+    still carry the required term. A required term also keeps every new
+    operator pod off the node its pod runs on, so after a demote to one
+    node the surge pod is refused there, while ``maxUnavailable`` 25%
+    (zero of two) keeps the old pod until a new one is Ready: one pod
+    Running, two Pending, for good. With 100% the Deployment stops the old
+    pods first and the new ones start on whatever nodes remain: a few
+    seconds without an operator on a cluster that has no standby to promote
+    anyway. Below three nodes the reconciler keeps that value (it also frees
+    a rollout an older supervisor left stuck, and it is not part of the pod
+    template, so setting it restarts nothing). From three nodes it puts the
+    Deployment's own default back in the patch that adds the term, so that
+    rollout and every later one keep an operator running throughout: the
+    deferral below guarantees the surge pod a free node. Only the value set
+    here is taken back; a strategy of ``Recreate`` already stops the old
+    pods first and is left alone.
 
     Registered Node objects, not ``control_plane_size``, for the reasons
     ``ensure_coredns_ha`` gives: they are the hostname domains that exist, and
@@ -4126,7 +4147,9 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
     it matters.
 
     The patch is a JSON merge-patch that carries only
-    ``requiredDuringSchedulingIgnoredDuringExecution``. The chart's preferred
+    ``requiredDuringSchedulingIgnoredDuringExecution`` and
+    ``strategy.rollingUpdate.maxUnavailable``, each only when it differs.
+    The chart's preferred
     term and every other field stay exactly as Helm rendered them, so a later
     helm upgrade of spatium-bootstrap (a slot upgrade) has nothing of its own
     to revert: a three-way merge leaves a field the chart has never set. If a
@@ -4156,14 +4179,30 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
         return False, "unparseable cnpg operator deployment"
     if not isinstance(dep, dict):
         return False, "unparseable cnpg operator deployment"
-    tmpl_spec = ((dep.get("spec") or {}).get("template") or {}).get("spec") or {}
+    dep_spec = dep.get("spec") or {}
+    tmpl_spec = (dep_spec.get("template") or {}).get("spec") or {}
     anti = (tmpl_spec.get("affinity") or {}).get("podAntiAffinity") or {}
     current = anti.get("requiredDuringSchedulingIgnoredDuringExecution")
+    strategy = dep_spec.get("strategy") or {}
+    max_unavailable = (strategy.get("rollingUpdate") or {}).get("maxUnavailable")
 
     desired = [_CNPG_OPERATOR_SPREAD_TERM] if want_required else None
-    if (current or None) == desired:
+    term_ok = (current or None) == desired
+    if strategy.get("type") == "Recreate":
+        # Stops every old pod before it starts a new one already, and the
+        # API refuses a rollingUpdate block next to it.
+        strategy_ok = True
+    elif want_required:
+        strategy_ok = max_unavailable != _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE
+    else:
+        strategy_ok = max_unavailable == _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE
+    if term_ok and strategy_ok:
         return False, None
-    if want_required and schedulable < _CNPG_OPERATOR_REQUIRED_MIN_NODES:
+    if (
+        want_required
+        and not term_ok
+        and schedulable < _CNPG_OPERATOR_REQUIRED_MIN_NODES
+    ):
         log.info(
             "supervisor.k8s_api.cnpg_operator_spread_deferred",
             registered_nodes=registered,
@@ -4172,22 +4211,28 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
         return False, None
 
     # ``null`` deletes the key under a JSON merge-patch, restoring the chart's
-    # template; a list replaces the key whole.
-    payload = json.dumps(
-        {
+    # template (the term) or the Deployment's default (maxUnavailable 25%); a
+    # list replaces the key whole.
+    patch_spec: dict[str, Any] = {}
+    if not strategy_ok:
+        patch_spec["strategy"] = {
+            "rollingUpdate": {
+                "maxUnavailable": (
+                    None if want_required else _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE
+                )
+            }
+        }
+    if not term_ok:
+        patch_spec["template"] = {
             "spec": {
-                "template": {
-                    "spec": {
-                        "affinity": {
-                            "podAntiAffinity": {
-                                "requiredDuringSchedulingIgnoredDuringExecution": desired
-                            }
-                        }
+                "affinity": {
+                    "podAntiAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": desired
                     }
                 }
             }
         }
-    ).encode("utf-8")
+    payload = json.dumps({"spec": patch_spec}).encode("utf-8")
     try:
         status, resp = _request(
             "PATCH",
@@ -4202,6 +4247,12 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
             "supervisor.k8s_api.cnpg_operator_spread_reconciled",
             registered_nodes=registered,
             shape="required" if want_required else "chart",
+            template_changed=not term_ok,
+            max_unavailable=(
+                (None if want_required else _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE)
+                if not strategy_ok
+                else max_unavailable
+            ),
         )
         return True, None
     return False, f"kubeapi status {status}: {resp[:200]!r}"

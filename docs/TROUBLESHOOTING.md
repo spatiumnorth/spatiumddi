@@ -659,6 +659,30 @@ time — check NTP on both rather than looking at Celery.
 
 ---
 
+## Appliance `/var` fills while k3s keeps restarting
+
+Appliance only. Tracked in [#5948](https://github.com/spatiumnorth/spatiumddi/issues/5948).
+
+**Symptom.** k3s restarts again and again (`systemctl show -p NRestarts k3s`), most often during a first boot on slow or contended storage (`journalctl -u k3s` shows `leaderelection lost` and slow `fdatasync` warnings). `/var` fills, and kubelet evicts the control plane.
+
+**Cause.** An image import or unpack takes a temporary containerd lease and releases it when it ends. One that k3s's exit cuts off leaves the lease, and containerd keeps what it had written until the lease expires, 24 hours later. Releases with #5948's fix remove those leases at every k3s start (`journalctl -u spatium-k3s-leases`), so a restart cannot stack another copy. Fix what makes k3s restart as well.
+
+**Recovery** on a release without the fix. Run as root, with k3s up and no import running (the first command prints nothing):
+
+```bash
+# 1. Is k3s still importing? A baked tarball held open means yes: wait.
+ls -l /proc/[0-9]*/fd 2>/dev/null | grep 'tar\.zst'
+
+# 2. Remove the temporary leases only, and collect what they held. A lease
+#    with no gc.expire label belongs to a running pod's sandbox: keep it.
+k3s ctr -n k8s.io leases ls | awk '/containerd\.io\/gc\.expire=/ {print $1}' \
+    | xargs -r -n1 k3s ctr -n k8s.io leases rm --sync
+
+df -h /var
+```
+
+---
+
 ## Pods stuck in `ErrImageNeverPull` after a slot rollback
 
 Appliance only. Tracked in [#3169](https://github.com/spatiumnorth/spatiumddi/issues/3169).

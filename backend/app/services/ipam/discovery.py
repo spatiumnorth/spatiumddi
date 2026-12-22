@@ -450,6 +450,8 @@ async def record_mac_observation(
     on a missing MAC.
 
     ``source`` is one of ``sweep`` / ``snmp`` / ``dhcp_lease`` / ``l2_sniff``.
+    :func:`~app.services.ipam.mac_history.record_mac_history` writes the same
+    column for the paths that give an address a MAC.
     """
     if not mac_address:
         return None

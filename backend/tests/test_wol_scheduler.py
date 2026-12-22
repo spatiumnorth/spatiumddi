@@ -480,7 +480,9 @@ async def _seed_due_schedule(
         **kw,
     )
     if blackout_today:
-        schedule.blackout_dates = [now.astimezone(UTC).date().isoformat()]
+        # The gate reads the date of the fire instant, not of ``now``: in the
+        # first minute after UTC midnight the two are different days (#6012).
+        schedule.blackout_dates = [schedule.next_run_at.date().isoformat()]
     db.add(schedule)
     await db.flush()
     return schedule

@@ -1827,6 +1827,9 @@ class SyncLoop:
             etag=etag,
             held_back=[f"{h.zone} ({h.view})" if h.view else h.zone for h in held][:5],
             refused=refused[:5],
+            # The lists above are cut at five; the row's note names them all.
+            held_back_count=len(held),
+            refused_count=len(refused),
         )
         return True
 

@@ -121,7 +121,11 @@ async def preview_phpipam_import(
     on an unreachable / unauthorised phpIPAM, and when the pull would pass
     :data:`PULL_CEILING` prefix + address rows.
     """
-    from app.services.netbox_import.commit import detect_conflicts
+    from app.services.netbox_import.commit import (
+        detect_conflicts,
+        tenant_name_warnings,
+        tenant_target_warning,
+    )
 
     filters = filters or {}
     section_filter: set[int] | None = (
@@ -313,10 +317,13 @@ async def preview_phpipam_import(
             for vrf_id in sorted(sec_vrfs.get(sec_id, {0})):
                 name, vname = space_for(sec_id, vrf_id)
                 add_space(name, vname, str(sec.get("description") or "").strip())
+        warnings.extend(await tenant_name_warnings(db, [s.name for s in spaces]))
     elif target_space_id is None:
         warnings.append(
             "space_strategy='single' requires target_space_id; the commit will reject this plan."
         )
+    elif warning := await tenant_target_warning(db, target_space_id):
+        warnings.append(warning)
 
     # ── Block vs subnet, per space ───────────────────────────────────
     seen_cidr: set[tuple[str | None, str]] = set()
