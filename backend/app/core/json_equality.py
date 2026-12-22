@@ -7,8 +7,11 @@ from ``1`` to ``true`` answered 200 and stored nothing.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable
 from typing import Any
+
+# Equal values of one of these types are the same JSON value.
+_SCALARS = frozenset({str, int, float})
 
 
 def json_equal(a: Any, b: Any) -> bool:
@@ -22,11 +25,25 @@ def json_equal(a: Any, b: Any) -> bool:
 
 
 def _bool_vs_number(a: Any, b: Any) -> bool:
-    """Whether two values that compare equal hold a boolean against a number."""
-    if isinstance(a, bool) != isinstance(b, bool):
-        return True
-    if isinstance(a, Mapping):
-        return any(_bool_vs_number(v, b[k]) for k, v in a.items())
-    if isinstance(a, (list, tuple)):
-        return any(map(_bool_vs_number, a, b))
+    """Whether two values that compare equal hold a boolean against a number.
+
+    Walks with its own stack: recursion here ran out on nesting that ``==``
+    itself handles. It runs on every reassigned JSON column at flush, so the
+    common leaves (one object, or two of one scalar type) are passed over.
+    """
+    todo = [(a, b)]
+    while todo:
+        a, b = todo.pop()
+        if isinstance(a, bool) != isinstance(b, bool):
+            return True
+        pairs: Iterable[tuple[Any, Any]]
+        if isinstance(a, dict):
+            pairs = zip(a.values(), map(b.__getitem__, a), strict=True)
+        elif isinstance(a, (list, tuple)):
+            pairs = zip(a, b, strict=True)
+        else:
+            continue
+        for x, y in pairs:
+            if x is not y and (x.__class__ is not y.__class__ or x.__class__ not in _SCALARS):
+                todo.append((x, y))
     return False

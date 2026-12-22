@@ -19,7 +19,10 @@ from app.core.json_equality import json_equal
 from app.core.update_nulls import changed_keys
 from app.models.base import Base
 from app.models.conformity import ConformityPolicy
+from app.models.ddi_mirror import DDIMirrorObject
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.ddi_mirror.base import SourceObject
+from app.services.ddi_mirror.reconcile import _same as _mirrored_same
 from app.services.dhcp.option_validation import _changed_options
 from tests.test_ipam_alias_cname_exclusive_2080 import _headers
 
@@ -161,3 +164,23 @@ def test_the_change_helpers_see_it(stored: Any, sent: Any) -> None:
     # ... and the DHCP option check, which skips an unchanged option: a value
     # that will now be stored has to be judged.
     assert _changed_options({"k": sent}, {"k": stored}) == [("k", sent)]
+
+
+def test_nesting_that_equality_handles_is_compared() -> None:
+    """``==`` compares far deeper than Python recurses; an unchanged save of a
+    deeply nested tag must not become a RecursionError at flush."""
+
+    def nested(leaf: Any) -> Any:
+        for level in range(3000):
+            leaf = [leaf] if level % 2 else {"k": leaf}
+        return leaf
+
+    assert json_equal(nested(1), nested(1))
+    assert not json_equal(nested(1), nested(True))
+
+
+def test_a_mirrored_object_whose_data_flips_is_rewritten() -> None:
+    """The DDI mirror decides for itself whether to write a row (#6148)."""
+    held = DDIMirrorObject(name="", view="", value="", comment="", data={"x": 1})
+    assert _mirrored_same(held, SourceObject(kind="k", source_ref="r", data={"x": 1}))
+    assert not _mirrored_same(held, SourceObject(kind="k", source_ref="r", data={"x": True}))
