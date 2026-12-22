@@ -3805,7 +3805,7 @@ function ZoneModalForm({
           <div className="grid grid-cols-2 gap-3">
             <Field
               label="Check names"
-              hint="How BIND treats host names that break RFC 952 / 1123 (an underscore in an A record, say). Default: fail."
+              hint="How BIND treats host names that break RFC 952 / 1123 (an underscore in an A record, say). Default: fail. Going back to fail is refused while the zone holds such names."
             >
               <select
                 className={inputCls}
@@ -3820,7 +3820,7 @@ function ZoneModalForm({
             </Field>
             <Field
               label="Max records per type"
-              hint="Most records of one type at one name BIND will load. Empty = BIND's default (100); 0 = no limit. The record API refuses a write past it."
+              hint="Most records of one type at one name BIND will load. Empty = BIND's default (100); 0 = no limit. A write past it is refused, and so is a value below what a name already holds."
             >
               <input
                 className={inputCls}
@@ -3891,7 +3891,9 @@ function ZoneModalForm({
             />
           </Field>
         )}
-        {error && <FormError className="text-sm">{error}</FormError>}
+        {error && (
+          <FormError className="break-words text-sm">{error}</FormError>
+        )}
         <Btns
           onClose={onClose}
           pending={mut.isPending}

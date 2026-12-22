@@ -234,7 +234,14 @@ from app.services.dns.powerdns_alias import (
     group_can_resolve_alias,
 )
 from app.services.dns.record_identity import describe_identical, find_identical_record
-from app.services.dns.record_limits import limit_message, record_limit_error
+from app.services.dns.record_limits import (
+    group_applies_zone_options,
+    limit_message,
+    record_limit_error,
+    with_check_names_hint,
+    written_records_limit_refusal,
+    zone_settings_refusal,
+)
 from app.services.dns.record_ops import (
     clear_dnssec_key_state,
     enqueue_dnssec_op,
@@ -2776,6 +2783,8 @@ def _enforce_bind_check_names(
         check_target=check_target,
     )
     if err is not None:
+        if zone is not None:
+            err = with_check_names_hint(err)
         raise HTTPException(status_code=422, detail=err)
 
 
@@ -8356,6 +8365,10 @@ async def update_zone(
         db, zone.group_id, changes.get("zone_type", zone.zone_type), zone
     )
     changes.update(await _validated_zone_named_conf_fields(zone.group_id, changes, zone, db))
+    # #3582 — a tightened check-names / max-records-per-type that the zone's
+    # records break would only show at named's next start, as a lost zone.
+    if settings_err := await zone_settings_refusal(db, zone, changes):
+        raise HTTPException(status_code=422, detail=settings_err)
     effective_zone_type = changes.get("zone_type", zone.zone_type)
     await _assert_forward_zone_serviceable(
         zone.group_id,
@@ -10981,6 +10994,17 @@ async def apply_delegation(
 
     target_serial = bump_zone_serial(parent)
     await db.flush()
+    # #3582 — the parent's own check-names and limit apply to the copied rows.
+    for record in created:
+        _enforce_bind_check_names(
+            record.record_type,
+            record.fqdn.rstrip("."),
+            record.value,
+            parent.name,
+            zone=parent,
+        )
+    if limit_err := await written_records_limit_refusal(db, parent, created):
+        raise HTTPException(status_code=422, detail=limit_err)
     for record in created:
         await enqueue_record_op(
             db,
@@ -13361,7 +13385,8 @@ async def _bulk_create_records(
         for v, t in occupants.get(lkey[0], []):
             if t == lkey[1]:
                 per_view[v] = per_view.get(v, 0) + 1
-        if limit_err := limit_message(zone, r.record_type, r.name, r.view_id, per_view):
+        limit_err = limit_message(zone, r.record_type, r.name, r.view_id, per_view)
+        if limit_err and await group_applies_zone_options(db, zone.group_id):
             raise HTTPException(status_code=422, detail=limit_err)
 
     records: list[DNSRecord] = []
@@ -13911,6 +13936,9 @@ async def import_zone_commit(
             await db.delete(row)
             deleted += 1
 
+    await db.flush()
+    if limit_err := await written_records_limit_refusal(db, zone, create_rows):
+        raise HTTPException(status_code=422, detail=limit_err)
     if render_guard is not None:
         await render_guard.check(db, f"import this zone file into {zone.name!r}")
     target_serial, op_rows, provider_warning = await _queue_import_ops(
@@ -14669,6 +14697,10 @@ async def import_zone_spreadsheet_commit(
     # Comment-only edits are written without a serial bump; everything a
     # server serves goes out as record ops on one bump.
     await db.flush()
+    # #3582 — new rows, and rows renamed or moved to another view.
+    grown = create_rows + [u.record for u in plan.updates if u.renamed or "view_id" in u.changed]
+    if limit_err := await written_records_limit_refusal(db, zone, grown):
+        raise HTTPException(status_code=422, detail=limit_err)
     await render_guard.check(db, f"import this sheet into {zone.name!r}")
     target_serial, op_rows, provider_warning = await _queue_import_ops(
         db, zone, deletes=delete_payloads, updates=update_rows, creates=create_rows

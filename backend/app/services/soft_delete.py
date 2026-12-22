@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -47,6 +47,12 @@ from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.ownership import Customer
 from app.services.dns.cname_conflict import describe_cname_conflict
+from app.services.dns.record_limits import (
+    group_applies_zone_options,
+    limit_message,
+    record_check_names_error,
+    with_check_names_hint,
+)
 from app.services.ipam.orphan_aliases import (
     orphan_record_owners,
     orphan_record_reason,
@@ -741,6 +747,95 @@ async def _record_alias_conflicts(
     }
 
 
+async def _record_option_conflicts(
+    db: AsyncSession, batch_id: uuid.UUID
+) -> dict[uuid.UUID, tuple[str, str]]:
+    """The batch's records their live zone's ``check-names`` or
+    ``max-records-per-type`` would no longer load (#3582).
+
+    A zone's setting can be tightened while a record waits in the Trash, and
+    the records at its name can fill up. A record restored with its own zone
+    keeps the settings it was deleted under, so it is not judged here. Returns
+    ``{record id: (label, reason)}``; of a name that fills up part way, the
+    records past the limit are the ones refused.
+    """
+    zone = aliased(DNSZone)
+    in_batch = [
+        DNSRecord.deletion_batch_id == batch_id,
+        zone.deleted_at.is_(None),
+    ]
+    rows = (
+        await db.execute(
+            select(
+                DNSRecord.id,
+                DNSRecord.fqdn,
+                DNSRecord.name,
+                DNSRecord.record_type,
+                DNSRecord.value,
+                DNSRecord.view_id,
+                zone,
+            )
+            .join(zone, zone.id == DNSRecord.zone_id)
+            .where(*in_batch)
+            .order_by(DNSRecord.created_at, DNSRecord.id)
+            .execution_options(include_deleted=True)
+        )
+    ).all()
+    if not rows:
+        return {}
+
+    applies: dict[uuid.UUID, bool] = {}
+    for *_, z in rows:
+        if z.group_id not in applies:
+            applies[z.group_id] = await group_applies_zone_options(db, z.group_id)
+
+    # What the batch's names hold now, per view.
+    batch = aliased(DNSRecord)
+    held = await db.execute(
+        select(
+            DNSRecord.zone_id,
+            func.lower(DNSRecord.name),
+            func.upper(DNSRecord.record_type),
+            DNSRecord.view_id,
+            func.count(),
+        )
+        .where(
+            DNSRecord.deleted_at.is_(None),
+            exists().where(
+                batch.deletion_batch_id == batch_id,
+                batch.zone_id == DNSRecord.zone_id,
+                func.lower(batch.name) == func.lower(DNSRecord.name),
+                func.upper(batch.record_type) == func.upper(DNSRecord.record_type),
+            ),
+        )
+        .group_by(
+            DNSRecord.zone_id,
+            func.lower(DNSRecord.name),
+            func.upper(DNSRecord.record_type),
+            DNSRecord.view_id,
+        )
+        .execution_options(include_deleted=True)
+    )
+    counts: dict[tuple[uuid.UUID, str, str], dict[uuid.UUID | None, int]] = {}
+    for zone_id, name, rtype, view_id, n in held.all():
+        counts.setdefault((zone_id, name, rtype), {})[view_id] = n
+
+    out: dict[uuid.UUID, tuple[str, str]] = {}
+    for rid, fqdn, name, rtype, value, view_id, z in rows:
+        if z.check_names not in ("warn", "ignore") and z.zone_type == "primary":
+            names_err = record_check_names_error(rtype, name, value, z.name)
+            if names_err is not None:
+                out[rid] = (_record_label(fqdn, rtype), with_check_names_hint(names_err))
+                continue
+        per_view = counts.setdefault((z.id, name.lower(), rtype.upper()), {})
+        per_view[view_id] = per_view.get(view_id, 0) + 1
+        limit_err = limit_message(z, rtype, name, view_id, per_view)
+        if limit_err is not None and applies[z.group_id]:
+            per_view[view_id] -= 1  # refused, so it takes no place
+            out[rid] = (_record_label(fqdn, rtype), limit_err)
+    return out
+
+
 async def _record_parent_conflicts(
     db: AsyncSession, batch_id: uuid.UUID
 ) -> dict[uuid.UUID, tuple[str, str, DNSZone]]:
@@ -951,6 +1046,7 @@ async def restore_batch(
     record_view_conflicts: dict[uuid.UUID, str] = {}
     record_alias_conflicts: dict[uuid.UUID, str] = {}
     record_alias_name_conflicts: dict[uuid.UUID, str] = {}
+    record_option_conflicts: dict[uuid.UUID, str] = {}
     if conflict_check is not None:
         for rid, (label, reason) in (await _record_view_conflicts(db, batch_id)).items():
             record_view_conflicts[rid] = reason
@@ -986,6 +1082,13 @@ async def restore_batch(
             }
             for rid, (label, reason) in record_conflicts.items()
         )
+        for rid, (label, reason) in (await _record_option_conflicts(db, batch_id)).items():
+            if rid in record_conflicts:
+                continue  # already refused as a twin
+            record_option_conflicts[rid] = reason
+            result.conflicts.append(
+                {"type": "dns_record", "id": str(rid), "display": label, "reason": reason}
+            )
         for rid, (label, reason, pzone) in (await _record_parent_conflicts(db, batch_id)).items():
             record_parent_conflicts[rid] = reason
             result.conflicts.append(
@@ -1077,6 +1180,7 @@ async def restore_batch(
         and r.id not in record_view_conflicts
         and r.id not in record_alias_conflicts
         and r.id not in record_alias_name_conflicts
+        and r.id not in record_option_conflicts
     )
 
     if result.conflicts and not skip_conflicts:

@@ -585,6 +585,42 @@ def _zone_limit_clauses(zone: dict[str, Any]) -> str:
     return clauses
 
 
+#: Per tree: each primary zone file's own ``check-names`` / limit, where set.
+_ZONE_SETTINGS_FILE = "zone-settings.json"
+
+
+def _read_zone_settings(tree: Path) -> dict[str, list[Any]]:
+    """``{zone file: [check-names mode, limit]}`` of a rendered tree; empty when
+    the tree carries none (every zone on BIND's defaults)."""
+    try:
+        loaded = json.loads((tree / _ZONE_SETTINGS_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return {k: v for k, v in loaded.items() if isinstance(v, list) and len(v) == 2}
+
+
+def _write_zone_settings(tree: Path, settings: dict[str, list[Any]]) -> None:
+    path = tree / _ZONE_SETTINGS_FILE
+    if settings:
+        path.write_text(json.dumps(settings, sort_keys=True))
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _settings_tightened(old: list[Any] | None, new: list[Any] | None) -> bool:
+    """Whether ``new`` can refuse a zone file that loaded under ``old``."""
+    old_mode, old_limit = old or (None, None)
+    new_mode, new_limit = new or (None, None)
+    if old_mode in ("warn", "ignore") and new_mode in (None, "fail"):
+        return True
+    default = _BIND_DEFAULT_MAX_RECORDS_PER_TYPE
+    was = default if old_limit is None else old_limit
+    now = default if new_limit is None else new_limit
+    return now != 0 and (was == 0 or now < was)
+
+
 #: BIND 9.20's own ``max-records-per-type`` when the zone does not set one.
 _BIND_DEFAULT_MAX_RECORDS_PER_TYPE = 100
 
@@ -3728,11 +3764,15 @@ class Bind9Driver(DriverBase):
     #: records of one type at one name than the zone's ``max-records-per-type``
     #: allows; re-filled by every render and read by the zone check (#3582).
     _over_limit_zones: dict[str, str] | None = None
+    #: ``{zone file (relative): [check-names mode, limit]}``, staged with the
+    #: tree so the next apply sees a setting tightened under an unchanged file.
+    _zone_settings: dict[str, list[Any]] | None = None
 
     def render(self, bundle: dict[str, Any]) -> None:
         self._skipped_records = set()
         self._unwritable_zones = ()
         self._zone_check_names = {}
+        self._zone_settings = {}
         self._over_limit_zones = {}
         self._learned_rrsets = {}
         # The RPZ zones this render makes dynamic, by file (#4191).
@@ -4087,6 +4127,11 @@ class Bind9Driver(DriverBase):
                 if self._zone_check_names is None:
                     self._zone_check_names = {}
                 self._zone_check_names[rel_zfile] = mode
+            limit = zone.get("max_records_per_type")
+            if mode is not None or limit is not None:
+                if self._zone_settings is None:
+                    self._zone_settings = {}
+                self._zone_settings[rel_zfile] = [mode, limit]
             # Coarse allow-update (IP + TSIG) unless the ACL needs the
             # fine-grained update-policy path (name-scope / per-type / deny).
             if _zone_needs_update_policy(zone):
@@ -4457,6 +4502,7 @@ class Bind9Driver(DriverBase):
         # so a partially-written pair can't be picked up by a reload racing
         # this write.
         self._write_listener_cert(tls_cert if has_cert else None)
+        _write_zone_settings(new_dir, self._zone_settings or {})
 
     def _write_key_file(self, filename: str, keys: list[dict[str, Any]]) -> None:
         """Stage ``key {}`` blocks at ``rendered.new/tsig/<filename>``, 0600.
@@ -5087,8 +5133,22 @@ class Bind9Driver(DriverBase):
         """
         live = self.state_dir / self.rendered_dir_name
         changed = _zones_differing(new_dir, live)
+        # A tightened check-names / max-records-per-type leaves the file as it
+        # was, so those zones are checked too (#3582): named keeps serving what
+        # it holds, and would refuse the zone only at its next start.
+        was = _read_zone_settings(live)
+        now = _read_zone_settings(new_dir)
+        tightened = {
+            zv
+            for zv in _zone_views_under(new_dir)
+            if changed is not None
+            and zv not in changed
+            and _settings_tightened(was.get(_zone_rel(*zv)), now.get(_zone_rel(*zv)))
+        }
         targets = [
-            zv for zv in _zone_views_under(new_dir) if changed is None or zv in changed
+            zv
+            for zv in _zone_views_under(new_dir)
+            if changed is None or zv in changed or zv in tightened
         ]
         if not targets:
             return
@@ -5174,6 +5234,18 @@ class Bind9Driver(DriverBase):
                         "could not all be put back"
                     ),
                 )
+            if (zname, view) in tightened:
+                detail += (
+                    " (after its check-names / max-records-per-type setting was "
+                    "tightened; named would not load it at its next start)"
+                )
+                # Keep the old entry, so every later apply checks it again
+                # until the records or the setting are put right.
+                if rel in was:
+                    now[rel] = was[rel]
+                else:
+                    now.pop(rel, None)
+                _write_zone_settings(new_dir, now)
             held.append(HeldZone(zname, view, detail, served))
         if held:
             log.warning(

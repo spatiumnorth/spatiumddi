@@ -34,6 +34,7 @@ from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSView, DNSZon
 from app.services.dns.named_conf_validation import split_zone_forwarders
 from app.services.dns.new_object_defaults import load_dns_defaults
 from app.services.dns.powerdns_alias import group_can_resolve_alias
+from app.services.dns.record_limits import BIND_DEFAULT_MAX_RECORDS_PER_TYPE
 from app.services.dns.record_ops import (
     enqueue_record_ops_bulk,
     provision_zone_at_agentless_servers,
@@ -186,6 +187,7 @@ async def _build_records_for_zone(
     parsed: ImportedZone,
     source: ImportSource,
     now: datetime,
+    record_limit: int = 0,
 ) -> tuple[list[DNSRecord], list[str]]:
     """Create the DNSRecord rows for one parsed zone.
 
@@ -200,6 +202,7 @@ async def _build_records_for_zone(
 
     rows: list[DNSRecord] = []
     skipped: list[str] = []
+    rrset_sizes: dict[tuple[str, str], int] = {}
     cname_refused = cname_check.cname_skips(parsed)  # #2089
     # #4155 — a record BIND's check-names refuses would make named-checkzone
     # reject the whole zone; the record API 422s it, so the import skips it.
@@ -232,6 +235,16 @@ async def _build_records_for_zone(
         )
         if rdata_err is not None:
             skipped.append(f"{r.name or '@'} {r.record_type}: dropped — {rdata_err}")
+            continue
+        # #3582 — past BIND's max-records-per-type the zone would not load.
+        key = (r.name.lower(), r.record_type.upper())
+        rrset_sizes[key] = rrset_sizes.get(key, 0) + 1
+        if record_limit and rrset_sizes[key] > record_limit:
+            skipped.append(
+                f"{r.name or '@'} {r.record_type} {r.value}: skipped - BIND refuses a zone "
+                f"with more than {record_limit} records of one type at one name. Raise "
+                "max_records_per_type on the zone, then import the file into it (merge)."
+            )
             continue
         # FQDN is "<label>.<zone_fqdn>" with the apex label "@"
         # collapsing to just the zone fqdn.
@@ -429,6 +442,12 @@ async def _create_zone_at(
         parsed=parsed,
         source=source,
         now=now,
+        # No driver but BIND9 has the limit (a group with no server gets BIND9).
+        record_limit=(
+            BIND_DEFAULT_MAX_RECORDS_PER_TYPE
+            if not group_drivers or "bind9" in group_drivers
+            else 0
+        ),
     )
     records_created = len(record_rows)
 

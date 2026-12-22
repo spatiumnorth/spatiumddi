@@ -23,7 +23,6 @@ from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import (
-    bind_check_names_error,
     validate_fqdn,
     validate_hostname,
     validate_record_owner,
@@ -31,6 +30,7 @@ from app.core.dns_names import (
 from app.models.dhcp import DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IP_STATUSES_INTEGRATION_OWNED, IPAddress
+from app.services.dns.record_limits import record_check_names_error
 
 # Yield the event loop every this-many rows so a large scan (CPU-bound regex
 # + IDNA validation) doesn't monopolize the loop and stall other requests.
@@ -105,8 +105,7 @@ def _check_record_row(row: Any) -> None:
     owner = validate_record_owner(name or "@")
     if zone_check_names in ("warn", "ignore"):
         return  # the zone's own check-names lets BIND load it (#3582)
-    owner_fqdn = zone_name if owner == "@" else f"{owner}.{zone_name}"
-    err = bind_check_names_error(record_type or "", owner_fqdn, value, origin=zone_name or "")
+    err = record_check_names_error(record_type, owner, value, zone_name)
     if err is not None:
         raise ValueError(err)
 

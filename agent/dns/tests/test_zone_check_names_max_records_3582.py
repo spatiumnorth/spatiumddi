@@ -10,6 +10,7 @@ rule with a name other than ``.`` or the identity is refused by named-checkconf.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -235,4 +236,82 @@ def test_a_zone_over_the_limit_is_held_back_for_the_control_plane_to_see(
     held = {h.zone: h.reason for h in drv.held_back}
     assert set(held) == {"default.example", "tight.example"}
     assert "101 A records" in held["default.example"] and "100" in held["default.example"]
-    assert "4 A records" in held["tight.example"] and "max-records-per-type 3" in held["tight.example"]
+    assert (
+        "4 A records" in held["tight.example"] and "max-records-per-type 3" in held["tight.example"]
+    )
+
+
+# ── a setting tightened under an unchanged zone file is checked again ────────
+
+
+def _apply(drv: Bind9Driver, state: Path, zones: list[dict[str, Any]]) -> list[str]:
+    """Render, validate and put the tree live; the zones held back."""
+    drv.render(
+        {
+            "server": {"name": "s1", "driver": "bind9"},
+            "options": {},
+            "acls": [],
+            "views": [],
+            "zones": zones,
+            "blocklists": [],
+            "tsig_keys": [],
+            "pending_ops": [],
+        }
+    )
+    drv.validate()
+    live = state / drv.rendered_dir_name
+    shutil.rmtree(live, ignore_errors=True)
+    (state / "rendered.new").rename(live)
+    return [h.zone for h in drv.held_back]
+
+
+@pytest.mark.parametrize(
+    ("loose", "strict", "records"),
+    [
+        ({"check_names": "ignore"}, {}, 1),
+        ({"check_names": "warn"}, {"check_names": "fail"}, 1),
+        ({"max_records_per_type": 10}, {"max_records_per_type": 3}, 5),
+        ({"max_records_per_type": 200}, {}, 101),
+    ],
+)
+def test_a_tightened_setting_is_checked_though_the_file_is_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    loose: dict[str, Any],
+    strict: dict[str, Any],
+    records: int,
+) -> None:
+    monkeypatch.setattr(bind9.shutil, "which", lambda name: f"/usr/sbin/{name}")
+
+    def run(cmd: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess:
+        if Path(cmd[0]).name != "named-checkzone":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        bad = "check_names" in loose and cmd[cmd.index("-k") + 1] == "fail"
+        return subprocess.CompletedProcess(
+            cmd, 1 if bad else 0, "bad owner name" if bad else "", ""
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    zone = _crowded if records > 1 else (lambda name, _n, **kw: _zone(name, **kw))
+    drv = Bind9Driver(state_dir=tmp_path)
+    assert _apply(drv, tmp_path, [zone("t.example.", records, **loose)]) == []
+    for _ in range(2):  # reported on every apply until it is put right
+        assert _apply(drv, tmp_path, [zone("t.example.", records, **strict)]) == ["t.example"]
+        assert "next start" in drv.held_back[0].reason
+    assert _apply(drv, tmp_path, [zone("t.example.", records, **loose)]) == []
+
+
+def test_a_loosened_setting_checks_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bind9.shutil, "which", lambda name: f"/usr/sbin/{name}")
+    checked: list[list[str]] = []
+
+    def run(cmd: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess:
+        checked.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    drv = Bind9Driver(state_dir=tmp_path)
+    _apply(drv, tmp_path, [_zone("t.example.", max_records_per_type=3)])
+    checked.clear()
+    _apply(drv, tmp_path, [_zone("t.example.", max_records_per_type=30, check_names="warn")])
+    assert not [c for c in checked if Path(c[0]).name == "named-checkzone"]

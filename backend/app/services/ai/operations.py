@@ -55,7 +55,7 @@ from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns.name_targets import absolute_target_error
 from app.services.dns.new_object_defaults import default_zone_ttl
-from app.services.dns.record_limits import record_limit_error
+from app.services.dns.record_limits import record_limit_error, with_check_names_hint
 from app.services.dns.server_move import powerdns_zone_type_refusal
 from app.services.dns.sync_check import ipam_authors_zone
 from app.services.dns.zone_synthesis import unauthored_zone_error
@@ -3191,7 +3191,7 @@ async def _preview_create_dns_record(
         else bind_check_names_error(rtype, owner, args.value, origin=zone.name)
     )
     if names_err is not None:
-        return PreviewResult(ok=False, detail=names_err)
+        return PreviewResult(ok=False, detail=with_check_names_hint(names_err))
     # #2502 — nor rdata dnspython cannot read, nor a value REST refuses.
     rdata_err = record_value_error(
         rtype,
@@ -3363,7 +3363,7 @@ async def _apply_create_dns_record(
         else bind_check_names_error(rtype, fqdn, args.value, origin=zone.name)
     )
     if names_err is not None:
-        raise ValueError(names_err)
+        raise ValueError(with_check_names_hint(names_err))
     # #2502 — the same record-value refusal as the REST create path.
     rdata_err = record_value_error(
         rtype,
