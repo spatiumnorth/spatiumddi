@@ -6,7 +6,7 @@ Glass peers with the operator's own routers over real BGP sessions and turns
 the live Adj-RIB-In into an operator surface — every prefix, origin ASN and
 community linked back into IPAM / the ASN catalog / the community catalog.
 
-Three tables:
+Four tables:
 
 * ``looking_glass_collector`` — the agent-registration identity row for a
   GoBGP collector daemon, one per appliance node (or standalone box). Shaped
@@ -35,6 +35,12 @@ Three tables:
   Phase 6) — see that module for the precedence rule.
   ``rpki_status`` reuses ``derive_rpki_status()`` from the #527 hijack monitor.
 
+* ``bgp_lg_bmp_router`` — a router allowed to send BMP (RFC 7854) to a
+  collector (#4625), the second ingest mode. Its BGP neighbours and Loc-RIB
+  instances show up as ``bgp_lg_peer`` rows with ``source='bmp'``, and their
+  routes as ``bgp_lg_route`` rows whose ``rib_view`` names the table they came
+  from.
+
 Distinct from #527 (public-table hijack monitor) and from the MetalLB VIP
 advertiser — the collector *receives* routes, it never advertises.
 """
@@ -59,6 +65,7 @@ from sqlalchemy import (
 from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import CIDR, INET, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
@@ -145,8 +152,78 @@ class LookingGlassCollector(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
+# ``bgp_lg_peer.source``
+PEER_SOURCE_BGP = "bgp"
+PEER_SOURCE_BMP = "bmp"
+
+# ``bgp_lg_route.rib_view`` — which table a path was read from (#4625).
+RIB_VIEW_BGP = "bgp"  # the collector's own peering session
+RIB_VIEW_PRE_POLICY = "pre_policy"  # BMP Adj-RIB-In, before inbound policy
+RIB_VIEW_POST_POLICY = "post_policy"  # BMP Adj-RIB-In, after inbound policy
+RIB_VIEW_LOC_RIB = "loc_rib"  # BMP Loc-RIB (RFC 9069)
+BMP_RIB_VIEWS = (RIB_VIEW_PRE_POLICY, RIB_VIEW_POST_POLICY, RIB_VIEW_LOC_RIB)
+
+
+class BGPLGBMPRouter(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """A router a collector accepts a BMP session from (#4625).
+
+    ``source_address`` is the whole allow list: BMP has no authentication of
+    its own, so the collector (and the appliance firewall) accept a connection
+    only from a configured address.
+    """
+
+    __tablename__ = "bgp_lg_bmp_router"
+    __table_args__ = (
+        UniqueConstraint("collector_id", "source_address", name="uq_bgp_lg_bmp_router_addr"),
+    )
+
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    collector_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("looking_glass_collector.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    source_address: Mapped[str] = mapped_column(INET, nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=sa_text("true")
+    )
+    # Subset of BMP_RIB_VIEWS the collector keeps from this router.
+    views: Mapped[list] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=lambda: [RIB_VIEW_POST_POLICY, RIB_VIEW_LOC_RIB],
+        server_default=sa_text('\'["post_policy", "loc_rib"]\'::jsonb'),
+    )
+    # Cap on paths held for this router, all neighbours and views together.
+    max_routes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=500000, server_default=sa_text("500000")
+    )
+    description: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=sa_text("''")
+    )
+
+    # ── Runtime state (collector-reported) ───────────────────────────────
+    # never | connected | disconnected
+    state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="never", server_default=sa_text("'never'")
+    )
+    sys_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sys_descr: Mapped[str | None] = mapped_column(Text, nullable=True)
+    connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Set when the session drops; the stale-route hold is measured from here
+    # and cleared once the held routes are withdrawn.
+    disconnected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    route_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa_text("0")
+    )
+    # Counters the collector keeps about what it skipped or could not parse.
+    stats: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
 class BGPLGPeer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """A configured receive-only BGP session held by a collector."""
+    """A receive-only BGP session held by a collector (``source='bgp'``), or a
+    neighbour / Loc-RIB instance learned from a BMP router (``source='bmp'``)."""
 
     __tablename__ = "bgp_lg_peer"
     __table_args__ = (
@@ -154,7 +231,24 @@ class BGPLGPeer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         # a single session per neighbor IP, and two peers sharing a collector +
         # peer_address would render two GoBGP neighbor blocks with an identical
         # neighbor-address and collapse into one RIB attribution slot.
-        UniqueConstraint("collector_id", "peer_address", name="uq_bgp_lg_peer_addr"),
+        Index(
+            "uq_bgp_lg_peer_addr",
+            "collector_id",
+            "peer_address",
+            unique=True,
+            postgresql_where=sa_text("source = 'bgp'"),
+        ),
+        # A monitored neighbour is identified by its router, peer type,
+        # distinguisher and address (RFC 7854 section 4.2).
+        Index(
+            "uq_bgp_lg_peer_bmp",
+            "bmp_router_id",
+            "bmp_peer_type",
+            "peer_distinguisher",
+            "peer_address",
+            unique=True,
+            postgresql_where=sa_text("source = 'bmp'"),
+        ),
         Index("ix_bgp_lg_peer_collector", "collector_id"),
         Index("ix_bgp_lg_peer_enabled", "enabled"),
     )
@@ -165,6 +259,24 @@ class BGPLGPeer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("looking_glass_collector.id", ondelete="CASCADE"),
         nullable=False,
     )
+
+    # ── BMP provenance (#4625) — NULL / '' for a configured BGP session ──
+    source: Mapped[str] = mapped_column(
+        String(8), nullable=False, default=PEER_SOURCE_BGP, server_default=sa_text("'bgp'")
+    )
+    bmp_router_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("bgp_lg_bmp_router.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    # RFC 7854 section 4.2 peer type: 0 global, 1 RD, 2 local, 3 Loc-RIB (RFC 9069).
+    bmp_peer_type: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    peer_distinguisher: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=sa_text("''")
+    )
+    peer_bgp_id: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    last_down_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # ── Session config (rendered into the GoBGP neighbor block) ──────────
     local_asn: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -272,8 +384,26 @@ class BGPLGRoute(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         # ipv4-unicast/ipv6-unicast routes — Postgres treats every NULL as
         # distinct in a UNIQUE constraint, so a nullable column here would
         # silently defeat the existing dedup semantics for ordinary routes.
-        UniqueConstraint(
-            "peer_id", "prefix", "next_hop", "route_distinguisher", name="uq_bgp_lg_route"
+        Index(
+            "uq_bgp_lg_route",
+            "peer_id",
+            "prefix",
+            "next_hop",
+            "route_distinguisher",
+            unique=True,
+            postgresql_where=sa_text("rib_view = 'bgp'"),
+        ),
+        # A BMP path is identified by table + prefix + add-path id (RFC 7911);
+        # its next hop is an attribute that can change in place (#4625).
+        Index(
+            "uq_bgp_lg_route_bmp",
+            "peer_id",
+            "rib_view",
+            "prefix",
+            "route_distinguisher",
+            "path_id",
+            unique=True,
+            postgresql_where=sa_text("rib_view <> 'bgp'"),
         ),
         Index("ix_bgp_lg_route_peer", "peer_id"),
         Index("ix_bgp_lg_route_origin_asn", "origin_asn"),
@@ -358,6 +488,13 @@ class BGPLGRoute(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         String(64), nullable=False, default="", server_default=sa_text("''")
     )
 
+    rib_view: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=RIB_VIEW_BGP, server_default=sa_text("'bgp'")
+    )
+    path_id: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=sa_text("0")
+    )
+
     # valid | invalid | unknown — reuses derive_rpki_status() at ingest.
     rpki_status: Mapped[str] = mapped_column(
         String(12), nullable=False, default="unknown", server_default=sa_text("'unknown'")
@@ -409,4 +546,28 @@ class BGPLGRoute(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     detail: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
-__all__ = ["LookingGlassCollector", "BGPLGPeer", "BGPLGRoute"]
+def installed_view_clause() -> ColumnElement[bool]:
+    """Every view but BMP pre-policy.
+
+    A pre-policy path is what a neighbour sent, including what the router's
+    inbound policy then rejected, so it says nothing about reachability.
+    Lookups, alerts and counts use this; only a listing that asks for the
+    pre-policy view sees those rows.
+    """
+    return BGPLGRoute.rib_view != RIB_VIEW_PRE_POLICY
+
+
+__all__ = [
+    "BMP_RIB_VIEWS",
+    "BGPLGBMPRouter",
+    "BGPLGPeer",
+    "BGPLGRoute",
+    "LookingGlassCollector",
+    "PEER_SOURCE_BGP",
+    "PEER_SOURCE_BMP",
+    "RIB_VIEW_BGP",
+    "RIB_VIEW_LOC_RIB",
+    "RIB_VIEW_POST_POLICY",
+    "RIB_VIEW_PRE_POLICY",
+    "installed_view_clause",
+]

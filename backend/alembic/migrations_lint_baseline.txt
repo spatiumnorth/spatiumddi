@@ -484,6 +484,15 @@ backend/alembic/versions/c7d3f9a15e28_dhcp_lease_cache.py:drop_column:71
 backend/alembic/versions/c7d3f9a15e28_dhcp_lease_cache.py:drop_column:72
 backend/alembic/versions/c7d3f9a15e28_dhcp_lease_cache.py:drop_column:73
 backend/alembic/versions/c7d3f9a15e28_dhcp_lease_cache.py:drop_column:74
+backend/alembic/versions/c7e2b9a4d158_bgp_lg_bmp.py:drop_column:145
+backend/alembic/versions/c7e2b9a4d158_bgp_lg_bmp.py:drop_column:146
+backend/alembic/versions/c7e2b9a4d158_bgp_lg_bmp.py:drop_column:154
+backend/alembic/versions/c7e2b9a4d158_bgp_lg_bmp.py:drop_column:155
+backend/alembic/versions/c7e2b9a4d158_bgp_lg_bmp.py:drop_column:156
+backend/alembic/versions/c7e2b9a4d158_bgp_lg_bmp.py:drop_column:157
+backend/alembic/versions/c7e2b9a4d158_bgp_lg_bmp.py:drop_column:158
+backend/alembic/versions/c7e2b9a4d158_bgp_lg_bmp.py:drop_column:159
+backend/alembic/versions/c7e2b9a4d158_bgp_lg_bmp.py:drop_table:160
 backend/alembic/versions/c7e2f5a91d48_audit_forward_targets.py:drop_table:172
 backend/alembic/versions/c7e3a91d5b24_dns_query_log_answer_source.py:drop_column:33
 backend/alembic/versions/c7e3a91d5b24_dns_query_log_answer_source.py:drop_column:34

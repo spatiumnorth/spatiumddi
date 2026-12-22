@@ -14,8 +14,9 @@ import asyncio
 import hmac
 import os
 import uuid
+from dataclasses import asdict
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
@@ -32,7 +33,13 @@ from app.core.agent_wake import (
 )
 from app.core.http_etag import etag_matches, format_etag
 from app.core.jwt_compat import JWTError
-from app.models.bgp_looking_glass import BGPLGPeer, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    PEER_SOURCE_BGP,
+    PEER_SOURCE_BMP,
+    BGPLGBMPRouter,
+    BGPLGPeer,
+    LookingGlassCollector,
+)
 from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.server_gone import refresh_agent_server
 from app.services.looking_glass.agent_token import (
@@ -41,6 +48,7 @@ from app.services.looking_glass.agent_token import (
     needs_rotation,
     verify_agent_token,
 )
+from app.services.looking_glass.bmp_ingest import apply_router_status, ingest_bmp_routes
 from app.services.looking_glass.config_bundle import build_lg_config_bundle
 from app.services.looking_glass.routes_ingest import ingest_routes
 
@@ -153,6 +161,79 @@ class RoutesPushRequest(BaseModel):
     # Generous cap so a full-table-ish snapshot fits one POST while a
     # malformed/hostile client still can't ship an unbounded batch.
     routes: list[RouteEntry] = Field(default_factory=list, max_length=100000)
+
+
+# ── BMP (#4625) ─────────────────────────────────────────────────────────────
+
+
+class BMPNeighbourReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    peer_type: int = Field(ge=0, le=255)
+    distinguisher: str = Field(default="", max_length=64)
+    address: str = Field(max_length=45)
+    bgp_id: str | None = Field(default=None, max_length=45)
+    peer_asn: int = Field(default=0, ge=0, le=4294967295)
+    local_asn: int = Field(default=0, ge=0, le=4294967295)
+    vrf_name: str | None = Field(default=None, max_length=255)
+    up: bool
+    down_reason: str | None = Field(default=None, max_length=500)
+    deconfigured: bool = False
+    address_families: list[str] = Field(default_factory=list, max_length=8)
+    view_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class BMPRouterReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    router_id: uuid.UUID
+    state: Literal["never", "connected", "disconnected"]
+    sys_name: str | None = Field(default=None, max_length=255)
+    sys_descr: str | None = Field(default=None, max_length=2000)
+    error: str | None = Field(default=None, max_length=500)
+    route_count: int = Field(default=0, ge=0, le=2147483647)
+    stats: dict[str, int] = Field(default_factory=dict)
+    neighbours_complete: bool = False
+    neighbours: list[BMPNeighbourReport] = Field(default_factory=list, max_length=1000)
+
+
+class BMPStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    routers: list[BMPRouterReport] = Field(default_factory=list, max_length=32)
+
+
+class BMPRouteEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prefix: str = Field(max_length=49)
+    path_id: int = Field(default=0, ge=0, le=4294967295)
+    next_hop: str = Field(max_length=45)
+    origin_asn: int | None = Field(default=None, ge=0, le=4294967295)
+    as_path: list[int] = Field(default_factory=list, max_length=4096)
+    local_pref: int | None = Field(default=None, ge=0, le=4294967295)
+    med: int | None = Field(default=None, ge=0, le=4294967295)
+    communities: list[str] = Field(default_factory=list, max_length=4096)
+    large_communities: list[str] = Field(default_factory=list, max_length=4096)
+    ext_communities: list[str] = Field(default_factory=list, max_length=4096)
+
+
+class BMPWithdrawEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prefix: str = Field(max_length=49)
+    path_id: int = Field(default=0, ge=0, le=4294967295)
+
+
+class BMPRoutesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    peer_id: uuid.UUID
+    rib_view: Literal["pre_policy", "post_policy", "loc_rib"]
+    routes: list[BMPRouteEntry] = Field(default_factory=list, max_length=5000)
+    withdrawn: list[BMPWithdrawEntry] = Field(default_factory=list, max_length=5000)
+    # Withdraw this table's paths not sent again since this (server) time.
+    sweep_before: datetime | None = None
 
 
 # ── Auth ────────────────────────────────────────────────────────────────────
@@ -350,6 +431,7 @@ async def agent_config_longpoll(
                             }
                             for p in bundle.peers
                         ],
+                        "bmp_routers": [asdict(r) for r in bundle.bmp_routers],
                     },
                 }
             remaining = deadline - asyncio.get_running_loop().time()
@@ -398,7 +480,7 @@ async def agent_heartbeat(
         except ValueError:
             continue
         peer = await db.get(BGPLGPeer, pid)
-        if peer is None or peer.collector_id != collector.id:
+        if peer is None or peer.collector_id != collector.id or peer.source != PEER_SOURCE_BGP:
             continue
         if rep.session_state is not None:
             peer.session_state = rep.session_state
@@ -462,7 +544,7 @@ async def agent_routes(
     except ValueError as e:
         raise HTTPException(status_code=422, detail=f"Invalid peer_id: {e}") from e
     peer = await db.get(BGPLGPeer, pid)
-    if peer is None or peer.collector_id != collector.id:
+    if peer is None or peer.collector_id != collector.id or peer.source != PEER_SOURCE_BGP:
         raise HTTPException(status_code=404, detail="Peer not found")
 
     result = await ingest_routes(
@@ -479,3 +561,60 @@ async def agent_routes(
         "withdrawn": result.withdrawn,
         "errors": result.errors,
     }
+
+
+# local_pref / med are 32-bit unsigned on the wire and ``Integer`` in the table.
+_INT32_MAX = 2147483647
+
+
+@router.post("/bmp/status")
+async def agent_bmp_status(
+    body: BMPStatusRequest,
+    db: DB,
+    auth: tuple[LookingGlassCollector, dict[str, Any]] = Depends(_auth_agent),
+) -> dict[str, Any]:
+    """Router and monitored-neighbour state; returns the neighbours' row ids."""
+    collector, _ = auth
+    # Taken before the rows are touched: the agent sweeps with this value.
+    server_time = datetime.now(UTC)
+    neighbours: list[dict[str, Any]] = []
+    for report in body.routers:
+        row = await db.get(BGPLGBMPRouter, report.router_id)
+        if row is None or row.collector_id != collector.id or not row.enabled:
+            continue
+        result = await apply_router_status(db, collector, row, report.model_dump())
+        neighbours.extend(result.neighbours)
+    await db.commit()
+    return {"server_time": server_time.isoformat(), "neighbours": neighbours}
+
+
+@router.post("/bmp/routes")
+async def agent_bmp_routes(
+    body: BMPRoutesRequest,
+    db: DB,
+    auth: tuple[LookingGlassCollector, dict[str, Any]] = Depends(_auth_agent),
+) -> dict[str, Any]:
+    """One batch of changes to a monitored neighbour's table."""
+    collector, _ = auth
+    peer = await db.get(BGPLGPeer, body.peer_id)
+    if peer is None or peer.collector_id != collector.id or peer.source != PEER_SOURCE_BMP:
+        raise HTTPException(status_code=404, detail="Peer not found")
+    bmp_router = await db.get(BGPLGBMPRouter, peer.bmp_router_id)
+    if bmp_router is None or not bmp_router.enabled or body.rib_view not in bmp_router.views:
+        # The collector is a config behind; it drops the view on its next poll.
+        return {"upserted": 0, "withdrawn": 0, "swept": 0, "active_count": 0, "errors": []}
+    routes = [r.model_dump() for r in body.routes]
+    for r in routes:
+        for name in ("local_pref", "med"):
+            if r[name] is not None:
+                r[name] = min(r[name], _INT32_MAX)
+    result = await ingest_bmp_routes(
+        db,
+        peer,
+        body.rib_view,
+        routes,
+        [w.model_dump() for w in body.withdrawn],
+        sweep_before=body.sweep_before,
+    )
+    await db.commit()
+    return asdict(result)

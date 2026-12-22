@@ -279,6 +279,116 @@ shows the peer transition to **Established** (green) within a few seconds, its
 prefix counters climb, and the *Routes* tab fills with the prefixes the router
 advertised — each origin ASN and community clickable back into SpatiumDDI.
 
+## BMP: routers report their tables to the collector
+
+A peering session shows one thing: what a router chooses to advertise to the
+collector. **BMP** (BGP Monitoring Protocol,
+[RFC 7854](https://www.rfc-editor.org/rfc/rfc7854.html), with Loc-RIB from
+[RFC 9069](https://www.rfc-editor.org/rfc/rfc9069.html)) lets the router
+report what each of *its* neighbours sent it, without any BGP session to the
+collector. Both modes run side by side. BMP is off until you add a BMP router,
+and it is part of the same `network.looking_glass` feature module.
+
+The router connects to the collector and only the router talks, so this mode
+cannot advertise anything.
+
+### Add a router
+
+*Network → Looking Glass → Sessions → Add BMP router* (or
+`POST /api/v1/looking-glass/bmp-routers`):
+
+| Field | Meaning |
+|---|---|
+| Source address | The address the router connects **from**. A connection from any other address is closed at once. One router per address on a collector. |
+| Tables to keep | `post_policy` and `loc_rib` by default. `pre_policy` adds everything received, rejected routes included, and about doubles the stored rows. |
+| Path limit | Default 500,000, at most 2,000,000. A router that reports more is disconnected and refused for five minutes. |
+
+**BMP has no authentication and no encryption.** The source address allow
+list is the only admission check, so keep the path between router and collector
+on a management network, or inside IPsec.
+
+The collector listens on **TCP/1790** (`BMP_PORT` on a standalone collector)
+only while at least one BMP router is configured.
+
+### Configure the router
+
+FRRouting (start `bgpd` with `-M bmp`):
+
+```
+router bgp 65000
+ bmp targets spatium
+  bmp monitor ipv4 unicast pre-policy
+  bmp monitor ipv4 unicast post-policy
+  bmp monitor ipv6 unicast post-policy
+  bmp connect 192.0.2.50 port 1790 min-retry 1000 max-retry 10000
+ exit
+```
+
+Cisco IOS-XE:
+
+```
+router bgp 65000
+ bmp server 1
+  address 192.0.2.50 port-number 1790
+  activate
+ exit-bmp-server
+ neighbor 198.51.100.1 bmp-activate all
+```
+
+Juniper Junos:
+
+```
+set routing-options bmp station spatium station-address 192.0.2.50
+set routing-options bmp station spatium station-port 1790
+set routing-options bmp station spatium connection-mode active
+set routing-options bmp station spatium route-monitoring post-policy
+set routing-options bmp station spatium route-monitoring loc-rib
+```
+
+Only the FRRouting form has been run against this collector. Check the others
+against your platform's documentation; which tables a router can export
+differs by vendor and release.
+
+### What you see
+
+- Each neighbour a router announces appears in **Sessions**, marked **BMP**.
+  Its settings come from the router, so it cannot be edited. A down neighbour
+  shows the reason the router gave.
+- **Routes** shows every table except pre-policy unless you ask for it with the
+  *Table* filter (`rib_view=pre_policy|post_policy|loc_rib|bgp|all` in the API).
+- Pre-policy routes are what a neighbour *offered*, not what the router uses,
+  so they are left out of reverse lookups, prefix reachability, counts and the
+  `bgp_lg_*` alerts.
+- Only IPv4 and IPv6 unicast are kept. Adj-RIB-Out, EVPN and VPN families are
+  ignored.
+
+### Restarts and outages
+
+| Event | What happens |
+|---|---|
+| A neighbour goes down | Its routes are withdrawn. |
+| The BMP session drops | Neighbours show `unknown` and routes are kept for five minutes, then withdrawn. |
+| The router reconnects | The new dump replaces the old table. Routes not sent again are withdrawn once the dump ends (End-of-RIB, or a minute without routes). |
+| The control plane is away | The collector keeps the tables and sends the differences when it returns. The allow list comes from its cached configuration. |
+| The collector stops | After its heartbeat is missed, its routers are treated as disconnected. |
+
+Withdrawn BMP routes are deleted after seven days.
+
+### Size
+
+The collector holds every table in memory and writes changes to PostgreSQL in
+batches, so plan for both: about one row per path per table kept. Keep
+`pre_policy` off unless you need it, and raise the path limit only as far as
+your routers need. A collector holds at most 2,000,000 paths across all
+routers.
+
+### Firewall (TCP/1790)
+
+The **router** dials the collector. On the SpatiumDDI appliance the
+`looking-glass` role opens TCP/1790 only to the configured router addresses,
+and only while a BMP router is configured. On Docker or Kubernetes, allow it in
+the host's own firewall.
+
 ## Relationship to two adjacent BGP surfaces (don't conflate)
 
 - **[#527 BGP prefix-hijack monitoring](../OBSERVABILITY.md#91a-bgp-prefix-hijack-monitoring-527)**

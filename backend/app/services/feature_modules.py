@@ -268,7 +268,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="network.looking_glass",
         label="BGP Looking Glass",
         group="Network",
-        description="Receive-only BGP collector that peers with your routers and surfaces the live routing table — every learned prefix, origin ASN and community linked back into IPAM / the ASN + community catalogs, RPKI-validated. Never advertises routes to your network. Discovery toggle only; the collector does nothing until you configure a peer.",
+        description="Receive-only BGP collector that peers with your routers and surfaces the live routing table, also from routers reporting over BMP — every learned prefix, origin ASN and community linked back into IPAM / the ASN + community catalogs, RPKI-validated. Never advertises routes to your network. Discovery toggle only; the collector does nothing until you configure a peer or a BMP router.",
         default_enabled=False,
     ),
     ModuleSpec(

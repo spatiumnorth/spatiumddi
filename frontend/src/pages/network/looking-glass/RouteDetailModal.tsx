@@ -331,6 +331,9 @@ export function RouteDetailModal({
                       <div className="font-medium">{p.peer_name}</div>
                       <div className="text-[10px] text-muted-foreground">
                         via {p.collector_name}
+                        {p.rib_view === "loc_rib" && " · BMP Loc-RIB"}
+                        {p.rib_view === "post_policy" && " · BMP post-policy"}
+                        {p.rib_view === "pre_policy" && " · BMP pre-policy"}
                       </div>
                       <SeenCaption path={p} />
                     </td>

@@ -50,7 +50,13 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.asn import ASN, ASNRpkiRoa
 from app.models.audit import AuditLog
-from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    PEER_SOURCE_BMP,
+    BGPLGPeer,
+    BGPLGRoute,
+    LookingGlassCollector,
+    installed_view_clause,
+)
 from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
 from app.models.circuit import Circuit
 from app.models.dhcp import (
@@ -2789,6 +2795,10 @@ async def _matching_bgp_lg_session_down_subjects(
             if peer.down_since is not None:
                 peer.down_since = None
             continue
+        if peer.source == PEER_SOURCE_BMP and peer.session_state == "unknown":
+            # The router's BMP session is down: that says nothing about the
+            # neighbour, and one router would raise an event per neighbour.
+            continue
         if peer.down_since is None:
             peer.down_since = now  # first observation — start the grace clock
             continue
@@ -2825,7 +2835,11 @@ async def _matching_bgp_lg_rpki_invalid_route_subjects(
         await db.execute(
             select(BGPLGRoute, BGPLGPeer)
             .join(BGPLGPeer, BGPLGPeer.id == BGPLGRoute.peer_id)
-            .where(BGPLGRoute.rpki_status == RPKI_INVALID, BGPLGRoute.withdrawn_at.is_(None))
+            .where(
+                BGPLGRoute.rpki_status == RPKI_INVALID,
+                BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
+            )
             .limit(_BGP_LG_MAX_EVENTS)
         )
     ).all()
@@ -2861,6 +2875,7 @@ async def _matching_bgp_lg_unexpected_origin_subjects(
             .where(
                 BGPTrackedPrefix.enabled.is_(True),
                 BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
                 BGPLGRoute.origin_asn.is_not(None),
             )
             .limit(_BGP_LG_MAX_EVENTS)
@@ -2902,6 +2917,7 @@ async def _matching_bgp_lg_more_specific_subjects(
             .where(
                 BGPTrackedPrefix.enabled.is_(True),
                 BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
                 BGPLGRoute.origin_asn.is_not(None),
             )
             .limit(_BGP_LG_MAX_EVENTS)
@@ -2945,6 +2961,7 @@ async def _matching_bgp_lg_route_flap_subjects(
             .join(BGPLGPeer, BGPLGPeer.id == BGPLGRoute.peer_id)
             .where(
                 BGPLGRoute.flap_count >= threshold,
+                installed_view_clause(),
                 BGPLGRoute.last_flap_at.is_not(None),
                 BGPLGRoute.last_flap_at >= since,
             )
@@ -2982,7 +2999,11 @@ async def _matching_bgp_lg_missing_advertisement_subjects(
     """
     covering_exists = (
         select(BGPLGRoute.id)
-        .where(BGPLGRoute.withdrawn_at.is_(None), BGPLGRoute.prefix.op(">>=")(Subnet.network))
+        .where(
+            BGPLGRoute.withdrawn_at.is_(None),
+            installed_view_clause(),
+            BGPLGRoute.prefix.op(">>=")(Subnet.network),
+        )
         .correlate(Subnet)
         .exists()
     )

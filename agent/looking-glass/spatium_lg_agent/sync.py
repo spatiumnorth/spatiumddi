@@ -74,12 +74,14 @@ class SyncLoop:
         heartbeat: Any,
         rib: Any,
         gobgpd_proc: "subprocess.Popen[bytes] | None",
+        bmp: Any = None,
     ):
         self.cfg = cfg
         self.token_ref = token_ref
         self.heartbeat = heartbeat
         self.rib = rib
         self.gobgpd_proc = gobgpd_proc
+        self.bmp = bmp
         self._stop = threading.Event()
         self._current_etag: str | None = None
         # #2052 — the re-registration this loop last caught up with.
@@ -96,6 +98,9 @@ class SyncLoop:
         # keeps already-configured BGP sessions up if the control plane
         # is unreachable at container start.
         bundle, etag = load_config(self.cfg.state_dir)
+        # #4625 — the BMP allow list is independent of whether gobgpd's config
+        # renders, and must be in place while the control plane is away.
+        self._set_bmp_routers(bundle)
         # #882 — a restart must not re-apply the bundle that already failed.
         booting_from_previous = False
         if bundle is not None and self._quarantine.blocks(etag):
@@ -156,6 +161,10 @@ class SyncLoop:
                     if etag:
                         self._quarantine.record(etag, truncate_error(str(e)))
                     self._bootstrap_fallback(etag, e)
+
+    def _set_bmp_routers(self, bundle: dict[str, Any] | None) -> None:
+        if self.bmp is not None and bundle is not None:
+            self.bmp.set_routers(bundle.get("bmp_routers") or [])
 
     def _set_status(self, status: ApplyStatus) -> None:
         self.apply_status = status
@@ -288,6 +297,7 @@ class SyncLoop:
             self._quarantine.clear()
 
         save_config(self.cfg.state_dir, inner_bundle, etag)
+        self._set_bmp_routers(inner_bundle)
 
         if self._quarantine.blocks(etag):
             # #882 — already known-bad. Park on this etag so the long-poll
