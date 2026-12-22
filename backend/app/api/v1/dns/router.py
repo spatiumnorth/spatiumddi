@@ -4223,6 +4223,14 @@ def _infer_zone_kind(name: str, is_reverse: bool | None) -> str:
     return "forward"
 
 
+def _skipped_zone_label(server: DNSServer, name: str, meta: dict[str, Any]) -> str:
+    """A zone Sync leaves alone, with why for the Windows zone kinds (#6164)."""
+    if server.driver != "windows_dns":
+        return name
+    kind = str(meta.get("zone_type") or "non-primary").lower()
+    return f"{name} ({kind} zone on the server)"
+
+
 async def _sync_single_server(
     db: DB,
     server: DNSServer,
@@ -4310,7 +4318,7 @@ async def _sync_single_server(
             # server only transfers or forwards. Absent key = adoptable, so
             # every other driver is unaffected.
             if meta.get("manageable") is False:
-                zones_skipped_system.append(name)
+                zones_skipped_system.append(_skipped_zone_label(server, name, meta))
                 continue
             is_reverse = bool(meta.get("is_reverse_lookup"))
             kind = _infer_zone_kind(name, is_reverse)
@@ -4434,6 +4442,15 @@ async def _sync_single_server(
                 continue
             # #3758 — forward / stub zones aren't held authoritatively; skip.
             if non_authoritative_reason(zone) is not None:
+                continue
+            # #6164 — an earlier version imported Windows secondary, stub and
+            # forwarder zones as primary. Nothing is written to or read from
+            # one; deleting it here leaves it on the server.
+            meta = zone_meta_by_name.get(zone.name.rstrip("."), {})
+            if server.driver == "windows_dns" and meta.get("manageable") is False:
+                zones_skipped_system.append(
+                    _skipped_zone_label(server, zone.name.rstrip("."), meta)
+                )
                 continue
             result = await sync_zone_with_server(db, zone, apply=True, server=server)
             await db.commit()

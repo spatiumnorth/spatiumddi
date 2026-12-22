@@ -348,6 +348,76 @@ async def same_provider_target_ids(
     return out
 
 
+def _named(items: list[str]) -> str:
+    return ", ".join(items[:10]) + (f" and {len(items) - 10} more" if len(items) > 10 else "")
+
+
+async def _unread_source_refusal(
+    db: AsyncSession, zone: DNSZone, keep_ids: set[uuid.UUID]
+) -> str | None:
+    """Why this move would destroy records on a Windows source server (#6171).
+
+    The move pushes the saved records to the target and then deletes the zone
+    at the source. Whatever Windows holds that SpatiumDDI does not, a type it
+    cannot read or a record it has not synced yet, would be gone with it, so
+    the zone is read first and the move refused, naming them. A server whose
+    copy is kept (``keep_ids``) loses nothing and is not read.
+    """
+    from app.drivers.dns import get_driver  # noqa: PLC0415
+    from app.services.dns.pull_from_server import (  # noqa: PLC0415
+        _key,
+        _not_importable,
+        targets_are_relative,
+    )
+
+    servers = [
+        s
+        for s in await _agentless_servers(db, zone.group_id)
+        if s.driver == "windows_dns" and s.id not in keep_ids
+    ]
+    if not servers:
+        return None
+    rows = list(
+        (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalars().all()
+    )
+    for server in servers:
+        driver: Any = get_driver(server.driver)
+        try:
+            on_wire = await driver.pull_zone_records(server, zone.name.rstrip("."))
+        except Exception as exc:  # noqa: BLE001 — unknown contents are not deleted
+            return (
+                f"The move deletes this zone from '{server.name}', and its records could "
+                f"not be read from there to check what would be lost: {str(exc)[:200]}"
+            )
+        rel = targets_are_relative(server)
+        known = {_key(r, zone.name, relative_targets=rel) for r in rows}
+        known |= _not_importable(server, rows, zone.name)
+        unread = sorted({f"{n} {t}" for n, t in getattr(on_wire, "unread", [])})
+        missing = sorted(
+            {
+                f"{r.name} {r.record_type}"
+                for r in on_wire
+                if _key(r, zone.name, relative_targets=rel) not in known
+            }
+        )
+        parts = []
+        if missing:
+            parts.append(
+                f"{_named(missing)} (not in SpatiumDDI yet: run Sync with Servers first)"
+            )
+        if unread:
+            parts.append(
+                f"{_named(unread)} (types SpatiumDDI cannot read: recreate them elsewhere "
+                "and delete them on the server first)"
+            )
+        if parts:
+            return (
+                f"The move deletes this zone from '{server.name}', which would destroy "
+                f"records held only there: {'; '.join(parts)}."
+            )
+    return None
+
+
 async def _agentless_servers(db: AsyncSession, group_id: uuid.UUID) -> list[DNSServer]:
     from app.drivers.dns import is_agentless  # noqa: PLC0415
 
@@ -945,6 +1015,11 @@ async def assemble_move_plan(
             notes = [n for n in notes if not n.startswith(f"Source copy on '{name}' is deleted")]
     plan.warnings.extend(notes)
     plan.warnings.extend(n for n in others.notes if n not in plan.warnings)
+
+    # ── Records on a Windows source that the move would destroy (#6171) ──
+    lost = await _unread_source_refusal(db, zone, shared.keep_ids | others.keep_ids)
+    if lost:
+        plan.record_type_refusal = " ".join(p for p in (plan.record_type_refusal, lost) if p)
     return plan
 
 
