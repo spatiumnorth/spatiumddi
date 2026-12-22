@@ -452,6 +452,8 @@ function RehearsalTab({ target }: { target: DDIMirrorTarget }) {
   const [kind, setKind] = useState("");
   const [action, setAction] = useState("");
   const [offset, setOffset] = useState(0);
+  // Sync Now takes a superadmin, so only one is told to run it (#5929).
+  const { isSuperadmin } = usePermissions();
   const { data, isLoading, error } = useQuery({
     queryKey: ["ddi-mirror-rehearsal", target.id, kind, action, offset],
     queryFn: () =>
@@ -474,7 +476,9 @@ function RehearsalTab({ target }: { target: DDIMirrorTarget }) {
   if (data.totals.total === 0)
     return (
       <p className="text-xs text-muted-foreground">
-        Nothing is mirrored yet. Run a sync first.
+        {isSuperadmin
+          ? "Nothing is mirrored yet. Run a sync first."
+          : "Nothing is mirrored yet. A superadmin can run a sync."}
       </p>
     );
 

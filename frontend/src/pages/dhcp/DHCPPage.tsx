@@ -293,12 +293,15 @@ function GroupSidebar({
                     e.stopPropagation();
                     toggle(g.id);
                   }}
+                  aria-expanded={isExpanded}
+                  aria-label={`${isExpanded ? "Collapse" : "Expand"} ${g.name}`}
                   title={isExpanded ? "Collapse" : "Expand"}
                 >
                   {isExpanded ? "−" : "+"}
                 </button>
                 <button
                   className="flex flex-1 items-center gap-2 py-1.5 pl-2 pr-1 min-w-0"
+                  aria-current={selected ? "page" : undefined}
                   onClick={() => {
                     onSelect({ type: "group", group: g });
                     if (!isExpanded) toggle(g.id);
@@ -337,6 +340,7 @@ function GroupSidebar({
                     return (
                       <button
                         key={s.id}
+                        aria-current={active ? "page" : undefined}
                         onClick={() =>
                           onSelect({ type: "server", group: g, server: s })
                         }
@@ -372,6 +376,7 @@ function GroupSidebar({
                 return (
                   <button
                     key={s.id}
+                    aria-current={active ? "page" : undefined}
                     onClick={() =>
                       onSelect({ type: "server", group: null, server: s })
                     }
@@ -3156,7 +3161,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
   );
 }
 
-function ServerDetailView({
+export function ServerDetailView({
   server,
   group,
   onEdit,
@@ -3553,7 +3558,13 @@ function ServerDetailView({
         {tab === "options" && (
           <div className="rounded-lg border p-6 text-sm text-muted-foreground">
             Server-level default options (global pool, renew times, reservation
-            defaults) are managed via the driver. Push changes with Force Sync.
+            defaults) are managed via the driver.
+            {/* A read-only server has no Force Sync, and it takes a
+                superadmin (#5928). */}
+            {!server.is_read_only &&
+              (superadminGate.disabled
+                ? " A superadmin pushes changes with Force Sync."
+                : " Push changes with Force Sync.")}
           </div>
         )}
       </div>
