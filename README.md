@@ -103,6 +103,7 @@ One line per feature; the linked page has the detail. A modern alternative to In
 ### DNS — [docs/features/DNS.md](docs/features/DNS.md) · [driver internals](docs/drivers/DNS_DRIVERS.md)
 
 - **Bundled engines**: BIND9, PowerDNS or Technitium, chosen per server group; zones and records are authored the same way on each.
+- **Authoritative and recursive**: a BIND9 or Technitium group can also be your caching resolver, with forwarders and an access list for who may use it. PowerDNS groups are authoritative only ([which engine does what](docs/features/DNS.md#0-driver-choice--bind9-powerdns-technitium-or-windows-dns)).
 - **Records without restarts**: changes go out as RFC 2136 updates or driver API calls, with TSIG keys and per-zone dynamic-update ACLs.
 - **Split-horizon views**, **RPZ blocklists** with a curated catalog, **catalog zones**, secondary and stub zones, zone templates, a delegation wizard.
 - **DNSSEC**: sign and unsign from the zone page, a reusable policy library, DS export, manual and automatic rollover.
