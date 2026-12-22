@@ -3,6 +3,7 @@ audit row, with repeats folded into one."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 
@@ -165,3 +166,78 @@ def test_rows_per_window_are_capped_across_callers(monkeypatch: pytest.MonkeyPat
     ]
     assert claimed.count(0) == 5
     assert len(denial_audit._refusals.seen) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_hangs_does_not_hold_the_answer(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database that does not answer, or a held audit-chain lock: the agent
+    still gets its answer, and one write at a time waits for the database."""
+    running: list[int] = [0, 0]  # now, most at once
+    release = asyncio.Event()
+
+    async def _hang(*_args: object) -> None:
+        running[0] += 1
+        running[1] = max(running)
+        await release.wait()
+        running[0] -= 1
+
+    monkeypatch.setattr(denial_audit, "_write", _hang)
+    monkeypatch.setattr(denial_audit, "AGENT_REFUSAL_WRITE_WAIT_S", 0.05, raising=False)
+
+    async with asyncio.timeout(5):
+        missing = await client.get("/api/v1/dns/agents/config")
+        bad = await client.get(
+            "/api/v1/dns/agents/config", headers={"Authorization": f"Bearer {_SECRET}"}
+        )
+
+    assert (missing.status_code, bad.status_code) == (401, 401)
+    assert running[1] == 1
+    release.set()
+    await asyncio.gather(*getattr(denial_audit, "_pending_writes", ()))
+
+
+def test_refusals_over_the_cap_are_counted_for_a_known_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [10_000.0]
+    monkeypatch.setattr(denial_audit, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(denial_audit, "AGENT_REFUSAL_MAX_ROWS", 1)
+    known = ("dns", "192.0.2.1", "invalid_token", None)
+    other = ("dns", "192.0.2.2", "invalid_token", None)
+    assert denial_audit._claim_refusal_row(known) == 0
+
+    clock[0] += denial_audit.AGENT_REFUSAL_WINDOW_S + 1
+    assert denial_audit._claim_refusal_row(other) == 0
+    assert denial_audit._claim_refusal_row(known) is None
+    assert denial_audit._claim_refusal_row(known) is None
+
+    clock[0] += denial_audit.AGENT_REFUSAL_WINDOW_S
+    assert denial_audit._claim_refusal_row(known) == 2
+
+
+@pytest.mark.asyncio
+async def test_refused_self_bootstrap_token_is_recorded(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.api.v1.appliance import supervisor  # noqa: PLC0415
+
+    monkeypatch.setattr(supervisor, "_CONSUME_FAILURE_DELAY_S", 0)
+    monkeypatch.setattr(supervisor, "_self_bootstrap_token_matches", lambda _token: False)
+
+    response = await client.post(
+        "/api/v1/appliance/self-register-bootstrap",
+        json={
+            "appliance_variant": "full-stack",
+            "bootstrap_token": _SECRET,
+            "hostname": "node1",
+            "public_key_der_b64": "AAAA",
+        },
+    )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "Self-bootstrap unavailable on this host"
+    rows = await _rows(db_session)
+    assert [r.new_value["reason"] for r in rows] == ["bad_bootstrap_token"]
+    assert _SECRET not in _dump(rows[0])

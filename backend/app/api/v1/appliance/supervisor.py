@@ -938,9 +938,11 @@ async def self_register_bootstrap(
             token_presented=bool(body.bootstrap_token),
             source_ip=_client_ip(request),
         )
-        raise HTTPException(
+        raise AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
-            detail="Self-bootstrap unavailable on this host",
+            "Self-bootstrap unavailable on this host",
+            agent="supervisor",
+            reason="bad_bootstrap_token",
         )
 
     # Host role-config gate — read /etc/spatiumddi-host/role-config

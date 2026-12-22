@@ -27,12 +27,18 @@ an agent with a stale token retries for ever, so repeats are folded: one row
 per caller address, agent kind, reason and (when the credential proved it)
 server in each :data:`AGENT_REFUSAL_WINDOW_S`, and at most
 :data:`AGENT_REFUSAL_MAX_ROWS` rows per window in one api process. The next
-row for the same caller says how many were not recorded. The presented key or
-token is never stored.
+row for the same caller says how many were folded. The presented key or token
+is never stored.
+
+The answer does not wait on the database: a row is written one at a time per
+process, and a request waits at most :data:`AGENT_REFUSAL_WRITE_WAIT_S` for
+it. A database that does not answer, or a transaction holding the audit-chain
+lock, therefore neither delays the agent nor takes the pool's connections.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -126,6 +132,7 @@ async def _write(request: Request, row: AuditLog, failed_event: str) -> None:
 
 AGENT_REFUSAL_WINDOW_S = 900
 AGENT_REFUSAL_MAX_ROWS = 100
+AGENT_REFUSAL_WRITE_WAIT_S = 1.0
 
 _RESOURCE_TYPES = {
     "dns": "dns_server",
@@ -174,9 +181,13 @@ class _Refusals:
     seen: dict[tuple[str, str, str, str | None], list[float]] = field(default_factory=dict)
     window_start: float = 0.0
     rows: int = 0
+    #: One write at a time, so refusals hold one pooled connection at most.
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _refusals = _Refusals()
+#: Writes a request stopped waiting for, held so they are not collected.
+_pending_writes: set[asyncio.Task[None]] = set()
 
 
 def reset_agent_refusals() -> None:
@@ -200,6 +211,8 @@ def _claim_refusal_row(key: tuple[str, str, str, str | None]) -> int | None:
             k: v for k, v in _refusals.seen.items() if now - v[0] < 2 * AGENT_REFUSAL_WINDOW_S
         }
     if _refusals.rows >= AGENT_REFUSAL_MAX_ROWS:
+        if entry is not None:
+            entry[1] += 1
         return None
     _refusals.rows += 1
     if _refusals.rows == AGENT_REFUSAL_MAX_ROWS:
@@ -207,6 +220,11 @@ def _claim_refusal_row(key: tuple[str, str, str, str | None]) -> int | None:
     folded = int(entry[1]) if entry is not None else 0
     _refusals.seen[key] = [now, 0]
     return folded
+
+
+async def _write_in_turn(lock: asyncio.Lock, request: Request, row: AuditLog) -> None:
+    async with lock:
+        await _write(request, row, "agent_auth_audit_write_failed")
 
 
 async def audit_agent_refusal(request: Request, exc: AgentAuthRefused) -> None:
@@ -238,7 +256,11 @@ async def audit_agent_refusal(request: Request, exc: AgentAuthRefused) -> None:
         new_value=new_value,
         result="denied",
     )
-    await _write(request, row, "agent_auth_audit_write_failed")
+    task = asyncio.create_task(_write_in_turn(_refusals.write_lock, request, row))
+    _pending_writes.add(task)
+    task.add_done_callback(_pending_writes.discard)
+    # ``wait`` leaves the task running when the time is up.
+    await asyncio.wait({task}, timeout=AGENT_REFUSAL_WRITE_WAIT_S)
 
 
 def _action(request: Request) -> str:
