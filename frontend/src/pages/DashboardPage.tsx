@@ -82,6 +82,7 @@ import {
   type IPSpace,
   type Subnet,
   type DNSServer,
+  formatApiError,
   type DHCPServer,
   type DHCPServerGroup,
   type DNSServerGroup,
@@ -3479,7 +3480,7 @@ export function DhcpPoolPressure({ dhcpOn }: { dhcpOn: boolean }) {
     return (
       <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-400">
         Could not load pool occupancy — allocation pressure is unknown, not
-        clear.
+        clear: {formatApiError(error, "the request failed")}
       </div>
     );
   }

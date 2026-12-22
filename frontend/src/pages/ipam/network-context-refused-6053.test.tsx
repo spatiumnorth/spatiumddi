@@ -10,6 +10,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const context = vi.fn();
+const me = vi.fn(() => Promise.resolve({ is_tenant_user: false }));
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
@@ -17,6 +18,7 @@ vi.mock("@/lib/api", async () => {
     ...actual,
     authApi: {
       ...actual.authApi,
+      me: () => me(),
       myPermissions: () =>
         Promise.resolve({ is_superadmin: false, grants: [] }),
     },
@@ -65,6 +67,18 @@ describe("address network context errors (#6053)", () => {
       "You don't have permission to see network context",
     );
     expect(box.textContent).toContain("needs read permission on IP addresses");
+  });
+
+  it("does not name a permission when the tenancy refused it", async () => {
+    me.mockImplementation(() => Promise.resolve({ is_tenant_user: true }));
+    fail(403, "This endpoint is not available to tenant users");
+    show();
+    await screen.findByText(/not available to tenant users/);
+    await vi.waitFor(() =>
+      expect(screen.getByRole("alert").textContent).not.toContain(
+        "read permission",
+      ),
+    );
   });
 
   it("gives the server's reason for any other failure", async () => {

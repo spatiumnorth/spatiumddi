@@ -6,6 +6,7 @@ import { ListReadError } from "@/components/ui/list-read-error";
 import { networkApi } from "@/lib/api";
 import { isRefused } from "@/lib/refusal";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
 import { cn } from "@/lib/utils";
 import { FdbTypePill, humanTime } from "@/pages/network/_shared";
 
@@ -39,6 +40,8 @@ export function IPNetworkTab({ addressId }: { addressId: string }) {
     isError,
     error,
   } = useNetworkContext(addressId);
+  // Its 403 is the tenancy's, which no permission lifts.
+  const tenantRefusal = useTenantRefusal();
   // Devices are added on /network behind write on network devices (#4588).
   const canAddDevice = usePermissions().can("write", "manage_network_devices");
 
@@ -55,7 +58,7 @@ export function IPNetworkTab({ addressId }: { addressId: string }) {
     return (
       <p role="alert" className="text-xs">
         <ListReadError error={error} what="network context" />
-        {isRefused(error) && (
+        {isRefused(error) && !tenantRefusal && (
           <span className="text-muted-foreground">
             {" "}
             Seeing it needs read permission on IP addresses.

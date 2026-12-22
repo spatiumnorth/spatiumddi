@@ -136,8 +136,11 @@ that echoes the whole row back is safe.
 **A server that applies no blocklists** (PowerDNS, Windows DNS, cloud DNS,
 `technitium_api`) may be moved or added into a group that has lists, and then
 answers for the listed names there
-([#6052](https://github.com/spatiumnorth/spatiumddi/issues/6052)). It is not
-refused, since a mixed group is allowed, but it is said:
+([#6052](https://github.com/spatiumnorth/spatiumddi/issues/6052)). Such a group
+is one with no server, or whose servers already run that driver: a move or a
+create that would mix drivers is refused, and an agent registering itself (an
+appliance role, a new container) is the way a group still ends up mixed. The
+blocklists alone never refuse the server, but they are said:
 
 * the Edit / Add Server dialog, and the Fleet role form when the save moves an
   appliance's DNS server, warn before saving. They ask
