@@ -4,14 +4,16 @@
 The appliance forwards packets for the cluster's internal networks (the pod
 and Service CIDRs) only between its own nodes and pods. A packet addressed to
 one of them is dropped unless it comes from this node, from its pods, or from
-another node of the same cluster.
+another node of the same cluster, or answers a connection one of those opened.
 
-The rule runs in a ``prerouting`` hook at priority ``raw``, ahead of
-kube-proxy's DNAT, so it judges the destination the sender wrote: a Service
-address whose backend is a pod and one whose backend is a host process (which
-lands in ``input``, not ``forward``) are treated alike. Addresses of the node
-itself, its published ports and MetalLB addresses are not in those CIDRs and
-are never matched.
+The rule runs in a ``prerouting`` hook at priority ``mangle``: after connection
+tracking, so that a reply is known as one, and ahead of kube-proxy's DNAT, so
+it judges the destination the sender wrote. A Service address whose backend is
+a pod and one whose backend is a host process (which lands in ``input``, not
+``forward``) are treated alike. Replies matter because not every packet a pod
+sends is masqueraded (k3s leaves IPv6 alone by default): the answer then
+arrives addressed to the pod. Addresses of the node itself, its published ports
+and MetalLB addresses are not in those CIDRs and are never matched.
 
 It lives in its own table, ``inet spatium_cluster_scope``. /etc/nftables.conf
 replaces only ``inet filter``, so a reload of the appliance firewall leaves
@@ -26,6 +28,10 @@ Everything it needs is read from the node, at every run:
 * the other nodes: the routes flannel (host-gw) installs, ``<peer's pod
   subnet> via <peer's address>``. A node with no such route cannot answer that
   peer's pods either, so trusting exactly these adds no window of its own.
+
+To turn it off on one node, for troubleshooting, create the file ``disabled``
+next to the state file (/var/lib/spatium-cluster-scope/disabled); the watcher
+removes the table within seconds, and loads it again once the file is gone.
 
 Usage: ``spatium-cluster-scope apply`` (once), ``watch`` (apply, then follow
 route changes), ``print`` (the ruleset, without applying it).
@@ -67,8 +73,11 @@ LOCAL_IFACES = ("lo", "cni0", "flannel*")
 FOREIGN_PROTOCOLS = {"static", "dhcp", "ra", "redirect", "kernel"}
 
 RESYNC_SECONDS = 10
-# How often the ServiceCIDRs are asked for again without a route change.
+# How often the ServiceCIDRs are asked for again without a route change, and
+# the least time between two asks when routes keep changing (every new pod adds
+# one, and each ask starts a k3s kubectl).
 SERVICE_REFRESH_SECONDS = 60
+SERVICE_ASK_SECONDS = 10
 
 
 def _networks(values: list[str]) -> list[str]:
@@ -294,10 +303,12 @@ def render(cidrs: list[str], subnets: list[str], gateways: list[str], macs: list
         _set("peers6", "ipv6_addr", _v(trusted, 6), True),
         _set("peer_macs", "ether_addr", macs, False),
         "  chain prerouting {\n",
-        "    type filter hook prerouting priority raw; policy accept;\n",
+        "    type filter hook prerouting priority mangle; policy accept;\n",
     ]
     out += [f'    iifname "{name}" accept\n' for name in LOCAL_IFACES]
     out += [
+        # Answers to what a node or pod opened itself.
+        "    ct direction reply accept\n",
         "    ip saddr @peers4 accept\n",
         "    ip6 saddr @peers6 accept\n",
         "    ether saddr @peer_macs accept\n",
@@ -355,6 +366,18 @@ def apply(text: str) -> bool:
     return True
 
 
+def disabled() -> bool:
+    return (STATE_FILE.parent / "disabled").exists()
+
+
+def remove() -> bool:
+    """Take the table out, when turned off on this node."""
+    if not _loaded():
+        return True
+    logging.warning("turned off by %s: removing the table", STATE_FILE.parent / "disabled")
+    return apply(f"add table inet {TABLE}\ndelete table inet {TABLE}\n")
+
+
 def watch() -> int:
     """Apply, then re-apply on every route change (a node joining or leaving)
     and whenever the table has gone (``nft flush ruleset``)."""
@@ -362,17 +385,22 @@ def watch() -> int:
     assert monitor.stdout is not None
     fd = monitor.stdout.fileno()
     last = ""
-    asked_at = 0.0
+    asked_at = float("-inf")
     changed = True
     while True:
-        ask = changed or time.monotonic() - asked_at >= SERVICE_REFRESH_SECONDS
+        wait = SERVICE_ASK_SECONDS if changed else SERVICE_REFRESH_SECONDS
+        ask = time.monotonic() - asked_at >= wait
         if ask:
             asked_at = time.monotonic()
         try:
-            text = ruleset(ask)
-            if (text != last or not _loaded()) and apply(text):
-                last = text
-                logging.info("applied")
+            if disabled():
+                remove()
+                last = ""
+            else:
+                text = ruleset(ask)
+                if (text != last or not _loaded()) and apply(text):
+                    last = text
+                    logging.info("applied")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             logging.warning("keeping what is loaded: %s", exc)
         changed = bool(select.select([fd], [], [], RESYNC_SECONDS)[0])
@@ -398,6 +426,8 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(ruleset())
         return 0
     if command == "apply":
+        if disabled():
+            return 0 if remove() else 1
         # At boot this runs before k3s: there is no cluster to ask.
         return 0 if apply(ruleset(ask_cluster=False)) else 1
     logging.error("usage: spatium-cluster-scope apply|watch|print")

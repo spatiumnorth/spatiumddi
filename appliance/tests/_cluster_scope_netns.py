@@ -274,14 +274,22 @@ def iptables_rules(node: str) -> None:
                 )
         # kube-proxy's masquerade of Service traffic from outside the pods,
         # its hairpin rule, and flannel's for traffic leaving the pod network.
+        # k3s masquerades that last one for IPv4 only (no flannel-ipv6-masq):
+        # an IPv6 pod reaches the LAN from its own address, and the replies
+        # arrive on the LAN interface addressed to the pod.
         service_net = SVC[1] if v6 else SVC[0]
         post = [
             ["!", "-s", pod, "-m", "conntrack", "--ctorigdst", service_net, "-j", "MASQUERADE"],
+            # NodePort and the other published DNATs, towards a pod elsewhere.
+            ["!", "-s", pod, "-m", "conntrack", "--ctstate", "DNAT", "-j", "MASQUERADE"],
             ["-s", pod, "-d", pod, "-m", "conntrack", "--ctstate", "DNAT", "-j", "MASQUERADE"],
             ["-s", pod, "-d", pod, "-j", "RETURN"],
-            ["-s", pod, "-j", "MASQUERADE"],
-            ["!", "-s", pod, "-d", pod, "!", "-o", "cni0", "-j", "MASQUERADE"],
         ]
+        if not v6:
+            post += [
+                ["-s", pod, "-j", "MASQUERADE"],
+                ["!", "-s", pod, "-d", pod, "!", "-o", "cni0", "-j", "MASQUERADE"],
+            ]
         for rule in post:
             sh(cmd, "-t", "nat", "-A", "POSTROUTING", *rule, ns=node)
 
@@ -465,6 +473,13 @@ def main(work: Path) -> None:
         sh("ip", "route", "del", pod_net("c"), ns="a")
         host = ("c", "tcp", pod_ip("a", 5), 8080)
         results["removed node: dropped within 8s"] = wait_for(host, False, 8) is not None
+
+        off = Path(envs["a"]["SPATIUM_CLUSTER_SCOPE_STATE"]).parent / "disabled"
+        lan_check = ("lan", "tcp", "10.63.0.1", 443)
+        off.touch()
+        results["turned off: reachable within 15s"] = wait_for(lan_check, True, 15) is not None
+        off.unlink()
+        results["turned on again: dropped within 15s"] = wait_for(lan_check, False, 15) is not None
 
         sh("nft", "delete", "table", "inet", "spatium_cluster_scope", ns="a")
         results["table removed: restored within 15s"] = (

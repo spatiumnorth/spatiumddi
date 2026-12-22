@@ -136,12 +136,60 @@ def test_unreadable_routes_keep_the_table_or_load_it_without_peers(
     assert "counter drop" in scope.ruleset()
 
 
+def test_the_rules_and_their_order(scope) -> None:
+    """The namespace test below needs user namespaces, which GitHub's runners
+    refuse, so the whole chain is pinned here."""
+    text = scope.render(
+        ["10.62.0.0/16", "fd00:62::/56"],
+        ["10.62.1.0/24", "fd00:62:0:1::/64"],
+        ["192.168.50.11", "fd00:50::11"],
+        ["52:54:00:00:00:0b"],
+    )
+    chain = text[text.index("  chain prerouting {") :]
+    assert [line.strip() for line in chain.splitlines()] == [
+        "chain prerouting {",
+        "type filter hook prerouting priority mangle; policy accept;",
+        'iifname "lo" accept',
+        'iifname "cni0" accept',
+        'iifname "flannel*" accept',
+        "ct direction reply accept",
+        "ip saddr @peers4 accept",
+        "ip6 saddr @peers6 accept",
+        "ether saddr @peer_macs accept",
+        "ip daddr @cluster4 fib daddr type != { local, broadcast, multicast } counter drop",
+        "ip6 daddr @cluster6 fib daddr type != { local, multicast } counter drop",
+        "}",
+        "}",
+    ]
+    for name, element in (
+        ("cluster4", "10.62.0.0/16"),
+        ("cluster6", "fd00:62::/56"),
+        ("peers4", "10.62.1.0/24, 192.168.50.11"),
+        ("peers6", "fd00:62:0:1::/64, fd00:50::11"),
+        ("peer_macs", "52:54:00:00:00:0b"),
+    ):
+        body = text[text.index(f"  set {name} {{") :]
+        assert f"elements = {{ {element} }}" in body[: body.index("\n  }\n")]
+
+
+def test_the_disabled_file_takes_the_table_out(scope, monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded: list[str] = []
+    monkeypatch.setattr(scope, "apply", lambda text: loaded.append(text) or True)
+    monkeypatch.setattr(scope, "_loaded", lambda: True)
+    scope.STATE_FILE.parent.mkdir()
+    (scope.STATE_FILE.parent / "disabled").touch()
+    assert scope.main(["apply"]) == 0
+    assert loaded == [
+        "add table inet spatium_cluster_scope\ndelete table inet spatium_cluster_scope\n"
+    ]
+
+
 def test_the_ruleset_replaces_only_its_own_table_before_dnat(scope) -> None:
     text = scope.render(["10.62.0.0/16", "10.63.0.0/16"], [], [], [])
     assert "flush ruleset" not in text
     assert "inet filter" not in text
     assert "delete table inet spatium_cluster_scope\n" in text
-    assert "hook prerouting priority raw" in text
+    assert "hook prerouting priority mangle" in text
     assert "elements = { 10.62.0.0/16, 10.63.0.0/16 }" in text
     assert "fib daddr type != { local, broadcast, multicast } counter drop" in text
 
@@ -247,4 +295,6 @@ def test_peers_follow_cluster_membership(packets) -> None:
     assert not packets["joining node before its route: pod to pod"]
     assert packets["joined node: pod to pod within 8s"]
     assert packets["removed node: dropped within 8s"]
+    assert packets["turned off: reachable within 15s"]
+    assert packets["turned on again: dropped within 15s"]
     assert packets["table removed: restored within 15s"]
