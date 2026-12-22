@@ -49,6 +49,11 @@ zone or DHCP scope.
   reach a hold (their CIDRs are inside or exactly the union of existing
   subnets, which a hold cannot overlap); the check covers a hold that predates
   the guard.
+- **Block moves.** Moving a block to another space moves the active holds inside
+  its CIDR with it, and the move preview counts them. The move is refused if a
+  moved subnet or hold would overlap an active hold, or a moved hold a subnet,
+  in the target space. A hold wider than the moved block stays behind, with a
+  warning in the preview.
 - **Expiry.** An expired hold keeps holding and is flagged `expired`. Nothing
   frees it automatically: release it, convert it, or extend `expires_at`.
 - **Convert.** `POST /api/v1/ipam/holds/{id}/convert` ends the hold and runs
