@@ -5,7 +5,7 @@ Adds ``dns_server_options.dnstap`` (NULL = never set), ``dns_zone.statistics_ena
 the ``dns_zone_metric_sample`` time series.
 
 Revision ID: c6e1a8f3b492
-Revises: d5b9c2e7a416
+Revises: a6d2e8f1b573
 Create Date: 2026-12-21 00:00:00
 """
 
@@ -16,7 +16,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "c6e1a8f3b492"
-down_revision = "d5b9c2e7a416"
+down_revision = "a6d2e8f1b573"
 branch_labels = None
 depends_on = None
 
