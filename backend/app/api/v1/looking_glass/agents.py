@@ -206,6 +206,29 @@ class BMPStatusRequest(BaseModel):
     routers: list[BMPRouterReport] = Field(default_factory=list, max_length=32)
 
 
+class BMPNeighbourOut(BaseModel):
+    router_id: str
+    peer_type: int
+    distinguisher: str
+    address: str
+    peer_id: str
+    created: bool
+
+
+class BMPStatusResponse(BaseModel):
+    # The collector sends this back unchanged as ``sweep_before``.
+    server_time: str
+    neighbours: list[BMPNeighbourOut]
+
+
+class BMPRoutesResponse(BaseModel):
+    upserted: int = 0
+    withdrawn: int = 0
+    swept: int = 0
+    active_count: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
 class BMPRouteEntry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -570,7 +593,7 @@ async def agent_routes(
 _INT32_MAX = 2147483647
 
 
-@router.post("/bmp/status")
+@router.post("/bmp/status", response_model=BMPStatusResponse)
 async def agent_bmp_status(
     body: BMPStatusRequest,
     db: DB,
@@ -595,7 +618,7 @@ async def agent_bmp_status(
     return {"server_time": server_time.isoformat(), "neighbours": neighbours}
 
 
-@router.post("/bmp/routes")
+@router.post("/bmp/routes", response_model=BMPRoutesResponse)
 async def agent_bmp_routes(
     body: BMPRoutesRequest,
     db: DB,
