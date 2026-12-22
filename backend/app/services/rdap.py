@@ -10,10 +10,9 @@ domain — it's a *registry*, not a query proxy. An earlier shape that
 relied on it failed silently for everything but a couple of well-known
 test domains.)
 
-Coverage of the major TLDs (com / net / org / io / dev / app / co.uk
-etc) is good enough that we ship RDAP-only in v1. A legacy WHOIS
-fallback for ccTLDs that don't run RDAP yet (a shrinking set) lands
-in a follow-up if operator demand surfaces.
+Many TLDs run no RDAP service (.edu, .io, .co, .us, .de among them); a
+domain under one is reported as not available (``n/a``), not as an
+outage. A port-43 WHOIS fallback for those is #6190.
 
 This module is intentionally side-effect free — :func:`lookup_domain`
 just returns a dict (or ``None`` on failure). The caller is responsible
@@ -114,6 +113,12 @@ async def _get_bootstrap() -> dict[str, str]:
                 if isinstance(tld, str) and tld.strip():
                     new_map[tld.strip().lower()] = chosen
 
+        # A 200 that is not the registry (no ``.com``) is a failed load, not
+        # proof that no TLD has RDAP (#6189).
+        if "com" not in new_map:
+            logger.info("rdap_bootstrap_incomplete", tlds=len(new_map))
+            return _bootstrap_cache or {}
+
         _bootstrap_cache = new_map
         _bootstrap_fetched_at = now
         return new_map
@@ -127,8 +132,9 @@ async def rdap_service_state(name: str) -> str:
     ``available``
         IANA's bootstrap registry names an RDAP server for the TLD.
     ``absent``
-        The bootstrap loaded and does **not** name one — a name under a
-        TLD nobody has delegated. There is nothing to query, ever.
+        The bootstrap loaded and does **not** name one — a TLD nobody has
+        delegated, or a delegated one whose registry runs no RDAP service
+        (``.edu``, ``.io``, #6189). There is nothing to query.
     ``unknown``
         The bootstrap could not be loaded at all. Deliberately distinct
         from ``absent``: an IANA outage must not be read as "no registry

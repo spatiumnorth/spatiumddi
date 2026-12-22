@@ -783,7 +783,11 @@ async def test_rdap_still_runs_for_a_public_name(
         called.append(name)
         return {"registrar": "Example Registrar", "nameservers": [], "raw": {}}
 
+    async def _available(name: str) -> str:
+        return "available"
+
     monkeypatch.setattr("app.services.domain_refresh.lookup_domain", _fake)
+    monkeypatch.setattr("app.services.domain_refresh.rdap_service_state", _available)
 
     d = Domain(name="example.io")
     db_session.add(d)
@@ -808,11 +812,11 @@ async def test_sweep_counts_a_skip_separately_from_an_unreachable_registry(
     async def _lookup_fails(name: str) -> None:
         return None
 
-    async def _absent(name: str) -> str:
-        return "absent"
+    async def _service(name: str) -> str:
+        return "absent" if name.endswith(".lan") else "available"
 
     monkeypatch.setattr("app.services.domain_refresh.lookup_domain", _lookup_fails)
-    monkeypatch.setattr("app.services.domain_refresh.rdap_service_state", _absent)
+    monkeypatch.setattr("app.services.domain_refresh.rdap_service_state", _service)
 
     skipped = Domain(name="corp.lan")
     broken = Domain(name="example.io")

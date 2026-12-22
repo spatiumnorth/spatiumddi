@@ -3873,7 +3873,7 @@ table verbatim and refuses to run if it is missing.
 > source function — two validators meant to agree is the bug class §8.1
 > catalogues.
 
-### 22.4 Domains (#85) with no registry
+### 22.4 Domains (#85) with no registry or no RDAP service
 
 A Domain with no registry behind it can never have RDAP data. Rather than
 querying anyway and reporting "no RDAP server" as an outage, the refresh
@@ -3899,9 +3899,24 @@ would freeze `expires_at` forever, leaving `domain_expiring` alerts
 sitting on data that never updates and no hint on the Domains page that a
 TLD-registry refresh is the cure. So the decision is handed to IANA's
 **live** RDAP bootstrap, which is authoritative and self-heals. An
-unreachable bootstrap is deliberately distinct from "no registry": it
-falls through to the lookup, because reading an IANA outage as "no
-registry exists" would mark every domain in the estate `n/a` in one tick.
+unreachable bootstrap is deliberately distinct from "no registry": the row
+goes to `unreachable`, because reading an IANA outage as "no registry
+exists" would mark every domain in the estate `n/a` in one tick.
+
+**Delegated TLDs without RDAP ([#6189](https://github.com/spatiumnorth/spatiumddi/issues/6189)).**
+Many registries run no RDAP service (`.edu`, `.io`, `.co`, `.us`, `.de`,
+`.eu`, among others). When the bootstrap loaded and names no server for a
+`public` name's TLD, the row is `n/a` as well, not `unreachable`, and is
+picked up by itself if the TLD later gains RDAP. A row that had data from
+before (its TLD left the bootstrap) keeps its registrar, expiry and name
+servers, the page says they are no longer updated, and `domain_expiring`
+still evaluates the last known expiry date. Expiry for these TLDs needs
+port-43 WHOIS, which is not built
+([#6190](https://github.com/spatiumnorth/spatiumddi/issues/6190)).
+
+`whois_na_reason` on every domain read says which case an `n/a` row is:
+`reserved`, `reverse`, `undelegated` or `no_rdap_service`. It is null in
+every other state.
 
 The privacy improvement survives that: an internal-only name like
 `corp.lan` still reaches no registry. The bootstrap is a cached GET of one
@@ -3917,7 +3932,7 @@ domain name.
 | Zone detail | Pill beside the name, reason in the tooltip |
 | Create / edit zone | Live hint under the name field, classified server-side (`GET /dns/tld-registry/classify`) so there is exactly one implementation of the rules |
 | Importer previews (#128 / #744) | Scope column per zone row — a bulk import is where an estate full of `.lan` zones first becomes visible, and the last point before it is committed |
-| Domains (#85) | Same pill; non-public rows sit at `whois_state = n/a` |
+| Domains (#85) | Same pill; non-public rows, and public ones whose TLD has no RDAP service, sit at `whois_state = n/a` with `whois_na_reason` |
 | Copilot | `list_dns_zones` reports `name_scope` and accepts it as a filter |
 
 No new MCP tool (non-negotiable #13 — one field on an existing read), and

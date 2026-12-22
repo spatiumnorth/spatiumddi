@@ -12872,10 +12872,17 @@ export const reportsApi = {
 
 // ── Domain registration (RDAP / WHOIS tracking) ─────────────────────────────
 
+/** #6189 — why a domain's state is "n/a". */
+export type DomainWhoisNaReason =
+  | "reserved"
+  | "reverse"
+  | "undelegated"
+  | "no_rdap_service";
+
 export type DomainWhoisState =
-  // "n/a" (#986) — the name is not under a delegated TLD, so there is no
-  // registry to query and the refresh skips it rather than reporting the
-  // registry as unreachable.
+  // "n/a" (#986, #6189) — there is no server to ask (no registry, or a
+  // registry without RDAP), so the refresh skips it rather than reporting
+  // the registry as unreachable.
   "n/a" | "ok" | "drift" | "expiring" | "expired" | "unreachable" | "unknown";
 
 export interface Domain {
@@ -12900,6 +12907,7 @@ export interface Domain {
   registrar_provider_id: string | null;
   /** #986 — TLD scope of the name; non-public means RDAP is skipped. */
   name_scope?: ZoneNameScope;
+  whois_na_reason?: DomainWhoisNaReason | null;
   created_at: string;
   modified_at: string;
 }
