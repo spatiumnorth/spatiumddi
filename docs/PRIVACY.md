@@ -112,6 +112,7 @@ listed in §3.3 for that reason.)
 
 | Connection | Feature | Default | What is sent |
 |---|---|---|---|
+| The DNS root servers, or your forwarders — **from your managed BIND9 servers** | Trust-anchor telemetry ([RFC 8145](https://www.rfc-editor.org/rfc/rfc8145)) | **off** — a per-server-group option (DNS → server group → Options → *DNSSEC Validation*, or `trust_anchor_telemetry` on the group options API). Every group renders `trust-anchor-telemetry no;` unless you turn it on | About once a day, a query for `_ta-<key tags>` toward the root, naming which DNSSEC root keys this resolver trusts. No data about your zones, clients or install beyond the key tags and the address the query leaves from. See §3.5. |
 | RBL / DNSBL zones | Scheduled DNSBL monitoring | off — `dnsbl_monitoring_enabled=false`, **and** every catalogue list ships disabled, so both a master switch and a per-list opt-in are required | A DNS query encoding each monitored IP, to the list operator's resolver. |
 | `standards-oui.ieee.org` | MAC vendor database refresh | `oui_lookup_enabled=false` | Nothing — a CSV download. |
 | `api.fingerbank.org` | DHCP device profiling | off; requires **your** Fingerbank API key | **Sends observed fingerprints**: DHCP option 55, option 60, and the client MAC address. The most identifying outbound call in the product — read `docs/features/DHCP.md` before enabling it. |
@@ -171,6 +172,23 @@ into every PowerDNS server instead, sending ALIAS targets to Cloudflare
 and Google; an upgrade replaces it. A PowerDNS group that already serves
 ALIAS records and has no forwarders stops expanding them (A and AAAA
 queries for those names get no answer) until you set forwarders.
+
+BIND9's **trust-anchor telemetry** is turned off too. BIND's default is
+on: a validating resolver sends a `_ta-<key tags>` query toward the root
+about once a day, so the root operators can measure how ready resolvers
+are for a root key rollover (RFC 8145, section 5). SpatiumDDI renders
+`trust-anchor-telemetry no;` for every BIND9 server group, existing ones
+included after an upgrade, unless you turn the option on for that group
+(helping that measurement is the reason to). Turn it off again in the
+same place. The DNS agent writes the statement, so a BIND9 server keeps
+BIND's default until its agent image is upgraded too.
+
+BIND's other related default, `root-key-sentinel` (RFC 8509), is left at
+BIND's `yes`: it only changes how named answers a client that asks
+`root-key-sentinel-is-ta-<tag>` / `-not-ta-<tag>` names, and sends
+nothing on its own. PowerDNS Authoritative does not validate, and
+Technitium sends no RFC 8145 queries, so neither has an equivalent
+setting.
 
 PowerDNS's own **security-status polling** (a TXT query for
 `auth-<version>.security-status.secpoll.powerdns.com`, which names the

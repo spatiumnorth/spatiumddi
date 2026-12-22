@@ -1748,6 +1748,40 @@ async def new_reservation_refusal(
     return None
 
 
+async def _trashed_sibling_holding(
+    db: AsyncSession,
+    scope: DHCPScope,
+    linked: DHCPStaticAssignment,
+    mac: str | None,
+    duid: str | None,
+) -> DHCPStaticAssignment | None:
+    """Another reservation in the Trash, restored together with ``linked``, that
+    holds this MAC or DUID (#6029).
+
+    The uniqueness indexes and :func:`_static_mac_clash` count live rows only.
+    """
+    identity = _identity_match(mac, duid)
+    if not identity:
+        return None
+    together: Any = DHCPStaticAssignment.scope_id == linked.scope_id
+    if linked.deletion_batch_id is not None:
+        together = or_(together, DHCPStaticAssignment.deletion_batch_id == linked.deletion_batch_id)
+    res = await db.execute(
+        select(DHCPStaticAssignment)
+        .join(DHCPScope, DHCPStaticAssignment.scope_id == DHCPScope.id)
+        .where(
+            DHCPStaticAssignment.deleted_at.is_not(None),
+            DHCPStaticAssignment.id != linked.id,
+            together,
+            DHCPScope.group_id == scope.group_id,
+            DHCPScope.address_family == scope.address_family,
+            or_(*identity),
+        )
+        .execution_options(include_deleted=True)
+    )
+    return res.scalars().first()
+
+
 async def _sync_trashed_static(
     db: AsyncSession,
     row: IPAddress,
@@ -1801,6 +1835,21 @@ async def _sync_trashed_static(
         # The scope's Restore refuses a MAC a live reservation of the group now
         # holds (#617); say so here, as the live path does, rather than there.
         clash = await _static_mac_clash(db, scope, mac, exclude_id=linked.id) if mac else None
+        # And the reservations in the Trash that come back with this one: a
+        # value doubled among them breaks their Restore (#6029).
+        sibling = await _trashed_sibling_holding(db, scope, linked, mac, duid)
+        if clash is None and sibling is not None:
+            shared = mac if mac and str(sibling.mac_address) == mac else None
+            return IPAMStaticSync(
+                static=linked,
+                scope=scope,
+                warning=(
+                    f"{_identity_name(shared, duid)} is already reserved for "
+                    f"{sibling.ip_address} in "
+                    f"{'this' if sibling.scope_id == linked.scope_id else 'another'} "
+                    "deleted scope"
+                ),
+            )
         if clash is not None:
             return IPAMStaticSync(
                 static=linked,
