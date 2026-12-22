@@ -1638,12 +1638,39 @@ async def _assert_scoped_zones(
             )
 
 
-def _refuse_tenant_discovery(db: AsyncSession) -> None:
-    """Scheduled discovery probes the customer's network, so a tenant user may
-    not turn it on: the rule Discover now follows (#6027). The caller passes
-    only a change from off to on."""
+def _refuse_tenant_probing(db: AsyncSession, detail: str = TENANT_REFUSED_DETAIL) -> None:
+    """Scheduled discovery and device profiling probe the customer's network,
+    so a tenant user may not turn them on, or up: the rule Discover now and
+    Profile follow (#6027)."""
     if session_scope(db) is not None:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=TENANT_REFUSED_DETAIL)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+_TENANT_PROBE_TUNING_DETAIL = (
+    "A tenant user cannot make discovery or profiling run more often or change the scan preset"
+)
+
+
+def _guard_tenant_probe_update(db: AsyncSession, subnet: Subnet, body: "SubnetUpdate") -> None:
+    """Re-sending a stored setting, turning a probe off and running it less
+    often are not turning it on or up. The settings of a probe that is off
+    send nothing, so they are not held."""
+    for flag in ("discovery_enabled", "auto_profile_on_dhcp_lease"):
+        if getattr(body, flag) and not getattr(subnet, flag):
+            _refuse_tenant_probing(db)
+    interval = body.discovery_interval_minutes
+    refresh = body.auto_profile_refresh_days
+    preset = body.auto_profile_preset
+    discovering = subnet.discovery_enabled and body.discovery_enabled is not False
+    profiling = subnet.auto_profile_on_dhcp_lease and body.auto_profile_on_dhcp_lease is not False
+    if (discovering and interval is not None and interval < subnet.discovery_interval_minutes) or (
+        profiling
+        and (
+            (refresh is not None and refresh < subnet.auto_profile_refresh_days)
+            or (preset is not None and preset != subnet.auto_profile_preset)
+        )
+    ):
+        _refuse_tenant_probing(db, _TENANT_PROBE_TUNING_DETAIL)
 
 
 async def _redact_foreign_collisions(
@@ -7224,8 +7251,8 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             detail="API token is bound to a specific subnet and cannot create new subnets",
         )
     _require_type_write(current_user, "subnet")
-    if body.discovery_enabled:
-        _refuse_tenant_discovery(db)
+    if body.discovery_enabled or body.auto_profile_on_dhcp_lease:
+        _refuse_tenant_probing(db)
     # GHSA-875w — a zone the new subnet is bound to must be one the token may
     # write (zones it inherits from its block are not named here).
     await _enforce_zone_token_scope(
@@ -8551,9 +8578,7 @@ async def update_subnet(
     # (block, customer, site, VLAN, DHCP / DNS servers) nor at a DNS zone it
     # does not already publish into: the grant names this subnet only.
     _require_type_write(current_user, "subnet", resource_id=subnet_id)
-    # Re-sending a stored "on" is not turning it on.
-    if body.discovery_enabled and not subnet.discovery_enabled:
-        _refuse_tenant_discovery(db)
+    _guard_tenant_probe_update(db, subnet, body)
     if _subnet_write_is_scoped(current_user):
         for field in _SUBNET_BINDING_FIELDS:
             if field not in body.model_fields_set or (

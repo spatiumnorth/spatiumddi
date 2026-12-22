@@ -1,11 +1,12 @@
-"""A tenant user may not turn a subnet's scheduled discovery on (#6027).
+"""A tenant user may not turn a subnet's scheduled probing on, or up (#6027).
 
-Discover now refuses them; the create and update of a subnet follow the same
-rule. A stored "on" may be sent back, or turned off.
+Discover now and Profile refuse them; the create and update of a subnet follow
+the same rule. A stored "on" may be sent back, or turned off.
 """
 
 from __future__ import annotations
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -123,13 +124,79 @@ async def test_a_template_and_a_bulk_edit_cannot_turn_it_on(client: AsyncClient,
     assert await _discovery(db_session, a.subnet.id) is False
 
 
+async def _set(db: AsyncSession, subnet_id: object, **values: object) -> None:
+    reset_scope(db)
+    subnet = await db.get(Subnet, subnet_id)
+    assert subnet is not None
+    for key, value in values.items():
+        setattr(subnet, key, value)
+    await db.commit()
+
+
+async def test_profiling_on_lease_cannot_be_turned_on(client: AsyncClient, db_session):
+    """Profile is refused them, so the scan a new lease starts is too."""
+    a = await _side(db_session)
+    path = f"/api/v1/ipam/subnets/{a.subnet.id}"
+    on = {"auto_profile_on_dhcp_lease": True}
+    r = await send(client, db_session, "PUT", path, a.headers, json=on)
+    assert r.status_code == 403 and r.json()["detail"] == REFUSED, r.text
+    body = _new(a, "10.50.6.0/24", **on)
+    r = await send(client, db_session, "POST", "/api/v1/ipam/subnets", a.headers, json=body)
+    assert r.status_code == 403, r.text
+    url = f"/api/v1/ipam/blocks/{a.block.id}/allocate-subnet"
+    body = {"prefix_len": 24, "name": "n", **on}
+    r = await send(client, db_session, "POST", url, a.headers, json=body)
+    assert r.status_code == 403, r.text
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"discovery_interval_minutes": 5},
+        {"auto_profile_refresh_days": 1},
+        {"auto_profile_preset": "aggressive"},
+    ],
+    ids=["interval", "refresh", "preset"],
+)
+async def test_a_probe_already_on_cannot_be_turned_up(client: AsyncClient, db_session, change):
+    a = await _side(db_session)
+    await _set(db_session, a.subnet.id, discovery_enabled=True, auto_profile_on_dhcp_lease=True)
+    path = f"/api/v1/ipam/subnets/{a.subnet.id}"
+    r = await send(client, db_session, "PUT", path, a.headers, json=change)
+    assert r.status_code == 403, r.text
+    assert "run more often" in r.json()["detail"]
+
+
+async def test_a_probe_may_be_sent_back_slowed_or_turned_off(client: AsyncClient, db_session):
+    a = await _side(db_session)
+    await _set(db_session, a.subnet.id, discovery_enabled=True, auto_profile_on_dhcp_lease=True)
+    path = f"/api/v1/ipam/subnets/{a.subnet.id}"
+    for body in (
+        {
+            "discovery_interval_minutes": 360,
+            "auto_profile_preset": "service_and_os",
+            "auto_profile_refresh_days": 30,
+        },
+        {"discovery_interval_minutes": 720, "auto_profile_refresh_days": 60},
+        {"discovery_enabled": False, "discovery_interval_minutes": 5},
+        # Off now: the interval sends nothing.
+        {"discovery_interval_minutes": 10},
+        {"auto_profile_on_dhcp_lease": False, "auto_profile_preset": "quick"},
+    ):
+        r = await send(client, db_session, "PUT", path, a.headers, json=body)
+        assert r.status_code == 200, (body, r.text)
+
+
 async def test_a_user_outside_every_tenant_turns_it_on(client: AsyncClient, db_session):
     a = await _side(db_session)
     admin = await make_user(db_session, superadmin=True)
     await db_session.commit()
     headers = bearer(admin)
     path = f"/api/v1/ipam/subnets/{a.subnet.id}"
-    r = await send(client, db_session, "PUT", path, headers, json={"discovery_enabled": True})
+    on = {"discovery_enabled": True, "auto_profile_on_dhcp_lease": True}
+    r = await send(client, db_session, "PUT", path, headers, json=on)
+    assert r.status_code == 200, r.text
+    r = await send(client, db_session, "PUT", path, headers, json={"discovery_interval_minutes": 5})
     assert r.status_code == 200, r.text
     body = _new(a, "10.50.5.0/24", discovery_enabled=True)
     r = await send(client, db_session, "POST", "/api/v1/ipam/subnets", headers, json=body)

@@ -58,6 +58,7 @@ vi.mock("@/hooks/useFeatureModules", () => ({
 const {
   CreateSpaceModal,
   CreateSubnetModal,
+  EditAddressModal,
   EditSubnetModal,
   SpaceVrfBadges,
   SubnetDetail,
@@ -200,8 +201,18 @@ describe("pickers, custom fields and tag suggestions (#6027)", () => {
       </>,
     );
     screen.getByText("Custom fields are not available to tenant users.");
-    screen.getByText("Tag suggestions are not available to tenant users.");
-    fireEvent.focus(screen.getByPlaceholderText(/Filter by tag/));
+    // TagRows says it in the page; the filter's copy is the input's
+    // description, shown while it has focus.
+    const input = screen.getByPlaceholderText(/Filter by tag/);
+    const described = document.getElementById(
+      input.getAttribute("aria-describedby")!,
+    )!;
+    expect(described.textContent).toBe(
+      "Tag suggestions are not available to tenant users.",
+    );
+    expect(described.hidden).toBe(true);
+    fireEvent.focus(input);
+    expect(described.hidden).toBe(false);
     expect(
       screen.getAllByText("Tag suggestions are not available to tenant users."),
     ).toHaveLength(2);
@@ -256,6 +267,36 @@ describe("the DNS, DHCP and DDNS settings tabs (#6027)", () => {
     await open(<CreateSpaceModal onClose={() => {}} />);
     await waitFor(() => expect(asked.has("dnsApi.listGroups")).toBe(true));
     expect(screen.queryByText(/tenant users/)).toBeNull();
+  });
+
+  it("keep the Inherit from parent box, which the server takes", async () => {
+    signedIn(true);
+    await open(<CreateSubnetModal spaceId="sp-1" onClose={() => {}} />);
+    for (const name of ["DNS", "DHCP"]) {
+      tab(name);
+      const box = screen.getByLabelText(
+        "Inherit from parent",
+      ) as HTMLInputElement;
+      expect(box.checked).toBe(true);
+      expect(box.disabled).toBe(false);
+      fireEvent.click(box);
+      expect(box.checked).toBe(false);
+    }
+    await settle();
+    expect(asked.has("dnsApi.listGroups")).toBe(false);
+  });
+
+  it("warn that ticking it clears a group a tenant cannot set again", async () => {
+    signedIn(true);
+    answer("ipamApi", "getSubnet", {
+      ...subnet,
+      dhcp_inherit_settings: false,
+      dhcp_server_group_id: "g-1",
+    });
+    await open(<EditSubnetModal subnet={subnet} onClose={() => {}} />);
+    await screen.findByRole("tab", { name: "DHCP" });
+    tab("DHCP");
+    screen.getByText(/a tenant user cannot set it again/);
   });
 
   it("disable only the domain override on DDNS", async () => {
@@ -317,6 +358,84 @@ describe("scheduled discovery (#6027)", () => {
     await open(create());
     tab("Advanced");
     expect(discoveryBox().disabled).toBe(false);
+  });
+});
+
+describe("device profiling on a new lease (#6027)", () => {
+  function profilingBox(): HTMLInputElement {
+    const title = screen.getByText(/Device profiling \(auto-nmap/);
+    return title.parentElement!.parentElement!.querySelector(
+      'input[type="checkbox"]',
+    )!;
+  }
+  const edit = (over: Partial<Subnet>) => {
+    answer("ipamApi", "getSubnet", { ...subnet, ...over });
+    return <EditSubnetModal subnet={subnet} onClose={() => {}} />;
+  };
+
+  it("cannot be turned on by a tenant user", async () => {
+    signedIn(true);
+    await open(edit({}));
+    await screen.findByRole("tab", { name: "Advanced" });
+    tab("Advanced");
+    expect(profilingBox().disabled).toBe(true);
+  });
+
+  it("keeps preset and pace where it is already on", async () => {
+    signedIn(true);
+    await open(
+      edit({
+        auto_profile_on_dhcp_lease: true,
+        auto_profile_refresh_days: 30,
+        discovery_enabled: true,
+      }),
+    );
+    await screen.findByRole("tab", { name: "Advanced" });
+    tab("Advanced");
+    expect(profilingBox().disabled).toBe(false);
+    const preset = screen.getByDisplayValue(
+      /service_and_os/,
+    ) as HTMLSelectElement;
+    expect(preset.disabled).toBe(true);
+    expect((screen.getByDisplayValue("30") as HTMLInputElement).min).toBe("30");
+    expect((screen.getByDisplayValue("360") as HTMLInputElement).min).toBe(
+      "360",
+    );
+  });
+
+  it("is unchanged for a user outside every tenant", async () => {
+    signedIn(false);
+    await open(edit({}));
+    await screen.findByRole("tab", { name: "Advanced" });
+    tab("Advanced");
+    expect(profilingBox().disabled).toBe(false);
+  });
+});
+
+describe("the DNS fields of Edit Address (#6027)", () => {
+  const stored = { ...address, forward_zone_id: "z-1" } as IPAddress;
+  const edit = () => {
+    answer("ipamApi", "getAddress", stored);
+    return <EditAddressModal address={stored} onClose={() => {}} />;
+  };
+  const reads = ["ipamApi.getEffectiveSubnetDns", "dnsApi.listGroups"];
+
+  it("say the zone is not available, not hidden from their role", async () => {
+    signedIn(true);
+    await open(edit());
+    await screen.findByText("DNS zones are not available to tenant users.");
+    expect(screen.queryByText(/your role/)).toBeNull();
+    await settle();
+    for (const read of reads) expect(asked.has(read)).toBe(false);
+  });
+
+  it("are unchanged for a user outside every tenant", async () => {
+    signedIn(false);
+    await open(edit());
+    await waitFor(() => {
+      expect(asked.has("ipamApi.getEffectiveSubnetDns")).toBe(true);
+    });
+    expect(screen.queryByText(/tenant users/)).toBeNull();
   });
 });
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Tag, X } from "lucide-react";
 import { TenantRefusedNote } from "@/components/tenant-refused";
@@ -75,6 +75,7 @@ export function TagFilterChips({
 
   // The suggestion routes refuse every tenant user (#6027).
   const tenantUser = useTenantUser();
+  const refusalId = useId();
 
   const keysQ = useQuery({
     queryKey: ["tag-keys", keyPrefix],
@@ -206,10 +207,16 @@ export function TagFilterChips({
           }
         }}
         placeholder={value.length === 0 ? placeholder : ""}
+        aria-describedby={tenantUser ? refusalId : undefined}
         className="min-w-[8rem] flex-1 border-0 bg-transparent px-1 py-0.5 outline-none placeholder:text-muted-foreground/70"
       />
-      {focused && tenantUser && (
-        <div className="absolute left-0 right-0 top-full z-20 mt-1 rounded-md border bg-popover px-2 shadow-md">
+      {tenantUser && (
+        // Kept in the page while unfocused: the input is described by it.
+        <div
+          id={refusalId}
+          hidden={!focused}
+          className="absolute left-0 right-0 top-full z-20 mt-1 rounded-md border bg-popover px-2 shadow-md"
+        >
           <TenantRefusedNote what="Tag suggestions are" />
         </div>
       )}

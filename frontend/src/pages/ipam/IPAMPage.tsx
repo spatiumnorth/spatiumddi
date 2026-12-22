@@ -1272,6 +1272,48 @@ export function CreateSpaceModal({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** A tenant user's DNS or DHCP settings (#6027): no group or zone can be read
+ *  or named, but the server takes the inherit flag, so that box stays. */
+function TenantInheritOnly({
+  title,
+  what,
+  inherit,
+  onInheritChange,
+  holdsOwn,
+}: {
+  title: string;
+  what: string;
+  inherit: boolean;
+  /** Absent where there is no parent to inherit from (an IP space). */
+  onInheritChange?: (v: boolean) => void;
+  holdsOwn: boolean;
+}) {
+  if (!onInheritChange) return <TenantRefusedNote what={what} />;
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium">{title}</span>
+        <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={inherit}
+            onChange={(e) => onInheritChange(e.target.checked)}
+            className="h-3.5 w-3.5"
+          />
+          Inherit from parent
+        </label>
+      </div>
+      <TenantRefusedNote what={what} />
+      {holdsOwn && (
+        <p className="text-xs text-muted-foreground">
+          Saving with the box ticked clears what is set here, and a tenant user
+          cannot set it again.
+        </p>
+      )}
+    </div>
+  );
+}
+
 // ─── DNS Settings Section (reused in block & subnet modals) ──────────────────
 
 /**
@@ -1405,7 +1447,18 @@ function DnsSettingsSection({
     ? "a parent block"
     : null;
 
-  if (tenantUser) return <TenantRefusedNote what="DNS groups and zones are" />;
+  if (tenantUser)
+    return (
+      <TenantInheritOnly
+        title="DNS Settings"
+        what="DNS groups and zones are"
+        inherit={inherit}
+        onInheritChange={hideInheritToggle ? undefined : onInheritChange}
+        holdsOwn={
+          groupIds.length > 0 || !!zoneId || additionalZoneIds.length > 0
+        }
+      />
+    );
 
   return (
     <div className="space-y-2">
@@ -1687,7 +1740,16 @@ function DhcpSettingsSection({
       ? "the space"
       : null;
 
-  if (tenantUser) return <TenantRefusedNote what="DHCP server groups are" />;
+  if (tenantUser)
+    return (
+      <TenantInheritOnly
+        title="DHCP Settings"
+        what="DHCP server groups are"
+        inherit={inherit}
+        onInheritChange={hideInheritToggle ? undefined : onInheritChange}
+        holdsOwn={!!serverGroupId}
+      />
+    );
 
   return (
     <div className="space-y-2">
@@ -1832,7 +1894,11 @@ function ProfilingSettingsSection({
   onEnabledChange,
   onPresetChange,
   onRefreshDaysChange,
+  stored,
 }: {
+  /** What the subnet holds now; absent for a new one. A tenant user may keep
+   *  or clear profiling, not turn it on or up (#6027). */
+  stored?: { enabled: boolean; refreshDays: number };
   enabled: boolean;
   preset: AutoProfilePreset;
   refreshDays: number;
@@ -1841,6 +1907,10 @@ function ProfilingSettingsSection({
   onRefreshDaysChange: (v: number) => void;
 }) {
   const disabled = !enabled;
+  const tenantRefusal = useTenantRefusal();
+  const refusal = stored?.enabled ? null : tenantRefusal;
+  const held = stored?.enabled ? tenantRefusal : null;
+  const refusalId = useId();
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
@@ -1854,12 +1924,20 @@ function ProfilingSettingsSection({
           <input
             type="checkbox"
             checked={enabled}
+            disabled={!!refusal}
+            title={refusal ?? undefined}
+            aria-describedby={refusal ? refusalId : undefined}
             onChange={(e) => onEnabledChange(e.target.checked)}
             className="h-3.5 w-3.5"
           />
           Enabled
         </label>
       </div>
+      {refusal && (
+        <p id={refusalId} className="text-xs text-muted-foreground">
+          {refusal}
+        </p>
+      )}
       {!enabled && (
         <p className="text-xs text-muted-foreground italic">
           When enabled, a fresh DHCP lease in this subnet kicks off an nmap scan
@@ -1878,7 +1956,8 @@ function ProfilingSettingsSection({
               onChange={(e) =>
                 onPresetChange(e.target.value as AutoProfilePreset)
               }
-              disabled={disabled}
+              disabled={disabled || !!held}
+              title={held ?? undefined}
               className="w-full rounded-md border bg-background px-2 py-1 text-sm disabled:opacity-60"
             >
               <option value="service_and_os">
@@ -1910,7 +1989,7 @@ function ProfilingSettingsSection({
             </span>
             <input
               type="number"
-              min={1}
+              min={held ? stored?.refreshDays : 1}
               max={365}
               value={refreshDays}
               onChange={(e) => {
@@ -1926,6 +2005,11 @@ function ProfilingSettingsSection({
               Same (IP, MAC) pair won't re-scan within this many days. 30 is a
               sane default — Wi-Fi roam churn won't re-trigger.
             </span>
+            {held && (
+              <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                A tenant user cannot change the preset or shorten this window.
+              </span>
+            )}
           </label>
         </div>
       )}
@@ -1944,6 +2028,7 @@ function ProfilingSettingsSection({
 function DiscoverySettingsSection({
   enabled,
   storedEnabled = false,
+  storedIntervalMinutes,
   intervalMinutes,
   onEnabledChange,
   onIntervalChange,
@@ -1952,12 +2037,15 @@ function DiscoverySettingsSection({
   /** What the subnet holds now. A tenant user may keep or clear it, but not
    *  turn it on (#6027). */
   storedEnabled?: boolean;
+  storedIntervalMinutes?: number;
   intervalMinutes: number;
   onEnabledChange: (v: boolean) => void;
   onIntervalChange: (v: number) => void;
 }) {
   const tenantRefusal = useTenantRefusal();
   const refusal = storedEnabled ? null : tenantRefusal;
+  const held = storedEnabled ? tenantRefusal : null;
+  const refusalId = useId();
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
@@ -1973,13 +2061,18 @@ function DiscoverySettingsSection({
             checked={enabled}
             disabled={!!refusal}
             title={refusal ?? undefined}
+            aria-describedby={refusal ? refusalId : undefined}
             onChange={(e) => onEnabledChange(e.target.checked)}
             className="h-3.5 w-3.5"
           />
           Enabled
         </label>
       </div>
-      {refusal && <p className="text-xs text-muted-foreground">{refusal}</p>}
+      {refusal && (
+        <p id={refusalId} className="text-xs text-muted-foreground">
+          {refusal}
+        </p>
+      )}
       {!enabled && (
         <p className="text-xs text-muted-foreground italic">
           When enabled, SpatiumDDI periodically pings this subnet (and reads the
@@ -1996,7 +2089,7 @@ function DiscoverySettingsSection({
             </span>
             <input
               type="number"
-              min={5}
+              min={held ? storedIntervalMinutes : 5}
               max={10080}
               value={intervalMinutes}
               onChange={(e) => {
@@ -2011,6 +2104,11 @@ function DiscoverySettingsSection({
               How often to sweep. 360 (6h) is a sane default; 5-minute floor.
               Subnets larger than a /20 are skipped (too big to sweep safely).
             </span>
+            {held && (
+              <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                A tenant user cannot make the sweep run more often.
+              </span>
+            )}
           </label>
         </div>
       )}
@@ -4066,6 +4164,8 @@ export function AddAddressModal({
   } = useQuery({
     queryKey: ["effective-dns-subnet", subnetId],
     queryFn: () => ipamApi.getEffectiveSubnetDns(subnetId),
+    // Refused to every tenant user (#6027).
+    enabled: !useTenantUser(),
     staleTime: 0,
     refetchOnMount: "always",
   });
@@ -4456,6 +4556,13 @@ export function AddAddressModal({
           {isDefaultGatewayHostnameInput(hostname) &&
             availableZones.length > 0 && <GatewayHostnameNote />}
         </Field>
+        {dnsOn && tenantUser && (
+          <Field label="DNS Zone">
+            <p className="py-1 text-xs text-muted-foreground">
+              DNS zones are not available to tenant users.
+            </p>
+          </Field>
+        )}
         {zoneListUnreadable && (
           <Field label="DNS Zone">
             <p className="py-1 text-xs text-muted-foreground">
@@ -9868,6 +9975,10 @@ function EditSubnetModalForm({
         <div className="space-y-4">
           {dhcpOn && (
             <ProfilingSettingsSection
+              stored={{
+                enabled: subnet.auto_profile_on_dhcp_lease ?? false,
+                refreshDays: subnet.auto_profile_refresh_days ?? 30,
+              }}
               enabled={autoProfileEnabled}
               preset={autoProfilePreset}
               refreshDays={autoProfileRefreshDays}
@@ -9880,6 +9991,7 @@ function EditSubnetModalForm({
             <DiscoverySettingsSection
               enabled={discoveryEnabled}
               storedEnabled={subnet.discovery_enabled ?? false}
+              storedIntervalMinutes={subnet.discovery_interval_minutes ?? 360}
               intervalMinutes={discoveryIntervalMinutes}
               onEnabledChange={setDiscoveryEnabled}
               onIntervalChange={setDiscoveryIntervalMinutes}
@@ -10471,15 +10583,17 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   // Fetch effective DNS for the subnet this IP belongs to
   // Re-read on open: an Edit Block / Edit Subnet may have moved the zones
   // since the last read (#3368, as #3078).
+  // The DNS reads refuse every tenant user (#6027), as the alias routes do
+  // (#5977).
+  const tenantRefusal = useTenantRefusal();
   const { data: effectiveDns } = useQuery({
     queryKey: ["effective-dns-subnet", address.subnet_id],
     queryFn: () => ipamApi.getEffectiveSubnetDns(address.subnet_id),
+    enabled: !tenantRefusal,
     staleTime: 0,
     refetchOnMount: "always",
   });
 
-  // The alias routes refuse every tenant user (#5977).
-  const tenantRefusal = useTenantRefusal();
   // Aliases live in the DNS zone but are owned by this IP (auto-deleted on purge).
   const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
@@ -10559,6 +10673,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const storedZoneMissing =
     !!storedZoneId &&
     dnsOn &&
+    !tenantRefusal &&
     subnetZonesSettled &&
     !availableZones.some((z: DNSZone) => z.id === storedZoneId);
   const { data: lookupGroups = [], isLoading: lookupGroupsLoading } = useQuery({
@@ -10865,6 +10980,13 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
           {isDefaultGatewayHostnameInput(hostname) &&
             availableZones.length > 0 && <GatewayHostnameNote />}
         </Field>
+        {dnsOn && tenantRefusal && (
+          <Field label="DNS Zone">
+            <p className="py-1 text-xs text-muted-foreground">
+              DNS zones are not available to tenant users.
+            </p>
+          </Field>
+        )}
         {/* DNS zone — only shown when zones are available */}
         {pickerZones.length > 0 && (
           <Field label="DNS Zone">
