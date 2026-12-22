@@ -30,7 +30,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -486,6 +486,8 @@ async def plan_import(
     db: AsyncSession,
     parsed: Sequence[ParsedRow],
     *,
+    may_see: Callable[[IPAddress], bool],
+    keep_linked: bool = False,
     overwrite_existing: bool = False,
     space_id: uuid.UUID | None = None,
 ) -> list[PlannedRow]:
@@ -500,21 +502,31 @@ async def plan_import(
       ``space_id``;
     * the address already carries an OT descriptor — ``skip`` unless
       ``overwrite_existing`` flips it to ``update``.
+
+    An address ``may_see`` refuses is not a match: it reads like one IPAM
+    does not hold. ``keep_linked`` (the caller reads this registry) still
+    matches an address that already carries a descriptor.
     """
     wanted = sorted({r.address for r in parsed if r.address})
     resolved = await _resolve_ipam_addresses(db, wanted, space_id=space_id)
 
-    ip_ids = [ids[0] for ids in resolved.values() if len(ids) == 1]
+    candidates = [i for ids in resolved.values() for i in ids]
     existing_ids: set[uuid.UUID] = set()
-    if ip_ids:
+    readable: set[uuid.UUID] = set()
+    if wanted:
         existing_ids = {
             row_id
             for (row_id,) in (
                 await db.execute(
-                    select(OTDevice.ip_address_id).where(OTDevice.ip_address_id.in_(ip_ids))
+                    select(OTDevice.ip_address_id).where(OTDevice.ip_address_id.in_(candidates))
                 )
             ).all()
         }
+        rows = await db.execute(select(IPAddress).where(IPAddress.id.in_(candidates)))
+        readable = {ip.id for ip in rows.scalars() if may_see(ip)}
+    if keep_linked:
+        readable |= existing_ids
+    resolved = {a: [i for i in ids if i in readable] for a, ids in resolved.items()}
 
     plan: list[PlannedRow] = []
     seen: set[str] = set()
