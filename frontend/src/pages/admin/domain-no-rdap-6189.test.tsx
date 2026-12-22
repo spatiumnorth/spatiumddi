@@ -70,7 +70,7 @@ async function open(extra: Record<string, unknown>) {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  await screen.findAllByText("educause.edu");
+  await screen.findAllByText(domain.name as string);
 }
 
 describe("a domain whose registry has no RDAP service (#6189)", () => {
