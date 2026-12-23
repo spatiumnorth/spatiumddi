@@ -177,7 +177,7 @@ from app.services.ipam.zone_binding import (
     stored_uuid_list,
     stored_zone_uuid,
 )
-from app.services.lock_order import lock_ipam_spaces
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.search.providers import IP_MAC_NORMALIZED_SQL
 from app.services.search.ranking import escape_like, like_pattern
@@ -6483,6 +6483,7 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
     canonical = str(_parse_network(body.network))
     # #6273 — held to commit, so a concurrent create sees this row.
     await lock_ipam_spaces(db, [body.space_id])
+    await require_live_target(db, body.space_id, body.parent_block_id)
     reparent_ids = await _assert_no_block_overlap(
         db, body.space_id, canonical, body.parent_block_id
     )
@@ -6704,6 +6705,7 @@ async def update_block(
         # Reject overlap with future siblings under the new parent (or with
         # top-level blocks when moving to the root).
         await lock_ipam_spaces(db, [block.space_id])  # #6273
+        await require_live_target(db, block.space_id, new_parent_id)
         await _assert_no_block_overlap(
             db,
             block.space_id,
@@ -7599,6 +7601,7 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
 
     # #6273 — held to commit: without it two requests both pass the check.
     await lock_ipam_spaces(db, [body.space_id])
+    await require_live_target(db, body.space_id, body.block_id)
     await _assert_no_overlap(db, body.space_id, canonical)
 
     # Validate an explicit gateway: inside the subnet, and not on the network

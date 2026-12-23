@@ -29,7 +29,7 @@ from app.models.auth import User
 from app.models.ipam import IPBlock, IPSpace
 from app.models.subnet_hold import SubnetHold
 from app.services.api_token_scopes import token_write
-from app.services.lock_order import lock_ipam_spaces
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 
 router = APIRouter()
 
@@ -281,6 +281,7 @@ async def create_hold(body: HoldCreate, current_user: CurrentUser, db: DB) -> Ho
     from app.api.v1.ipam.router import _assert_no_overlap  # noqa: PLC0415
 
     await lock_ipam_spaces(db, [body.space_id])  # #6273
+    await require_live_target(db, body.space_id, block.id)
     await _assert_no_overlap(db, body.space_id, canonical)  # subnets + holds
     row = SubnetHold(
         space_id=body.space_id,

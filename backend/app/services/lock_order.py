@@ -134,10 +134,13 @@ import zlib
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any
 
+import structlog
 from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = structlog.get_logger(__name__)
 
 # Bind parameters per lock statement; asyncpg refuses more than 32,767.
 _CHUNK = 1000
@@ -258,6 +261,26 @@ async def lock_ipam_spaces(db: AsyncSession, space_ids: Iterable[Any]) -> None:
     await db.execute(set_timeout, {"value": previous})
 
 
+async def require_live_target(db: AsyncSession, space_id: Any, block_id: Any = None) -> None:
+    """404 unless the space, and the block a new range goes under, are still live.
+
+    For a writer that read them before :func:`lock_ipam_spaces`: the wait can
+    last seconds, and a delete committed meanwhile would otherwise leave a live
+    row under a trashed block."""
+    from app.models.ipam import IPBlock, IPSpace  # noqa: PLC0415
+
+    space = select(IPSpace.id).where(IPSpace.id == space_id, IPSpace.deleted_at.is_(None))
+    if await db.scalar(space) is None:
+        raise HTTPException(status_code=404, detail="IP space not found")
+    if block_id is None:
+        return
+    block = select(IPBlock.id).where(
+        IPBlock.id == block_id, IPBlock.space_id == space_id, IPBlock.deleted_at.is_(None)
+    )
+    if await db.scalar(block) is None:
+        raise HTTPException(status_code=404, detail="Block not found in this space")
+
+
 async def claim_mirror_subnets[T](
     db: AsyncSession,
     space_id: Any,
@@ -304,6 +327,7 @@ async def claim_mirror_subnets[T](
         {"ns": IPAM_SPACE_NS, "key": _space_key(space_id)},
     ):
         return list(desired)
+    logger.info("ipam_mirror_subnets_deferred", space_id=str(space_id), count=len(new))
     warnings.append(
         f"{len(new)} new subnet(s) deferred to the next pass: the IP space is being changed"
     )

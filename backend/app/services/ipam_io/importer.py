@@ -67,7 +67,7 @@ from app.services.ipam.subnet_placeholders import (
     subnet_kind_for,
 )
 from app.services.ipam_io.parser import ParsedPayload
-from app.services.lock_order import lock_ipam_spaces
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 from app.services.tenancy import find_space_by_name
 
 logger = structlog.get_logger(__name__)
@@ -620,6 +620,7 @@ async def commit_import(
         # #6273 — held to the caller's commit, so a create or a second import
         # cannot add a range this run has already checked.
         await lock_ipam_spaces(db, [space.id])
+        await require_live_target(db, space.id)
 
     existing_blocks = await _load_existing_blocks(db, space.id)
     existing_subnets = await _load_existing_subnets(db, space.id)

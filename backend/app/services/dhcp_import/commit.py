@@ -845,7 +845,9 @@ async def _create_subnet(
     create path adds (the imported pools + reservations are the real
     occupancy)."""
     await lock_ipam_spaces(db, [space_id])  # #6273
-    block = await db.get(IPBlock, block_id)
+    # Read again, not from the identity map: it may have been trashed or moved
+    # while this waited for the lock.
+    block = await db.get(IPBlock, block_id, populate_existing=True)
     if block is None or block.space_id != space_id or block.deleted_at is not None:
         raise ValueError("chosen IPAM block is not in the chosen IP space")
 

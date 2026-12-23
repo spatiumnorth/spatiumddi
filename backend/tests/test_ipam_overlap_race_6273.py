@@ -33,7 +33,7 @@ from app.models.auth import User
 from app.models.ipam import IPAMTemplate, IPBlock, IPSpace, Subnet
 from app.models.subnet_hold import SubnetHold
 from app.models.tailscale import TailscaleTenant
-from app.services import soft_delete
+from app.services import lock_order, soft_delete
 from app.services.dhcp_import import commit as dhcp_commit
 from app.services.ipam_io import importer
 from app.services.ipam_io.parser import ParsedPayload
@@ -382,8 +382,6 @@ async def test_a_mirror_pass_never_waits_and_never_twins(world: World) -> None:
 async def test_another_space_does_not_wait_and_a_long_wait_answers_423(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.services import lock_order
-
     monkeypatch.setattr(lock_order, "IPAM_SPACE_LOCK_TIMEOUT", "300ms")
     other = await world.space()
     async with AsyncSession(world.engine) as holder:
@@ -392,6 +390,54 @@ async def test_another_space_does_not_wait_and_a_long_wait_answers_423(
         assert isinstance(elsewhere, Subnet), repr(elsewhere)
         refused(await world.run(world.create("10.1.0.0/24")), 423)
     assert isinstance(await world.run(world.create("10.1.0.0/24")), Subnet)
+
+
+# ── The target deleted while the request waited ────────────────────────────
+
+
+@pytest.mark.parametrize("writer", ["subnet", "child_block", "hold"])
+async def test_a_block_trashed_during_the_wait_takes_no_new_row(world: World, writer: str) -> None:
+    async def _child(db: AsyncSession, user: User) -> Any:
+        body = router.IPBlockCreate(
+            space_id=world.space_id,
+            network="10.2.0.0/16",
+            name="c",
+            parent_block_id=world.block_id,
+        )
+        return await router.create_block(body, user, db)
+
+    async def _hold(db: AsyncSession, user: User) -> Any:
+        body = HoldCreate(space_id=world.space_id, network="10.3.0.0/24", reason="r")
+        return await create_hold(body, user, db)
+
+    second = {"subnet": world.create("10.1.0.0/24"), "child_block": _child, "hold": _hold}[writer]
+
+    async def _trash(db: AsyncSession, user: User) -> Any:
+        row = await db.get(IPBlock, world.block_id)
+        batch = await soft_delete.collect_soft_delete_batch(db, row)
+        await soft_delete.apply_soft_delete(db, batch, user.id)
+        await db.commit()
+
+    async with AsyncSession(world.engine) as holder:
+        await lock_order.lock_ipam_spaces(holder, [world.space_id])
+        pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        waiting = asyncio.create_task(world.run(second))
+        async with asyncio.timeout(15):
+            while not await holder.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE :pid = ANY(pg_blocking_pids(pid))"
+                ),
+                {"pid": pid},
+            ):
+                assert not waiting.done(), waiting.result()
+                await asyncio.sleep(0.05)
+                await holder.execute(text("SELECT pg_stat_clear_snapshot()"))
+        assert await world.run(_trash) is None
+        await holder.commit()
+
+    refused(await waiting, 404)
+    assert await world.subnets() == []
 
 
 # ── An install that already holds a pair ────────────────────────────────────
