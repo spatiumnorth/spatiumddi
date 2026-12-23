@@ -33,6 +33,7 @@ from typing import Any, Literal
 import structlog
 from fastapi import HTTPException, status
 from sqlalchemy import select, tuple_
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake
@@ -639,9 +640,18 @@ def _audit_entry(
         resource_display=display,
         new_value=new_value,
         result="success",
-        # Stamped now, not at the flush that writes it at the end of the run.
-        timestamp=datetime.now(UTC),
     )
+
+
+def _add_audit(db: AsyncSession, entry: AuditLog) -> None:
+    """Add a row held back to the end of the run, stamped as it is written.
+
+    The compliance-change alert reads the log by ``timestamp`` past a
+    watermark, so a row dated when its file line was read would be skipped by
+    a scan that ran during the import. One stamp per row keeps the Audit page
+    in file order."""
+    entry.timestamp = datetime.now(UTC)
+    db.add(entry)
 
 
 @dataclass
@@ -650,7 +660,6 @@ class _Overwrite:
 
     existing: Subnet
     canonical: str
-    seen_at: datetime
     name: str
     description: str
     vlan_id: Any
@@ -665,9 +674,17 @@ class _Overwrite:
 async def _lock_gateway_writes(db: AsyncSession, overwrites: Iterable[_Overwrite]) -> None:
     """Lock the address and zone rows the overwrites' gateway moves write, before
     the audit-chain lock (``app.services.lock_order``)."""
+    wanted = [item for item in overwrites if item.gateway]
+    # Read the stored gateways again: one changed since the run started decides
+    # whether this line moves it.
+    for i in range(0, len(wanted), 1000):
+        ids = [item.existing.id for item in wanted[i : i + 1000]]
+        await db.scalars(
+            select(Subnet).where(Subnet.id.in_(ids)).execution_options(populate_existing=True)
+        )
     moves = [
         (item.existing.id, item.gateway)
-        for item in overwrites
+        for item in wanted
         if item.gateway and _gateway_moves(item.existing, item.gateway)
     ]
     rows: list[IPAddress] = []
@@ -697,11 +714,13 @@ async def _require_still_live(
     block_ids: set[uuid.UUID],
     overwrites: Iterable[_Overwrite],
 ) -> None:
-    """Refuse the run if something it writes was deleted while it ran, and
-    re-read the subnets it overwrites so an edit made meanwhile is kept.
+    """Refuse the run if something it writes was deleted, or moved to another
+    space, while it ran, and re-read the subnets it overwrites so an edit made
+    meanwhile is kept.
 
-    Call it holding the audit-chain lock: every delete and edit is audited, so
-    none can commit from here to the end of the transaction (#6312)."""
+    Call it holding the audit-chain lock: every delete, move and edit is
+    audited, so none can commit from here to the end of the transaction
+    (#6312)."""
     await require_live_target(db, space_id)
     wanted: tuple[tuple[type[IPBlock] | type[Subnet], list[uuid.UUID]], ...] = (
         (IPBlock, list(block_ids)),
@@ -712,15 +731,19 @@ async def _require_still_live(
             chunk = ids[i : i + 1000]
             found = await db.scalars(
                 select(model)
-                .where(model.id.in_(chunk), model.deleted_at.is_(None))
+                .where(
+                    model.id.in_(chunk),
+                    model.space_id == space_id,
+                    model.deleted_at.is_(None),
+                )
                 .execution_options(populate_existing=True)
             )
             if len(found.all()) != len(chunk):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=(
-                        "A block or subnet this import writes into was deleted while it "
-                        "ran. Nothing was imported; run the import again."
+                        "A block or subnet this import writes into was deleted or moved "
+                        "while it ran. Nothing was imported; run the import again."
                     ),
                 )
 
@@ -737,6 +760,40 @@ async def commit_import(
     """Apply the import. All changes happen inside the caller's transaction —
     the caller (the route handler) owns the commit.
     """
+    try:
+        return await _commit_import(
+            db,
+            payload,
+            current_user=current_user,
+            space_id=space_id,
+            space_name=space_name,
+            strategy=strategy,
+        )
+    except DBAPIError as exc:
+        # A delete or move that wrote its rows before the import took the
+        # audit-chain lock now waits for that lock, while the import's last
+        # step waits for those rows. Postgres ends one of the two, as a rule
+        # the import: say so, instead of a bare 500.
+        if getattr(exc.orig, "sqlstate", None) != "40P01":
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Another change to the same blocks or subnets ran while this import was "
+                "finishing. Nothing was imported; run the import again."
+            ),
+        ) from exc
+
+
+async def _commit_import(
+    db: AsyncSession,
+    payload: ParsedPayload,
+    *,
+    current_user: Any,
+    space_id: uuid.UUID | None,
+    space_name: str | None,
+    strategy: Strategy,
+) -> ImportResult:
     _refuse_duplicate_headers(payload)
     await _coerce_multi_select_cells(db, payload)
     space = await _resolve_space(db, space_id, space_name)
@@ -842,7 +899,6 @@ async def commit_import(
                 overwrites[index] = _Overwrite(
                     existing=existing,
                     canonical=canonical,
-                    seen_at=datetime.now(UTC),
                     name=name,
                     description=description,
                     vlan_id=vlan_id,
@@ -908,7 +964,6 @@ async def commit_import(
                     resource_display=f"{canonical} (auto:{canonical})",
                     new_value={"network": canonical, "auto": True},
                     result="success",
-                    timestamp=datetime.now(UTC),
                 )
             )
 
@@ -986,7 +1041,8 @@ async def commit_import(
     for index in sorted(audits.keys() | overwrites.keys()):
         item = overwrites.get(index)
         if item is None:
-            db.add_all(audits[index])
+            for entry in audits[index]:
+                _add_audit(db, entry)
             continue
         existing, canonical, gateway = item.existing, item.canonical, item.gateway
         gw_target_error = await _overwrite_gateway_problem(db, existing, canonical, gateway)
@@ -1028,7 +1084,6 @@ async def commit_import(
         if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
             await _sync_dns_record(db, old_gateway_row, existing, action="delete")
             gateway_delete = address_delete_audit(current_user, old_gateway_row)
-            gateway_delete.timestamp = item.seen_at
             await db.delete(old_gateway_row)
             await db.flush()
         if gateway:
@@ -1046,8 +1101,9 @@ async def commit_import(
         if item.tags:
             existing.tags = {**(existing.tags or {}), **item.tags}
         if gateway_delete is not None:
-            db.add(gateway_delete)
-        db.add(
+            _add_audit(db, gateway_delete)
+        _add_audit(
+            db,
             AuditLog(
                 user_id=current_user.id,
                 user_display_name=current_user.display_name,
@@ -1068,8 +1124,7 @@ async def commit_import(
                     "import": True,
                 },
                 result="success",
-                timestamp=item.seen_at,
-            )
+            ),
         )
         result_obj.updated_subnets += 1
 

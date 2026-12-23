@@ -14,6 +14,7 @@ inside the import at a row's hold check, with a short ``lock_timeout``.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import os
 import random
@@ -33,6 +34,12 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.ai.operations_risky import (
+    DeleteBlockArgs,
+    DeleteSpaceArgs,
+    _apply_delete_block,
+    _apply_delete_space,
+)
 from app.services.audit_chain import lock_audit_chain, verify_chain
 from app.services.ipam_io import importer
 from app.services.ipam_io.parser import ParsedPayload
@@ -434,3 +441,234 @@ async def test_an_overwrite_that_moves_a_published_gateway_locks_its_zone_first(
                 select(IPAddress.address).where(IPAddress.hostname == "gateway")
             )
         ] == ["10.4.0.9"]
+
+
+async def _waiting_on_a_lock(world: World) -> None:
+    """Until some backend of this database waits for a lock."""
+    query = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+        "AND wait_event_type = 'Lock'"
+    )
+    async with world.session() as db:
+        for _ in range(100):
+            if await db.scalar(query):
+                return
+            await asyncio.sleep(0.05)
+            await db.rollback()  # pg_stat_activity is a snapshot per transaction
+    raise AssertionError("nothing waited")
+
+
+async def test_audit_rows_are_dated_when_written_not_when_read(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The compliance alert scans by timestamp past a watermark: a row another
+    write commits during the run must not be newer than the import's rows."""
+    await world.add_subnets("10.9.0.0/24")
+    ran = _during_row(monkeypatch, "10.1.2.0/24", lambda: _other_write(world))
+    await world.commit_import(
+        [{"network": "10.9.0.0/24", "name": "renamed"}]
+        + [{"network": f"10.1.{i}.0/24"} for i in range(3)],
+        strategy="overwrite",
+    )
+    assert ran
+    async with world.session() as db:
+        rows = list(await db.scalars(select(AuditLog).order_by(AuditLog.seq)))
+        theirs, ours = rows[0], rows[1:]
+        assert theirs.user_display_name == "someone else" and len(ours) == 4
+        assert all(r.timestamp > theirs.timestamp for r in ours)
+        assert [r.timestamp for r in ours] == sorted({r.timestamp for r in ours})
+
+
+async def test_a_block_moved_to_another_space_during_the_run_refuses_the_import(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def move() -> None:
+        async with world.session() as db:
+            await _short_waits(db)
+            elsewhere = IPSpace(name=f"e-{uuid.uuid4().hex[:8]}")
+            db.add(elsewhere)
+            await db.flush()
+            block = await db.get(IPBlock, world.block_id)
+            assert block is not None
+            block.space_id = elsewhere.id
+            await db.commit()
+
+    _during_row(monkeypatch, "10.1.1.0/24", move)
+    with pytest.raises(HTTPException) as refused:
+        await world.commit_import([{"network": "10.1.0.0/24"}, {"network": "10.1.1.0/24"}])
+    assert refused.value.status_code == 409
+    async with world.session() as db:
+        assert not await db.scalar(select(func.count()).select_from(Subnet))
+
+
+async def test_a_deadlock_in_the_last_step_answers_409_and_imports_nothing(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A soft delete has stamped its rows and waits for the audit lock the
+    import has just taken; the import's recount then waits for those rows."""
+    real = importer.lock_audit_chain
+    others: list[asyncio.Task[None]] = []
+
+    async def stamp_then_audit() -> None:
+        async with world.session() as db:
+            await db.execute(
+                text("UPDATE ip_block SET description = 'mine' WHERE id = :id"),
+                {"id": world.block_id},
+            )
+            await lock_audit_chain(db)
+            await db.commit()
+
+    async def lock_then_let_it_queue(db: AsyncSession) -> None:
+        await real(db)
+        others.append(asyncio.create_task(stamp_then_audit()))
+        await _waiting_on_a_lock(world)
+        # Past its deadlock check, so that the import's is the one to find it.
+        await asyncio.sleep(1.5)
+
+    monkeypatch.setattr(importer, "lock_audit_chain", lock_then_let_it_queue)
+    with pytest.raises(HTTPException) as refused:
+        await world.commit_import([{"network": "10.1.0.0/24"}])
+    assert refused.value.status_code == 409
+    await asyncio.gather(*others)
+    async with world.session() as db:
+        assert not await db.scalar(select(func.count()).select_from(Subnet))
+        assert not await db.scalar(select(func.count()).select_from(AuditLog))
+
+
+@pytest.mark.parametrize("target", ["block", "space"])
+async def test_a_permanent_delete_of_an_empty_target_waits_for_the_import(
+    world: World, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """The target looks empty while the import runs. The delete must wait and
+    then refuse, not deadlock with the import over the rows it cannot see."""
+    async with world.session() as db:
+        user = await db.get(User, world.user_id)
+        assert user is not None
+        user.is_superadmin = True
+        if target == "space":
+            await db.delete(await db.get(IPBlock, world.block_id))
+        await db.commit()
+    deletes: list[asyncio.Task[Any]] = []
+
+    async def delete() -> Any:
+        async with world.session() as db:
+            user = await db.get(User, world.user_id)
+            assert user is not None
+            if target == "block":
+                args = DeleteBlockArgs(block_id=world.block_id, permanent=True)
+                return await _apply_delete_block(db, user, args)
+            return await _apply_delete_space(
+                db, user, DeleteSpaceArgs(space_id=world.space_id, permanent=True)
+            )
+
+    async def start() -> None:
+        deletes.append(asyncio.create_task(delete()))
+        await _waiting_on_a_lock(world)
+
+    _during_row(monkeypatch, "10.1.1.0/24", start)
+    result = await world.commit_import([{"network": "10.1.0.0/24"}, {"network": "10.1.1.0/24"}])
+    assert result.created_subnets == 2
+    with pytest.raises(HTTPException) as refused:
+        await deletes[0]
+    assert refused.value.status_code == 409 and "still contains" in refused.value.detail
+
+
+async def test_a_gateway_changed_during_the_run_still_locks_its_zone_first(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The line names the gateway the subnet had when the run started. Someone
+    moved it since, so the line moves it back and retracts the new records."""
+    async with world.session() as db:
+        group = DNSServerGroup(name=f"g-{uuid.uuid4().hex[:8]}")
+        db.add(group)
+        await db.flush()
+        zone = DNSZone(group_id=group.id, name="ex.test.", kind="forward")
+        db.add(zone)
+        await db.flush()
+        block = await db.get(IPBlock, world.block_id)
+        assert block is not None
+        block.dns_group_ids = [str(group.id)]
+        block.dns_zone_id = str(zone.id)
+        block.dns_inherit_settings = False
+        await db.commit()
+    await world.commit_import([{"network": "10.4.0.0/24"}])
+
+    async def move_and_publish() -> None:
+        await world.commit_import(
+            [{"network": "10.4.0.0/24", "gateway": "10.4.0.9"}], strategy="overwrite"
+        )
+        async with world.session() as db:
+            row = await db.scalar(select(IPAddress).where(IPAddress.hostname == "gateway"))
+            subnet = await db.scalar(select(Subnet).where(Subnet.network == "10.4.0.0/24"))
+            assert row is not None and subnet is not None
+            assert await _sync_dns_record(db, row, subnet, action="create")
+            await db.commit()
+
+    # The other writer needs the space's write lock free: it stands in for an
+    # Edit Subnet, which takes none.
+    async def unlocked(db: AsyncSession, ids: Any) -> None:
+        return None
+
+    real_space_lock = importer.lock_ipam_spaces
+    ran: list[bool] = []
+
+    async def other() -> None:
+        monkeypatch.setattr(importer, "lock_ipam_spaces", unlocked)
+        await move_and_publish()
+        monkeypatch.setattr(importer, "lock_ipam_spaces", real_space_lock)
+        ran.append(True)
+
+    real_hold = importer.hold_overlap_detail
+
+    async def hook(db: AsyncSession, space_id: Any, canonical: str, *a: Any) -> Any:
+        if canonical == "10.5.0.0/24" and not ran:
+            await other()
+        return await real_hold(db, space_id, canonical, *a)
+
+    monkeypatch.setattr(importer, "hold_overlap_detail", hook)
+    result = await world.commit_import(
+        [{"network": "10.4.0.0/24", "gateway": "10.4.0.1"}, {"network": "10.5.0.0/24"}],
+        strategy="overwrite",
+    )
+    assert ran and result.errors == []
+    async with world.session() as db:
+        assert not await db.scalar(select(func.count()).select_from(DNSRecord))
+
+
+async def test_a_run_that_fails_at_the_last_step_writes_nothing(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail(*a: Any, **kw: Any) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("app.api.v1.ipam.router._update_blocks_utilization", fail)
+    with pytest.raises(RuntimeError):
+        await world.commit_import([{"network": "10.1.0.0/24"}])
+    async with world.session() as db:
+        assert not await db.scalar(select(func.count()).select_from(Subnet))
+        assert not await db.scalar(select(func.count()).select_from(AuditLog))
+
+
+async def test_audit_forwarding_gets_the_rows_held_to_the_end(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[str] = []
+
+    def capture(name: str, make: Any, count: int = 1) -> None:
+        sent.extend([name] * count)
+
+    monkeypatch.setattr("app.services.audit_forward.dispatch", capture)
+    await world.commit_import([{"network": f"10.1.{i}.0/24"} for i in range(3)])
+    assert sent == ["audit_forward"] * 3
+
+
+async def test_a_repeated_line_moves_the_gateway_row_of_a_subnet_just_created(
+    world: World,
+) -> None:
+    await world.commit_import(
+        [{"network": "10.1.0.0/24"}, {"network": "10.1.0.0/24", "gateway": "10.1.0.9"}],
+        strategy="overwrite",
+    )
+    async with world.session() as db:
+        rows = await db.scalars(select(IPAddress.address).where(IPAddress.hostname == "gateway"))
+        assert [str(a) for a in rows] == ["10.1.0.9"]

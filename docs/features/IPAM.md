@@ -904,7 +904,7 @@ Import behavior:
 - **Dry run first**: always show a preview table of what will be created/updated before committing
 - **Conflict handling**: `skip` / `overwrite` / `fail` on existing networks (selectable per import)
 - **Parent detection**: automatically places imported subnets under the correct block in the hierarchy
-- **While a subnet import runs** ([#6312](https://github.com/spatiumnorth/spatiumddi/issues/6312)): a write that adds or widens a range in the same IP space waits its turn (423 after 20 s, retry). Other writes and logins go on until the import's final write, when it takes the audit log's lock; with `overwrite` that write includes the changes to existing subnets, which is long when the file moves many gateways. A block or subnet the import writes into that is deleted meanwhile makes the import answer 409 and change nothing
+- **While a subnet import runs** ([#6312](https://github.com/spatiumnorth/spatiumddi/issues/6312)): a write that adds or widens a range in the same IP space waits its turn (423 after 20 s, retry). Other writes and logins go on until the import's final write, when it takes the audit log's lock; with `overwrite` that write includes the changes to existing subnets, which is long when the file moves many gateways. A block or subnet the import writes into that is deleted or moved to another space meanwhile makes the import answer 409 and change nothing, as does a change to the same blocks or subnets that collides with the final write. A permanent delete of a block or space waits for the import like any write that adds a range
 - **Custom fields**: mapped by column name / JSON key
 
 ### IP Range Export
@@ -2425,7 +2425,9 @@ already wires this up for every delete / allocate / create flow.
   block holds. Only the permanent delete (`?permanent=true`, super-admin
   only) answers `409` while blocks or subnets remain, rows in the Trash
   included (*"Block 10.0.0.0/8 still contains 3 child block(s) and 5
-  subnet(s)"*). `backend/app/api/v1/ipam/router.py`;
+  subnet(s)"*). Before that check it waits for a create or an import running
+  in the same space, whose rows it cannot see yet (`423` after 20 s, retry).
+  `backend/app/api/v1/ipam/router.py`;
   `backend/app/services/ai/operations_risky.py` (`delete_space`,
   `delete_block`).
 - **Re-provision a lease-mirror row to static (#1287).** A
