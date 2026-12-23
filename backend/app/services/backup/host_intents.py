@@ -79,9 +79,9 @@ _REQUEST_LABELS = {
 
 # Membership columns a row takes from the live install (#6256). ``state`` and
 # ``revoked_at`` are here because the control-plane size counts approved rows
-# only; the identity carry (:mod:`.appliance_identity`) puts them back after the
-# replay, too late for a heartbeat in between. ``node_ip`` / ``node_ips`` are
-# what the peer firewalls are built from.
+# only; the identity carry (:mod:`.appliance_identity`) also puts them back,
+# but in a later transaction. ``node_ip`` / ``node_ips`` are what the peer
+# firewalls are built from.
 _LIVE_COLUMNS = (
     "state",
     "revoked_at",
@@ -100,6 +100,11 @@ _LIVE_COLUMNS = (
     "node_ip",
     "node_ips",
 )
+
+# The membership columns the identity carry (:mod:`.appliance_identity`) puts
+# back when the replayed table was too old to take them. It already handles the
+# first two itself.
+CARRIED_MEMBERSHIP_COLUMNS = tuple(c for c in _LIVE_COLUMNS if c not in ("state", "revoked_at"))
 
 # What a row only the archive has is set to. HAS_PRIMARY is whether the live
 # install has a formed cluster. A join state that reports a change under way
@@ -123,7 +128,7 @@ _ARCHIVE_ONLY = {
 # raises ``client_min_messages`` above NOTICE.
 _MARKER = "spatium-host-intent"
 _REPORT_RE = re.compile(
-    _MARKER + r"-(dropped|run|failed|change|member|removed|unproven|membership): (.*)"
+    _MARKER + r"-(dropped|run|failed|change|member|removed|unproven|seed|membership): (.*)"
 )
 
 _STOPPED_RUN = (
@@ -191,6 +196,7 @@ DECLARE
     changed text;
     removed text;
     unproven text;
+    seed text;
 BEGIN
     IF to_regclass('public.appliance') IS NULL THEN
         RETURN;
@@ -238,8 +244,10 @@ BEGIN
     SELECT string_agg(j ->> 'hostname', ', ' ORDER BY j ->> 'hostname')
                FILTER (WHERE has_primary),
            string_agg(j ->> 'hostname', ', ' ORDER BY j ->> 'hostname')
-               FILTER (WHERE NOT has_primary AND j ->> 'cluster_role' = 'member')
-      INTO removed, unproven
+               FILTER (WHERE NOT has_primary AND j ->> 'cluster_role' = 'member'),
+           string_agg(j ->> 'hostname', ', ' ORDER BY j ->> 'hostname')
+               FILTER (WHERE NOT has_primary AND j ->> 'cluster_role' = 'primary')
+      INTO removed, unproven, seed
       FROM pg_temp.spatium_cluster_rows
      WHERE live IS NULL AND NOT name_is_live
        AND j ->> 'cluster_role' IS NOT NULL AND j ->> 'revoked_at' IS NULL;
@@ -279,6 +287,9 @@ BEGIN
     END IF;
     IF unproven IS NOT NULL THEN
         RAISE WARNING '{marker}-unproven: %', unproven;
+    END IF;
+    IF seed IS NOT NULL THEN
+        RAISE WARNING '{marker}-seed: %', seed;
     END IF;
 EXCEPTION WHEN OTHERS THEN
     RAISE WARNING '{marker}-membership: %', SQLERRM;
@@ -391,6 +402,12 @@ def restore_warnings(replay_stderr: str) -> list[str]:
             "this install had no cluster to check that against. They count towards the "
             "control-plane size and quorum. If one no longer exists, use Replace on its row "
             "in Fleet."
+        )
+    if found.get("seed"):
+        warnings.append(
+            f"The archive lists {', '.join(found['seed'])} as the control-plane seed, and it "
+            "is still recorded as that. If that appliance no longer exists, its row counts "
+            "towards the control-plane size and Fleet cannot replace or revoke it."
         )
     if found.get("membership"):
         logger.error("backup_restore_cluster_membership_not_kept", errors=found["membership"])

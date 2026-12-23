@@ -16,19 +16,25 @@ import importlib.util
 import shutil
 import sys
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 
+import asyncpg
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import delete, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.appliance import supervisor as supervisor_mod
+from app.config import settings
+from app.core.agent_wake import WakeResult
 from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.settings import PlatformSettings
 from app.services.appliance.ca import generate_session_token
-from app.services.backup import restore
+from app.services.backup import appliance_identity, restore
 from tests.test_restore_clears_newer_schema import _URL, _create_db, _drop_db, _pg_dump
 
 pytestmark = pytest.mark.skipif(
@@ -413,3 +419,216 @@ async def test_an_archive_without_the_newer_columns_still_restores(tmp_path: Pat
     finally:
         await _drop_db(source)
         await _drop_db(dest)
+
+
+# ── Five nodes, both directions ──────────────────────────────────────
+
+
+_ALONE = {"cluster_role": None, "cluster_join_state": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("archived", "live", "size"),
+    [(_ALONE, _MEMBER, 5), (_MEMBER, _NOT_MEMBER, 1)],
+    ids=["archive-1-live-5", "archive-5-live-1"],
+)
+async def test_the_size_is_the_installs_before_any_report(
+    cluster: _Cluster,
+    client: AsyncClient,
+    tmp_path: Path,
+    archived: dict,
+    live: dict,
+    size: int,
+) -> None:
+    await cluster.add("node4", **_MEMBER)
+    await cluster.add("node5", **_MEMBER)
+    await cluster.db.commit()
+    others = ["node2", "node3", "node4", "node5"]
+
+    await cluster.restore_over(
+        tmp_path, archive=dict.fromkeys(others, archived), live=dict.fromkeys(others, live)
+    )
+
+    peers = [f"10.0.0.{n}" for n in range(2, 6)] if size == 5 else []
+    await _assert_seed_sees(cluster, client, size=size, peers=peers)
+
+
+# ── Heartbeats while the restore lock is held ────────────────────────
+
+
+async def _restore_lock():
+    lock = await asyncpg.connect(str(settings.database_url).replace("+asyncpg", "", 1))
+    await lock.fetchval("SELECT pg_advisory_lock($1)", restore._RESTORE_LOCK_KEY)
+    return lock
+
+
+@pytest.mark.asyncio
+async def test_no_heartbeat_is_answered_while_a_restore_runs(
+    cluster: _Cluster, client: AsyncClient
+) -> None:
+    """Between the replay and the identity carry (#4677) an appliance paired
+    after the archive has no row, so a size computed then leaves it out."""
+    body = {"appliance_id": str(cluster.ids["node1"]), "session_token": cluster.tokens["node1"]}
+    lock = await _restore_lock()
+    try:
+        resp = await client.post("/api/v1/appliance/supervisor/heartbeat", json=body)
+    finally:
+        await lock.close()
+
+    assert resp.status_code == 503, resp.text
+    assert resp.headers["Retry-After"] == "1"
+    assert (await cluster.row("node1")).last_seen_at is None
+    await _assert_seed_sees(cluster, client, size=3, peers=["10.0.0.2", "10.0.0.3"])
+
+
+@pytest.mark.asyncio
+async def test_a_held_heartbeat_is_not_answered_when_a_restore_started_meanwhile(
+    cluster: _Cluster, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locks: list = []
+
+    class _Sub:
+        async def wait(self, _timeout: float) -> WakeResult:
+            locks.append(await _restore_lock())
+            return WakeResult.WAKE
+
+    @asynccontextmanager
+    async def _subscription(_channels: object):
+        yield _Sub()
+
+    monkeypatch.setattr(supervisor_mod, "wake_subscription", _subscription)
+    try:
+        resp = await client.post(
+            "/api/v1/appliance/supervisor/heartbeat",
+            json={
+                "appliance_id": str(cluster.ids["node2"]),
+                "session_token": cluster.tokens["node2"],
+                "wait_seconds": 5,
+            },
+        )
+    finally:
+        for lock in locks:
+            await lock.close()
+
+    assert locks, "the heartbeat was not held"
+    assert resp.status_code == 503, resp.text
+
+
+# ── An archive older than the cluster columns ────────────────────────
+
+
+_CLUSTER_COLUMNS = (
+    "cluster_role",
+    "desired_cluster_role",
+    "cluster_join_state",
+    "cluster_join_reason",
+    "cluster_join_state_at",
+    "cluster_transition_id",
+    "cluster_transition_at",
+    "desired_k3s_server_url",
+    "desired_k3s_join_token_encrypted",
+    "k3s_join_token_encrypted",
+    "evict_requested",
+    "evict_after_demote",
+    "node_ip",
+    "node_ips",
+)
+
+
+async def _ddl(*statements: str) -> None:
+    conn = await asyncpg.connect(_URL.replace("+asyncpg", "", 1))
+    try:
+        for statement in statements:
+            await conn.execute(statement)
+    finally:
+        await conn.close()
+
+
+def _add_columns() -> list[str]:
+    """What the post-restore migration does to such an archive."""
+    out = []
+    for name in _CLUSTER_COLUMNS:
+        column = Appliance.__table__.c[name]
+        ddl = column.type.compile(dialect=postgresql.dialect())
+        extra = " NOT NULL DEFAULT false" if name.startswith("evict_") else ""
+        out.append(f"ALTER TABLE appliance ADD COLUMN IF NOT EXISTS {name} {ddl}{extra}")
+    return out
+
+
+@pytest.mark.asyncio
+async def test_an_archive_older_than_the_cluster_columns_keeps_the_membership(
+    cluster: _Cluster, client: AsyncClient, tmp_path: Path
+) -> None:
+    """The replayed table has nowhere to put the live membership; it goes back
+    after the migration, with the identity carry."""
+    await cluster.db.commit()
+    await cluster.db.close()
+    snapshot = await appliance_identity.snapshot(_URL)
+    assert snapshot is not None
+    dump = tmp_path / "older.dump"
+    try:
+        # An old release's table: none of the columns. The dump is taken of
+        # that, then the live install gets them (and its rows) back.
+        live = tmp_path / "live.dump"
+        await _pg_dump(_TEST_DB, live, "custom")
+        await _ddl(*(f"ALTER TABLE appliance DROP COLUMN {c}" for c in _CLUSTER_COLUMNS))
+        await _pg_dump(_TEST_DB, dump, "custom")
+        await restore._run_pg_restore(live, _URL)
+
+        warnings = await restore._run_pg_restore(dump, _URL)
+        await _ddl(*_add_columns())
+        await appliance_identity.adopt(_URL, snapshot)
+    finally:
+        await _ddl(*_add_columns())
+
+    rows = {n: await cluster.row(n) for n in ("node1", "node2", "node3")}
+    assert [r.cluster_role for r in rows.values()] == ["primary", "member", "member"]
+    await _assert_seed_sees(cluster, client, size=3, peers=["10.0.0.2", "10.0.0.3"])
+    assert "Could not" not in "\n".join(warnings)
+
+
+@pytest.mark.asyncio
+async def test_the_identity_carry_accepts_a_table_missing_some_cluster_columns(
+    cluster: _Cluster,
+) -> None:
+    """A put-back leaves the table as old as the snapshot. A column it lacks
+    must not cost the whole identity carry."""
+    await cluster.db.commit()
+    await cluster.db.close()
+    snapshot = await appliance_identity.snapshot(_URL)
+    assert snapshot is not None
+    try:
+        await _ddl(
+            "ALTER TABLE appliance DROP COLUMN cluster_transition_id",
+            "ALTER TABLE appliance DROP COLUMN evict_after_demote",
+            "UPDATE appliance SET cluster_role = NULL",
+        )
+        outcome = await appliance_identity.adopt(_URL, snapshot)
+    finally:
+        await _ddl(*_add_columns())
+
+    assert not [w for w in outcome.warnings if "could not" in w.lower()]
+    assert (await cluster.row("node2")).cluster_role == "member"
+
+
+# ── The archive's seed, with no cluster to compare with ──────────────
+
+
+@pytest.mark.asyncio
+async def test_the_archives_seed_is_named_on_a_fresh_appliance(
+    cluster: _Cluster, tmp_path: Path
+) -> None:
+    """It stays ``primary`` and counted, so the warning has to say so."""
+    dump = tmp_path / "archive.dump"
+    await _pg_dump(_TEST_DB, dump, "custom")
+    await cluster.db.execute(delete(Appliance))
+    await cluster.add("fresh")
+    await cluster.db.commit()
+    await cluster.db.close()
+
+    said = "\n".join(await restore._run_pg_restore(dump, _URL))
+
+    assert (await cluster.row("node1")).cluster_role == "primary"
+    assert "The archive lists node2, node3 as control-plane members" in said
+    assert "node1 as the control-plane seed" in said

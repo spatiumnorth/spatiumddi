@@ -3979,7 +3979,11 @@ replacement told the seed to evict it.
 - With no cluster to compare with (a fresh appliance, or a lost database) the
   archive's members stay members, so the database is not sized down on a guess.
   They count towards the control-plane size and quorum. The warnings name them:
-  if one no longer exists, use **Replace** on its row in Fleet.
+  if one no longer exists, use **Replace** on its row in Fleet. The archive's
+  seed is named too: it stays recorded as the seed, and Fleet can neither
+  replace nor revoke it.
+- While a restore runs, supervisor heartbeats are answered 503 and retried, so
+  no node is told a control-plane size worked out from a half-restored table.
 
 It is the release that **runs** the restore that does all of this, so after a
 put-back served by 1.1.1 or earlier, cancel the scheduled upgrade in Fleet,
