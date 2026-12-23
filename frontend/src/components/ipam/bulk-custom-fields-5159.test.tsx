@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { BulkCustomFieldsSection } from "./BulkCustomFieldsSection";
 import { bulkCustomFieldChanges } from "./bulk-custom-fields";
@@ -31,6 +32,18 @@ function Harness() {
   );
 }
 
+/** The section asks who is signed in (#6027); answer it up front. */
+function Providers({ children }: { children: ReactNode }) {
+  const [qc] = useState(() => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity } },
+    });
+    client.setQueryData(["auth-me"], { is_tenant_user: false });
+    return client;
+  });
+  return <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+}
+
 /** The value checkbox drawn under a ticked field. */
 function valueBox(label: string): HTMLInputElement {
   const row = screen.getByLabelText(label).closest("div");
@@ -43,13 +56,13 @@ function valueBox(label: string): HTMLInputElement {
 
 describe("bulk custom fields boolean (#5159)", () => {
   it("a ticked boolean left as drawn is written false, not removed", () => {
-    render(<Harness />);
+    render(<Harness />, { wrapper: Providers });
     fireEvent.click(screen.getByLabelText("Flag"));
     expect(latest).toEqual({ flag: false });
   });
 
   it("the value box draws the stored value, and clicks change it", () => {
-    render(<Harness />);
+    render(<Harness />, { wrapper: Providers });
     fireEvent.click(screen.getByLabelText("Flag"));
     const box = valueBox("Flag");
     expect(box.checked).toBe(false);
@@ -65,7 +78,7 @@ describe("bulk custom fields boolean (#5159)", () => {
   });
 
   it("an unticked field is not in the payload", () => {
-    render(<Harness />);
+    render(<Harness />, { wrapper: Providers });
     expect(latest).toEqual({});
   });
 

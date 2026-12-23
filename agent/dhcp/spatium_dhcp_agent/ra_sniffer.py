@@ -30,7 +30,13 @@ import structlog
 
 from .config import AgentConfig
 from .push import CPPoster, disabled_spool, late_bound
-from .scapy_sniff import load_layers, sniff_interfaces
+from .scapy_sniff import (
+    SNIFFER_SETTLE_SECONDS,
+    load_layers,
+    report_sniffer_died,
+    sniff_interfaces,
+    sniffer_alive,
+)
 from .spool import Shipper, Spool
 
 log = structlog.get_logger(__name__)
@@ -207,6 +213,13 @@ class RASnifferShipper:
             log.warning("ra_sniffer_start_failed", iface=self.iface, error=str(exc))
             self._sniffer = None
             return False
+        # ``start()`` returns before the socket is open (see ``sniffer_alive``).
+        if not sniffer_alive(self._sniffer, settle=SNIFFER_SETTLE_SECONDS):
+            report_sniffer_died(
+                log, "ra_sniffer_start_failed", self._sniffer, self.iface
+            )
+            self._sniffer = None
+            return False
         log.info("ra_sniffer_started", iface=self.iface)
         return True
 
@@ -260,6 +273,11 @@ class RASnifferShipper:
                 self._stop.wait(timeout=30.0)
             return
         while not self._stop.is_set():
+            if self._sniffer is not None and not sniffer_alive(self._sniffer):
+                # Nothing is being read any more. Say so once; what is already
+                # buffered or spooled still ships.
+                report_sniffer_died(log, "ra_sniffer_died", self._sniffer, self.iface)
+                self._sniffer = None
             if self._should_flush():
                 self._flush()
             elif len(self._shipper.spool):

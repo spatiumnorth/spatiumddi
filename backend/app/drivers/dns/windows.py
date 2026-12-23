@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import ipaddress
 import json
 from collections.abc import Sequence
@@ -38,11 +39,12 @@ from typing import Any
 
 import structlog
 
+import dns.exception
+import dns.rdata
+import dns.rdataclass
+import dns.rdatatype
 from app.core.crypto import decrypt_dict
 from app.drivers._winrm import (
-    MAX_ENCODED_COMMAND,
-    WinRMCommandTooLong,
-    encoded_command_len,
     ps_single_quote,
     ps_single_quote_escape,
 )
@@ -50,6 +52,15 @@ from app.drivers._winrm import (
     run_ps as _winrm_run_ps,
 )
 from app.drivers.dns._axfr import resolve_server_address, send_rfc2136_update
+from app.drivers.dns._windows_rrset import (
+    ENCODED_TYPES,
+    add_statement,
+    apex_ns_block,
+    blocks_script,
+    naptr_from_windows,
+    rrset_block,
+    txt_from_windows,
+)
 from app.drivers.dns.base import (
     ConfigBundle,
     DNSDriver,
@@ -58,6 +69,7 @@ from app.drivers.dns.base import (
     RecordChange,
     RecordChangeResult,
     RecordData,
+    RRsetMember,
     ServerOptions,
     TsigKey,
     ZoneData,
@@ -87,7 +99,7 @@ def windows_dynamic_update_mode(enabled: bool, has_ip_entry: bool) -> str:
     return "NonsecureAndSecure" if has_ip_entry else "Secure"
 
 
-# Record types this driver knows how to format for an RFC 2136 update.
+# Record types this driver writes, over RFC 2136 and over WinRM.
 _SUPPORTED_RECORD_TYPES = (
     "A",
     "AAAA",
@@ -98,26 +110,31 @@ _SUPPORTED_RECORD_TYPES = (
     "SRV",
     "NS",
     "TLSA",
+    "CAA",
+    "SSHFP",
+    "NAPTR",
 )
 
-# Record types older ``DnsServer`` PowerShell modules don't expose a
-# cmdlet for. These types always go over RFC 2136 even when WinRM
-# credentials are configured — dispatching to Path B for them would
-# raise ``ValueError`` at write time.
-_WINRM_UNSUPPORTED_RECORD_TYPES = frozenset({"TLSA"})
+# Types whose value names a host: see ``_qualified``.
+_TARGET_TYPES = frozenset({"CNAME", "NS", "PTR", "MX", "SRV"})
 
 
-# Hard upper bound on ops per WinRM round-trip in the batch dispatcher
-# (``apply_record_changes``). This is a sanity cap only — the REAL gate
-# is the encoded-command-line budget (CMD.EXE ~8191 chars; see
-# app/drivers/_winrm.py). #426: ``_pack_record_chunks`` packs each chunk
-# under ``MAX_ENCODED_COMMAND`` by measuring the actual built script, so
-# a chunk of large TXT (DKIM/SPF/DMARC) records can't silently overflow
-# the cmdline — the previous fixed count of 6 had no length check and a
-# few big TXT records would blow the cap and fail the whole chunk.
-# **To go much higher**, switch pywinrm for pypsrp: PSRP uses the WSMan
-# Runspace protocol instead of CMD.EXE and removes the 8K ceiling.
+# Ops per WinRM round-trip in the batch dispatcher (``apply_record_changes``).
+# A script over the CMD.EXE command-line budget (#426) is sent on stdin, so
+# this bounds how much one round trip carries, not its encoded size.
 _WINRM_MAX_BATCH_OPS = 25
+
+
+# One record write at a time on a server. A write removes a name's records and
+# adds the new set, so two scripts running together each saw the other's
+# half-done set and could leave the name with a few values or none. The API and
+# the worker are separate processes, so the lock lives on the Windows server;
+# it is released when the script's process ends.
+_PS_WRITE_LOCK = (
+    "$m=New-Object Threading.Mutex($false,'Global\\SpatiumDDI-DNS-write')\n"
+    "try{$g=$m.WaitOne(110000)}catch [Threading.AbandonedMutexException]{$g=$true}\n"
+    "if(-not $g){throw 'Another record write is still running on this server.'}\n"
+)
 
 
 def _strip_txt_quotes(value: str) -> str:
@@ -161,31 +178,101 @@ def _rrset_members_or_self(change: RecordChange) -> list[RecordData] | None:
     return change.rrset.as_records(change.record)
 
 
+def _qualify_target(rtype: str, value: str, zone: str) -> str:
+    """A single-label (or ``@``) target made absolute against ``zone`` (#6162).
+
+    ``-HostNameAlias 'host1'`` publishes ``host1.``, a name at the root, so a
+    single label is qualified here, which is how drift and sync already read
+    it. A name holding a dot is taken as given (``targets_are_relative``).
+    """
+    text = (value or "").strip()
+    if rtype not in _TARGET_TYPES:
+        return value
+    if text == "@":
+        return f"{zone}."
+    if not text or "." in text or " " in text:
+        return value
+    return f"{text}.{zone}."
+
+
+def _qualified(change: RecordChange) -> RecordChange:
+    """``change`` with every name target written the way Windows must get it."""
+    rtype = change.record.record_type.upper()
+    if rtype not in _TARGET_TYPES:
+        return change
+    zone = (change.zone_name or "").rstrip(".")
+    rrset = change.rrset
+    if rrset is not None:
+        # ``host1`` and ``host1.<zone>.`` are one record once qualified, and
+        # Windows refuses the second add, which failed every write at the name.
+        members: dict[tuple[str, Any, Any, Any], RRsetMember] = {}
+        for m in rrset.members:
+            value = _qualify_target(rtype, m.value, zone)
+            key = (value.lower().rstrip("."), m.priority, m.weight, m.port)
+            members.setdefault(key, dataclasses.replace(m, value=value))
+        rrset = dataclasses.replace(rrset, members=tuple(members.values()))
+    record = dataclasses.replace(
+        change.record, value=_qualify_target(rtype, change.record.value, zone)
+    )
+    return dataclasses.replace(change, record=record, rrset=rrset)
+
+
+def _rel_name(change: RecordChange) -> str:
+    return change.record.name if change.record.name not in ("", "@") else "@"
+
+
+def _is_apex_ns_change(change: RecordChange) -> bool:
+    return change.record.record_type.upper() == "NS" and _rel_name(change) == "@"
+
+
+def _needs_blocks(change: RecordChange) -> bool:
+    """Written by ``_windows_rrset`` statements rather than the cmdlet scripts."""
+    return change.record.record_type.upper() in ENCODED_TYPES or _is_apex_ns_change(change)
+
+
+def _change_ttl(change: RecordChange) -> int:
+    return first_ttl(
+        change.rrset.ttl if change.rrset else None, change.record.ttl, default=3600
+    )  # type: ignore[return-value]
+
+
+def _desired_after(change: RecordChange, current: list[RecordData]) -> list[RecordData]:
+    """The records ``change`` should leave at its ``(name, type)``.
+
+    The resolved RRset when there is one; without it, the per-value reading of
+    the op applied to what the server holds now.
+    """
+    members = _rrset_members_or_self(change)
+    if members is not None:
+        return members
+    record = change.record
+    if change.op == "update":
+        return [record]
+    zone, name = (change.zone_name or "").rstrip("."), _rel_name(change)
+    if change.op == "delete" and not record.value:
+        return []
+    mine = add_statement(zone, name, record, 0)
+    others = [r for r in current if add_statement(zone, name, r, 0) != mine]
+    return others if change.op == "delete" else [*others, record]
+
+
+def _pack_blocks(blocks: list[str]) -> list[list[int]]:
+    """Indexes of ``blocks``, ``_WINRM_MAX_BATCH_OPS`` to a script."""
+    size = _WINRM_MAX_BATCH_OPS
+    return [list(range(len(blocks)))[i : i + size] for i in range(0, len(blocks), size)]
+
+
 def _pack_record_chunks(
     eligible: list[tuple[int, RecordChange]],
 ) -> list[list[tuple[int, RecordChange]]]:
-    """Greedily pack ``(orig_idx, change)`` pairs into chunks whose built
-    PowerShell batch script stays under the encoded-command budget (and
-    the ``_WINRM_MAX_BATCH_OPS`` sanity cap). A single op that won't fit
-    even alone still ships as a one-op chunk; the dispatcher catches the
-    resulting WinRMCommandTooLong and fails just that op (#426)."""
-    chunks: list[list[tuple[int, RecordChange]]] = []
-    current: list[tuple[int, RecordChange]] = []
+    """``(orig_idx, change)`` pairs, ``_WINRM_MAX_BATCH_OPS`` to a script.
 
-    def fits(candidate: list[tuple[int, RecordChange]]) -> bool:
-        script = _ps_apply_record_batch([c for _, c in candidate])
-        return encoded_command_len(script) <= MAX_ENCODED_COMMAND
-
-    for pair in eligible:
-        trial = current + [pair]
-        if current and (len(trial) > _WINRM_MAX_BATCH_OPS or not fits(trial)):
-            chunks.append(current)
-            current = [pair]
-        else:
-            current = trial
-    if current:
-        chunks.append(current)
-    return chunks
+    A script over the command-line budget goes over stdin (``_run_ps``), so
+    the chunks are no longer cut to fit it: with the restore-on-failure code
+    in the wrapper, only one to six records fitted a command line, and a bulk
+    edit of a few hundred took minutes of round trips."""
+    size = _WINRM_MAX_BATCH_OPS
+    return [eligible[i : i + size] for i in range(0, len(eligible), size)]
 
 
 class WindowsDNSDriver(DNSDriver):
@@ -274,13 +361,9 @@ class WindowsDNSDriver(DNSDriver):
                 f"supported: {_SUPPORTED_RECORD_TYPES}"
             )
 
-        # Dispatch: WinRM (Path B) when credentials are configured AND the
-        # record type has a DnsServer cmdlet. Otherwise RFC 2136 (Path A).
-        use_winrm = (
-            getattr(server, "credentials_encrypted", None)
-            and rtype not in _WINRM_UNSUPPORTED_RECORD_TYPES
-        )
-        if use_winrm:
+        # Dispatch: WinRM (Path B) when credentials are configured, otherwise
+        # RFC 2136 (Path A).
+        if getattr(server, "credentials_encrypted", None):
             await self._apply_record_change_winrm(server, change)
             return
 
@@ -385,8 +468,13 @@ class WindowsDNSDriver(DNSDriver):
     async def _apply_record_change_winrm(self, server: Any, change: RecordChange) -> None:
         """Record create/update/delete via ``*-DnsServerResourceRecord``."""
         creds = _load_credentials(server)
-        script = _ps_apply_record(change)
-        await asyncio.to_thread(_run_ps, server, creds, script)
+        sent = _qualified(change)
+        if _needs_blocks(sent):
+            (result,) = await self._apply_blocks_winrm(server, creds, [sent])
+            if not result.ok:
+                raise RuntimeError(f"windows_dns: {result.error}")
+        else:
+            await asyncio.to_thread(_run_ps, server, creds, _PS_WRITE_LOCK + _ps_apply_record(sent))
         logger.info(
             "windows_dns.apply_record_change",
             path="winrm",
@@ -396,6 +484,91 @@ class WindowsDNSDriver(DNSDriver):
             name=change.record.name,
             type=change.record.record_type,
         )
+
+    async def _apply_blocks_winrm(
+        self, server: Any, creds: dict[str, Any], changes: list[RecordChange]
+    ) -> list[RecordChangeResult]:
+        """Write the changes ``_needs_blocks`` picks, one result per change.
+
+        An encoded type is read from the server first: the values removed are
+        the values put back if an add is refused, and a value that could not be
+        read in full is never removed. Changes to one ``(name, type)`` are
+        written once, as the set they add up to.
+        """
+        errors: dict[int, str] = {}
+        groups: dict[tuple[str, str, str], list[int]] = {}
+        apex: list[int] = []
+        for i, change in enumerate(changes):
+            if _is_apex_ns_change(change):
+                apex.append(i)
+                continue
+            zone = (change.zone_name or "").rstrip(".")
+            key = (zone, _rel_name(change).lower(), change.record.record_type.upper())
+            groups.setdefault(key, []).append(i)
+
+        current: dict[tuple[str, str, str], list[RecordData]] = {key: [] for key in groups}
+        unread: set[tuple[str, str]] = set()
+        for zone in sorted({key[0] for key in groups}):
+            names = sorted(
+                {_rel_name(changes[ids[0]]) for k, ids in groups.items() if k[0] == zone}
+            )
+            for start in range(0, len(names), _WINRM_MAX_BATCH_OPS):
+                script = _ps_list_records(zone, names[start : start + _WINRM_MAX_BATCH_OPS])
+                raw = await asyncio.to_thread(_run_ps, server, creds, script)
+                unread |= {(zone, n) for n in _partial_txt_names(raw)}
+                for record in _parse_records(raw):
+                    key = (zone, record.name.lower(), record.record_type)
+                    if key in current:
+                        current[key].append(record)
+
+        blocks: list[str] = []
+        covers: list[list[int]] = []
+        for key, ids in groups.items():
+            zone, lname, rtype = key
+            name = _rel_name(changes[ids[0]])
+            old = current[key]
+            try:
+                if rtype == "TXT" and (zone, lname) in unread:
+                    raise ValueError(
+                        f"the TXT records at {name!r} could not be read in full from the "
+                        "server, so nothing was changed"
+                    )
+                new = old
+                for i in ids:
+                    new = _desired_after(changes[i], new)
+                ttl = _change_ttl(changes[ids[-1]])
+                before = sorted(
+                    add_statement(zone, name, r, r.ttl if r.ttl is not None else ttl) for r in old
+                )
+                if before == sorted(add_statement(zone, name, r, ttl) for r in new):
+                    continue  # the server already holds exactly this
+                blocks.append(rrset_block(len(blocks), zone, name, rtype, old, new, ttl))
+                covers.append(ids)
+            except (ValueError, dns.exception.DNSException) as exc:
+                errors.update(dict.fromkeys(ids, str(exc)))
+        for i in apex:
+            change = changes[i]
+            members = _rrset_members_or_self(change)
+            keep = [m.value for m in members] if members is not None else []
+            add = keep if members is not None or change.op == "delete" else [change.record.value]
+            drop = change.record.value if change.op == "delete" else None
+            zone = (change.zone_name or "").rstrip(".")
+            blocks.append(apex_ns_block(len(blocks), zone, keep, add, drop, _change_ttl(change)))
+            covers.append([i])
+
+        for chunk in _pack_blocks(blocks):
+            script = _PS_WRITE_LOCK + blocks_script([blocks[j] for j in chunk])
+            stand_ins = [changes[covers[j][0]] for j in chunk]
+            # ``change_index`` inside each block is its position in ``blocks``.
+            raw = await asyncio.to_thread(_run_ps, server, creds, script)
+            outcomes = _parse_record_batch_results(raw, stand_ins, indexes=chunk)
+            for j, outcome in zip(chunk, outcomes, strict=True):
+                if not outcome.ok:
+                    errors.update(dict.fromkeys(covers[j], outcome.error or "write failed"))
+        return [
+            RecordChangeResult(ok=i not in errors, change=c, error=errors.get(i))
+            for i, c in enumerate(changes)
+        ]
 
     async def apply_record_changes(
         self, server: Any, changes: Sequence[RecordChange]
@@ -413,11 +586,11 @@ class WindowsDNSDriver(DNSDriver):
 
         Routing matches the singular path:
 
-        * WinRM-eligible ops (server has credentials AND record type is
-          not in ``_WINRM_UNSUPPORTED_RECORD_TYPES``) are packed by
-          ``_pack_record_chunks`` under the encoded-command budget (#426)
-          and dispatched as a single script per chunk.
-        * Everything else (TLSA on any server, or any record on a
+        * On a server with credentials, A / AAAA / CNAME / PTR / MX / SRV /
+          delegation NS are packed by ``_pack_record_chunks``, one script per
+          chunk; TXT, NAPTR,
+          CAA, SSHFP, TLSA and the apex NS go through ``_apply_blocks_winrm``.
+        * Everything else (an unsupported type, or any record on a
           credentials-less server) falls through to the RFC 2136 path.
           RFC 2136 ops are small and independent — we run them
           concurrently with ``asyncio.gather`` instead of trying to
@@ -432,6 +605,7 @@ class WindowsDNSDriver(DNSDriver):
             return []
 
         winrm_eligible: list[tuple[int, RecordChange]] = []
+        winrm_blocks: list[tuple[int, RecordChange]] = []
         rfc2136_ops: list[tuple[int, RecordChange]] = []
 
         has_creds = bool(getattr(server, "credentials_encrypted", None))
@@ -444,10 +618,11 @@ class WindowsDNSDriver(DNSDriver):
                 # rest of the batch still runs.
                 rfc2136_ops.append((idx, change))
                 continue
-            if has_creds and rtype not in _WINRM_UNSUPPORTED_RECORD_TYPES:
-                winrm_eligible.append((idx, change))
-            else:
+            if not has_creds:
                 rfc2136_ops.append((idx, change))
+                continue
+            sent = _qualified(change)
+            (winrm_blocks if _needs_blocks(sent) else winrm_eligible).append((idx, sent))
 
         # Pre-size the result list so we can splat batch results back by
         # original index without caring about dispatch order.
@@ -466,28 +641,16 @@ class WindowsDNSDriver(DNSDriver):
         if rfc2136_ops:
             await asyncio.gather(*(_one_rfc2136(i, c) for i, c in rfc2136_ops))
 
-        # WinRM dispatch — chunked into single-script round trips. #426:
-        # pack each chunk under the encoded-command-line budget instead of a
-        # fixed op count, so a chunk of large TXT (DKIM/SPF/DMARC) records
-        # can't silently overflow the CMD.EXE cap. An over-budget single op
-        # fails just itself; nothing aborts the whole reconcile.
+        # WinRM dispatch — chunked into single-script round trips.
         if winrm_eligible:
             creds = _load_credentials(server)
             chunks = _pack_record_chunks(winrm_eligible)
             total_chunks = len(chunks)
             for chunk_index, chunk in enumerate(chunks):
                 batch_changes = [c for _, c in chunk]
-                script = _ps_apply_record_batch(batch_changes)
-                try:
-                    raw = await asyncio.to_thread(_run_ps, server, creds, script)
-                    batch_results = _parse_record_batch_results(raw, batch_changes)
-                except WinRMCommandTooLong as exc:
-                    # 1-op chunk that still won't fit (an absurd TXT value) —
-                    # fail just it, keep the rest of the reconcile going.
-                    batch_results = [
-                        RecordChangeResult(ok=False, change=c, error=str(exc))
-                        for c in batch_changes
-                    ]
+                script = _PS_WRITE_LOCK + _ps_apply_record_batch(batch_changes)
+                raw = await asyncio.to_thread(_run_ps, server, creds, script)
+                batch_results = _parse_record_batch_results(raw, batch_changes)
                 ok_count = sum(1 for r in batch_results if r.ok)
                 failed_count = len(batch_results) - ok_count
                 logger.info(
@@ -501,6 +664,19 @@ class WindowsDNSDriver(DNSDriver):
                 )
                 for (orig_idx, _), res in zip(chunk, batch_results, strict=True):
                     results[orig_idx] = res
+
+        if winrm_blocks:
+            outcomes = await self._apply_blocks_winrm(
+                server, _load_credentials(server), [c for _, c in winrm_blocks]
+            )
+            for (orig_idx, _), res in zip(winrm_blocks, outcomes, strict=True):
+                results[orig_idx] = res
+
+        # Results carry the caller's own change, not the qualified copy.
+        results = [
+            None if r is None else dataclasses.replace(r, change=changes[i])
+            for i, r in enumerate(results)
+        ]
 
         # Any ``None`` at this point is a bug — defensively coerce to a
         # failure result so we never return a list with holes.
@@ -774,25 +950,43 @@ def _ps_escape_single_quoted(value: str) -> str:
     return ps_single_quote_escape(value)
 
 
-def _ps_list_records(zone_name: str) -> str:
+def _ps_list_records(zone_name: str, names: Sequence[str] | None = None) -> str:
     """PowerShell script to list records in ``zone_name`` as compact JSON.
+
+    ``names`` limits it to those owner names (the read before a write).
 
     Skips SOA (Windows owns it) and apex NS (zone-level control surface).
     Every record emits ``{HostName, Type, TTL, Value, Priority?, Weight?,
     Port?}`` so the Python-side parser can round-trip into ``RecordData``
-    without caring about the source format.
+    without caring about the source format. A type Windows exposes only as raw
+    data carries ``Code`` / ``Hex`` instead of ``Value``.
+
+    TXT is read with ``Resolve-DnsName`` against the server itself, which
+    returns every string (``Strings``): the cmdlet shows only the first
+    (#6166). If the answer does not match the zone, the first strings are
+    emitted with ``Partial``, and nothing at that name is overwritten.
     """
     zone = _ps_escape_single_quoted(zone_name.rstrip("."))
     # Inline a small walker. Use ForEach-Object so each RecordData variant
     # is unpacked into a flat object — ConvertTo-Json otherwise descends
     # into nested RecordData and blows up the output with noise.
+    if names is None:
+        fetch = f"$records = Get-DnsServerResourceRecord -ZoneName '{zone}' -ErrorAction Stop"
+    else:
+        wanted = ",".join(ps_single_quote(n) for n in names)
+        # 9714 / 9601: the name, or the zone, is not there. Anything else
+        # (access denied) must not read as "nothing to lose".
+        fetch = f"""$records = @(foreach($n in {wanted}){{
+try{{Get-DnsServerResourceRecord -ZoneName '{zone}' -Name $n -Node -ErrorAction Stop}}
+catch{{if($_.FullyQualifiedErrorId -notmatch 'WIN32 (9714|9601)'){{throw}}}}}})"""
     return f"""
-$records = Get-DnsServerResourceRecord -ZoneName '{zone}' -ErrorAction Stop
+{fetch}
 $out = @()
 foreach ($r in $records) {{
     $t = $r.RecordType
     if ($t -eq 'SOA') {{ continue }}
     if ($t -eq 'NS' -and $r.HostName -eq '@') {{ continue }}
+    if ($t -eq 'TXT') {{ continue }}
     $ttl = [int]$r.TimeToLive.TotalSeconds
     $data = $r.RecordData
     $o = [ordered]@{{
@@ -817,33 +1011,86 @@ foreach ($r in $records) {{
             $o.Weight = [int]$data.Weight
             $o.Port = [int]$data.Port
         }}
-        'TXT'   {{
-            $o.Value = ($data.DescriptiveText -join '')
+        'TLSA'  {{
+            $o.Value = "$($data.CertificateUsage) $($data.Selector) $($data.MatchingType) $($data.CertificateAssociationData)"
         }}
-        default {{ $o.Value = "$($data)" }}
+        default {{
+            if ($data.PSObject.Properties['Data']) {{ $o.Code = [int]$r.Type; $o.Hex = $data.Data }}
+            else {{ $o.Value = "$($data)" }}
+        }}
     }}
     $out += (New-Object PSObject -Property $o)
 }}
-$out | ConvertTo-Json -Compress -Depth 3
+foreach ($g in ($records | Where-Object {{ $_.RecordType -eq 'TXT' }} | Group-Object HostName)) {{
+    $h = $g.Name
+    $q = if ($h -eq '@') {{ '{zone}' }} else {{ "$h." + '{zone}' }}
+    try {{ $a = @(Resolve-DnsName -Name $q -Type TXT -Server $env:COMPUTERNAME -DnsOnly -NoHostsFile -ErrorAction Stop |
+        Where-Object {{ $_.Section -eq 'Answer' -and $_.Type -eq 'TXT' }}) }} catch {{ $a = @() }}
+    $f = $g.Group[0]
+    $m = @{{ HostName = $f.HostName; Type = 'TXT'; TTL = [int]$f.TimeToLive.TotalSeconds; Dynamic = [bool]($null -ne $f.Timestamp) }}
+    if ($a.Count -eq $g.Count) {{
+        foreach ($x in $a) {{ $out += New-Object PSObject -Property ($m + @{{ Strings = @($x.Strings) }}) }}
+    }} else {{
+        foreach ($x in $g.Group) {{ $out += New-Object PSObject -Property ($m + @{{ Value = $x.RecordData.DescriptiveText; Partial = $true }}) }}
+    }}
+}}
+$out | ConvertTo-Json -Compress -Depth 4
 """.strip()
 
 
 # Record types Path B can map into ``RecordData``. Anything outside this
-# set falls through the default branch in the PowerShell script with its
-# raw ``.ToString()`` representation; we skip those on the Python side
-# rather than guess at the structure, so the pull importer doesn't
+# set is skipped rather than guessed at, so the pull importer doesn't
 # generate garbage rows for exotic types (WINS, WINS-R, AFSDB, …).
 _PULL_RECORD_TYPES: frozenset[str] = frozenset(
-    {"A", "AAAA", "CNAME", "NS", "PTR", "MX", "SRV", "TXT"}
+    {"A", "AAAA", "CNAME", "NS", "PTR", "MX", "SRV", "TXT", "CAA", "SSHFP", "NAPTR", "TLSA"}
 )
 
+# ``RecordData`` shows TLSA's three numbers as names.
+_TLSA_NAMES = {
+    "CAConstraint": "0",
+    "ServiceCertificateConstraint": "1",
+    "TrustAnchorAssertion": "2",
+    "DomainIssuedCertificate": "3",
+    "FullCertificate": "0",
+    "SubjectPublicKeyInfo": "1",
+    "ExactMatch": "0",
+    "Sha256Hash": "1",
+    "Sha512Hash": "2",
+}
 
-def _parse_records(raw: str) -> list[RecordData]:
-    """Parse ``_ps_list_records`` JSON output into neutral ``RecordData``.
 
-    Normalises the same three Windows JSON shapes as ``_parse_zones`` —
-    empty string for zero records, single object for one, array for 2+.
-    """
+def _item_type_and_value(item: dict[str, Any]) -> tuple[str, str | None]:
+    """``(type, presentation value)`` of one listed record; value None when
+    the item carries nothing readable."""
+    code = item.get("Code")
+    if code is not None:
+        rtype = dns.rdatatype.to_text(dns.rdatatype.RdataType(int(code)))
+        data = bytes.fromhex(str(item.get("Hex") or ""))
+        try:
+            if rtype == "NAPTR":
+                return rtype, naptr_from_windows(data)
+            rdata = dns.rdata.from_wire(
+                dns.rdataclass.IN, dns.rdatatype.RdataType(int(code)), data, 0, len(data)
+            )
+            return rtype, rdata.to_text()
+        except (ValueError, dns.exception.DNSException) as exc:
+            logger.warning("windows_dns_rdata_unreadable", type=rtype, error=str(exc))
+            return rtype, None
+    rtype = str(item.get("Type") or "").upper()
+    strings = item.get("Strings")
+    if strings is not None:
+        return rtype, txt_from_windows([strings] if isinstance(strings, str) else list(strings))
+    value = item.get("Value")
+    if value is None:
+        return rtype, None
+    if rtype == "TLSA":
+        return rtype, " ".join(_TLSA_NAMES.get(part, part) for part in str(value).split())
+    return rtype, str(value)
+
+
+def _listed_items(raw: str) -> list[dict[str, Any]]:
+    """``_ps_list_records`` output as a list of dicts (none for no output or
+    output that is not JSON)."""
     text = (raw or "").strip()
     if not text:
         return []
@@ -852,18 +1099,28 @@ def _parse_records(raw: str) -> list[RecordData]:
     except json.JSONDecodeError as exc:
         logger.warning("windows_dns_record_parse_failed", raw=text[:400], error=str(exc))
         return []
-    items: list[dict[str, Any]] = parsed if isinstance(parsed, list) else [parsed]
+    return parsed if isinstance(parsed, list) else [parsed]
+
+
+def _partial_txt_names(raw: str) -> set[str]:
+    """Owner names (lower-cased) whose TXT was not read in full."""
+    return {str(i.get("HostName") or "@").lower() for i in _listed_items(raw) if i.get("Partial")}
+
+
+def _parse_records(raw: str) -> list[RecordData]:
+    """Parse ``_ps_list_records`` JSON output into neutral ``RecordData``.
+
+    Normalises the same three Windows JSON shapes as ``_parse_zones`` —
+    empty string for zero records, single object for one, array for 2+.
+    """
     out: list[RecordData] = []
-    for item in items:
-        rtype = str(item.get("Type") or "").upper()
-        if rtype not in _PULL_RECORD_TYPES:
+    for item in _listed_items(raw):
+        rtype, value = _item_type_and_value(item)
+        if rtype not in _PULL_RECORD_TYPES or value is None:
             continue
         name = str(item.get("HostName") or "@")
         if not name:
             name = "@"
-        value = item.get("Value")
-        if value is None:
-            continue
         ttl_raw = item.get("TTL")
         try:
             ttl = int(ttl_raw) if ttl_raw is not None else None
@@ -877,7 +1134,7 @@ def _parse_records(raw: str) -> list[RecordData]:
             RecordData(
                 name=name,
                 record_type=rtype,
-                value=str(value),
+                value=value,
                 ttl=ttl,
                 priority=int(priority) if priority is not None else None,
                 weight=int(weight) if weight is not None else None,
@@ -911,8 +1168,14 @@ def _run_ps(server: Any, creds: dict[str, Any], script: str) -> str:
     Thin wrapper over the shared :func:`app.drivers._winrm.run_ps`
     chokepoint (transport/TLS/timeout/size-budget). Blocking — call via
     ``asyncio.to_thread``.
+
+    A script too long for a command line goes over stdin: one RRset, or the
+    read of one long-named zone, cannot be split, and putting the old records
+    back doubles the size of a write.
     """
-    return _winrm_run_ps(getattr(server, "host", ""), creds, script, op_label="dns")
+    return _winrm_run_ps(
+        getattr(server, "host", ""), creds, script, op_label="dns", stdin_if_too_long=True
+    )
 
 
 def _parse_zones(raw: str) -> list[dict[str, Any]]:
@@ -1043,9 +1306,6 @@ def _ps_add_record(zone: str, name: str, record: RecordData, ttl: int) -> str:
     """
     rtype = record.record_type.upper()
     value = _ps_escape_single_quoted(record.value)
-    # TXT: strip zone-file-style surrounding quotes so the WinRM path
-    # publishes the same literal text as the RFC-2136 path (#426).
-    txt_value = _ps_escape_single_quoted(_strip_txt_quotes(record.value))
     priority = int(record.priority or 0)
     weight = int(record.weight or 0)
     port = int(record.port or 0)
@@ -1094,31 +1354,24 @@ def _ps_add_record(zone: str, name: str, record: RecordData, ttl: int) -> str:
             f"-NameServer '{value}' -TimeToLive ([TimeSpan]::FromSeconds({ttl})) "
             "-ErrorAction Stop"
         )
-    elif rtype == "TXT":
-        create = (
-            f"Add-DnsServerResourceRecord -ZoneName '{zone}' -Name '{name}' -Txt "
-            f"-DescriptiveText '{txt_value}' -TimeToLive ([TimeSpan]::FromSeconds({ttl})) "
-            "-ErrorAction Stop"
-        )
     else:
-        # TLSA + other WinRM-unsupported types are routed to RFC 2136 in
-        # ``apply_record_change`` before reaching this method; anything
-        # that still lands here is a bug in dispatch.
+        # TXT, NAPTR, CAA, SSHFP and TLSA are written by ``_windows_rrset``;
+        # anything that lands here is a bug in dispatch.
         raise ValueError(f"windows_dns._ps_apply_record: unsupported type {rtype!r}")
     return create
 
 
 # Types whose rdata ``Get-DnsServerResourceRecord`` exposes as ONE comparable
 # value, so a per-value delete can target just the matching record (#1980).
-# Anything else (CNAME is single-valued; SRV / CAA / TLSA have no single
-# property) keeps the delete-the-whole-RRset behaviour.
+# Anything else (CNAME is single-valued; SRV has no single property) keeps the
+# delete-the-whole-RRset behaviour. TXT per-value deletes are resolved against
+# a read of the server (``_desired_after``).
 _PS_VALUE_PROP = {
     "A": "IPv4Address",
     "AAAA": "IPv6Address",
     "NS": "NameServer",
     "PTR": "PtrDomainName",
     "MX": "MailExchange",
-    "TXT": "DescriptiveText",
 }
 _PS_HOSTNAME_TYPES = frozenset({"NS", "PTR", "MX"})
 
@@ -1134,11 +1387,7 @@ def _delete_match_value(change: RecordChange, rtype: str) -> str | None:
         return None
     if rtype not in _PS_VALUE_PROP:
         return None
-    raw = change.record.value or ""
-    if rtype == "TXT":
-        raw = _strip_txt_quotes(raw)
-    else:
-        raw = raw.strip()
+    raw = (change.record.value or "").strip()
     if not raw:
         return None
     if rtype in ("A", "AAAA"):
@@ -1165,15 +1414,10 @@ def _ps_value_predicate(rtype: str, rd: str, value: str) -> str:
     * NS / PTR / MX: Windows returns the FQDN with its trailing dot; the
       value has it stripped. PowerShell ``-eq`` on strings is
       case-insensitive, which is right for a DNS name.
-    * TXT: joined exactly as ``_ps_list_records`` reads it, so a value pulled
-      from the server matches itself, and compared case-SENSITIVELY
-      (``-ceq``) — two TXT strings differing only in case are two records.
     """
     prop = _PS_VALUE_PROP[rtype]
     if rtype in ("A", "AAAA"):
         return f'([ipaddress]"$({rd}.{prop})").Equals([ipaddress]{value})'
-    if rtype == "TXT":
-        return f"((@({rd}.{prop}) -join '') -ceq {value})"
     return f"(\"$({rd}.{prop})\".TrimEnd('.') -eq {value})"
 
 
@@ -1231,11 +1475,19 @@ def _ps_apply_record(change: RecordChange) -> str:
         mv = ps_single_quote(match_value)
         pred = _ps_value_predicate(rtype, "$_.RecordData", mv)
         value_filter = f" | Where-Object {{ {pred} }}"
+    # #6211 — without -Node the read also returns records below the name, and
+    # removing those deletes other names, so anything else that came back stops
+    # the write. These comments stay out of the script: it counts against the
+    # WinRM command-line budget.
     delete = f"""
 if (-not (Get-DnsServerZone -Name '{zone}' -ErrorAction SilentlyContinue)) {{
     Write-Output 'zone ''{zone}'' not present on server; delete is a no-op'
 }} else {{
-    $rrs = Get-DnsServerResourceRecord -ZoneName '{zone}' -Name '{name}' -RRType {rtype} -ErrorAction SilentlyContinue{value_filter}
+    $rrs = @(Get-DnsServerResourceRecord -ZoneName '{zone}' -Name '{name}' -RRType {rtype} -Node -ErrorAction SilentlyContinue)
+    if ($rrs | ?{{ $_.HostName -ne '{name}' }}) {{
+        throw 'Reading ''{name}'' in ''{zone}'' returned records at other names; nothing was removed.'
+    }}
+    $rrs = @($rrs{value_filter})
     if ($rrs) {{
         $rrs | Remove-DnsServerResourceRecord -ZoneName '{zone}' -Force -ErrorAction Stop
         Write-Output 'record ''{name}'' {rtype} deleted from ''{zone}'''
@@ -1259,24 +1511,52 @@ if (-not (Get-DnsServerZone -Name '{zone}' -ErrorAction SilentlyContinue)) {{
     if change.op not in ("create", "update", "delete"):
         raise ValueError(f"windows_dns._ps_apply_record: bad op {change.op!r}")
 
+    # #6163 — the removed records are kept and put back if an add is refused,
+    # so a failed write never leaves the name with less than it had.
+    current = (
+        f"Get-DnsServerResourceRecord -ZoneName '{zone}' -Name '{name}' -RRType {rtype} "
+        "-Node -ErrorAction SilentlyContinue"
+    )
+    remove = f"Remove-DnsServerResourceRecord -ZoneName '{zone}' -Force -ErrorAction Stop"
+    replace = f"""
+if (-not (Get-DnsServerZone -Name '{zone}' -ErrorAction SilentlyContinue)) {{
+    throw 'Zone ''{zone}'' not found on Windows server. Click ''Sync with Servers'' on the server group to push SpatiumDDI zones first.'
+}}
+$old = @({current})
+if ($old | ?{{ $_.HostName -ne '{name}' }}) {{
+    throw 'Reading ''{name}'' in ''{zone}'' returned records at other names; nothing was removed.'
+}}
+if ($old) {{ $old | {remove} }}
+try {{
+{create}
+}} catch {{
+    $f = $_
+    try {{
+        $new = @({current})
+        if ($new) {{ $new | {remove} }}
+        foreach ($o in $old) {{ Add-DnsServerResourceRecord -ZoneName '{zone}' -InputObject $o -ErrorAction Stop }}
+    }} catch {{
+        throw "$($f.Exception.Message) (restoring the previous records also failed: $($_.Exception.Message))"
+    }}
+    throw $f
+}}
+""".strip()
+
     if members is not None:
         # #783 — whole-RRset write. The op verb stops mattering: what the
         # server should end up with is the resolved set, and every verb
         # reaches it the same way. An empty set is a plain delete, which is
         # what a delete op that removed the last value resolves to.
-        if not members:
-            return delete
-        return f"{delete}\n{create_with_zone_guard}"
+        return replace if members else delete
 
     # No resolved set — previous per-value behaviour.
     if change.op == "create":
         return create_with_zone_guard
     if change.op == "delete":
         return delete
-    # Replace: wipe the existing RR(s) at (name, type) — idempotent — then
-    # add the new rdata guarded on zone existence. Matches what the RFC 2136
-    # path does with update.delete(...) + update.add(...).
-    return f"{delete}\n{create_with_zone_guard}"
+    # Replace: the existing RR(s) at (name, type), then the new rdata, as the
+    # RFC 2136 path's update.delete(...) + update.add(...) does.
+    return replace
 
 
 def _ps_apply_record_batch(changes: Sequence[RecordChange]) -> str:
@@ -1307,14 +1587,9 @@ def _ps_apply_record_batch(changes: Sequence[RecordChange]) -> str:
         rtype = change.record.record_type.upper()
         name = change.record.name if change.record.name not in ("", "@") else "@"
 
-        def _member(rec: RecordData, rt: str = rtype) -> dict[str, Any]:
-            v = rec.value or ""
-            # TXT: strip zone-file-style surrounding quotes for parity with
-            # the singular WinRM path + the RFC-2136 path (#426).
-            if rt == "TXT":
-                v = _strip_txt_quotes(v)
+        def _member(rec: RecordData) -> dict[str, Any]:
             return {
-                "v": v,
+                "v": rec.value or "",
                 "pr": int(rec.priority or 0),
                 "w": int(rec.weight or 0),
                 "p": int(rec.port or 0),
@@ -1363,16 +1638,11 @@ def _ps_apply_record_batch(changes: Sequence[RecordChange]) -> str:
     blob = json.dumps(ops, separators=(",", ":")).encode("utf-8")
     payload_b64 = base64.b64encode(blob).decode("ascii")
 
-    # Script aggressively minified. ``pywinrm.run_ps`` base64-encodes
-    # with UTF-16-LE then sends via ``powershell -encodedcommand <b64>``
-    # as a single CMD.EXE command line — hard-capped at 8191 chars by
-    # Windows. Base64 costs ×1.33, UTF-16-LE costs ×2, so each raw
-    # script char eats ~2.67 chars of command-line budget. The caller
-    # (_pack_record_chunks) measures the built script's encoded length
-    # and packs each chunk under MAX_ENCODED_COMMAND, so this wrapper's
-    # size is accounted for automatically rather than via a fixed count.
+    # Script aggressively minified: ``pywinrm.run_ps`` sends it base64 of
+    # UTF-16-LE on one CMD.EXE command line, so a small batch that stays short
+    # goes that way and only a larger one over stdin (``_run_ps``).
     # #1980 — only ships when some op is a per-value delete, so every other
-    # batch keeps its existing size against the encoded-command budget. The
+    # batch stays as short as it was. The
     # record data is captured as ``$rd`` before the ``switch``, because a
     # switch rebinds ``$_`` to its own subject inside each branch. ``dv`` is
     # only ever set for a type with a branch here; ``default`` keeps the
@@ -1399,7 +1669,7 @@ def _ps_apply_record_batch(changes: Sequence[RecordChange]) -> str:
         ' $e=[ordered]@{change_index=[int]$_.i;name="$($_.n)";'
         'type="$($_.t)";op="$($_.op)";ok=$false;error=$null}\n'
         " try{\n"
-        "  $z=$_.z;$n=$_.n;$t=$_.t;$m=$_.m;"
+        "  $z=$_.z;$n=$_.n;$t=$_.t;$m=$_.m;$x=$null;"
         "$tl=[TimeSpan]::FromSeconds([int]$_.ttl)\n"
         "  $ze=[bool](Get-DnsServerZone -Name $z -EA SilentlyContinue)\n"
         '  if($_.op -notin @("create","update","delete")){throw "Unsupported op"}\n'
@@ -1413,11 +1683,13 @@ def _ps_apply_record_batch(changes: Sequence[RecordChange]) -> str:
         # drift is the common trigger), while a create/update there is a real
         # error the operator fixes with Sync with Servers.
         '  if($m.Count -gt 0 -and !$ze){throw "Zone $z not found"}\n'
-        "  if($ze -and [int]$_.rm -eq 1){$x=Get-DnsServerResourceRecord -ZoneName $z -Name $n"
-        " -RRType $t -EA SilentlyContinue;"
+        # -Node: only the records at the name itself, never those below it.
+        "  if($ze -and [int]$_.rm -eq 1){$x=@(Get-DnsServerResourceRecord -ZoneName $z -Name $n"
+        " -RRType $t -Node -EA SilentlyContinue);"
+        'if($x|?{$_.HostName -ne $n}){throw "Read other names than $n; nothing removed"};'
         + value_filter
         + "if($x){$x|Remove-DnsServerResourceRecord -ZoneName $z -Force -EA Stop}}\n"
-        "  foreach($mm in $m){\n"
+        "  try{foreach($mm in $m){\n"
         "   $v=$mm.v\n"
         "   switch($t){\n"
         "    'A'{Add-DnsServerResourceRecordA -ZoneName $z -Name $n"
@@ -1435,11 +1707,15 @@ def _ps_apply_record_batch(changes: Sequence[RecordChange]) -> str:
         " -Port([int]$mm.p) -TimeToLive $tl -EA Stop}\n"
         "    'NS'{Add-DnsServerResourceRecord -ZoneName $z -Name $n -NS"
         " -NameServer $v -TimeToLive $tl -EA Stop}\n"
-        "    'TXT'{Add-DnsServerResourceRecord -ZoneName $z -Name $n -Txt"
-        " -DescriptiveText $v -TimeToLive $tl -EA Stop}\n"
         '    default{throw "Unsupported type $t"}\n'
         "   }\n"
-        "  }\n"
+        # #6163 — a refused add puts back what was removed above.
+        "  }}catch{$f=$_;if($x){try{"
+        "$y=Get-DnsServerResourceRecord -ZoneName $z -Name $n -RRType $t -Node -EA SilentlyContinue;"
+        "if($y){$y|Remove-DnsServerResourceRecord -ZoneName $z -Force -EA Stop};"
+        "$x|%{Add-DnsServerResourceRecord -ZoneName $z -InputObject $_ -EA Stop}}"
+        'catch{throw "$($f.Exception.Message) (restoring the previous records also failed: '
+        '$($_.Exception.Message))"}};throw $f}\n'
         "  $e.ok=$true\n"
         ' }catch{$e.error="$($_.Exception.Message)"}\n'
         " $r+=(New-Object PSObject -Property $e)\n"
@@ -1449,7 +1725,7 @@ def _ps_apply_record_batch(changes: Sequence[RecordChange]) -> str:
 
 
 def _parse_record_batch_results(
-    raw: str, batch_changes: Sequence[RecordChange]
+    raw: str, batch_changes: Sequence[RecordChange], *, indexes: Sequence[int] | None = None
 ) -> list[RecordChangeResult]:
     """Zip PS per-op output back onto ``batch_changes`` by ``change_index``.
 
@@ -1493,6 +1769,8 @@ def _parse_record_batch_results(
             idx = int(raw_idx)
         except (TypeError, ValueError):
             continue
+        if indexes is not None:
+            idx = indexes.index(idx) if idx in indexes else -1
         if not (0 <= idx < len(batch_changes)):
             continue
         ok = bool(item.get("ok"))

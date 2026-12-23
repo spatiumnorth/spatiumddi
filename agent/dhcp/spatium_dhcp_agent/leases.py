@@ -86,6 +86,12 @@ _DRAIN_BUDGET = 5.0
 # once. Snapshot pages share this client.
 _POST_TIMEOUT = httpx.Timeout(60.0, connect=5.0)
 
+# Kea clears the hardware address of a declined DHCPv4 lease (#6096). The row
+# is sent with this one, which names no client: a control plane older than
+# #6096 refuses a whole batch for an event with no ``mac_address``.
+NO_CLIENT_MAC = "00:00:00:00:00:00"
+_DECLINED = "1"
+
 # "3" is Kea 3.0's "released" (lease-affinity) state. It used to fall through
 # to "active", mirroring a lease the client had released as live.
 _STATE_MAP = {"0": "active", "1": "declined", "2": "expired", "3": "released"}
@@ -103,9 +109,15 @@ def _state(raw: str, valid_lifetime: int) -> str:
     The row's ``expire`` is the lease's last-client-time (``cltt + 0``), i.e.
     its START, so a deletion row also carries no usable times; see
     ``_is_deletion``.
+
+    A client's release is also a lifetime-0 row, but with ``state`` 3
+    (measured on Kea 3.2.1 with lease affinity, as ``render_kea`` configures
+    it). It stays a deletion, and says "released" so lease history does too
+    (#6051). A declined lease's row is removed the same way when Kea's
+    probation period ends, with ``state`` 1 (#6096).
     """
     if valid_lifetime == 0:
-        return "expired"
+        return {"1": "declined", "3": "released"}.get(raw.strip(), "expired")
     return _STATE_MAP.get(raw.strip(), "active")
 
 
@@ -178,6 +190,8 @@ def _parse_row(row: list[str]) -> dict[str, Any] | None:
     try:
         ip = row[0].strip()
         mac = row[1].strip() or None
+        if not mac and row[9].strip() == _DECLINED:
+            mac = NO_CLIENT_MAC
         # #428: the server keys leases on (ip, mac) and mac_address is a
         # required field — a MAC-less row can't be mirrored, so skip it
         # rather than 422 the whole batch (mirrors the Windows pull path,

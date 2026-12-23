@@ -10,7 +10,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
-from app.api.tenant_binding import route_is_tenant_aware
+from app.api.tenant_binding import TENANT_REFUSED_DETAIL, route_is_tenant_aware
 from app.api.token_binding import route_honours_token_binding
 from app.core.denial_audit import remember_caller
 from app.core.jwt_compat import JWTError
@@ -248,7 +248,7 @@ def _apply_tenant_scope(db: AsyncSession, request: Request, user: User) -> None:
     if not route_is_tenant_aware(request):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="This endpoint is not available to tenant users",
+            detail=TENANT_REFUSED_DETAIL,
         )
 
 

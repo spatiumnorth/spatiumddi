@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
+import { destinationText } from "@/lib/secretDestination";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   authProvidersApi,
@@ -204,12 +205,26 @@ function destinationOf(configJson: string): Record<string, unknown> | null {
     return null; // mid-edit invalid JSON
   }
   // The structured fields write the backup lists as newline-joined text where
-  // the stored config holds arrays; compare them the same way.
-  const text = (v: unknown) =>
-    Array.isArray(v) ? v.join("\n") : String(v ?? "").trim();
+  // the stored config may hold arrays or nothing.
   return Object.fromEntries(
-    SECRET_DESTINATION_KEYS.map((k) => [k, text(cfg[k])]),
+    SECRET_DESTINATION_KEYS.map((k) => [k, destinationText(k, cfg[k])]),
   );
+}
+
+/** An LDAP config's TLS settings, as the API compares them. */
+function ldapTlsOf(configJson: string) {
+  let cfg: Record<string, unknown>;
+  try {
+    cfg = JSON.parse(configJson || "{}") ?? {};
+  } catch {
+    return null;
+  }
+  return {
+    // Absent means on; an explicit null is off, as the API reads it.
+    useTls: cfg.use_ssl === undefined || !!cfg.use_ssl || !!cfg.start_tls,
+    verifyTls: !cfg.tls_insecure,
+    caPath: String(cfg.tls_ca_cert_file ?? "").trim(),
+  };
 }
 
 interface ProviderForm {
@@ -222,6 +237,8 @@ interface ProviderForm {
   config_json: string;
   secrets_json: string;
   secrets_dirty: boolean;
+  // The "Clear stored secret" checkbox: the only way an edit removes a secret.
+  clear_secrets: boolean;
   // Password-input value for LDAP; empty means "don't replace stored secret".
   bind_password: string;
   // Password-input value for OIDC; same semantics as bind_password.
@@ -245,6 +262,7 @@ function emptyForm(): ProviderForm {
     config_json: JSON.stringify(LDAP_DEFAULTS, null, 2),
     secrets_json: SECRETS_EXAMPLES.ldap,
     secrets_dirty: false,
+    clear_secrets: false,
     bind_password: "",
     oidc_client_secret: "",
     saml_sp_private_key: "",
@@ -252,6 +270,36 @@ function emptyForm(): ProviderForm {
     tacacs_secret: "",
   };
 }
+
+// The one secret each provider type has: the form field that holds it, the key
+// the API stores it under, and what the dialog calls it.
+const SECRET_FIELD = {
+  ldap: {
+    field: "bind_password",
+    key: "bind_password",
+    label: "service bind password",
+  },
+  oidc: {
+    field: "oidc_client_secret",
+    key: "client_secret",
+    label: "client secret",
+  },
+  saml: {
+    field: "saml_sp_private_key",
+    key: "sp_private_key",
+    label: "SP private key",
+  },
+  radius: {
+    field: "radius_secret",
+    key: "secret",
+    label: "RADIUS shared secret",
+  },
+  tacacs: {
+    field: "tacacs_secret",
+    key: "secret",
+    label: "TACACS+ shared secret",
+  },
+} as const;
 
 // Build the payload for the dry-run `/auth-providers/test` endpoint from
 // the live form state. Only the secret for the selected provider type is
@@ -1793,6 +1841,14 @@ function ProviderModal({
   const lastDestination = useRef<Record<string, unknown>>({});
   const parsedDestination = destinationOf(form.config_json);
   if (parsedDestination) lastDestination.current = parsedDestination;
+  const storedTls =
+    mode === "edit" && form.type === "ldap"
+      ? ldapTlsOf(initial.config_json)
+      : null;
+  const lastTls = useRef<ReturnType<typeof ldapTlsOf>>(null);
+  const parsedTls = ldapTlsOf(form.config_json);
+  if (parsedTls) lastTls.current = parsedTls;
+  const formTls = lastTls.current;
   const reask = useCredentialReask(
     lastDestination.current,
     mode === "edit" ? destinationOf(initial.config_json) : null,
@@ -1800,25 +1856,53 @@ function ProviderModal({
       setForm((prev) => ({
         ...prev,
         secrets_dirty: moved,
+        clear_secrets: false,
         bind_password: "",
         oidc_client_secret: "",
         saml_sp_private_key: "",
         radius_secret: "",
         tacacs_secret: "",
       })),
+    storedTls &&
+      formTls && {
+        stored: storedTls,
+        useTls: formTls.useTls,
+        verifyTls: formTls.verifyTls,
+        // Removing the CA path counts as a change, like replacing it.
+        caBundle:
+          formTls.caPath === storedTls.caPath
+            ? ""
+            : formTls.caPath || "(removed)",
+      },
   );
   const askSecret = reask.asks(initialProvider?.has_secrets);
-  const enteredSecret =
-    form.type === "ldap"
-      ? form.bind_password
-      : form.type === "oidc"
-        ? form.oidc_client_secret
-        : form.type === "saml"
-          ? form.saml_sp_private_key
-          : form.type === "radius"
-            ? form.radius_secret
-            : form.tacacs_secret;
-  const mustEnterSecret = askSecret && !enteredSecret.trim();
+  const enteredSecret = form[SECRET_FIELD[form.type].field];
+  const mustEnterSecret =
+    askSecret && !form.clear_secrets && !enteredSecret.trim();
+  const hasStoredSecret = mode === "edit" && !!initialProvider?.has_secrets;
+  // Save would keep the stored secret, so Test uses it too: the saved provider
+  // is probed, not the form with no secret.
+  const keepsStoredSecret =
+    hasStoredSecret &&
+    !askSecret &&
+    !form.clear_secrets &&
+    !enteredSecret.trim();
+  const storedPlaceholder =
+    hasStoredSecret && !askSecret ? "(stored — leave blank to keep)" : null;
+
+  function setClearSecrets(clear: boolean) {
+    // The box disables the field, so nothing typed there is left to send.
+    setForm((prev) => ({
+      ...prev,
+      clear_secrets: clear,
+      bind_password: "",
+      oidc_client_secret: "",
+      saml_sp_private_key: "",
+      radius_secret: "",
+      tacacs_secret: "",
+    }));
+    setJsonError("");
+  }
 
   function handleTypeChange(newType: AuthProviderType) {
     // Swap the scaffolds for the new type if the user hasn't meaningfully
@@ -2032,6 +2116,7 @@ function ProviderModal({
               {mode === "edit" &&
                 initialProvider?.has_secrets &&
                 !form.secrets_dirty &&
+                !form.clear_secrets &&
                 !askSecret && (
                   <button
                     onClick={() => set("secrets_dirty", true)}
@@ -2042,18 +2127,21 @@ function ProviderModal({
                 )}
             </div>
 
-            {askSecret && (
-              <p className="mb-2 text-xs text-muted-foreground">{reask.hint}</p>
+            {askSecret && !form.clear_secrets && (
+              <p className="mb-2 text-xs text-muted-foreground">
+                {reask.hint} Or clear the stored secret below.
+              </p>
             )}
             {mode === "edit" &&
             initialProvider?.has_secrets &&
             !form.secrets_dirty &&
             !askSecret ? (
-              <div className="rounded-md border bg-muted px-3 py-2 text-xs text-muted-foreground">
-                <ShieldCheck className="mr-1 inline h-3 w-3" /> Secrets are
-                stored. They will be left untouched unless you click
-                &ldquo;Replace&rdquo;.
-              </div>
+              !form.clear_secrets && (
+                <div className="rounded-md border bg-muted px-3 py-2 text-xs text-muted-foreground">
+                  <ShieldCheck className="mr-1 inline h-3 w-3" /> Secrets are
+                  stored. They are kept unless you replace or clear them.
+                </div>
+              )
             ) : form.type === "ldap" ? (
               <div>
                 <label
@@ -2071,7 +2159,8 @@ function ProviderModal({
                     set("bind_password", e.target.value);
                     set("secrets_dirty", true);
                   }}
-                  placeholder="••••••••"
+                  disabled={form.clear_secrets}
+                  placeholder={storedPlaceholder ?? "••••••••"}
                   className="mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm"
                 />
               </div>
@@ -2092,7 +2181,8 @@ function ProviderModal({
                     set("oidc_client_secret", e.target.value);
                     set("secrets_dirty", true);
                   }}
-                  placeholder="••••••••"
+                  disabled={form.clear_secrets}
+                  placeholder={storedPlaceholder ?? "••••••••"}
                   className="mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm"
                 />
               </div>
@@ -2114,7 +2204,11 @@ function ProviderModal({
                     set("secrets_dirty", true);
                   }}
                   rows={4}
-                  placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
+                  disabled={form.clear_secrets}
+                  placeholder={
+                    storedPlaceholder ??
+                    "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+                  }
                   className="mt-1 w-full rounded-md border bg-background px-3 py-2 font-mono text-xs"
                 />
               </div>
@@ -2135,7 +2229,8 @@ function ProviderModal({
                     set("radius_secret", e.target.value);
                     set("secrets_dirty", true);
                   }}
-                  placeholder="••••••••"
+                  disabled={form.clear_secrets}
+                  placeholder={storedPlaceholder ?? "••••••••"}
                   className="mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm"
                 />
               </div>
@@ -2156,22 +2251,43 @@ function ProviderModal({
                     set("tacacs_secret", e.target.value);
                     set("secrets_dirty", true);
                   }}
-                  placeholder="••••••••"
+                  disabled={form.clear_secrets}
+                  placeholder={storedPlaceholder ?? "••••••••"}
                   className="mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm"
                 />
               </div>
             )}
+            {hasStoredSecret && (
+              <label className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={form.clear_secrets}
+                  onChange={(e) => setClearSecrets(e.target.checked)}
+                />
+                Clear stored secret
+              </label>
+            )}
+            {form.clear_secrets && (
+              <p role="alert" className="mt-1 text-xs text-destructive">
+                Saving removes the stored {SECRET_FIELD[form.type].label}.
+                Sign-in and connection tests that need it will fail until you
+                enter a new one.
+              </p>
+            )}
           </div>
 
           {/* Test connection — all provider types, both create and edit.
-              In create mode (or edit mode with dirty secrets) we pass a
-              dryRunPayload so the backend uses the unsaved form state. */}
+              In create mode (or edit mode when Save would change the secret)
+              we pass a dryRunPayload so the backend uses the unsaved form
+              state. */}
           <div className="border-t pt-4">
             <TestConnectionPanel
               providerId={mode === "edit" ? initialProvider?.id : undefined}
               providerType={form.type}
               dryRunPayload={
-                mode === "create" || form.secrets_dirty
+                mode === "create" ||
+                form.clear_secrets ||
+                (form.secrets_dirty && !keepsStoredSecret)
                   ? () => buildDryRunPayload(form)
                   : undefined
               }
@@ -2204,7 +2320,11 @@ function ProviderModal({
             disabled={saving || !form.name.trim() || mustEnterSecret}
             className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
-            {saving ? "Saving…" : "Save"}
+            {saving
+              ? "Saving…"
+              : form.clear_secrets
+                ? "Save and clear secret"
+                : "Save"}
           </button>
         </div>
       </div>
@@ -2304,6 +2424,7 @@ export function AuthProvidersPage() {
       config_json: configJson,
       secrets_json: SECRETS_EXAMPLES[p.type],
       secrets_dirty: false,
+      clear_secrets: false,
       bind_password: "",
       oidc_client_secret: "",
       saml_sp_private_key: "",
@@ -2342,49 +2463,12 @@ export function AuthProvidersPage() {
 
   function handleSave(form: ProviderForm) {
     const config = JSON.parse(form.config_json || "{}");
-    let secrets: Record<string, unknown> | null | undefined;
-    if (form.type === "ldap") {
-      if (form.secrets_dirty && form.bind_password) {
-        secrets = { bind_password: form.bind_password };
-      } else if (form.secrets_dirty && !form.bind_password) {
-        secrets = {}; // clear stored secret
-      } else {
-        secrets = undefined; // leave untouched
-      }
-    } else if (form.type === "oidc") {
-      if (form.secrets_dirty && form.oidc_client_secret) {
-        secrets = { client_secret: form.oidc_client_secret };
-      } else if (form.secrets_dirty && !form.oidc_client_secret) {
-        secrets = {};
-      } else {
-        secrets = undefined;
-      }
-    } else if (form.type === "saml") {
-      if (form.secrets_dirty && form.saml_sp_private_key) {
-        secrets = { sp_private_key: form.saml_sp_private_key };
-      } else if (form.secrets_dirty && !form.saml_sp_private_key) {
-        secrets = {};
-      } else {
-        secrets = undefined;
-      }
-    } else if (form.type === "radius") {
-      if (form.secrets_dirty && form.radius_secret) {
-        secrets = { secret: form.radius_secret };
-      } else if (form.secrets_dirty && !form.radius_secret) {
-        secrets = {};
-      } else {
-        secrets = undefined;
-      }
-    } else {
-      // tacacs
-      if (form.secrets_dirty && form.tacacs_secret) {
-        secrets = { secret: form.tacacs_secret };
-      } else if (form.secrets_dirty && !form.tacacs_secret) {
-        secrets = {};
-      } else {
-        secrets = undefined;
-      }
-    }
+    // A blank field leaves `secrets` out, which keeps the stored one; only the
+    // "Clear stored secret" box sends the empty dict that removes it (#6083).
+    const { field, key } = SECRET_FIELD[form.type];
+    let secrets: Record<string, unknown> | undefined;
+    if (form.clear_secrets) secrets = {};
+    else if (form[field].trim()) secrets = { [key]: form[field] };
 
     if (modalMode === "create") {
       createMut.mutate({
@@ -2395,7 +2479,7 @@ export function AuthProvidersPage() {
         auto_create_users: form.auto_create_users,
         auto_update_users: form.auto_update_users,
         config,
-        secrets: secrets === undefined ? null : secrets,
+        secrets: secrets ?? null,
       });
     } else if (editing) {
       // Send only what the operator changed against what the dialog read

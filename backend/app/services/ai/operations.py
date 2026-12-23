@@ -61,6 +61,7 @@ from app.services.dns.zone_synthesis import unauthored_zone_error
 from app.services.ipam.address_create_rules import (
     boundary_address_refusal,
     holds_address,
+    reservation_hold_refusal,
     take_address_row,
 )
 from app.services.ipam.probe_policy import check_probe_target
@@ -707,6 +708,11 @@ async def _preview_create_ip_address(
             f" — note: address is already recorded with status "
             f"{existing.status!r}; apply will fail unless you delete it first"
         )
+    elif await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid):
+        suffix = (
+            " — note: a DHCP reservation holds this address; apply will fail unless "
+            "the MAC (or DUID) is the reservation's"
+        )
 
     parts = [
         f"Create IP {args.address}",
@@ -959,7 +965,9 @@ async def _validate_submit_create_ip_address(
     assert_subnet_takes_addresses(subnet)
     assert_static_dhcp_has_mac(args.status, args.mac_address, args.duid, args.address)
     assert_not_boundary_address(subnet, args.address)
-    await assert_address_unallocated(db, subnet.id, args.address)
+    await assert_address_unallocated(
+        db, subnet.id, args.address, mac_address=args.mac_address, duid=args.duid
+    )
     reason = await _static_dhcp_scope_error(db, subnet, args)
     if reason is not None:
         raise HTTPException(status_code=422, detail=reason)
@@ -1040,6 +1048,9 @@ async def _apply_create_ip_address(
             f"Address {args.address} is already allocated in subnet {subnet.network} "
             f"(status={existing.status})"
         )
+    held = await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid)
+    if held is not None:
+        raise ValueError(held)
 
     if args.duid and ":" not in args.address:
         raise ValueError("duid is only valid on an IPv6 address")
@@ -4210,18 +4221,27 @@ async def _validate_submit_create_dhcp_static(
 async def _assert_static_hostname_fits_zone(
     db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
 ) -> None:
-    """422 for a hostname the reservation's zone cannot hold, as REST create (#5258).
+    """422 for a hostname the reservation's zone cannot hold, as REST create (#5258),
+    and its 409 for a name that is one of the address's own aliases (#6028).
 
     The refusal names the zone only to a user who can read it."""
     from fastapi import HTTPException  # noqa: PLC0415
 
-    from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
+    from app.services.dhcp.static_ipam import (  # noqa: PLC0415
+        static_hostname_alias_error,
+        static_hostname_zone_error,
+    )
 
     name_err = await static_hostname_zone_error(
         db, scope, args.hostname, args.ip_address, user=user
     )
     if name_err is not None:
         raise HTTPException(status_code=422, detail=name_err)
+    alias_err = await static_hostname_alias_error(
+        db, scope, args.hostname, args.ip_address, user=user
+    )
+    if alias_err is not None:
+        raise HTTPException(status_code=409, detail=alias_err)
 
 
 async def _apply_create_dhcp_static(
@@ -5222,6 +5242,34 @@ _APPL_VALID_ROLES = {
 _APPL_DNS_ROLES = {"dns-bind9", "dns-powerdns", "dns-technitium"}
 
 
+async def _assign_role_blocklist_warning(
+    db: AsyncSession, user: User, row: Any, args: AssignApplianceRoleArgs
+) -> str | None:
+    """#6052 — a DNS server this assignment moves into, or starts in, a group
+    whose blocklists its engine does not apply. A warning, never a refusal."""
+    from app.models.dns import DNSServerGroup  # noqa: PLC0415
+    from app.services.appliance.ownership import (  # noqa: PLC0415
+        DNS_ROLE_DRIVER,
+        current_dns_drivers,
+    )
+    from app.services.dns.blocklist_coverage import unapplied_blocklist_warning  # noqa: PLC0415
+
+    drivers = [DNS_ROLE_DRIVER[r] for r in args.roles if r in DNS_ROLE_DRIVER]
+    if not drivers:
+        return None
+    if "dns_group_id" in args.model_fields_set:
+        group_id = UUID(args.dns_group_id) if args.dns_group_id else None
+    else:
+        group_id = row.assigned_dns_group_id
+    engine_kept = drivers[0] in current_dns_drivers(row)
+    if group_id is None or (group_id == row.assigned_dns_group_id and engine_kept):
+        return None
+    group = await db.get(DNSServerGroup, group_id)
+    if group is None:
+        return None
+    return await unapplied_blocklist_warning(db, user, group, drivers[0])
+
+
 async def _preview_assign_appliance_role(
     db: AsyncSession, user: User, args: AssignApplianceRoleArgs
 ) -> PreviewResult:
@@ -5303,6 +5351,8 @@ async def _preview_assign_appliance_role(
     if move_problems:
         return PreviewResult(ok=False, detail=" ".join(move_problems))
 
+    blocklist_warning = await _assign_role_blocklist_warning(db, user, row, args)
+
     preview_lines = [
         f"Assign roles to **{row.hostname}** ({appliance_uuid})",
         f"roles: {', '.join(args.roles) if args.roles else '(idle)'}",
@@ -5315,6 +5365,8 @@ async def _preview_assign_appliance_role(
         preview_lines.append(f"dhcp_group_id: {args.dhcp_group_id}")
     elif "dhcp_group_id" in args.model_fields_set:
         preview_lines.append("dhcp_group_id: (unassigned — clears the current group)")
+    if blocklist_warning:
+        preview_lines.append(f"Warning: {blocklist_warning}")
     preview_lines.append(
         "The supervisor's next heartbeat reads the new role set + "
         "starts / stops service containers accordingly."

@@ -511,14 +511,15 @@ function StatusDot({ status }: { status: string }) {
 // ── Zones tab ─────────────────────────────────────────────────────────────
 
 function ZonesTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-zone-state", serverId],
     queryFn: () => dnsApi.getServerZoneState(serverId),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's zone state" />;
 
   return (
     <div className="space-y-3">
@@ -662,14 +663,15 @@ function ZoneRow({ z }: { z: DNSPerServerZoneStateEntry }) {
 // ── Sync tab ──────────────────────────────────────────────────────────────
 
 function SyncTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-pending-ops", serverId],
     queryFn: () => dnsApi.getServerPendingOps(serverId),
-    refetchInterval: 15_000,
+    refetchInterval: pollUnlessRefused(15_000),
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's pending changes" />;
 
   const states: Array<[string, "warning" | "good" | "bad" | undefined]> = [
     ["pending", "warning"],
@@ -767,14 +769,15 @@ function OpRow({ op }: { op: DNSPendingOpEntry }) {
 // ── Events tab ────────────────────────────────────────────────────────────
 
 function EventsTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-recent-events", serverId],
     queryFn: () => dnsApi.getServerRecentEvents(serverId),
     refetchInterval: 60_000,
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's events" />;
 
   if (data.items.length === 0) {
     return (
@@ -978,20 +981,25 @@ function StatsTab({ serverId }: { serverId: string }) {
     refetchInterval: pollUnlessRefused(60_000),
   });
 
-  // Convert per-bucket counters to per-second rates so the chart axis
-  // is stable across windows (60 s buckets at 1h/6h, 300 s at 7d).
+  // Convert per-bucket counters to per-second rates so the chart axis is
+  // stable across windows (60 s buckets at 1h/6h, 300 s at 24h/7d). Divide by
+  // the seconds a point covers, not the bucket width: the newest bucket is
+  // still filling (#942, #6213).
   const points = useMemo(() => {
     if (!ts.data) return [];
     const bs = ts.data.bucket_seconds || 60;
-    return ts.data.points.map((p) => ({
-      t: formatBucket(p.t, bs >= 3600),
-      qps: round2(p.queries_total / bs),
-      noerror: round2(p.noerror / bs),
-      nxdomain: round2(p.nxdomain / bs),
-      servfail: round2(p.servfail / bs),
-      rrl_dropped: round2(p.rate_dropped / bs),
-      rrl_slipped: round2(p.rate_slipped / bs),
-    }));
+    return ts.data.points.map((p) => {
+      const secs = p.covered_seconds || bs;
+      return {
+        t: formatBucket(p.t, bs >= 3600),
+        qps: round2(p.queries_total / secs),
+        noerror: round2(p.noerror / secs),
+        nxdomain: round2(p.nxdomain / secs),
+        servfail: round2(p.servfail / secs),
+        rrl_dropped: round2(p.rate_dropped / secs),
+        rrl_slipped: round2(p.rate_slipped / secs),
+      };
+    });
   }, [ts.data]);
 
   // Only surface the RRL lines once the server has actually dropped/slipped
@@ -1232,7 +1240,8 @@ function ConfigTab({ serverId }: { serverId: string }) {
       </p>
     );
   }
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="the rendered configuration" />;
 
   if (data.files.length === 0) {
     return (
@@ -1369,9 +1378,9 @@ function LoadingBlock() {
   );
 }
 
-function ErrorBlock({ error, what }: { error?: unknown; what?: string }) {
+function ErrorBlock({ error, what }: { error: unknown; what: string }) {
   // A refusal is the reader's permissions, not a fault (#2700).
-  if (error && what && isRefused(error)) {
+  if (isRefused(error)) {
     return (
       <p
         role="alert"
@@ -1387,7 +1396,11 @@ function ErrorBlock({ error, what }: { error?: unknown; what?: string }) {
       className="flex items-center justify-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 py-8 text-sm text-destructive"
     >
       <Activity className="h-4 w-4" />
-      Failed to load — try again
+      {error ? (
+        <ListReadError error={error} what={what} />
+      ) : (
+        "Failed to load — try again"
+      )}
     </div>
   );
 }

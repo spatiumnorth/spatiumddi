@@ -245,7 +245,7 @@ Common failures:
 |---|---|
 | `WinRMTransportError: 401` | Wrong username/password, wrong transport, or `AllowUnencrypted=false` with `use_tls: false`. |
 | `WinRMTransportError: 500 ... Access is denied.` | Account is authenticated but not in `DnsAdmins` / `DHCP Users`. |
-| Connection timeout | Firewall, wrong port, or WinRM listener not running. |
+| `cannot connect to <host>:<port> within 10s` | Firewall, wrong port, or WinRM listener not running. SpatiumDDI tries the port for 10 seconds before every WinRM call. |
 | `SSL CERTIFICATE_VERIFY_FAILED` | Self-signed WinRM cert — set `verify_tls: false` on the credentials. |
 
 For DNS Path A (RFC 2136), check the zone's "Dynamic updates" setting and try `nsupdate` by hand from the SpatiumDDI host:

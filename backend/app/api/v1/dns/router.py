@@ -54,7 +54,7 @@ from app.api.pagination import (
     paginate,
 )
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
-from app.api.v1._common import WinRMSettings, winrm_settings_from_blob
+from app.api.v1._common import WinRMSettings, verify_tls_from_blob, winrm_settings_from_blob
 from app.config import settings
 from app.core.agent_wake import (
     appliance_channel,
@@ -88,6 +88,10 @@ from app.core.permissions import (
 )
 from app.core.responses import CsvResponse, DnsZoneResponse, ZipResponse
 from app.core.stored_secret_guard import (
+    VERIFY_TLS_DEFAULTS,
+    WINRM_TLS_DEFAULTS,
+    require_secret_for_changed_connection,
+    require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
 )
@@ -97,6 +101,7 @@ from app.drivers.dns import _DRIVERS as _DNS_DRIVERS
 from app.drivers.dns import (
     CREDENTIALED_DNS_DRIVERS,
     TOPOLOGY_PULL_DRIVERS,
+    blocklist_capable,
     get_driver,
     is_agentless,
     supports_topology_pull,
@@ -166,6 +171,7 @@ from app.services.dns import (
     technitium_api_scope,
 )
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
+from app.services.dns.blocklist_coverage import unapplied_blocklist_warning
 from app.services.dns.bundle_dirty import mark_bundles_dirty
 from app.services.dns.cname_conflict import (
     APEX_CNAME_DETAIL,
@@ -429,6 +435,7 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /groups/{group_id}/tsig-keys/{key_id}/rotate": _G,
     "DELETE /groups/{group_id}/tsig-keys/{key_id}": _G,
     "GET /groups/{group_id}/memory-estimate": _G,
+    "GET /groups/{group_id}/blocklist-coverage": _G,
     "GET /groups/{group_id}/views": _G,
     "POST /groups/{group_id}/views": _G,
     "PUT /groups/{group_id}/views/{view_id}": _G,
@@ -1140,6 +1147,9 @@ class ServerResponse(BaseModel):
     # null otherwise). Lets the edit dialog show what is stored, so an
     # untouched save sends nothing and keeps it. Never carries the secrets.
     winrm_settings: WinRMSettings | None = None
+    # The stored certificate check of a technitium_api server with readable
+    # credentials (null otherwise), so the edit dialog shows what is stored.
+    verify_tls: bool | None = None
     is_agentless: bool
     # Agent-state fields used by the Server Detail modal — surfacing
     # these lets operators answer "what's this server doing right now"
@@ -1158,6 +1168,11 @@ class ServerResponse(BaseModel):
     # Per-server maintenance mode (issue #182).
     maintenance_mode: bool = False
     maintenance_started_at: datetime | None = None
+    # #6052 — the driver renders the blocklists of its group.
+    applies_blocklists: bool = True
+    # #6052 — set only on the answer to a save that moved the server, or
+    # changed its driver, into a group whose lists it does not apply.
+    move_warnings: list[str] = Field(default_factory=list)
     # #882 — last config-apply verdict reported by the agent.
     # ``ok`` / ``reverted`` / ``revert_failed`` / ``no_previous``; NULL when
     # the agent has never reported (a pre-#882 agent, or an agentless driver
@@ -1245,6 +1260,7 @@ class ServerResponse(BaseModel):
             port=s.port,
             api_port=s.api_port,
             roles=list(s.roles or []),
+            applies_blocklists=blocklist_capable(s.driver),
             status=s.status,
             is_enabled=s.is_enabled,
             last_sync_at=s.last_sync_at,
@@ -1254,6 +1270,11 @@ class ServerResponse(BaseModel):
             winrm_settings=(
                 winrm_settings_from_blob(s.credentials_encrypted)
                 if s.driver == "windows_dns"
+                else None
+            ),
+            verify_tls=(
+                verify_tls_from_blob(s.credentials_encrypted)
+                if s.driver == "technitium_api"
                 else None
             ),
             is_agentless=is_agentless(s.driver),
@@ -3119,6 +3140,30 @@ async def delete_group(group_id: uuid.UUID, db: DB, current_user: SuperAdmin) ->
 # ── DNS Server endpoints ────────────────────────────────────────────────────
 
 
+class BlocklistCoverageResponse(BaseModel):
+    warning: str | None
+
+
+@router.get("/groups/{group_id}/blocklist-coverage", response_model=BlocklistCoverageResponse)
+async def blocklist_coverage(
+    group_id: uuid.UUID,
+    db: DB,
+    current_user: CurrentUser,
+    driver: str = Query(..., description="Driver of the server about to join the group"),
+) -> BlocklistCoverageResponse:
+    """Asked before a server is moved or added into this group (#6052): would
+    it leave the group's blocklists unapplied? ``warning`` is null when it
+    would not, and for a caller who may not read blocklists."""
+    group = await _require_group(group_id, db)
+    if driver not in VALID_DRIVERS:
+        raise HTTPException(
+            status_code=422, detail=f"driver must be one of {sorted(VALID_DRIVERS)}"
+        )
+    return BlocklistCoverageResponse(
+        warning=await unapplied_blocklist_warning(db, current_user, group, driver)
+    )
+
+
 @router.get("/groups/{group_id}/servers", response_model=list[ServerResponse])
 async def list_servers(group_id: uuid.UUID, db: DB, _: CurrentUser) -> list[ServerResponse]:
     await _require_group(group_id, db)
@@ -3481,6 +3526,12 @@ async def update_server(
                 # value, so an edit that omits the TLS settings never resets
                 # them to the create defaults.
                 existing = decrypt_dict(server.credentials_encrypted)
+                require_secret_for_weaker_tls(
+                    existing,
+                    patch,
+                    secret="password",
+                    defaults=WINRM_TLS_DEFAULTS,
+                )
                 before_creds = dict(existing)
                 existing.update(patch)
                 server.credentials_encrypted = encrypt_dict(existing)
@@ -3556,7 +3607,18 @@ async def update_server(
                     secrets={"api_token": merged.get("api_token")},
                     blank_keeps=("api_token",),
                 )
-            merged.update(body.cloud_credentials)
+            patch = dict(body.cloud_credentials)
+            # A null keeps the stored setting. Stored, the driver would read it
+            # as "do not verify".
+            if patch.get("verify_tls", True) is None:
+                del patch["verify_tls"]
+            require_secret_for_weaker_tls(
+                merged,
+                patch,
+                secret="api_token",
+                defaults=VERIFY_TLS_DEFAULTS,
+            )
+            merged.update(patch)
             await _validate_driver_credentials(server.driver, merged)
             server.credentials_encrypted = encrypt_dict(merged)
             changes["cloud_credentials_set"] = True
@@ -3636,7 +3698,13 @@ async def update_server(
     collect_wake(dns_group_channel(server.group_id), dns_server_channel(server.id))
     await db.commit()
     await db.refresh(server)
-    return ServerResponse.from_model(server)
+    response = ServerResponse.from_model(server)
+    if move_result is not None or "driver" in changed_keys(before, changes):
+        warning = await unapplied_blocklist_warning(
+            db, current_user, await _require_group(server.group_id, db), server.driver
+        )
+        response.move_warnings = [warning] if warning else []
+    return response
 
 
 @router.delete(
@@ -3897,6 +3965,12 @@ async def test_windows_credentials_endpoint(
                     detail="Server has no stored credentials to merge against",
                 )
             existing = decrypt_dict(srv.credentials_encrypted)
+            require_secret_for_changed_connection(
+                SimpleNamespace(**{**WINRM_TLS_DEFAULTS, **existing, "host": srv.host}),
+                {**creds, "host": body.host},
+                destination=("host",),
+                secrets={"password": existing.get("password")},
+            )
             existing.update(creds)
             creds = existing
         creds.setdefault("transport", "ntlm")
@@ -3912,6 +3986,12 @@ async def test_windows_credentials_endpoint(
         if not srv.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
         creds = decrypt_dict(srv.credentials_encrypted)
+        require_secret_for_changed_connection(
+            srv,
+            {"host": body.host},
+            destination=("host",),
+            secrets={"password": creds.get("password")},
+        )
         host = body.host or srv.host
     else:
         raise HTTPException(
@@ -12003,7 +12083,12 @@ async def update_record(
             "weight": record.weight,
             "port": record.port,
         }
-        if name_changed:
+        # #6156 — Windows never replaces its apex NS set, so an edited apex NS
+        # value has to be retracted by name, like a renamed record.
+        apex_ns_repoint = (
+            record.record_type == "NS" and record.name == "@" and record.value != before_value
+        )
+        if name_changed or apex_ns_repoint:
             # #1773 — a rename is delete-at-old-name + create-at-new-name: an
             # "update" replaces the RRset AT the new name and never touches
             # the old one, so the old name stayed served (#492 fixed only the
