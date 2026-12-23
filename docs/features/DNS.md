@@ -772,6 +772,28 @@ so there is no private-key custody.
   (`POST .../dnssec/rollover`) enqueues a `dnssec_rollover` op; the agent
   runs `rndc dnssec -rollover -key <tag>`. Routine rollover is automatic
   per the policy — this is the "roll now" escape hatch.
+- **Moving a signed zone to a single key (#6011).** Deleting a policy,
+  signing a zone again with `policy_id: null`, or editing a policy can move a
+  KSK + ZSK zone to one combined key (CSK). On BIND9 (9.20) doing that in one
+  step can leave the zone with no signatures at all once the old ZSK is
+  withdrawn, about a day later. So the agent first gives the zone a transition
+  policy (`spatium-csk-move--…`) that keeps the old KSK beside the new CSK, has
+  the CSK sign every name (`rndc sign`) while the old signatures are still
+  there, and applies the CSK policy once the old ZSK is gone. The old KSK then
+  retires as in any KSK rollover, waiting for `rndc dnssec -checkds` to see the
+  parent's DS move; until then it keeps signing the DNSKEY set, so the zone
+  stays valid from the old DS however long that is. The agent also asks named,
+  with DO, once a minute for each signed zone's NS set, a name that does not
+  exist and a few of its records (a later change signs the apex again, so the
+  NS set alone does not tell): a zone served without signatures is signed
+  again from its raw copy (taken out of the configuration
+  and put back, as a start of the agent does), and one that stays unsigned is
+  named on the server row. Upgrading restarts the agent, which signs every zone
+  afresh. Do **not** mend such a zone with `rndc sign` or Unsign + Sign: with
+  the old KSK retiring, both leave the DNSKEY set signed by the CSK alone, so
+  the zone is bogus until the parent's DS moves. PowerDNS and Technitium have
+  no such move: their agents sign only a zone that has no keys, always with a
+  KSK + ZSK pair.
 - **Key cleanup (#2309).** When a zone stops being signed on a BIND9
   server — unsigned, deleted, or moved to another group — the agent removes
   its `K<zone>.+…` files from the key directory once the zone has stayed
@@ -2485,7 +2507,7 @@ Two scheduled reconciliation jobs complement the live sync path (`_sync_dns_reco
 
 ### 14.1 IPAM → DNS Reconciliation
 
-Catches drift between IPAM's expected records (every IP with a hostname + DNS zone pinned) and SpatiumDDI's DNS DB. Creates missing A/AAAA/PTR records and (optionally) updates mismatched ones.
+Catches drift between IPAM's expected records (every IP with a hostname + DNS zone pinned) and SpatiumDDI's DNS DB. Creates missing A/AAAA/PTR records and (optionally) updates mismatched ones, among them a CNAME alias of an address still pointing at a name the address no longer has ([IPAM.md](IPAM.md), #6028).
 
 | Setting | Default | Description |
 |---|---|---|

@@ -10,7 +10,9 @@ Drift buckets:
 - **mismatched**: A record exists for the IP but its name/value differs from
                   what IPAM would create today (e.g. hostname was renamed but
                   the record didn't update, or someone edited the record
-                  manually in BIND).
+                  manually in BIND). Also a CNAME alias whose target is a
+                  name the address no longer has (#6028), unless an operator
+                  pointed it elsewhere.
 - **stale**:      A DNSRecord exists with ``auto_generated=True`` and an
                   ``ip_address_id`` that no longer points at a live address in
                   this subnet. Most commonly: the IPAddress was deleted but
@@ -38,6 +40,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dns_names import host_in_zone_error, publishable_host_owner_error
 from app.models.dns import DNSRecord, DNSServerGroup, DNSView, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.dns.alias_targets import (
+    cname_alias_target,
+    fqdn_key,
+    hand_edited_values,
+    host_names,
+)
 from app.services.dns.record_identity import (
     address_value_key,
     ptr_target_key,
@@ -68,7 +76,7 @@ class MismatchItem:
     record_id: uuid.UUID
     ip_id: uuid.UUID
     ip_address: str
-    record_type: Literal["A", "AAAA", "PTR"]
+    record_type: Literal["A", "AAAA", "PTR", "CNAME"]
     zone_id: uuid.UUID
     zone_name: str
     current_name: str
@@ -1114,6 +1122,13 @@ async def compute_subnet_dns_drift(
         for ip_row in ips
         for z in forward_zone_ids_in_order(ip_row.forward_zone_id, ip_row.extra_zone_ids)
     }
+    # A CNAME alias may live in a zone the address has since left (#6028).
+    wanted_zone_ids |= {
+        r.zone_id
+        for rs in recs_by_ip.values()
+        for r in rs
+        if r.ip_alias and r.record_type == "CNAME"
+    }
     zones_by_id: dict[uuid.UUID, DNSZone] = {}
     if wanted_zone_ids:
         zones_by_id = {
@@ -1123,6 +1138,9 @@ async def compute_subnet_dns_drift(
             .all()
         }
     extra_zones_by_id = {zid: z for zid, z in zones_by_id.items() if ipam_authors_zone(z)}
+    # CNAME aliases not at a current name of their address, judged together
+    # after the walk so their edit history is one query (#6028).
+    stray_aliases: list[tuple[IPAddress, DNSRecord, DNSZone, str]] = []
     if forward_zone is not None:
         zones_by_id.setdefault(forward_zone.id, forward_zone)
 
@@ -1388,6 +1406,20 @@ async def compute_subnet_dns_drift(
                             )
                         )
 
+        # ── CNAME aliases (#6028) ────────────────────────────────────────────
+        if ip_zone and not unpublishable:
+            host_zones = [ip_zone.name, *(z.name for z in extra_zones)]
+            current = host_names(ip.hostname.lower(), host_zones)
+            for r in recs_by_ip.get(ip.id, []):
+                if not (r.ip_alias and r.record_type == "CNAME") or fqdn_key(r.value) in current:
+                    continue
+                alias_zone = zones_by_id.get(r.zone_id)
+                if alias_zone is None or not ipam_authors_zone(alias_zone):
+                    continue
+                target = cname_alias_target(ip.hostname.lower(), alias_zone.name, host_zones)
+                if target != fqdn_key(f"{r.name}.{alias_zone.name}"):
+                    stray_aliases.append((ip, r, alias_zone, target))
+
         # ── Reverse PTR ──────────────────────────────────────────────────────
         # Require BOTH zones: a PTR value has to be an FQDN, which means we
         # need a forward zone to supply the domain. Without a forward zone,
@@ -1501,6 +1533,25 @@ async def compute_subnet_dns_drift(
             f"reverse zone is pinned to one view: {pinned}. Their PTR records answer "
             "in that view only, so the other views serve the names with no reverse. "
             "Set the reverse zone's view to none (Edit Zone) to serve it in every view."
+        )
+
+    edited = await hand_edited_values(db, [r.id for _, r, _, _ in stray_aliases])
+    for ip, r, alias_zone, target in stray_aliases:
+        if r.id in edited:
+            continue
+        report.mismatched.append(
+            MismatchItem(
+                record_id=r.id,
+                ip_id=ip.id,
+                ip_address=str(ip.address),
+                record_type="CNAME",
+                zone_id=alias_zone.id,
+                zone_name=alias_zone.name,
+                current_name=r.name,
+                current_value=r.value,
+                expected_name=r.name,
+                expected_value=target,
+            )
         )
 
     report.missing = await _drop_operator_held(db, report.missing)
