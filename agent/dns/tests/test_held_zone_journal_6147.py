@@ -64,6 +64,9 @@ class Named:
     refuse the journal. A raw read is the signed copy, at serial 12."""
 
     out_of_sync = False
+    #: ``named-compilezone`` cannot write its output (a full disk), which it
+    #: reports like a zone it refuses.
+    cannot_write = False
 
     def __call__(self, cmd: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess:
         cmd = [str(c) for c in cmd]
@@ -72,6 +75,8 @@ class Named:
             return subprocess.CompletedProcess(cmd, 1, "no address records", "")
         if tool != "named-compilezone":
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if self.cannot_write:
+            return subprocess.CompletedProcess(cmd, 1, "flush: disc full", "")
         journal = source.with_name(source.name + ".jnl")
         out = Path(cmd[cmd.index("-o") + 1])
         if "raw" in cmd:
@@ -168,6 +173,19 @@ def test_a_journal_that_does_not_fit_the_file_is_left_out(
 
     assert live.read_text() == before
     assert not _journal_of(live).exists()
+
+
+def test_a_journal_is_not_dropped_when_nothing_can_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: Named
+) -> None:
+    live = _served(tmp_path, monkeypatch)
+    before = live.read_text()
+    named.cannot_write = True
+
+    _driver(tmp_path, monkeypatch).apply_config(_bundle(bad=True))
+
+    assert live.read_text() == before
+    assert _journal_of(live).read_text() == _newer()
 
 
 def test_a_held_signed_zone_is_numbered_past_what_was_served(

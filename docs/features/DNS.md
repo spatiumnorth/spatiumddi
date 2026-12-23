@@ -3176,9 +3176,11 @@ journal, is not read back.
 the zone file together with the journal beside it, where the newest records
 wait until named writes the file. On a running named the journal is linked
 next to the kept file. At a start the agent writes out the file with the
-journal applied, which is what named would have loaded; a journal that does not
-fit its file is left out, as named would. This holds for every primary zone,
-dynamic or not.
+journal applied, which is what named would have loaded. A journal that does not
+fit its file is left out, because named does not load a zone over one. With no
+room to stage the kept copy it goes in by hard link, and where that fails too
+the apply fails with nothing changed. This holds for every primary zone, dynamic
+or not.
 
 **A mirror the third party deleted stays deleted.** The reverse also happens
 inside that window: a third party deletes a record the ingest has already

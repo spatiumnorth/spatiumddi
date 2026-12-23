@@ -3143,9 +3143,9 @@ def _named_zone_state(
     says nothing about the zone. :class:`_Unloadable` when the checker read
     it and refused it, which is a verdict on the file.
 
-    A journal that does not start at the file's serial is one named itself
-    would discard on load ("journal out of sync"), so the file is then read
-    alone, as named would."""
+    A journal that does not start at the file's serial is one named does not
+    load the zone over ("journal out of sync"), so the file is then read
+    alone."""
     try:
         with zone_file.open("rb") as fh:
             fh.read(1)
@@ -3175,7 +3175,7 @@ def _named_zone_state(
                         "bind9_zone_journal_unreadable",
                         zone=zname,
                         file=str(zone_file),
-                        detail="read the zone file without its journal, as named would",
+                        detail="the journal does not apply; read the zone file without it",
                     )
                 break
         else:
@@ -5398,8 +5398,10 @@ class Bind9Driver(DriverBase):
 
         Otherwise named is about to load the zone, so the staged file is what
         it would have loaded, the journal applied, with no journal beside it.
-        Its serial can then be moved like any staged file's (#2864), and a
-        journal that does not fit the file is left out, as named would.
+        Its serial can then be moved like any staged file's (#2864). A
+        journal that does not fit the file is left out: named (9.20) does not
+        load a zone over one. Where nothing can be read at all the pair is
+        staged as it is: a full disk reads the same as a refusal.
 
         True where the staged file was written out anew rather than copied."""
         staged = new_dir / rel
@@ -5410,9 +5412,6 @@ class Bind9Driver(DriverBase):
             if isinstance(state, _NamedZoneState):
                 _write_durable(staged, state.text.encode())
                 return True
-            # Refused outright: named cannot load the pair either. Unreadable
-            # (no verdict): keep the pair for named to read.
-            keep = state is None
         # A copy as a new inode, never a write through the staged name: that
         # name can be a hard link into ``rendered.prev`` (#2157), whose bytes
         # the #882 revert restores from.
