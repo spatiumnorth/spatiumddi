@@ -23,6 +23,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
+from app.core.auth.backup_list import split_backup_list
 from app.core.auth.ldap import test_connection as ldap_test_connection
 from app.core.auth.oidc import invalidate_caches as oidc_invalidate_caches
 from app.core.auth.oidc import probe_discovery as oidc_probe_discovery
@@ -264,6 +265,30 @@ async def get_provider(provider_id: uuid.UUID, db: DB, _: SuperAdmin) -> Provide
     return _to_response(p, await _mapping_count(db, provider_id))
 
 
+_BACKUP_LIST_KEYS = ("backup_hosts", "backup_servers")
+
+
+def _destination_value(key: str, value: Any) -> Any:
+    """A destination setting as sign-in reads it, for comparing old with new.
+
+    Absent, ``""`` and ``[]`` are one value, and a backup list written as text
+    is its entries (#6136). Entry order, letter case, duplicates and a port in
+    an entry still count. A value of any other shape is left as it is, so it
+    only matches itself and the secret is asked for.
+    """
+    if key in _BACKUP_LIST_KEYS:
+        if value is None:
+            return []
+        if isinstance(value, str) or (
+            isinstance(value, list) and all(isinstance(h, str) for h in value)
+        ):
+            return split_backup_list(value)
+        return value
+    if value is None:
+        return ""
+    return value.strip() if isinstance(value, str) else value
+
+
 # Config keys that decide where a provider's stored secret is sent.
 _SECRET_DESTINATION_KEYS = (
     "host",
@@ -302,9 +327,11 @@ async def update_provider(
         # shared secret goes with the server it was entered for.
         old_cfg = provider.config or {}
         require_secret_with_destination_change(
-            SimpleNamespace(**{k: old_cfg.get(k) for k in _SECRET_DESTINATION_KEYS}),
+            SimpleNamespace(
+                **{k: _destination_value(k, old_cfg.get(k)) for k in _SECRET_DESTINATION_KEYS}
+            ),
             {
-                **{k: body.config.get(k) for k in _SECRET_DESTINATION_KEYS},
+                **{k: _destination_value(k, body.config.get(k)) for k in _SECRET_DESTINATION_KEYS},
                 "secrets": body.secrets,
             },
             destination=_SECRET_DESTINATION_KEYS,
