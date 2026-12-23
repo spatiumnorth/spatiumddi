@@ -349,7 +349,11 @@ class LeaseEvent(BaseModel):
     @field_validator("duid")
     @classmethod
     def _canonical_duid(cls, v: str | None) -> str | None:
-        return canonical_duid(v) if v is not None else None
+        # A DUID carrying zero bytes is left as sent for the handler to skip:
+        # refusing it here would refuse the whole batch (#6280).
+        if v is None or "\0" in v:
+            return v
+        return canonical_duid(v)
 
     @model_validator(mode="after")
     def _has_identity(self) -> LeaseEvent:
@@ -362,9 +366,19 @@ class LeaseEvent(BaseModel):
         if family == 6:
             if not self.duid:
                 raise ValueError("a DHCPv6 lease needs a duid")
+            # The DUID is a v6 lease's identity, so a hardware address the
+            # database cannot store (InfiniBand's is 20 octets, and the lease
+            # snapshot sends it) does not cost the lease (#6280).
+            if self.mac_address and not _storable_mac(self.mac_address):
+                self.mac_address = None
         elif not self.mac_address:
             raise ValueError("a DHCPv4 lease needs a mac_address")
         return self
+
+
+def _storable_mac(mac: str) -> bool:
+    """Six octets, in any of the separator forms ``macaddr`` reads."""
+    return re.fullmatch(r"[0-9a-fA-F]{12}", re.sub(r"[:.-]", "", mac)) is not None
 
 
 def _unstorable_field(ev: LeaseEvent) -> str | None:
@@ -381,9 +395,7 @@ def _unstorable_field(ev: LeaseEvent) -> str | None:
     # A zone id (``fe80::1%eth0``) parses in Python and not in ``inet``.
     if "%" in ev.ip_address:
         return "ip_address"
-    if ev.mac_address and not re.fullmatch(
-        r"[0-9a-fA-F]{12}", re.sub(r"[:.-]", "", ev.mac_address)
-    ):
+    if ev.mac_address and not _storable_mac(ev.mac_address):
         return "mac_address"
     for name in ("duid", "client_id", "user_class", "state"):
         if "\0" in (getattr(ev, name) or ""):

@@ -43,8 +43,10 @@ def _v4(ip: str, **over: Any) -> dict[str, Any]:
         # No MAC: the model used to take this v6 address for a v4 one and
         # refuse the batch before the handler saw it.
         _v6("\0" * 40 + "2001:db8:83::9"),
+        # A torn DUID: its validator used to refuse the whole batch.
+        _v6("2001:db8:83::9", duid="00:01\0\0\0"),
     ],
-    ids=["zeros-first", "zeros-last", "short", "zone-id", "mac", "client-id", "v6-no-mac"],
+    ids=["zeros-first", "zeros-last", "short", "zone-id", "mac", "client-id", "v6-no-mac", "duid"],
 )
 async def test_the_other_leases_of_the_batch_are_stored(
     client: AsyncClient, db_session: AsyncSession, bad: dict[str, Any]
@@ -58,6 +60,22 @@ async def test_the_other_leases_of_the_batch_are_stored(
     assert (resp.json()["upserted"], resp.json()["skipped"]) == (2, 1)
     assert await _leases(db_session, "10.71.1.5")
     assert await _leases(db_session, "10.71.1.6")
+
+
+@pytest.mark.asyncio
+async def test_a_v6_lease_with_an_unstorable_mac_is_stored_without_it(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    server, _s6, _s4 = await _seed(db_session)
+    await db_session.commit()
+
+    infiniband = ":".join(["ab"] * 20)
+    resp = await _post(client, server, _v6("2001:db8:83::9", mac_address=infiniband))
+
+    assert resp.status_code == 200, resp.text
+    assert (resp.json()["upserted"], resp.json()["skipped"]) == (1, 0)
+    (lease,) = await _leases(db_session, "2001:db8:83::9")
+    assert lease.mac_address is None
 
 
 @pytest.mark.asyncio

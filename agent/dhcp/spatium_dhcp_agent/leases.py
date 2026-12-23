@@ -155,24 +155,34 @@ def _bad_identity(row: list[str], version: int) -> bool:
     return bad_mac or not _is_address(row[0].strip(), version)
 
 
-def _without_zero_bytes(data: str) -> str:
-    """Drop the zero bytes a power cut leaves in a lease file (#6280).
+def _without_zero_bytes(data: str, lifetime_column: int) -> str:
+    """Drop the lines a power cut damaged with zero bytes (#6280).
 
     The file's new length reaches the disk and the data does not, so it reads
     back as a run of zero bytes, and the first row Kea appends after the
     restart starts on the same line, behind them. What follows the last zero
-    byte of a line is therefore kept (the parsers reject it if it is only the
-    end of a row), and what precedes it, a torn row, is not.
+    byte can as well be the END of an older row, and nothing in it tells the
+    two apart: ``192.168.1.5,…`` cut to ``2.168.1.5,…`` keeps every column and
+    names another address. So no lease is read off a damaged line (Kea drops
+    the whole line when it loads the file, too): the caller asks Kea's own
+    lease table instead. A removal (``valid_lifetime`` 0) is the exception,
+    since that table no longer holds it, and one with a wrong address matches
+    no lease and creates none.
 
     Done before the CSV parse: a run longer than ``csv.field_size_limit``
     raises there, after the read offset has moved past the whole chunk.
     """
-    if "\0" not in data:
-        return data
     lines = data.split("\n")
     damaged = sum("\0" in line for line in lines)
     log.warning("lease_file_zero_bytes_skipped", lines=damaged, zero_bytes=data.count("\0"))
-    return "\n".join(line.rpartition("\0")[2] for line in lines)
+    kept = []
+    for line in lines:
+        if "\0" in line:
+            line = line.rpartition("\0")[2]
+            if line.split(",")[lifetime_column : lifetime_column + 1] != ["0"]:
+                continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def _rows(data: str) -> list[list[str]]:
@@ -553,8 +563,14 @@ class LeaseWatcher:
         return data
 
     def _read_new_rows(self, path: Path) -> list[list[str]]:
-        data = _without_zero_bytes(self._read_new_text(path))
+        data = self._read_new_text(path)
         self._read_at[path] = time.time()
+        if "\0" in data:
+            v6 = path == self.cfg.kea_lease_file_v6
+            data = _without_zero_bytes(data, lifetime_column=2 if v6 else 3)
+            # What the damaged lines held, Kea's lease table still has.
+            snapshot = self.snapshot_v6 if v6 else self.snapshot
+            snapshot.request("lease_file_damaged", immediate=True)
         if not data:
             return []
         rows = _rows(data)
