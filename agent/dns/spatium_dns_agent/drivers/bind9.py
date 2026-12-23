@@ -22,6 +22,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import (
     Callable,
@@ -6066,6 +6067,14 @@ class Bind9Driver(DriverBase):
                     out[zv] = before
                 elif (rel in was_signed) != (rel in self._signed_rels):
                     out[zv] = [zv]
+        # A view that shared one copy (#3551) and now shares another one it
+        # did not load from: no file changes place, but the view's serial
+        # would be the other copy's.
+        shared = _in_view_map(prev)
+        for (zname, view), owner in _in_view_map(new_dir).items():
+            zv = (zname, owner)
+            if shared.get((zname, view), owner) != owner and zv in new.get(zname, []):
+                out[zv] = old.get(zname, [])
         return out
 
     def _keep_moved_serials(
@@ -6094,7 +6103,7 @@ class Bind9Driver(DriverBase):
         try:
             noted = json.loads(path.read_text())
             floors = {str(k): int(v) for k, v in noted.items()}
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, ArithmeticError):
             floors = {}
         unserved = {h.zone.rstrip(".") for h in self.held_back if not h.served}
         was_signed = _signed_rels(prev)
@@ -6103,12 +6112,18 @@ class Bind9Driver(DriverBase):
         sources = {src for copies in moved.values() for src in copies}
         sources |= {zv for zv in _zone_views_under(prev) if zv[0] in unserved}
 
+        # A named that stopped answering costs one timeout, not one per zone:
+        # adding the first view asks about every zone there is.
+        silent = threading.Event()
+
         def served(zv: tuple[str, str | None]) -> int | None:
             zname, view = zv
-            if base is not None:
-                rc, out, _err = _rndc_run(
+            if base is not None and not silent.is_set():
+                rc, out, err = _rndc_run(
                     base, "zonestatus", zname, *(["in", view] if view else [])
                 )
+                if rc != 0 and "timed out" in err:
+                    silent.set()
                 if rc == 0:
                     answer = _later_serial(
                         _zonestatus_serial(out), _zonestatus_signed_serial(out)

@@ -22,7 +22,8 @@ earlier serial than it had served, without signatures until it was done.
   alone (#6140);
 * moved to one view, to two, to another and back, unsigned and signed again,
   while running and while down, after outside updates and while the zone is
-  refused, the served serial goes on and a plain secondary follows it (#6215).
+  refused, the served serial goes on and a plain secondary follows it (#6215);
+* so it does for a view that goes from one ``in-view`` copy to another.
 
 Exits non-zero on the first failed expectation. Never skips.
 """
@@ -510,12 +511,47 @@ def moves(state: Path) -> None:
         secondary.stop()
 
 
+def shared_views(state: Path) -> None:
+    """#6215: views that render alike share one copy. A view moved from one
+    shared copy to another moves no file."""
+
+    def bundle(**addresses: str) -> dict:
+        out = _bundle()
+        # The control plane's own key: with another one, views never share.
+        out["tsig_keys"][0]["loopback"] = True
+        zone = out["zones"][0]
+        out["zones"] = [
+            {
+                **zone,
+                "view_name": v,
+                "records": [{"name": "www", "type": "A", "value": a, "ttl": 300}],
+            }
+            for v, a in addresses.items()
+        ]
+        out["views"] = [
+            {"name": v, "match_clients": ["any"], "recursion": False} for v in addresses
+        ]
+        return out
+
+    print("\n=== a view takes up another shared copy (#6215) ===")
+    one, other = "192.0.2.1", "192.0.2.2"
+    driver = _start(state, bundle(v3=other, v1=one, v2=one))
+    _wait(lambda: (_view_serial(state, "v1") or 0) > 0)
+    _resign(state, "IN", "v1")
+    served = _view_serial(state, "v2") or 0
+    driver.apply_config(bundle(v3=other, v1=one, v2=other))
+    _wait(lambda: (_view_serial(state, "v2") or 0) > served)
+    now = _view_serial(state, "v2") or 0
+    check("the moved view's serial went on", now > served, f"{served} -> {now}")
+    _stop(driver)
+
+
 def main() -> int:
     from spatium_dns_agent.drivers import bind9
 
     # The image entrypoint's work, which this check runs without.
     Path(bind9.DNSSEC_KEY_DIR).mkdir(parents=True, exist_ok=True)
-    for step in (restarts, views, moves):
+    for step in (restarts, views, moves, shared_views):
         state = Path(
             tempfile.mkdtemp(prefix="signed-", dir="/var/lib/spatium-dns-agent")
         )

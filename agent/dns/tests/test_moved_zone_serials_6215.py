@@ -213,6 +213,39 @@ def test_a_zone_unsigned_and_signed_again_stays_ahead(
     assert (_served(state) or 0) >= 42
 
 
+@pytest.mark.parametrize("running", [True, False])
+def test_a_view_that_takes_up_another_shared_copy_does_not_go_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: Named, running: bool
+) -> None:
+    """Views that render alike share one copy through ``in-view``. A view moved
+    from one such copy to another moves no file."""
+
+    def shared(**addresses: str) -> dict[str, Any]:
+        bundle = _bundle()
+        zone = bundle["zones"][0]
+        bundle["zones"] = [
+            {
+                **zone,
+                "view_name": v,
+                "records": [{"name": "www", "type": "A", "value": a, "ttl": 300}],
+            }
+            for v, a in addresses.items()
+        ]
+        bundle["views"] = [{"name": v, "match_clients": ["any"]} for v in addresses]
+        return bundle
+
+    state = tmp_path / "state"
+    one, other = "192.0.2.1", "192.0.2.2"
+    _driver(state, monkeypatch).apply_config(shared(c=other, a=one, b=one))
+    assert not (state / "rendered" / _rel("b")).exists()  # in-view "a"
+    _serve(state, named, running, {"a": 40, "c": 7})
+
+    _driver(state, monkeypatch, running).apply_config(shared(c=other, a=one, b=other))
+
+    assert not (state / "rendered" / _rel("b")).exists()  # in-view "c"
+    assert _served(state, "c") == 41
+
+
 def test_a_later_serial_of_the_render_is_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: Named
 ) -> None:
@@ -262,6 +295,33 @@ def test_files_are_read_where_named_does_not_answer(
     assert _served(state, "a") == 41
 
 
+def test_a_named_that_stops_answering_is_not_asked_about_every_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: Named
+) -> None:
+    names = [f"z{n}.test." for n in range(40)]
+
+    def many(view: str | None) -> dict[str, Any]:
+        bundle = _bundle(*([view] if view else []))
+        zone = bundle["zones"][0]
+        bundle["zones"] = [{**zone, "name": n} for n in names]
+        return bundle
+
+    state = tmp_path / "state"
+    _driver(state, monkeypatch).apply_config(many(None))
+    asked: list[str] = []
+
+    def silent(base: list[str], *args: str) -> tuple[int, str, str]:
+        asked.append(args[1])
+        return 1, "", "rndc zonestatus timed out after 10s"
+
+    monkeypatch.setattr(bind9, "_rndc_run", silent)
+    monkeypatch.setattr(bind9, "_apply_workers", lambda: 4)
+    _driver(state, monkeypatch, True).apply_config(many("a"))
+
+    # At most the calls already under way when the first one timed out.
+    assert len(asked) <= 4
+
+
 def test_a_zone_refused_while_it_moves_stays_ahead_once_mended(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: Named
 ) -> None:
@@ -275,6 +335,23 @@ def test_a_zone_refused_while_it_moves_stays_ahead_once_mended(
     named.status.clear()
     drv.apply_config(_bundle("a", www=named.refuse))
     drv.apply_config(_bundle("a", serial=6))
+
+    assert _served(state, "a") == 41
+    assert not (state / "serial-floors.json").exists()
+
+
+@pytest.mark.parametrize(
+    "noted", ["", "not json", "[1]", '{"sg.test": "x"}', '{"sg.test": 1e999}']
+)
+def test_a_damaged_note_of_serials_stops_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: Named, noted: str
+) -> None:
+    state = tmp_path / "state"
+    _driver(state, monkeypatch).apply_config(_bundle())
+    (state / "serial-floors.json").write_text(noted)
+    named.status[""] = (5, 40)
+
+    _driver(state, monkeypatch, True).apply_config(_bundle("a"))
 
     assert _served(state, "a") == 41
     assert not (state / "serial-floors.json").exists()
