@@ -18,8 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dhcp.base import ConfigBundle, PoolDef, ScopeDef, ServerOptionsDef
 from app.drivers.dhcp.kea import KeaDriver
-from app.models.dhcp import DHCPPool, DHCPScope
+from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer
 from app.models.ipam import Subnet
+from app.services.dhcp import agent_bundle
+from app.services.dhcp.config_bundle import build_config_bundle
 from app.services.dhcp.pool_occupancy import compute_pool_occupancy_batch
 from app.services.dhcp.pool_ranges import subnet_served_ranges, subtract_ranges
 from tests.test_dhcp_reservation_identifier_6199 import _import_from_windows
@@ -113,3 +115,42 @@ async def test_occupancy_and_next_free_address_agree_with_kea(
         headers=done["headers"],
     )
     assert refused.status_code == 409, refused.text
+
+
+@pytest.mark.asyncio
+async def test_the_agent_bundle_arrives_already_cut(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent older than the renderer fix renders dynamic pools as sent."""
+    done = await _import_from_windows(db_session, client, monkeypatch, enable_scopes=True)
+    server = await db_session.get(DHCPServer, done["kea"].id)
+    assert server is not None
+
+    wire = agent_bundle.wire_bundle(await build_config_bundle(db_session, server))
+
+    dynamic = [
+        (p["start_ip"], p["end_ip"])
+        for p in wire["scopes"][0]["pools"]
+        if p["pool_type"] == "dynamic"
+    ]
+    assert dynamic == [("10.250.5.110", "10.250.5.129"), ("10.250.5.140", "10.250.5.190")]
+
+
+@pytest.mark.asyncio
+async def test_a_bundle_stored_before_the_upgrade_is_stale(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stored bytes still hold the uncut pools and both identifiers, and
+    nothing else marks them dirty at an upgrade."""
+    done = await _import_from_windows(db_session, client, monkeypatch, enable_scopes=True)
+    server = await db_session.get(DHCPServer, done["kea"].id)
+    assert server is not None
+    await agent_bundle.render_and_store(db_session, server, rendered_by="worker")
+    stored = await agent_bundle.load_stored(db_session, server.id)
+    assert stored is not None
+    await db_session.refresh(server)
+    assert agent_bundle.is_current(server, stored)
+
+    stored.renderer_revision = 1  # what 1.1.1 wrote
+
+    assert not agent_bundle.is_current(server, stored)
