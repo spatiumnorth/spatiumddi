@@ -5,7 +5,7 @@ of the previous agent key; ``agent_key_id`` on the three agent server tables
 holds the fingerprint each agent last reported.
 
 Revision ID: c4738a1f5e20
-Revises: a6d2e8f1b573
+Revises: c6e1a8f3b492
 Create Date: 2026-12-21
 """
 
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "c4738a1f5e20"
-down_revision = "a6d2e8f1b573"
+down_revision = "c6e1a8f3b492"
 branch_labels = None
 depends_on = None
 

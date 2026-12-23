@@ -19,6 +19,9 @@ Config shape:
 * ``token`` — HTTPS auth. **Secret.** Sent as a ``Authorization: Basic``
   header handed to git through its environment, so it is on neither the
   command line nor in the stored clone.
+* ``ca_bundle`` — HTTPS only, optional. PEM certificates of a private CA
+  (#5701). When set, the server's certificate is verified against these
+  alone, not the image's trust store. Verification cannot be turned off.
 * ``ssh_private_key`` — SSH auth, a deploy key with write access. **Secret.**
   Not passphrase-protected: git has nothing to type it into.
 * ``known_hosts`` — required for an SSH URL. The host key is pinned to it
@@ -74,6 +77,7 @@ from app.services.backup.targets.base import (
     safe_filename,
     safe_url,
 )
+from app.services.backup.targets.ca_bundle import parse_ca_bundle, valid_until
 from app.services.backup.targets.scp import _pem_lost_its_line_breaks
 
 logger = structlog.get_logger(__name__)
@@ -90,6 +94,12 @@ _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _SUBDIR_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _AUTH_REFUSED_RE = re.compile(
     r"could not read (?:Username|Password)|Authentication failed|returned error: 40[13]"
+)
+# What git says when the server's certificate does not verify: GnuTLS builds
+# say the first, OpenSSL builds the second.
+# Worded by the TLS library git's libcurl was built with, and by its version.
+_UNTRUSTED_CERT_RE = re.compile(
+    r"(?:server|certificate) verification failed|certificate problem", re.IGNORECASE
 )
 _NAME_TS_RE = re.compile(r"(\d{8})-(\d{6})")
 _AUTHOR = {
@@ -121,6 +131,10 @@ def _branch(config: dict[str, Any]) -> str:
 
 def _subdir(config: dict[str, Any]) -> str:
     return str(config.get("subdirectory") or "backups").strip().strip("/")
+
+
+def _ca_bundle(config: dict[str, Any]) -> str:
+    return str(config.get("ca_bundle") or "").strip()
 
 
 def _max_bytes(config: dict[str, Any]) -> int:
@@ -164,13 +178,24 @@ class _Run:
             user = str(config.get("username") or "git")
             basic = base64.b64encode(f"{user}:{config['token']}".encode()).decode()
             self._secrets.append(basic)
-            env.update(
-                GIT_CONFIG_COUNT="2",
-                GIT_CONFIG_KEY_0="http.extraHeader",
-                GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}",
-                GIT_CONFIG_KEY_1="http.followRedirects",
-                GIT_CONFIG_VALUE_1="false",
-            )
+            settings = [
+                ("http.extraHeader", f"Authorization: Basic {basic}"),
+                ("http.followRedirects", "false"),
+                ("http.sslVerify", "true"),
+            ]
+            bundle = _ca_bundle(config)
+            if bundle:
+                ca_file = root / "ca.pem"
+                ca_file.write_text(bundle.replace("\r\n", "\n") + "\n")
+                # An empty CA directory beside the file: without it curl goes
+                # on trusting the system's directory as well.
+                ca_dir = root / "ca.d"
+                ca_dir.mkdir()
+                settings += [("http.sslCAInfo", str(ca_file)), ("http.sslCAPath", str(ca_dir))]
+            env["GIT_CONFIG_COUNT"] = str(len(settings))
+            for i, (key_name, value) in enumerate(settings):
+                env[f"GIT_CONFIG_KEY_{i}"] = key_name
+                env[f"GIT_CONFIG_VALUE_{i}"] = value
         elif self.kind == "ssh":
             key = root / "id_key"
             fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -205,6 +230,13 @@ class _Run:
                 "the server refused the access token (revoked, expired, wrong, or without "
                 "access to this repository)"
             )
+        if self.kind == "https" and _UNTRUSTED_CERT_RE.search(text):
+            hint = (
+                "the server's certificate does not verify against 'ca_bundle'"
+                if _ca_bundle(self.config)
+                else "a server with a private CA needs that CA's certificate in 'ca_bundle'"
+            )
+            return f"{text.strip()[:500]} ({hint})"
         return text.strip()[:600]
 
     def git(self, *args: str, check: bool = True, raw: bool = False) -> _Out:
@@ -267,6 +299,14 @@ def _clone(config: dict[str, Any]) -> Iterator[_Run]:
         yield _Run(config, root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def _ca_note(config: dict[str, Any]) -> str:
+    """When the destination's CA expires, for a passing connection test."""
+    bundle = _ca_bundle(config)
+    if not bundle or _url_kind(str(config.get("url") or "").strip()) != "https":
+        return ""
+    return f"; the CA certificate is valid until {valid_until(parse_ca_bundle(bundle)):%Y-%m-%d}"
 
 
 class GitRepoDestination(BackupDestination):
@@ -351,6 +391,18 @@ class GitRepoDestination(BackupDestination):
             ),
         ),
         ConfigFieldSpec(
+            name="ca_bundle",
+            label="CA certificate (HTTPS, PEM)",
+            type="text",
+            multiline=True,
+            required=False,
+            description=(
+                "HTTPS URL with a private CA: paste the CA's certificate(s). Only these are "
+                "then trusted for this destination; verification stays on. Leave empty to "
+                "use the system's trust store."
+            ),
+        ),
+        ConfigFieldSpec(
             name="max_archive_mb",
             label="Largest archive (MB)",
             type="text",
@@ -408,6 +460,8 @@ class GitRepoDestination(BackupDestination):
             raise DestinationConfigError(
                 "'subdirectory' must be a relative path of plain names (no '..', no '.git')"
             )
+        if _ca_bundle(config):
+            parse_ca_bundle(_ca_bundle(config))
         raw = config.get("max_archive_mb")
         if raw not in (None, ""):
             try:
@@ -603,7 +657,7 @@ class GitRepoDestination(BackupDestination):
                     "ok": True,
                     "detail": (
                         f"the repository is empty: created branch {branch!r} with an empty "
-                        "commit to prove write access"
+                        "commit to prove write access" + _ca_note(config)
                     ),
                 }
             where = f"branch {branch!r}"
@@ -613,6 +667,6 @@ class GitRepoDestination(BackupDestination):
                     f"fetched {where} and pushed scratch branch {scratch!r}, but could not "
                     "delete it — remove it on the server"
                 )
-            return {"ok": True, "detail": detail}
+            return {"ok": True, "detail": detail + _ca_note(config)}
 
         return await asyncio.to_thread(_do)

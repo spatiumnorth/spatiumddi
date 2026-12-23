@@ -180,6 +180,8 @@ import {
   syncJobToGroupResult,
   type ResolverPreset,
 } from "@/lib/api";
+import { DnstapCard } from "./DnstapOptions";
+import { dnstapBody, dnstapForm, type DnstapForm } from "./dnstapForm";
 import {
   allowListCaption,
   blockedDomainsCaption,
@@ -3205,6 +3207,10 @@ function ZoneModalForm({
   const [primaryNs, setPrimaryNs] = useState(zone?.primary_ns ?? "");
   const [adminEmail, setAdminEmail] = useState(zone?.admin_email ?? "");
   const [dnssec, setDnssec] = useState(zone?.dnssec_enabled ?? false);
+  // #5974 — BIND9 per-zone counters. Offered only where a server keeps them.
+  const [statistics, setStatistics] = useState(
+    zone?.statistics_enabled ?? false,
+  );
   // #1861 — DNSSEC at create is superadmin-only; the zone itself is not.
   const { isSuperadmin: zoneIsSuperadmin } = usePermissions();
   const [color, setColor] = useState<string | null>(zone?.color ?? null);
@@ -3306,6 +3312,9 @@ function ZoneModalForm({
     enabled: canReadDomains,
   });
   const [error, setError] = useState("");
+  const statisticsOffered =
+    (zoneType === "primary" || zoneType === "secondary") &&
+    groupDrivers.every((d) => d === "bind9");
   // #2075 — a Primary NS that is not a host name is refused, as the API does.
   // On edit only a changed value is held to it (the API's rule too): a zone
   // stored before the check re-sends its value on every save, and an edit to
@@ -3360,6 +3369,10 @@ function ZoneModalForm({
     // stale flag (unsigning a zone signed since), and for a non-superadmin
     // any change to it is refused (#1861).
     if (!zone) payload.dnssec_enabled = dnssec;
+    // Sent only when changed, so saving an unrelated field on a zone whose
+    // group no longer keeps counters is not refused.
+    if (statistics !== (zone?.statistics_enabled ?? false))
+      payload.statistics_enabled = statistics;
     // A new zone whose TTL the operator left alone sends none, and the server
     // takes it from Settings as stored now (#4309); the agentless Technitium
     // driver's fixed stock TTL is sent.
@@ -3773,6 +3786,27 @@ function ZoneModalForm({
             zoneName={zone.name}
             initiallyEnabled={zone.dnssec_enabled}
           />
+        )}
+        {(statisticsOffered || statistics) && (
+          <Field label="Statistics">
+            <label className="flex cursor-pointer items-start gap-2">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4"
+                checked={statistics}
+                onChange={(e) => setStatistics(e.target.checked)}
+              />
+              <span className="text-sm">
+                Per-zone query statistics
+                <span className="block text-xs text-muted-foreground">
+                  Graphs this zone&apos;s queries in each server&apos;s Stats
+                  tab (BIND9 zone-statistics, a few KB of counters per zone).
+                  Forward and stub zones keep none, and blocklist zones only
+                  count rewrites.
+                </span>
+              </span>
+            </label>
+          </Field>
         )}
         <Field label="Color">
           <SwatchPicker value={color} onChange={setColor} />
@@ -9754,6 +9788,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [blackhole, setBlackhole] = useState("");
   const [queryLogEnabled, setQueryLogEnabled] = useState(false);
   const [responseLogEnabled, setResponseLogEnabled] = useState(false);
+  const [queryLogSampleRate, setQueryLogSampleRate] = useState("1");
   const [queryLogChannel, setQueryLogChannel] = useState("file");
   const [queryLogFile, setQueryLogFile] = useState(
     "/var/log/named/queries.log",
@@ -9799,6 +9834,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [forwardTransport, setForwardTransport] = useState("do53");
   const [forwardTlsHostname, setForwardTlsHostname] = useState("");
   const [forwardTlsVerify, setForwardTlsVerify] = useState(true);
+  const [dnstap, setDnstap] = useState<DnstapForm>(() => dnstapForm(null));
   const [dirty, setDirty] = useState(false);
   const [saved, setSaved] = useState(false);
   // The options the form was last filled from. A Save sends only what differs
@@ -9830,9 +9866,11 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setBlackhole((o.blackhole ?? []).join(", "));
     setQueryLogEnabled(o.query_log_enabled);
     setResponseLogEnabled(o.response_log_enabled);
+    setQueryLogSampleRate(String(o.query_log_sample_rate ?? 1));
     setQueryLogChannel(o.query_log_channel);
     setQueryLogFile(o.query_log_file);
     setQueryLogSeverity(o.query_log_severity);
+    setDnstap(dnstapForm(o.dnstap));
     setRrlEnabled(o.rrl_enabled);
     setRrlRps(o.rrl_responses_per_second);
     setRrlWindow(o.rrl_window);
@@ -10044,9 +10082,14 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       // Only meaningful with query logging on; the API 422s the other
       // combination, so never send it (#914).
       response_log_enabled: queryLogEnabled && responseLogEnabled,
+      query_log_sample_rate: Math.max(
+        1,
+        Math.floor(Number(queryLogSampleRate)) || 1,
+      ),
       query_log_channel: queryLogChannel,
       query_log_file: queryLogFile,
       query_log_severity: queryLogSeverity,
+      dnstap: dnstapBody(dnstap, filledFrom?.dnstap),
       rrl_enabled: rrlEnabled,
       rrl_responses_per_second: rrlRps,
       rrl_window: rrlWindow,
@@ -10103,9 +10146,11 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       blackhole: o.blackhole ?? [],
       query_log_enabled: o.query_log_enabled,
       response_log_enabled: o.query_log_enabled && o.response_log_enabled,
+      query_log_sample_rate: o.query_log_sample_rate ?? 1,
       query_log_channel: o.query_log_channel,
       query_log_file: o.query_log_file,
       query_log_severity: o.query_log_severity,
+      dnstap: dnstapBody(dnstapForm(o.dnstap), o.dnstap),
       rrl_enabled: o.rrl_enabled,
       rrl_responses_per_second: o.rrl_responses_per_second,
       rrl_window: o.rrl_window,
@@ -11446,6 +11491,17 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         </Field>
       </div>
 
+      <DnstapCard
+        form={dnstap}
+        onChange={(next) => {
+          setDnstap(next);
+          setDirty(true);
+        }}
+        disabled={lock("dnstap")}
+        lockTitle={lockTitle("dnstap")}
+        note={note("dnstap")}
+      />
+
       <div className={card}>
         <div className="flex items-center justify-between">
           <h4 className={cardTitle}>
@@ -11502,6 +11558,29 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                 </span>
               </span>
             </label>
+            {/* Sampling (#4730): the agent ships one query in N and keeps
+                exact counters for all of them. */}
+            <Field label="Sample 1 in N queries">
+              <input
+                type="number"
+                min={1}
+                step={1}
+                disabled={lock("query_log_sample_rate")}
+                className={selCls}
+                value={queryLogSampleRate}
+                aria-label="Query log sample rate"
+                onChange={(e) => {
+                  setQueryLogSampleRate(e.target.value);
+                  setDirty(true);
+                }}
+              />
+              <span className="mt-0.5 block text-xs text-muted-foreground">
+                1 logs every query. At N above 1 the agent ships one query in N
+                (plus every SERVFAIL and REFUSED when response logging is on)
+                and keeps exact counters for the rest: totals, query types and
+                response codes stay exact, top names and clients approximate.
+              </span>
+            </Field>
             <Field label="Severity">
               <select
                 disabled={lock("query_log_severity")}
