@@ -14,7 +14,9 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSZone
+from app.models.feature_module import FeatureModule
 from app.services.ai.tools import REGISTRY
+from app.services.feature_modules import invalidate_cache
 from app.services.handbook import collect, pdf
 from app.services.handbook.build import Options, build
 from app.services.handbook.markdown import render_markdown, render_zip
@@ -422,3 +424,25 @@ async def test_site_lists_its_reverse_zones(db_session: AsyncSession) -> None:
     )
     await db_session.commit()
     assert (await zones_line()).rstrip() == "corp.example.com and 3 reverse zones"
+
+
+async def test_scope_sentence_keeps_the_name_and_a_module_off_is_said_once(
+    db_session: AsyncSession,
+) -> None:
+    install = await seed(db_session)
+    user, _ = await make_user(db_session, superadmin=True)
+    customer = install.rows["other"]
+
+    document, _ = await build(
+        db_session, user, Options(scope="customer", customer_id=customer.id), generated=_WHEN
+    )
+    assert "(customer Fleet Telematics)." in render_markdown(document)
+
+    db_session.add(FeatureModule(id="network.service", enabled=False))
+    await db_session.commit()
+    invalidate_cache()
+    document, _ = await build(db_session, user, Options(), generated=_WHEN)
+    row = next(
+        line for line in render_markdown(document).splitlines() if line.startswith("| Services")
+    )
+    assert row == "| Services | Not included: the feature is off |"

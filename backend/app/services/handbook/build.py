@@ -204,9 +204,9 @@ def _overview_chapter(data: Data, access: Access) -> Chapter:
     if parts:
         listed = ", ".join(parts[:-1])
         listed = f"{listed} and {parts[-1]}" if listed else parts[-1]
-        chapter.blocks.append(
-            Paragraph(f"This handbook covers {listed} ({data.scope_label.lower()}).")
-        )
+        # "site HQ-01", "customer Fleet Telematics": the name keeps its case.
+        scope = data.scope_label[:1].lower() + data.scope_label[1:]
+        chapter.blocks.append(Paragraph(f"This handbook covers {listed} ({scope})."))
     if data.scope == "all" and data.sites is not None and not data.sites and data.subnets:
         chapter.blocks.append(Paragraph(strings.NO_SITES))
     rows = _who_serves_what(data)
@@ -247,7 +247,8 @@ def _overview_chapter(data: Data, access: Access) -> Chapter:
 
 def _chapter_state(chapter: Chapter) -> str:
     text = strings.STATE_LABELS[chapter.state]
-    if chapter.reason:
+    # "the feature is off" already is the reason; do not say it twice.
+    if chapter.reason and chapter.state != "module_off":
         text += f" ({chapter.reason})"
     if chapter.printed and chapter.omitted:
         text += f". Without: {'; '.join(chapter.omitted)}"
