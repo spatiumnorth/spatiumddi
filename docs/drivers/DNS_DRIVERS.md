@@ -152,6 +152,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `max_clients_per_query` | yes | no | no |
 | `recursive_clients` | yes | no | no |
 | `serve_stale_enabled` | yes | no | no |
+| `dnstap` | yes | no | no |
 | `stale_answer_ttl` | yes | no | no |
 | `max_stale_ttl` | yes | no | no |
 | `ixfr_from_differences` | yes | no | no |
@@ -489,6 +490,10 @@ the control-plane preview template `named.conf.j2`.
   drop counters (`RateDropped`/`RateSlipped` → `dns_metric_sample` →
   Stats-tab "RRL drops/s" line) + the default-off `dns_rate_limit_dropping`
   alert are #146 Phase 3 (shipped).
+
+### 2.6a dnstap and per-zone statistics (issue #5974)
+
+The bundle carries `options.dnstap` and a zone's `statistics: true` only while switched on, so other groups' bundles and ETags do not change. The agent renders `dnstap { … };`, `dnstap-output unix "/var/run/named/dnstap.sock";` and `dnstap-version none;` (only if `named -V` shows `--enable-dnstap`), and for statistics `zone-statistics none;` in `options` plus `zone-statistics full;` per selected zone. `telemetry.json` in the rendered tree records what was rendered; the agent's watcher starts and stops the Frame Streams reader from it, so a revert to the last good config and an agent restart follow too. `dnstap-output` is global and cannot change until `named` restarts, which is why the path is fixed. The metrics poller reads `/xml/v3/zones` only while a zone is selected and sends per-zone deltas in the `zones` field of `POST /dns/agents/metrics`.
 
 ### 2.7 dnsdist front for PowerDNS (issue #146 Phase 2)
 

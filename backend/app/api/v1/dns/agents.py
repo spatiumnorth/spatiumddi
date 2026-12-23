@@ -107,6 +107,7 @@ from app.services.dns.agent_token import (
 )
 from app.services.dns.blocklist_pack import renders_packed_blocklists
 from app.services.dns.bundle_dirty import enqueue_renders, mark_bundles_dirty
+from app.services.dns.dnstap import lacks_dnstap
 from app.services.dns.new_object_defaults import add_group_with_defaults
 from app.services.dns.query_log_sampling import (
     ALWAYS_KEPT_RCODES,
@@ -142,6 +143,7 @@ from app.services.dns.soa_timers import (
 )
 from app.services.dns.tsig import ensure_group_tsig_key, transfer_view_name, zone_holding_views
 from app.services.dns.tsig_algorithms import UNSUPPORTED_TSIG_ALGORITHMS, group_key_refusal
+from app.services.dns.zone_statistics import record_zone_samples
 from app.services.feature_modules import is_module_enabled
 from app.services.lock_order import lock_zone_rows
 from app.tasks.prune_logs import log_retention_hours
@@ -823,6 +825,7 @@ async def agent_register(
     server.last_seen_at = datetime.now(UTC)
     server.agent_renders_soa_timers = renders_soa_timers(agent_features)
     server.agent_reports_served_serials = reports_served_serials(agent_features)
+    server.agent_lacks_dnstap = lacks_dnstap(agent_features)
     await _set_packed_blocklists(db, server, agent_features)
 
     db.add(
@@ -1462,6 +1465,7 @@ async def agent_heartbeat(
         server.agent_reports_served_serials = reports_served_serials(
             request.headers.get(AGENT_FEATURES_HEADER)
         )
+        server.agent_lacks_dnstap = lacks_dnstap(request.headers.get(AGENT_FEATURES_HEADER))
         await _set_packed_blocklists(db, server, request.headers.get(AGENT_FEATURES_HEADER))
 
         # Phase 8f-2 — persist whatever slot state the agent reported. Only
@@ -2515,6 +2519,17 @@ async def agent_dnssec_state(
     return {"updated": updated}
 
 
+class DNSZoneMetric(BaseModel):
+    """One selected zone's counter deltas within a metric report (#5974)."""
+
+    view: str = Field(default="", max_length=255)
+    zone: str = Field(min_length=1, max_length=255)
+    queries: int = 0
+    noerror: int = 0
+    nxdomain: int = 0
+    servfail: int = 0
+
+
 class DNSMetricReport(BaseModel):
     """One time-bucketed sample of BIND9 query counters.
 
@@ -2533,6 +2548,8 @@ class DNSMetricReport(BaseModel):
     recursion: int = 0
     rate_dropped: int = 0
     rate_slipped: int = 0
+    # Absent from an agent older than #5974, and while no zone is selected.
+    zones: list[DNSZoneMetric] = Field(default_factory=list, max_length=100_000)
     batch_id: BatchId = None
 
 
@@ -2581,6 +2598,8 @@ async def agent_metrics(
     else:
         for k, v in values.items():
             setattr(existing, k, (getattr(existing, k, 0) or 0) + v)
+    if body.zones:
+        await record_zone_samples(db, server, body.bucket_at, [z.model_dump() for z in body.zones])
     await db.commit()
     return {"status": "ok", "duplicate": False}
 

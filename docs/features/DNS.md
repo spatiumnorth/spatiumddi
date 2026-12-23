@@ -924,6 +924,29 @@ DNSServerOptions.dnsdist_dynblock_seconds: int           -- dynamic block durati
 - **Deploy the front:** compose `--profile dns-powerdns-with-dnsdist` (alongside `--profile dns-powerdns`); point DNS clients at the front (host `:5455` in the dev compose). **docker-compose only for now** — the k8s/appliance front (a dnsdist Deployment fronting the hostNetwork pdns DaemonSet) is a follow-up.
 - UI: **DNS → a server group → Options → "dnsdist front (PowerDNS)"** card. MCP `find_dns_rate_limit_settings` reports the dnsdist posture alongside RRL.
 
+### 3.9a dnstap and per-zone statistics (BIND9, issue #5974)
+
+Two kinds of query telemetry, both off by default.
+
+**dnstap** (group **Options** → *dnstap*, `PUT /dns/groups/{id}/options` `dnstap`) is a binary feed of queries and responses, cheaper per query than query logging. `named` writes it to a fixed unix socket, and the DNS agent reads it, keeps what the group asked for and writes it to one target:
+
+| Target | Where | Notes |
+|---|---|---|
+| `file` (default) | `/var/log/named/dnstap.log` in the DNS server's container | JSON lines, or raw dnstap frames (`format: dnstap`, read with `dnstap-read`). Rotated at `file_max_mb` (10) keeping `file_keep` (5) files, so at most `file_max_mb × file_keep` on disk. The files live in the container, not on a volume: they are **lost when the container is recreated** (an upgrade does that) |
+| `tcp` | your collector | JSON lines, unencrypted; reconnects after 5 s while the collector is away |
+| `syslog` | your collector | one RFC 5424 datagram per record, UDP |
+
+- **Message types**: `auth`, `client`, `resolver`, `forwarder`, `update`, each optionally `-query` or `-response` (the API takes the suffixed forms). BIND classifies a message by its recursion-desired bit, so an authoritative server answers most queries as `client-response` and `auth` alone misses them. The default is `auth` + `client`.
+- **Zones** keeps only names at or under the listed zones; **sample rate** keeps one query (and its response) in N.
+- Changing the types, the target or switching dnstap off takes a reconfigure, not a restart. The socket path never changes.
+- A config apply that reloads `named` makes it reopen dnstap, and it reconnects only when the next records are due: expect the first second or two of traffic after such a change to be missing. dnstap is telemetry, not an audit trail.
+- **Nothing blocks a query.** `named` queues frames in a fixed buffer and drops them when a reader is slow; the agent keeps at most 5,000 records (8 MiB) in memory and drops beyond that, counting them (`dnstap_dropping` in the agent log). A full or read-only filesystem, or a collector that is away, drops records too.
+- **Cost.** In a load test, switching dnstap on cost about 15–30% of peak queries a second (test machine busy, `named` and the agent sharing its cores). The agent decodes every message in Python (about 60,000 a second on one free core; raw `dnstap` frames with no filter or sampling are not decoded). When it falls behind, `named` drops records without the agent seeing them, so a busy server's feed is incomplete.
+- **Not on the UBI (OpenShift) image**: its `named` is built without dnstap. The agent leaves the statements out, logs `dnstap_not_in_this_build` and says so to the control plane: the group's Options tab names the server, and switching dnstap on is refused when no BIND9 server of the group can run it.
+- PowerDNS and Technitium groups refuse it. An agent older than this release ignores it.
+
+**Per-zone statistics** (a zone's *Per-zone query statistics* box, `statistics_enabled` on the zone) graph one zone's queries in each server's **Stats** tab, and are served by `GET /metrics/dns/zones` and the `find_dns_zone_statistics` copilot tool. While any zone of a group has it, `named.conf` carries `zone-statistics none;` in `options` and `zone-statistics full;` on those zones, so the statistics channel lists only them, however many zones the server holds. Counts are kept per minute for the metric retention period (7 days by default), one row per server and zone for each minute the zone was queried: up to 10,000 rows per server and zone over 7 days, so thousands of busy zones make a table of tens of millions of rows. Select the zones you want to watch rather than every zone. Forward and stub zones keep no counters and are refused; blocklist (RPZ) zones only count rewrites.
+
 ### 3.9 Options Precedence
 
 Settings can be defined at three levels and are evaluated from most-specific to least-specific:

@@ -44,7 +44,9 @@ try:
 except ImportError:  # pragma: no cover - runtime-optional
     dns = None  # type: ignore[assignment]
 
+from .. import telemetry as _telemetry
 from ..blocklist_entries import entry_count, iter_entries
+from ..dnstap import DEFAULT_SOCKET_PATH as _DNSTAP_SOCKET_PATH
 from ..ingest import read_seen_keys as _read_seen_keys
 from ..oom_watch import cgroup_memory_limit_bytes as _cgroup_memory_limit_bytes
 from ._forwarders import bind_zone_forwarder as _bind_zone_forwarder
@@ -90,7 +92,7 @@ NAMED_CONF_SKELETON = """\
     check-integrity no;
     version "none";
     hostname none;
-{max_cache_size}{query_log}{response_log}{forwarders}{notify_block}{response_policy}{rate_limit}
+{max_cache_size}{query_log}{response_log}{forwarders}{notify_block}{response_policy}{rate_limit}{telemetry}
 }};
 statistics-channels {{
     inet 127.0.0.1 port 8053 allow {{ 127.0.0.1; }};
@@ -234,6 +236,24 @@ _XFER_LOG_CATEGORIES = """\
     category xfer-out { queries_channel; default_syslog; default_debug; default_stderr; };
     category security { queries_channel; default_syslog; default_debug; default_stderr; };
 """
+
+
+def _render_telemetry_options(bundle: dict[str, Any]) -> str:
+    """dnstap and per-zone statistics for ``options`` (#5974); "" while both
+    are off, so such a group renders byte for byte as before."""
+    out = _telemetry.render_dnstap_options(
+        (bundle.get("options") or {}).get("dnstap"),
+        Path(os.environ.get("DNSTAP_SOCKET_PATH") or _DNSTAP_SOCKET_PATH),
+    )
+    # Counters only for the selected zones: the statistics channel then lists
+    # those alone, however many thousands the server holds.
+    if any(_telemetry.statistics_enabled(z) for z in bundle.get("zones") or []):
+        out += "    zone-statistics none;\n"
+    return "\n" + out.rstrip("\n") if out else ""
+
+
+def _zone_statistics_clause(zone: dict[str, Any]) -> str:
+    return "zone-statistics full; " if _telemetry.statistics_enabled(zone) else ""
 
 
 def _render_logging_block(opts: dict[str, Any]) -> str:
@@ -3965,6 +3985,7 @@ class Bind9Driver(DriverBase):
             notify_block=_render_notify_block(opts),
             response_policy=response_policy_block,
             rate_limit=_render_rate_limit_block(opts),
+            telemetry=_render_telemetry_options(bundle),
             max_cache_size=_render_max_cache_size(
                 caches=_resolver_cache_count(bundle),
                 group_value=opts.get("max_cache_size"),
@@ -4070,6 +4091,7 @@ class Bind9Driver(DriverBase):
                 return (
                     f'zone "{zname}" {{ type {bind_type}; file "{abs_zfile}"; '
                     f"masters {{ {masters_clause}; }}; "
+                    f"{_zone_statistics_clause(zone)}"
                     f"{_zone_notify_clauses(zone)}}};\n"
                 )
             # Relative path inside the rendered tree; absolute path written
@@ -4132,6 +4154,7 @@ class Bind9Driver(DriverBase):
                     self._hold_unwritable(new_dir / rel_zfile, zname, file_prefix)
             return (
                 f'zone "{zname}" {{ type master; file "{abs_zfile}"; '
+                f"{_zone_statistics_clause(zone)}"
                 f"{update_clause}{allow_transfer}{dnssec_clause}"
                 f"{_zone_notify_clauses(zone)}}};\n"
             )
@@ -4415,6 +4438,7 @@ class Bind9Driver(DriverBase):
             json.dumps(sorted({z for z, k, _ in apex_notes if k == "placeholder"}))
         )
         (new_dir / "named.conf").write_text(conf)
+        _telemetry.write(new_dir, bundle)
         if health_files:
             (new_dir / HEALTH_INDEX_NAME).write_text(
                 "".join(f"{f}\n" for f in health_files)

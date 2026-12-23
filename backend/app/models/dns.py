@@ -434,6 +434,11 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # base64 runs of domains: it sent ``packed-blocklists`` in
     # ``X-Spatium-Agent-Features`` on its last register or heartbeat. False for
     # an agent of an older release, which is sent one JSON object per entry.
+    # #5974 — the agent says its ``named`` is built without dnstap (the UBI
+    # image), so the group's dnstap setting does nothing on this server.
+    agent_lacks_dnstap: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     agent_renders_packed_blocklists: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
@@ -1020,6 +1025,11 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     also_notify: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     allow_notify: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
 
+    # #5974 — dnstap for the group's BIND9 servers, or NULL (never set). The
+    # shape is ``services.dns.dnstap.DnstapSettings``; only ``enabled`` rows
+    # reach the bundle.
+    dnstap: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
     # Query / Transfer ACLs
     allow_query: Mapped[list] = mapped_column(JSONB, nullable=False, default=lambda: ["any"])
     allow_query_cache: Mapped[list] = mapped_column(
@@ -1447,6 +1457,11 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     admin_email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
 
     is_auto_generated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # #5974 — keep BIND9 per-zone counters (``zone-statistics full``) and
+    # graph them in the server's Stats tab.
+    statistics_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     linked_subnet_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("subnet.id", ondelete="SET NULL"), nullable=True
     )
