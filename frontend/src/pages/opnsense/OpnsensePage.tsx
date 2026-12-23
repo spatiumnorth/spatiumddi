@@ -444,6 +444,11 @@ function RouterModal({
     { host, port },
     router && { host: router.host, port: router.port },
     () => setApiSecret(""),
+    router && {
+      stored: { verifyTls: router.verify_tls },
+      verifyTls,
+      caBundle: caBundlePem,
+    },
   );
   const mustEnter = reask.asks(router?.api_secret_present);
   const [spaceId, setSpaceId] = useState(router?.ipam_space_id ?? "");

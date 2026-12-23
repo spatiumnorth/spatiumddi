@@ -3005,25 +3005,38 @@ _SEVERITY_ORDER = ("info", "warning", "critical")
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 
-# #4720 — rules whose message is a running total plus a timestamp. The
-# peak-and-now suffix reads as "[now: 480 / 22]" there (the diff is the
-# changed digits), so the open event's message follows the current reading
-# instead. Severity escalation and delivery are unaffected. #4934 — the same
-# holds for every expiry countdown ("expires in N day(s)", a date): a closer
-# date has no peak worth keeping, and "[now: 3 / 11 / 29]" is unreadable.
-# #43's capacity forecast is a countdown too, re-projected every day.
-_MESSAGE_FOLLOWS_READING_RULES = frozenset(
+# #6124 — the rules whose open event keeps the message it fired (or last
+# escalated) with and appends "[now: ...]" (#2839): their numbers are a
+# magnitude judged against a threshold or a score, where "what it was" and
+# "what it is now" are both worth reading. Every other rule's open message
+# follows the latest reading. Such a message holds a time, an elapsed age, a
+# running total or an identifier, and the suffix joins the digits that changed
+# with no words ("[now: 58.986019]", #4720, #4934). Following is the default so
+# a new rule cannot do that by omission; a rule added here must not print a
+# time in its message (test_alert_message_follows_reading_6124). Text only:
+# delivery is by severity and dedup / closing by subject.
+_PEAK_READING_RULES = frozenset(
     {
-        RULE_TYPE_LOG_FORWARD_DROPPING,
-        RULE_TYPE_DECOM_EXPIRING,
-        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
-        RULE_TYPE_DOMAIN_EXPIRING,
-        RULE_TYPE_TLS_CERT_EXPIRING,
-        RULE_TYPE_CIRCUIT_TERM_EXPIRING,
-        RULE_TYPE_SERVICE_TERM_EXPIRING,
-        RULE_TYPE_K3S_API_CERT_EXPIRING,
-        RULE_TYPE_SECRET_EXPIRING,
-        RULE_TYPE_RPKI_ROA_EXPIRING,
+        RULE_TYPE_SUBNET_UTILIZATION,
+        RULE_TYPE_VOICE_LEASE_COUNT_BELOW,
+        RULE_TYPE_DHCP_POOL_EXHAUSTION,
+        RULE_TYPE_STALE_IP_COUNT,
+        RULE_TYPE_DNS_NXDOMAIN_SPIKE,
+        RULE_TYPE_DNS_QUERY_RATE_SPIKE,
+        RULE_TYPE_DNS_RATE_LIMIT_DROPPING,
+        RULE_TYPE_DNS_TUNNELING,
+        RULE_TYPE_DNS_BEACONING,
+        RULE_TYPE_DNS_DGA,
+        RULE_TYPE_DHCP_DISCOVER_FLOOD,
+        RULE_TYPE_DHCP_PACKETS_DROPPED,
+        RULE_TYPE_DNS_MEMORY_PRESSURE,
+        RULE_TYPE_NODE_PRESSURE,
+        # Also: what these print while a reading is missing ("can no longer be
+        # read") names no finding, so the finding has to stay beside it.
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
     }
 )
 
@@ -5339,7 +5352,8 @@ async def _matching_postgres_instance_subjects(
     The duration clock lives in Redis (``postgres_instances``), per instance:
     a pod's own Ready transition time is used when it is earlier, and an
     instance with an open event keeps matching even if the clock was lost,
-    so a Redis restart cannot resolve and re-open an event.
+    so a Redis restart cannot resolve and re-open an event. It then counts
+    from no later than the event's ``fired_at``.
     """
     from app.services.appliance import postgres_instances as pgi  # noqa: PLC0415
 
@@ -5366,18 +5380,17 @@ async def _matching_postgres_instance_subjects(
     except Exception as exc:  # noqa: BLE001 - an unreadable clock is "unknown"
         raise AlertDataUnavailable(f"postgres instance clock unreadable: {exc}") from exc
 
-    open_ids = set(
-        (
+    open_since: dict[str, datetime] = {
+        subject_id: fired_at
+        for subject_id, fired_at in (
             await db.execute(
-                select(AlertEvent.subject_id).where(
+                select(AlertEvent.subject_id, AlertEvent.fired_at).where(
                     AlertEvent.rule_id == rule.id,
                     AlertEvent.resolved_at.is_(None),
                 )
             )
-        )
-        .scalars()
-        .all()
-    )
+        ).all()
+    }
 
     new_clocks: dict[str, datetime] = {}
     out: list[tuple[str, str, str, str]] = []
@@ -5389,9 +5402,14 @@ async def _matching_postgres_instance_subjects(
                 since = min(since, pgi.parse_ts(f["since"]))
             except (TypeError, ValueError):
                 pass  # an unparseable kube timestamp just leaves our own clock
+        # An open event is a floor on the age: without it a lost clock would
+        # rewrite the event's message as "for 0 min (since now)" (#6124).
+        fired_at = open_since.get(name[:128])
+        if fired_at is not None:
+            since = min(since, fired_at)
         new_clocks[name] = since
         held = now - since
-        if held < _POSTGRES_INSTANCE_WARN_AFTER and name not in open_ids:
+        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None:
             continue
         sev = "critical" if held >= _POSTGRES_INSTANCE_CRITICAL_AFTER else "warning"
         node = f.get("node") or "an unknown node"
@@ -9752,11 +9770,12 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                         existing.severity = new_severity
                         # The peak stays clean; the stored (and delivered)
                         # message still says the subject is held (#3542).
-                        existing.message = f"{message} — {held}" if held else message
-                        existing.last_observed_value = {
-                            **(existing.last_observed_value or {}),
-                            "peak_message": message,
-                        }
+                        if message:  # empty: a hold, nothing new to say
+                            existing.message = f"{message} — {held}" if held else message
+                            existing.last_observed_value = {
+                                **(existing.last_observed_value or {}),
+                                "peak_message": message,
+                            }
                         ds, dw, dm = await _deliver_or_defer(rule, existing, targets)
                         # OR-in: a channel that delivered on open should
                         # stay flagged even if a later escalation skips it.
@@ -9769,7 +9788,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                             delivered_webhook += 1
                         if dm:
                             delivered_smtp += 1
-                    else:
+                    elif message:
+                        # An empty message is a hold (a backup run in progress):
+                        # the event keeps the text it has.
+                        #
                         # #2839 — severity did not rise, but the reading may
                         # have moved. The peak is the message stored when the
                         # event fired or last escalated (severity is the only
@@ -9782,9 +9804,9 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                         # #3233 — a threshold edit leaves the open event alone,
                         # so restate the threshold in the peak first.
                         peak = _restate_edited_thresholds(peak, message, threshold_idx)
-                        if rule.rule_type in _MESSAGE_FOLLOWS_READING_RULES:
-                            # #4720 — a running total has no "peak" worth
-                            # keeping; the open event just shows the latest.
+                        if rule.rule_type not in _PEAK_READING_RULES:
+                            # #4720 / #6124 — no "peak" worth keeping; the
+                            # open event just shows the latest.
                             peak = message
                         composed = _compose_peak_and_now(peak, message)
                         if held:
