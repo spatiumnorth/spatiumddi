@@ -164,7 +164,8 @@ function errMessage(e: unknown, fallback: string): string {
 /**
  * What provisioning changed beyond what was asked (#6214), or could not do as
  * asked (#6243), one sentence each. The server writes them on
- * ``result.warnings`` and ``result.dhcp_static_warning``.
+ * ``result.warnings``, where it leaves out what the requester may not read,
+ * and on ``result.dhcp_static_warning``.
  */
 function resultWarnings(request: ProvisioningRequest): string[] {
   const listed = request.result?.warnings;
