@@ -2034,8 +2034,17 @@ Kea's load balancing decides which server *answers* a client. It does not decide
 
 What this costs, compared with one shared pool:
 
-- **Half a pool can run out while the other half is free.** Which half a new client is offered from depends on its identifier, so a client whose half is full gets no offer, in normal operation and in `partner-down` alike. Leave spare room in a load-balancing pool. In a pool of two or three addresses, a given client can use only one or two of them.
-- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's half is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool whose start or end you move. Give a device that needs a fixed address a reservation; reservations are honoured in either half.
+- **Half a pool can run out while the other half is free.** Which half a new client is offered from depends on its identifier, so a client whose half is full gets no offer, in normal operation and in `partner-down` alike. The other server does not take it over, however often it retries (the `secs` field, `max-ack-delay` and `max-unacked-clients` only count while the two servers have lost contact): it is served once an address in its own half frees up. Leave spare room in a load-balancing pool. In a pool of two or three addresses, a given client can use only one or two of them.
+
+  How full a pool can get before a device is refused (chance that at least one device is turned away, with random client identifiers):
+
+  | Pool size | Under 1 % up to | 10 % at | With as many devices as addresses, turned away on average |
+  |---|---|---|---|
+  | 20 | 60 % | 75 % | 2 |
+  | 100 | 75 % | 86 % | 4 |
+  | 250 | 85 % | 91 % | 6 |
+  | 1,000 | 90 % | 95 % | 13 |
+- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's half is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool whose start or end you move. Give a device that needs a fixed address a reservation; reservations are honoured in either half. The same applies after replacing one of the two servers: which of them holds the lower half can change.
 
 Pools that are **not** split:
 
