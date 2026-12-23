@@ -55,6 +55,11 @@
 #                      limits must each be at least the api's (#1174). Below
 #                      the api it is OOMKilled before it serves a byte, and
 #                      helm, kubeconform and the posture gates all pass it.
+#   api-startup-probe - every render, k8s/base/api.yaml and a values pass:
+#                      an api or slot-image mirror with a liveness probe on
+#                      /health/live carries a startup probe of at least
+#                      10 min (#6289), or a start slowed by a busy node is
+#                      killed every time.
 #   rollout-strategy — every render: a Deployment with required pod
 #                      anti-affinity must retire an old pod first, or its
 #                      rollout wedges once replicas == nodes (#590); plus a
@@ -247,6 +252,9 @@ render() { # name chart [helm --set args...]
     python3 "$ROOT/.github/scripts/chart-vip-client-ip.py" --allow dhcp-kea-relay "$file" \
         || failures=$((failures + 1))
     python3 "$ROOT/.github/scripts/chart-slot-image-mirror.py" "$file" \
+        || failures=$((failures + 1))
+    # #6289 — the api's liveness probe must wait for a startup probe.
+    python3 "$ROOT/.github/scripts/chart-api-startup-probe.py" "$file" \
         || failures=$((failures + 1))
     # #2955 — the api / worker / beat pools must fit max_connections.
     python3 "$ROOT/.github/scripts/chart-postgres-connections.py" "$file" \
@@ -2319,6 +2327,40 @@ for neg in 's/command: \["sleep", "7"\]/command: ["true"]/' \
         failures=$((failures + 1))
     else
         echo "   ok: refused a render altered by: $neg"
+    fi
+done
+
+# #6289: the raw manifests carry the startup probe too, and the value behaves:
+# an override reaches the api and the mirror, a values set without the key
+# (``--reuse-values`` from an older release) still gets it, and
+# ``enabled: false`` leaves it out.
+echo "── api startup probe (#6289)"
+python3 "$ROOT/.github/scripts/chart-api-startup-probe.py" --require \
+    "$ROOT/k8s/base/api.yaml" "$OUT/umbrella-all-on.yaml" || failures=$((failures + 1))
+for case in "api.probes.startup=null|2|120" \
+            "api.probes.startup.failureThreshold=240|2|240" \
+            "api.probes.startup.enabled=false|0|-" \
+            "slotImageMirror.probes.startup.enabled=false|1|120"; do
+    IFS='|' read -r setting want threshold <<<"$case"
+    helm template probe "$UMBRELLA" --set slotImageMirror.enabled=true --set "$setting" \
+        > "$OUT/api-startup-probe.yaml"
+    if python3 - "$OUT/api-startup-probe.yaml" "$want" "$threshold" <<'PYEOF'
+import sys, yaml
+want, threshold = int(sys.argv[2]), sys.argv[3]
+found = [
+    c["startupProbe"]["failureThreshold"]
+    for d in yaml.safe_load_all(open(sys.argv[1]))
+    if d and d.get("kind") == "Deployment"
+    for c in d["spec"]["template"]["spec"]["containers"]
+    if c["name"] in ("api", "slot-image-mirror") and "startupProbe" in c
+]
+sys.exit(0 if len(found) == want and all(str(f) == threshold for f in found) else 1)
+PYEOF
+    then
+        echo "   ok: $setting"
+    else
+        echo "   FAIL: $setting did not render $want startup probe(s) at $threshold" >&2
+        failures=$((failures + 1))
     fi
 done
 
