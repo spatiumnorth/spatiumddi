@@ -4181,7 +4181,12 @@ those two screens can read and the alert, evaluated in the worker, cannot.
 **Cached images are cleaned up.** `spatium-upgrade-slot` removes its
 staged copy in `/var/lib/spatiumddi/slot-staging/` as soon as the slot
 write is over, success or failure (a failed run's copy was never reused:
-the next apply discards it before fetching). On the control plane, a
+the next apply discards it before fetching). A kill (power loss, the
+runner's time limit, a signal) skips that step, so
+`spatium-upgrade-slot clean-staging` also runs at every boot and when the
+slot-upgrade unit ends; it removes nothing while an apply runs (#6216).
+An `apply` run by hand from a shell and killed is cleared at the next boot
+or by the next apply. On the control plane, a
 periodic task (every 10 minutes, on the worker) deletes a stored upgrade
 image, audited as `appliance.upgrade_image_reclaimed`, once:
 
