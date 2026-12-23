@@ -808,6 +808,10 @@ class WindowsDNSDriver(DNSDriver):
             "incremental_updates": "rfc2136",
             "tsig": "optional",
             "zone_types": ["primary (external)", "secondary (external)"],
+            # #6159 — with credentials SpatiumDDI creates zones on the server,
+            # and only these types (#6170). Empty-handed groups (Path A) only
+            # record zones that already exist there.
+            "creatable_zone_types": ["primary"],
             "record_types": list(_SUPPORTED_RECORD_TYPES),
             "notes": (
                 "Agentless Windows DNS driver. Path A: record CRUD via RFC "

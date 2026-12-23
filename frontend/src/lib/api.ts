@@ -5684,6 +5684,10 @@ export interface ZoneMovePreview {
 }
 
 export interface DNSServerGroup {
+  /** #6159 — false when a server in the group cannot sign zones. */
+  dnssec_signing_supported?: boolean;
+  /** #6159 — zone types the API refuses for a zone of this group. */
+  unsupported_zone_types?: string[];
   id: string;
   name: string;
   description: string;
