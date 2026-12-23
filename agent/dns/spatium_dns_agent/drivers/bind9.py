@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import errno
 import hashlib
 import ipaddress
@@ -2698,6 +2699,14 @@ def _name_too_long(exc: OSError) -> bool:
 #: signing adds the signed copy and its journal, opened the same way.
 _NAMED_JOURNAL_SUFFIX = ".jnl"
 _NAMED_SIGNED_JOURNAL_SUFFIX = ".signed.jnl"
+# #6139 / #6138 — what named keeps of an inline-signed zone beside the file the
+# agent renders: the signed copy and its journal, which only load as a pair.
+# The raw zone's journals (``.jnl``, ``.jbk``) belong to the file being
+# replaced and are not carried.
+_SIGNED_COPY_SUFFIXES = (".signed", _NAMED_SIGNED_JOURNAL_SUFFIX)
+# Zones the signature watch found served without signatures (#6011): their
+# copy is not carried into a start.
+_UNSIGNED_ZONES_FILE = "dnssec-unsigned.json"
 
 
 def _named_files_fit(path: Path, signed: bool) -> bool:
@@ -3322,6 +3331,144 @@ def _signed_serial(zname: str, signed: Path, scratch: Path) -> int | None:
     return None
 
 
+def _journal_end(path: Path) -> tuple[int, int] | None:
+    """The serial and file offset a BIND journal's header says it ends at.
+    None for no journal, an empty one, or a file that is not one."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(32)
+    except OSError:
+        return None
+    # magic[16], then begin and end, each (serial, offset), big-endian.
+    if len(head) < 32 or not head.startswith(b";BIND LOG V9"):
+        return None
+    offset = int.from_bytes(head[28:32], "big")
+    if not offset:
+        return None
+    return int.from_bytes(head[24:28], "big"), offset
+
+
+def _journal_end_serial(path: Path) -> int | None:
+    """The last serial named wrote to a journal, whether or not the zone file
+    it extends is still beside it."""
+    end = _journal_end(path)
+    return end[0] if end else None
+
+
+def _journal_cut_short(path: Path) -> bool:
+    """A journal shorter than its own header says. BIND still loads one cut
+    inside its last transaction, and applies the part that is there: the
+    signatures that transaction removed stay removed, and those it added are
+    missing."""
+    end = _journal_end(path)
+    return end is not None and _file_size(path) < end[1]
+
+
+class _SignedCopy(NamedTuple):
+    serial: int | None
+    #: The key tags that sign the DNSKEY set in it.
+    dnskey_signers: frozenset[int]
+    #: The key tags of every signature in it.
+    signers: frozenset[int]
+
+
+def _read_signed_copy(zname: str, signed: Path, scratch: Path) -> _SignedCopy | None:
+    """A signed copy with its journal applied, as named would load it, or None
+    when named would not load the pair.
+
+    ``named-compilezone -j`` gives named's own verdict: a journal that does not
+    reach back to the copy's serial ("journal out of sync with zone"), a cut-off
+    copy or a cut-off journal fail here, and named answers SERVFAIL for a zone
+    started on any of them. A journal cut short is refused here: that one named
+    does load."""
+    if _journal_cut_short(signed.with_name(signed.name + _NAMED_JOURNAL_SUFFIX)):
+        return None
+    fd, tmp_name = tempfile.mkstemp(prefix=".signed-", suffix=".tmp", dir=scratch)
+    os.close(fd)
+    out = Path(tmp_name)
+    cmd = ["named-compilezone", "-q", "-i", "none", "-k", "ignore", "-f", "raw"]
+    cmd += ["-s", "full", "-j", "-o", str(out), zname, str(signed)]
+    try:
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=_CHECK_TIMEOUT_S
+        )
+        if res.returncode != 0:
+            return None
+        dnskey_signers: set[int] = set()
+        signers: set[int] = set()
+        with out.open(errors="replace") as fh:
+            for line in fh:
+                if "RRSIG" not in line:
+                    continue
+                # owner ttl IN RRSIG covered alg labels ttl expire incept tag ...
+                parts = line.split()
+                if len(parts) <= 10 or parts[3] != "RRSIG" or not parts[10].isdigit():
+                    continue
+                signers.add(int(parts[10]))
+                if parts[4] == "DNSKEY":
+                    dnskey_signers.add(int(parts[10]))
+        return _SignedCopy(
+            _soa_serial(out), frozenset(dnskey_signers), frozenset(signers)
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        out.unlink(missing_ok=True)
+
+
+def _keys_the_parent_may_name(names: Iterable[str], key_dir: str) -> set[int]:
+    """The tags of those of a zone's keys (``names``: its state files) that are
+    in the DNSKEY set and whose DS the parent may hold. Each of them signs that
+    set in a zone that validates."""
+    out: set[int] = set()
+    for name in names:
+        tag = name.removesuffix(".state").rpartition("+")[2]
+        for key in _key_states([name], key_dir):
+            if (
+                tag.isdigit()
+                and key.get("KSK") == "yes"
+                and key.get("DNSKEYState") == "omnipresent"
+                and key.get("DSState") in ("rumoured", "omnipresent", "unretentive")
+            ):
+                out.add(int(tag))
+    return out
+
+
+def _keys_named_can_sign_with(names: Iterable[str], key_dir: str) -> set[int]:
+    """The tags of those of a zone's keys whose private half is readable."""
+    out: set[int] = set()
+    for name in names:
+        stem = name.removesuffix(".state")
+        tag = stem.rpartition("+")[2]
+        if tag.isdigit() and os.access(Path(key_dir) / (stem + ".private"), os.R_OK):
+            out.add(int(tag))
+    return out
+
+
+def _later_serial(a: int | None, b: int | None) -> int | None:
+    """The later of two serials (RFC 1982), either of which may be unknown."""
+    if a is None or (b is not None and _serial_later(b, a)):
+        return b
+    return a
+
+
+def _signed_rels(tree: Path) -> set[str]:
+    """The zone files ``tree``'s ``named.conf`` has BIND sign, relative to the
+    tree. The config names them by their live path, so this reads the same for
+    a tree set aside."""
+    try:
+        text = (tree / "named.conf").read_text(errors="replace")
+    except OSError:
+        return set()
+    out: set[str] = set()
+    for line in text.splitlines():
+        if "dnssec-policy " in line and (path := re.search(r'\bfile "([^"]+)";', line)):
+            _, sep, rel = path.group(1).rpartition("/zones/")
+            if sep:
+                out.add("zones/" + rel)
+    return out
+
+
 def _record_set(state: _NamedZoneState) -> frozenset[str]:
     """A zone's records for comparison, the SOA serial aside."""
     out: set[str] = set()
@@ -3495,6 +3642,9 @@ def _serial_later(new: int, old: int) -> bool:
 
 
 _RENDERED_SOA_SERIAL = re.compile(r"^(@ IN SOA \S+ \S+ \( )(\d+)( )", re.MULTILINE)
+_RENDERED_SOA_SERIAL_BYTES = re.compile(
+    _RENDERED_SOA_SERIAL.pattern.encode(), re.MULTILINE
+)
 
 
 def _set_rendered_serial(path: Path, serial: int) -> bool:
@@ -3791,6 +3941,11 @@ class Bind9Driver(DriverBase):
     # #6011 — zone → CSK algorithm, for the zones the last render kept on a
     # transition policy. Replaced whole by each render.
     _csk_moves: dict[str, str] = {}
+    # #6139 — the zone files the current render has BIND sign; and, at a
+    # start, the last serial known to have been served signed, by zone file.
+    # Both replaced whole.
+    _signed_rels: set[str] | frozenset[str] = frozenset()
+    _signed_floor: dict[str, int] = {}  # noqa: RUF012
     #: Records the current render left out because their rdata does not parse
     #: (#2510), one ``"<zone>: …"`` line each; surfaced via ``refused_zones``.
     _skipped_records: set[str] | None = None
@@ -3859,6 +4014,8 @@ class Bind9Driver(DriverBase):
         # The zone files this render wrote for primary zones (#2864): the
         # ones whose serial an agent start must keep from going backwards.
         self._primary_rels: set[str] = set()
+        # ...and those of them it has BIND sign (#6139).
+        self._signed_rels = set()
 
         opts = bundle.get("options", {})
         forwarders = opts.get("forwarders") or []
@@ -4202,6 +4359,8 @@ class Bind9Driver(DriverBase):
                 dnssec_clause = f'dnssec-policy "{pol}"; inline-signing yes; '
             self._primary_rels.add(rel_zfile)
             signed = bool(zone.get("dnssec_enabled"))
+            if signed:
+                self._signed_rels.add(rel_zfile)
             if signed and not _key_files_fit(zname):
                 # Checked first: it bites at a shorter name than the journal.
                 self._hold_unwritable(
@@ -5107,7 +5266,49 @@ class Bind9Driver(DriverBase):
                 if res.returncode > 0:
                     detail = _explain_silent_refusal(conf.read_text(), new_dir, detail)
             raise RuntimeError(f"named-checkconf failed: {detail}")
+        self._keep_live_serials(new_dir)
         self._check_zone_files(new_dir)
+
+    def _keep_live_serials(self, new_dir: Path) -> None:
+        """Give a zone the live file's serial where that is all the two differ
+        in (#6140).
+
+        A start (or a freeze) can leave the live file at a later serial than
+        the control plane's, the one named serves (#2864, #2835), and every
+        render after it carries the control plane's again. By bytes the zone
+        then counted as changed, so each apply froze, loaded and verified it,
+        only to put the served serial back; in a group with views every record
+        change did that to every such zone. With the live serial the file
+        compares equal and is left alone. A zone whose records changed, or
+        whose control plane serial is the later one, keeps the render's."""
+        live = self.state_dir / self.rendered_dir_name
+        primary: set[str] = getattr(self, "_primary_rels", set())
+        for zv in _zone_views_under(new_dir):
+            rel = _zone_rel(*zv)
+            if rel not in primary or not (live / rel).is_file():
+                continue
+            served = _soa_serial(live / rel)
+            rendered = _soa_serial(new_dir / rel)
+            # Only the first lines are read for a zone whose serial is in step.
+            if served is None or rendered is None:
+                continue
+            if not _serial_later(served, rendered):
+                continue
+            try:
+                text = (new_dir / rel).read_bytes()
+                new, count = _RENDERED_SOA_SERIAL_BYTES.subn(
+                    rb"\g<1>%d\g<3>" % served, text, count=1
+                )
+                if count == 1 and new == (live / rel).read_bytes():
+                    _write_new_inode(new_dir / rel, new)
+            except OSError as exc:
+                # The zone is loaded again, which costs time and nothing else.
+                log.warning(
+                    "bind9_live_serial_not_kept",
+                    zone=zv[0],
+                    view=zv[1],
+                    error=str(exc),
+                )
 
     def _check_zone_files(self, new_dir: Path) -> None:
         """``named-checkzone`` every zone file this render added or changed (#1224),
@@ -5496,6 +5697,10 @@ class Bind9Driver(DriverBase):
                 self._carry_dynamic_updates(
                     new_dir, prev_tree, unfrozen, frozen, hold=hold, sources=sources
                 )
+            # #6139 / #6138 — named's signed copies go into the new tree
+            # before the swap, so there is no moment at which named, or the
+            # next start, finds a signed zone without one.
+            serial_floors = self._carry_signed_copies(new_dir, prev_tree, running)
             # No running named decided these zones' serials (the freeze does
             # on a running one): every zone at a start, and the zones a
             # running named would not freeze (#2864).
@@ -5522,6 +5727,7 @@ class Bind9Driver(DriverBase):
                 self.start_daemon()
                 if self._await_named_started():
                     self._verify_zones_loaded(self._rndc_base(), None)
+                    self._raise_signed_serials(serial_floors)
                 self._rpz_refresh_snapshots()
                 return
             verified = self._signal_reload(
@@ -5550,6 +5756,216 @@ class Bind9Driver(DriverBase):
                 shutil.rmtree(backup)
             current.rename(backup)
         new_dir.rename(current)
+
+    def _carry_signed_copies(
+        self, new_dir: Path, prev: Path, running: bool
+    ) -> dict[tuple[str, str | None], int]:
+        """Carry the signed copy of each signed zone of the render, and its
+        journal, from the tree it replaces (#6139, #6138).
+
+        named keeps both beside the zone's file, so a swap set them aside with
+        the old tree and the swap after that deleted them. named served on from
+        memory, and the next start found none: it signed every such zone afresh
+        from the raw one, under an earlier serial than it had served, which a
+        secondary does not transfer (#6139), and answered without signatures
+        until it was done, minutes for a large zone (#6138).
+
+        Hard-linked, so nothing is copied, and what named appends to the
+        journal while the swap is under way is in the one file both names
+        show. A filesystem without links gets a copy.
+
+        ``running``: named is up and holds these zones; its files follow it
+        into the new tree as they are. At a start they are read first. A pair
+        named would not load is left behind (it would answer SERVFAIL), and so
+        is the copy of a zone the signature watch found unsigned (#6011): named
+        then signs from the raw zone. A release before this one may have left
+        the only copy in ``rendered.prev``, so that is looked at too.
+
+        Returns, for a start, the zones whose carried copy is behind the last
+        serial named is known to have served, with that serial. The last known
+        serial of every signed zone is also left in ``_signed_floor`` for
+        :meth:`_settle_serial`.
+        """
+        floors: dict[str, int] = {}
+        behind: dict[tuple[str, str | None], int] = {}
+        trees = [prev]
+        unsigned: set[str] = set()
+        if not running:
+            unsigned = self._unsigned_rels()
+            older = self.state_dir / "rendered.prev"
+            if older != prev and older.is_dir():
+                trees.append(older)
+            # A boot hold sets the live tree aside: it is then the newest.
+            held = self.state_dir / "rendered.held"
+            if held.is_dir() and not (self.state_dir / self.rendered_dir_name).exists():
+                trees.insert(0, held)
+        newest = trees[0]
+        signed_in = {tree: _signed_rels(tree) for tree in trees}
+        key_states = {} if running else _key_state_files(DNSSEC_KEY_DIR)
+
+        def carry(zv: tuple[str, str | None]) -> None:
+            zname, view = zv
+            rel = _zone_rel(zname, view)
+            if rel not in self._signed_rels or not (new_dir / rel).is_file():
+                return
+            if running:
+                if (prev / (rel + ".signed")).is_file():
+                    self._link_signed_copy(prev, new_dir, rel, zname, view)
+                return
+            if rel not in signed_in[newest]:
+                return  # new, or not signed until now: nothing to read
+            source: Path | None = None
+            carried: int | None = None
+            known: int | None = None
+            reason = "missing"
+            for tree in trees:
+                if rel not in signed_in[tree]:
+                    continue
+                known = _later_serial(
+                    known,
+                    _journal_end_serial(tree / (rel + _NAMED_SIGNED_JOURNAL_SUFFIX)),
+                )
+                signed = tree / (rel + ".signed")
+                if source is not None or not signed.is_file():
+                    continue
+                reason = "served_unsigned"
+                if rel not in unsigned:
+                    copy = _read_signed_copy(zname, signed, new_dir)
+                    keys = key_states.get(_zone_key_name(zname), [])
+                    if copy is None:
+                        reason = "unreadable"
+                    elif copy.signers - _keys_named_can_sign_with(keys, DNSSEC_KEY_DIR):
+                        # named cannot bring such a copy up to date: it serves
+                        # the old records, and every later change is lost.
+                        reason = "key_missing"
+                    elif not copy.dnskey_signers or (
+                        _keys_the_parent_may_name(keys, DNSSEC_KEY_DIR)
+                        - copy.dnskey_signers
+                    ):
+                        # Not signed by any key, or not by one the parent's DS
+                        # names (#6011): signing it again from the raw zone
+                        # mends it.
+                        reason = "dnskey_not_signed"
+                    else:
+                        source, carried = tree, copy.serial
+                        known = _later_serial(known, carried)
+                        continue
+                known = _later_serial(known, _signed_serial(zname, signed, new_dir))
+            if known is not None:
+                floors[rel] = known
+            if source is not None and self._link_signed_copy(
+                source, new_dir, rel, zname, view
+            ):
+                if carried is not None and known is not None and _serial_later(known, carried):
+                    behind[zv] = known
+                return
+            log.warning(
+                "bind9_signed_zone_starts_without_signed_copy",
+                zone=zname,
+                view=view,
+                reason="not_carried" if source is not None else reason,
+                last_known_serial=known,
+                detail="BIND signs it again from the unsigned zone and answers "
+                "without signatures until then; "
+                + (
+                    "served past the last known serial"
+                    if known is not None
+                    else "the serial served before is not known, so it may go back"
+                ),
+            )
+
+        def carry_or_leave(zv: tuple[str, str | None]) -> None:
+            try:
+                carry(zv)
+            except OSError as exc:
+                # A full disk costs the zone a fresh signing, never the apply.
+                log.warning(
+                    "bind9_signed_copy_not_carried",
+                    zone=zv[0],
+                    view=zv[1],
+                    error=str(exc),
+                )
+
+        _parallel_map(carry_or_leave, _zone_views_under(new_dir))
+        self._signed_floor = floors
+        return behind
+
+    def _link_signed_copy(
+        self, tree: Path, new_dir: Path, rel: str, zname: str, view: str | None
+    ) -> bool:
+        """Put ``tree``'s signed copy of a zone, and its journal, into
+        ``new_dir``: both or neither. A failure (a full disk) costs the zone a
+        fresh signing at the next start, never the apply."""
+        placed: list[Path] = []
+        try:
+            for suffix in _SIGNED_COPY_SUFFIXES:
+                src = tree / (rel + suffix)
+                if src.is_file():
+                    placed.append(new_dir / (rel + suffix))
+                    _link_or_copy(src, placed[-1])
+        except OSError as exc:
+            for path in placed:
+                for leftover in (path, path.with_name(path.name + ".tmp")):
+                    with contextlib.suppress(OSError):
+                        leftover.unlink()
+            log.warning(
+                "bind9_signed_copy_not_carried",
+                zone=zname,
+                view=view,
+                error=str(exc),
+            )
+            return False
+        return True
+
+    def _raise_signed_serials(
+        self, floors: Mapping[tuple[str, str | None], int]
+    ) -> None:
+        """Move zones whose carried signed copy is older than what named last
+        served past that serial (#6139)."""
+        if not floors:
+            return
+        base = self._rndc_base()
+        for (zname, view), served in floors.items():
+            serial = (served + 1) % 2**32 or 1
+            rc, out, err = _rndc_run(
+                base,
+                "signing",
+                "-serial",
+                str(serial),
+                zname,
+                *(["in", view] if view else []),
+            )
+            log.info(
+                "bind9_signed_serial_raised",
+                zone=zname,
+                view=view,
+                serial=serial,
+                ok=rc == 0,
+                detail=_first_line(err, out)[:200] if rc else "",
+            )
+
+    def _unsigned_rels(self) -> set[str]:
+        try:
+            data = json.loads((self.state_dir / _UNSIGNED_ZONES_FILE).read_text())
+        except (OSError, ValueError):
+            return set()
+        return {str(rel) for rel in data} if isinstance(data, list) else set()
+
+    def note_zone_signatures(self, zname: str, view: str | None, present: bool) -> None:
+        """What the signature watch saw of a zone (#6011), kept across a start
+        so that a copy without signatures is not carried into it (#6139)."""
+        rel = _zone_rel(zname, view)
+        rels = self._unsigned_rels()
+        if present == (rel not in rels):
+            return
+        rels ^= {rel}
+        try:
+            _write_durable(
+                self.state_dir / _UNSIGNED_ZONES_FILE,
+                json.dumps(sorted(rels)).encode(),
+            )
+        except OSError as exc:
+            log.warning("bind9_unsigned_zones_not_saved", error=str(exc))
 
     def _carry_candidates(
         self, new_dir: Path, prev: Path
@@ -5873,10 +6289,14 @@ class Bind9Driver(DriverBase):
         else:
             served = _soa_serial(live)
         signed = live.with_name(live.name + ".signed")
-        if served is not None and signed.is_file():
+        # #6139 — at a start the signed copies have been read already.
+        floor = self._signed_floor.get(rel)
+        if floor is not None:
+            served = _later_serial(served, floor)
+        elif served is not None and signed.is_file():
             # An inline-signed zone serves the signed copy's serial, which
-            # re-signing moves on its own; the swap sets that copy aside and
-            # named signs afresh from the raw serial.
+            # re-signing moves on its own; where that copy is not carried into
+            # the new tree, named signs afresh from the raw serial.
             signed_serial = _signed_serial(zname, signed, new_dir)
             if signed_serial is None:
                 log.warning(
@@ -5903,15 +6323,22 @@ class Bind9Driver(DriverBase):
             # (record ops carry the serial, #2835), and a third party's
             # change to named's data moves named's serial past the render's.
             return
-        if state is None:
-            read = _named_zone_state(zname, live, new_dir)
-            state = read if isinstance(read, _NamedZoneState) else None
-        merged = _named_zone_state(zname, staged, new_dir)
-        same = (
-            state is not None
-            and isinstance(merged, _NamedZoneState)
-            and _record_set(merged) == _record_set(state)
+        # A carried signed copy is past the raw file's serial as a rule, so at
+        # a start this is every signed zone: where the staged file is the live
+        # one byte for byte (``_keep_live_serials``), there is nothing to read.
+        same = not live.with_name(live.name + ".jnl").exists() and _same_file_bytes(
+            staged, live
         )
+        if not same:
+            if state is None:
+                read = _named_zone_state(zname, live, new_dir)
+                state = read if isinstance(read, _NamedZoneState) else None
+            merged = _named_zone_state(zname, staged, new_dir)
+            same = (
+                state is not None
+                and isinstance(merged, _NamedZoneState)
+                and _record_set(merged) == _record_set(state)
+            )
         target = served if same else (served + 1) % 2**32 or 1
         if _set_rendered_serial(staged, target):
             log.info(
@@ -7998,7 +8425,7 @@ class Bind9Driver(DriverBase):
         return any(k.get("GoalState") == "hidden" for k in _key_states(names, DNSSEC_KEY_DIR))
 
     def resign_from_raw(self, zones: list[tuple[str, str | None]]) -> None:
-        """Sign ``zones`` again from their raw copies, as a start does (#6011).
+        """Sign ``zones`` again from their raw copies (#6011).
 
         Every view's signed copy of a name is signed again (the key files are
         shared). A copy the live config does not sign is left alone: it may have
@@ -8053,6 +8480,15 @@ class Bind9Driver(DriverBase):
             for file in files:
                 for suffix in (".signed", _NAMED_SIGNED_JOURNAL_SUFFIX, ".jbk"):
                     Path(file + suffix).unlink(missing_ok=True)
+                # A tree set aside still links the copy just dropped, and a
+                # start may read one (#6139).
+                _, sep, rel = file.rpartition("/zones/")
+                for tree in ("rendered.prev", "rendered.held"):
+                    if sep:
+                        for suffix in _SIGNED_COPY_SUFFIXES:
+                            (self.state_dir / tree / "zones" / (rel + suffix)).unlink(
+                                missing_ok=True
+                            )
         finally:
             _write_new_inode(conf, original.encode())
             rc, out, err = _rndc_run(base, "reconfig")

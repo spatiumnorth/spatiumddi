@@ -11369,10 +11369,11 @@ async def _enrich_addresses(db: AsyncSession, rows: list[IPAddress]) -> None:
     """
     counts = await _alias_counts_for(db, rows)
     # #2100 — with NAT mappings switched off the count is neither shown nor
-    # worth a query; report 0 rather than leak a hidden surface's data.
-    nat_counts = (
-        await _nat_mapping_counts_for(db, rows) if await is_module_enabled(db, "ipam.nat") else {}
-    )
+    # worth a query; report 0 rather than leak a hidden surface's data. A tenant
+    # user is refused the NAT pages (one catalogue for the install), so the
+    # count follows them (#4263).
+    nat_shown = session_scope(db) is None and await is_module_enabled(db, "ipam.nat")
+    nat_counts = await _nat_mapping_counts_for(db, rows) if nat_shown else {}
     vendors = await bulk_lookup_vendors(
         db, [str(ip.mac_address) if ip.mac_address else None for ip in rows]
     )

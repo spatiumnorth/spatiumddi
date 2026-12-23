@@ -5146,7 +5146,7 @@ function ReconciliationModal({
     onSuccess: (r) =>
       setNote(
         r.status === "queued"
-          ? "Sweep queued — it runs in the background. Refresh in a few seconds to see results."
+          ? "Sweep queued — it runs in the background. Refresh to see results; a large subnet, or one queued behind others, takes a few minutes."
           : "Couldn't queue the sweep (task broker unreachable).",
       ),
     onError: (e) => setNote(formatApiError(e, "Failed to queue the sweep")),

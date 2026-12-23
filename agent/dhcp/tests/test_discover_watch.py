@@ -128,6 +128,10 @@ def test_sniffer_loads_the_layers_before_it_opens_its_socket(monkeypatch) -> Non
 
     release = threading.Event()
     monkeypatch.setattr(dw, "SNIFFER_SETTLE_SECONDS", 0.1)
+    # The machine running the test may have no eth0, or have it down.
+    monkeypatch.setattr(
+        "spatium_dhcp_agent.scapy_sniff.interface_is_up", lambda _n: True, raising=False
+    )
     mod = types.ModuleType("scapy.sendrecv")
     mod.AsyncSniffer = FakeSniffer  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "scapy", types.ModuleType("scapy"))

@@ -58,6 +58,7 @@ from app.services.agents.memory_status import (
     fresh_memory_status,
     memory_history,
 )
+from app.services.agents.metric_samples import counted_minute
 from app.services.agents.spool_status import SpoolStatus
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
@@ -2093,6 +2094,7 @@ async def get_server_stats(
         )
         .where(DHCPMetricSample.server_id == server_id)
         .where(DHCPMetricSample.bucket_at >= since)
+        .where(counted_minute(DHCPMetricSample))
         .group_by(bucket_col)
         .order_by(bucket_col)
     )
