@@ -446,3 +446,14 @@ async def test_scope_sentence_keeps_the_name_and_a_module_off_is_said_once(
         line for line in render_markdown(document).splitlines() if line.startswith("| Services")
     )
     assert row == "| Services | Not included: the feature is off |"
+
+
+async def test_a_short_ipv6_gateway_is_one_line_on_a4(db_session: AsyncSession) -> None:
+    install = await seed(db_session)
+    user, _ = await make_user(db_session, superadmin=True)
+    install.rows["v6"].gateway = "2001:db8:20:10::1"
+    await db_session.commit()
+
+    document, _ = await build(db_session, user, Options(), generated=_WHEN)
+
+    assert "2001:db8:20:10::1" in _pdf_text(pdf.render_pdf(document, "a4"))

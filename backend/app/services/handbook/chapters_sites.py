@@ -164,7 +164,8 @@ def _subnet_table(subnets: list[Any], ctx: _Ctx) -> list[Block]:
             row.append(_dhcp_cell(s, ctx))
         row.append(_in_use(s))
         rows.append(row)
-    weights = [2.4, 2.0, 0.7, 1.9, *([1.6] if with_dhcp else []), 1.3]
+    # The gateway column holds "2001:db8:20:10::1" on one line, on A4 too.
+    weights = [2.4, 1.85, 0.7, 2.05, *([1.6] if with_dhcp else []), 1.3]
     out = capped(header, rows, weights=weights, mono=(0, 3))
     if len(shown) < len(subnets):
         out.append(
