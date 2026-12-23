@@ -41,7 +41,13 @@ import structlog
 
 from .config import AgentConfig
 from .push import CPPoster, disabled_spool, late_bound
-from .scapy_sniff import load_layers, sniff_interfaces
+from .scapy_sniff import (
+    SNIFFER_SETTLE_SECONDS,
+    load_layers,
+    report_sniffer_died,
+    sniff_interfaces,
+    sniffer_alive,
+)
 from .spool import Shipper, Spool
 
 log = structlog.get_logger(__name__)
@@ -249,10 +255,10 @@ class MacSightingShipper:
     ) -> None:
         self.cfg = cfg
         self.token_ref = token_ref
-        # Default interface "any" listens on every non-loopback interface (see
-        # scapy_sniff.sniff_interfaces), so it works on host networking too.
-        # Operators on bridge networks should set DHCP_MAC_SIGHTING_IFACE
-        # explicitly.
+        # Default interface "any" listens on every non-loopback interface that
+        # is up (see scapy_sniff.sniff_interfaces), so it works on host
+        # networking too. Operators on bridge networks should set
+        # DHCP_MAC_SIGHTING_IFACE explicitly.
         self.iface = iface or os.environ.get("DHCP_MAC_SIGHTING_IFACE") or "any"
         self._stop = threading.Event()
         self._state = _ShipperState()
@@ -331,6 +337,13 @@ class MacSightingShipper:
             )
             self._sniffer = None
             return False
+        # ``start()`` returns before the socket is open (see ``sniffer_alive``).
+        if not sniffer_alive(self._sniffer, settle=SNIFFER_SETTLE_SECONDS):
+            report_sniffer_died(
+                log, "mac_sighting_sniffer_start_failed", self._sniffer, self.iface
+            )
+            self._sniffer = None
+            return False
         log.info("mac_sighting_sniffer_started", iface=self.iface)
         return True
 
@@ -402,6 +415,13 @@ class MacSightingShipper:
                 self._stop.wait(timeout=30.0)
             return
         while not self._stop.is_set():
+            if self._sniffer is not None and not sniffer_alive(self._sniffer):
+                # Nothing is being read any more. Say so once; what is already
+                # buffered or spooled still ships.
+                report_sniffer_died(
+                    log, "mac_sighting_sniffer_died", self._sniffer, self.iface
+                )
+                self._sniffer = None
             if self._should_flush():
                 self._flush()
             elif len(self._shipper.spool):
