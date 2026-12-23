@@ -172,7 +172,8 @@ async def planned_name_warnings(
     The planned addresses' own current names do not count. With ``batch``
     ("in this file"), a name two planned rows share is reported on the later
     one. An address ``can_see`` refuses is not named, and a zone
-    ``can_read_zone`` refuses is left out of the name.
+    ``can_read_zone`` refuses is left out of the name, and addresses it may not
+    see are not counted.
     """
     if not planned:
         return []
@@ -189,34 +190,53 @@ async def planned_name_warnings(
             )
         ).all()
     }
-    earlier: dict[NameKey, list[str]] = {}
+    # Sorted into families, and ``can_see`` asked, once per name: many rows of
+    # one change can carry the same name, and many addresses can hold it.
+    by_family: dict[tuple[NameKey, int], list[NameHolder]] = {}
+    for held_key, held in holders.items():
+        for h in held:
+            version = ip_address(str(h.ip.address)).version
+            by_family.setdefault((held_key, version), []).append(h)
+    told: dict[tuple[NameKey, int], str] = {}
+
+    async def _used_by(group: tuple[NameKey, int]) -> str:
+        if group not in told:
+            others = by_family[group]
+            shown = [str(h.ip.address) for h in others if can_see is None or await can_see(h.ip)]
+            if shown:
+                listed = ", ".join(shown[:_LISTED])
+                if len(shown) > _LISTED:
+                    listed += f" and {len(shown) - _LISTED} more"
+                # Never how many of the others the caller may not see.
+                if len(shown) < len(others):
+                    listed += " and others"
+                told[group] = f"is already used by {listed}"
+            else:
+                told[group] = "is already used by another address"
+        return told[group]
+
+    # The first addresses of this change given each name, and how many.
+    earlier: dict[tuple[NameKey, int], tuple[list[str], int]] = {}
     lines: list[str] = []
     for p in planned:
         key = p.key
-        others = [h for h in holders.get(key, []) if same_family(h.ip.address, p.address)]
-        same_batch = [a for a in earlier.get(key, []) if same_family(a, p.address)]
-        if others or same_batch:
+        group = (key, ip_address(p.address).version)
+        first, count = earlier.get(group, ([], 0))
+        if group in by_family or count:
             host = key[1]
             if p.zone_id in zone_names and (can_read_zone is None or can_read_zone(p.zone_id)):
                 host = f"{host}.{zone_names[p.zone_id].rstrip('.')}"
             said: list[str] = []
-            if others:
-                shown = [
-                    str(h.ip.address) for h in others if can_see is None or await can_see(h.ip)
-                ]
-                if shown:
-                    listed = ", ".join(shown[:_LISTED])
-                    if len(others) > len(shown[:_LISTED]):
-                        listed += f" and {len(others) - len(shown[:_LISTED])} more"
-                    said.append(f"is already used by {listed}")
-                else:
-                    said.append("is already used by another address")
-            if same_batch:
-                listed = ", ".join(same_batch[:_LISTED])
-                if len(same_batch) > _LISTED:
-                    listed += f" and {len(same_batch) - _LISTED} more"
+            if group in by_family:
+                said.append(await _used_by(group))
+            if count:
+                listed = ", ".join(first)
+                if count > len(first):
+                    listed += f" and {count - len(first)} more"
                 said.append(f"is also given to {listed} {batch}")
             lines.append(f"{p.address}: the name {host} {' and '.join(said)}")
         if batch:
-            earlier.setdefault(key, []).append(p.address)
+            if len(first) < _LISTED:
+                first = [*first, p.address]
+            earlier[group] = (first, count + 1)
     return lines

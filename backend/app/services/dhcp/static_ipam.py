@@ -443,13 +443,17 @@ async def static_hostname_taken_warnings(
     confirmation. A name the reservation or the address it pins already carries
     in that zone is not asked about again: nothing new is shared (#2467).
 
-    An address *user* may not see is not named, nor is a zone it cannot read.
+    An address *user* may not see is not named or counted, nor is a zone it
+    cannot read named.
     """
     host = (hostname or "").strip().lower()
     # The default gateway placeholder publishes no forward record.
     if not host or host == "gateway":
         return []
-    from app.api.v1.ipam.router import _caller_sees_ip, _resolve_effective_zone  # noqa: PLC0415
+    from app.api.v1.ipam.router import (  # noqa: PLC0415
+        _may_be_told_address,
+        _resolve_effective_zone,
+    )
     from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
 
     row = await db.scalar(
@@ -481,19 +485,25 @@ async def static_hostname_taken_warnings(
     holders = await name_holders(db, [(zone_id, host)], exclude_ip_ids={r.id for r in mine})
     readable = user_has_permission(user, "read", "dns_zone", str(zone_id))
     warnings: list[dict[str, Any]] = []
+    hidden: dict[str, Any] | None = None
     for holder in holders.get((zone_id, host), []):
         # A dual-stack host's two reservations share their name on purpose.
         if not same_family(holder.ip.address, ip_address):
             continue
         fqdn = f"{holder.hostname}.{holder.zone_name.rstrip('.')}" if readable else holder.hostname
         warning: dict[str, Any] = {"kind": "fqdn_collision", "fqdn": fqdn}
-        if await _caller_sees_ip(db, user, holder.ip):
-            warning.update(
-                existing_ip=str(holder.ip.address),
-                existing_subnet=holder.subnet_network,
-                existing_ip_id=str(holder.ip.id),
-            )
+        if not await _may_be_told_address(db, user, holder.ip):
+            # One line for all of them: their number is not the caller's to know.
+            hidden = warning
+            continue
+        warning.update(
+            existing_ip=str(holder.ip.address),
+            existing_subnet=holder.subnet_network,
+            existing_ip_id=str(holder.ip.id),
+        )
         warnings.append(warning)
+    if hidden is not None and not warnings:
+        warnings.append(hidden)
     return warnings
 
 

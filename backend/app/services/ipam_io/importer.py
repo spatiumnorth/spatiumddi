@@ -1143,7 +1143,7 @@ async def _import_name_warnings(
     commit creates, and the ones an overwrite renames. The number of queries
     does not grow with the number of rows.
     """
-    from app.api.v1.ipam.router import _caller_sees_ip, _resolve_effective_zone
+    from app.api.v1.ipam.router import _may_be_told_address, _resolve_effective_zone
     from app.core.permissions import user_has_permission
 
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
@@ -1194,7 +1194,7 @@ async def _import_name_warnings(
     cache: dict[Any, Any] = {}
 
     async def _can_see(ip: IPAddress) -> bool:
-        return current_user is None or await _caller_sees_ip(db, current_user, ip, cache)
+        return current_user is None or await _may_be_told_address(db, current_user, ip, cache)
 
     return await planned_name_warnings(
         db,

@@ -2078,8 +2078,9 @@ is whether the path can ask first.
 
 The paths in the table other than the address form compare within one address
 family: a dual-stack host's IPv4 and IPv6 address share a name on purpose.
-A reservation for an address that already has the name is not a collision, and
-a user who may not read the other address is told the name is taken, not where.
+A reservation for an address that already has the name is not a collision. On
+those paths, a user who may not read the other address, or whose API token is
+bound to other subnets, is told the name is taken, not where or by how many.
 
 **What's intentionally not a collision.**
 

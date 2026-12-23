@@ -1922,6 +1922,22 @@ async def _caller_sees_ip(
     return False
 
 
+async def _may_be_told_address(
+    db: AsyncSession,
+    user: Any,
+    ip: IPAddress,
+    cache: dict[tuple[uuid.UUID, str], WritableSetRanges] | None = None,
+) -> bool:
+    """True when a shared-name warning may name ``ip`` to ``user`` (#6229).
+
+    ``_caller_sees_ip`` answers for the token's owner; a token bound to other
+    subnets is not told this one's addresses.
+    """
+    return token_scope_allows(user, "subnet", ip.subnet_id) and await _caller_sees_ip(
+        db, user, ip, cache
+    )
+
+
 async def _require_ip_writable(db: AsyncSession, user: Any, ip: IPAddress) -> None:
     """404 when ``user`` cannot see this address at all, else 403 unless it may
     write it: subnet-wide ``write``, or an address set on its subnet whose
@@ -15170,7 +15186,7 @@ async def _bulk_zone_name_warnings(
     cache: dict[tuple[uuid.UUID, str], WritableSetRanges] = {}
 
     async def _can_see(ip: IPAddress) -> bool:
-        return await _caller_sees_ip(db, current_user, ip, cache)
+        return await _may_be_told_address(db, current_user, ip, cache)
 
     return await planned_name_warnings(
         db,
