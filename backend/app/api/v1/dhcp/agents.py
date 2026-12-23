@@ -2603,60 +2603,66 @@ async def _names_at(
     return {(norm_ip(str(lease.ip_address)), name) for lease, name in found}
 
 
+def _granted_at(lease: Any) -> datetime:
+    """When a lease row was granted or last renewed, for ordering."""
+    return _utc(lease.starts_at) if lease.starts_at else datetime.min.replace(tzinfo=UTC)
+
+
 async def _leases_wanting(
     db: AsyncSession, freed: set[tuple[str, str]], *, server_id: str, group_id: Any
 ) -> list[Any]:
     """The active leases of the clients that held the ``freed`` names, asking
-    for those same names: the latest granted one per address.
+    for those same names, one per address.
 
     Who held a name is read from the lease rows of the address it was taken
-    off, not from the address's IPAM row, which may be another client's by now.
+    off, not from the address's IPAM row, which may be another client's by now:
+    the latest granted row with that name. An earlier client's row stays after
+    it has gone, and it did not hold the name last.
+
+    What an address is leased to is its latest granted active lease, of any
+    client: a partner that has not reported yet still lists an earlier one.
     """
     from app.models.dhcp import DHCPLease
 
     held = await _named_leases_at(
         db, {ip for ip, _name in freed}, server_id=server_id, group_id=group_id
     )
-    wanted = {
-        (_client_of(lease), name)
-        for lease, name in held
-        if (norm_ip(str(lease.ip_address)), name) in freed
-    }
+    holders: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+    for lease, name in sorted(held, key=lambda h: _granted_at(h[0]), reverse=True):
+        key = (norm_ip(str(lease.ip_address)), name)
+        if key in freed:
+            holders.setdefault(key, _client_of(lease))
+    wanted = {(client, name) for (_ip, name), client in holders.items()}
     macs = sorted({mac for (mac, _duid), _name in wanted if mac})
     duids = sorted({duid for (_mac, duid), _name in wanted if duid})
     if not (macs or duids):
         return []
+    active = (
+        DHCPLease.server_id.in_(_group_server_ids(server_id, group_id)),
+        DHCPLease.state == "active",
+        or_(DHCPLease.expires_at.is_(None), DHCPLease.expires_at > datetime.now(UTC)),
+    )
+    theirs = select(DHCPLease.ip_address).where(
+        *active, or_(DHCPLease.mac_address.in_(macs), DHCPLease.duid.in_(duids))
+    )
     res = await db.execute(
         select(DHCPLease)
-        .where(
-            DHCPLease.server_id.in_(_group_server_ids(server_id, group_id)),
-            or_(DHCPLease.mac_address.in_(macs), DHCPLease.duid.in_(duids)),
-            DHCPLease.state == "active",
-            or_(DHCPLease.expires_at.is_(None), DHCPLease.expires_at > datetime.now(UTC)),
-            DHCPLease.hostname != "",
-        )
+        .where(*active, DHCPLease.ip_address.in_(theirs))
         .execution_options(populate_existing=True)
     )
     own = uuid.UUID(server_id)
-    epoch = datetime.min.replace(tzinfo=UTC)
-    matching = [
-        lease
-        for lease in res.scalars().all()
-        if (_client_of(lease), sanitize_host_label(lease.hostname)) in wanted
-        # Never back onto the address it was taken off: a partner's row may
-        # still say what the client called itself there before a rename.
-        and (norm_ip(str(lease.ip_address)), sanitize_host_label(lease.hostname)) not in freed
-    ]
-    # An address can have two until the earlier client's end arrives: the
-    # current one is the latest granted.
-    matching.sort(
-        key=lambda le: (_utc(le.starts_at) if le.starts_at else epoch, le.server_id == own),
+    current: dict[str, Any] = {}
+    for lease in sorted(
+        res.scalars().all(),
+        key=lambda le: (_granted_at(le), le.server_id == own),
         reverse=True,
-    )
-    by_address: dict[str, Any] = {}
-    for lease in matching:
-        by_address.setdefault(norm_ip(str(lease.ip_address)), lease)
-    return list(by_address.values())
+    ):
+        current.setdefault(norm_ip(str(lease.ip_address)), lease)
+    return [
+        lease
+        for lease in current.values()
+        if lease.hostname and (_client_of(lease), sanitize_host_label(lease.hostname)) in wanted
+    ]
 
 
 async def _publish_freed_names(

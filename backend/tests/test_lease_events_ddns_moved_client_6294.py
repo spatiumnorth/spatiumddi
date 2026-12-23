@@ -587,6 +587,75 @@ async def test_a_client_renaming_itself_is_not_renamed_back_by_its_partner_row(
 
 
 @pytest.mark.asyncio
+async def test_a_resend_publishes_a_name_the_resent_batch_itself_freed(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The database goes away between two publish chunks: the new address was
+    published under its generated name, the old one not yet renamed. The resend
+    renames it, and the name it frees is on an address of the same batch."""
+    holding, rows, expected = _REUSE["comment-steps"]
+    subnet, _block = await _ddns_subnet(db_session)
+    server, _ = await _two_agents(db_session, [subnet])
+    await _send(concurrent_client, server, *(_row("new", w, ip) for w, ip in holding))
+
+    real = agents._publish_ddns_chunk
+    chunks: list[int] = []
+
+    async def _gone_at_the_second(*args: Any, **kwargs: Any) -> Any:
+        chunks.append(1)
+        if len(chunks) == 2:
+            await args[0].rollback()
+            raise OperationalError(
+                "SELECT 1", {}, ConnectionResetError("gone"), connection_invalidated=True
+            )
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(agents, "_DDNS_CHUNK_START", 1)
+    monkeypatch.setattr(agents, "_publish_ddns_chunk", _gone_at_the_second)
+    body = {"leases": [_row(*r) for r in rows], "batch_id": uuid.uuid4().hex}
+    headers = {"x-test-server": str(server.id)}
+    url = "/api/v1/dhcp/agents/lease-events"
+    try:
+        first = await concurrent_client.post(url, headers=headers, json=body)
+        assert first.status_code >= 500, first.text
+    except OperationalError:
+        pass  # the ASGI test transport re-raises what production answers 503
+    monkeypatch.setattr(agents, "_publish_ddns_chunk", real)
+    again = await concurrent_client.post(url, headers=headers, json=body)
+    assert again.status_code == 200, again.text
+    await _assert_names(db_session, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["10.31.1.70", "10.31.1.112"])
+async def test_an_earlier_holder_of_the_name_does_not_take_it_from_the_one_who_moves(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+    other: str,
+) -> None:
+    """Two devices with one host name. X had the address and the name before Y,
+    and its ended lease row is still there. When Y moves, the name is Y's, not
+    X's, whichever of the two addresses sorts first."""
+    subnet, _block = await _ddns_subnet(db_session)
+    server, _ = await _two_agents(db_session, [subnet])
+    x, y = _OTHER_MAC, _MAC
+    old, new = "10.31.1.12", "10.31.1.200"
+    before = (datetime.now(UTC) - timedelta(hours=5)).isoformat()
+    since = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    await _send(concurrent_client, server, _grant(old, "laptop", x, starts_at=before))
+    await _send(concurrent_client, server, _end(old, "laptop", x))
+    await _send(concurrent_client, server, _grant(old, "laptop", y, starts_at=since))
+    await _send(concurrent_client, server, _grant(other, "laptop", x))
+    await _send(concurrent_client, server, _grant(new, "laptop", y))
+    await _send(concurrent_client, server, _end(old, "laptop", y))
+    forward = {v: n for t, n, v in await _records(db_session) if t == "A"}
+    assert forward[new] == "laptop", forward
+    assert forward[other] == f"dhcp-{other.replace('.', '-')}", forward
+
+
+@pytest.mark.asyncio
 async def test_a_failure_while_offering_the_name_does_not_fail_the_batch(
     concurrent_client: AsyncClient,  # noqa: F811
     db_session: AsyncSession,
