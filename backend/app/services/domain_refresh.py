@@ -10,6 +10,10 @@ task converge here so the apply-side semantics stay identical:
 * recompute ``nameserver_drift`` + ``whois_state``
 * stamp ``whois_last_checked_at`` + ``next_check_at``
 
+A registry marked ``manual_only`` (``.edu``) is asked only when the caller
+says a person asked (``requested_by_person``). Every other call sends nothing
+and only ages what is already stored (an expiry date still draws nearer).
+
 Returning a structured :class:`DomainRefreshResult` dataclass lets the
 caller decide what to do next (audit-log it, write a task summary,
 etc.) without coupling this module to either path.
@@ -48,22 +52,34 @@ UNSUPPORTED_FORMAT = "unsupported_format"
 
 
 def whois_na_reason(
-    whois_state: str, name_scope: str, lookup_error: str | None = None
+    name: str, whois_state: str, name_scope: str, lookup_error: str | None = None
 ) -> str | None:
     """Why a row sits at ``n/a``, for API clients. None for any other state.
 
     ``reserved`` / ``reverse`` / ``undelegated`` are the name's scope. A
-    ``public`` name reaches ``n/a`` when its TLD has no RDAP server and either
-    IANA names no WHOIS server (``no_rdap_service``) or the registry answers
-    in a format SpatiumDDI does not read (``whois_unsupported_format``).
+    ``public`` name reaches ``n/a`` when its TLD has no RDAP server and the
+    registry's terms forbid storing its data (``whois_terms_forbid``), IANA
+    names no WHOIS server (``no_rdap_service``), or the registry answers in a
+    format SpatiumDDI does not read (``whois_unsupported_format``).
     """
     if whois_state != "n/a":
         return None
     if name_scope != "public":
         return name_scope
+    if whois.tld_of(name) in whois.STORAGE_FORBIDDEN:
+        return "whois_terms_forbid"
     if lookup_error == UNSUPPORTED_FORMAT:
         return "whois_unsupported_format"
     return "no_rdap_service"
+
+
+def manual_refresh_only(name: str, data_source: str | None) -> bool:
+    """True when only a person's Refresh updates this row.
+
+    False once an RDAP answer is stored: the registry then has an RDAP service,
+    which the schedule may use.
+    """
+    return data_source != "rdap" and whois.is_manual_only(name)
 
 
 def unpublished_fields(data_source: str | None, whois_data: Any) -> list[str]:
@@ -105,6 +121,8 @@ class DomainRefreshResult:
     # #6190 — the port-43 path. ``lookup_error`` is why it produced nothing.
     via_whois: bool = False
     lookup_error: str | None = None
+    # Nothing was asked: only a person may ask this registry.
+    manual_only: bool = False
 
     @property
     def any_meaningful_change(self) -> bool:
@@ -134,7 +152,15 @@ class _Outcome:
 
 async def _lookup_whois(name: str) -> _Outcome:
     """The port-43 fallback for a public name whose TLD has no RDAP server."""
-    tld = name.rstrip(".").rsplit(".", 1)[-1].lower()
+    tld = whois.tld_of(name)
+    if tld in whois.STORAGE_FORBIDDEN:
+        return _Outcome(
+            source="whois",
+            skipped=(
+                f"Registration data is not available for .{tld}: the registry's "
+                "terms do not allow SpatiumDDI to store it, so no lookup is made."
+            ),
+        )
     server: str | None = None
     try:
         server = await whois.server_for(tld)
@@ -163,12 +189,65 @@ async def _lookup_whois(name: str) -> _Outcome:
     return _Outcome(parsed=parsed, source="whois", server=server)
 
 
+_AGEING_STATES = frozenset({"ok", "drift", "expiring", "expired"})
+
+
+def _leave_to_a_person(
+    domain: Domain, *, interval_hours: int, when: datetime
+) -> DomainRefreshResult:
+    """An automatic run reached a ``manual_only`` row: nothing is sent.
+
+    What was last read stays, and so does the outcome of the last attempt.
+    ``whois_last_checked_at`` is not stamped, since nothing was checked.
+    """
+    state_before = domain.whois_state
+    domain.next_check_at = when + timedelta(hours=max(1, interval_hours))
+    if domain.data_source is not None and state_before in _AGEING_STATES:
+        # The stored expiry date draws nearer whether or not it is read again.
+        domain.whois_state = derive_whois_state(
+            rdap_returned_data=True,
+            expires_at=domain.expires_at,
+            expected_nameservers=domain.expected_nameservers or [],
+            actual_nameservers=domain.actual_nameservers or [],
+            now=when,
+        )
+    elif (
+        domain.data_source is None and domain.lookup_error is None and state_before == "unreachable"
+    ):
+        # Left by a release with no WHOIS lookup. Nothing is unreachable.
+        domain.whois_state = "unknown"
+    drift = bool(domain.nameserver_drift)
+    signed = bool(domain.dnssec_signed)
+    return DomainRefreshResult(
+        rdap_reachable=False,
+        skipped_reason=(
+            f"The .{whois.tld_of(domain.name)} registry does not allow automated "
+            "lookups; this domain is updated only by Refresh WHOIS."
+        ),
+        manual_only=True,
+        via_whois=True,
+        state_before=state_before,
+        state_after=domain.whois_state,
+        state_changed=(state_before != domain.whois_state),
+        registrar_before=domain.registrar,
+        registrar_after=domain.registrar,
+        registrar_changed=False,
+        nameserver_drift_before=drift,
+        nameserver_drift_after=drift,
+        nameserver_drift_changed=False,
+        dnssec_signed_before=signed,
+        dnssec_signed_after=signed,
+        dnssec_signed_changed=False,
+    )
+
+
 async def refresh_one_domain(
     domain: Domain,
     *,
     interval_hours: int,
     tlds: frozenset[str] | None = None,
     now: datetime | None = None,
+    requested_by_person: bool = False,
 ) -> DomainRefreshResult:
     """Hit RDAP (or WHOIS), write the result back to ``domain``, return a diff.
 
@@ -178,6 +257,10 @@ async def refresh_one_domain(
     endpoint passes the same value the task does so a manual refresh
     pushes the next scheduled poll out by the configured cadence
     (avoids duplicate work).
+
+    ``requested_by_person`` is True only for a Refresh someone asked for. A
+    ``manual_only`` registry is never asked without it, so a new caller is
+    automatic until it says otherwise.
     """
     when = now or datetime.now(UTC)
 
@@ -279,12 +362,12 @@ async def refresh_one_domain(
         )
 
     outcome = _Outcome(parsed=await lookup_domain(domain.name))
-    if (
-        outcome.parsed is None
-        and scope.scope == "public"
-        and await rdap_service_state(domain.name) == "absent"
-    ):
-        outcome = await _lookup_whois(domain.name)
+    if outcome.parsed is None and scope.scope == "public":
+        service = await rdap_service_state(domain.name)
+        if not requested_by_person and service != "present" and whois.is_manual_only(domain.name):
+            return _leave_to_a_person(domain, interval_hours=interval_hours, when=when)
+        if service == "absent":
+            outcome = await _lookup_whois(domain.name)
 
     if outcome.error == "too_soon":
         # Asked moments ago: the row already says what that asking found.
@@ -418,6 +501,7 @@ def build_refresh_audit_payload(domain: Domain, result: DomainRefreshResult) -> 
 __all__ = [
     "UNSUPPORTED_FORMAT",
     "whois_na_reason",
+    "manual_refresh_only",
     "unpublished_fields",
     "DomainRefreshResult",
     "refresh_one_domain",

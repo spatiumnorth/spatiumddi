@@ -38,12 +38,14 @@ from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
 from app.services.domain_refresh import (
     build_refresh_audit_payload,
+    manual_refresh_only,
     refresh_one_domain,
     unpublished_fields,
     whois_na_reason,
 )
 from app.services.rdap import compute_nameserver_drift, derive_whois_state
 from app.services.tags import apply_tag_filter
+from app.services.whois import is_manual_only
 
 logger = structlog.get_logger(__name__)
 
@@ -178,7 +180,7 @@ class DomainRead(BaseModel):
     # than "public" for the same reason as ZoneResponse.name_scope.
     name_scope: str | None = None
     # Why ``whois_state`` is "n/a": reserved | reverse | undelegated |
-    # no_rdap_service | whois_unsupported_format (#6190).
+    # no_rdap_service | whois_unsupported_format | whois_terms_forbid (#6190).
     whois_na_reason: str | None = None
     # #6190 — "rdap" | "whois", and when that answer was fetched.
     data_source: str | None = None
@@ -188,6 +190,9 @@ class DomainRead(BaseModel):
     lookup_server: str | None = None
     # Fields this registry's answers never carry, e.g. "expires_at" for .de.
     unpublished_fields: list[str] = Field(default_factory=list)
+    # The registry forbids automated lookups (.edu): only refresh-whois updates
+    # the row, ``next_check_at`` is null, and ``data_fetched_at`` is its age.
+    manual_refresh_only: bool = False
     created_at: datetime
     modified_at: datetime
 
@@ -237,11 +242,24 @@ def _audit(
     )
 
 
+def _forget_registration(d: Domain) -> None:
+    """Drop everything a registry said about the row's previous name."""
+    d.registrar = d.registrant_org = None
+    d.registered_at = d.expires_at = d.last_renewed_at = None
+    d.actual_nameservers = []
+    d.nameserver_drift = d.dnssec_signed = False
+    d.whois_data = d.data_source = d.data_fetched_at = None
+    d.whois_last_checked_at = None
+    d.whois_state = "unknown"
+
+
 def _to_read(d: Domain, tlds: frozenset[str] | None = None) -> DomainRead:
     scope = classify_zone_name(d.name, tlds=tlds).scope
+    manual = scope == "public" and manual_refresh_only(d.name, d.data_source)
     return DomainRead(
+        manual_refresh_only=manual,
         name_scope=scope,
-        whois_na_reason=whois_na_reason(d.whois_state, scope, d.lookup_error),
+        whois_na_reason=whois_na_reason(d.name, d.whois_state, scope, d.lookup_error),
         data_source=d.data_source,
         data_fetched_at=d.data_fetched_at,
         lookup_error=d.lookup_error,
@@ -261,7 +279,8 @@ def _to_read(d: Domain, tlds: frozenset[str] | None = None) -> DomainRead:
         whois_last_checked_at=d.whois_last_checked_at,
         whois_state=d.whois_state,
         whois_data=d.whois_data,
-        next_check_at=d.next_check_at,
+        # The sweep still revisits a manual row, but asks nothing.
+        next_check_at=None if manual else d.next_check_at,
         tags=dict(d.tags or {}),
         custom_fields=dict(d.custom_fields or {}),
         customer_id=d.customer_id,
@@ -431,6 +450,9 @@ async def update_domain(
         d.lookup_error = None
         d.lookup_server = None
         d.next_check_at = None
+        # No sweep will replace the old name's facts on a manual-only one.
+        if is_manual_only(changes["name"]):
+            _forget_registration(d)
 
     for k, v in changes.items():
         setattr(d, k, v)
@@ -490,6 +512,14 @@ async def refresh_whois(
     domain_id: uuid.UUID,
     db: DB,
     current_user: CurrentUser,
+    bulk: bool = Query(
+        False,
+        description=(
+            "Set when this call is one of a batch over many domains. A registry "
+            "that forbids automated lookups (.edu) is then not asked, and the "
+            "row comes back with manual_refresh_only true."
+        ),
+    ),
 ) -> DomainRead:
     """Synchronously hit RDAP (or, for a TLD without it, port-43 WHOIS) for
     this domain, write the response back, and return the updated row.
@@ -515,7 +545,12 @@ async def refresh_whois(
     )
 
     result = await refresh_one_domain(
-        d, interval_hours=interval_hours, tlds=(await effective_registry(db)).tlds
+        d,
+        interval_hours=interval_hours,
+        tlds=(await effective_registry(db)).tlds,
+        # This route is the Refresh button and its API equivalent. A batch
+        # is not a person asking about this one name.
+        requested_by_person=not bulk,
     )
 
     _audit(

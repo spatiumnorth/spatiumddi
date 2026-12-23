@@ -23,9 +23,11 @@ import {
 import { RdapPanel } from "@/components/network/rdap-panel";
 import {
   NOT_PUBLISHED,
+  ageText,
   dataSourceLabel,
   formatRegistryDate,
   lookupErrorText,
+  manualRefreshText,
   notPublished,
   whoisNaText,
 } from "@/lib/domainWhois";
@@ -552,6 +554,7 @@ export function DomainDetailPage() {
 
   const stateText = whoisNaText(domain) ?? lookupErrorText(domain);
   const source = dataSourceLabel(domain);
+  const manualText = manualRefreshText(domain);
 
   return (
     <div className="h-full overflow-auto p-6">
@@ -602,6 +605,11 @@ export function DomainDetailPage() {
         {/* Info card */}
         <div className="rounded-lg border bg-card p-5">
           <h2 className="mb-4 text-sm font-semibold">Registration Details</h2>
+          {manualText && (
+            <p className="mb-4 rounded-md border bg-muted/50 px-3 py-2 text-xs">
+              {manualText}
+            </p>
+          )}
           <dl className="grid gap-x-8 gap-y-3 sm:grid-cols-2">
             <InfoRow
               label="Registrar"
@@ -668,7 +676,11 @@ export function DomainDetailPage() {
               value={
                 source
                   ? domain.data_fetched_at
-                    ? `${source}, fetched ${fmt(domain.data_fetched_at)}`
+                    ? `${source}, fetched ${fmt(domain.data_fetched_at)}${
+                        domain.manual_refresh_only
+                          ? ` (${ageText(domain.data_fetched_at)})`
+                          : ""
+                      }`
                     : source
                   : "—"
               }
@@ -684,9 +696,11 @@ export function DomainDetailPage() {
             <InfoRow
               label="Next Check"
               value={
-                domain.next_check_at
-                  ? new Date(domain.next_check_at).toLocaleString()
-                  : "—"
+                domain.manual_refresh_only
+                  ? "Only when you press Refresh WHOIS"
+                  : domain.next_check_at
+                    ? new Date(domain.next_check_at).toLocaleString()
+                    : "—"
               }
             />
           </dl>

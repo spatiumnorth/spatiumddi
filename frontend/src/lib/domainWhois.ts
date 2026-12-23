@@ -1,4 +1,5 @@
 import type { Domain } from "@/lib/api";
+import { countNoun } from "@/lib/count-noun";
 
 /** #6190 — the text shown where a registry never publishes a field. */
 export const NOT_PUBLISHED = "Not published by the registry";
@@ -28,6 +29,8 @@ export function whoisNaText(domain: Domain): string | null {
       return "Reserved special-use name — those are not registered with anyone, so no lookup is made.";
     case "reverse":
       return "Reverse-lookup name — delegated with an address block rather than registered as a domain, so no lookup is made.";
+    case "whois_terms_forbid":
+      return `Not available for .${tldOf(domain)}: the registry's terms do not allow SpatiumDDI to store its registration data, so no lookup is made.${kept}`;
     case "whois_unsupported_format":
       return `The registry for .${tldOf(domain)} answers WHOIS in a format SpatiumDDI does not read.${kept}`;
     case "no_rdap_service":
@@ -68,10 +71,40 @@ export function lookupErrorText(domain: Domain): string | null {
     case "invalid_name":
       return "This name is not a valid domain name, so it was not sent.";
     case "deferred":
-      return `Other lookups are waiting for ${server}. This one runs at the next scheduled refresh.`;
+      return `Other lookups are waiting for ${server}. ${
+        domain.manual_refresh_only
+          ? "Press Refresh WHOIS again in a moment."
+          : "This one runs at the next scheduled refresh."
+      }`;
     default:
       return `The WHOIS lookup failed (${domain.lookup_error}).`;
   }
+}
+
+/**
+ * Whether a name being typed falls under a registry that forbids automated
+ * lookups. For the form only; a saved row carries ``manual_refresh_only``.
+ * Mirrors the ``manual_only`` entries of the backend's WHOIS registry table.
+ */
+export function isManualOnlyName(name: string): boolean {
+  return /\.edu\.?$/i.test(name.trim());
+}
+
+/** Whole days since ``iso``, as "today" / "1 day ago" / "40 days ago". */
+export function ageText(iso: string): string {
+  const days = Math.floor(
+    (Date.now() - new Date(iso).getTime()) / (24 * 3600 * 1000),
+  );
+  return days < 1 ? "today" : `${countNoun(days, "day")} ago`;
+}
+
+/** What a manual-only domain's page says about how current it is, or null. */
+export function manualRefreshText(domain: Domain): string | null {
+  if (!domain.manual_refresh_only) return null;
+  const rule = `The .${tldOf(domain)} registry does not allow automated lookups, so this domain is updated only when you press Refresh WHOIS.`;
+  return domain.data_fetched_at
+    ? `${rule} The registration data shown was read ${ageText(domain.data_fetched_at)}.`
+    : `${rule} No registration data has been read yet.`;
 }
 
 /**

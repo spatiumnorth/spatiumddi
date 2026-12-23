@@ -2,8 +2,13 @@
 
 :mod:`app.services.rdap` stays the only source for a TLD IANA lists an RDAP
 server for. This module is the fallback for the others (``.edu``, ``.io``,
-``.co``, ``.us``, ``.me``, ``.de``, ...), and it follows the same switch: the
+``.us``, ``.me``, ``.de``, ...), and it follows the same switch: the
 ``network.domains`` feature module.
+
+Registries set terms of use for WHOIS, and two of them shape what is asked. A
+registry marked ``manual_only`` in :data:`REGISTRIES` is queried only when a
+person asks, never on a schedule. A TLD in :data:`STORAGE_FORBIDDEN` is not
+queried at all.
 
 Two steps, both TCP 43:
 
@@ -168,7 +173,7 @@ _TRAILER = ">>> Last update of WHOIS database"
 
 
 def _parse_icann(domain: str, lines: list[str]) -> Record:
-    """The ``Key: value`` layout of ``.io``, ``.co``, ``.us`` and ``.me``."""
+    """The ``Key: value`` layout of ``.io``, ``.us`` and ``.me``."""
     fields: dict[str, list[str]] = {}
     complete = False
     for line in lines:
@@ -279,6 +284,9 @@ class Registry:
     # Domain fields this registry's answers never carry.
     unpublished: tuple[str, ...] = ()
     query: str = "{}"
+    # The registry's terms forbid automated harvesting: queried only when a
+    # person asks, never by a schedule or by adding the domain.
+    manual_only: bool = False
     # Used instead for a name with an ``xn--`` label, where it differs.
     idn_query: str | None = None
 
@@ -293,17 +301,15 @@ def _lines_re(pattern: str) -> re.Pattern[str]:
 
 _IDENTITY_DIGITAL = Registry(_parse_icann, _lines_re(r"^Domain not found\."))
 
-_CO = Registry(_parse_icann, _lines_re(r"DOMAIN NOT FOUND\s*$"), unpublished=("registrant_org",))
-
 REGISTRIES: dict[str, Registry] = {
     "edu": Registry(
         _parse_edu,
         _lines_re(r"^The domain name you requested was not found|^NO MATCH"),
         unpublished=("registrar", "dnssec_signed"),
+        manual_only=True,
     ),
     "io": _IDENTITY_DIGITAL,
     "me": _IDENTITY_DIGITAL,
-    "co": _CO,  # its terms restrict storing the data: this line switches .co off
     "us": Registry(_parse_icann, _lines_re(r"^No Data Found")),
     "de": Registry(
         _parse_de,
@@ -314,6 +320,21 @@ REGISTRIES: dict[str, Registry] = {
         idn_query="-T dn,ace {}",
     ),
 }
+
+# TLDs whose registry's terms forbid storing WHOIS data, which a lookup here
+# would do. No query is made and no parser is kept.
+STORAGE_FORBIDDEN: frozenset[str] = frozenset({"co"})
+
+
+def tld_of(name: str) -> str:
+    return name.rstrip(".").rsplit(".", 1)[-1].lower()
+
+
+def is_manual_only(name: str) -> bool:
+    """Whether ``name``'s registry may be asked only when a person asks."""
+    registry = REGISTRIES.get(tld_of(name))
+    return registry is not None and registry.manual_only
+
 
 _RATE_RE = re.compile(
     r"limit\b.{0,30}\b(exceeded|reached)|exceeded .{0,40}(limit|quota|rate)"
@@ -656,11 +677,14 @@ async def lookup_domain(name: str, server: str) -> dict[str, Any]:
 __all__ = [
     "IANA_SERVER",
     "REGISTRIES",
+    "STORAGE_FORBIDDEN",
     "WhoisError",
     "backoff_seconds",
+    "is_manual_only",
     "lookup_domain",
     "parse_answer",
     "query_name",
     "reset_caches",
     "server_for",
+    "tld_of",
 ]

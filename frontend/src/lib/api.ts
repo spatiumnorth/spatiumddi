@@ -13348,6 +13348,7 @@ export interface Domain {
     | "undelegated"
     | "no_rdap_service"
     | "whois_unsupported_format"
+    | "whois_terms_forbid"
     | null;
   /** #6190 — where the registration facts came from, and when. */
   data_source?: "rdap" | "whois" | null;
@@ -13357,6 +13358,8 @@ export interface Domain {
   lookup_server?: string | null;
   /** Fields this registry's answers never carry. */
   unpublished_fields?: string[];
+  /** The registry forbids automated lookups: only Refresh updates the row. */
+  manual_refresh_only?: boolean;
   created_at: string;
   modified_at: string;
 }
@@ -13406,8 +13409,15 @@ export const domainsApi = {
   update: (id: string, body: DomainUpdate) =>
     api.put<Domain>(`/domains/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/domains/${id}`),
-  refreshWhois: (id: string) =>
-    api.post<Domain>(`/domains/${id}/refresh-whois`).then((r) => r.data),
+  /** ``bulk``: one of a batch, so a manual-only registry is not asked. */
+  refreshWhois: (id: string, opts: { bulk?: boolean } = {}) =>
+    api
+      .post<Domain>(
+        `/domains/${id}/refresh-whois`,
+        undefined,
+        opts.bulk ? { params: { bulk: true } } : undefined,
+      )
+      .then((r) => r.data),
   bulkDelete: (ids: string[]) =>
     api
       .post<{ deleted: number }>("/domains/bulk-delete", { ids })

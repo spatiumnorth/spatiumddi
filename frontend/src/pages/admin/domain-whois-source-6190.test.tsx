@@ -7,17 +7,25 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { Domain } from "@/lib/api";
 import {
   formatRegistryDate,
+  isManualOnlyName,
   lookupErrorText,
   whoisNaText,
 } from "@/lib/domainWhois";
 
 let current: Partial<Domain> = {};
+const refreshed: unknown[][] = [];
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
@@ -33,7 +41,16 @@ vi.mock("@/lib/api", async () => {
             get: (_t, method) =>
               typeof method === "symbol"
                 ? undefined
-                : () => {
+                : (...args: unknown[]) => {
+                    if (name === "authApi" && method === "myPermissions")
+                      return Promise.resolve({
+                        is_superadmin: true,
+                        grants: [],
+                      });
+                    if (name === "domainsApi" && method === "refreshWhois") {
+                      refreshed.push(args);
+                      return Promise.resolve(current);
+                    }
                     if (name === "domainsApi" && method === "get")
                       return Promise.resolve(current);
                     if (name === "domainsApi" && method === "list")
@@ -59,7 +76,10 @@ vi.mock("@/hooks/useFeatureModules", () => ({
 const { DomainDetailPage } = await import("./DomainDetailPage");
 const { DomainsPage } = await import("./DomainsPage");
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  refreshed.length = 0;
+});
 
 const DE: Partial<Domain> = {
   id: "dom-1",
@@ -214,5 +234,118 @@ describe("registration data from WHOIS (#6190)", () => {
     expect(whoisNaText({ ...row, whois_na_reason: "no_rdap_service" })).toMatch(
       /neither an RDAP nor a WHOIS service/,
     );
+  });
+});
+
+const daysAgo = (n: number) =>
+  new Date(Date.now() - n * 24 * 3600 * 1000 - 60_000).toISOString();
+
+const EDU: Partial<Domain> = {
+  ...DE,
+  name: "example.edu",
+  expires_at: "2027-07-31T00:00:00Z",
+  unpublished_fields: ["registrar", "dnssec_signed"],
+  manual_refresh_only: true,
+  data_fetched_at: daysAgo(40),
+  whois_last_checked_at: daysAgo(40),
+  next_check_at: null,
+};
+
+describe("a registry that forbids automated lookups (#6190)", () => {
+  it("says on the page that only Refresh updates it, and how old it is", async () => {
+    current = EDU;
+    mount("/admin/domains/dom-1");
+    await screen.findByText("Data Source");
+    expect(
+      screen.getByText(/updated only when you press Refresh WHOIS/).textContent,
+    ).toContain("was read 40 days ago");
+    expect(value("Data Source")).toContain("(40 days ago)");
+    expect(value("Next Check")).toBe("Only when you press Refresh WHOIS");
+  });
+
+  it("says nothing has been read before the first Refresh", async () => {
+    current = {
+      ...EDU,
+      data_source: null,
+      data_fetched_at: null,
+      expires_at: null,
+      whois_state: "unknown",
+      unpublished_fields: [],
+    };
+    mount("/admin/domains/dom-1");
+    await screen.findByText("Data Source");
+    expect(
+      screen.getByText(/No registration data has been read yet/),
+    ).toBeTruthy();
+  });
+
+  it("shows the age in the list", async () => {
+    current = EDU;
+    mount("/admin/domains");
+    expect(
+      await screen.findByText("read 40 days ago, Refresh only"),
+    ).toBeTruthy();
+  });
+
+  it("marks a batch refresh as one and says what it skipped", async () => {
+    current = EDU;
+    mount("/admin/domains");
+    fireEvent.click(
+      await screen.findByRole("checkbox", { name: "Select example.edu" }),
+    );
+    const button = await screen.findByRole("button", {
+      name: /bulk refresh whois/i,
+    });
+    await waitFor(() =>
+      expect((button as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe(
+        "1 domain skipped: the .edu registry does not allow batch lookups. Use Refresh WHOIS on each one.",
+      ),
+    );
+    expect(refreshed).toEqual([["dom-1", { bulk: true }]]);
+  });
+
+  it("warns in the new-domain form that saving looks nothing up", async () => {
+    current = DE;
+    mount("/admin/domains");
+    const add = await screen.findByRole("button", { name: /new domain/i });
+    await waitFor(() =>
+      expect((add as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(add);
+    const input = screen.getByLabelText("Apex domain");
+    fireEvent.change(input, { target: { value: "example.io" } });
+    expect(screen.queryByText(/Nothing is looked up when you save/)).toBeNull();
+    fireEvent.change(input, { target: { value: "Example.EDU." } });
+    expect(screen.getByText(/Nothing is looked up when you save/)).toBeTruthy();
+    expect(isManualOnlyName("edu.example.io")).toBe(false);
+  });
+
+  it("does not promise a scheduled retry", () => {
+    const row = {
+      ...EDU,
+      whois_state: "unreachable",
+      lookup_error: "deferred",
+      lookup_server: "whois.example",
+    } as Domain;
+    expect(lookupErrorText(row)).toContain("Press Refresh WHOIS again");
+    expect(lookupErrorText(row)).not.toContain("scheduled");
+  });
+
+  it("says why .co is not available", () => {
+    const row = {
+      ...DE,
+      name: "example.co",
+      whois_state: "n/a",
+      whois_na_reason: "whois_terms_forbid",
+      lookup_error: null,
+    } as Domain;
+    expect(whoisNaText(row)).toMatch(
+      /^Not available for \.co: the registry's terms do not allow/,
+    );
+    expect(lookupErrorText(row)).toBeNull();
   });
 });

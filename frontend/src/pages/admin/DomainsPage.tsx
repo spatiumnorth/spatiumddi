@@ -16,8 +16,11 @@ import {
   formatApiError,
 } from "@/lib/api";
 import {
+  ageText,
   formatRegistryDate,
+  isManualOnlyName,
   lookupErrorText,
+  manualRefreshText,
   notPublished,
   whoisNaText,
 } from "@/lib/domainWhois";
@@ -254,6 +257,13 @@ function DomainEditorModal({
           <p className="text-[11px] text-muted-foreground/80">
             Lowercased + trailing dot stripped on save.
           </p>
+          {isManualOnlyName(name) && (
+            <p className="text-[11px] text-muted-foreground">
+              The .edu registry does not allow automated lookups. Nothing is
+              looked up when you save, or later: press Refresh WHOIS on the
+              domain to read its registration data.
+            </p>
+          )}
         </div>
         <div className="space-y-1">
           <label
@@ -410,7 +420,12 @@ export function DomainsPage() {
     // once they've all reported — no manual Refresh needed.
     refetchInterval: (query) => {
       const rows = query.state.data?.items ?? [];
-      return rows.some((d) => d.whois_last_checked_at == null) ? 3000 : false;
+      // A manual-only row stays un-checked until someone presses Refresh.
+      return rows.some(
+        (d) => d.whois_last_checked_at == null && !d.manual_refresh_only,
+      )
+        ? 3000
+        : false;
     },
   });
 
@@ -445,6 +460,7 @@ export function DomainsPage() {
   // ``whois_data`` updates independently. Sequential keeps us
   // gentle on the upstream RDAP service; the deferred scheduled
   // task will own real rate-limiting.
+  const [skippedManual, setSkippedManual] = useState(0);
   const bulkRefresh = useMutation({
     mutationFn: async (ids: string[]) => {
       // One refused row does not abort the batch, but the batch then says
@@ -452,15 +468,21 @@ export function DomainsPage() {
       // not a refusal: the endpoint answers 200 with the row marked
       // unreachable, so what lands here is the request itself refused.
       let failed = 0;
+      let skipped = 0;
       let first: unknown = null;
+      setSkippedManual(0);
       for (const id of ids) {
         try {
-          await domainsApi.refreshWhois(id);
+          // ``bulk`` leaves a manual-only registry (.edu) unasked; the server
+          // decides, since a selection can hold rows the list no longer shows.
+          const row = await domainsApi.refreshWhois(id, { bulk: true });
+          if (row?.manual_refresh_only) skipped += 1;
         } catch (e) {
           failed += 1;
           if (first === null) first = e;
         }
       }
+      setSkippedManual(skipped);
       if (failed > 0) {
         throw new Error(
           `${failed} of ${countNoun(ids.length, "domain")} not refreshed: ${formatApiError(first, "request failed")}`,
@@ -477,6 +499,7 @@ export function DomainsPage() {
   function clearBulkErrors() {
     if (bulkDel.isError) bulkDel.reset();
     if (bulkRefresh.isError) bulkRefresh.reset();
+    setSkippedManual(0);
   }
 
   function toggleSelect(id: string) {
@@ -637,6 +660,12 @@ export function DomainsPage() {
             ? formatApiError(bulkRefresh.error, "Bulk refresh WHOIS failed")
             : null}
         </FormError>
+
+        <p role="status" className="text-sm text-muted-foreground empty:hidden">
+          {skippedManual > 0
+            ? `${countNoun(skippedManual, "domain")} skipped: the .edu registry does not allow batch lookups. Use Refresh WHOIS on each one.`
+            : ""}
+        </p>
 
         {/* Table */}
         <div className="rounded-lg border bg-card">
@@ -833,6 +862,17 @@ function DomainRow({
       </td>
       <td className="px-3 py-2 text-xs text-muted-foreground tabular-nums whitespace-nowrap">
         {relativeFromNow(domain.whois_last_checked_at)}
+        {domain.manual_refresh_only && (
+          <span
+            className="block text-[11px]"
+            title={manualRefreshText(domain) ?? undefined}
+          >
+            {domain.data_fetched_at
+              ? `read ${ageText(domain.data_fetched_at)}, `
+              : ""}
+            Refresh only
+          </span>
+        )}
       </td>
       <td className="px-3 py-2">
         <div className="flex justify-end gap-1">

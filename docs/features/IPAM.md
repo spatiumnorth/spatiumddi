@@ -2598,11 +2598,18 @@ WHOIS answers are free text, so SpatiumDDI reads them per registry:
 |---|---|---|---|---|---|
 | `.edu` | not published | yes | yes | yes | not published |
 | `.io`, `.me` | yes | yes, unless redacted | yes | yes | yes |
-| `.co` | yes | not published | yes | yes | yes |
 | `.us` | yes | yes | yes | yes | yes |
 | `.de` | not published | not published | not published | not published | yes |
 
-Name servers and the last change date are read for all of them. A field a registry never publishes shows *Not published by the registry*; no expiry alert can be expected for `.de`. `.edu` publishes days without a time, and the page shows the day as the registry prints it, in any browser time zone. Any other TLD without RDAP reads `n/a` ("answers WHOIS in a format SpatiumDDI does not read"), and its domain names are not sent.
+Name servers and the last change date are read for all of them.
+
+`.co` is not read: its registry does not allow storing WHOIS data. A `.co` domain reads `n/a` (`whois_na_reason` = `whois_terms_forbid`) and nothing is sent.
+
+##### `.edu`: only when you ask
+
+The `.edu` registry does not allow automated lookups, so a `.edu` domain is looked up only when a person presses *Refresh WHOIS* on it (or calls `POST /api/v1/domains/{id}/refresh-whois`, or asks the Copilot about that name). The hourly sweep and adding the domain send nothing. *Bulk refresh WHOIS* skips `.edu` domains and says how many (`refresh-whois?bulk=true` does the same for a script): a batch is not a question about one name.
+
+Such a row has `manual_refresh_only` true and no `next_check_at`. The page shows when the data was last read and how long ago. Nothing reports the missing daily check as a fault; the state still moves to `expiring` or `expired` as the stored date draws near, and a `domain_expiring` or drift alert says on which day the facts were read. After a renewal, press *Refresh WHOIS* to clear the alert. Renaming a domain to a `.edu` name drops what was recorded for the old name, since no sweep would replace it. A field a registry never publishes shows *Not published by the registry*; no expiry alert can be expected for `.de`. `.edu` publishes days without a time, and the page shows the day as the registry prints it, in any browser time zone. Any other TLD without RDAP reads `n/a` ("answers WHOIS in a format SpatiumDDI does not read"), and its domain names are not sent.
 
 The page and the API say where the facts came from (`data_source`: `rdap` or `whois`) and when (`data_fetched_at`). A lookup that fails sets `whois_state` to `unreachable` with a `lookup_error`, and keeps the previous registrar, expiry and name servers:
 
@@ -2617,7 +2624,7 @@ The page and the API say where the facts came from (`data_source`: `rdap` or `wh
 | `invalid_name` | the stored name is not a valid domain name and was not sent |
 | `deferred` | other lookups were waiting for that server; the next sweep runs it |
 
-Registries forbid bulk querying. A row answered over WHOIS is asked at most daily by the sweep whatever the refresh interval, a *Refresh WHOIS* within a minute of the last query for that name sends nothing and leaves the row as it is, queries to one server are 3 s apart, and one hourly sweep asks at most 20 names per TLD, so a large estate is spread over the day. Contact names, phone numbers and addresses are never stored, and neither is the answer text.
+Registries forbid bulk querying. A row answered over WHOIS is asked at most daily by the sweep (`.edu` never, see above) whatever the refresh interval, a *Refresh WHOIS* within a minute of the last query for that name sends nothing and leaves the row as it is, queries to one server are 3 s apart, and one hourly sweep asks at most 20 names per TLD, so a large estate is spread over the day. Contact names, phone numbers and addresses are never stored, and neither is the answer text.
 
 ### Customer / Site / Provider
 

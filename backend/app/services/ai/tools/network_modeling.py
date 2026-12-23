@@ -33,7 +33,11 @@ from app.models.vrf import VRF
 from app.services.ai.tools.base import register_tool
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
-from app.services.domain_refresh import unpublished_fields, whois_na_reason
+from app.services.domain_refresh import (
+    manual_refresh_only,
+    unpublished_fields,
+    whois_na_reason,
+)
 
 
 def _try_uuid(value: str) -> uuid.UUID | None:
@@ -215,7 +219,9 @@ class ListDomainsArgs(BaseModel):
         "substring, expiring-soon window, or nameserver drift. "
         "data_source (rdap | whois) and data_fetched_at say where the "
         "registration facts came from and when; whois_na_reason, "
-        "lookup_error and unpublished_fields say why some are missing. Use "
+        "lookup_error and unpublished_fields say why some are missing. "
+        "manual_refresh_only rows (.edu) are never looked up on a schedule, "
+        "so quote data_fetched_at as the age of their facts. Use "
         "for questions about who registered example.com, when it "
         "expires, or which domains are about to lapse."
     ),
@@ -259,8 +265,12 @@ async def list_domains(db: AsyncSession, user: User, args: ListDomainsArgs) -> l
             "actual_nameservers": list(r.actual_nameservers or []),
             "whois_state": r.whois_state,
             "whois_na_reason": whois_na_reason(
-                r.whois_state, classify_zone_name(r.name, tlds=tlds).scope, r.lookup_error
+                r.name,
+                r.whois_state,
+                classify_zone_name(r.name, tlds=tlds).scope,
+                r.lookup_error,
             ),
+            "manual_refresh_only": manual_refresh_only(r.name, r.data_source),
             "data_source": r.data_source,
             "data_fetched_at": r.data_fetched_at.isoformat() if r.data_fetched_at else None,
             "lookup_error": r.lookup_error,

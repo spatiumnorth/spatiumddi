@@ -167,8 +167,11 @@ class LookupWhoisDomainArgs(BaseModel):
         "answers 'who owns this domain?'. Returns the registrar, the "
         "registrant org, expiry / creation / updated dates, the "
         "DNSSEC status, and the published nameservers. Uses RDAP, or "
-        "port-43 WHOIS where the TLD has no RDAP service (.edu, .io, .co, "
-        ".us, .me, .de); ``source`` says which and ``fetched_at`` when. "
+        "port-43 WHOIS where the TLD has no RDAP service (.edu, .io, .us, "
+        ".me, .de); ``source`` says which and ``fetched_at`` when. The .edu "
+        "registry forbids automated lookups: look up a .edu name only when "
+        "the user asks about that name, never in a batch or on a schedule. "
+        ".co is not available (the registry forbids storing its data). "
         "Fields named in ``unpublished_fields`` are never published by that "
         "registry. Same path the Domains page uses for refresh."
     ),
@@ -187,7 +190,16 @@ async def lookup_whois_domain(
         tlds = (await effective_registry(db)).tlds
         if classify_zone_name(args.name, tlds=tlds).scope == "public":
             source = "whois"
-            tld = args.name.strip().rstrip(".").rsplit(".", 1)[-1].lower()
+            tld = whois.tld_of(args.name.strip())
+            if tld in whois.STORAGE_FORBIDDEN:
+                return {
+                    "name": args.name,
+                    "whois_na_reason": "whois_terms_forbid",
+                    "detail": (
+                        f"Registration data is not available for .{tld}: the registry's "
+                        "terms do not allow SpatiumDDI to store it, so no lookup is made."
+                    ),
+                }
             try:
                 server = await whois.server_for(tld)
                 if server is None:

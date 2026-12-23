@@ -37,7 +37,6 @@ def _sample(name: str) -> str:
 _QUERIES = {
     "mit.edu": "edu",
     "nic.io": "io",
-    "google.co": "co",
     "about.us": "us",
     "nic.me": "me",
     "-T dn denic.de": "de",
@@ -188,17 +187,6 @@ def _date(value: str) -> datetime:
             False,
         ),
         (
-            "co",
-            "google.co",
-            "MarkMonitor, Inc.",
-            None,
-            "2010-02-25",
-            "2027-02-24",
-            "2026-01-28",
-            4,
-            False,
-        ),
-        (
             "us",
             "about.us",
             ".us Registry Services LLC",
@@ -268,7 +256,7 @@ def test_not_found(tld: str) -> None:
     [
         ("io", "nic.io", "Registry Expiry Date: 2027-05-01T00:00:02Z", "Expires: soon"),
         ("io", "nic.io", "2027-05-01T00:00:02Z", "05/01/2027"),
-        ("co", "google.co", "2027-02-24T23:59:59.0Z", "2027-02-24"),
+        ("me", "nic.me", "2027-04-29T", "2027-04-29 "),
         ("us", "about.us", "Registrar: .us Registry Services LLC", "Registrar:"),
         ("me", "nic.me", ">>> Last update of WHOIS database", "cut"),
         ("edu", "mit.edu", "31-Jul-2027", "07-08-2027"),
@@ -428,7 +416,7 @@ async def test_queries_to_one_server_are_spaced(
 # ── the domain row ───────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("name", ["mit.edu", "nic.io", "google.co", "about.us", "nic.me"])
+@pytest.mark.parametrize("name", ["mit.edu", "nic.io", "about.us", "nic.me"])
 async def test_refresh_fills_the_row(
     client: AsyncClient, db_session: AsyncSession, server: FakeWhois, name: str
 ) -> None:
@@ -446,8 +434,12 @@ async def test_refresh_fills_the_row(
     assert _date(body["expires_at"]) == expected["expires_at"]
     assert body["actual_nameservers"] == expected["nameservers"]
     assert server.domain_queries == [f"{name}\r\n".encode()]
-    next_check = _date(body["next_check_at"]) - _date(body["whois_last_checked_at"])
-    assert next_check >= timedelta(hours=24)
+    assert body["manual_refresh_only"] is name.endswith(".edu")
+    if body["manual_refresh_only"]:
+        assert body["next_check_at"] is None
+    else:
+        next_check = _date(body["next_check_at"]) - _date(body["whois_last_checked_at"])
+        assert next_check >= timedelta(hours=24)
 
 
 async def test_de_says_what_is_not_published(
@@ -694,11 +686,11 @@ async def test_copilot_tools_return_the_same_fields(
     assert abs(gap) < timedelta(milliseconds=1)
 
     out = await lookup_whois_domain(
-        db_session, None, LookupWhoisDomainArgs(name="google.co")  # type: ignore[arg-type]
+        db_session, None, LookupWhoisDomainArgs(name="mit.edu")  # type: ignore[arg-type]
     )
     assert out["source"] == "whois"
-    assert out["registrar"] == "MarkMonitor, Inc."
-    assert out["unpublished_fields"] == ["registrant_org"]
+    assert out["registrant_org"] == "Massachusetts Institute of Technology"
+    assert out["unpublished_fields"] == ["registrar", "dnssec_signed"]
     assert out["fetched_at"]
 
     server.mode = "silent"
@@ -838,3 +830,249 @@ async def test_first_answer_is_not_a_dnssec_change(
 
     events = (await db_session.execute(select(AlertEvent))).scalars().all()
     assert [e.resolved_at is None for e in events] == [False]
+
+
+# ── .co: the registry does not allow storing the data ────────────────
+
+
+async def test_co_is_not_available_and_nothing_is_sent(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "example.co")
+
+    body = await _refresh(client, h, d)
+
+    assert "co" not in whois.REGISTRIES
+    assert (body["whois_state"], body["whois_na_reason"]) == ("n/a", "whois_terms_forbid")
+    assert body["lookup_error"] is None
+    assert body["manual_refresh_only"] is False
+    assert server.queries == []  # not even IANA
+
+
+async def test_copilot_says_co_is_not_available(
+    db_session: AsyncSession, server: FakeWhois
+) -> None:
+    from app.services.ai.tools.whois import LookupWhoisDomainArgs, lookup_whois_domain
+
+    out = await lookup_whois_domain(
+        db_session, None, LookupWhoisDomainArgs(name="example.co")  # type: ignore[arg-type]
+    )
+
+    assert out["whois_na_reason"] == "whois_terms_forbid"
+    assert "do not allow" in out["detail"]
+    assert "error" not in out
+    assert server.queries == []
+
+
+# ── .edu: only when a person asks ────────────────────────────────────
+
+
+def _as_task(monkeypatch: pytest.MonkeyPatch, db: AsyncSession) -> Any:
+    import app.tasks.domain_whois_refresh as task_mod
+
+    @asynccontextmanager
+    async def _session() -> Any:
+        yield db
+
+    monkeypatch.setattr(task_mod, "task_session", _session)
+    return task_mod
+
+
+async def test_only_edu_is_manual_only() -> None:
+    assert [t for t, r in whois.REGISTRIES.items() if r.manual_only] == ["edu"]
+    assert whois.is_manual_only("MIT.EDU.")
+    assert not whois.is_manual_only("edu.example.io")
+
+
+async def test_adding_an_edu_domain_looks_nothing_up(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    server: FakeWhois,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_mod = _as_task(monkeypatch, db_session)
+    queued: list[str] = []
+    monkeypatch.setattr(task_mod.refresh_one_domain_by_id, "delay", queued.append)
+    h = await _admin(db_session)
+    r = await client.post("/api/v1/domains", json={"name": "mit.edu"}, headers=h)
+    assert r.status_code == 201, r.text
+
+    for domain_id in queued:
+        await task_mod._refresh_one_by_id_async(domain_id)
+    body = (await client.get(f"/api/v1/domains/{r.json()['id']}", headers=h)).json()
+
+    assert queued == [body["id"]]
+    assert server.queries == []
+    assert body["manual_refresh_only"] is True
+    assert (body["whois_state"], body["whois_last_checked_at"]) == ("unknown", None)
+    assert body["next_check_at"] is None and body["lookup_error"] is None
+
+
+async def test_the_sweep_never_asks_about_edu(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    server: FakeWhois,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_mod = _as_task(monkeypatch, db_session)
+    h = await _admin(db_session)
+    d = await _add(db_session, "mit.edu")
+    url = f"/api/v1/domains/{d.id}"
+
+    summary = await task_mod._refresh_due_async()
+    assert server.queries == []
+    assert (summary["manual_only"], summary["refreshed"], summary["unreachable"]) == (1, 0, 0)
+    # Not selected again on the next tick.
+    assert (await task_mod._refresh_due_async())["scanned"] == 0
+
+    first = await _refresh(client, h, d)  # a person asks
+    assert server.domain_queries == [b"mit.edu\r\n"]
+    d.next_check_at = None
+    await db_session.commit()
+    sent = len(server.queries)
+    await task_mod._refresh_due_async()
+    # The task shares the test's session; production gives the read its own.
+    await db_session.refresh(d)
+    body = (await client.get(url, headers=h)).json()
+
+    assert len(server.queries) == sent
+    for key in ("whois_state", "expires_at", "data_fetched_at", "whois_last_checked_at"):
+        assert body[key] == first[key], key
+
+
+async def test_a_batch_refresh_leaves_edu_unasked(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    h = await _admin(db_session)
+    edu = await _add(db_session, "mit.edu")
+    io = await _add(db_session, "nic.io")
+
+    rows = []
+    for d in (edu, io):
+        r = await client.post(f"/api/v1/domains/{d.id}/refresh-whois?bulk=true", headers=h)
+        assert r.status_code == 200, r.text
+        rows.append(r.json())
+
+    assert server.domain_queries == [b"nic.io\r\n"]
+    assert [row["manual_refresh_only"] for row in rows] == [True, False]
+    assert rows[0]["data_fetched_at"] is None
+
+
+@pytest.mark.parametrize("days,state", [(10, "expiring"), (-1, "expired")])
+async def test_old_edu_data_still_ages(
+    db_session: AsyncSession,
+    server: FakeWhois,
+    monkeypatch: pytest.MonkeyPatch,
+    days: int,
+    state: str,
+) -> None:
+    task_mod = _as_task(monkeypatch, db_session)
+    await _admin(db_session)
+    read = datetime.now(UTC) - timedelta(days=200)
+    d = await _add(
+        db_session,
+        "mit.edu",
+        whois_state="ok",
+        expires_at=datetime.now(UTC) + timedelta(days=days),
+        data_source="whois",
+        data_fetched_at=read,
+        whois_last_checked_at=read,
+    )
+
+    await task_mod._refresh_due_async()
+    await db_session.refresh(d)
+
+    assert d.whois_state == state
+    assert (d.data_fetched_at, d.whois_last_checked_at) == (read, read)
+    assert server.queries == []
+
+
+async def test_an_edu_row_from_before_whois_is_not_left_unreachable(
+    db_session: AsyncSession, server: FakeWhois, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_mod = _as_task(monkeypatch, db_session)
+    await _admin(db_session)
+    old = await _add(db_session, "mit.edu", whois_state="unreachable")
+    failed = await _add(
+        db_session, "old.edu", whois_state="unreachable", lookup_error="connect_timeout"
+    )
+
+    await task_mod._refresh_due_async()
+    await db_session.refresh(old)
+    await db_session.refresh(failed)
+
+    assert old.whois_state == "unknown"
+    # A failed Refresh is a fact about that attempt: the sweep leaves it.
+    assert (failed.whois_state, failed.lookup_error) == ("unreachable", "connect_timeout")
+
+
+async def test_the_sweep_still_looks_up_the_other_registries(
+    db_session: AsyncSession, server: FakeWhois, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows kept across the upgrade start being asked without anyone's action."""
+    task_mod = _as_task(monkeypatch, db_session)
+    await _admin(db_session)
+    for name in ("nic.io", "about.us", "nic.me", "denic.de", "mit.edu", "example.co"):
+        await _add(db_session, name, whois_state="unreachable")
+
+    await task_mod._refresh_due_async()
+
+    assert sorted(server.domain_queries) == sorted(
+        [b"nic.io\r\n", b"about.us\r\n", b"nic.me\r\n", b"-T dn denic.de\r\n"]
+    )
+
+
+async def test_alerts_on_old_edu_data_say_when_it_was_read(db_session: AsyncSession) -> None:
+    from app.models.alerts import AlertRule
+    from app.services.alerts import (
+        _matching_domain_drift_subjects,
+        _matching_domain_expiring_subjects,
+    )
+
+    now = datetime.now(UTC)
+    for name in ("mit.edu", "nic.io"):
+        await _add(
+            db_session,
+            name,
+            expires_at=now + timedelta(days=10),
+            nameserver_drift=True,
+            data_source="whois",
+            data_fetched_at=datetime(2026, 1, 2, 3, 4, tzinfo=UTC),
+        )
+    rule = AlertRule(name="x", rule_type="domain_expiring", severity="warning", threshold_days=30)
+
+    for matches in (
+        await _matching_domain_expiring_subjects(db_session, rule, now),
+        await _matching_domain_drift_subjects(db_session, rule),
+    ):
+        messages = {m[1]: m[2] for m in matches}
+        assert "Read from the registry on 2026-01-02" in messages["mit.edu"]
+        assert "only by Refresh WHOIS" in messages["mit.edu"]
+        assert "Read from the registry" not in messages["nic.io"]
+
+
+async def test_renaming_to_edu_drops_the_old_names_facts(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+    await _refresh(client, h, d)
+
+    r = await client.put(f"/api/v1/domains/{d.id}", json={"name": "mit.edu"}, headers=h)
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    for key in ("registrar", "expires_at", "data_source", "data_fetched_at", "whois_data"):
+        assert body[key] is None, key
+    assert (body["whois_state"], body["actual_nameservers"]) == ("unknown", [])
+
+
+async def test_edu_behind_an_rdap_service_is_on_the_schedule(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Were .edu to gain RDAP, its stored answers would be scheduled ones."""
+    h = await _admin(db_session)
+    d = await _add(db_session, "mit.edu", data_source="rdap")
+    body = (await client.get(f"/api/v1/domains/{d.id}", headers=h)).json()
+    assert body["manual_refresh_only"] is False

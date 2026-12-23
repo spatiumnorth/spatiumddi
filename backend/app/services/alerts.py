@@ -88,6 +88,7 @@ from app.services.bgp.hijack_monitor import (
     expected_origin_set,
     severity_for_rpki,
 )
+from app.services.domain_refresh import manual_refresh_only
 
 # Aliased so it does not land in this module as a ``RULE_TYPE_*`` name:
 # ``cluster_upgrade_failed`` is owned by the upgrade orchestrator and is
@@ -3237,6 +3238,16 @@ def _escalate_severity_for_expiring(
     return _SEVERITY_ORDER[final]
 
 
+def _domain_data_age(d: Domain) -> str:
+    """For a domain no schedule re-reads (#6190), say how old the facts are."""
+    if d.data_fetched_at is None or not manual_refresh_only(d.name, d.data_source):
+        return ""
+    return (
+        f". Read from the registry on {d.data_fetched_at.date().isoformat()}; this "
+        "domain is updated only by Refresh WHOIS"
+    )
+
+
 async def _matching_domain_expiring_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -3289,7 +3300,7 @@ async def _matching_domain_expiring_subjects(
         message = (
             f"Domain {d.name} {descriptor} (expires_at "
             f"{exp.isoformat()}, threshold {_thr(threshold_days)} d)"
-        )
+        ) + _domain_data_age(d)
         matches.append((str(d.id), d.name, message, sev))
     return matches
 
@@ -3548,6 +3559,7 @@ async def _matching_domain_drift_subjects(
         expected = sorted(d.expected_nameservers or [])
         actual = sorted(d.actual_nameservers or [])
         message = f"Domain {d.name} NS drift — " f"expected={expected!r}, actual={actual!r}"
+        message += _domain_data_age(d)
         matches.append((str(d.id), d.name, message))
     return matches
 

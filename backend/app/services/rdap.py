@@ -10,7 +10,7 @@ domain — it's a *registry*, not a query proxy. An earlier shape that
 relied on it failed silently for everything but a couple of well-known
 test domains.)
 
-Many TLDs run no RDAP service (.edu, .io, .co, .us, .de among them).
+Many TLDs run no RDAP service (.edu, .io, .us, .de among them).
 For those, :mod:`app.services.whois` asks the registry over port 43
 (#6190); this module is RDAP only.
 
