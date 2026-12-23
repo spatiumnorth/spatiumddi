@@ -1425,6 +1425,16 @@ agent older than this stored those evictions in `receive_drop` and reported
 `pkt6-queue-full` and behaves the same way, but its statistics are not polled,
 so DHCPv6 evictions are not reported.
 
+`pkt4-queue-full` is not only the queue. Kea 3.2.1 counts there, too, a
+request it throws away because `parked-packet-limit` (default 256, which
+SpatiumDDI does not change) requests are already parked, and an HA pair parks
+a request while the partner takes its lease update. Measured on a
+hot-standby pair: 2,000 REQUESTs with the standby paused,
+`pkt4-queue-full` 1,744 (2,000 less 256), although the 1,024-packet queue is
+not what ran out; the same 2,000 with the standby running added nothing.
+Those are lost requests and the alert fires on them, but the cause is the
+partner, not the CPU.
+
 **On a Kea without the statistic** (3.0.x) it is derived, and the rest of
 this section describes that. The agent decides by whether the statistic is
 there, not by Kea's version.

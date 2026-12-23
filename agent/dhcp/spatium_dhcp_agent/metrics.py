@@ -59,7 +59,9 @@ requests Kea read and then evicted from its multi-threading packet queue
 when a burst outran its worker. Where Kea publishes ``pkt4-queue-full``
 (3.2.1 does) that statistic is the number. Such a Kea also counts each of
 those packets in ``pkt4-receive-drop``, so it is taken out of
-``receive_drop`` here, before the bucket is stored (#6297).
+``receive_drop`` here, before the bucket is stored (#6297). The statistic also
+counts requests over Kea's ``parked-packet-limit``, which an HA pair reaches
+when its partner stalls.
 
 A Kea without the statistic (3.0.x) keeps none, so it is derived — DHCPv4
 arrivals at Kea's intake (counted in the kernel by

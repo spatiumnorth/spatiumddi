@@ -2459,7 +2459,8 @@ async def _matching_dhcp_packets_dropped_subjects(
     read and then evicted from its full packet queue before its worker got
     to them. Both are loss nobody asked for, which is why a floor of one
     packet is reasonable. ``queue_evicted`` is Kea's ``pkt4-queue-full``
-    where it has one. On a Kea without it, the agent derives it from three
+    where it has one, which also counts requests over Kea's parked-packet
+    limit (an HA pair with a stalled partner). On a Kea without it, the agent derives it from three
     counters (see ``spatium_dhcp_agent.intake``), reporting only an eviction
     a second sample has confirmed, so a backlog merely in flight at one read
     does not fire it.
@@ -2556,14 +2557,20 @@ async def _matching_dhcp_packets_dropped_subjects(
                     f"{sock} discarded by the kernel because the server's receive "
                     "buffer was full, so it never read them"
                 )
+            # #6297 — ``pkt4-queue-full`` also counts Kea's parked-packet
+            # limit, which an HA pair reaches when its partner stalls, so the
+            # message must not name the queue and the CPU as the only cause.
             parts.append(
                 f"{evicted} read and then evicted from the server's full packet "
-                "queue during a burst, before its worker reached them"
+                "queue during a burst, before its worker reached them (on an HA "
+                "pair this can also be requests thrown away because too many were "
+                "already waiting for the partner to take a lease update)"
             )
             message = (
                 f"DHCP server {name} lost {sock + evicted} packet(s) in the last "
                 f"{win_min} min: {'; '.join(parts)}. Usually means the node is short "
-                f"of CPU for the load's bursts. It answered {disc} DISCOVER(s) over "
+                "of CPU for the load's bursts, or that an HA partner is slow to "
+                f"answer. It answered {disc} DISCOVER(s) over "
                 "the same window, so the server looks healthy by its other checks, "
                 "while each affected client pays a full retransmit round."
             )
@@ -7713,7 +7720,9 @@ async def seed_dhcp_packets_dropped_alert_rule() -> None:
                     "Fires when the kernel discarded DHCP packets before the server "
                     "could read them — its receive buffer filled, usually because the "
                     "node is short of CPU — or when the server read DHCPv4 requests and "
-                    "then evicted them from its full packet queue during a burst. "
+                    "then evicted them from its full packet queue during a burst, "
+                    "or, on an HA pair, dropped them while too many waited for the "
+                    "partner. "
                     "Invisible to every other signal: the server "
                     "stays reachable and healthy and answers 100% of what reaches it, "
                     "while clients wait out retransmit rounds. Does NOT fire on packets "

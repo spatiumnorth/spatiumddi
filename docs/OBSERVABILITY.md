@@ -1075,7 +1075,9 @@ about to overflow.
 `queue_evicted` (#2889) is loss as well: DHCPv4 requests Kea read and then
 evicted from its full multi-threading packet queue during a burst. Where Kea
 publishes `pkt4-queue-full` (3.2.1, which the images ship) the agent reports
-that, and takes it out of `receive_drop`, where Kea counts it too (#6297). A
+that, and takes it out of `receive_drop`, where Kea counts it too (#6297). That
+statistic also counts requests Kea drops at its parked-packet limit, which an
+HA pair reaches when the partner stalls. A
 Kea without the statistic (3.0.x) keeps no count, so the agent derives one from
 DHCPv4 arrivals at Kea's intake (counted by a BPF-filtered `AF_PACKET` socket
 of its own), less the DHCPv4 share of `socket_drop`, less `pkt4-received`. The
