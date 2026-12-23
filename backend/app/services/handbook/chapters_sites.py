@@ -27,6 +27,8 @@ from app.services.handbook.tables import NOTE_CAP, capped, cut, names, one_line,
 AUTO_MAX_SITES = 30
 AUTO_MAX_SUBNETS = 1500
 FULLEST = 10
+#: A site's reverse zones are named up to this many, counted above it.
+REVERSE_NAMED = 2
 #: Above this many sites, anything but Full detail lists them in one table.
 SECTION_MAX_SITES = 100
 
@@ -228,6 +230,33 @@ def _circuit_text(circuit: Any, site_id: uuid.UUID, data: Data) -> str:
     return cut(text)
 
 
+def _site_zones(subnets: list[Any], ctx: _Ctx) -> str:
+    """The forward zones the subnets publish into, then the reverse zones
+    linked to them: named when they are few, counted otherwise."""
+    forward = sorted(
+        {
+            ctx.zone_names[z]
+            for s in subnets
+            for z in ctx.data.subnet_zones.get(s.id, [])
+            if z in ctx.zone_names
+        }
+    )
+    own = {s.id for s in subnets}
+    reverse = sorted(
+        {
+            ctx.zone_names[z.id]
+            for z in ctx.data.zones or []
+            if z.kind == "reverse" and z.linked_subnet_id in own
+        }
+        - set(forward)
+    )
+    if len(reverse) > REVERSE_NAMED:
+        text = names(forward)
+        counted = f"{len(reverse):,} reverse zones"
+        return f"{text} and {counted}" if text else counted
+    return names(forward + reverse)
+
+
 def _site_section(site: Any, subnets: list[Any], ctx: _Ctx) -> list[Block]:
     data = ctx.data
     heading = f"{site.code}: {site.name}" if site.code else site.name
@@ -258,16 +287,9 @@ def _site_section(site: Any, subnets: list[Any], ctx: _Ctx) -> list[Block]:
     )
     if devices:
         facts_list.append(("Devices", names([d.name for d in devices])))
-    zones = sorted(
-        {
-            ctx.zone_names[z]
-            for s in subnets
-            for z in data.subnet_zones.get(s.id, [])
-            if z in ctx.zone_names
-        }
-    )
+    zones = _site_zones(subnets, ctx)
     if zones:
-        facts_list.append(("Zones", names(zones)))
+        facts_list.append(("Zones", zones))
     circuits = sorted(
         (c for c in data.circuits or [] if site.id in (c.a_end_site_id, c.z_end_site_id)),
         key=lambda c: (c.ckt_id or c.name, str(c.id)),

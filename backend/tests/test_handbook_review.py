@@ -13,6 +13,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.dns import DNSZone
 from app.services.ai.tools import REGISTRY
 from app.services.handbook import collect, pdf
 from app.services.handbook.build import Options, build
@@ -342,3 +343,80 @@ async def test_greek_and_cyrillic_print_when_the_font_is_there(db_session: Async
     drawn = _pdf_text(data).replace("\n", " ")
     # Hebrew needs right-to-left layout, which reportlab does not do.
     assert "4 character(s) have no glyph" in drawn
+
+
+async def test_self_registered_server_shows_its_last_seen_address(db_session: AsyncSession) -> None:
+    """An agent registers with its name as the host, so the address and the site
+    come from where it last connected from."""
+    install = await seed(db_session)
+    user, _ = await make_user(db_session, superadmin=True)
+    for key, ip in (("ns1", "10.20.0.53"), ("dhcp1", "10.20.0.67"), ("dhcp2", "10.20.1.67")):
+        server = install.rows[key]
+        server.host = server.name
+        server.last_seen_ip = ip
+    await db_session.commit()
+
+    document, _ = await build(db_session, user, Options(), generated=_WHEN)
+    text = render_markdown(document)
+
+    row = next(line for line in text.splitlines() if line.startswith("| ns1.corp.example.com"))
+    assert "`10.20.0.53` | HQ-01 |" in row, row
+    # The primary is the member with the lower id, so either order.
+    one = "dhcp1.corp.example.com (10.20.0.67)"
+    two = "dhcp2.corp.example.com (10.20.1.67)"
+    assert any(
+        f"{other} takes over by itself when {first} fails." in text
+        for first, other in ((one, two), (two, one))
+    ), text
+
+
+async def test_server_known_only_by_name_is_not_repeated(db_session: AsyncSession) -> None:
+    install = await seed(db_session)
+    user, _ = await make_user(db_session, superadmin=True)
+    for key in ("dhcp1", "dhcp2"):
+        install.rows[key].host = install.rows[key].name
+    await db_session.commit()
+
+    document, _ = await build(db_session, user, Options(), generated=_WHEN)
+    text = render_markdown(document)
+
+    one, two = "dhcp1.corp.example.com", "dhcp2.corp.example.com"
+    assert any(
+        f"{other} takes over by itself when {first} fails." in text
+        for first, other in ((one, two), (two, one))
+    ), text
+
+
+async def test_site_lists_its_reverse_zones(db_session: AsyncSession) -> None:
+    install = await seed(db_session)
+    user, _ = await make_user(db_session, superadmin=True)
+    zones = [
+        DNSZone(
+            group_id=install.dns_group.id,
+            name=f"{n}.20.10.in-addr.arpa.",
+            kind="reverse",
+            linked_subnet_id=install.rows[key].id,
+        )
+        for n, key in ((0, "servers"), (1, "staff"))
+    ]
+    db_session.add_all(zones)
+    await db_session.commit()
+
+    async def zones_line() -> str:
+        document, _ = await build(db_session, user, Options(), generated=_WHEN)
+        return render_markdown(document).split("### HQ-01")[1].split("**Zones:** ")[1].split("\n")[0]
+
+    assert (await zones_line()).rstrip() == (
+        "corp.example.com, 0.20.10.in-addr.arpa, 1.20.10.in-addr.arpa"
+    )
+
+    db_session.add(
+        DNSZone(
+            group_id=install.dns_group.id,
+            name="99.20.10.in-addr.arpa.",
+            kind="reverse",
+            linked_subnet_id=install.rows["servers"].id,
+        )
+    )
+    await db_session.commit()
+    assert (await zones_line()).rstrip() == "corp.example.com and 3 reverse zones"

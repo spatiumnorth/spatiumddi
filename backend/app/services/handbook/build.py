@@ -35,6 +35,8 @@ from app.services.handbook.chapters_services import (
     dhcp_server_roles,
     dns_chapter,
     dns_server_role,
+    server_address,
+    server_ip,
     services_chapter,
 )
 from app.services.handbook.chapters_sites import sites_chapter
@@ -146,7 +148,13 @@ def _who_serves_what(data: Data) -> list[list[str]]:
             serves = plural(len(zones), "zone")
         role = f"DNS {dns_server_role(s)}" + (f", {group.name}" if group else "")
         rows.append(
-            [one_line(s.name), one_line(s.host), index.label(s.host), one_line(role), serves]
+            [
+                one_line(s.name),
+                server_address(s),
+                index.label(server_ip(s)),
+                one_line(role),
+                serves,
+            ]
         )
     roles = dhcp_server_roles(data)
     scopes_by_group: dict[uuid.UUID, int] = {}
@@ -158,7 +166,9 @@ def _who_serves_what(data: Data) -> list[list[str]]:
         serves = "" if data.scopes is None else plural(count, "scope")
         if serves and roles.get(s.id) in ("standby", "backup"):
             serves += " when the primary is down"
-        rows.append([one_line(s.name), one_line(s.host), index.label(s.host), role, serves])
+        rows.append(
+            [one_line(s.name), server_address(s), index.label(server_ip(s)), role, serves]
+        )
     return rows
 
 
@@ -194,8 +204,10 @@ def _overview_chapter(data: Data, access: Access) -> Chapter:
         if totals[key] is not None
     ]
     if parts:
+        listed = ", ".join(parts[:-1])
+        listed = f"{listed} and {parts[-1]}" if listed else parts[-1]
         chapter.blocks.append(
-            Paragraph(f"This handbook covers {', '.join(parts)} ({data.scope_label.lower()}).")
+            Paragraph(f"This handbook covers {listed} ({data.scope_label.lower()}).")
         )
     if data.scope == "all" and data.sites is not None and not data.sites and data.subnets:
         chapter.blocks.append(Paragraph(strings.NO_SITES))

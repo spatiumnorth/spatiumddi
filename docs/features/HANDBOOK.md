@@ -31,7 +31,10 @@ Things worth knowing:
 - A subnet's site and customer are the ones set on the subnet. A block or space
   assignment is not inherited.
 - DNS and DHCP servers have no site of their own. The overview places a server
-  in the site whose subnet holds its address.
+  in the site whose subnet holds its address. An agent that registered itself
+  stores its name, not an address; the handbook then prints the address the
+  agent last connected from, which behind NAT or a container network is not
+  the one clients use.
 - The zones of a site are the forward zones its subnets use (their own, or the
   ones inherited from block or space) and the reverse zones linked to them.
 - Where two IP spaces hold overlapping networks, each of those subnets is

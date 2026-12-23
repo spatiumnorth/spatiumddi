@@ -97,6 +97,7 @@ ALLOWED: dict[type, tuple[str, ...]] = {
         "host",
         "server_group_id",
         "ha_peer_url",
+        "last_seen_ip",
         "kea_version",
         "agent_version",
     ),
@@ -113,6 +114,7 @@ ALLOWED: dict[type, tuple[str, ...]] = {
         "is_primary",
         "is_enabled",
         "daemon_version",
+        "last_seen_ip",
     ),
     DNSView: ("id", "group_id", "name", "order"),
     DNSZone: (

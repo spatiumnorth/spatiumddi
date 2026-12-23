@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
 from collections import Counter
 from typing import Any
@@ -41,6 +42,41 @@ DRIVERS = {
 
 def _by_name(rows: Any) -> list[Any]:
     return sorted(rows, key=lambda r: (r.name.lower(), str(r.id)))
+
+
+def _is_address(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def server_ip(server: Any) -> str:
+    """The server's address: its stored host when that is one, else the address
+    its agent last connected from. An agent that registers itself stores its
+    NAME as the host, which says nothing about where the server is."""
+    host = str(server.host or "")
+    if _is_address(host):
+        return host
+    return str(server.last_seen_ip or "")
+
+
+def server_address(server: Any) -> str:
+    """What the "Address" column prints."""
+    host = one_line(server.host)
+    ip = server_ip(server)
+    if not ip or ip == host:
+        return host
+    if host.lower().rstrip(".") == server.name.lower().rstrip("."):
+        return ip
+    return f"{host} ({ip})"
+
+
+def _named(server: Any) -> str:
+    """ "dhcp2 (10.20.16.67)", or the name alone when no address is known."""
+    ip = server_ip(server)
+    return server.name if not ip or ip == server.name else f"{server.name} ({ip})"
 
 
 def _software(driver: str) -> str:
@@ -206,7 +242,9 @@ def _zone_rows(data: Data, detail: str) -> list[list[str]]:
         rows.append(row(label, z.group_id, [z], "Signed" if z.dnssec_enabled else "No"))
     for group_id, reverse in sorted(collapse.items(), key=lambda kv: str(kv[0])):
         signed = sum(1 for z in reverse if z.dnssec_enabled)
-        rows.append(row(f"{len(reverse)} reverse zones", group_id, reverse, f"{signed} signed"))
+        # "No" / "Signed" as the other rows read; a count only for a mix.
+        state = "No" if not signed else "Signed" if signed == len(reverse) else f"{signed} signed"
+        rows.append(row(f"{len(reverse)} reverse zones", group_id, reverse, state))
     return rows
 
 
@@ -256,7 +294,7 @@ def dns_chapter(data: Data, access: Access, detail: str) -> Chapter:
                 [
                     [
                         one_line(s.name),
-                        one_line(s.host),
+                        server_address(s),
                         dns_server_role(s),
                         _software(s.driver),
                         dns_server_version(s),
@@ -344,10 +382,7 @@ def _dhcp_group(group: Any, members: list[Any], roles: dict[uuid.UUID, str]) -> 
         first, other = pair["primary"], standby
         text = f"{group.mode.capitalize()} high availability between {first.name} and {other.name}."
         if group.mode == "hot-standby" and group.auto_failover:
-            text += (
-                f" {other.name} ({other.host}) takes over by itself when "
-                f"{first.name} ({first.host}) fails."
-            )
+            text += f" {_named(other)} takes over by itself when {_named(first)} fails."
         blocks.append(Paragraph(cut(text, 600)))
     if not members:
         blocks.append(Paragraph("No servers in this group.", muted=True))
@@ -358,7 +393,7 @@ def _dhcp_group(group: Any, members: list[Any], roles: dict[uuid.UUID, str]) -> 
             [
                 [
                     one_line(s.name),
-                    one_line(s.host),
+                    server_address(s),
                     roles.get(s.id, ""),
                     _software(s.driver),
                     dhcp_server_version(s),
