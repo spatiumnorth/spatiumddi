@@ -117,8 +117,11 @@ committed one (#6290). Locking it then is outside step 2's one id-ordered
 pass, and waiting for it closed a cycle: its holder, the other member's DDNS
 publish, was waiting in id order for a row the batch already held. A writer
 that inserts while it holds address rows (a lease-events batch, the lease
-pull) takes the incumbent only if nothing holds it, and otherwise leaves the
-address to the holder (``insert_ipam_mirror_row``, ``incumbent="skip"``).
+pull) takes the incumbent only if nothing holds it
+(``insert_ipam_mirror_row``, ``incumbent="skip"``). The pull leaves a held one
+to its holder: its next run reads the whole lease table again. A lease batch
+is rolled back and run again, and then meets the row in step 2's ordered pass:
+a release or a decline is reported once, so it cannot be left out.
 
 Two writers that only stamp sightings on many rows take step 2 up front as
 well, because their per-row MAC observations flush one row at a time in the

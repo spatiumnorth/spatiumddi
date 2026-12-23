@@ -30,7 +30,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1.dhcp import agents
-from app.models.dhcp import DHCPServer
+from app.models.dhcp import DHCPLease, DHCPServer
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp import pull_leases
 from app.services.dhcp.ipam_mirror import insert_ipam_mirror_row
@@ -216,6 +216,210 @@ async def test_a_lease_pull_leaves_a_row_committed_and_held_under_it(
     assert await asyncio.wait_for(publisher[0], 30) == 2
     assert result is not None and not result.errors
     assert result.imported == 1 and result.refreshed == 1
+
+
+# ── The batch's end state is the one a serial run gives ──
+#
+# The agent counts an answered batch as delivered, and Kea writes a lease again
+# only when it changes: after a release or an expiry, or for the last grant
+# before a client leaves, no "next report" repairs an event that was left out.
+
+_OLD_CLIENT = "aa:bb:cc:62:90:a0"
+
+
+def _holder_before_insert(
+    monkeypatch: pytest.MonkeyPatch,
+    factory: async_sessionmaker[AsyncSession],
+    subnet_id: uuid.UUID,
+    ending: str,
+) -> list[asyncio.Task[None]]:
+    """Just before the batch inserts ``_NEW_IP``'s mirror, commit that row for
+    an earlier client from another session and hold it, until the batch waits
+    for it or has answered; then ``ending`` it. Returns the holder's task."""
+    real: Callable[..., Awaitable[Any]] = agents.insert_ipam_mirror_row
+    tasks: list[asyncio.Task[None]] = []
+    answered = asyncio.Event()
+
+    async def _hold(held: asyncio.Event) -> None:
+        async with factory() as other:
+            rows = await lock_address_rows(other, [_NEW_ID])
+            assert rows
+            held.set()
+            async with factory() as watch:
+                for _ in range(200):
+                    if answered.is_set() or await _blocked_on_a_lock(watch):
+                        break
+                    await watch.rollback()
+                    await asyncio.sleep(0.05)
+            row = await other.get(IPAddress, _NEW_ID)
+            assert row is not None
+            if ending == "deletes":
+                await other.delete(row)
+                await other.commit()
+                return
+            row.description = "held"
+            if ending == "commits":
+                await other.commit()
+            else:
+                await other.rollback()
+
+    async def _insert(db: AsyncSession, row: IPAddress, **kwargs: Any) -> Any:
+        if str(row.address) == _NEW_IP and not tasks:
+            async with factory() as other:
+                other.add(
+                    IPAddress(
+                        id=_NEW_ID,
+                        subnet_id=subnet_id,
+                        address=_NEW_IP,
+                        status="dhcp",
+                        auto_from_lease=True,
+                        hostname="earlier",
+                        mac_address=_OLD_CLIENT,
+                    )
+                )
+                await other.commit()
+            held = asyncio.Event()
+            tasks.append(asyncio.create_task(_hold(held)))
+            await asyncio.wait_for(held.wait(), 10)
+        try:
+            return await real(db, row, **kwargs)
+        except BaseException:
+            answered.set()
+            raise
+
+    monkeypatch.setattr(agents, "insert_ipam_mirror_row", _insert)
+    return tasks
+
+
+async def _mirror_at(db: AsyncSession, subnet_id: uuid.UUID) -> IPAddress | None:
+    return (
+        await db.execute(
+            select(IPAddress)
+            .where(IPAddress.subnet_id == subnet_id, IPAddress.address == _NEW_IP)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
+@pytest.mark.parametrize("ending", ["commits", "rolls_back", "deletes"])
+@pytest.mark.asyncio
+async def test_a_grant_is_applied_when_its_row_was_held_under_the_batch(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    subnet, _block = await _ddns_subnet(db_session)
+    _peer_a, peer_b = await _two_agents(db_session, [subnet])
+    subnet_id = subnet.id
+    factory = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    holder = _holder_before_insert(monkeypatch, factory, subnet_id, ending)
+
+    response = await asyncio.wait_for(_post(concurrent_client, peer_b, [_ev(_NEW_IP)]), 60)
+
+    assert holder, "the insert was never reached"
+    await asyncio.wait_for(holder[0], 30)
+    assert response.status_code == 200, response.text
+    assert response.json()["upserted"] == 1
+    row = await _mirror_at(db_session, subnet_id)
+    assert row is not None, "the address is leased and has no row"
+    sent = _ev(_NEW_IP)
+    assert (row.status, row.hostname) == ("dhcp", sent["hostname"])
+    assert str(row.mac_address).lower() == sent["mac_address"].lower()
+    assert row.dhcp_lease_id is not None
+
+
+@pytest.mark.asyncio
+async def test_a_grant_after_a_release_is_applied_when_its_row_was_held(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The mirror pass's own insert, of an address whose batch starts with an
+    earlier client's release."""
+    subnet, _block = await _ddns_subnet(db_session)
+    _peer_a, peer_b = await _two_agents(db_session, [subnet])
+    subnet_id = subnet.id
+    factory = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    holder = _holder_before_insert(monkeypatch, factory, subnet_id, "commits")
+    gone = {**_ev(_NEW_IP, "earlier"), "mac_address": _OLD_CLIENT, "state": "released"}
+
+    response = await asyncio.wait_for(_post(concurrent_client, peer_b, [gone, _ev(_NEW_IP)]), 60)
+
+    assert holder, "the insert was never reached"
+    await asyncio.wait_for(holder[0], 30)
+    assert response.status_code == 200, response.text
+    row = await _mirror_at(db_session, subnet_id)
+    assert row is not None and row.hostname == _ev(_NEW_IP)["hostname"]
+
+
+@pytest.mark.asyncio
+async def test_a_decline_is_applied_when_its_row_was_held_under_the_batch(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A decline is reported once: left out, the row would keep naming the
+    client that gave the address up."""
+    subnet, _block = await _ddns_subnet(db_session)
+    _peer_a, peer_b = await _two_agents(db_session, [subnet])
+    subnet_id = subnet.id
+    factory = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    holder = _holder_before_insert(monkeypatch, factory, subnet_id, "commits")
+    declined = {**_ev(_NEW_IP), "state": "declined"}
+
+    response = await asyncio.wait_for(_post(concurrent_client, peer_b, [declined]), 60)
+
+    assert holder, "the insert was never reached"
+    await asyncio.wait_for(holder[0], 30)
+    assert response.status_code == 200, response.text
+    row = await _mirror_at(db_session, subnet_id)
+    assert row is not None
+    assert (row.hostname, row.mac_address) == ("", None)
+
+
+@pytest.mark.asyncio
+async def test_a_batch_whose_row_is_held_every_time_is_refused_whole(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Out of tries, the batch answers 503 with nothing committed, receipt
+    included, so the agent's resend is applied."""
+    subnet, _block = await _ddns_subnet(db_session)
+    _peer_a, peer_b = await _two_agents(db_session, [subnet])
+    subnet_id, server_id = subnet.id, peer_b.id
+    real = agents.insert_ipam_mirror_row
+    tries: list[str] = []
+
+    async def _always_held(db: AsyncSession, row: IPAddress, **kwargs: Any) -> Any:
+        tries.append(str(row.address))
+        return None, False
+
+    monkeypatch.setattr(agents, "insert_ipam_mirror_row", _always_held)
+    body = {"batch_id": uuid.uuid4().hex, "leases": [_ev(_NEW_IP)]}
+
+    async def _send() -> Any:
+        return await concurrent_client.post(
+            "/api/v1/dhcp/agents/lease-events",
+            headers={"x-test-server": str(server_id)},
+            json=body,
+        )
+
+    refused = await asyncio.wait_for(_send(), 60)
+
+    assert refused.status_code == 503, refused.text
+    assert refused.headers["Retry-After"] == "1"
+    assert len(tries) == agents._HELD_ROW_TRIES
+    assert (
+        await db_session.execute(select(DHCPLease.id).where(DHCPLease.server_id == server_id))
+    ).all() == []
+
+    monkeypatch.setattr(agents, "insert_ipam_mirror_row", real)
+    resent = await asyncio.wait_for(_send(), 60)
+    assert resent.status_code == 200, resent.text
+    assert resent.json()["duplicate"] is False
+    assert await _mirror_at(db_session, subnet_id) is not None
 
 
 # ── The sighting writers: rows stamped one at a time, in the wire's order ──

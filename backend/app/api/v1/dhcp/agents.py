@@ -147,6 +147,16 @@ LONGPOLL_POLL_INTERVAL = 2.0
 AGENT_CAPABLE_DRIVERS = frozenset({"kea"})
 
 
+#: How many times a lease batch is run before it is refused, when each run
+#: found a mirror row committed and held under it (#6290).
+_HELD_ROW_TRIES = 3
+
+
+class _MirrorRowHeld(Exception):
+    """Another transaction holds a mirror row this lease batch has to write:
+    the batch is rolled back and run again (#6290)."""
+
+
 def _address_order(ip: str) -> tuple[int, int, str]:
     """Sort key of an address: version, then its number (#3480's write order)."""
     try:
@@ -1451,8 +1461,28 @@ async def agent_lease_events(
 
     server, _ = auth
     server_id, group_id = str(server.id), server.server_group_id
-    with collect_freed_names() as freed:
-        ack = await _ingest_lease_events(body, db, server, freed, x_agent_time)
+    # #6290 — a row the batch could not take out of order is one it must still
+    # write: the agent counts an answered batch as delivered, and a release or
+    # a decline is reported once. So nothing of the batch is committed, and the
+    # next run finds the row and waits for it in id order.
+    for attempt in range(_HELD_ROW_TRIES):
+        try:
+            with collect_freed_names() as freed:
+                ack = await _ingest_lease_events(
+                    body, db, server, freed, x_agent_time, again=attempt > 0
+                )
+            break
+        except _MirrorRowHeld:
+            await db.rollback()
+            logger.debug("dhcp_lease_events_row_held", server=server_id, attempt=attempt + 1)
+            server = await db.get_one(DHCPServer, uuid.UUID(server_id))
+    else:
+        logger.info("dhcp_lease_events_row_held_refused", server=server_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="An address of this batch is being written; retry.",
+            headers={"Retry-After": "1"},
+        )
     try:
         await _publish_freed_names(db, freed, server_id=server_id, group_id=group_id)
     except Exception as exc:  # noqa: BLE001
@@ -1470,8 +1500,14 @@ async def _ingest_lease_events(
     server: DHCPServer,
     freed: set[tuple[str, str]],
     x_agent_time: str | None,
+    *,
+    again: bool = False,
 ) -> dict[str, Any]:
     """Bulk lease ingestion from the agent.
+
+    Raises :class:`_MirrorRowHeld`, having committed nothing. ``again`` says an
+    earlier run of this batch did, and then no renewal's row is left to its
+    holder: that holder may be deleting it.
 
     In addition to upserting the DHCPLease row, we mirror live leases into
     IPAM as ``status='dhcp'`` rows (flagged ``auto_from_lease=True``) so the
@@ -1506,7 +1542,9 @@ async def _ingest_lease_events(
     for event in body.leases:
         bad_field = _unstorable_field(event)
         if bad_field is None:
-            events.append(event)
+            # A copy: a run writes the client's identity into an event that
+            # names none, and a batch can be run again (#6290).
+            events.append(event.model_copy())
         else:
             skipped_fields.append(bad_field)
     unreadable = len(skipped_fields)
@@ -2017,7 +2055,7 @@ async def _ingest_lease_events(
             continue
         key = (subnet.id, norm_ip(ev.ip_address))
         seen = seen_by_key.get(key)
-        if seen is None or grants_at[key] != 1:
+        if again or seen is None or grants_at[key] != 1:
             continue
         lease = lease_by_key[_lease_identity(ev.ip_address, ev.mac_address, ev.duid, ev.iaid)]
         if lease.state != "active" or not _mirror_unchanged(seen, ev):
@@ -2226,14 +2264,13 @@ async def _ingest_lease_events(
         # savepoint so a unique-violation self-heals into the incumbent row
         # (the pass below then treats it as a row it found) instead of
         # 500-ing on uq_ip_address_subnet_address.
-        # #6290: an incumbent another transaction holds is not waited for.
+        # #6290: an incumbent another transaction holds is not waited for
+        # here; the batch is run again, and waits for it in id order.
         ipam_row, created = await insert_ipam_mirror_row(
             db, _new_mirror_row(subnet, ev, lease), incumbent="skip"
         )
         if ipam_row is None:
-            if grants_at[key] == 1:
-                stale.add(idx)  # left to its holder, as an unclaimed one is
-            continue
+            raise _MirrorRowHeld
         ipam_by_key[key] = ipam_row
         if created:
             recount_ids.add(subnet.id)
@@ -2337,16 +2374,15 @@ async def _ingest_lease_events(
                 ipam_row, created = await insert_ipam_mirror_row(
                     db, _new_mirror_row(subnet, ev, lease), incumbent="skip"
                 )
-                if ipam_row is not None:
-                    ipam_by_key[(subnet.id, norm_ip(ev.ip_address))] = ipam_row
+                if ipam_row is None:
+                    raise _MirrorRowHeld
+                ipam_by_key[(subnet.id, norm_ip(ev.ip_address))] = ipam_row
                 if created:
                     recount_ids.add(subnet.id)
                 # A fresh insert already carries the right fields; only a
                 # race-lost incumbent we own gets the same update a
                 # pre-existing row would take (never a manual/static row).
-                elif ipam_row is not None and (
-                    ipam_row.status == "available" or ipam_row.auto_from_lease
-                ):
+                elif ipam_row.status == "available" or ipam_row.auto_from_lease:
                     if ipam_row.status != "dhcp":
                         recount_ids.add(subnet.id)
                     _apply_lease_fields(ipam_row, ev, lease)
@@ -2408,9 +2444,10 @@ async def _ingest_lease_events(
                 ipam_row, created = await insert_ipam_mirror_row(
                     db, _new_mirror_row(subnet, ev, lease), incumbent="skip"
                 )
-                if ipam_row is not None:
-                    ipam_by_key[(subnet.id, norm_ip(ev.ip_address))] = ipam_row
-                if created and ipam_row is not None:
+                if ipam_row is None:
+                    raise _MirrorRowHeld
+                ipam_by_key[(subnet.id, norm_ip(ev.ip_address))] = ipam_row
+                if created:
                     recount_ids.add(subnet.id)
                     _hold_declined_row(ipam_row, lease)
                     continue
