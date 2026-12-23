@@ -115,6 +115,33 @@ def require_secret_for_weaker_tls(
     )
 
 
+def winrm_port(creds: Mapping[str, Any]) -> int:
+    """The port a WinRM connection with ``creds`` goes to: the stored one, else
+    the default for ``use_tls`` (as ``drivers/_winrm.effective_winrm_settings``
+    reads it)."""
+    return int(creds.get("winrm_port") or (5986 if creds.get("use_tls") else 5985))
+
+
+def require_secret_for_new_winrm_port(
+    stored: Mapping[str, Any], changes: Mapping[str, Any]
+) -> None:
+    """422 when an edit of a stored WinRM blob moves the port the password is
+    sent to (:func:`winrm_port`) without sending the password again.
+
+    ``stored`` is the decrypted blob and ``changes`` the submitted part of it.
+    """
+    require_secret_with_destination_change(
+        SimpleNamespace(winrm_port=winrm_port(stored)),
+        {
+            "winrm_port": winrm_port({**stored, **changes}),
+            "password": changes.get("password"),
+        },
+        destination=("winrm_port",),
+        secrets={"password": stored.get("password")},
+        blank_keeps=("password",),
+    )
+
+
 def release_block_sync_credentials(
     row: Any,
     changes: Mapping[str, Any],

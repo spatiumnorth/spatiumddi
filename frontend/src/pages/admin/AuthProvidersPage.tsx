@@ -196,7 +196,23 @@ const SECRET_DESTINATION_KEYS = [
   "discovery_url",
 ];
 
-function destinationOf(configJson: string): Record<string, unknown> | null {
+// The port sign-in uses when the config carries none, per type, as the API
+// reads it. LDAP's depends on ``use_ssl`` (absent means on).
+function secretPortOf(
+  type: AuthProviderType,
+  cfg: Record<string, unknown>,
+): unknown {
+  const ssl = cfg.use_ssl === undefined || !!cfg.use_ssl;
+  const fallback = { ldap: ssl ? 636 : 389, radius: 1812, tacacs: 49 }[
+    type as "ldap" | "radius" | "tacacs"
+  ];
+  return fallback === undefined ? "" : (cfg.port ?? fallback);
+}
+
+function destinationOf(
+  configJson: string,
+  type: AuthProviderType,
+): Record<string, unknown> | null {
   let cfg: Record<string, unknown>;
   try {
     cfg = JSON.parse(configJson || "{}") ?? {};
@@ -207,9 +223,12 @@ function destinationOf(configJson: string): Record<string, unknown> | null {
   // the stored config holds arrays; compare them the same way.
   const text = (v: unknown) =>
     Array.isArray(v) ? v.join("\n") : String(v ?? "").trim();
-  return Object.fromEntries(
-    SECRET_DESTINATION_KEYS.map((k) => [k, text(cfg[k])]),
-  );
+  return {
+    ...Object.fromEntries(
+      SECRET_DESTINATION_KEYS.map((k) => [k, text(cfg[k])]),
+    ),
+    port: text(secretPortOf(type, cfg)),
+  };
 }
 
 /** An LDAP config's TLS settings, as the API compares them. */
@@ -1840,7 +1859,7 @@ function ProviderModal({
   // Invalid JSON while typing keeps the last valid destination, so a stray
   // brace does not read as "moved".
   const lastDestination = useRef<Record<string, unknown>>({});
-  const parsedDestination = destinationOf(form.config_json);
+  const parsedDestination = destinationOf(form.config_json, form.type);
   if (parsedDestination) lastDestination.current = parsedDestination;
   const storedTls =
     mode === "edit" && form.type === "ldap"
@@ -1852,7 +1871,7 @@ function ProviderModal({
   const formTls = lastTls.current;
   const reask = useCredentialReask(
     lastDestination.current,
-    mode === "edit" ? destinationOf(initial.config_json) : null,
+    mode === "edit" ? destinationOf(initial.config_json, initial.type) : null,
     (moved) =>
       setForm((prev) => ({
         ...prev,

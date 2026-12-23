@@ -452,9 +452,12 @@ describe("auth provider (bind password)", () => {
     expect(saveBtn().disabled).toBe(false);
   });
 
-  it("changing only the port (not a destination key) does not ask", async () => {
+  it("a new port requires the bind password; the old one restores stored", async () => {
     await openEdit();
-    type(screen.getByDisplayValue("636"), "389");
+    type(screen.getByDisplayValue("636"), "1636");
+    expect(bind()).not.toBeNull();
+    expect(saveBtn().disabled).toBe(true);
+    type(screen.getByDisplayValue("1636"), "636");
     expect(bind()).toBeNull();
     expect(saveBtn().disabled).toBe(false);
   });

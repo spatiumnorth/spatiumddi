@@ -101,11 +101,26 @@ function ServerModalForm({
 
   const hasExistingCreds = !!server?.has_credentials;
 
+  // The port WinRM will use: the typed one, else the default for TLS.
+  const winEffectivePort = (port: string, useTls: boolean) =>
+    parseInt(port, 10) || (useTls ? 5986 : 5985);
   // #4135 — a moved host / port needs the stored credential entered again
   // (or cleared).
   const reask = useCredentialReask(
-    { host, port },
-    server && { host: server.host, port: server.port },
+    {
+      host,
+      port,
+      ...(winSeed && driver === "windows_dhcp"
+        ? { winrmPort: winEffectivePort(winPort, winUseTLS) }
+        : {}),
+    },
+    server && {
+      host: server.host,
+      port: server.port,
+      ...(winSeed && driver === "windows_dhcp"
+        ? { winrmPort: winEffectivePort(winSeed.port, winSeed.useTls) }
+        : {}),
+    },
     () => {
       setFgToken("");
       setWinPassword("");
