@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
+import { destinationText } from "@/lib/secretDestination";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   authProvidersApi,
@@ -220,14 +221,12 @@ function destinationOf(
     return null; // mid-edit invalid JSON
   }
   // The structured fields write the backup lists as newline-joined text where
-  // the stored config holds arrays; compare them the same way.
-  const text = (v: unknown) =>
-    Array.isArray(v) ? v.join("\n") : String(v ?? "").trim();
+  // the stored config may hold arrays or nothing.
   return {
     ...Object.fromEntries(
-      SECRET_DESTINATION_KEYS.map((k) => [k, text(cfg[k])]),
+      SECRET_DESTINATION_KEYS.map((k) => [k, destinationText(k, cfg[k])]),
     ),
-    port: text(secretPortOf(type, cfg)),
+    port: String(secretPortOf(type, cfg) ?? "").trim(),
   };
 }
 
