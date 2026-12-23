@@ -32,7 +32,7 @@ whose server is gone, which the keys would refuse, is detached rather than
 deleted, the same as a server delete does; detached rows are kept.
 
 Revision ID: a8d2f6c04b71
-Revises: b3f7a2c9e615
+Revises: c6e1a8f3b492
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from __future__ import annotations
 from alembic import op
 
 revision: str = "a8d2f6c04b71"
-down_revision: str | None = "b3f7a2c9e615"
+down_revision: str | None = "c6e1a8f3b492"
 branch_labels: str | None = None
 depends_on: str | None = None
 

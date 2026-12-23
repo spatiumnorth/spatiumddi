@@ -336,6 +336,7 @@ export function Sidebar({
       module?: string;
       anyModule?: string[];
       anyPermission?: [string, string][];
+      allPermissions?: [string, string][];
       tenant?: boolean;
     },
   >(

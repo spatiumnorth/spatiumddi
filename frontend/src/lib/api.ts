@@ -856,6 +856,55 @@ export interface StaleIPEntry {
   subnet_name: string | null;
 }
 
+/** Dangling DNS records — A / AAAA pointing at an IP IPAM says nobody holds (#4723). */
+export type DanglingReason =
+  | "no_subnet"
+  | "unallocated"
+  | "decommissioned"
+  | "dead";
+
+export interface DanglingRecord {
+  record_id: string;
+  group_id: string;
+  zone_id: string;
+  zone_name: string;
+  view_id: string | null;
+  view_name: string | null;
+  name: string;
+  fqdn: string;
+  record_type: string;
+  value: string;
+  reason: DanglingReason;
+  ip_address_id: string | null;
+  subnet_id: string | null;
+  subnet: string | null;
+  ip_status: string | null;
+  decom_date: string | null;
+  last_seen_at: string | null;
+  days_stale: number | null;
+}
+
+export interface DanglingRecordReport {
+  generated_at: string;
+  stale_days: number;
+  include_never_seen: boolean;
+  counts: Record<DanglingReason, number>;
+  total: number;
+  page: number;
+  page_size: number;
+  items: DanglingRecord[];
+}
+
+export interface DanglingRecordParams {
+  group_id?: string;
+  zone_id?: string;
+  reason?: DanglingReason;
+  stale_days?: number;
+  include_never_seen?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
 /** Stale-IP report — allocated IPs nothing has seen in N days (issue #45). */
 export interface StaleIPReport {
   generated_at: string;
@@ -6320,7 +6369,21 @@ export interface DNSServer {
   modified_at: string;
 }
 
+export interface DnstapSettings {
+  enabled: boolean;
+  message_types: string[];
+  target: "file" | "tcp" | "syslog";
+  host: string;
+  port: number | null;
+  format: "json" | "dnstap";
+  sample_rate: number;
+  zones: string[];
+  file_max_mb: number;
+  file_keep: number;
+}
+
 export interface DNSServerOptions {
+  dnstap: DnstapSettings | null;
   id: string | null; // null until the group's options are first saved (#3302)
   group_id: string;
   forwarders: string[];
@@ -6338,6 +6401,8 @@ export interface DNSServerOptions {
   query_log_enabled: boolean;
   /** Per-query RCODE logging (#914). BIND9 only; requires query_log_enabled. */
   response_log_enabled: boolean;
+  /** Keep one query in N at the agent (#4730); 1 keeps every query. */
+  query_log_sample_rate?: number;
   query_log_channel: string;
   query_log_file: string;
   query_log_severity: string;
@@ -6493,6 +6558,12 @@ export interface DNSView {
   forward_policy: "first" | "only" | null;
   forward_transport: "do53" | "tls";
   forward_tls_hostname: string | null;
+  /** #4728 — rebinding protection (BIND9 only): refuse recursive answers that
+   *  map a name to a private address. `deny_answer_ranges` null = the built-in
+   *  preset; `deny_answer_except_from` lists domains where it is intended. */
+  deny_answer_private: boolean;
+  deny_answer_ranges: string[] | null;
+  deny_answer_except_from: string[] | null;
   /** #3551 — set on the list when the group's estimated named memory is at
    *  80 % or more of its agents' limit. */
   memory_warning?: string | null;
@@ -6552,6 +6623,7 @@ export interface DNSZone {
   linked_subnet_id: string | null;
   domain_id?: string | null;
   dnssec_enabled: boolean;
+  statistics_enabled: boolean;
   // #1762 — signed on a group with more than one DNS server, each signing
   // with its own keys (validating resolvers SERVFAIL on the mismatch).
   dnssec_multi_signer?: boolean;
@@ -6637,6 +6709,33 @@ export interface DNSSecondaryHealthEntry {
 export interface DNSSecondaryHealthResponse {
   items: DNSSecondaryHealthEntry[];
   summary: Record<string, number>;
+}
+
+// ── Zone transfers (#4495) ───────────────────────────────────────────────────
+
+export type ZoneTransferResult = "started" | "completed" | "refused" | "failed";
+
+export interface ZoneTransferEntry {
+  id: number;
+  ts: string;
+  server_id: string | null;
+  server_name: string | null;
+  zone_name: string;
+  view: string | null;
+  client_ip: string | null;
+  client_port: number | null;
+  transfer_type: string | null;
+  result: ZoneTransferResult;
+  tsig_key: string | null;
+  serial: number | null;
+  bytes_sent: number | null;
+}
+
+export interface ZoneTransferList {
+  items: ZoneTransferEntry[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 // ── Zone server-state (per-server serial reporting) ──────────────────────────
@@ -7234,6 +7333,12 @@ export interface DNSSECPolicy {
 }
 
 export const dnsApi = {
+  // Cleanup preview (#4723): read-only. Delete a zone's flagged records with
+  // bulkDeleteRecords (soft delete, restorable from Trash).
+  getDanglingRecords: (params?: DanglingRecordParams) =>
+    api
+      .get<DanglingRecordReport>("/dns/dangling-records", { params })
+      .then((r) => r.data),
   // Server groups
   listGroups: () =>
     api.get<DNSServerGroup[]>("/dns/groups").then((r) => r.data),
@@ -7410,6 +7515,23 @@ export const dnsApi = {
   getServerZoneState: (serverId: string) =>
     api
       .get<DNSPerServerZoneStateResponse>(`/dns/servers/${serverId}/zone-state`)
+      .then((r) => r.data),
+  getZoneTransfers: (
+    groupId: string,
+    zoneId: string,
+    params: {
+      result?: ZoneTransferResult;
+      client_ip?: string;
+      hours?: number;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ) =>
+    api
+      .get<ZoneTransferList>(
+        `/dns/groups/${groupId}/zones/${zoneId}/transfers`,
+        { params },
+      )
       .then((r) => r.data),
   getZoneDelegationHealth: (groupId: string, zoneId: string) =>
     api
@@ -11890,6 +12012,10 @@ export interface DNSQueryLogRow {
   rcode?: string | null;
   /** RRs in the answer section. NOERROR with 0 is a NODATA response. */
   answer_count?: number | null;
+  /** Sampling (#4730): the agent logs one query in `sample_rate`, and this
+   * row stands for `sample_weight` of them (1 for an always-kept error row). */
+  sample_rate?: number;
+  sample_weight?: number;
   /**
    * How the server produced the answer (#4251): authoritative / cache /
    * forwarded / recursion. `null` means the server's log does not say
@@ -12001,6 +12127,10 @@ export interface DNSQueryAnalyticsResponse extends AgentLogScopeEcho {
    * as "no failures".
    */
   rcode_distribution?: DNSQueryAnalyticsRow[];
+  /** The log is a 1-in-`sample_rate` sample (#4730); totals and the qtype /
+   * rcode / names / clients panels are the agent's exact counters. */
+  sampled?: boolean;
+  sample_rate?: number;
 }
 
 /** One scored per-client DNS behaviour window (issue #699). */
@@ -13734,6 +13864,24 @@ export interface DNSMetricsPoint {
   rate_slipped: number;
 }
 
+export interface DNSZoneStats {
+  zone_id: string;
+  name: string;
+  view: string | null;
+  queries: number;
+  noerror: number;
+  nxdomain: number;
+  servfail: number;
+  points: { t: string; queries: number; covered_seconds: number }[];
+}
+
+export interface DNSZoneStatsSeries {
+  window: MetricsWindow;
+  bucket_seconds: number;
+  zone_total: number;
+  zones: DNSZoneStats[];
+}
+
 export interface DNSMetricsSeries {
   window: MetricsWindow;
   bucket_seconds: number;
@@ -13776,6 +13924,10 @@ export interface DHCPMetricsSeries {
 }
 
 export const metricsApi = {
+  dnsZoneStats: (params: { window?: MetricsWindow; server_id?: string } = {}) =>
+    api
+      .get<DNSZoneStatsSeries>("/metrics/dns/zones", { params })
+      .then((r) => r.data),
   dnsTimeseries: (
     params: { window?: MetricsWindow; server_id?: string } = {},
   ) =>
@@ -23266,6 +23418,10 @@ export type LoRaWANChannelPlan =
   | "CN470"
   | "AU915"
   | "AS923"
+  | "AS923-1"
+  | "AS923-2"
+  | "AS923-3"
+  | "AS923-4"
   | "KR920"
   | "IN865"
   | "RU864"
@@ -23416,6 +23572,54 @@ export interface LoRaWANNetIDListResponse {
   offset: number;
 }
 
+export interface LoRaWANImportColumnMap {
+  gateway_eui: string;
+  address?: string;
+  name?: string;
+  vendor?: string;
+  model_name?: string;
+  location?: string;
+  channel_plan?: string;
+  port?: string;
+  notes?: string;
+}
+
+export interface LoRaWANImportRequest {
+  csv_text: string;
+  column_map: LoRaWANImportColumnMap;
+  delimiter?: "," | ";" | "\t" | "|";
+  overwrite_existing?: boolean;
+  space_id?: string;
+}
+
+export interface LoRaWANImportRow {
+  line: number;
+  gateway_eui: string;
+  action: "create" | "update" | "skip" | "error";
+  reason: string;
+  address: string;
+  ip_address_id: string | null;
+  fields: Record<string, unknown>;
+}
+
+export interface LoRaWANImportPreview {
+  rows: LoRaWANImportRow[];
+  create_count: number;
+  update_count: number;
+  skip_count: number;
+  error_count: number;
+  max_rows: number;
+}
+
+export interface LoRaWANImportCommit {
+  rows: LoRaWANImportRow[];
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: number;
+  gateway_ids: string[];
+}
+
 export const lorawanApi = {
   listNetIDs: (params?: { limit?: number; offset?: number; tag?: string[] }) =>
     api
@@ -23456,6 +23660,14 @@ export const lorawanApi = {
       .patch<LoRaWANGateway>(`/lorawan/gateways/${id}`, data)
       .then((r) => r.data),
   removeGateway: (id: string) => api.delete(`/lorawan/gateways/${id}`),
+  importPreview: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportPreview>("/lorawan/gateways/import/preview", data)
+      .then((r) => r.data),
+  importCommit: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportCommit>("/lorawan/gateways/import/commit", data)
+      .then((r) => r.data),
   // 404 = "no LoRaWAN gateway recorded for this IP" — a normal answer.
   byAddress: (ipAddressId: string) =>
     api

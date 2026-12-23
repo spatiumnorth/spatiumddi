@@ -51,8 +51,8 @@ import ipaddress
 import uuid
 from dataclasses import dataclass
 
+from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy import func as sa_func
-from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
@@ -140,6 +140,38 @@ async def _get_including_deleted[RowT](
         .execution_options(include_deleted=True)
     )
     return (await db.execute(stmt)).scalars().first()
+
+
+def effective_do_not_probe_clause() -> ColumnElement[bool]:
+    """SQL form of :func:`resolve_probe_policy` for set-based queries.
+
+    True for a ``Subnet`` row that is suppressed by its own flag, by any
+    block above it, or by its IP space. The ``UNION`` (not ``UNION ALL``)
+    recursion ends on a parent cycle.
+
+    Trashed ancestors count here as they do there, so the statement using this
+    MUST run with ``include_deleted=True`` (the session's soft-delete filter
+    reaches subqueries) and filter ``deleted_at`` itself on every other
+    soft-deletable table it reads.
+    """
+    block = IPBlock.__table__
+    space = IPSpace.__table__
+    flagged = (
+        select(block.c.id).where(block.c.do_not_probe)
+        # ``nesting``: each use renders its own ``WITH`` inside the ``IN``, so
+        # a caller may repeat the clause (the ORM clones it) without a clash.
+        .cte("do_not_probe_blocks", recursive=True, nesting=True)
+    )
+    child = block.alias("do_not_probe_child")
+    above = flagged.alias("do_not_probe_above")
+    flagged = flagged.union(select(child.c.id).where(child.c.parent_block_id == above.c.id))
+    return or_(
+        Subnet.do_not_probe,
+        # ``block_id`` may be NULL, where ``IN`` answers NULL rather than
+        # false and would make a negation of this clause drop the row.
+        sa_func.coalesce(Subnet.block_id.in_(select(flagged.c.id)), False),
+        Subnet.space_id.in_(select(space.c.id).where(space.c.do_not_probe)),
+    )
 
 
 async def resolve_probe_policy(db: AsyncSession, subnet: Subnet) -> ProbeVerdict:
@@ -333,6 +365,7 @@ __all__ = [
     "ALLOWED",
     "ProbeVerdict",
     "check_probe_target",
+    "effective_do_not_probe_clause",
     "resolve_probe_policy",
     "resolve_probe_policy_for_subnet_id",
 ]

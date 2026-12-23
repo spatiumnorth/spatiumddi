@@ -6,7 +6,8 @@ import asyncio
 import ipaddress
 import uuid
 from dataclasses import asdict
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 
 import dns.exception
 import dns.resolver
@@ -44,6 +45,7 @@ from app.services.dns.blocklist_feed_health import feed_sync_state
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
 from app.services.dns.zone_apex import served_apex_for_zones
+from app.services.dns.zone_statistics import zone_statistics_series
 from app.services.dns_blocklist_match import match_domain
 from app.services.icons import attach_record_icons, refresh_overrides
 
@@ -168,6 +170,7 @@ async def list_dns_zones(db: AsyncSession, user: User, args: ListZonesArgs) -> l
             "name": z.name,
             "zone_type": z.zone_type,
             "kind": z.kind,
+            "statistics_enabled": z.statistics_enabled,
             "group_id": str(z.group_id),
             "view_id": str(z.view_id) if z.view_id else None,
             "ttl": z.ttl,
@@ -369,6 +372,49 @@ class FindDnsServersArgs(BaseModel):
     limit: int = Field(default=200, ge=1, le=1000)
 
 
+class FindDnsZoneStatisticsArgs(BaseModel):
+    server_id: uuid.UUID | None = Field(
+        default=None, description="Only this DNS server; all servers when omitted."
+    )
+    hours: int = Field(default=24, ge=1, le=168, description="How far back to total.")
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+@register_tool(
+    name="find_dns_zone_statistics",
+    honours_token_binding=True,
+    permission=("read", "dns_group"),
+    description=(
+        "Query counts per DNS zone (queries, NOERROR, NXDOMAIN, SERVFAIL), "
+        "busiest first. Only zones with per-zone statistics switched on "
+        "(``statistics_enabled``, BIND9) are counted; an empty answer means "
+        "none is, or no sample has arrived yet (agents report once a minute)."
+    ),
+    args_model=FindDnsZoneStatisticsArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_dns_zone_statistics(
+    db: AsyncSession, user: User, args: FindDnsZoneStatisticsArgs
+) -> dict[str, Any]:
+    data = await zone_statistics_series(
+        db,
+        since=datetime.now(UTC) - timedelta(hours=args.hours),
+        bucket_seconds=3600,
+        server_id=args.server_id,
+        zone_ids=token_zone_ids(user),
+        limit=args.limit,
+    )
+    return {
+        "zone_total": data["zone_total"],
+        "hours": args.hours,
+        "zones": [
+            {**{k: v for k, v in z.items() if k != "points"}, "zone_id": str(z["zone_id"])}
+            for z in data["zones"]
+        ],
+    }
+
+
 @register_tool(
     name="find_dns_servers",
     permission=("read", "dns_group"),
@@ -515,6 +561,80 @@ async def find_dns_secondary_health(
                 "expires_in_seconds": h.expires_in_seconds,
                 "failed_attempts": h.failed_attempts,
                 "reported_at": h.reported_at.isoformat(),
+            }
+        )
+        if len(out) >= args.limit:
+            break
+    return out
+
+
+class FindZoneTransfersArgs(BaseModel):
+    zone_id: str | None = Field(default=None, description="Only this zone (UUID).")
+    result: str | None = Field(
+        default=None,
+        description="Only this outcome: started, completed, refused or failed.",
+    )
+    client_ip: str | None = Field(default=None, description="Only this client address.")
+    hours: int = Field(default=168, ge=1, le=24 * 30, description="Trailing window, in hours.")
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+@register_tool(
+    name="find_zone_transfers",
+    honours_token_binding=True,
+    permission=("read", "dns_zone"),
+    description=(
+        "Zone-transfer requests (AXFR / IXFR) that DNS servers served or "
+        "refused, newest first (#4495): when, the zone, the client address, "
+        "the server that answered, the TSIG key the client signed with, and "
+        "the outcome (started / completed / refused / failed). Answers 'who "
+        "transferred this zone?' and 'who asked for it and was refused?'. "
+        "From each BIND9 server's own xfer-out / security log, kept 30 days; "
+        "no row means nothing was logged, which on a server that has not "
+        "restarted onto the current agent is not proof nothing happened. "
+        "Read-only."
+    ),
+    args_model=FindZoneTransfersArgs,
+    category="dns",
+    module="core.dns",
+    default_enabled=True,
+)
+async def find_zone_transfers(
+    db: AsyncSession, user: User, args: FindZoneTransfersArgs
+) -> list[dict[str, Any]]:
+    from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+    from app.models.dns_zone_transfer import DNSZoneTransferEvent as Ev  # noqa: PLC0415
+
+    conds = [Ev.ts >= datetime.now(UTC) - timedelta(hours=args.hours)]
+    try:
+        if args.zone_id:
+            conds.append(Ev.zone_id == uuid.UUID(args.zone_id))
+        if args.client_ip:
+            conds.append(Ev.client_ip == str(ipaddress.ip_address(args.client_ip.strip())))
+    except ValueError:
+        return []
+    if args.result:
+        conds.append(Ev.result == args.result)
+    out: list[dict[str, Any]] = []
+    # A token bound to zones sees only those, so filter before the limit.
+    stmt = select(Ev).where(*conds).order_by(Ev.ts.desc(), Ev.id.desc())
+    for row in (await db.execute(stmt.limit(args.limit * 5 + 100))).scalars():
+        if not token_allows_zone(user, row.zone_id):
+            continue
+        out.append(
+            {
+                "ts": row.ts.isoformat(),
+                "zone_id": str(row.zone_id) if row.zone_id else None,
+                "zone_name": row.zone_name,
+                "view": row.view,
+                "server_name": row.server_name,
+                "client_ip": str(row.client_ip) if row.client_ip is not None else None,
+                "transfer_type": row.transfer_type,
+                "result": row.result,
+                "tsig_key": row.tsig_key,
+                "serial": row.serial,
+                "bytes_sent": row.bytes_sent,
             }
         )
         if len(out) >= args.limit:
@@ -1021,6 +1141,77 @@ async def list_dns_records(
     ]
 
 
+# ── find_dangling_dns_records (#4723) ─────────────────────────────────
+
+
+class FindDanglingDNSRecordsArgs(BaseModel):
+    reason: Literal["no_subnet", "unallocated", "decommissioned", "dead"] | None = Field(
+        default=None,
+        description=(
+            "Only this reason: no_subnet (IP in no subnet), unallocated (no IPAM row "
+            "or 'available'), decommissioned (deprecated / decom_date reached), "
+            "dead (allocated but not seen for stale_days). Default: all."
+        ),
+    )
+    stale_days: int = Field(
+        default=90, ge=1, le=3650, description="Days unseen before an allocated IP is 'dead'."
+    )
+    include_never_seen: bool = Field(
+        default=False,
+        description="Also count allocated IPs discovery never saw as 'dead'. Off by default.",
+    )
+    zone_id: str | None = Field(default=None, description="Restrict to one zone by UUID.")
+    group_id: str | None = Field(default=None, description="Restrict to one server group UUID.")
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+@register_tool(
+    name="find_dangling_dns_records",
+    honours_token_binding=True,
+    permission=("read", "dns_record"),
+    description=(
+        "DNS hygiene (#4723): A / AAAA records whose IP address IPAM says "
+        "nobody holds — in no subnet, unallocated, decommissioned "
+        "(deprecated or decom_date reached) or dead (allocated but not "
+        "seen by discovery for stale_days). Returns per-reason counts and "
+        "a page of records with zone, view and the IPAM evidence. Use for "
+        "'which DNS records point at IPs we freed?' or 'what is left "
+        "after we decommissioned X?'. Read-only, and it is the cleanup "
+        "preview: records are deleted from the zone's Records tab or the "
+        "bulk-delete route (soft delete, restorable from Trash). "
+        "Integration-mirrored and pool-managed records are not listed."
+    ),
+    args_model=FindDanglingDNSRecordsArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_dangling_dns_records(
+    db: AsyncSession, user: User, args: FindDanglingDNSRecordsArgs
+) -> dict[str, Any]:
+    # The REST twin lists zone names too, so it needs ``dns_zone`` as well.
+    if (denied := _missing_read(user, "dns_zone", "dns_record")) is not None:
+        return denied
+    from app.services.dns.dangling_records import build_dangling_record_report  # noqa: PLC0415
+
+    try:
+        zone_uuid = uuid.UUID(args.zone_id) if args.zone_id else None
+        group_uuid = uuid.UUID(args.group_id) if args.group_id else None
+    except (ValueError, TypeError):
+        return {"error": "zone_id and group_id must be UUIDs"}
+    return await build_dangling_record_report(
+        db,
+        stale_days=args.stale_days,
+        include_never_seen=args.include_never_seen,
+        group_id=group_uuid,
+        zone_id=zone_uuid,
+        reason=args.reason,
+        zone_ids=token_zone_ids(user),
+        include_ipam_detail=_missing_read(user, "ip_address", "subnet") is None,
+        page=1,
+        page_size=args.limit,
+    )
+
+
 # ── export_dns_zone_records (#2139) ───────────────────────────────────
 
 
@@ -1358,7 +1549,9 @@ class ListDNSViewsArgs(BaseModel):
         "any per-view allow_query / allow_query_cache overrides, and the "
         "view's own default forwarders (forwarders / forward_policy / "
         "forward_transport / forward_tls_hostname; null forwarders inherit "
-        "the group's). "
+        "the group's), and rebinding protection (deny_answer_private, "
+        "deny_answer_ranges, deny_answer_except_from; null ranges = the built-in "
+        "private-address preset). "
         "Use for 'which views does the corp group have?' or 'what "
         "clients does the internal view match?'."
     ),
@@ -1392,6 +1585,9 @@ async def list_dns_views(
             "forward_policy": v.forward_policy,
             "forward_transport": v.forward_transport,
             "forward_tls_hostname": v.forward_tls_hostname,
+            "deny_answer_private": v.deny_answer_private,
+            "deny_answer_ranges": v.deny_answer_ranges,
+            "deny_answer_except_from": v.deny_answer_except_from,
         }
         for v in rows
     ]
@@ -1517,6 +1713,7 @@ async def find_dns_rate_limit_settings(
                 "rrl_responses_per_second": 15,
                 "rrl_window": 15,
                 "rrl_slip": 2,
+                "dnstap": None,
                 "rrl_qps_scale": None,
                 "rrl_exempt_clients": [],
                 "rrl_log_only": False,
@@ -1541,6 +1738,7 @@ async def find_dns_rate_limit_settings(
             "group_id": str(g.id),
             "group_name": g.name,
             "options_row_exists": True,
+            "dnstap": o.dnstap,
             "rrl_enabled": o.rrl_enabled,
             "rrl_responses_per_second": o.rrl_responses_per_second,
             "rrl_window": o.rrl_window,
@@ -1896,6 +2094,9 @@ async def find_dns_queries(
             # stop (issue #914).
             "rcode": r.rcode or "UNKNOWN (response logging off for this group)",
             "answer_count": r.answer_count,
+            # #4730 — how many queries this row stands for (the log may be a
+            # 1-in-N sample); sum it, don't count rows.
+            "sample_weight": r.sample_weight,
         }
         for r in rows
     ]

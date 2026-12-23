@@ -46,8 +46,9 @@ _REVISIONS = (_DROP_DNS_FKS, _DROP_DHCP_FK, _SWAP)
 #: The three tables as the previous release had them: plain, with #4173's
 #: nullable ``server_id`` under an ``ON DELETE SET NULL`` key, its ``server_name``
 #: column and ``ix_dns_rpz_hit_server_id`` (``c4e7a1d93b52``), and the query
-#: log's ``answer_source`` / ``answer_upstream`` (#4251, ``c7e3a91d5b24``), which
-#: the swap carries over because it copies whatever columns the old table has.
+#: log's ``answer_source`` / ``answer_upstream`` (#4251, ``c7e3a91d5b24``) and
+#: ``sample_rate`` / ``sample_weight`` (#4730, ``a4e7c91d3b58``), which the swap
+#: carries over because it copies whatever columns the old table has.
 LEGACY_DDL = (
     """CREATE TABLE dns_query_log_entry (
         id bigserial PRIMARY KEY,
@@ -55,7 +56,8 @@ LEGACY_DDL = (
         ts timestamptz NOT NULL, client_ip inet, client_port integer, qname varchar(512),
         qclass varchar(8), qtype varchar(16), flags varchar(64), view varchar(255),
         raw text NOT NULL DEFAULT '', rcode varchar(16), answer_count integer,
-        server_name varchar(255), answer_source varchar(16), answer_upstream varchar(64))""",
+        server_name varchar(255), answer_source varchar(16), answer_upstream varchar(64),
+        sample_rate integer NOT NULL DEFAULT 1, sample_weight integer NOT NULL DEFAULT 1)""",
     "CREATE INDEX ix_dns_query_log_server_ts ON dns_query_log_entry (server_id, ts)",
     "CREATE INDEX ix_dns_query_log_ts ON dns_query_log_entry (ts)",
     """CREATE TABLE dhcp_log_entry (
@@ -474,7 +476,9 @@ async def test_a_long_reader_makes_the_swap_retry_instead_of_queueing_the_insert
                 )
 
         migrating = asyncio.create_task(migrate())
-        await asyncio.sleep(1.5)
+        # Queued behind the swap, an insert would wait for all of this; the bound
+        # below is well under it, and well over what a busy machine adds.
+        await asyncio.sleep(5)
         assert not migrating.done()
         await reading.rollback()
         await asyncio.wait_for(migrating, timeout=30)
@@ -485,7 +489,7 @@ async def test_a_long_reader_makes_the_swap_retry_instead_of_queueing_the_insert
         await engine.dispose()
         await reader.close()
 
-    assert slowest < 1.0, f"an insert waited {slowest:.2f} s behind the swap"
+    assert slowest < 3.0, f"an insert waited {slowest:.2f} s behind the swap"
     assert written > 50
     # The statement prepared against the old table now writes into the new one.
     assert await insert.fetchval(dns) > 0

@@ -533,8 +533,24 @@ Three properties differ from every other destination, and the form says so:
   repository, and treat a leak of the repository as a leak of every archive pushed to it.
 * **Size limit, no LFS.** An archive over `max_archive_mb` (default 95) is refused before
   anything is pushed. GitHub rejects a file over 100 MB; Git LFS is not supported. Raise the
-  setting for a self-hosted server whose limit you control. TLS is always verified, so a
-  server with a private CA certificate must be reachable with the image's trust store.
+  setting for a self-hosted server whose limit you control.
+
+**A server with a private CA (#5701).** TLS is always verified and there is no switch to
+turn that off. For a server whose certificate your own CA signed (self-hosted Gitea or
+GitLab, for example), paste the CA's certificate into `ca_bundle` (**CA certificate
+(HTTPS, PEM)**). This needs no change to the image, so it works on the appliance too.
+
+* While `ca_bundle` is set, only its certificates are trusted for this destination, not the
+  image's trust store. Include every CA you need: during a CA rotation, the old and the new.
+* Saving accepts PEM certificates only. A private key, a certificate request or any other
+  text between the certificates is refused, as is a bundle in which no certificate is valid
+  today. A passing **Test connection** says until when the CA certificate is valid; the
+  expiry is not otherwise monitored.
+* Clear the field to go back to the system trust store. Adding, replacing or clearing it
+  asks for the token again, like a replaced `known_hosts`.
+* The certificate is public: it is shown in the clear, not stored encrypted, and is part of
+  the backup of the destination's configuration.
+* It applies to HTTPS URLs only; an SSH URL is verified by `known_hosts`.
 
 **Two export options decide whether NFS works at all.** SpatiumDDI's control
 plane runs as a non-root user with no `CAP_NET_BIND_SERVICE`, so it connects

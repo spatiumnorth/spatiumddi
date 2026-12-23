@@ -482,6 +482,9 @@ DNSView
   forward_policy: first | only | null   -- null = the group's
   forward_transport: do53 | tls  -- the view's OWN transport (not the group's)
   forward_tls_hostname: str | null      -- DoT certificate name, when forward_transport = tls
+  deny_answer_private: bool      -- rebinding protection, default off (#4728)
+  deny_answer_ranges: [CIDR] | null     -- null = the built-in private/special-use preset
+  deny_answer_except_from: [domain] | null  -- domains where a private answer is intended
   zones: [DNSZone]               -- zones present in this view (may differ per view)
   order: int                     -- views are evaluated in order (first match wins)
 ```
@@ -920,6 +923,29 @@ DNSServerOptions.dnsdist_dynblock_seconds: int           -- dynamic block durati
 - The PowerDNS agent renders only the **rate-limit rules** (`MaxQPSIPRule` + `TCAction`/`DropAction`, `dynBlockRulesGroup:setQueryRate`) into a shared `dnsdist-rules.conf`; the dnsdist **front is a separate container** whose entrypoint composes those rules onto its base (`setLocal(:53)` + `newServer → dns-powerdns:53`) and reloads on change. **pdns never moves port** — the front forwards to pdns:53 over the network, fully decoupled from pdns's lifecycle. With dnsdist disabled the front is a plain pass-through (safe no-op).
 - **Deploy the front:** compose `--profile dns-powerdns-with-dnsdist` (alongside `--profile dns-powerdns`); point DNS clients at the front (host `:5455` in the dev compose). **docker-compose only for now** — the k8s/appliance front (a dnsdist Deployment fronting the hostNetwork pdns DaemonSet) is a follow-up.
 - UI: **DNS → a server group → Options → "dnsdist front (PowerDNS)"** card. MCP `find_dns_rate_limit_settings` reports the dnsdist posture alongside RRL.
+
+### 3.9a dnstap and per-zone statistics (BIND9, issue #5974)
+
+Two kinds of query telemetry, both off by default.
+
+**dnstap** (group **Options** → *dnstap*, `PUT /dns/groups/{id}/options` `dnstap`) is a binary feed of queries and responses, cheaper per query than query logging. `named` writes it to a fixed unix socket, and the DNS agent reads it, keeps what the group asked for and writes it to one target:
+
+| Target | Where | Notes |
+|---|---|---|
+| `file` (default) | `/var/log/named/dnstap.log` in the DNS server's container | JSON lines, or raw dnstap frames (`format: dnstap`, read with `dnstap-read`). Rotated at `file_max_mb` (10) keeping `file_keep` (5) files, so at most `file_max_mb × file_keep` on disk. The files live in the container, not on a volume: they are **lost when the container is recreated** (an upgrade does that) |
+| `tcp` | your collector | JSON lines, unencrypted; reconnects after 5 s while the collector is away |
+| `syslog` | your collector | one RFC 5424 datagram per record, UDP |
+
+- **Message types**: `auth`, `client`, `resolver`, `forwarder`, `update`, each optionally `-query` or `-response` (the API takes the suffixed forms). BIND classifies a message by its recursion-desired bit, so an authoritative server answers most queries as `client-response` and `auth` alone misses them. The default is `auth` + `client`.
+- **Zones** keeps only names at or under the listed zones; **sample rate** keeps one query (and its response) in N.
+- Changing the types, the target or switching dnstap off takes a reconfigure, not a restart. The socket path never changes.
+- A config apply that reloads `named` makes it reopen dnstap, and it reconnects only when the next records are due: expect the first second or two of traffic after such a change to be missing. dnstap is telemetry, not an audit trail.
+- **Nothing blocks a query.** `named` queues frames in a fixed buffer and drops them when a reader is slow; the agent keeps at most 5,000 records (8 MiB) in memory and drops beyond that, counting them (`dnstap_dropping` in the agent log). A full or read-only filesystem, or a collector that is away, drops records too.
+- **Cost.** In a load test, switching dnstap on cost about 15–30% of peak queries a second (test machine busy, `named` and the agent sharing its cores). The agent decodes every message in Python (about 60,000 a second on one free core; raw `dnstap` frames with no filter or sampling are not decoded). When it falls behind, `named` drops records without the agent seeing them, so a busy server's feed is incomplete.
+- **Not on the UBI (OpenShift) image**: its `named` is built without dnstap. The agent leaves the statements out, logs `dnstap_not_in_this_build` and says so to the control plane: the group's Options tab names the server, and switching dnstap on is refused when no BIND9 server of the group can run it.
+- PowerDNS and Technitium groups refuse it. An agent older than this release ignores it.
+
+**Per-zone statistics** (a zone's *Per-zone query statistics* box, `statistics_enabled` on the zone) graph one zone's queries in each server's **Stats** tab, and are served by `GET /metrics/dns/zones` and the `find_dns_zone_statistics` copilot tool. While any zone of a group has it, `named.conf` carries `zone-statistics none;` in `options` and `zone-statistics full;` on those zones, so the statistics channel lists only them, however many zones the server holds. Counts are kept per minute for the metric retention period (7 days by default), one row per server and zone for each minute the zone was queried: up to 10,000 rows per server and zone over 7 days, so thousands of busy zones make a table of tens of millions of rows. Select the zones you want to watch rather than every zone. Forward and stub zones keep no counters and are refused; blocklist (RPZ) zones only count rewrites.
 
 ### 3.9 Options Precedence
 
@@ -1461,6 +1487,28 @@ view "guest" {
   server refuses (422) a view with forwarders, since those drivers have no
   per-view forwarding. This is per-view *default* forwarding; per-domain
   forwarding per view is a `forward` zone pinned to the view.
+- **A view can refuse answers that map a name to a private address**
+  ([#4728](https://github.com/spatiumnorth/spatiumddi/issues/4728), DNS
+  rebinding protection): with `deny_answer_private` on, the agent renders
+  `deny-answer-addresses { … } except-from { "…"; };` inside the `view {}`
+  block, and the view answers SERVFAIL when a remote server returns an address in
+  the list. It applies to answers fetched from other servers, never to zones the
+  view serves itself or to response-policy (RPZ) rewrites (checked against BIND
+  9.20). **Forward zones and the view's forwarders are remote answers**: an
+  internal server you forward a domain to that returns private addresses is
+  refused unless that domain is in `deny_answer_except_from`, so list every such
+  domain before turning this on. It is a per-view setting; a group with no views
+  has no rebinding protection. `deny_answer_ranges` empty (the default) means the built-in
+  preset: RFC 1918, RFC 6598 (CGNAT), loopback, link-local, `0.0.0.0/8`, IPv6
+  `::1`, ULA and `fe80::/10`; the NAT64 prefix is left out so DNS64 answers
+  survive. `deny_answer_except_from` lists domain names (plain names, no
+  wildcards) whose subtree may resolve to a private address, e.g. a partner
+  reached over a VPN. Both lists are validated to a closed grammar (CIDRs; domain
+  names) and the agent re-checks every element before it renders. Off by default,
+  so existing views render byte-identically. **BIND9 only**: a group that also
+  holds another driver refuses it (422). Not yet built: a log-only mode and a hit
+  log (BIND has no native dry-run), `deny-answer-aliases`, and a group-level
+  default.
 - **Deleting a view** leaves its zones in place (they fall back to being
   served from the remaining views) but any list scoped *only* to it stops
   applying anywhere.
@@ -3804,6 +3852,18 @@ activity tab has no export yet.
 
 ---
 
+## 21a. Query-log sampling — 1 in N with exact counters (issue #4730)
+
+At high query rates the query log is either cut off or becomes the largest table in the install. **Options → Query logging → Sample 1 in N queries** (`query_log_sample_rate`, per server group, default `1` = every query) makes the agent ship one query line in N. The agent sees every line, so the choice is made where the volume is paid: the control plane and the outage spool carry roughly 1/N of the lines.
+
+The counts stay exact. For every query the agent counts total, qtype, rcode (when response logging is on), client and name over the interval and ships those counters in the same batch as the sampled lines. Because they share one `batch_id` they replay idempotently after an outage exactly as the rows do (#1077). The control plane adds them to per-minute buckets in `dns_query_log_counter` (pruned with the query log).
+
+The sampler is a deterministic every-Nth counter over query lines. Always kept, whatever N is: response-policy (RPZ) hits and any line that is not a plain query or response, and every SERVFAIL / REFUSED query with its response (needs response logging; a sampled-out query is held briefly so an error response can bring it back). Each stored row carries `sample_rate` and `sample_weight` (how many queries it stands for: N for a sampled row, 1 for an always-kept one).
+
+The Logs page marks a sampled log: a "sampled 1 in N" chip on the analytics strip, a notice above the list and `×weight` on each row. When a window holds sampled data, **total, qtype, rcode, top names and top clients** are the exact counters (names and clients are each batch's heaviest keys, the tail is not listed); the per-view split is a sample-weighted estimate. Names and clients are approximate by construction: a name that is never among an agent batch's 100 heaviest keys is summed into an unlisted remainder, so a long tail of rare names is missing from the top-N (the total is not). With **Analytics follow filters** on and a filter set, every figure is instead a sample-weighted estimate over the matching logged rows, because the counters hold one dimension each and cannot be filtered. Unsampled groups read exactly as before. Applies to BIND9 and PowerDNS agents. The SERVFAIL / REFUSED carve-out needs response logging: BIND9's query line carries no RCODE, so with response logging off nothing can be recognised as an error and every query is sampled alike (the rcode counter is then empty and analytics show those queries as `UNKNOWN`); PowerDNS logs no response line at all. Changing the rate ships the lines already buffered at the old rate before the new one applies.
+
+Consumers of stored rows: the top-DNS-clients report, the MCP `query_logs` count and the analytics sum `sample_weight`; the syslog / SIEM stream (#4545) forwards the stored rows, so its events carry `sample_rate` and `sample_weight` for the collector to scale by. DNS threat analytics scores the **sampled** rows: its 25-query floor, fan-out counts and beaconing timing see roughly 1/N of the traffic, so keep sampling off (or low) on groups where threat scoring matters. Not yet done: a keep-list of names or clients that bypass sampling, an adaptive rate above a lines-per-second threshold, and tying the syslog / SIEM stream (#4545) to the full stream.
+
 ## 22. Zone name scope — public, private, undelegated (issue #986)
 
 `validate_fqdn` only ever told you a zone name was *syntactically* a
@@ -4125,3 +4185,85 @@ minutes and starts with the stalest zones next time.
 `find_dns_delegation_health` Copilot tool (it reads the stored result and sends
 nothing). The alert `dns_delegation_unhealthy` (seeded **disabled**) raises one
 event per zone: critical for an error finding, warning for a lone warning.
+
+## 27. Dangling records (issue #4723)
+
+IPAM and DNS drift apart: a host is decommissioned and its IPAM row freed or
+deprecated, but its A / AAAA record, which arrived through an import, DDNS or a
+direct zone edit, keeps resolving. `GET /api/v1/dns/dangling-records` lists the
+forward records whose address IPAM says nobody holds, computed live from the
+signals SpatiumDDI already keeps:
+
+| Reason | Meaning |
+|---|---|
+| `no_subnet` | the address is in no live subnet, so IPAM knows nothing of it |
+| `unallocated` | in a subnet, but with no IPAM row or one marked `available` |
+| `decommissioned` | the IPAM row is `deprecated`, or its `decom_date` (#46) has arrived |
+| `dead` | the row is `allocated` but discovery (#23, as in the stale-IP report #45) has not seen it for `stale_days` (default 90); never-seen rows only with `include_never_seen=true` |
+
+A record is flagged only when **no** IPAM row for that address is healthy (the
+same address can live in two spaces). Filters: `group_id`, `zone_id`, `reason`;
+paged with `page` / `page_size`; `counts` tallies every flagged record per
+reason. Records in a view carry `view_id` / `view_name`. Records mirrored from
+an integration (Kubernetes, Tailscale, NetBird) or managed by a DNS pool are
+left out, since the next sync would re-create them. A zone-bound API token sees
+only its own zones. A `dead` verdict skips `auto_from_lease` rows and, for
+never-seen rows, subnets under `do_not_probe` (#722), set on the subnet itself
+or inherited from a block above it or from its IP space: discovery never probed
+them. The IPAM evidence fields (`ip_address_id`, `subnet`, `ip_status`, dates)
+are returned only to a caller who can also read `ip_address` and `subnet`; the
+reason is always returned.
+
+The report endpoint deletes nothing. The **Dangling records** page (DNS section)
+lets you tick rows, shows the exact records in a confirm dialog and then calls
+each zone's bulk-delete. To do it by API, send a
+zone's flagged `record_id`s to that zone's `POST .../records/bulk-delete`: it
+soft-deletes to Trash (one batch restore), retracts the records from the
+servers and audits each one. Also the `find_dangling_dns_records` Copilot tool.
+
+## 28. Zone transfer log (issue #4495)
+
+A BIND9 server logs every zone transfer it serves and every request it refuses.
+SpatiumDDI used to collect none of it, so "who transferred this zone?" and "who
+asked and was turned away?" had no answer short of reading `named`'s own log.
+
+**What is collected.** The BIND9 agent routes named's `xfer-out` and `security`
+log categories to the file its query-log shipper already tails
+(`/var/log/named/queries.log`), whether or not query logging is on; both
+categories also keep their default destinations (syslog / stderr). The lines
+travel on the same stream as queries, with the same batching and the same
+outage spool, and the control plane parses them at ingest into one row per
+`started` / `completed` / `refused` / `failed` line: time, server, zone, view,
+client address and port, AXFR or IXFR, the TSIG key the client signed with,
+serial and bytes. A signed transfer carries the key on both its
+`started` and `ended` lines. NOTIFY lines are not kept (they are the primary
+talking to its own secondaries). The agent's own loopback AXFRs (the dynamic
+zone ingest-back, #641) are not stored; a loopback refusal is. A refused request
+for a zone the group does not hold is kept, unattached to any zone: that is what
+a probe looks like. Because `security` also carries every denied query and
+bad TSIG signature, the agent's shipper drops those lines before its buffer and
+outage spool; only transfer lines of that category are shipped. BIND9 only; PowerDNS, Windows DNS and
+Technitium are follow-ups, and the cloud drivers have no transfers.
+
+**Where it shows.** The **Transfers** tab on a zone, `GET
+/api/v1/dns/groups/{gid}/zones/{zid}/transfers` (filters `result`, `client_ip`,
+`hours`; `limit` up to 500 and `offset`), gated like the rest of the zone, and
+the `find_zone_transfers` Copilot tool (on by default). Kept for 30 days, like
+RPZ hits, not the 24 hour query-log window: a transfer is a rare event and "who
+read the zone last week" is the question. There is no setting for it.
+
+**Alerts**, both seeded **disabled** (Alerts, then enable; collection does not
+wait for them). One event per zone and client address:
+
+* `dns_transfer_refused`: at least N requests refused within an hour (default 3).
+* `dns_transfer_unexpected_client`: a transfer completed in the last day to an
+  address that is not one of the group's servers (host or last agent address),
+  loopback, or an address or network in the zone's `allow_transfer` /
+  `also_notify` (the group's where the zone leaves it unset; a named ACL is
+  expanded), and not signed with a key SpatiumDDI generated for the group: its
+  own TSIG key or, with views, a view's transfer key (the control plane's
+  own AXFRs, such as the drift report, identify themselves that way). `any` and
+  `none` are keywords, not peers.
+
+A zone in the Trash is never evaluated. Per-server log lines are only as
+current as the agent, so a server on an older agent contributes nothing.

@@ -45,7 +45,9 @@ logger = structlog.get_logger(__name__)
 BATCH_SIZE = 5000
 
 # Tables whose rows are detached from the server and kept.
-HISTORY_TABLES = ("dns_query_log_entry", "dns_rpz_hit")
+# ``dns_query_log_counter`` is kept too and needs nothing here: it has no
+# foreign key, so it keeps the removed server's id (#6065).
+HISTORY_TABLES = ("dns_query_log_entry", "dns_rpz_hit", "dns_zone_transfer_event")
 
 # Tables whose rows go with the server. Fixed names, never user input.
 OPERATIONAL_TABLES = (
@@ -67,7 +69,7 @@ async def _detach_history(
             text(
                 f"UPDATE {table} SET server_id = NULL, "  # noqa: S608 - fixed table names
                 "server_name = COALESCE(server_name, :name) "
-                # These tables are partitioned (#2185): a ctid is unique only
+                # The log tables are partitioned (#2185): a ctid is unique only
                 # within one partition, so the row is named by its partition
                 # too. Matching on ``id`` instead finds the batch with a hash
                 # join over every row of every partition, once per batch.
@@ -118,8 +120,9 @@ async def remove_server_with_session(
         counts[table] = await _detach_history(db, table, server_id, name, batch_size)
     for table in OPERATIONAL_TABLES:
         counts[table] = await _delete_operational(db, table, server_id, batch_size)
-    # The history tables have no foreign key (#2185), so the detach above is the
-    # whole job; this delete only cascades the operational rows that arrived since.
+    # The log tables have no foreign key (#2185), so the detach above is the whole
+    # job for them; this delete only cascades the operational rows, and detaches the
+    # zone-transfer events, that arrived since.
     await prune_filter_ids(db, "dns_server_ids", [server_id], deleted=name)  # #5219
     await db.execute(delete(DNSServer).where(DNSServer.id == server_id))
     await db.commit()
