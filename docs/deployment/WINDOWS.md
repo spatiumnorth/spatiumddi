@@ -5,11 +5,11 @@ title: Windows Server Setup
 
 # Windows Server Setup (DNS + DHCP)
 
-SpatiumDDI can manage Windows Server DNS and DHCP agentlessly — no software installed on the Windows side. DNS has two tiers (RFC 2136 always-on, WinRM unlocks more); DHCP runs entirely over WinRM — lease and scope mirroring into IPAM, plus per-object scope / reservation / exclusion writes.
+SpatiumDDI can manage Windows Server DNS and DHCP agentlessly — no software installed on the Windows side. DNS has two tiers (RFC 2136 without credentials, WinRM with them); DHCP runs entirely over WinRM — lease and scope mirroring into IPAM, plus per-object scope / reservation / exclusion writes.
 
 This page is the **Windows-side checklist**. The SpatiumDDI-side config is covered in [features/DNS.md §13](../features/DNS.md#13-windows-dns--path-a--b) and [features/DHCP.md §15](../features/DHCP.md#15-windows-dhcp-agentless-winrm).
 
-> **You do not install anything on the Windows server.** Everything runs remotely over WinRM (DNS zone management + DHCP reads) or RFC 2136 / dnspython over UDP/TCP 53 (DNS record writes + AXFR).
+> **You do not install anything on the Windows server.** Everything runs remotely over WinRM (DNS record and zone management, DHCP) or, for DNS without credentials, RFC 2136 / dnspython over UDP/TCP 53 (record writes + AXFR).
 
 ---
 
@@ -23,7 +23,7 @@ Both DNS Path B and DHCP Path A use WinRM, so they share most of the setup:
    - DNS Path B → in `DnsAdmins` on the DC (or a delegated group with the same DNS rights).
    - DHCP → in `DHCP Administrators` if SpatiumDDI should write scopes / reservations / exclusions; `DHCP Users` is enough to mirror leases and scopes read-only.
 4. **Configure the account in SpatiumDDI** when you add the server — username / password / transport (`ntlm` recommended for domain-joined, `credssp` where the server has to reach another one, `basic` if you must).
-5. (DNS only) **Enable dynamic updates** on each zone you want SpatiumDDI to write records to — **Nonsecure and secure** for Path A's unsigned RFC 2136, or **Secure only** if you're using Path B exclusively for zone management and don't need per-record writes.
+5. (DNS Path A only) **Enable dynamic updates** — set each zone you want SpatiumDDI to write records to to **Nonsecure and secure**. Path B writes with PowerShell, so it works with **Secure only** or with dynamic updates off.
 6. (DNS Path A only) **Allow AXFR** from the SpatiumDDI host, or use Path B (WinRM) to sidestep AXFR entirely.
 
 Test from the SpatiumDDI UI with the **Test Connection** button on the server create form before saving.
@@ -100,7 +100,7 @@ This is the baseline — no WinRM needed, just record-level RFC 2136 dynamic upd
 1. Open **DNS Manager** on the DC.
 2. Right-click the zone → **Properties** → **General** tab.
 3. Set **Dynamic updates** to **Nonsecure and secure**.
-   > **Note:** AD-integrated zones default to "Secure only", which rejects unsigned RFC 2136. Either change it, or use Path B (WinRM) for zone management and accept that record writes will fail until you also enable Nonsecure. See "Secure-only zones" below for the GSS-TSIG path.
+   > **Note:** AD-integrated zones default to "Secure only", which rejects unsigned RFC 2136. Either change it, or use Path B (WinRM), which does not use dynamic updates. See "Secure-only zones" below.
 
 4. **Zone transfers** tab → allow transfers to the SpatiumDDI host's IP (this enables AXFR for `pull_zone_records`).
 
@@ -108,7 +108,7 @@ That's it. Create a `windows_dns` server in SpatiumDDI **without credentials** p
 
 ### Path B (WinRM + PowerShell, credentials required)
 
-Path B adds zone create/delete and a WinRM-based zone record pull (which sidesteps AXFR ACLs on AD-integrated zones).
+With credentials, SpatiumDDI writes records with PowerShell, creates and deletes primary zones, and pulls records over WinRM (which sidesteps AXFR ACLs on AD-integrated zones).
 
 **On the DC:**
 
@@ -123,9 +123,9 @@ Path B adds zone create/delete and a WinRM-based zone record pull (which sideste
    ```
    Add-ADGroupMember -Identity DnsAdmins -Members spatium-dns
    ```
-   `DnsAdmins` is enough for `Add-DnsServerPrimaryZone`, `Remove-DnsServerZone`, and `Get-DnsServerResourceRecord`.
+   `DnsAdmins` is enough for `Add-DnsServerPrimaryZone`, `Remove-DnsServerZone`, `Add-` / `Remove-DnsServerResourceRecord` and `Get-DnsServerResourceRecord`.
 
-4. **Don't skip the zone dynamic-update setting.** Path B uses WinRM for zone topology, but record-level writes still go over RFC 2136. If the zone is "Secure only", record writes fail — same as Path A.
+4. **The zone's dynamic-update setting can stay as it is.** Path B writes records with `Add-` / `Remove-DnsServerResourceRecord`, not with RFC 2136, so "Secure only" zones take them.
 
 **On the SpatiumDDI side:**
 
@@ -139,10 +139,10 @@ Click **Test Connection** to run a `(Get-DnsServerSetting -All).BuildNumber` pro
 
 ### Secure-only zones (GSS-TSIG — future)
 
-AD-integrated zones in "Secure only" mode require GSS-TSIG (Kerberos-signed RFC 2136). SpatiumDDI doesn't implement GSS-TSIG yet — it's on the roadmap. Today's options:
+AD-integrated zones in "Secure only" mode accept dynamic updates only when they are signed with GSS-TSIG (Kerberos-signed RFC 2136), which SpatiumDDI does not implement yet. That matters for Path A only. Your options:
 
-- Change the zone to "Nonsecure and secure".
-- Or, manage the zone via Path B (zone CRUD only) and skip per-record writes.
+- Use Path B (WinRM): records are written with PowerShell, whatever the zone's setting.
+- Or change the zone to "Nonsecure and secure" and stay on Path A.
 
 ---
 
@@ -259,7 +259,7 @@ send
 EOF
 ```
 
-A `REFUSED` response points at the dynamic-updates setting; a `NOTAUTH` points at the zone's primary NS value in SpatiumDDI not matching the server.
+A `REFUSED` or `NOTIMP` response points at the dynamic-updates setting (a zone with dynamic updates off answers `NOTIMP`); a `NOTAUTH` points at the zone's primary NS value in SpatiumDDI not matching the server.
 
 ---
 

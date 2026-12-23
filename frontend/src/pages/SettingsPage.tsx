@@ -1217,7 +1217,7 @@ const SECTIONS: SectionDef[] = [
     group: "DNS",
     module: "core.dns",
     description:
-      "Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire (Windows DNS today). AXFR imports out-of-band edits; any DB-only records get pushed back via RFC 2136. Additive only — never deletes.",
+      "Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire (Windows DNS today). AXFR imports out-of-band edits; any DB-only records get pushed back (RFC 2136, or WinRM for a server with credentials). Additive only — never deletes.",
     keywords: [
       "dns",
       "server",
@@ -2269,7 +2269,7 @@ export function SettingsPage() {
               <>
                 <Field
                   label="Enable Server Sync"
-                  description="Periodically reconcile each zone with its primary authoritative server in both directions. AXFR imports records on the wire but not in SpatiumDDI; any DB record not on the wire is pushed back via RFC 2136. Additive only — never deletes on either side. Only fires against drivers that support AXFR pull (Windows DNS today)."
+                  description="Periodically reconcile each zone with its primary authoritative server in both directions. AXFR imports records on the wire but not in SpatiumDDI; any DB record not on the wire is pushed back (RFC 2136, or WinRM for a server with credentials). Additive only — never deletes on either side. Only fires against drivers that support AXFR pull (Windows DNS today)."
                 >
                   <Toggle
                     checked={!!values.dns_pull_from_server_enabled}
@@ -2279,7 +2279,7 @@ export function SettingsPage() {
                 </Field>
                 <Field
                   label="Sync Interval"
-                  description="How often the sync job runs. AXFR + potential RFC 2136 updates are heavier than a simple API poll — 30 minutes is a reasonable default for a lab; lower it if you expect frequent out-of-band edits in Windows DNS Manager."
+                  description="How often the sync job runs. Zone reads and record writes are heavier than a simple API poll — 30 minutes is a reasonable default for a lab; lower it if you expect frequent out-of-band edits in Windows DNS Manager."
                 >
                   <div className="flex items-center gap-2">
                     <input

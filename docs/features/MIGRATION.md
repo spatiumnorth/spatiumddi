@@ -830,7 +830,7 @@ snapshot, so a restore always returns the true pre-migration values.
 > **SpatiumDDI does not lower the TTLs on the Windows side, and that is
 > deliberate** — even though those are the values resolvers are
 > actually caching today, and therefore the ones that matter. Record
-> writes to a Windows DNS server ride RFC 2136, where "change the TTL"
+> writes to a Windows DNS server without credentials ride RFC 2136, where "change the TTL"
 > is expressed as a **delete of the rrset followed by an add**, and
 > SpatiumDDI will not issue an unattended delete against a zone that is
 > still live and authoritative for production. The WinRM Path B
