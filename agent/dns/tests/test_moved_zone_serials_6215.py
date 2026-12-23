@@ -79,11 +79,13 @@ class Named:
             out, rc = "bad zone", 1
         elif tool == "named-compilezone":
             source = Path(cmd[-1])
+            # A signed copy here is its serial alone; a zone file reads back
+            # as it is.
             if source.suffix == ".signed":
                 serial = int(source.read_text())
+                text = f"{ZONE}. 3600 IN SOA ns1.{ZONE}. a.{ZONE}. {serial} 1 1 1 1\n"
             else:
-                serial = _soa_serial(source)
-            text = f"{ZONE}. 3600 IN SOA ns1.{ZONE}. a.{ZONE}. {serial} 1 1 1 1\n"
+                text = source.read_text()
             Path(cmd[cmd.index("-o") + 1]).write_text(text)
         elif tool == "rndc" and "zonestatus" in cmd:
             view = cmd[-1] if cmd[-2] == "in" else ""

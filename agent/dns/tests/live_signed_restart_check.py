@@ -444,7 +444,7 @@ def moves(state: Path) -> None:
             driver.apply_config(bundle(views, signed))
             step(label, signed, view_kept=label == "to two views")
             if label == "to two views":
-                _wait(lambda: (_view_serial(state, "v2") or 0) > before)
+                _wait(lambda floor=before: (_view_serial(state, "v2") or 0) > floor)
                 added = _view_serial(state, "v2") or 0
                 check(
                     "the added view is past it", added > before, f"{before} -> {added}"
