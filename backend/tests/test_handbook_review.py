@@ -457,3 +457,22 @@ async def test_a_short_ipv6_gateway_is_one_line_on_a4(db_session: AsyncSession) 
     document, _ = await build(db_session, user, Options(), generated=_WHEN)
 
     assert "2001:db8:20:10::1" in _pdf_text(pdf.render_pdf(document, "a4"))
+
+
+async def test_empty_install_points_at_sites_only_when_the_page_exists(
+    db_session: AsyncSession,
+) -> None:
+    user, _ = await make_user(db_session, superadmin=True)
+
+    async def text() -> str:
+        invalidate_cache()
+        document, _ = await build(db_session, user, Options(), generated=_WHEN)
+        return render_markdown(document)
+
+    assert "Sites are added under Network, Sites." in await text()
+
+    db_session.add(FeatureModule(id="network.site", enabled=False))
+    await db_session.commit()
+    off = await text()
+    assert "No subnets recorded. Add them under IPAM." in off
+    assert "Network, Sites" not in off

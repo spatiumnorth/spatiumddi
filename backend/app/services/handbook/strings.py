@@ -53,7 +53,9 @@ BY_SPACE: Final = "Subnets are grouped by IP space."
 EMPTY_OVERVIEW: Final = (
     "Nothing is recorded yet. Add IP spaces, subnets, DNS zones and DHCP scopes in the console."
 )
-EMPTY_SITES: Final = "No subnets recorded. Add them under IPAM, and sites under Network, Sites."
+EMPTY_SITES: Final = "No subnets recorded. Add them under IPAM."
+#: Only where the Sites feature is on: its page does not exist otherwise.
+ADD_SITES: Final = "Sites are added under Network, Sites."
 EMPTY_CUSTOMERS: Final = (
     "No customers or providers recorded. Add them under Network, Customers and Providers."
 )

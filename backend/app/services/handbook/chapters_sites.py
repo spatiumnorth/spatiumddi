@@ -360,6 +360,8 @@ def sites_chapter(data: Data, access: Access, detail: str) -> Chapter:
     if not sites and not subnets:
         chapter.state = "empty"
         text = strings.EMPTY_SITES if data.scope == "all" else strings.NOTHING_IN_SCOPE
+        if data.scope == "all" and access.module("network.site"):
+            text += f" {strings.ADD_SITES}"
         chapter.blocks.append(Paragraph(text))
         return chapter
 
