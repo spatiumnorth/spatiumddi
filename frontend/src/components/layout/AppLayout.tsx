@@ -6,6 +6,7 @@ import { Sidebar } from "./Sidebar";
 import { Header } from "./Header";
 import { DemoBanner } from "./DemoBanner";
 import { EnvironmentBanner } from "./EnvironmentBanner";
+import { ForwardingFailureBanner } from "./ForwardingFailureBanner";
 import { MaintenanceBanner } from "./MaintenanceBanner";
 import { MaintenanceModeBanner } from "./MaintenanceModeBanner";
 import { SetupBanner } from "./SetupBanner";
@@ -45,6 +46,7 @@ export function AppLayout() {
         <SetupBanner />
         <MaintenanceBanner />
         <MaintenanceModeBanner />
+        <ForwardingFailureBanner />
         <Header
           onMobileMenu={() => setMobileOpen(true)}
           mobileNavOpen={mobileOpen}

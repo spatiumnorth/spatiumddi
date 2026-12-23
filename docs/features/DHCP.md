@@ -886,7 +886,7 @@ wholesale path:
 | Trash permanent-delete | `api/v1/admin/trash.py::permanent_delete_from_trash` |
 | Nightly purge sweep | `tasks/trash_purge.py::_release_ipam_mirrors` |
 | DHCP server-group delete | `services/ai/operations_risky.py::_apply_delete_group` |
-| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` (keeps the addresses something hangs off, as a scope going to the Trash does; see [MIGRATION.md](MIGRATION.md), #6000) |
+| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` (keeps the addresses the file reserves again for the same MAC, and those something hangs off, as a scope going to the Trash does; see [MIGRATION.md](MIGRATION.md), #6000) |
 
 The row is released to `available` (not `allocated`): a leftover `allocated` row
 is skipped by the agent's lease-mirror refresh, so it would shadow a future

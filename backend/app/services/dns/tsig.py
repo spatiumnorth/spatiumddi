@@ -324,6 +324,18 @@ def is_view_transfer_key(key: TsigKey | None) -> bool:
     return key is not None and key.name.startswith(VIEW_TRANSFER_KEY_PREFIX)
 
 
+async def group_view_descriptors(db: AsyncSession, group_id: Any) -> list[dict[str, Any]]:
+    """Every view the group's agents render, in render order; empty when the
+    group renders none."""
+    views = list(
+        (await db.execute(select(DNSView).where(DNSView.group_id == group_id))).scalars().all()
+    )
+    geo = await build_geo_steering(db, group_id)
+    if not views and not geo.active:
+        return []
+    return build_view_descriptors(sorted(views, key=lambda v: (v.order, v.name)), geo)
+
+
 async def zone_holding_views(db: AsyncSession, zone: DNSZone) -> list[dict[str, Any]]:
     """The view descriptors (in render order) that carry a copy of ``zone``,
     or an empty list when the zone's group renders no views.
@@ -332,13 +344,9 @@ async def zone_holding_views(db: AsyncSession, zone: DNSZone) -> list[dict[str, 
     (:func:`~app.services.dns.pool_geo.views_rendering_zone`), so a view this
     names is one the agents serve the zone in.
     """
-    views = list(
-        (await db.execute(select(DNSView).where(DNSView.group_id == zone.group_id))).scalars().all()
-    )
-    geo = await build_geo_steering(db, zone.group_id)
-    if not views and not geo.active:
+    descs = await group_view_descriptors(db, zone.group_id)
+    if not descs:
         return []
-    descs = build_view_descriptors(sorted(views, key=lambda v: (v.order, v.name)), geo)
     scoped = set(
         (
             await db.execute(
@@ -394,20 +402,55 @@ async def resolve_view_transfer_key(db: AsyncSession, zone: DNSZone) -> tuple[Ts
     return view_transfer_key(legacy, view_name), view_name
 
 
-def _answered_badkey(exc: BaseException) -> bool:
+def answered_badkey(exc: BaseException) -> bool:
     """True when the server answered BADKEY — "I don't know that key".
 
     The one failure trying another key can change. The AXFR helper re-raises
     dnspython's ``PeerBadKey`` as a ``RuntimeError`` carrying it as the cause,
     so walk the chain rather than test the outer type.
     """
+    return _caused_by(exc, "PeerBadKey")
+
+
+def _answered_transfer_error(exc: BaseException) -> bool:
+    """True when the server answered the transfer with an error rcode
+    (REFUSED, NOTAUTH), which dnspython raises as ``TransferError``."""
+    return _caused_by(exc, "TransferError")
+
+
+def _caused_by(exc: BaseException, type_name: str) -> bool:
     seen: BaseException | None = exc
     for _ in range(8):
         if seen is None:
             return False
-        if type(seen).__name__ == "PeerBadKey":
+        if type(seen).__name__ == type_name:
             return True
         seen = seen.__cause__
+    return False
+
+
+async def server_knows_any_key(
+    driver: Any,
+    server: Any,
+    zone_name: str,
+    keys: Sequence[TsigKey],
+    **pull_kwargs: Any,
+) -> bool:
+    """Whether the server answers a transfer signed with any of ``keys`` with
+    something other than BADKEY: the transfer itself, or a refusal of it.
+
+    A failure that is neither (unreachable, a timeout) says nothing about the
+    key, and is raised.
+    """
+    for key in keys:
+        try:
+            await driver.pull_zone_records(server, zone_name, tsig=key, **pull_kwargs)
+        except Exception as exc:  # noqa: BLE001 — classified below, else re-raised
+            if answered_badkey(exc):
+                continue
+            if not _answered_transfer_error(exc):
+                raise
+        return True
     return False
 
 
@@ -497,6 +540,11 @@ async def pull_zone_records_signed(
     ``pull_kwargs`` go to every ``pull_zone_records`` call unchanged (the
     drift report's ``include_apex_ns``, #1857).
 
+    Under views the next key's answer is another view's copy, so a caller
+    that compares it goes through
+    :func:`~app.services.dns.view_expectation.read_first_view`, which refuses
+    it when the server does know the view keys (#6024).
+
     Moves to the next key only when the server answered BADKEY. That is how an
     agent that predates the per-view keys (#920) answers one — it never
     rendered the key — so falling back to the group key keeps such a server
@@ -516,10 +564,10 @@ async def pull_zone_records_signed(
             return await driver.pull_zone_records(server, zone_name, tsig=key, **pull_kwargs), key
         except Exception as exc:  # noqa: BLE001 — classified below, re-raised
             first = first or exc
-            if i == len(keys) - 1 or not _answered_badkey(exc):
+            if i == len(keys) - 1 or not answered_badkey(exc):
                 break
     assert first is not None  # keys is never empty at a call site
-    if view_name is not None and is_view_transfer_key(keys[0]) and _answered_badkey(first):
+    if view_name is not None and is_view_transfer_key(keys[0]) and answered_badkey(first):
         raise RuntimeError(
             f"{first} This zone is served from the DNS view {view_name!r}, and the "
             "server answers this way when a transfer matches none of its views: "
@@ -531,7 +579,9 @@ async def pull_zone_records_signed(
 
 __all__ = [
     "VIEW_TRANSFER_KEY_PREFIX",
+    "answered_badkey",
     "group_key_names",
+    "group_view_descriptors",
     "group_tsig_secret",
     "is_view_transfer_key",
     "legacy_group_key",
@@ -543,6 +593,7 @@ __all__ = [
     "resolve_group_transfer_key",
     "resolve_view_transfer_key",
     "rotate_group_tsig_key",
+    "server_knows_any_key",
     "set_group_tsig_secret",
     "transfer_needs_tsig",
     "transfer_view_name",

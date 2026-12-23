@@ -257,25 +257,63 @@ scope on the matched subnet**: **skip** (default) or **overwrite**
 recreate). Client classes are group-scoped and created once, skipping
 any that already exist by name.
 
-**Overwrite** of a live scope treats the IPAM addresses of the old
-scope's reservations the way Delete Scope does (#6000). The preview
-lists, per scope, what will happen to each, and the commit decides again
-on the state it finds:
+### Reservations and IPAM addresses
 
-- An address nothing hangs off is **deleted**, with the DNS records
-  published for it. The imported reservations get no IPAM address row of
-  their own.
-- An address with a DNS alias, OT device, BACnet/IP device, multicast
-  membership, DICOM AE or E911 location binding is **kept**. If the file
-  reserves the same address, the new reservation takes it over, and its
-  hostname and MAC come from the file (the DNS records follow the
-  hostname; an alias keeps the target it was written with, so a file that
-  renames the host, or gives it no name, leaves a CNAME alias pointing at a
-  name that no longer resolves). If another
-  scope reserves it, that reservation takes it. Otherwise it stays as an
-  `allocated` address with no reservation.
+Each imported reservation gets the IPAM address the static reservation form
+would give it: status `static_dhcp`, the reservation's host name and MAC, a
+link to the reservation, an audit entry, and, for a named reservation in a
+subnet with a DNS zone, its A (or AAAA) and PTR records. These records are in
+SpatiumDDI's zones; a server you are migrating from is not touched. The
+preview says per scope how many addresses will be recorded and how many get
+DNS records, and the result says how many were.
+
+The import does not take over an address IPAM already records as something
+else: another host name or MAC, status `reserved` / `deprecated` / `orphan`,
+an address an integration manages, or the subnet's network or broadcast
+address. That address is left exactly as it is and named in the warnings. The
+reservation is still imported, and editing it later makes IPAM follow it. An
+address that agrees (same MAC or none, same host name or none) is marked as
+the reservation's and keeps its description, tags and custom fields.
+
+A live reservation holds its address with or without an IPAM row: Allocate IP,
+next-available, bulk allocate and the request portal will not give it out. A
+row for it can still be made by hand with the reservation's MAC. The subnet
+page may still draw such an address as free, and the utilisation count does
+not include it.
+
+**Imports made before this** stored the reservations without IPAM rows. No
+migration adds them. Editing a reservation and saving a change (its
+description is enough) creates its row and DNS records.
+
+**Large files** take time: each reservation costs some tens of queries, so
+thousands of them run for minutes (5,000 took about six on a busy
+development box). The bundled web server waits ten minutes for the commit; a
+proxy of your own in front of it may give up sooner, but the commit still
+runs to its end.
+
+**Overwrite** of a live scope decides for each IPAM address of the old
+scope's reservations (#6000, #6078). The preview lists, per scope, what will
+happen to each, and the commit decides again on the state it finds:
+
+- An address the file reserves again for the **same MAC** is **kept**: the row
+  itself stays, with its aliases, custom fields and links, and takes the
+  file's host name.
+- So is an address with a DNS alias, OT device, BACnet/IP device, multicast
+  membership, DICOM AE or E911 location binding. If the file reserves it for
+  another MAC, the new reservation takes it over, and its host name and MAC
+  come from the file. If only another scope reserves it, that reservation
+  takes it. Otherwise it stays as an `allocated` address with no reservation.
+- A kept address that takes a new host name from the file takes its DNS
+  records and CNAME aliases with it (#6028). A file that gives it no name
+  sends its CNAME aliases to the Trash. A file that names it after one of its
+  own aliases leaves its DNS as it was, and the result says so.
 - The exception: an address only an **E911 binding** names, which nothing
   reserves any more, is **freed** and the binding deactivated (#3964).
+- Any other address is **deleted**, with the DNS records published for it,
+  and its custom fields and links. That includes an address you recorded by
+  hand that an earlier import took over, so check those before overwriting
+  with a trimmed file. If the file reserves it for another MAC, a new address
+  row is made for that reservation.
 
 A scope in the Trash cannot be overwritten (#5815).
 
@@ -528,7 +566,8 @@ live IPAM, DNS or DHCP, and never writes to the source (only `GET` is sent).
 Deleting a target deletes its mirror and nothing else.
 
 **Safe by default.** The password is Fernet-encrypted at rest and never
-returned; changing the URL or username requires re-entering it. TLS is verified
+returned; changing the URL or username, turning TLS verification off, or
+changing the CA bundle requires re-entering it. TLS is verified
 (optionally against a pasted CA bundle); turning verification off is an explicit
 per-source setting. Pulls are paged (`page_size` 50–1000), one request at a
 time with a short pause between pages, a 30 s request timeout, a per-kind object
