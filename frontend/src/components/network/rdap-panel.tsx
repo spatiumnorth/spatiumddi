@@ -318,7 +318,9 @@ export function RdapPanel({ payload, kind, emptyMessage }: RdapPanelProps) {
         ) : (
           <ChevronRight className="h-3 w-3" />
         )}
-        {showRaw ? "Hide raw RDAP JSON" : "Show raw RDAP JSON"}
+        {/* #6190 — a WHOIS row holds parsed facts, not an RDAP answer. */}
+        {showRaw ? "Hide" : "Show"}{" "}
+        {payload.source === "whois" ? "parsed WHOIS data" : "raw RDAP JSON"}
       </button>
       {showRaw && (
         <pre className="overflow-auto max-h-96 rounded-md border bg-muted/30 p-3 text-[11px] font-mono whitespace-pre-wrap">

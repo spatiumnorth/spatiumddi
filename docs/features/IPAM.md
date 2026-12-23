@@ -2582,10 +2582,42 @@ distinct from DNSZone (records SpatiumDDI serves vs. registry-side metadata).
 
 - Data model: `domain` table tracking registrar / registrant / expiry / DNSSEC status / nameservers
 - **RDAP refresh** — TLD → RDAP-base lookup driven by the IANA bootstrap registry (`data.iana.org/rdap/dns.json`), cached 6 h; routes `.com` → `rdap.verisign.com/com/v1/`, etc.
+- **WHOIS fallback** (#6190) — for a TLD the bootstrap lists no RDAP server for, port-43 WHOIS: see below
 - **Nameserver drift** — operator-pinned expected list vs. registry-advertised list, with a side-by-side diff panel
 - **Alert rules** — `domain_expiring` (severity escalation around `threshold_days`), `domain_nameserver_drift`, `domain_registrar_changed`, `domain_dnssec_status_changed`
 - Per-row expiry countdown badges (green > 90 d / amber 30–90 d / red < 30 d / dark-red expired)
 - **Explicit `dns_zone.domain_id` linkage** with sub-zone suffix-match fallback — `test.example.com` shows up under `example.com`'s linked-zones tab; `example.com.au` correctly does NOT
+
+#### Registries without RDAP (#6190)
+
+230-odd delegated TLDs run no RDAP service. For those the refresh asks `whois.iana.org` (about the TLD alone) for the registry's WHOIS server, and then that server, over TCP 43. It needs outbound TCP 43 from the api and worker containers. It follows the `network.domains` switch, like the RDAP refresh.
+
+WHOIS answers are free text, so SpatiumDDI reads them per registry:
+
+| TLD | Registrar | Registrant org | Registered | Expires | DNSSEC |
+|---|---|---|---|---|---|
+| `.edu` | not published | yes | yes | yes | not published |
+| `.io`, `.me` | yes | yes, unless redacted | yes | yes | yes |
+| `.co` | yes | not published | yes | yes | yes |
+| `.us` | yes | yes | yes | yes | yes |
+| `.de` | not published | not published | not published | not published | yes |
+
+Name servers and the last change date are read for all of them. A field a registry never publishes shows *Not published by the registry*; no expiry alert can be expected for `.de`. Any other TLD without RDAP reads `n/a` ("answers WHOIS in a format SpatiumDDI does not read"), and its domain names are not sent.
+
+The page and the API say where the facts came from (`data_source`: `rdap` or `whois`) and when (`data_fetched_at`). A lookup that fails sets `whois_state` to `unreachable` with a `lookup_error`, and keeps the previous registrar, expiry and name servers:
+
+| `lookup_error` | Meaning |
+|---|---|
+| `connect_timeout`, `connect_refused`, `connect_failed` | TCP 43 could not be opened, usually an outbound firewall |
+| `timeout`, `empty`, `too_large` | the server was too slow (10 s), closed without answering, or sent more than 64 KiB |
+| `unreadable` | the answer was not a whole record in the expected layout |
+| `not_found` | the registry has no registration for the name |
+| `rate_limited` | refused for rate reasons; that server is left alone for 1 h, doubling up to 24 h |
+| `blocked_address` | the server name did not resolve to a public address |
+| `invalid_name` | the stored name is not a valid domain name and was not sent |
+| `deferred` | other lookups were waiting for that server; the next sweep runs it |
+
+Registries forbid bulk querying. A row answered over WHOIS is asked at most daily whatever the refresh interval, queries to one server are 3 s apart, and one hourly sweep asks at most 20 names per TLD, so a large estate is spread over the day. Contact names, phone numbers and addresses are never stored, and neither is the answer text.
 
 ### Customer / Site / Provider
 

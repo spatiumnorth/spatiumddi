@@ -36,7 +36,12 @@ from app.models.domain import Domain
 from app.models.settings import PlatformSettings
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
-from app.services.domain_refresh import build_refresh_audit_payload, refresh_one_domain
+from app.services.domain_refresh import (
+    build_refresh_audit_payload,
+    refresh_one_domain,
+    unpublished_fields,
+    whois_na_reason,
+)
 from app.services.rdap import compute_nameserver_drift, derive_whois_state
 from app.services.tags import apply_tag_filter
 
@@ -172,6 +177,17 @@ class DomainRead(BaseModel):
     # "n/a" rather than cycling through "unreachable" forever. None rather
     # than "public" for the same reason as ZoneResponse.name_scope.
     name_scope: str | None = None
+    # Why ``whois_state`` is "n/a": reserved | reverse | undelegated |
+    # no_rdap_service | whois_unsupported_format (#6190).
+    whois_na_reason: str | None = None
+    # #6190 — "rdap" | "whois", and when that answer was fetched.
+    data_source: str | None = None
+    data_fetched_at: datetime | None = None
+    # Why the last WHOIS attempt produced nothing, and the server concerned.
+    lookup_error: str | None = None
+    lookup_server: str | None = None
+    # Fields this registry's answers never carry, e.g. "expires_at" for .de.
+    unpublished_fields: list[str] = Field(default_factory=list)
     created_at: datetime
     modified_at: datetime
 
@@ -222,8 +238,15 @@ def _audit(
 
 
 def _to_read(d: Domain, tlds: frozenset[str] | None = None) -> DomainRead:
+    scope = classify_zone_name(d.name, tlds=tlds).scope
     return DomainRead(
-        name_scope=classify_zone_name(d.name, tlds=tlds).scope,
+        name_scope=scope,
+        whois_na_reason=whois_na_reason(d.whois_state, scope, d.lookup_error),
+        data_source=d.data_source,
+        data_fetched_at=d.data_fetched_at,
+        lookup_error=d.lookup_error,
+        lookup_server=d.lookup_server,
+        unpublished_fields=unpublished_fields(d.data_source, d.whois_data),
         id=d.id,
         name=d.name,
         registrar=d.registrar,
@@ -403,6 +426,12 @@ async def update_domain(
         if existing.scalar_one_or_none() is not None:
             raise HTTPException(status_code=409, detail="A domain with that name already exists")
 
+    # #6190 — the last attempt's outcome was about the old name.
+    if "name" in changes and changes["name"] != d.name:
+        d.lookup_error = None
+        d.lookup_server = None
+        d.next_check_at = None
+
     for k, v in changes.items():
         setattr(d, k, v)
 
@@ -462,10 +491,10 @@ async def refresh_whois(
     db: DB,
     current_user: CurrentUser,
 ) -> DomainRead:
-    """Synchronously hit RDAP for this domain, write the response back,
-    and return the updated row.
+    """Synchronously hit RDAP (or, for a TLD without it, port-43 WHOIS) for
+    this domain, write the response back, and return the updated row.
 
-    Treats ``lookup_domain`` returning ``None`` as the "unreachable"
+    A lookup that produces nothing is the "unreachable"
     bucket — we still update ``whois_last_checked_at`` so operators
     see when we last tried (and the deferred scheduled task can
     use that for rate-limit pacing).

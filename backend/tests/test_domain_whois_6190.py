@@ -1,0 +1,703 @@
+"""Port-43 WHOIS for domains whose TLD runs no RDAP service (#6190).
+
+The parsers run on answers captured from the registries (contact values
+replaced). The network side runs against a fake WHOIS server on a local port:
+only the name resolution, the port and the address rule are swapped, so the
+socket handling, limits and failure classification are the real ones.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import pathlib
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.security import create_access_token, hash_password
+from app.models.auth import User
+from app.models.domain import Domain
+from app.models.feature_module import FeatureModule
+from app.services import feature_modules, rdap, whois
+from app.services.domain_refresh import refresh_one_domain
+
+_DATA = pathlib.Path(__file__).parent / "data" / "whois"
+
+
+def _sample(name: str) -> str:
+    return (_DATA / f"{name}.txt").read_bytes().decode()
+
+
+_QUERIES = {
+    "mit.edu": "edu",
+    "nic.io": "io",
+    "google.co": "co",
+    "about.us": "us",
+    "nic.me": "me",
+    "-T dn denic.de": "de",
+}
+
+
+def _iana(tld: str, server: str | None) -> str:
+    line = f"whois:        {server}\n" if server else ""
+    return f"% IANA WHOIS server\n\ndomain:       {tld.upper()}\n\n{line}status:       ACTIVE\n"
+
+
+class FakeWhois:
+    """One server playing IANA (a query without a dot) and every registry."""
+
+    def __init__(self) -> None:
+        self.queries: list[bytes] = []
+        # query line -> bytes to send, or a mode: "slow" | "huge" | "half" | "silent"
+        self.answers: dict[str, str | bytes] = {}
+        self.mode: str | None = None
+        self.no_server: set[str] = set()
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await reader.readline()
+            self.queries.append(raw)
+            query = raw.decode().rstrip("\r\n")
+            if "." not in query:
+                server = None if query in self.no_server else f"whois.nic.{query}"
+                writer.write(_iana(query, server).encode())
+            elif self.mode == "slow":
+                await asyncio.sleep(5)
+            elif self.mode == "huge":
+                writer.write(b"x" * (whois.MAX_ANSWER_BYTES + 4096))
+            elif self.mode == "half":
+                answer = _sample(_QUERIES[query]).encode()
+                writer.write(answer[: answer.index(b"Name Server") + 5])
+            elif self.mode == "silent":
+                pass
+            elif query in self.answers:
+                body = self.answers[query]
+                writer.write(body if isinstance(body, bytes) else body.encode())
+            elif query in _QUERIES:
+                writer.write(_sample(_QUERIES[query]).encode())
+            await writer.drain()
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+
+    @property
+    def domain_queries(self) -> list[bytes]:
+        return [q for q in self.queries if b"." in q]
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _no_redis(*_a: Any, **_kw: Any) -> Any:
+        raise ConnectionError("tests keep pacing in process")
+
+    async def _bootstrap() -> dict[str, str]:
+        return {"com": "https://rdap.example/"}
+
+    monkeypatch.setattr(whois, "_redis", _no_redis)
+    monkeypatch.setattr(whois, "MIN_GAP_SECONDS", 0.0)
+    monkeypatch.setattr(rdap, "_get_bootstrap", _bootstrap)
+    whois.reset_caches()
+
+
+@pytest.fixture
+async def server(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FakeWhois]:
+    fake = FakeWhois()
+    listener = await asyncio.start_server(fake.handle, "127.0.0.1", 0)
+
+    async def _resolve(_host: str) -> list[str]:
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(whois, "PORT", listener.sockets[0].getsockname()[1])
+    monkeypatch.setattr(whois, "_resolve", _resolve)
+    monkeypatch.setattr(whois, "_address_allowed", lambda _a: True)
+    monkeypatch.setattr(whois, "EXCHANGE_TIMEOUT_SECONDS", 0.5)
+    yield fake
+    listener.close()
+
+
+async def _admin(db: AsyncSession) -> dict[str, str]:
+    user = User(
+        username=f"u-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.com",
+        display_name="Admin",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    db.add(user)
+    db.add(FeatureModule(id="network.domains", enabled=True))
+    await db.flush()
+    feature_modules.invalidate_cache()
+    return {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+
+async def _add(db: AsyncSession, name: str, **kw: Any) -> Domain:
+    d = Domain(name=name, **kw)
+    db.add(d)
+    await db.commit()
+    return d
+
+
+async def _refresh(client: AsyncClient, h: dict[str, str], d: Domain) -> dict[str, Any]:
+    r = await client.post(f"/api/v1/domains/{d.id}/refresh-whois", headers=h)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _date(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+# ── parsers ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "tld,domain,registrar,org,registered,expires,updated,ns,signed",
+    [
+        (
+            "edu",
+            "mit.edu",
+            None,
+            "Massachusetts Institute of Technology",
+            "1985-05-23",
+            "2027-07-31",
+            "2026-06-25",
+            8,
+            None,
+        ),
+        (
+            "io",
+            "nic.io",
+            "Registry Operator acts as Registrar (9999)",
+            "Internet Computer Bureau Ltd",
+            "2003-09-15",
+            "2027-05-01",
+            "2026-08-11",
+            4,
+            False,
+        ),
+        (
+            "co",
+            "google.co",
+            "MarkMonitor, Inc.",
+            None,
+            "2010-02-25",
+            "2027-02-24",
+            "2026-01-28",
+            4,
+            False,
+        ),
+        (
+            "us",
+            "about.us",
+            ".us Registry Services LLC",
+            "Registry Services, LLC",
+            "2002-04-18",
+            "2027-04-17",
+            "2026-06-02",
+            2,
+            False,
+        ),
+        (
+            "me",
+            "nic.me",
+            "Registry Operator acts as Registrar (9999)",
+            "REGISTRY RESERVED NAME",
+            "2008-04-29",
+            "2027-04-29",
+            "2026-08-12",
+            5,
+            True,
+        ),
+        ("de", "denic.de", None, None, None, None, "2024-12-19", 4, True),
+    ],
+)
+def test_stored_answer_parses(
+    tld: str,
+    domain: str,
+    registrar: str | None,
+    org: str | None,
+    registered: str | None,
+    expires: str | None,
+    updated: str,
+    ns: int,
+    signed: bool | None,
+) -> None:
+    got = whois.parse_answer(tld, domain, _sample(tld))
+
+    def day(value: datetime | None) -> str | None:
+        return value.date().isoformat() if value else None
+
+    assert got["registrar"] == registrar
+    assert got["registrant_org"] == org
+    assert day(got["registered_at"]) == registered
+    assert day(got["expires_at"]) == expires
+    assert day(got["last_renewed_at"]) == updated
+    assert len(got["nameservers"]) == ns
+    assert got["nameservers"] == sorted(n.lower() for n in got["nameservers"])
+    assert got["dnssec_signed"] is signed
+
+
+def test_no_contact_detail_survives_parsing() -> None:
+    for tld, domain in (("edu", "mit.edu"), ("us", "about.us")):
+        kept = str(whois.parse_answer(tld, domain, _sample(tld)))
+        for secret in ("Example Street", "Exampletown", "@", "+1.", "Example Person"):
+            assert secret not in kept, (tld, secret)
+
+
+@pytest.mark.parametrize("tld", sorted(whois.REGISTRIES))
+def test_not_found(tld: str) -> None:
+    with pytest.raises(whois.WhoisError) as err:
+        whois.parse_answer(tld, f"no-such-name-example.{tld}", _sample(f"nf-{tld}"))
+    assert err.value.code == "not_found"
+
+
+@pytest.mark.parametrize(
+    "tld,domain,old,new",
+    [
+        ("io", "nic.io", "Registry Expiry Date: 2027-05-01T00:00:02Z", "Expires: soon"),
+        ("io", "nic.io", "2027-05-01T00:00:02Z", "05/01/2027"),
+        ("co", "google.co", "2027-02-24T23:59:59.0Z", "2027-02-24"),
+        ("us", "about.us", "Registrar: .us Registry Services LLC", "Registrar:"),
+        ("me", "nic.me", ">>> Last update of WHOIS database", "cut"),
+        ("edu", "mit.edu", "31-Jul-2027", "07-08-2027"),
+        ("edu", "mit.edu", "Domain expires:", "Expiry:"),
+        ("de", "denic.de", "Changed:", "Modified:"),
+        ("io", "other.io", "", ""),
+    ],
+)
+def test_partial_or_ambiguous_answer_is_unreadable(
+    tld: str, domain: str, old: str, new: str
+) -> None:
+    text = _sample(tld)
+    assert old in text
+    with pytest.raises(whois.WhoisError) as err:
+        whois.parse_answer(tld, domain, text.replace(old, new) if old else text)
+    assert err.value.code == "unreadable"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "WHOIS LIMIT EXCEEDED - SEE WWW.PIR.ORG/WHOIS FOR DETAILS\n",
+        "% Error: 55000000002 Connection refused; access control limit exceeded.\n",
+        "Too many requests, please try again later.\n",
+    ],
+)
+def test_rate_refusal_is_recognised(text: str) -> None:
+    with pytest.raises(whois.WhoisError) as err:
+        whois.parse_answer("io", "nic.io", text)
+    assert err.value.code == "rate_limited"
+
+
+# ── what may be sent, and where ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["a b.io", "nic.io\r\nother.io", "nic.io\n", "-T dn x.de", "x\x00.io", "a..io", "_x.io", "io"],
+)
+def test_query_name_refuses(name: str) -> None:
+    with pytest.raises(whois.WhoisError) as err:
+        whois.query_name(name)
+    assert err.value.code == "invalid_name"
+
+
+def test_query_name_uses_a_labels() -> None:
+    assert whois.query_name("Bücher.DE.") == "xn--bcher-kva.de"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "10.1.2.3",
+        "192.168.1.1",
+        "172.16.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "::1",
+        "fe80::1",
+        "fd00::1",
+        "::ffff:10.0.0.1",
+    ],
+)
+def test_non_global_address_is_refused(address: str) -> None:
+    assert whois._address_allowed(address) is False
+
+
+def test_global_addresses_are_allowed() -> None:
+    assert whois._address_allowed("93.184.215.14")
+    assert whois._address_allowed("2606:4700:4700::1111")
+
+
+@pytest.mark.parametrize("resolved", [["10.0.0.5"], ["93.184.215.14", "127.0.0.1"]])
+async def test_private_answer_is_never_dialled(
+    monkeypatch: pytest.MonkeyPatch, resolved: list[str]
+) -> None:
+    async def _resolve(_host: str) -> list[str]:
+        return resolved
+
+    async def _dial(*_a: Any) -> Any:
+        raise AssertionError("dialled a refused address")
+
+    monkeypatch.setattr(whois, "_resolve", _resolve)
+    monkeypatch.setattr(asyncio, "open_connection", _dial)
+    with pytest.raises(whois.WhoisError) as err:
+        await whois.lookup_domain("nic.io", "whois.nic.io")
+    assert err.value.code == "blocked_address"
+
+
+@pytest.mark.parametrize("name", ["10.0.0.1", "localhost", "whois.nic.io/x", "a b.example"])
+async def test_server_must_be_a_host_name(name: str) -> None:
+    with pytest.raises(whois.WhoisError) as err:
+        await whois.lookup_domain("nic.io", name)
+    assert err.value.code == "blocked_address"
+
+
+# ── a misbehaving server ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "mode,code",
+    [("slow", "timeout"), ("huge", "too_large"), ("half", "unreadable"), ("silent", "empty")],
+)
+async def test_bad_server(server: FakeWhois, mode: str, code: str) -> None:
+    server.mode = mode
+    with pytest.raises(whois.WhoisError) as err:
+        await whois.lookup_domain("nic.io", "whois.nic.io")
+    assert err.value.code == code
+
+
+async def test_garbage_answer(server: FakeWhois) -> None:
+    server.answers["nic.io"] = b"\xff\xfe\x00<html>not whois</html>"
+    with pytest.raises(whois.WhoisError) as err:
+        await whois.lookup_domain("nic.io", "whois.nic.io")
+    assert err.value.code == "unreadable"
+
+
+async def test_refused_port_is_a_connect_failure(
+    server: FakeWhois, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listener = await asyncio.start_server(server.handle, "127.0.0.1", 0)
+    closed = listener.sockets[0].getsockname()[1]
+    listener.close()
+    await listener.wait_closed()
+    monkeypatch.setattr(whois, "PORT", closed)
+    with pytest.raises(whois.WhoisError) as err:
+        await whois.server_for("io")
+    assert (err.value.code, err.value.server) == ("connect_refused", whois.IANA_SERVER)
+
+
+async def test_rate_refusal_backs_off_that_server_only(server: FakeWhois) -> None:
+    server.answers["nic.io"] = "WHOIS LIMIT EXCEEDED\n"
+    for _ in range(2):
+        with pytest.raises(whois.WhoisError) as err:
+            await whois.lookup_domain("nic.io", "whois.nic.io")
+        assert err.value.code == "rate_limited"
+    assert len(server.domain_queries) == 1
+    assert 3500 < await whois.backoff_seconds("whois.nic.io") <= 3600
+    assert (await whois.lookup_domain("nic.me", "whois.nic.me"))["expires_at"]
+
+
+async def test_queries_to_one_server_are_spaced(
+    server: FakeWhois, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(whois, "MIN_GAP_SECONDS", 30.0)
+    monkeypatch.setattr(whois, "MAX_TURN_WAIT_SECONDS", 0.1)
+    await whois.lookup_domain("nic.io", "whois.nic.io")
+    with pytest.raises(whois.WhoisError) as err:
+        await whois.lookup_domain("nic.io", "whois.nic.io")
+    assert err.value.code == "deferred"
+    assert len(server.domain_queries) == 1
+
+
+# ── the domain row ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("name", ["mit.edu", "nic.io", "google.co", "about.us", "nic.me"])
+async def test_refresh_fills_the_row(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois, name: str
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, name)
+
+    body = await _refresh(client, h, d)
+
+    expected = whois.parse_answer(name.rsplit(".", 1)[1], name, _sample(name.rsplit(".", 1)[1]))
+    assert body["whois_state"] == "ok"
+    assert body["data_source"] == "whois"
+    assert body["data_fetched_at"] == body["whois_last_checked_at"]
+    assert body["lookup_error"] is None
+    assert body["registrar"] == expected["registrar"]
+    assert _date(body["expires_at"]) == expected["expires_at"]
+    assert body["actual_nameservers"] == expected["nameservers"]
+    assert server.domain_queries == [f"{name}\r\n".encode()]
+    next_check = _date(body["next_check_at"]) - _date(body["whois_last_checked_at"])
+    assert next_check >= timedelta(hours=24)
+
+
+async def test_de_says_what_is_not_published(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "denic.de")
+
+    body = await _refresh(client, h, d)
+
+    assert body["whois_state"] == "ok"
+    assert body["expires_at"] is None
+    assert "expires_at" in body["unpublished_fields"]
+    assert "registrar" in body["unpublished_fields"]
+    assert body["dnssec_signed"] is True
+    assert server.domain_queries == [b"-T dn denic.de\r\n"]
+
+
+@pytest.mark.parametrize(
+    "mode,code",
+    [
+        ("slow", "timeout"),
+        ("huge", "too_large"),
+        ("half", "unreadable"),
+        ("silent", "empty"),
+    ],
+)
+async def test_failure_keeps_what_was_known(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois, mode: str, code: str
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+    first = await _refresh(client, h, d)
+
+    server.mode = mode
+    body = await _refresh(client, h, d)
+
+    assert body["whois_state"] == "unreachable"
+    assert body["lookup_error"] == code
+    assert body["lookup_server"] == "whois.nic.io"
+    for key in ("registrar", "expires_at", "actual_nameservers", "data_source", "data_fetched_at"):
+        assert body[key] == first[key], key
+
+
+async def test_blocked_port_reads_as_such(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    server: FakeWhois,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _hang(*_a: Any) -> Any:
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(asyncio, "open_connection", _hang)
+    monkeypatch.setattr(whois, "CONNECT_TIMEOUT_SECONDS", 0.2)
+    h = await _admin(db_session)
+    d = await _add(
+        db_session, "nic.io", registrar="Kept", expires_at=datetime(2030, 1, 1, tzinfo=UTC)
+    )
+
+    body = await _refresh(client, h, d)
+
+    assert body["lookup_error"] == "connect_timeout"
+    assert body["lookup_server"] == "whois.iana.org"
+    assert body["registrar"] == "Kept"
+    assert body["expires_at"].startswith("2030-01-01")
+
+
+async def test_registry_without_a_parser_is_not_queried(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "example.eu")
+
+    body = await _refresh(client, h, d)
+
+    assert body["whois_state"] == "n/a"
+    assert body["whois_na_reason"] == "whois_unsupported_format"
+    assert body["registrar"] is None and body["expires_at"] is None
+    assert server.domain_queries == []
+
+
+async def test_registry_with_no_whois_server(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    server.no_server.add("gr")
+    h = await _admin(db_session)
+    d = await _add(db_session, "example.gr")
+
+    body = await _refresh(client, h, d)
+
+    assert (body["whois_state"], body["whois_na_reason"]) == ("n/a", "no_rdap_service")
+
+
+async def test_a_name_with_a_space_is_never_sent(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic me.me")
+
+    body = await _refresh(client, h, d)
+
+    assert body["lookup_error"] == "invalid_name"
+    assert server.domain_queries == []
+
+
+async def test_reserved_and_undelegated_names_reach_no_server(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    h = await _admin(db_session)
+    for name in ("printer.lan", "example.com.invalid"):
+        body = await _refresh(client, h, await _add(db_session, name))
+        assert body["whois_state"] == "n/a"
+    assert server.queries == []
+
+
+async def test_rdap_answer_is_marked_rdap(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    server: FakeWhois,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _lookup(_name: str) -> dict[str, Any]:
+        return {"registrar": "R", "nameservers": [], "dnssec_signed": False, "raw": {}}
+
+    monkeypatch.setattr("app.services.domain_refresh.lookup_domain", _lookup)
+    h = await _admin(db_session)
+    d = await _add(db_session, "iana-rdap.com", lookup_error="timeout", lookup_server="x.example")
+
+    body = await _refresh(client, h, d)
+
+    assert body["data_source"] == "rdap"
+    assert body["lookup_error"] is None and body["lookup_server"] is None
+    assert body["unpublished_fields"] == []
+    assert server.queries == []
+
+
+async def test_rename_forgets_the_old_attempt(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "example.eu")
+    await _refresh(client, h, d)
+
+    r = await client.put(f"/api/v1/domains/{d.id}", json={"name": "nic.io"}, headers=h)
+
+    assert r.status_code == 200, r.text
+    assert r.json()["lookup_error"] is None
+    assert r.json()["next_check_at"] is None
+
+
+async def test_expiry_alert_fires_on_a_whois_date(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    from app.models.alerts import AlertRule
+    from app.services.alerts import _matching_domain_expiring_subjects
+
+    soon = (datetime.now(UTC) + timedelta(days=10)).strftime("%Y-%m-%dT00:00:00Z")
+    server.answers["nic.io"] = _sample("io").replace("2027-05-01T00:00:02Z", soon)
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+
+    body = await _refresh(client, h, d)
+    assert body["whois_state"] == "expiring"
+    rule = AlertRule(name="x", rule_type="domain_expiring", severity="warning", threshold_days=30)
+    matches = await _matching_domain_expiring_subjects(db_session, rule, datetime.now(UTC))
+    assert [m[1] for m in matches] == ["nic.io"]
+
+
+async def test_sweep_spreads_a_registry_over_ticks(
+    db_session: AsyncSession, server: FakeWhois, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.tasks.domain_whois_refresh as task_mod
+
+    @asynccontextmanager
+    async def _session() -> Any:
+        yield db_session
+
+    monkeypatch.setattr(task_mod, "task_session", _session)
+    monkeypatch.setattr(task_mod, "_WHOIS_PER_TLD_PER_SWEEP", 2)
+    await _admin(db_session)
+    for i in range(5):
+        await _add(db_session, f"d{i}.io")
+
+    summary = await task_mod._refresh_due_async()
+    assert (summary["refreshed"], summary["deferred"]) == (2, 3)
+    assert len(server.domain_queries) == 2
+    summary = await task_mod._refresh_due_async()
+    assert (summary["refreshed"], summary["deferred"]) == (2, 1)
+
+
+async def test_sweep_with_the_module_off_sends_nothing(
+    db_session: AsyncSession, server: FakeWhois, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.tasks.domain_whois_refresh as task_mod
+
+    @asynccontextmanager
+    async def _session() -> Any:
+        yield db_session
+
+    monkeypatch.setattr(task_mod, "task_session", _session)
+    db_session.add(FeatureModule(id="network.domains", enabled=False))
+    await _add(db_session, "nic.io")
+    feature_modules.invalidate_cache()
+
+    assert (await task_mod._refresh_due_async())["status"] == "skipped"
+    assert server.queries == []
+
+
+async def test_deferred_row_stays_due(
+    db_session: AsyncSession, server: FakeWhois, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(whois, "MIN_GAP_SECONDS", 30.0)
+    monkeypatch.setattr(whois, "MAX_TURN_WAIT_SECONDS", 0.05)
+    await whois.lookup_domain("nic.io", "whois.nic.io")
+    d = Domain(name="nic.io", whois_state="ok", registrar="Kept")
+    db_session.add(d)
+    await db_session.flush()
+    now = datetime.now(UTC)
+
+    result = await refresh_one_domain(d, interval_hours=24, now=now)
+
+    assert result.lookup_error == "deferred"
+    assert (d.whois_state, d.registrar, d.next_check_at) == ("ok", "Kept", now)
+
+
+# ── Copilot ──────────────────────────────────────────────────────────
+
+
+async def test_copilot_tools_return_the_same_fields(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    from app.services.ai.tools.network_modeling import ListDomainsArgs, list_domains
+    from app.services.ai.tools.whois import LookupWhoisDomainArgs, lookup_whois_domain
+
+    h = await _admin(db_session)
+    d = await _add(db_session, "denic.de")
+    body = await _refresh(client, h, d)
+
+    row = (await list_domains(db_session, None, ListDomainsArgs()))[0]  # type: ignore[arg-type]
+    for key in ("data_source", "unpublished_fields", "lookup_error", "whois_na_reason"):
+        assert row[key] == body[key], key
+    gap = _date(row["data_fetched_at"]) - _date(body["data_fetched_at"])
+    assert abs(gap) < timedelta(milliseconds=1)
+
+    out = await lookup_whois_domain(
+        db_session, None, LookupWhoisDomainArgs(name="google.co")  # type: ignore[arg-type]
+    )
+    assert out["source"] == "whois"
+    assert out["registrar"] == "MarkMonitor, Inc."
+    assert out["unpublished_fields"] == ["registrant_org"]
+    assert out["fetched_at"]
+
+    server.mode = "silent"
+    out = await lookup_whois_domain(
+        db_session, None, LookupWhoisDomainArgs(name="nic.io")  # type: ignore[arg-type]
+    )
+    assert (out["lookup_error"], out["lookup_server"]) == ("empty", "whois.nic.io")

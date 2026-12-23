@@ -10,10 +10,9 @@ domain — it's a *registry*, not a query proxy. An earlier shape that
 relied on it failed silently for everything but a couple of well-known
 test domains.)
 
-Coverage of the major TLDs (com / net / org / io / dev / app / co.uk
-etc) is good enough that we ship RDAP-only in v1. A legacy WHOIS
-fallback for ccTLDs that don't run RDAP yet (a shrinking set) lands
-in a follow-up if operator demand surfaces.
+Many TLDs run no RDAP service (.edu, .io, .co, .us, .de among them).
+For those, :mod:`app.services.whois` asks the registry over port 43
+(#6190); this module is RDAP only.
 
 This module is intentionally side-effect free — :func:`lookup_domain`
 just returns a dict (or ``None`` on failure). The caller is responsible

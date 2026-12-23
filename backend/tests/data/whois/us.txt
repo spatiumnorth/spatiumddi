@@ -1,0 +1,88 @@
+Domain Name: about.us
+Registry Domain ID: D651466-US
+Registrar WHOIS Server:
+Registrar URL: https://www.about.us/
+Updated Date: 2026-06-02T00:00:22Z
+Creation Date: 2002-04-18T15:16:22Z
+Registry Expiry Date: 2027-04-17T23:59:59Z
+Registrar: .us Registry Services LLC
+Registrar IANA ID: 1111112
+Registrar Abuse Contact Email: REDACTED
+Registrar Abuse Contact Phone:
+Domain Status: serverDeleteProhibited https://icann.org/epp#serverDeleteProhibited
+Domain Status: clientDeleteProhibited https://icann.org/epp#clientDeleteProhibited
+Domain Status: clientTransferProhibited https://icann.org/epp#clientTransferProhibited
+Domain Status: serverTransferProhibited https://icann.org/epp#serverTransferProhibited
+Registry Registrant ID: REDACTED
+Registrant Name: REDACTED
+Registrant Organization: Registry Services, LLC
+Registrant Street: REDACTED
+Registrant Street: REDACTED
+Registrant Street:
+Registrant City: REDACTED
+Registrant State/Province: REDACTED
+Registrant Postal Code: REDACTED
+Registrant Country: REDACTED
+Registrant Phone: REDACTED
+Registrant Phone Ext:
+Registrant Fax:
+Registrant Fax Ext:
+Registrant Email: REDACTED
+Registrant Application Purpose: P5
+Registrant Nexus Category: C21
+Registry Admin ID: REDACTED
+Admin Name: REDACTED
+Admin Organization: REDACTED
+Admin Street: REDACTED
+Admin Street: REDACTED
+Admin Street:
+Admin City: REDACTED
+Admin State/Province: REDACTED
+Admin Postal Code: REDACTED
+Admin Country: REDACTED
+Admin Phone: REDACTED
+Admin Phone Ext:
+Admin Fax:
+Admin Fax Ext:
+Admin Email: REDACTED
+Admin Application Purpose: P5
+Admin Nexus Category: C21
+Registry Tech ID: REDACTED
+Tech Name: REDACTED
+Tech Organization: REDACTED
+Tech Street: REDACTED
+Tech Street: REDACTED
+Tech Street:
+Tech City: REDACTED
+Tech State/Province: REDACTED
+Tech Postal Code: REDACTED
+Tech Country: REDACTED
+Tech Phone: REDACTED
+Tech Phone Ext:
+Tech Fax:
+Tech Fax Ext:
+Tech Email: REDACTED
+Tech Application Purpose: P5
+Tech Nexus Category: C21
+Name Server: ns1.usatfus.about.us
+Name Server: ns2.usatfus.about.us
+DNSSEC: unsigned
+URL of the ICANN Whois Inaccuracy Complaint Form: https://www.icann.org/wicf/
+>>> Last update of WHOIS database: 2026-12-23T07:33:24Z <<<
+
+For more information on Whois status codes, please visit https://icann.org/epp
+
+.US WHOIS Complaint Tool - http://www.whoiscomplaints.us
+Advanced WHOIS Instructions - http://whois.us/help.html
+
+Registry Services, LLC, the Registry Administrator for .US, has collected this information for the WHOIS database through a .US-Accredited Registrar. This information is provided to you for informational purposes only and is designed to assist persons in determining contents of a domain name registration record in the registry database. 
+
+Registry Services, LLC makes this information available to you "as is" and does not guarantee its accuracy. By submitting a WHOIS query, you agree that you will use this data only for lawful purposes and that, under no circumstances will you use this data: 
+
+(1) to allow, enable, or otherwise support the transmission of mass unsolicited, commercial advertising or solicitations via direct mail, electronic mail, or by telephone; 
+(2) in contravention of any applicable data and privacy protection laws; or 
+(3) to enable high volume, automated, electronic processes that apply to the registry (or its systems). 
+
+Compilation, repackaging, dissemination, or other use of the WHOIS database in its entirety, or of a substantial portion thereof, is not allowed without our prior written permission. 
+
+We reserve the right to modify or change these conditions at any time without prior or subsequent notification of any kind. By executing this query, in any manner whatsoever, you agree to abide by these terms. NOTE: FAILURE TO LOCATE A RECORD IN THE WHOIS DATABASE IS NOT INDICATIVE OF THE AVAILABILITY OF A DOMAIN NAME. All domain names are subject to certain additional domain name registration rules. For details, please visit our site at www.whois.us.

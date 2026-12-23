@@ -1,4 +1,4 @@
-"""Periodic "refresh due domain rows from RDAP" task.
+"""Periodic "refresh due domain rows from RDAP or WHOIS" task.
 
 Phase 2 of issue #87. Beat fires :func:`refresh_due_domains` every
 hour; per-row gating uses ``Domain.next_check_at`` so a row whose
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
@@ -53,6 +54,9 @@ _SINGLETON_ID = 1
 # predates the validator can't drive a 0-second poll loop.
 _MIN_INTERVAL_HOURS = 1
 _MAX_INTERVAL_HOURS = 168
+# #6190 — port-43 lookups per TLD in one sweep. The rest stay due and are
+# taken by later ticks, so a large estate is spread over the day.
+_WHOIS_PER_TLD_PER_SWEEP = 20
 
 
 def _clamp_interval(hours: int | None) -> int:
@@ -115,8 +119,14 @@ async def _refresh_due_async() -> dict[str, Any]:
         drift_changes = 0
         dnssec_changes = 0
         errors: list[str] = []
+        whois_asked: Counter[str] = Counter()
+        deferred = 0
 
         for d in rows:
+            tld = d.name.rsplit(".", 1)[-1]
+            if whois_asked[tld] >= _WHOIS_PER_TLD_PER_SWEEP:
+                deferred += 1
+                continue
             scanned += 1
             try:
                 result = await refresh_one_domain(
@@ -134,6 +144,11 @@ async def _refresh_due_async() -> dict[str, Any]:
                 d.whois_last_checked_at = now
                 continue
 
+            if result.lookup_error == "deferred":
+                deferred += 1
+                continue
+            if result.via_whois and result.skipped_reason is None:
+                whois_asked[tld] += 1
             refreshed += 1
             if result.skipped_reason is not None:
                 skipped_no_registry += 1
@@ -181,6 +196,7 @@ async def _refresh_due_async() -> dict[str, Any]:
                         "refreshed": refreshed,
                         "unreachable": unreachable,
                         "skipped_no_registry": skipped_no_registry,
+                        "deferred": deferred,
                         "state_changes": state_changes,
                         "registrar_changes": registrar_changes,
                         "drift_changes": drift_changes,
@@ -214,6 +230,7 @@ async def _refresh_due_async() -> dict[str, Any]:
             "refreshed": refreshed,
             "unreachable": unreachable,
             "skipped_no_registry": skipped_no_registry,
+            "deferred": deferred,
             "state_changes": state_changes,
             "registrar_changes": registrar_changes,
             "drift_changes": drift_changes,

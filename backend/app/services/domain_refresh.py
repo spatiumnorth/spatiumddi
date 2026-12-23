@@ -4,8 +4,8 @@ Both the synchronous ``POST /domains/{id}/refresh-whois`` endpoint and
 the beat-fired ``app.tasks.domain_whois_refresh.refresh_due_domains``
 task converge here so the apply-side semantics stay identical:
 
-* call :func:`app.services.rdap.lookup_domain` (RDAP only — no
-  legacy WHOIS fallback yet)
+* call :func:`app.services.rdap.lookup_domain`; for a TLD with no RDAP
+  server, port-43 WHOIS (:mod:`app.services.whois`, #6190)
 * normalise + write the result back to the row
 * recompute ``nameserver_drift`` + ``whois_state``
 * stamp ``whois_last_checked_at`` + ``next_check_at``
@@ -29,6 +29,7 @@ from typing import Any
 import structlog
 
 from app.models.domain import Domain
+from app.services import whois
 from app.services.dns.name_scope import classify_zone_name
 from app.services.rdap import (
     compute_nameserver_drift,
@@ -39,10 +40,45 @@ from app.services.rdap import (
 
 logger = structlog.get_logger(__name__)
 
+# #6190 — registries forbid bulk querying, so a row answered over port 43 is
+# not asked again sooner than this, whatever the configured interval.
+_WHOIS_MIN_INTERVAL_HOURS = 24
+
+UNSUPPORTED_FORMAT = "unsupported_format"
+
+
+def whois_na_reason(
+    whois_state: str, name_scope: str, lookup_error: str | None = None
+) -> str | None:
+    """Why a row sits at ``n/a``, for API clients. None for any other state.
+
+    ``reserved`` / ``reverse`` / ``undelegated`` are the name's scope. A
+    ``public`` name reaches ``n/a`` when its TLD has no RDAP server and either
+    IANA names no WHOIS server (``no_rdap_service``) or the registry answers
+    in a format SpatiumDDI does not read (``whois_unsupported_format``).
+    """
+    if whois_state != "n/a":
+        return None
+    if name_scope != "public":
+        return name_scope
+    if lookup_error == UNSUPPORTED_FORMAT:
+        return "whois_unsupported_format"
+    return "no_rdap_service"
+
+
+def unpublished_fields(data_source: str | None, whois_data: Any) -> list[str]:
+    """Fields the registry's answers never carry (WHOIS rows only)."""
+    if data_source != "whois" or not isinstance(whois_data, dict):
+        return []
+    fields = whois_data.get("unpublished")
+    return [f for f in fields if isinstance(f, str)] if isinstance(fields, list) else []
+
 
 @dataclass(frozen=True)
 class DomainRefreshResult:
     """Outcome of a single :func:`refresh_one_domain` call.
+
+    ``rdap_reachable`` means "a lookup answered", over either protocol.
 
     Most callers just need the booleans. The "before" values are
     surfaced so the audit-log path can write meaningful diffs without
@@ -66,6 +102,9 @@ class DomainRefreshResult:
     dnssec_signed_before: bool
     dnssec_signed_after: bool
     dnssec_signed_changed: bool
+    # #6190 — the port-43 path. ``lookup_error`` is why it produced nothing.
+    via_whois: bool = False
+    lookup_error: str | None = None
 
     @property
     def any_meaningful_change(self) -> bool:
@@ -82,6 +121,48 @@ class DomainRefreshResult:
         )
 
 
+@dataclass(frozen=True)
+class _Outcome:
+    """What one lookup produced: an answer, a failure, or nothing to ask."""
+
+    parsed: dict[str, Any] | None = None
+    source: str = "rdap"
+    error: str | None = None
+    server: str | None = None
+    skipped: str | None = None
+
+
+async def _lookup_whois(name: str) -> _Outcome:
+    """The port-43 fallback for a public name whose TLD has no RDAP server."""
+    tld = name.rstrip(".").rsplit(".", 1)[-1].lower()
+    server: str | None = None
+    try:
+        server = await whois.server_for(tld)
+        if server is None:
+            return _Outcome(
+                source="whois",
+                skipped=(
+                    f"The registry for .{tld} offers neither an RDAP nor a WHOIS "
+                    "service, so expiry and registrar are not available."
+                ),
+            )
+        if tld not in whois.REGISTRIES:
+            # No query: there would be nothing to do with the answer.
+            return _Outcome(
+                source="whois",
+                server=server,
+                error=UNSUPPORTED_FORMAT,
+                skipped=(
+                    f"The registry for .{tld} answers WHOIS in a format SpatiumDDI "
+                    "does not read."
+                ),
+            )
+        parsed = await whois.lookup_domain(name, server)
+    except whois.WhoisError as exc:
+        return _Outcome(source="whois", server=exc.server or server, error=exc.code)
+    return _Outcome(parsed=parsed, source="whois", server=server)
+
+
 async def refresh_one_domain(
     domain: Domain,
     *,
@@ -89,7 +170,7 @@ async def refresh_one_domain(
     tlds: frozenset[str] | None = None,
     now: datetime | None = None,
 ) -> DomainRefreshResult:
-    """Hit RDAP, write the result back to ``domain``, return a diff.
+    """Hit RDAP (or WHOIS), write the result back to ``domain``, return a diff.
 
     Does NOT commit — the caller owns the session.
 
@@ -135,6 +216,9 @@ async def refresh_one_domain(
     # The privacy win survives — a `.lan` name still reaches no registry,
     # since the bootstrap is a cached GET of one static public file that
     # a real lookup fetches anyway and that carries no domain name.
+    #
+    # #6190 — a PUBLIC name whose TLD the bootstrap does not list is asked over
+    # port-43 WHOIS instead. Never an undelegated one.
     scope = classify_zone_name(domain.name, tlds=tlds)
     skip_scope: str | None = None
     if scope.scope in ("reserved", "reverse"):
@@ -146,6 +230,8 @@ async def refresh_one_domain(
         domain.whois_last_checked_at = when
         domain.next_check_at = when + timedelta(hours=max(1, interval_hours))
         domain.whois_state = "n/a"
+        domain.lookup_error = None
+        domain.lookup_server = None
         # One reason per scope. "not under a delegated top-level domain" is
         # true of `.lan` and FALSE of the other two: `example.com` is under
         # `.com` and `10.in-addr.arpa` under `.arpa`, both delegated. They
@@ -192,24 +278,59 @@ async def refresh_one_domain(
             dnssec_signed_changed=False,
         )
 
-    parsed = await lookup_domain(domain.name)
-    domain.whois_last_checked_at = when
-    domain.next_check_at = when + timedelta(hours=max(1, interval_hours))
+    outcome = _Outcome(parsed=await lookup_domain(domain.name))
+    if (
+        outcome.parsed is None
+        and scope.scope == "public"
+        and await rdap_service_state(domain.name) == "absent"
+    ):
+        outcome = await _lookup_whois(domain.name)
 
-    if parsed is None:
-        # RDAP unreachable — preserve prior facts (registrar / NS / DS)
-        # so a transient TLD outage doesn't fire a spurious "registrar
-        # changed" alert. Just stamp the state and the check time.
+    parsed = outcome.parsed
+    via_whois = outcome.source == "whois"
+    hours = max(1, interval_hours)
+    if via_whois:
+        hours = max(hours, _WHOIS_MIN_INTERVAL_HOURS)
+    domain.whois_last_checked_at = when
+    domain.next_check_at = when + timedelta(hours=hours)
+    domain.lookup_error = outcome.error
+    domain.lookup_server = outcome.server
+
+    if outcome.skipped is not None:
+        domain.whois_state = "n/a"
+        logger.info("domain_whois_skipped", domain=domain.name, reason=outcome.error)
+    elif outcome.error == "deferred":
+        # The per-server queue was full. Nothing was asked, so the row keeps
+        # its state and is due again at the next sweep.
+        domain.next_check_at = when
+    elif parsed is None:
+        # Unreachable — preserve prior facts (registrar / NS / DS) so a
+        # transient outage doesn't fire a spurious "registrar changed" alert.
+        # Just stamp the state and the check time.
         domain.whois_state = "unreachable"
+        if outcome.error == "rate_limited" and outcome.server:
+            wait = await whois.backoff_seconds(outcome.server)
+            domain.next_check_at = max(domain.next_check_at, when + timedelta(seconds=wait))
     else:
-        domain.registrar = parsed.get("registrar")
-        domain.registrant_org = parsed.get("registrant_org")
-        domain.registered_at = parsed.get("registered_at")
-        domain.expires_at = parsed.get("expires_at")
-        domain.last_renewed_at = parsed.get("last_renewed_at")
+        # A registry that never publishes a field must not erase what another
+        # source recorded for it.
+        unpublished = set(parsed.get("unpublished") or ())
+        for field in (
+            "registrar",
+            "registrant_org",
+            "registered_at",
+            "expires_at",
+            "last_renewed_at",
+        ):
+            if field not in unpublished:
+                setattr(domain, field, parsed.get(field))
         domain.actual_nameservers = list(parsed.get("nameservers") or [])
-        domain.dnssec_signed = bool(parsed.get("dnssec_signed"))
+        # None from a WHOIS answer: it says nothing about DNSSEC.
+        if not via_whois or parsed.get("dnssec_signed") is not None:
+            domain.dnssec_signed = bool(parsed.get("dnssec_signed"))
         domain.whois_data = parsed.get("raw")
+        domain.data_source = outcome.source
+        domain.data_fetched_at = when
         domain.nameserver_drift = compute_nameserver_drift(
             domain.expected_nameservers, domain.actual_nameservers
         )
@@ -228,7 +349,9 @@ async def refresh_one_domain(
 
     return DomainRefreshResult(
         rdap_reachable=parsed is not None,
-        skipped_reason=None,
+        skipped_reason=outcome.skipped,
+        via_whois=via_whois,
+        lookup_error=outcome.error,
         state_before=state_before,
         state_after=state_after,
         state_changed=(state_before != state_after),
@@ -266,10 +389,15 @@ def build_refresh_audit_payload(domain: Domain, result: DomainRefreshResult) -> 
         "dnssec_signed_before": result.dnssec_signed_before,
         "rdap_reachable": result.rdap_reachable,
         "skipped_reason": result.skipped_reason,
+        "source": "whois" if result.via_whois else "rdap",
+        "lookup_error": result.lookup_error,
     }
 
 
 __all__ = [
+    "UNSUPPORTED_FORMAT",
+    "whois_na_reason",
+    "unpublished_fields",
     "DomainRefreshResult",
     "refresh_one_domain",
     "build_refresh_audit_payload",

@@ -3955,6 +3955,11 @@ counts these under `skipped_no_registry`, never under `unreachable` —
 folding them together would report every `.lan` row as a broken registry
 on every tick, which is the mislabelling this exists to remove.
 
+A *public* name whose TLD runs no RDAP service is not one of these: it is
+asked over port-43 WHOIS (#6190, `docs/features/IPAM.md`), and reads `n/a`
+only when the registry offers no WHOIS server or one SpatiumDDI cannot
+read.
+
 **The decision is made in two stages, and the split is load-bearing.**
 
 A `reserved` or `reverse` name is settled locally: those namespaces have
