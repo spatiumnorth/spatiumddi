@@ -331,6 +331,11 @@ fi
 # in-flight with nothing to record the failure. on_exit acts only on an
 # in-flight state, so arming it first changes no other path.
 trap on_exit EXIT
+# A unit stop or its time limit signals the whole cgroup. Left at its default,
+# the signal could kill bash with no terminal state written; a handler that does
+# nothing keeps bash waiting for the apply, which the same signal ends, and the
+# failure is then reported below. Children keep the default action.
+trap : TERM INT HUP
 mark_inflight
 write_progress "queued" "starting slot upgrade"
 start_inflight_ticker
