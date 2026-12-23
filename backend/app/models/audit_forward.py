@@ -133,5 +133,15 @@ class AuditForwardTarget(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         DateTime(timezone=True), nullable=True
     )
 
+    # ── delivery result (#6036) ────────────────────────────────────
+    # Written by ``app.services.forward_status`` from every delivery path,
+    # and cleared when the target's connection settings change. All NULL =
+    # nothing sent since then. ``failing_since`` is set exactly while the
+    # latest known result is a failure; ``last_error`` is redacted.
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
 
 __all__ = ["AuditForwardTarget"]

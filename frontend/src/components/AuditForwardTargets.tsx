@@ -25,6 +25,7 @@ import { Check, Pencil, Play, Plus, Send, Trash2, X } from "lucide-react";
 import { Modal } from "@/components/ui/modal";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
+import { FAILING_FORWARDS_KEY } from "@/lib/forwarding";
 import { ListReadError } from "@/components/ui/list-read-error";
 import {
   dhcpApi,
@@ -155,6 +156,8 @@ export function AuditForwardTargets({
   } = useQuery({
     queryKey: ["audit-forward-targets"],
     queryFn: settingsApi.listAuditTargets,
+    // Each target's delivery result changes without anyone editing it.
+    refetchInterval: 30_000,
   });
 
   const [editing, setEditing] = useState<
@@ -173,6 +176,7 @@ export function AuditForwardTargets({
     onSuccess: () => {
       setDeleteError(null);
       qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+      qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
       setConfirmDelete(null);
     },
     // A refused delete (403 / 404 / 409) says why and re-reads the list, so
@@ -202,6 +206,9 @@ export function AuditForwardTargets({
       const msg = formatApiError(e, "delivery failed");
       setTestState((s) => ({ ...s, [id]: { status: "error", msg } }));
     }
+    // The server stored the result on the target (#6036).
+    qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+    qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
     // A success clears itself; a failure stays until the next Test, so it is
     // still there for a screen-reader user who looks away (#4966).
     window.setTimeout(() => {
@@ -313,8 +320,11 @@ export function AuditForwardTargets({
                 const ts = testState[t.id];
                 return (
                   <tr key={t.id}>
+                    {/* The result sits under the name: the table scrolls
+                        sideways, and the later columns are off screen. */}
                     <td className="whitespace-nowrap px-3 py-2 font-medium">
                       {t.name}
+                      <DeliveryResult target={t} />
                     </td>
                     <td className="whitespace-nowrap px-3 py-2">{t.kind}</td>
                     <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px]">
@@ -482,6 +492,41 @@ export function AuditForwardTargets({
   );
 }
 
+function when(iso: string): string {
+  return new Date(iso).toLocaleString();
+}
+
+// The stored delivery result (#6036). Disabled targets keep theirs, so the
+// words say "last" rather than claiming anything about now.
+function DeliveryResult({ target: t }: { target: AuditForwardTarget }) {
+  const failing = t.delivery_state === "failing";
+  return (
+    <div
+      className={`mt-1 w-56 whitespace-normal break-words text-[11px] font-normal ${
+        failing ? "text-red-700 dark:text-red-400" : "text-muted-foreground"
+      }`}
+    >
+      {failing && t.failing_since ? (
+        <>
+          <div className="font-medium">
+            Failing since {when(t.failing_since)}
+          </div>
+          {t.last_error && <div>{t.last_error}</div>}
+          {t.last_success_at && (
+            <div>Last delivered {when(t.last_success_at)}</div>
+          )}
+        </>
+      ) : t.delivery_state === "ok" && t.last_success_at ? (
+        `Last delivered ${when(t.last_success_at)}`
+      ) : t.delivery_state === "unconfirmed" ? (
+        "Cannot tell: UDP does not confirm delivery"
+      ) : (
+        "Nothing sent since it was added or changed"
+      )}
+    </div>
+  );
+}
+
 // Edit reads the target when it opens (#3926) and the Save sends only what
 // the operator changed against what was read.
 function EditAuditTarget({
@@ -624,6 +669,8 @@ function TargetModal({
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+      // Disabling or re-pointing a failing target takes it off the notice.
+      qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
       onClose();
     },
     onError: (e: unknown) => {

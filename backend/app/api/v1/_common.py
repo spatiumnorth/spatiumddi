@@ -118,3 +118,17 @@ def winrm_settings_from_blob(credentials_encrypted: bytes | None) -> WinRMSettin
     except Exception:  # noqa: BLE001 — never break the listing on a bad blob
         return None
     return WinRMSettings(**effective_winrm_settings(creds))
+
+
+def verify_tls_from_blob(credentials_encrypted: bytes | None) -> bool | None:
+    """The stored ``verify_tls`` of a REST-API credential blob (absent means
+    verify), or None when nothing readable is stored. Best-effort, as above."""
+    if not credentials_encrypted:
+        return None
+    from app.core.crypto import decrypt_dict  # noqa: PLC0415
+
+    try:
+        creds = decrypt_dict(credentials_encrypted)
+    except Exception:  # noqa: BLE001 — never break the listing on a bad blob
+        return None
+    return bool(creds.get("verify_tls", True))
