@@ -106,6 +106,7 @@ from app.services.dns.sync_check import (
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
     ipam_authors_zone,
+    is_held_back,
     is_released_address,
     resolve_reverse_zone,
 )
@@ -3570,7 +3571,7 @@ async def _sync_dns_record(
     strict: bool = False,
     refusal_user: User | None = None,
     skip_own_alias: bool = False,
-    skip_create: frozenset[tuple[str, uuid.UUID]] = frozenset(),
+    skip_create: frozenset[tuple[str, uuid.UUID | None]] = frozenset(),
     skip_existing: frozenset[uuid.UUID] = frozenset(),
     marking_orphan: bool = False,
     enforce_ttl: bool = False,
@@ -3615,6 +3616,7 @@ async def _sync_dns_record(
     ``skip_create`` holds ``(record_type, zone_id)`` keys whose record is NOT
     to be newly written, however missing: the Sync DNS rows the operator
     unticked (#2471). Records that already exist are still updated.
+    ``("PTR", None)`` stands for a PTR in whichever reverse zone (#6306).
 
     ``skip_existing`` holds the IDs of the address's EXISTING records to leave
     exactly as they are: the Sync DNS rows the operator left unticked under
@@ -4440,8 +4442,8 @@ async def _sync_dns_record(
             # #1867 — the operator wrote this PTR: adopt it, write no twin.
             ip.reverse_zone_id = rev_zone.id
             return True
-        if ("PTR", rev_zone.id) in skip_create:
-            return True  # #2471 — the operator unticked this record
+        if ("PTR", rev_zone.id) in skip_create or ("PTR", None) in skip_create:
+            return True  # #2471 unticked, or #6306 held back
         ptr_rec = DNSRecord(
             zone_id=rev_zone.id,
             name=ptr_name,
@@ -10302,7 +10304,12 @@ class DnsSyncRecordKey(BaseModel):
 
 class DnsSyncCommitRequest(BaseModel):
     """Lists of IP IDs and DNS record IDs the user wants to act on.
-    Anything omitted is left alone — we never auto-fix the whole report."""
+    Anything omitted is left alone — we never auto-fix the whole report.
+
+    No record is created for an address the report lists under ``held_back``
+    (free, and still carrying a released client's MAC or DUID): an ID of one
+    in ``create_for_ip_ids`` is skipped and answered in ``errors``, and the
+    rest of the request is applied."""
 
     create_for_ip_ids: list[uuid.UUID] = []
     update_record_ids: list[uuid.UUID] = []
@@ -10571,11 +10578,13 @@ async def _apply_dns_sync(
         if skipped_stale_out is not None:
             skipped_stale_out.extend(skipped)
 
-    ip_ids_to_sync: set[uuid.UUID] = set(body.create_for_ip_ids)
-    skip_by_ip: dict[uuid.UUID, set[tuple[str, uuid.UUID]]] = {}
+    create_ids: set[uuid.UUID] = set(body.create_for_ip_ids)
+    ip_ids_to_sync: set[uuid.UUID] = set(create_ids)
+    skip_by_ip: dict[uuid.UUID, set[tuple[str, uuid.UUID | None]]] = {}
     for key in body.skip_records:
         skip_by_ip.setdefault(key.ip_id, set()).add((key.record_type, key.zone_id))
     ticked_ids = frozenset(body.update_record_ids)
+    ticked_ip_ids: set[uuid.UUID] = set()
     if body.update_record_ids:
         rec_res = await db.execute(
             select(DNSRecord.id, DNSRecord.ip_address_id).where(
@@ -10584,13 +10593,55 @@ async def _apply_dns_sync(
         )
         for _rid, ip_id in rec_res.all():
             if ip_id is not None:
-                ip_ids_to_sync.add(ip_id)
+                ticked_ip_ids.add(ip_id)
+        ip_ids_to_sync |= ticked_ip_ids
 
     if ip_ids_to_sync:
         q = select(IPAddress).where(IPAddress.id.in_(ip_ids_to_sync))
         if restrict_subnet_id is not None:
             q = q.where(IPAddress.subnet_id == restrict_subnet_id)
-        ips_res = await db.execute(q)
+        # Re-read: a row already in the session may have been set to Available
+        # since it was loaded (the report, or the auto-sync's plan).
+        ips = (await db.execute(q.execution_options(populate_existing=True))).scalars().all()
+        # #6306 — the addresses the report holds back get no new record,
+        # whatever the request names. A ticked record that exists is still
+        # updated, as the report offers it; the sibling records the report
+        # left out of ``missing`` are not written beside it.
+        released = [ip for ip in ips if is_held_back(ip)]
+        if released:
+            from app.services.dns.sync_check import compute_subnet_dns_drift  # noqa: PLC0415
+        for subnet_id in {ip.subnet_id for ip in released}:
+            report = await compute_subnet_dns_drift(db, subnet_id)
+            for ip_id, rtype, zone_id in report.held_back_records:
+                skip_by_ip.setdefault(ip_id, set()).add((rtype, zone_id))
+        for ip in released:
+            if ip.id not in create_ids:
+                continue
+            errors.append(
+                f"{ip.address}: no record created. The address is free and still carries "
+                "a released client's MAC or DUID. Set it to Allocated to publish its name."
+            )
+            create_ids.discard(ip.id)
+        held_only = {ip.id for ip in released} - ticked_ip_ids
+        # One with no PTR gets none, in any zone: the report cannot list it
+        # where the reverse zone is only created by the sync below.
+        if released:
+            with_ptr = set(
+                (
+                    await db.execute(
+                        select(DNSRecord.ip_address_id).where(
+                            DNSRecord.ip_address_id.in_([ip.id for ip in released]),
+                            DNSRecord.auto_generated.is_(True),
+                            DNSRecord.record_type == "PTR",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for ip in released:
+                if ip.id not in with_ptr:
+                    skip_by_ip.setdefault(ip.id, set()).add(("PTR", None))
         # Cache subnets so we don't re-fetch per IP in the same subnet.
         subnet_cache: dict[uuid.UUID, Subnet | None] = {}
         wrote_ip_ids: set[uuid.UUID] = set()
@@ -10612,7 +10663,9 @@ async def _apply_dns_sync(
         # primary takes one WinRM round trip per zone, matching the delete
         # branch below (issue #341).
         async with _batched_dns_ops(db) as flush_results:
-            for ip in ips_res.scalars().all():
+            for ip in ips:
+                if ip.id in held_only:
+                    continue
                 sn = subnet_cache.get(ip.subnet_id)
                 if sn is None and ip.subnet_id not in subnet_cache:
                     sn = await db.get(Subnet, ip.subnet_id)
@@ -10650,7 +10703,7 @@ async def _apply_dns_sync(
                     if collector is not None and len(collector) == ops_before:
                         continue
                     wrote_ip_ids.add(ip.id)
-                    if ip.id in body.create_for_ip_ids:
+                    if ip.id in create_ids:
                         created += 1
                     else:
                         updated += 1
@@ -10678,7 +10731,7 @@ async def _apply_dns_sync(
             )
             if fip.id not in wrote_ip_ids:
                 continue
-            if fip.id in body.create_for_ip_ids:
+            if fip.id in create_ids:
                 created = max(0, created - 1)
             elif fip.id in ip_ids_to_sync:
                 updated = max(0, updated - 1)
@@ -14788,6 +14841,7 @@ async def bulk_edit_addresses(
                 continue
 
             old: dict[str, Any] = {}
+            old_status = ip.status
             for k in scalar_changes:
                 old[k] = getattr(ip, k, None)
             for k, v in scalar_changes.items():
@@ -14831,6 +14885,16 @@ async def bulk_edit_addresses(
                         # them where they are.
                         if await _clear_ip_dns_zone(db, ip, subnet):
                             dns_cleared.append(ip.id)
+                    elif (
+                        old_status == "available"
+                        and is_released_address(ip)
+                        and new_zone_id == ip.forward_zone_id
+                        and not await _has_host_records(db, ip)
+                    ):
+                        # #6306 — as single Edit does (#6134): naming the zone
+                        # a released address already has, with nothing
+                        # published, is no change and publishes nothing.
+                        pass
                     else:
                         await _sync_dns_record(
                             db,
