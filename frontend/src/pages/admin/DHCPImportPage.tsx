@@ -1,6 +1,6 @@
 import { pluralize } from "@/lib/count-noun";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -672,97 +672,119 @@ export function PreviewPanel({
                 const decision = decisions[sc.subnet_cidr] ?? {
                   action: "skip",
                 };
+                const effect =
+                  hasScopeConflict && decision.action === "overwrite"
+                    ? overwriteEffect(conflict)
+                    : [];
                 return (
-                  <tr key={sc.subnet_cidr} className="border-t align-top">
-                    <td className="px-3 py-2 font-mono text-xs">
-                      {sc.subnet_cidr}
-                      {sc.parse_warnings.length > 0 && (
-                        <ul
-                          aria-label={`Notes for ${sc.subnet_cidr}`}
-                          className="mt-1 max-w-md list-disc space-y-0.5 pl-4 font-sans text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400"
-                        >
-                          {sc.parse_warnings.map((w, i) => (
-                            <li key={i}>{w}</li>
-                          ))}
-                        </ul>
-                      )}
-                    </td>
-                    <td className="px-3 py-2 text-xs">{sc.address_family}</td>
-                    <td className="px-3 py-2 text-right text-xs tabular-nums">
-                      {sc.pools.length}
-                    </td>
-                    <td className="px-3 py-2 text-right text-xs tabular-nums">
-                      {sc.reservations.length}
-                    </td>
-                    <td className="px-3 py-2 text-xs">
-                      {linksToSubnet ? (
-                        <span className="text-muted-foreground">
-                          link → {conflict?.existing_subnet_name}
-                        </span>
-                      ) : canCreateSubnets ? (
-                        <span className="text-emerald-700 dark:text-emerald-400">
-                          create subnet
-                        </span>
-                      ) : (
-                        <span className="text-destructive">
-                          no match — pick space+block
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2">
-                      {hasScopeConflict ? (
-                        <span
-                          className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400"
-                          title={
-                            conflict?.soft_deleted
-                              ? "Overwrite is refused for a scope in the Trash: restore it (or empty it) from the Trash first, or skip."
-                              : undefined
-                          }
-                        >
-                          <AlertTriangle className="h-3 w-3" />
-                          {conflict?.soft_deleted
-                            ? "scope in Trash"
-                            : "scope exists"}{" "}
-                          ({conflict?.existing_pool_count}p/
-                          {conflict?.existing_reservation_count}r)
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
-                          <CheckCircle2 className="h-3 w-3" />
-                          new
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2">
-                      {hasScopeConflict ? (
-                        <select
-                          value={decision.action}
-                          onChange={(e) =>
-                            setDecisions((prev) => ({
-                              ...prev,
-                              [sc.subnet_cidr]: {
-                                action: e.target
-                                  .value as DHCPImportConflictDecision["action"],
-                              },
-                            }))
-                          }
-                          className="rounded-md border bg-background px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
-                        >
-                          <option value="skip">Skip</option>
-                          <option
-                            value="overwrite"
-                            disabled={conflict?.soft_deleted}
+                  <Fragment key={sc.subnet_cidr}>
+                    <tr className="border-t align-top">
+                      <td className="px-3 py-2 font-mono text-xs">
+                        {sc.subnet_cidr}
+                        {sc.parse_warnings.length > 0 && (
+                          <ul
+                            aria-label={`Notes for ${sc.subnet_cidr}`}
+                            className="mt-1 max-w-md list-disc space-y-0.5 pl-4 font-sans text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400"
                           >
+                            {sc.parse_warnings.map((w, i) => (
+                              <li key={i}>{w}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-xs">{sc.address_family}</td>
+                      <td className="px-3 py-2 text-right text-xs tabular-nums">
+                        {sc.pools.length}
+                      </td>
+                      <td className="px-3 py-2 text-right text-xs tabular-nums">
+                        {sc.reservations.length}
+                      </td>
+                      <td className="px-3 py-2 text-xs">
+                        {linksToSubnet ? (
+                          <span className="text-muted-foreground">
+                            link → {conflict?.existing_subnet_name}
+                          </span>
+                        ) : canCreateSubnets ? (
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            create subnet
+                          </span>
+                        ) : (
+                          <span className="text-destructive">
+                            no match — pick space+block
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2">
+                        {hasScopeConflict ? (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400"
+                            title={
+                              conflict?.soft_deleted
+                                ? "Overwrite is refused for a scope in the Trash: restore it (or empty it) from the Trash first, or skip."
+                                : undefined
+                            }
+                          >
+                            <AlertTriangle className="h-3 w-3" />
                             {conflict?.soft_deleted
-                              ? "Overwrite (not for Trash)"
-                              : "Overwrite"}
-                          </option>
-                        </select>
-                      ) : (
-                        <span className="text-xs text-muted-foreground">—</span>
-                      )}
-                    </td>
-                  </tr>
+                              ? "scope in Trash"
+                              : "scope exists"}{" "}
+                            ({conflict?.existing_pool_count}p/
+                            {conflict?.existing_reservation_count}r)
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                            <CheckCircle2 className="h-3 w-3" />
+                            new
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2">
+                        {hasScopeConflict ? (
+                          <select
+                            value={decision.action}
+                            onChange={(e) =>
+                              setDecisions((prev) => ({
+                                ...prev,
+                                [sc.subnet_cidr]: {
+                                  action: e.target
+                                    .value as DHCPImportConflictDecision["action"],
+                                },
+                              }))
+                            }
+                            className="rounded-md border bg-background px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+                          >
+                            <option value="skip">Skip</option>
+                            <option
+                              value="overwrite"
+                              disabled={conflict?.soft_deleted}
+                            >
+                              {conflict?.soft_deleted
+                                ? "Overwrite (not for Trash)"
+                                : "Overwrite"}
+                            </option>
+                          </select>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">
+                            —
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                    {effect.length > 0 && (
+                      <tr>
+                        <td colSpan={7} className="px-3 pb-2">
+                          <ul
+                            aria-label={`Overwrite of ${sc.subnet_cidr}`}
+                            className="space-y-0.5 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400"
+                          >
+                            {effect.map((line) => (
+                              <li key={line}>{line}</li>
+                            ))}
+                          </ul>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
                 );
               })}
             </tbody>
@@ -817,6 +839,37 @@ export function PreviewPanel({
   );
 }
 
+/** The first few of a list of addresses, and how many more there are. */
+function someAddresses(addresses: string[]): string {
+  const shown = addresses.slice(0, 10).join(", ");
+  const more = addresses.length - 10;
+  return more > 0 ? `${shown} and ${more} more` : shown;
+}
+
+/** What Overwrite does to the addresses of the old scope's reservations. */
+function overwriteEffect(conflict?: DHCPImportScopeConflict): string[] {
+  const removes = conflict?.overwrite_removes ?? [];
+  const keeps = conflict?.overwrite_keeps ?? [];
+  const frees = conflict?.overwrite_frees ?? [];
+  const lines: string[] = [];
+  if (removes.length > 0) {
+    lines.push(
+      `Overwrite deletes ${removes.length} reservation IP ${pluralize(removes.length, "address", "addresses")}, with the DNS records published for them: ${someAddresses(removes)}.`,
+    );
+  }
+  if (keeps.length > 0) {
+    lines.push(
+      `Overwrite keeps ${keeps.length} IP ${pluralize(keeps.length, "address", "addresses")} with DNS aliases, OT devices, BACnet/IP devices, multicast memberships, DICOM AEs or E911 location bindings, or that the file reserves again for the same MAC: ${someAddresses(keeps)}. One the file reserves takes the file's reservation and hostname; any other stays in IPAM.`,
+    );
+  }
+  if (frees.length > 0) {
+    lines.push(
+      `Overwrite frees ${frees.length} IP ${pluralize(frees.length, "address", "addresses")} with an E911 location binding and deactivates the binding: ${someAddresses(frees)}.`,
+    );
+  }
+  return lines;
+}
+
 function WarnBlock({ title, items }: { title: string; items: string[] }) {
   return (
     <div className="mb-3 space-y-1 rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-xs">
@@ -832,7 +885,7 @@ function WarnBlock({ title, items }: { title: string; items: string[] }) {
   );
 }
 
-function CommitResultPanel({
+export function CommitResultPanel({
   result,
   onReset,
 }: {
@@ -911,6 +964,23 @@ function CommitResultPanel({
                       <span className="ml-1 rounded bg-emerald-500/15 px-1 text-[9px] text-emerald-700 dark:text-emerald-400">
                         +subnet
                       </span>
+                    )}
+                    {(s.addresses_kept?.length ?? 0) > 0 && (
+                      <div className="mt-1 max-w-md font-sans text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                        Kept {s.addresses_kept!.length} IP{" "}
+                        {pluralize(
+                          s.addresses_kept!.length,
+                          "address",
+                          "addresses",
+                        )}
+                        : {someAddresses(s.addresses_kept!)}
+                      </div>
+                    )}
+                    {(s.addresses_freed?.length ?? 0) > 0 && (
+                      <div className="mt-1 max-w-md font-sans text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400">
+                        Freed, E911 binding deactivated:{" "}
+                        {someAddresses(s.addresses_freed!)}
+                      </div>
                     )}
                   </td>
                   <td className="px-3 py-2">

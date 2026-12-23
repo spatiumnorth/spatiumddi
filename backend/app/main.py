@@ -21,10 +21,19 @@ from app.api.v1.e911.held_router import router as e911_held_router
 from app.api.v1.router import api_v1_router
 from app.config import settings
 from app.core.body_limit import RequestBodyLimitMiddleware
-from app.core.denial_audit import audit_unrecorded_denial
+from app.core.denial_audit import (
+    AgentAuthRefused,
+    audit_agent_refusal,
+    audit_unrecorded_denial,
+)
 from app.core.maintenance_mode import MaintenanceModeMiddleware
 from app.core.openapi_compat import collapse_nullable_unions
-from app.core.request_meta import LoggingTrustedHostMiddleware, TrustedProxyMiddleware
+from app.core.request_meta import (
+    LoggingTrustedHostMiddleware,
+    RequestOriginMiddleware,
+    TrustedProxyMiddleware,
+)
+from app.core.route_state import build_route_state
 from app.log import configure_logging
 from app.metrics import PrometheusMiddleware, metrics_endpoint
 from app.services.feature_modules import require_module
@@ -518,6 +527,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     _shutdown.reset()
     _shutdown.install_signal_hook()
     logger.info("startup", service="api", version=settings.version, debug=settings.debug)
+    # #5763: FastAPI builds an included router's routes the first time a
+    # request's match walks past them, on the event loop. The first request
+    # to a late route held a new pod silent for seconds just after it turned
+    # Ready. Build them all here, before uvicorn listens and the pod can be
+    # Ready (app/core/route_state.py).
+    build_route_state(app.routes)
     await _seed_default_admin()
     await _seed_builtin_roles()
     _log_backup_section_catalog_gap()
@@ -1220,7 +1235,8 @@ def create_app() -> FastAPI:
 
     # Middleware (outermost first). Note Starlette wraps in REVERSE add
     # order: the LAST-added middleware runs outermost. So the request
-    # flows in as RequestBodyLimit → TrustedProxy → TrustedHost → CORS →
+    # flows in as RequestBodyLimit → TrustedProxy → RequestOrigin →
+    # TrustedHost → CORS →
     # Prometheus → Maintenance → RequestContext, and the response unwinds
     # the other way.
     app.add_middleware(RequestContextMiddleware)
@@ -1288,6 +1304,11 @@ def create_app() -> FastAPI:
         allowed_hosts=settings.trusted_hosts_list,
     )
 
+    # #6076 — remember the caller's address and user agent for the audit rows
+    # the request writes. Added before TrustedProxy so it runs just inside it
+    # and reads the resolved address.
+    app.add_middleware(RequestOriginMiddleware)
+
     # #1221 — resolve the client address and scheme from X-Real-IP /
     # X-Forwarded-Proto ONLY when the TCP peer is a trusted proxy. Added after
     # TrustedHost so it runs outermost: everything below (request id, the
@@ -1353,8 +1374,12 @@ def create_app() -> FastAPI:
     async def _http_exception_audited(request: Request, exc: StarletteHTTPException) -> Response:
         """The stock HTTPException response, plus (#3644) a ``denied`` audit row
         for a 403 decided inside a handler, which writes none of its own. The
-        row is skipped when a gate or ``refuse_and_audit`` already wrote one."""
-        if exc.status_code == 403:
+        row is skipped when a gate or ``refuse_and_audit`` already wrote one.
+        A refused agent or supervisor credential (401 / 403 / 404) is
+        recorded here too, with repeats folded."""
+        if isinstance(exc, AgentAuthRefused):
+            await audit_agent_refusal(request, exc)
+        elif exc.status_code == 403:
             await audit_unrecorded_denial(request, exc.detail)
         return await http_exception_handler(request, exc)
 

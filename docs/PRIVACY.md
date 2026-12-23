@@ -112,10 +112,11 @@ listed in §3.3 for that reason.)
 
 | Connection | Feature | Default | What is sent |
 |---|---|---|---|
+| The DNS root servers, or your forwarders — **from your managed BIND9 servers** | Trust-anchor telemetry ([RFC 8145](https://www.rfc-editor.org/rfc/rfc8145)) | **off** — a per-server-group option (DNS → server group → Options → *DNSSEC Validation*, or `trust_anchor_telemetry` on the group options API). Every group renders `trust-anchor-telemetry no;` unless you turn it on | About once a day, a query for `_ta-<key tags>` toward the root, naming which DNSSEC root keys this resolver trusts. No data about your zones, clients or install beyond the key tags and the address the query leaves from. See §3.5. |
 | RBL / DNSBL zones | Scheduled DNSBL monitoring | off — `dnsbl_monitoring_enabled=false`, **and** every catalogue list ships disabled, so both a master switch and a per-list opt-in are required | A DNS query encoding each monitored IP, to the list operator's resolver. |
 | `standards-oui.ieee.org` | MAC vendor database refresh | `oui_lookup_enabled=false` | Nothing — a CSV download. |
 | `api.fingerbank.org` | DHCP device profiling | off; requires **your** Fingerbank API key | **Sends observed fingerprints**: DHCP option 55, option 60, and the client MAC address. The most identifying outbound call in the product — read `docs/features/DHCP.md` before enabling it. |
-| `api.openai.com`, `generativelanguage.googleapis.com`, Azure OpenAI (`<your-resource>.openai.azure.com`), Anthropic | Operator Copilot | off; no provider is configured out of the box | **Sends prompts and tool results** — which can include hostnames, subnets and record data — to whichever provider you point it at. Can be fully on-prem: Ollama, vLLM and LocalAI all work through the `openai_compat` driver, in which case nothing leaves your network. |
+| `api.openai.com`, `generativelanguage.googleapis.com`, Azure OpenAI (`<your-resource>.openai.azure.com`), Anthropic | Operator Copilot | off; no provider is configured out of the box | **Sends prompts and tool results** — which can include hostnames, subnets, record data and, from the audit log, the source IP addresses of changes — to whichever provider you point it at. Can be fully on-prem: Ollama, vLLM and LocalAI all work through the `openai_compat` driver, in which case nothing leaves your network. |
 | `acme-v02.api.letsencrypt.org`, `acme-staging-v02.api.letsencrypt.org`, or any ACME directory you name | Embedded ACME client (#438) | off | A standard ACME order: the domains you are requesting a certificate for. Those names end up in public Certificate Transparency logs — that is how public CAs work, not something SpatiumDDI adds. |
 | Blocklist feed hosts (Hagezi, OISD, AdGuard (incl. the HostlistsRegistry mirror that serves URLhaus), 1Hosts, StevenBlack, phishing.army, easylist.to, … — the catalogue is `backend/app/data/dns_blocklist_catalog.json`) | RPZ blocking lists | off per list | Nothing — an HTTPS download of the list, once per refresh interval, per list you subscribed to. |
 | `api.cloudflare.com`, `api.hetzner.cloud`, `api.linode.com`, `api.vultr.com`, `api.digitalocean.com`, plus the AWS / Azure / Google SDK endpoints | Agentless cloud DNS drivers | off; one server row per provider | Zone and record operations, with **your** credentials, to **your** tenant. |
@@ -128,8 +129,8 @@ listed in §3.3 for that reason.)
 | `stat.ripe.net`, `www.peeringdb.com`, `ris-live.ripe.net`, `rpki.cloudflare.com`, `rpki-validator.ripe.net` | BGP Looking Glass enrichment and prefix-hijack monitoring (`bgp_monitoring_enabled`); the two RPKI hosts are also reached by the scheduled ROA refresh above | off — the `network.asn` feature module; its scheduled ROA refresh and hijack poll do nothing while it is off (#2279), and the hijack poll also needs `bgp_monitoring_enabled`; the RIS Live stream is a separate process behind `BGP_RIS_LIVE_ENABLED` (default false) | The ASN or prefix being enriched. |
 | Your NetBox or phpIPAM instance (the URL you type; no project-controlled host) | IPAM migration importers (`ipam.import.netbox`, `ipam.import.phpipam`; #36, #4734) | **off** — nothing is contacted until a superadmin runs a test, preview or commit against a URL they enter; nothing is stored, and the URL and credentials are used for that one request | Read-only API calls (GETs, plus one login POST when phpIPAM is given a user and password) with **your** token, app code or user / password, to the address you typed; TLS is verified unless you tick the opt-out. Never scheduled. |
 | Your alert / notification endpoints (Slack webhook, generic webhook, SMTP relay) | Alerting | off until a channel is configured | The alert payload, to the URL or relay you entered. |
-| Your typed-event webhook URLs (Admin → Webhooks) | Event webhooks, including `alert.fired` / `alert.resolved` (#2145) | off until a subscription is created | The event body (for alerts: rule, severity, subject, message, timestamps, link), HMAC-signed, to the URL you entered. |
-| Your audit-forward endpoint | Audit forwarding | off | Audit rows, to the URL you entered. |
+| Your typed-event webhook URLs (Admin → Webhooks) | Event webhooks, including `alert.fired` / `alert.resolved` (#2145) | off until a subscription is created | The event body, HMAC-signed, to the URL you entered. For changes: the audit row (action, resource, result, the user's name and sign-in source, the **source IP address** of the request, old and new values with credentials redacted). For alerts: rule, severity, subject, message, timestamps, link. |
+| Your audit-forward endpoint (syslog collector, webhook URL or SMTP relay) | Audit forwarding | off | Audit rows, to the URL, host or relay you entered: action, resource, result, the user's name and sign-in source, the **source IP address** of the request, and the old and new values with credentials redacted. |
 | Your syslog collector (a syslog forward target's host and port) | **DNS query log and DHCP activity log forwarding** (#4545) | **off** — two per-target switches, both false on every new and every existing target; syslog targets only | **Client identities.** One event per DNS query (client address and port, name asked, type, response code, server) or DHCP log message (MAC, IP, Kea message code, server), optionally filtered or sampled, to the host and port you entered, over UDP, TCP or TLS. Nothing is sent until you tick a stream on a target. |
 | Your backup destination (S3, Azure Blob, GCS, WebDAV, SMB, FTP, SCP, NFS, a git repository, or any HTTPS receiver you name) | Backup targets | off; local volume by default | The encrypted backup archive, to the destination you configured. The `https_put` kind sends it to a URL you type — an Artifactory or Nexus repository, a presigned S3 URL, an internal receiver — so it goes exactly where you point it and nowhere else; the URL is checked against the SSRF guard and redirects are not followed, so the archive cannot be re-sent to a third address. The `nfs` kind connects to the server and export you name, over AUTH_SYS, which is unauthenticated (see SYSTEM_ADMIN.md). The `git` kind runs `git` against the HTTPS or SSH repository URL you type and pushes each archive there as a commit; credentials are your token or deploy key, the SSH host key is pinned to the `known_hosts` you supply, and the URL is checked against the SSRF guard. |
 
@@ -171,6 +172,23 @@ into every PowerDNS server instead, sending ALIAS targets to Cloudflare
 and Google; an upgrade replaces it. A PowerDNS group that already serves
 ALIAS records and has no forwarders stops expanding them (A and AAAA
 queries for those names get no answer) until you set forwarders.
+
+BIND9's **trust-anchor telemetry** is turned off too. BIND's default is
+on: a validating resolver sends a `_ta-<key tags>` query toward the root
+about once a day, so the root operators can measure how ready resolvers
+are for a root key rollover (RFC 8145, section 5). SpatiumDDI renders
+`trust-anchor-telemetry no;` for every BIND9 server group, existing ones
+included after an upgrade, unless you turn the option on for that group
+(helping that measurement is the reason to). Turn it off again in the
+same place. The DNS agent writes the statement, so a BIND9 server keeps
+BIND's default until its agent image is upgraded too.
+
+BIND's other related default, `root-key-sentinel` (RFC 8509), is left at
+BIND's `yes`: it only changes how named answers a client that asks
+`root-key-sentinel-is-ta-<tag>` / `-not-ta-<tag>` names, and sends
+nothing on its own. PowerDNS Authoritative does not validate, and
+Technitium sends no RFC 8145 queries, so neither has an equivalent
+setting.
 
 PowerDNS's own **security-status polling** (a TXT query for
 `auth-<version>.security-status.secpoll.powerdns.com`, which names the

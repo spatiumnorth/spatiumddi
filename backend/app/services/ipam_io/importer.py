@@ -56,16 +56,18 @@ from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
+    address_delete_audit,
     boundary_rows,
     create_placeholder_rows,
     find_untouched_gateway_row,
     gateway_target_problem,
     has_boundary_rows,
     holds_placeholder_rows,
+    lock_if_still_there,
     subnet_kind_for,
 )
 from app.services.ipam_io.parser import ParsedPayload
-from app.services.tenancy import session_scope
+from app.services.tenancy import find_space_by_name
 
 logger = structlog.get_logger(__name__)
 
@@ -203,12 +205,7 @@ async def _resolve_space(
             )
         return space
     if space_name:
-        stmt = select(IPSpace).where(IPSpace.name == space_name)
-        # Names are unique per tenant (#4263). A tenant user's session already
-        # sees only their tenant's spaces; anyone else matches an untenanted one.
-        if session_scope(db) is None:
-            stmt = stmt.where(IPSpace.tenant_id.is_(None))
-        space = (await db.execute(stmt.limit(1))).scalar_one_or_none()
+        space = await find_space_by_name(db, space_name)
         if space is not None:
             return space
     raise HTTPException(
@@ -736,8 +733,10 @@ async def commit_import(
                     existing.vlan_id = vlan_id
                 if vxlan_id is not None:
                     existing.vxlan_id = vxlan_id
-                if old_gateway_row is not None:
+                gateway_delete: AuditLog | None = None  # #6149
+                if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
                     await _sync_dns_record(db, old_gateway_row, existing, action="delete")
+                    gateway_delete = address_delete_audit(current_user, old_gateway_row)
                     await db.delete(old_gateway_row)
                     await db.flush()
                 if gateway:
@@ -754,6 +753,8 @@ async def commit_import(
                     existing.custom_fields = merged
                 if tags:
                     existing.tags = {**(existing.tags or {}), **tags}
+                if gateway_delete is not None:
+                    db.add(gateway_delete)
                 db.add(
                     AuditLog(
                         user_id=current_user.id,
@@ -1382,7 +1383,12 @@ def _count_dns_sync(result_obj: Any, canonical: str, ip: Any, published: bool) -
     (#2921); a name skipped for a reason an operator can act on is reported in
     ``errors``, as a sync that raised is. A subnet with no zone is the normal
     case and says nothing.
+    A row left on its old name because the new one is its own CNAME alias
+    (#6028) is reported there too.
     """
+    note = getattr(ip, "_dns_alias_note", None)
+    if note:
+        result_obj.errors.append(f"{canonical}: {note}")
     if published:
         result_obj.dns_synced += 1
         return

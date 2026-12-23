@@ -1719,6 +1719,83 @@ rather than describing the console as a recovery path.
 
 ---
 
+## Pod and Service networks: nodes and pods only
+
+The appliance forwards packets for the cluster's internal networks (the pod
+and Service CIDRs chosen at install) only between its own nodes and pods. A
+machine elsewhere that routes those CIDRs by way of an appliance gets no
+answer: its packets are dropped on arrival.
+
+**If you routed to pod or Service addresses on purpose** (a static route on a
+router or a monitoring host pointing a pod or Service CIDR at an appliance
+node), that stops working. Use an address the appliance publishes instead: a
+node address with its published port or a NodePort, or a MetalLB
+LoadBalancer address. Those paths are unchanged, as are the Web UI, DNS,
+DHCP and relays, and node joins.
+
+**How it works.** `spatium-cluster-scope` loads its own nftables table,
+`inet spatium_cluster_scope`, with one `prerouting` chain at priority
+`mangle`: after connection tracking and ahead of kube-proxy's DNAT. It
+therefore judges the destination the sender wrote, so a Service backed by a pod and one backed by a host process (which
+arrives in `input`, not `forward`) are treated alike. A packet for one of the
+CIDRs is accepted only from this node (`lo`), its pods (`cni0`) or another
+node of the cluster, or when it answers a connection one of those opened
+(k3s does not masquerade IPv6 by default, so such answers are addressed to the
+pod). The node's own addresses are never matched. It is a
+separate table so that a reload of `/etc/nftables.conf` (every firewall, SSH,
+SNMP or NTP apply) leaves it in place, and it does not depend on the
+supervisor or the control plane. The Firewall tab shows the role drop-in,
+not this table, and an `/etc/nftables.d/` drop-in cannot override it (a drop
+is final, whatever another table accepts).
+
+* **CIDRs** come from the node: k3s's `config.yaml` and `config.yaml.d/`,
+  flannel's `/run/flannel/subnet.env` and the cluster's `ServiceCIDR`
+  objects (a node that joined a cluster pins none and runs with the
+  cluster's). What the cluster said last is kept in
+  `/var/lib/spatium-cluster-scope/` for the next boot.
+* **Other nodes** are the ones flannel (`host-gw`) has a route to,
+  `<peer's pod subnet> via <peer's address>`, matched by address and by
+  hardware address. `spatium-cluster-scope-watch.service` follows route
+  changes, so a node that joins is accepted within about a second of its
+  route appearing (10 s at worst), and a removed node stops being accepted
+  as soon as flannel removes its route. A node with no route to a peer
+  cannot answer that peer's pods anyway. A node that was down while another
+  was removed may keep the old route, and accept that address, until it
+  reboots.
+* **A node joining** reaches the seed on its node address (6443, etcd), which
+  this never matches. On the joiner, a Service CIDR that differs from k3s's
+  default is picked up within a minute of its apiserver answering.
+
+Peers are recognised by their addresses, so this assumes what the rest of
+the cluster firewall assumes: no other machine on the node network is using a
+node's address.
+
+**Upgrades.** It ships in the slot image, so a node gets it when it boots the
+new slot, whatever version its supervisor or the control plane runs. During a
+rolling cluster upgrade each node applies it as it is upgraded; a node still
+on the older release keeps forwarding for the LAN, and what it forwards
+reaches the upgraded nodes as traffic from a peer, so the change is complete
+when the last node is upgraded. Rolling a slot back removes it on that node.
+
+**Turning it off on one node**, to rule it out while troubleshooting:
+
+```bash
+sudo mkdir -p /var/lib/spatium-cluster-scope
+sudo touch /var/lib/spatium-cluster-scope/disabled   # table removed within 10 s
+sudo rm /var/lib/spatium-cluster-scope/disabled      # loaded again within 10 s
+```
+
+The file is on `/var`, so it stays across reboots and slot upgrades until you
+remove it.
+
+To see what is loaded and how many packets were dropped (the counters restart
+whenever the table is reloaded, for example when a node joins):
+
+```bash
+sudo nft list table inet spatium_cluster_scope
+sudo spatium-cluster-scope print     # what it would load now
+```
+
 ## Post-#170 architecture (2026-05-14, superseded by #183)
 
 The architecture below was reshaped end-to-end by [issue #170](https://github.com/spatiumnorth/spatiumddi/issues/170). Three threads converged:
@@ -2906,7 +2983,9 @@ The initrd carries `md_mod` + `raid1` and a real `/etc/mdadm/mdadm.conf`
 with ARRAY lines — written from `mdadm --detail --scan` at install and
 **checked**, because a conf with no ARRAY line produces an initrd that
 cannot find root, and the install aborts there rather than at the first
-reboot.
+reboot. The same file sets `MAILADDR root`, which `mdadm --monitor`
+requires before it will run. The appliance has no `sendmail`, so array
+events are read from the journal (`mdmonitor.service`), not from mail.
 
 **Slot upgrades and rollbacks on a mirror (#3172).** On a mirrored box
 a slot is the md array (`/dev/md/root_a`, `/dev/md/root_b`), not the
@@ -3561,7 +3640,14 @@ installer excludes both paths from the live-root copy.
    - Before the download, if `saved_entry` names the slot about to be
      overwritten (an unrebooted "Set as default" / rollback onto it),
      the runner sets the default back to the running slot, so step 5's
-     fallback is the release that works (#5721).
+     fallback is the release that works (#5721). It checks again
+     before the write and after it, so a "Set as default" sent while
+     the apply runs does not skip the trial boot (#5971). It also
+     clears `next_entry` if that names this slot, as it does after an
+     earlier image was staged and not booted (#5967).
+     While it runs, `set-default`, `set-next-boot` and `rollback` are
+     refused, from the console and a shell too, and without the ESP
+     mounted at `/boot/efi` it writes nothing.
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,
@@ -3570,7 +3656,11 @@ installer excludes both paths from the live-root copy.
 6. New slot boots. Before k3s starts, `k3s.service` clears
    containerd's unfinished content writes (`spatium-k3s-images
    clear-ingests`), so a write an earlier import left behind
-   cannot fail this boot's imports (#1630). k3s imports the new
+   cannot fail this boot's imports (#1630). It also has the
+   temporary containerd leases an earlier k3s run left removed
+   once the new containerd answers (`spatium-k3s-images
+   drop-leases`, #5948), so an import cut off by a restart does
+   not hold its copy for 24 hours. k3s imports the new
    tarballs. `spatiumddi-firstboot.service` waits for k3s's
    `/readyz` to answer `ok`. It then waits until k3s holds
    none of the tarballs open, which is how long each import

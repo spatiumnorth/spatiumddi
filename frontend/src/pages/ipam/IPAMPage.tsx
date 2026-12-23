@@ -105,6 +105,7 @@ import {
   type VLAN,
   type DHCPLeaseSyncResult,
   type DnsSyncCommitResult,
+  type DnsSyncPreview,
   type MacHistoryEntry,
   type NATMapping,
   type NetworkContextEntry,
@@ -222,6 +223,15 @@ import {
   SubnetImportExportButton,
 } from "./ImportExportModals";
 import { PopulateFromDnsButton } from "./PopulateFromDnsModal";
+import {
+  defaultTicks,
+  keptTicks,
+  missingKey,
+  previewChanges,
+  type DnsSyncChanges,
+  type DnsSyncRow,
+  type DnsSyncTicks,
+} from "./dns-sync-selection";
 import { ResizeBlockModal, ResizeSubnetModal } from "./ResizeModals";
 import { HoldsPanel } from "./HoldsPanel";
 import { MoveBlockModal } from "./MoveBlockModal";
@@ -5214,6 +5224,14 @@ function ReconciliationModal({
         {isLoading && (
           <p className="text-sm text-muted-foreground">Loading report…</p>
         )}
+        {!!report?.not_probed && (
+          <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            {countNoun(report.not_probed, "address", "addresses")} could not be
+            pinged in the last sweep, so{" "}
+            {report.not_probed === 1 ? "it is" : "they are"} not listed under
+            Allocated but not seen.
+          </p>
+        )}
         {report && (
           <div className="space-y-4">
             {buckets.map((b) => (
@@ -8468,17 +8486,6 @@ const SUBNET_STATUSES = [
 
 // ─── DNS Sync Modal ──────────────────────────────────────────────────────────
 
-// One missing row per IP, record type AND zone: an address with extra zones
-// (#2107) can be missing its A in more than one zone, and a key without the
-// zone collapsed those rows into one selection and one React key.
-function missingKey(m: {
-  ip_id: string;
-  record_type: string;
-  zone_id: string;
-}): string {
-  return `${m.ip_id}:${m.record_type}:${m.zone_id}`;
-}
-
 type DnsSyncScope =
   | { kind: "subnet"; id: string; label: string }
   | { kind: "block"; id: string; label: string }
@@ -8531,11 +8538,21 @@ export function DnsSyncModal({
   } | null>(null);
   const [backfillError, setBackfillError] = useState<string | null>(null);
 
-  const { data, isLoading, error, refetch, isFetching } = useQuery({
+  const {
+    data: cachedOrRead,
+    error,
+    refetch,
+    isFetching,
+    isFetchedAfterMount,
+  } = useQuery({
     queryKey: ["dns-sync-preview", scope.kind, scope.id],
     queryFn: fetchPreview,
     refetchOnMount: "always",
   });
+  // The subnet page reads the same key, so the cache may hold an older report.
+  // The ticks are taken from the first one shown (#6070): show only one read
+  // since the dialog opened.
+  const data = isFetchedAfterMount ? cachedOrRead : undefined;
   // #1840 — a subnet wider than a /24 has a reverse zone per /24; an older
   // API sends only the first one.
   const reverseZoneNames: string[] = data?.reverse_zone_names?.length
@@ -8544,35 +8561,43 @@ export function DnsSyncModal({
       ? [data.reverse_zone_name]
       : [];
 
-  // Per-row selection. Empty Set = nothing chosen → Apply disabled.
+  // The report the operator has looked at, and what they ticked in it. A
+  // later read (tab switch, reconnect, Re-check) never changes a tick: rows
+  // that appeared, changed or went are named, and Apply waits until the
+  // operator has checked them (#6070). See ``dns-sync-selection.ts``.
+  const [reviewed, setReviewed] = useState<DnsSyncPreview | null>(null);
   const [selMissing, setSelMissing] = useState<Set<string>>(new Set());
   const [selMismatched, setSelMismatched] = useState<Set<string>>(new Set());
   const [selStale, setSelStale] = useState<Set<string>>(new Set());
   const [result, setResult] = useState<DnsSyncCommitResult | null>(null);
 
-  // Missing and mismatched rows start selected, so the common case (publish
-  // what IPAM expects) is one click; the operator can untick a row to skip a
-  // suspected manual edit. Stale rows start UNselected (#2577): each one is a
-  // permanent delete pushed to the DNS server, and a delete must be the
-  // operator's explicit choice, never the default a single Apply carries.
   useEffect(() => {
-    if (!data) return;
-    setSelMissing(new Set(data.missing.map((m) => missingKey(m))));
-    setSelMismatched(new Set(data.mismatched.map((m) => m.record_id)));
-    setSelStale(new Set());
-  }, [data]);
+    if (!data || reviewed) return;
+    const ticks = defaultTicks(data);
+    setReviewed(data);
+    setSelMissing(ticks.missing);
+    setSelMismatched(ticks.mismatched);
+    setSelStale(ticks.stale);
+  }, [data, reviewed]);
+
+  const ticked = keptTicks(data, {
+    missing: selMissing,
+    mismatched: selMismatched,
+    stale: selStale,
+  });
+  const changes = data && reviewed ? previewChanges(reviewed, data) : null;
 
   const commitMut = useMutation({
     // The selection is passed in at click time rather than read from this
     // render's closure: React Query refreshes ``mutationFn`` in an effect, so
     // a fast click could otherwise commit an earlier, emptier selection
     // (#2725). The Apply label reads the same state, so the two always agree.
-    mutationFn: async (sel: {
-      missing: Set<string>;
-      mismatched: Set<string>;
-      stale: Set<string>;
-    }) => {
-      if (!data) throw new Error("No preview");
+    // The report goes with it: ``skip_records`` must be taken from the rows
+    // the operator saw, not from one read while the backfill ran.
+    mutationFn: async ({
+      preview,
+      ...sel
+    }: DnsSyncTicks & { preview: DnsSyncPreview }) => {
       // #516 — ensure reverse (PTR) zones exist before creating PTRs.
       // Idempotent; runs here (on Apply) rather than on modal open. A
       // failure is surfaced but non-fatal — A records still commit and any
@@ -8592,14 +8617,14 @@ export function DnsSyncModal({
       // (#2471) and are not written; an existing record changes only when
       // its Mismatched row is in ``update_record_ids`` (#3081).
       const ipIds = new Set<string>();
-      for (const m of data.missing) {
+      for (const m of preview.missing) {
         if (sel.missing.has(missingKey(m))) ipIds.add(m.ip_id);
       }
       return commitFn({
         create_for_ip_ids: Array.from(ipIds),
         update_record_ids: Array.from(sel.mismatched),
         delete_stale_record_ids: Array.from(sel.stale),
-        skip_records: data.missing
+        skip_records: preview.missing
           .filter((m) => !sel.missing.has(missingKey(m)))
           .map((m) => ({
             ip_id: m.ip_id,
@@ -8629,7 +8654,10 @@ export function DnsSyncModal({
     },
   });
 
-  const totalSelected = selMissing.size + selMismatched.size + selStale.size;
+  const totalSelected =
+    ticked.missing.size + ticked.mismatched.size + ticked.stale.size;
+  // While Apply runs, and after it, the report moves because of this dialog.
+  const mustReview = !result && !commitMut.isPending && changes !== null;
 
   function toggle(
     set: Set<string>,
@@ -8712,13 +8740,25 @@ export function DnsSyncModal({
               Reverse-zone backfill skipped: {backfillError}
             </div>
           )}
-          {isLoading && (
+          {!isFetchedAfterMount && (
             <p className="text-sm text-muted-foreground">Computing drift…</p>
           )}
           {error && (
             <FormError className="text-sm">
               Failed to load preview. {formatApiError(error)}
             </FormError>
+          )}
+          {mustReview && changes && (
+            <DnsSyncChangeNotice
+              changes={changes}
+              ticked={ticked}
+              onChecked={() => {
+                setReviewed(data ?? null);
+                setSelMissing(ticked.missing);
+                setSelMismatched(ticked.mismatched);
+                setSelStale(ticked.stale);
+              }}
+            />
           )}
           {data && (
             <>
@@ -8799,11 +8839,19 @@ export function DnsSyncModal({
               {data.missing.length === 0 &&
                 data.mismatched.length === 0 &&
                 data.stale.length === 0 &&
-                !result && (
+                !result &&
+                (data.reverse_zone_skipped_reason || data.reverse_view_gap ? (
+                  // Not a green check while PTRs are not where they are
+                  // looked up (#5927).
+                  <p className="text-sm text-amber-700 dark:text-amber-400">
+                    No drift in the records checked, but see the reverse zone
+                    warning above.
+                  </p>
+                ) : (
                   <p className="text-sm text-emerald-600">
                     ✓ In sync — no drift detected.
                   </p>
-                )}
+                ))}
 
               {/* Missing */}
               {data.missing.length > 0 && (
@@ -8811,11 +8859,11 @@ export function DnsSyncModal({
                   title="Missing in DNS"
                   description="IPAM expects these records but they don't exist (or were deleted out-of-band). Selecting will re-create them via the agent."
                   count={data.missing.length}
-                  selected={selMissing.size}
+                  selected={ticked.missing.size}
                   onToggleAll={() =>
                     toggleAll(
                       data.missing.map((m) => missingKey(m)),
-                      selMissing,
+                      ticked.missing,
                       setSelMissing,
                     )
                   }
@@ -8825,7 +8873,7 @@ export function DnsSyncModal({
                     return (
                       <DriftRow
                         key={key}
-                        checked={selMissing.has(key)}
+                        checked={ticked.missing.has(key)}
                         onToggle={() => toggle(selMissing, setSelMissing, key)}
                         type={m.record_type}
                         zone={m.zone_name}
@@ -8843,11 +8891,11 @@ export function DnsSyncModal({
                   title="Mismatched"
                   description="The record exists but the name or value differs from what IPAM would create today. Selecting will overwrite the record."
                   count={data.mismatched.length}
-                  selected={selMismatched.size}
+                  selected={ticked.mismatched.size}
                   onToggleAll={() =>
                     toggleAll(
                       data.mismatched.map((m) => m.record_id),
-                      selMismatched,
+                      ticked.mismatched,
                       setSelMismatched,
                     )
                   }
@@ -8855,7 +8903,7 @@ export function DnsSyncModal({
                   {data.mismatched.map((m) => (
                     <DriftRow
                       key={m.record_id}
-                      checked={selMismatched.has(m.record_id)}
+                      checked={ticked.mismatched.has(m.record_id)}
                       onToggle={() =>
                         toggle(selMismatched, setSelMismatched, m.record_id)
                       }
@@ -8884,11 +8932,11 @@ export function DnsSyncModal({
                   title="Stale records"
                   description="Auto-generated records IPAM no longer wants (the reason is shown under each one). None are selected by default: selecting one will permanently delete it and push the delete to the DNS server."
                   count={data.stale.length}
-                  selected={selStale.size}
+                  selected={ticked.stale.size}
                   onToggleAll={() =>
                     toggleAll(
                       data.stale.map((s) => s.record_id),
-                      selStale,
+                      ticked.stale,
                       setSelStale,
                     )
                   }
@@ -8896,7 +8944,7 @@ export function DnsSyncModal({
                   {data.stale.map((s) => (
                     <DriftRow
                       key={s.record_id}
-                      checked={selStale.has(s.record_id)}
+                      checked={ticked.stale.has(s.record_id)}
                       onToggle={() =>
                         toggle(selStale, setSelStale, s.record_id)
                       }
@@ -8948,13 +8996,11 @@ export function DnsSyncModal({
                   {!closeOnly && data && (
                     <button
                       onClick={() =>
-                        commitMut.mutate({
-                          missing: selMissing,
-                          mismatched: selMismatched,
-                          stale: selStale,
-                        })
+                        commitMut.mutate({ ...ticked, preview: data })
                       }
-                      disabled={totalSelected === 0 || commitMut.isPending}
+                      disabled={
+                        totalSelected === 0 || commitMut.isPending || mustReview
+                      }
                       className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
                     >
                       {commitMut.isPending
@@ -9120,6 +9166,67 @@ export function OrphansModal({
         </div>
       </div>
     </Modal>
+  );
+}
+
+const DRIFT_BUCKET_LABEL: Record<DnsSyncRow["bucket"], string> = {
+  missing: "Missing",
+  mismatched: "Mismatched",
+  stale: "Stale",
+};
+
+function driftRowText({ bucket, row }: DnsSyncRow): string {
+  if (bucket === "missing")
+    return `${row.expected_name} → ${row.expected_value}`;
+  if (bucket === "mismatched")
+    return `${row.current_name} → ${row.current_value}, expected ${row.expected_name} → ${row.expected_value}`;
+  return `${row.name} → ${row.value}`;
+}
+
+/** The rows that moved since the operator last looked, by name (#6070). */
+function DnsSyncChangeNotice({
+  changes,
+  ticked,
+  onChecked,
+}: {
+  changes: DnsSyncChanges;
+  ticked: DnsSyncTicks;
+  onChecked: () => void;
+}) {
+  const state = (r: DnsSyncRow) =>
+    ticked[r.bucket].has(r.key) ? "still ticked" : "not ticked";
+  const rows = [
+    ...changes.added.map((r) => ["New", r, state(r)] as const),
+    ...changes.changed.map((r) => ["Changed", r, state(r)] as const),
+    ...changes.removed.map((r) => ["No longer listed", r, ""] as const),
+  ];
+  return (
+    <div
+      role="alert"
+      className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm"
+    >
+      <p className="font-medium">
+        This list changed while the dialog was open. Nothing was ticked for you:
+        check the list before you continue.
+      </p>
+      <ul className="space-y-1">
+        {rows.map(([what, r, note]) => (
+          <li key={`${r.bucket}:${r.key}`} className="break-words">
+            {what}: {DRIFT_BUCKET_LABEL[r.bucket]} {r.row.record_type}{" "}
+            <span className="break-all font-mono">{driftRowText(r)}</span> in{" "}
+            {r.row.zone_name}
+            {note && <span className="text-muted-foreground"> ({note})</span>}
+          </li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        className="rounded-md border bg-background px-3 py-1.5 text-sm hover:bg-muted"
+        onClick={onChecked}
+      >
+        I have checked the changes
+      </button>
+    </div>
   );
 }
 
@@ -10121,6 +10228,12 @@ type DhcpServerSyncState =
   | { status: "done"; result: DHCPLeaseSyncResult }
   | { status: "error"; error: string };
 
+/** What the reads behind the sync say about there being a server to ask. */
+type DhcpSyncLookup =
+  | { status: "loading" }
+  | { status: "failed"; error: unknown; what: string }
+  | { status: "ready"; emptyGroups: string[] };
+
 function useDhcpSync(subnetId: string, enabled: boolean) {
   const qc = useQueryClient();
   // #1068 — DHCP can be switched off wholesale; these reads 404 then.
@@ -10129,18 +10242,20 @@ function useDhcpSync(subnetId: string, enabled: boolean) {
   // reload before the real state is known.
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
   const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
-  const { data: scopes = [] } = useQuery({
+  const scopesQuery = useQuery({
     queryKey: ["dhcp-scopes-subnet", subnetId],
     queryFn: () => dhcpApi.listScopesBySubnet(subnetId),
     enabled: enabled && dhcpOn,
   });
-  const { data: servers = [] } = useQuery({
+  const serversQuery = useQuery({
     queryKey: ["dhcp-servers"],
     queryFn: () => dhcpApi.listServers(),
     // Shares the ["dhcp-servers"] key with the dashboard, so an ungated
     // 404 here would poison that cache entry for the whole app.
     enabled: enabled && dhcpOn,
   });
+  const scopes = scopesQuery.data ?? [];
+  const servers = serversQuery.data ?? [];
   // Under the group-centric model, a scope targets a group, and every
   // member of that group serves the subnet. Fan the sync out to every
   // DHCP server whose group is hosting any scope for this subnet.
@@ -10156,6 +10271,39 @@ function useDhcpSync(subnetId: string, enabled: boolean) {
     ),
   );
   const serverNames = new Map(servers.map((s) => [s.id, s.name]));
+  // Scope groups with nobody to sync from: named, since "no scope" is not it.
+  const emptyGroupIds = serversQuery.data
+    ? Array.from(scopeGroupIds).filter(
+        (id) => !servers.some((s) => s.server_group_id === id),
+      )
+    : [];
+  const groupsQuery = useQuery({
+    queryKey: ["dhcp-groups"],
+    queryFn: () => dhcpApi.listGroups(),
+    enabled: enabled && dhcpOn && emptyGroupIds.length > 0,
+  });
+  const emptyGroups = emptyGroupIds.map(
+    (id) => groupsQuery.data?.find((g) => g.id === id)?.name ?? id.slice(0, 8),
+  );
+  // An empty list means nothing until both reads have answered (#6084).
+  let lookup: DhcpSyncLookup = { status: "ready", emptyGroups };
+  if (!dhcpFeatureReady || (dhcpOn && scopesQuery.isPending)) {
+    lookup = { status: "loading" };
+  } else if (scopesQuery.isError && !scopesQuery.data) {
+    lookup = {
+      status: "failed",
+      error: scopesQuery.error,
+      what: "this subnet's DHCP scopes",
+    };
+  } else if (scopes.length > 0 && serversQuery.isPending) {
+    lookup = { status: "loading" };
+  } else if (scopes.length > 0 && !serversQuery.data) {
+    lookup = {
+      status: "failed",
+      error: serversQuery.error,
+      what: "the DHCP servers",
+    };
+  }
   const [state, setState] = useState<Map<string, DhcpServerSyncState>>(
     new Map(),
   );
@@ -10206,27 +10354,53 @@ function useDhcpSync(subnetId: string, enabled: boolean) {
     qc.invalidateQueries({ queryKey: ["dns-sync-summary", subnetId] });
   }, [allDone, qc, subnetId]);
 
-  return { serverIds, serverNames, state, allDone };
+  return { serverIds, serverNames, state, allDone, lookup };
 }
 
 function DhcpSyncSummaryBody({
   serverIds,
   serverNames,
   state,
+  lookup,
 }: {
   serverIds: string[];
   serverNames: Map<string, string>;
   state: Map<string, DhcpServerSyncState>;
+  lookup: DhcpSyncLookup;
 }) {
+  if (lookup.status === "loading") {
+    return (
+      <p className="text-sm text-muted-foreground">Checking DHCP scopes…</p>
+    );
+  }
+  if (lookup.status === "failed") {
+    return (
+      <p role="alert" className="text-sm">
+        <ListReadError error={lookup.error} what={lookup.what} />
+      </p>
+    );
+  }
+  const { emptyGroups } = lookup;
+  const emptyNote =
+    emptyGroups.length === 1
+      ? `server group “${emptyGroups[0]}” has no server`
+      : `server groups ${emptyGroups.map((n) => `“${n}”`).join(", ")} have no server`;
   if (serverIds.length === 0) {
     return (
       <p className="text-sm text-muted-foreground">
-        No DHCP scopes are attached to this subnet — nothing to sync.
+        {emptyGroups.length > 0
+          ? `This subnet has a DHCP scope, but ${emptyNote} — nothing to sync. Add a DHCP server to the group first.`
+          : "No DHCP scopes are attached to this subnet — nothing to sync."}
       </p>
     );
   }
   return (
     <div className="space-y-2">
+      {emptyGroups.length > 0 && (
+        <p className="text-xs text-muted-foreground">
+          Not synced: {emptyNote}.
+        </p>
+      )}
       {serverIds.map((serverId) => {
         const s = state.get(serverId) ?? { status: "pending" as const };
         const name = serverNames.get(serverId) ?? serverId.slice(0, 8);
@@ -10340,7 +10514,7 @@ export function DhcpSyncModal({
   subnetId: string;
   onClose: () => void;
 }) {
-  const { serverIds, serverNames, state, allDone } = useDhcpSync(
+  const { serverIds, serverNames, state, allDone, lookup } = useDhcpSync(
     subnetId,
     true,
   );
@@ -10350,6 +10524,7 @@ export function DhcpSyncModal({
         serverIds={serverIds}
         serverNames={serverNames}
         state={state}
+        lookup={lookup}
       />
       <div className="mt-4 flex justify-end">
         <button
@@ -10371,7 +10546,7 @@ export function DhcpSyncModal({
 // per-row selection, so the modal just shows a drift summary and chains
 // into the full ``DnsSyncModal`` when the user clicks "Review DNS
 // changes…".
-function SyncAllModal({
+export function SyncAllModal({
   subnet,
   onOpenDnsDetails,
   onClose,
@@ -10380,7 +10555,7 @@ function SyncAllModal({
   onOpenDnsDetails: () => void;
   onClose: () => void;
 }) {
-  const { serverIds, serverNames, state, allDone } = useDhcpSync(
+  const { serverIds, serverNames, state, allDone, lookup } = useDhcpSync(
     subnet.id,
     true,
   );
@@ -10403,6 +10578,7 @@ function SyncAllModal({
             serverIds={serverIds}
             serverNames={serverNames}
             state={state}
+            lookup={lookup}
           />
         </section>
 
@@ -10413,11 +10589,24 @@ function SyncAllModal({
           {dnsLoading && (
             <p className="text-xs text-muted-foreground">Checking drift…</p>
           )}
-          {dnsSummary && !dnsSummary.has_drift && (
-            <p className="text-sm text-emerald-600 dark:text-emerald-400">
-              In sync — no DNS drift detected.
-            </p>
-          )}
+          {dnsSummary &&
+            !dnsSummary.has_drift &&
+            (dnsSummary.reverse_zone_skipped_reason ||
+            dnsSummary.reverse_view_gap ? (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-400">
+                <p className="font-medium">
+                  No drift in the records checked, but:
+                </p>
+                <p className="mt-1">
+                  {dnsSummary.reverse_zone_skipped_reason}{" "}
+                  {dnsSummary.reverse_view_gap}
+                </p>
+              </div>
+            ) : (
+              <p className="text-sm text-emerald-600 dark:text-emerald-400">
+                In sync — no DNS drift detected.
+              </p>
+            ))}
           {dnsSummary && dnsSummary.has_drift && (
             <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
               <p className="font-medium text-amber-700 dark:text-amber-400">
@@ -11355,10 +11544,10 @@ export function MacHistoryModal({
     <Modal title={`MAC history — ${address.address}`} onClose={onClose} wide>
       <div className="space-y-3">
         <p className="text-xs text-muted-foreground">
-          Every distinct MAC ever assigned to this IP, newest activity first.
-          <code className="font-mono">last_seen</code> bumps on every IP write
-          that carries the same MAC; a MAC change appends a new row instead of
-          overwriting the previous one.
+          Every distinct MAC seen on or written to this IP, newest activity
+          first. <code className="font-mono">Last seen</code> is the latest
+          sighting on the network, or the latest write for a MAC never seen
+          there. A MAC change adds a row and keeps the previous one.
         </p>
         {isLoading ? (
           <p className="text-sm text-muted-foreground">Loading…</p>

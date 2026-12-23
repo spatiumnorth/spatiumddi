@@ -537,6 +537,8 @@ async def test_an_agent_that_predates_view_keys_is_still_read_with_the_group_key
     assert [k.name for k in predates_view_keys.seen] == [
         view_transfer_key(_LEGACY, "lab").name,
         _LEGACY.name,
+        # #6024 — asked whether it knows another view's key: it knows none.
+        view_transfer_key(_LEGACY, "internal").name,
     ]
     (entry,) = report.servers
     assert entry.status == "ok"
@@ -564,7 +566,8 @@ async def test_badkey_on_every_key_says_what_it_means_under_views(
     assert "didn't know the key" in entry.error
     assert "'internal'" in entry.error
     assert "applied its current configuration" in entry.error
-    assert len(predates_view_keys.seen) == 2
+    # The view key, the group key, then the other view's key (#6024).
+    assert len(predates_view_keys.seen) == 3
 
 
 async def test_a_failure_other_than_badkey_is_not_retried(

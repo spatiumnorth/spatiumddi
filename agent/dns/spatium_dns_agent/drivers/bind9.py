@@ -86,6 +86,7 @@ NAMED_CONF_SKELETON = """\
 {allow_recursion}    allow-query {{ {allow_query}; }};
 {allow_query_cache}    {allow_transfer}
 {blackhole}    dnssec-validation {dnssec};
+    trust-anchor-telemetry {trust_anchor_telemetry};
     key-directory "/var/cache/bind/keys";
     check-integrity no;
     version "none";
@@ -1095,6 +1096,75 @@ def _format_forwarder(entry: str, opts: dict[str, Any]) -> str:
     return out
 
 
+# #6050 — a top-level ``dnssec-policy`` block as ``_render_dnssec_policies``
+# writes it: the only text copied out of named.conf for the second look, so no
+# key statement or include goes with it.
+_POLICY_BLOCK = re.compile(r'^dnssec-policy "([^"\n]+)" \{\n.*?^\};\n', re.MULTILINE | re.DOTALL)
+# For all of the policy checks together.
+_POLICY_CHECK_TIMEOUT_S = 30.0
+# Refused policies named in one report; the control plane keeps 2000 characters.
+_POLICY_REPORT_MAX = 5
+
+
+def _explain_silent_refusal(conf: str, scratch: Path, silent: str) -> str:
+    """What to report when ``named-checkconf`` refused ``conf`` without a word.
+
+    BIND 9.20 prints nothing when it refuses a ``dnssec-policy`` used by a zone
+    inside a ``view``, but gives its reason when the policy stands alone. So
+    each policy is checked in a file of its own, which also says which one it
+    is. ``silent`` is the report of the run that said nothing.
+    """
+    deadline = time.monotonic() + _POLICY_CHECK_TIMEOUT_S
+    refused: list[str] = []
+    total = unchecked = 0
+    for match in _POLICY_BLOCK.finditer(conf):
+        total += 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            unchecked += 1
+            continue
+        try:
+            with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+                path = Path(tmp) / "policy.conf"
+                path.write_text(match.group(0))
+                res = subprocess.run(
+                    ["named-checkconf", str(path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=remaining,
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            unchecked += 1
+            continue
+        if res.returncode < 0:
+            unchecked += 1
+        elif res.returncode > 0:
+            said = (res.stdout or "").strip() or (res.stderr or "").strip()
+            own_line = re.compile(rf"^{re.escape(str(path))}:\d+: ")
+            reason = "; ".join(own_line.sub("", line) for line in said.splitlines())
+            refused.append(
+                f'DNSSEC policy "{match.group(1)}" is refused: '
+                f"{reason or 'no reason given'}"
+            )
+    if refused:
+        more = len(refused) - _POLICY_REPORT_MAX
+        if more > 0:
+            refused[_POLICY_REPORT_MAX:] = [f"and {more} more refused policies"]
+        return "\n".join(refused)
+    if unchecked:
+        looked = f"{unchecked} of {total} DNSSEC policies could not be checked on their own"
+    elif total:
+        looked = f"each DNSSEC policy ({total}) is accepted on its own"
+    else:
+        looked = "the config defines no DNSSEC policy to check on its own"
+    return (
+        f"{silent}. named-checkconf gave no reason, and {looked}. Check what "
+        "changed last in this server group: its views, the zones in them, its "
+        "DNSSEC settings and its options"
+    )
+
+
 #: BIND 9.20's range for a ``dnssec-policy`` key lifetime in days (#3411),
 #: verified against named-checkconf 9.20.30: a negative count is not a
 #: duration, past 49710 days it no longer fits BIND's 32-bit seconds, and a KSK
@@ -1217,6 +1287,15 @@ def _zone_line_refusal(name: Any, value: Any) -> str | None:
         return "its owner name is blank or contains whitespace or a control character"
     if _RDATA_CONTROL_RE.search(value):
         return "its value contains a newline or control character"
+    return None
+
+
+def _wildcard_ns_refusal(name: str, rtype: str) -> str | None:
+    """#6098 — BIND refuses a whole zone that holds an NS record at a wildcard
+    owner (``*`` / ``*.x``). The control plane refuses it now; a row stored
+    before it did is left out, so the rest of the zone loads."""
+    if rtype == "NS" and str(name).split(".", 1)[0] == "*":
+        return "BIND does not allow an NS record at a wildcard name (RFC 4592)"
     return None
 
 
@@ -1904,6 +1983,102 @@ def _render_dnssec_policies(policies: list[dict[str, Any]]) -> str:
     return out
 
 
+# #6011 — a signed zone moving from a KSK + ZSK policy to one combined key (CSK)
+# goes through a policy that keeps its KSK beside the new CSK until the old ZSK
+# is gone. Moved at once, BIND's pass that removes the ZSK can leave the zone
+# with no signatures at all: ``zone_sign()`` (9.20) re-signs with the first key
+# of each role, and when the old KSK sorts before the CSK it counts as "a KSK
+# has signed", so the CSK is skipped, its ZSK half included. On the transition
+# policy ``rndc sign`` has the CSK sign every name while the ZSK's signatures
+# are still there (``dnssec_guard``), and the pass finds nothing to re-sign.
+# Once the ZSK is gone the zone takes the CSK policy itself and the KSK retires
+# as in any KSK rollover.
+#
+# The KSK has to stay for that: ``rndc sign`` (and unsign + sign) takes a
+# RETIRING KSK's signature off the DNSKEY set, which the parent's DS still
+# points at. A KSK the policy names is not retiring. Nor does ``csk`` + ``zsk``
+# as the step between work: BIND then drops the ZSK's DNSKEY before the CSK has
+# signed the names it covers.
+_CSK_MOVE_PREFIX = "spatium-csk-move--"
+_CSK_LINE = re.compile(r"^([ \t]*)csk lifetime \S+ algorithm (\S+);$", re.MULTILINE)
+# BIND's built-in ``default`` policy: one CSK, every other setting at its default.
+_BUILTIN_DEFAULT_POLICY = (
+    'dnssec-policy "default" {\n'
+    "    keys {\n"
+    "        csk lifetime unlimited algorithm ecdsap256sha256;\n"
+    "    };\n"
+    "};\n"
+)
+
+
+def _key_state_files(key_dir: str) -> dict[str, list[str]]:
+    """The ``.state`` file names in the key directory, by zone. One listing for
+    all zones: the directory holds every zone's keys."""
+    out: dict[str, list[str]] = {}
+    try:
+        names = os.listdir(key_dir)
+    except OSError:
+        return out
+    for name in names:
+        if name.endswith(".state") and (zone := _key_zone(name)) is not None:
+            out.setdefault(zone, []).append(name)
+    return out
+
+
+def _key_states(names: Iterable[str], key_dir: str) -> list[dict[str, str]]:
+    """Each of ``names``' ``.state`` files, as ``{field: value}``."""
+    out: list[dict[str, str]] = []
+    for name in names:
+        try:
+            text = Path(key_dir, name).read_text()
+        except OSError:
+            continue
+        fields: dict[str, str] = {}
+        for line in text.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key.strip()] = value.strip().lower()
+        out.append(fields)
+    return out
+
+
+def _csk_move_in_progress(names: Iterable[str], algorithm: str, key_dir: str) -> bool:
+    """True while a zone, whose key state files are ``names``, still has a KSK
+    it has not retired and a separate ZSK in its DNSKEY set, both of the CSK's
+    ``algorithm``. Read from BIND's own key state, so it holds across restarts.
+    (A different algorithm is an algorithm rollover, which the CSK signs in full
+    anyway.)"""
+    number = str(_DNSSEC_ALGO_NUM.get(algorithm.upper(), ""))
+    keys = [k for k in _key_states(names, key_dir) if k.get("Algorithm") == number]
+    kept_ksk = any(
+        k.get("KSK") == "yes" and k.get("ZSK") == "no" and k.get("GoalState") == "omnipresent"
+        for k in keys
+    )
+    zsk_published = any(
+        k.get("KSK") == "no"
+        and k.get("ZSK") == "yes"
+        and k.get("DNSKEYState") in ("rumoured", "omnipresent", "unretentive")
+        for k in keys
+    )
+    return kept_ksk and zsk_published
+
+
+def _csk_move_policy(block: str) -> tuple[str, str] | None:
+    """``(block, algorithm)`` of the transition policy for a CSK policy block,
+    or None when the policy is not a single CSK."""
+    m = _CSK_LINE.search(block)
+    name = re.match(r'dnssec-policy "([^"]+)"', block)
+    if m is None or name is None:
+        return None
+    indent, algorithm = m.group(1), m.group(2)
+    ksk = f"{indent}ksk lifetime unlimited algorithm {algorithm};\n"
+    moved = block[: m.start()] + ksk + block[m.start() :]
+    # At the name's own position: a policy may be called "sec" or "policy",
+    # which the keyword in front of it contains.
+    at = name.start(1)
+    return moved[:at] + _CSK_MOVE_PREFIX + moved[at:], algorithm
+
+
 # How long ``swap_and_reload`` waits for named to report that it loaded the
 # zones it was just told to load (#1224, #1239). ``rndc reload <zone>`` only
 # QUEUES the load and exits 0 even for a file named cannot parse, so the
@@ -1975,7 +2150,8 @@ def _cgroup_cpu_quota(root: Path = Path("/sys/fs/cgroup")) -> float | None:
     cgroup v2 (``cpu.max``: ``<quota|max> <period>``) first, then v1
     (``cpu.cfs_quota_us``, -1 when unbounded). Anything unreadable or
     malformed reads as unbounded; ``_apply_workers`` still caps the pool at
-    ``_APPLY_WORKERS_MAX``, so a wrong read can never size it past that.
+    ``_APPLY_WORKERS_MAX``, so a wrong read can never size it past that, and
+    ``_named_worker_threads`` never asks for more than the CPUs named sees.
     """
     try:
         quota, period = (root / "cpu.max").read_text().split()[:2]
@@ -1996,12 +2172,30 @@ def _cgroup_cpu_quota(root: Path = Path("/sys/fs/cgroup")) -> float | None:
     return None
 
 
+def _affinity_cpus() -> int:
+    """CPUs this process may be scheduled on (sees cpusets, not a CFS quota)."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _named_worker_threads() -> int | None:
+    """The ``named -n`` value for this container, or None to leave it to named.
+
+    Without ``-n``, named starts one worker thread per CPU it detects, which
+    sees a cpuset but not a CFS quota, and a Kubernetes / Docker CPU limit is
+    a quota (#5975). With no quota, nothing is passed.
+    """
+    quota = _cgroup_cpu_quota()
+    if quota is None:
+        return None
+    return max(1, min(_affinity_cpus(), math.ceil(quota)))
+
+
 def _apply_workers() -> int:
     """How many per-zone steps of an apply may run at once (#2180)."""
-    try:
-        cpus = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        cpus = os.cpu_count() or 1
+    cpus = _affinity_cpus()
     quota = _cgroup_cpu_quota()
     if quota is not None:
         cpus = min(cpus, max(1, math.ceil(quota)))
@@ -3594,6 +3788,9 @@ def _ensure_health_key(path: Path, name: str) -> None:
 
 class Bind9Driver(DriverBase):
     rendered_dir_name = "rendered"
+    # #6011 — zone → CSK algorithm, for the zones the last render kept on a
+    # transition policy. Replaced whole by each render.
+    _csk_moves: dict[str, str] = {}
     #: Records the current render left out because their rdata does not parse
     #: (#2510), one ``"<zone>: …"`` line each; surfaced via ``refused_zones``.
     _skipped_records: set[str] | None = None
@@ -3847,6 +4044,9 @@ class Bind9Driver(DriverBase):
             allow_transfer=allow_transfer_opt.rstrip(),
             blackhole=_render_blackhole(opts),
             dnssec=dnssec,
+            # #5976: BIND defaults to yes (RFC 8145 ``_ta-`` queries toward
+            # the root). The key is shipped only when the group opts in.
+            trust_anchor_telemetry="yes" if opts.get("trust_anchor_telemetry") else "no",
             forwarders=fwd_block,
             notify_block=_render_notify_block(opts),
             response_policy=response_policy_block,
@@ -3889,6 +4089,7 @@ class Bind9Driver(DriverBase):
         # BIND's built-in "default" needs none. The key-directory above is
         # where BIND auto-generates + rotates the private keys.
         conf += _render_dnssec_policies(bundle.get("dnssec_policies") or [])
+        conf += self._render_csk_moves(bundle)
         conf += _render_trust_anchors(opts.get("trust_anchors"))
 
         # ``(zone, kind, detail)`` from every zone file written below — logged
@@ -3996,6 +4197,8 @@ class Bind9Driver(DriverBase):
             dnssec_clause = ""
             if zone.get("dnssec_enabled"):
                 pol = zone.get("dnssec_policy_name") or "default"
+                if _zone_key_name(zname) in self._csk_moves:
+                    pol = _CSK_MOVE_PREFIX + pol
                 dnssec_clause = f'dnssec-policy "{pol}"; inline-signing yes; '
             self._primary_rels.add(rel_zfile)
             signed = bool(zone.get("dnssec_enabled"))
@@ -4519,7 +4722,9 @@ class Bind9Driver(DriverBase):
             # character in either field starts a second record of the value's
             # choosing. No legal owner or rdata carries one, so the row is
             # left out and reported, as an unparseable one is below.
-            line_refusal = _zone_line_refusal(name_field, value)
+            line_refusal = _zone_line_refusal(name_field, value) or _wildcard_ns_refusal(
+                name_field, rtype
+            )
             if line_refusal is not None:
                 zname = (zone.get("name") or "").rstrip(".")
                 log.warning(
@@ -4897,6 +5102,10 @@ class Bind9Driver(DriverBase):
                     f"no output (exit status {res.returncode}, "
                     f"command: named-checkconf {check_conf})"
                 )
+                # A refusal with no reason may be a dnssec-policy (#6050). A
+                # killed run refused nothing, so it gets no second look.
+                if res.returncode > 0:
+                    detail = _explain_silent_refusal(conf.read_text(), new_dir, detail)
             raise RuntimeError(f"named-checkconf failed: {detail}")
         self._check_zone_files(new_dir)
 
@@ -7694,9 +7903,11 @@ class Bind9Driver(DriverBase):
                     note="did not spawn a second daemon",
                 )
                 return
-            self.daemon_pid = subprocess.Popen(
-                ["named", "-f", "-c", str(conf_path)]
-            ).pid
+            argv = ["named", "-f", "-c", str(conf_path)]
+            workers = _named_worker_threads()
+            if workers is not None:
+                argv += ["-n", str(workers)]
+            self.daemon_pid = subprocess.Popen(argv).pid
             alive = wait_for_daemon("named", self.daemon_pid)
         # ``wait_for_daemon`` also answers False on its visibility timeout (a
         # child still pre-``execve``, i.e. alive), so a False alone is not an
@@ -7708,7 +7919,8 @@ class Bind9Driver(DriverBase):
             # the exit, and from ``swap_and_reload`` the caller checks.
             log.error("named_exited_during_startup", pid=self.daemon_pid)
             return
-        log.info("named_started", pid=self.daemon_pid)
+        # ``workers`` None: no CPU quota, named counts the CPUs itself.
+        log.info("named_started", pid=self.daemon_pid, workers=workers)
 
     def _health_probes(self) -> list[tuple[str, str] | None]:
         """What to ask: one signed ``(key name, secret)`` per view named in the
@@ -7729,6 +7941,139 @@ class Bind9Driver(DriverBase):
             if m_name and m_secret:
                 out.append((m_name.group(1), m_secret.group(1)))
         return out or [None]
+
+    def _render_csk_moves(self, bundle: dict[str, Any]) -> str:
+        """The transition policies the signed zones of ``bundle`` need (#6011),
+        noting which zones take them."""
+        custom = {
+            str(p.get("name")): _render_dnssec_policies([p])
+            for p in bundle.get("dnssec_policies") or []
+            if p.get("name") and p.get("name") != "default"
+        }
+        self._csk_moves = {}
+        blocks: dict[str, str] = {}
+        states = _key_state_files(DNSSEC_KEY_DIR)
+        for zone in bundle.get("zones") or []:
+            if not zone.get("dnssec_enabled") or zone.get("type", "primary") not in {
+                "primary",
+                "master",
+            }:
+                continue
+            pol = zone.get("dnssec_policy_name") or "default"
+            block = _BUILTIN_DEFAULT_POLICY if pol == "default" else custom.get(pol, "")
+            move = _csk_move_policy(block)
+            name = str(zone.get("name") or "")
+            keys = states.get(_zone_key_name(name), [])
+            if move is None or not _csk_move_in_progress(keys, move[1], DNSSEC_KEY_DIR):
+                continue
+            blocks[pol], self._csk_moves[_zone_key_name(name)] = move
+        if self._csk_moves:
+            log.info(
+                "dnssec_csk_move_in_progress",
+                zones=len(self._csk_moves),
+                sample=sorted(self._csk_moves)[:5],
+            )
+        return "".join(blocks[k] for k in sorted(blocks))
+
+    def csk_moves_finished(self) -> frozenset[str]:
+        """Zones rendered with a transition policy that have lost their old ZSK,
+        so the next render gives them the CSK policy itself (#6011)."""
+        if not self._csk_moves:
+            return frozenset()
+        states = _key_state_files(DNSSEC_KEY_DIR)
+        return frozenset(
+            zone
+            for zone, algorithm in self._csk_moves.items()
+            if not _csk_move_in_progress(states.get(zone, []), algorithm, DNSSEC_KEY_DIR)
+        )
+
+    def csk_move_zones(self) -> frozenset[str]:
+        """The zones the last render put on a transition policy (#6011)."""
+        return frozenset(self._csk_moves)
+
+    def has_retired_key(self, zone: str) -> bool:
+        """Whether one of ``zone``'s keys has been, or is being, taken out of
+        use. A zone signed for the first time has none (#6011)."""
+        names = _key_state_files(DNSSEC_KEY_DIR).get(_zone_key_name(zone), [])
+        return any(k.get("GoalState") == "hidden" for k in _key_states(names, DNSSEC_KEY_DIR))
+
+    def resign_from_raw(self, zones: list[tuple[str, str | None]]) -> None:
+        """Sign ``zones`` again from their raw copies, as a start does (#6011).
+
+        Every view's signed copy of a name is signed again (the key files are
+        shared). A copy the live config does not sign is left alone: it may have
+        been unsigned since the watch looked, or be another view's own.
+
+        named keeps a signed zone's signed copy in memory and on disk, and a
+        reload keeps both. So each zone is taken out of the configuration,
+        its signed copy removed, and put back: named then signs it afresh, with
+        every key it has, the DNSKEY set included. Records taken by RFC 2136
+        are written to the raw file first. Must not run beside an apply.
+        """
+        conf = self.state_dir / self.rendered_dir_name / "named.conf"
+        base = self._rndc_base()
+        names = {_zone_key_name(zone) for zone, _view in zones}
+        original = conf.read_text()
+        kept: list[str] = []
+        files: set[str] = set()
+        taken: dict[tuple[str, str | None], str] = {}
+        view: str | None = None
+        for line in original.splitlines(keepends=True):
+            if block := re.match(r'view "([^"]+)" \{', line):
+                view = block.group(1)
+            m = re.match(r'\s*zone "([^"]+)" \{', line)
+            if m is None or _zone_key_name(m.group(1)) not in names:
+                kept.append(line)
+                continue
+            key = _zone_key_name(m.group(1))
+            shared = re.search(r'\{ in-view "([^"]+)"; \};', line)
+            if shared and (key, shared.group(1)) in taken:
+                continue  # it goes with the copy it refers to
+            path = re.search(r'\bfile "([^"]+)";', line)
+            if path and "dnssec-policy " in line:
+                files.add(path.group(1))
+                taken[(key, view)] = m.group(1)
+                continue
+            kept.append(line)
+        if not files:
+            return
+        serials: dict[tuple[str, str | None], int] = {}
+        for (_key, view), zone in taken.items():
+            scope = [zone, "in", view] if view else [zone]
+            _rndc_run(base, "sync", *scope)
+            rc, out, _err = _rndc_run(base, "zonestatus", *scope)
+            serial = _zonestatus_signed_serial(out) if rc == 0 else None
+            if serial is not None:
+                serials[(zone, view)] = serial
+        try:
+            _write_new_inode(conf, "".join(kept).encode())
+            rc, out, err = _rndc_run(base, "reconfig")
+            if rc != 0:
+                raise RuntimeError(f"rndc reconfig: {_first_line(err, out)}")
+            for file in files:
+                for suffix in (".signed", _NAMED_SIGNED_JOURNAL_SUFFIX, ".jbk"):
+                    Path(file + suffix).unlink(missing_ok=True)
+        finally:
+            _write_new_inode(conf, original.encode())
+            rc, out, err = _rndc_run(base, "reconfig")
+            if rc != 0:
+                log.error("dnssec_resign_reconfig_failed", error=_first_line(err, out))
+        # The new signed copy starts from the raw serial; secondaries would
+        # not take it until it passed the one served before.
+        for (zone, view), serial in serials.items():
+            scope = [zone, "in", view] if view else [zone]
+            _rndc_run(base, "signing", "-serial", str((serial + 1) % 2**32 or 1), *scope)
+        log.info("dnssec_zones_resigned_from_raw", zones=sorted(names)[:20], count=len(names))
+
+    def view_probe(self, n: int) -> tuple[str, str] | None:
+        """``(key name, secret)`` that selects the ``n``-th named view (from 0),
+        as ``render`` numbered the health keys."""
+        try:
+            text = (self.state_dir / HEALTH_KEYS_DIR_NAME / f"{n + 1}.key").read_text()
+        except OSError:
+            return None
+        m = _HEALTH_KEY_SECRET.search(text)
+        return (_HEALTH_KEY_NAME.format(n=n + 1), m.group(1)) if m else None
 
     def wait_until_serving(self, timeout_s: float) -> bool:
         """Wait until every view answers the health zone to an RD=1 query (#5596).

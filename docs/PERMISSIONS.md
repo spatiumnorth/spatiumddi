@@ -293,7 +293,7 @@ A route missing from the map admits no type-level grant at all, and
 | `/addresses/{id}` reads, address search, stale-IP / hygiene / vendor reports | `ip_address` |
 | Address writes: create, next-IP, bulk-allocate, edit, delete, aliases, bulk edit / delete, profile, wake, stale-IP deprecate, address import | `subnet` (the action of the method; the handler also checks the row's subnet, or an address set covering the address, #103) |
 | `/nat-mappings…` | `nat_mapping` |
-| `/templates…` | `manage_ipam_templates`; applying one (`/apply`, `/reapply-all`) also needs `write` on the block or subnet it is stamped onto, and on `subnet` when it carves child subnets |
+| `/templates…` | `manage_ipam_templates`; applying one (`/apply`, `/reapply-all`) also needs `write` on the block or subnet it is stamped onto, and on `subnet` when it carves child subnets. Applying follows the same rules as editing: a grant scoped to that one block or subnet cannot stamp a binding or DNS zone that the edit would refuse |
 
 A route whose answer carries several types needs each of them:
 
@@ -538,7 +538,9 @@ a `denied` row (`endpoint` as the resource, the method and path as the display)
 when the caller was authenticated and no gate already wrote one. Prefer a gate,
 or `SuperAdmin` for a superadmin-only handler, because the row then names the
 permission refused. A refusal with no request to attribute (the approval engine)
-leaves no row.
+leaves no row. Where a route needs `action` on several types at once, the row
+names the first of them the caller does not hold (#6126); the 403 itself lists
+all of them.
 
 ## The console mirrors the server, it does not enforce
 

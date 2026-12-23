@@ -188,9 +188,16 @@ data:
 
         # Same nginx-local healthcheck as the :80 block, so a probe
         # pointed at either port answers without touching an upstream.
+        # #5722: and 503 once the pod is draining (the preStop hook's
+        # /tmp/spatium-draining), so the pod leaves the Service and MetalLB
+        # stops announcing the VIP from its node while nginx still serves.
+        # Must not diverge from frontend/default.conf.template.
         location = /nginx-health {
             access_log off;
             default_type text/plain;
+            if (-f /tmp/spatium-draining) {
+                return 503 "draining\n";
+            }
             return 200 "ok\n";
         }
 
@@ -455,6 +462,8 @@ data:
         }
 
         # DHCP and IPAM importers: 25 MiB + 1 MiB framing.
+        # A commit writes each DHCP reservation's IPAM address and DNS records in one
+        # request, minutes for thousands of them (#6078), hence the read timeout.
         location ~ ^/api/v1/(dhcp|ipam)/import/ {
             error_page 502 504 @api_unavailable;
             error_page 413 /_api_body_too_large/27262976;
@@ -468,7 +477,7 @@ data:
             proxy_set_header         Connection "";
             client_max_body_size     26m;
             proxy_request_buffering  off;
-            proxy_read_timeout       60s;
+            proxy_read_timeout       600s;
         }
 
         # DNS zone spreadsheet import: 10 MiB + 1 MiB framing.
