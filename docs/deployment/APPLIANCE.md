@@ -1532,6 +1532,17 @@ PriorityClass order, and `dns-bind9` runs in `spatium-service`, the highest
 of the three (#983), so the control plane is evicted before it: the limit,
 not eviction, is what stops it.
 
+### Neighbour (ARP) table (#6123)
+
+A node has one neighbour table, shared with every pod, and the Linux default
+limit of 1024 entries (`gc_thresh3`) is reached on a flat /22. A full table
+drops packets to new neighbours without an error to the sender and logs
+`neighbor table overflow`. The image raises the three limits to 1024 / 4096 /
+8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep counts on it:
+on the appliance its budget is 4096 entries, elsewhere 512
+([IPAM.md](../features/IPAM.md#ip-discovery)). If you lower the limits on a node,
+set `IPAM_SWEEP_NEIGHBOUR_BUDGET` to half of the new `gc_thresh3` or less.
+
 ### What is deliberately not set
 
 `disable-network-policy: true` stays on. The old rationale ("single node,
@@ -3321,6 +3332,12 @@ key added after GA, an already-installed control plane has none in its
 existing `.env` — firstboot mints and persists one the first time it
 runs on a build that carries the Looking Glass, so an A/B slot upgrade
 picks it up rather than only fresh installs.
+
+To change an agent key (`DNS_AGENT_KEY`, `DHCP_AGENT_KEY`, `LG_AGENT_KEY`), edit it in
+`/etc/spatiumddi/.env` on the control-plane node the appliance was installed on first, then reboot
+that node. The boot writes the new key into the cluster, and the api and worker restart once by
+themselves to read it (#6218). An agent that registers with the key from its own settings needs the
+new key too.
 
 Recipe, schema table, and Azure / AWS / Proxmox / PXE examples:
 [`appliance/cloud-init/README.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/appliance/cloud-init/README.md)

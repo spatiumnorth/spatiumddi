@@ -787,13 +787,35 @@ so there is no private-key custody.
   exist and a few of its records (a later change signs the apex again, so the
   NS set alone does not tell): a zone served without signatures is signed
   again from its raw copy (taken out of the configuration
-  and put back, as a start of the agent does), and one that stays unsigned is
-  named on the server row. Upgrading restarts the agent, which signs every zone
-  afresh. Do **not** mend such a zone with `rndc sign` or Unsign + Sign: with
+  and put back), and one that stays unsigned is named on the server row. A
+  start of the agent keeps a zone's signed copy (see below), but not one the
+  watch found unsigned, nor one whose DNSKEY set is not signed by a key the
+  parent's DS may name: such a zone is signed again from its raw copy at the
+  start. Do **not** mend such a zone with `rndc sign` or Unsign + Sign: with
   the old KSK retiring, both leave the DNSKEY set signed by the CSK alone, so
   the zone is bogus until the parent's DS moves. PowerDNS and Technitium have
   no such move: their agents sign only a zone that has no keys, always with a
   KSK + ZSK pair.
+- **Restarts keep the signed copy (#6139, #6138).** BIND keeps a signed
+  zone's signed copy and its journal (`<zone>.db.signed`, `.signed.jnl`)
+  beside the zone's file. The agent hard-links both into each new rendered
+  tree, so a restart of the server, a reboot or an upgrade finds them: the zone
+  is served signed from the first answer, at the serial it had, however large
+  it is. Records changed while the agent was down are signed on top of that
+  copy and served under a later serial. BIND signs the zone again from the
+  unsigned one only where there is nothing sound to start from: the pair does
+  not load (`named-compilezone -j` is asked, because named answers SERVFAIL for
+  a zone started on a mismatched or cut-off pair), the journal is shorter than
+  its header says (named loads such a journal and applies half of its last
+  change), a signature in it was made by a key whose private file is gone
+  (named would serve the old records for good), the watch above marked it, or
+  no copy is left. The agent then logs
+  `bind9_signed_zone_starts_without_signed_copy` with the last serial it could
+  find (a journal's end, an older copy) and serves past it. Where it finds none,
+  which can happen on the first start after an upgrade from 1.1.0, the zone's
+  serial may be lower than a secondary's until the primary's passes it; the log
+  says so. A secondary in that state can be brought up to date with
+  `rndc retransfer <zone>` on it.
 - **Key cleanup (#2309).** When a zone stops being signed on a BIND9
   server — unsigned, deleted, or moved to another group — the agent removes
   its `K<zone>.+…` files from the key directory once the zone has stayed
@@ -2407,7 +2429,7 @@ The UI surfaces per-server results with zones-imported / zones-pushed / errors, 
 
 **Technitium's own apex NS is not imported (#1696, #1809).** The agentless `technitium_api` pull returns the NS Technitium writes at the apex of every primary zone it creates; Sync leaves it out and drift does not list it as extra. An apex NS the zone really holds in SpatiumDDI is still compared like any other record, and an NS below the apex (a delegation) is always handled normally.
 
-**Name targets are read the way the driver reads them (#1794).** A CNAME / DNAME / NS / PTR / MX / SRV / NAPTR / SVCB / HTTPS target with no trailing dot is relative to the zone on BIND9, Technitium (both drivers) and Windows without WinRM credentials, so `a.b` means `a.b.<zone>.`; on the cloud drivers and Windows over WinRM the name is taken as given, so `a.b` is already absolute. Drift and sync compare on that reading, so neither reports a false difference nor imports a duplicate.
+**Name targets are read the way the driver reads them (#1794).** A CNAME / DNAME / NS / PTR / MX / SRV / NAPTR / SVCB / HTTPS target with no trailing dot is relative to the zone on BIND9, Technitium (both drivers) and Windows without WinRM credentials, so `a.b` means `a.b.<zone>.`; on the cloud drivers and Windows over WinRM the name is taken as given, so `a.b` is already absolute. A single label (`host1`) means a name in the zone on every driver; over WinRM the Windows driver writes it out in full ([#6162](https://github.com/spatiumnorth/spatiumddi/issues/6162)). Drift and sync compare on that reading, so neither reports a false difference nor imports a duplicate. An earlier version published a single label at the root (`host1.`): the drift report shows it, and **Sync with Servers** replaces it with the name in the zone instead of importing it as a second value.
 
 **Apex NS (#1857).** An agent-managed BIND9 or Technitium server serves the zone's own apex NS rows as its NS set, so drift reads the apex NS from it and compares the two: an NS set changed on the server, or an NS change the agent has not applied, shows as drift. When the zone has no apex NS rows, the NS set the server answers with (its Primary NS or placeholder, or a provider's name servers) is its own and is not reported. When the read carries no apex NS at all (an operator's own BIND9, Windows over a zone transfer), the stored rows are left out, since they would otherwise read "missing on server" forever. NS records below the apex are always compared. Import and Sync with Servers never read the apex NS. Sync's push set follows the same rule (#1893): a stored apex NS is left out of the push to a server whose read carries no apex NS, instead of being pushed again on every run (on agent-managed BIND9 that push failed for want of a TSIG key each time); a provider read that does carry the apex NS is compared like any record. The apex NS an import brings in is covered in MIGRATION.md (#1892).
 
@@ -2428,7 +2450,7 @@ SpatiumDDI supports Windows Server DNS as an **agentless** backend in two tiers 
 | **Path A** | Always available | Record CRUD, AXFR pull | RFC 2136 + dnspython over UDP/TCP 53 |
 | **Path B** | `DNSServer.credentials_encrypted` set | Zone create / delete, `Get-DnsServerResourceRecord`-based pull (AXFR-free), server-level probes | WinRM + `DnsServer` PowerShell module over 5985/5986 |
 
-Record writes always ride RFC 2136 — Path B is not used for per-record writes (to avoid paying the PowerShell-per-record cost on hot writes). Zone topology writes use Path B when credentials are present, otherwise SpatiumDDI can't create zones on Windows (create them manually in DNS Manager, then click **Sync with Servers**).
+With credentials, record writes go over WinRM too (batched per zone); without them they ride RFC 2136. Zone topology writes need Path B, otherwise SpatiumDDI can't create zones on Windows (create them manually in DNS Manager, then click **Sync with Servers**).
 
 ### 13.1 When to choose which
 
@@ -2471,6 +2493,13 @@ Both are idempotent — the driver guards with `Get-DnsServerZone -ErrorAction S
 
 When AD-integrated zones refuse AXFR (the default ACL), Path B pulls records via `Get-DnsServerResourceRecord -ZoneName "…"`. The driver normalises the output (`HostName`, `Type`, `TTL`, `Value`, optional `Priority` / `Weight` / `Port`) into the neutral `RecordData` shape. SOA and apex NS are filtered out.
 
+**Record writes:** A, AAAA, CNAME, MX, SRV, PTR, NS, TXT, CAA, SSHFP, NAPTR and TLSA ([#6167](https://github.com/spatiumnorth/spatiumddi/issues/6167)).
+
+- A write replaces the records at one name and type. If Windows refuses any of them, the previous records are put back and the op fails with Windows' message ([#6163](https://github.com/spatiumnorth/spatiumddi/issues/6163)).
+- The zone's own (apex) NS records are never replaced as a set: SpatiumDDI adds the name servers it holds and removes one only when you delete it, so the NS records Windows created stay. It never removes the last one ([#6156](https://github.com/spatiumnorth/spatiumddi/issues/6156)).
+- A TXT value over 254 bytes is published as several strings and read back as one value ([#6166](https://github.com/spatiumnorth/spatiumddi/issues/6166)). An explicit split (`"one" "two"`) keeps its strings; each may be at most 254 bytes. Longer and NAPTR records are added with `dnscmd.exe`, which ships with the DNS role.
+- A TXT set whose strings cannot all be read from the server is not overwritten.
+
 **Zone list:**
 
 `Get-DnsServerZone | Where { -not $_.IsAutoCreated }` returns every non-system zone. Feeds the group-level "Sync with Servers" step 1.
@@ -2479,7 +2508,6 @@ When AD-integrated zones refuse AXFR (the default ACL), Path B pulls records via
 
 | Not yet | Reason |
 |---|---|
-| Per-record writes via WinRM | Paying a PowerShell round-trip per record is too slow for hot writes. RFC 2136 stays the write path. |
 | GSS-TSIG (Kerberos-signed RFC 2136) | Lets Path A work against "Secure only" zones without changing them. On the roadmap. |
 | SIG(0) authentication | Niche; not prioritised. |
 | Server-level options (forwarders, recursion, allow-query) | Out of scope for agentless Windows — Windows manages these via Registry + DNS MMC. |
@@ -3232,7 +3260,9 @@ journal, and from the signed copy for an inline-signed zone. The zone keeps
 that serial if its data is unchanged, and serves one past it otherwise, the
 same rule a running named's freeze applies. A secondary that already holds the
 higher serial keeps transferring. A serial that cannot be read leaves the
-render's.
+render's. Where only the serial differs between the next render and the file
+named loaded, the agent keeps the file's serial, so a zone nothing changed in
+is not reloaded at every later apply (#6140).
 
 As with the ingest's own rule, the RRset is the unit. A third party's apex NS
 record is not carried, and neither is an extra value at a name and type the
@@ -3946,7 +3976,7 @@ table verbatim and refuses to run if it is missing.
 > source function — two validators meant to agree is the bug class §8.1
 > catalogues.
 
-### 22.4 Domains (#85) with no registry
+### 22.4 Domains (#85) with no registry or no RDAP service
 
 A Domain with no registry behind it can never have RDAP data. Rather than
 querying anyway and reporting "no RDAP server" as an outage, the refresh
@@ -3972,9 +4002,29 @@ would freeze `expires_at` forever, leaving `domain_expiring` alerts
 sitting on data that never updates and no hint on the Domains page that a
 TLD-registry refresh is the cure. So the decision is handed to IANA's
 **live** RDAP bootstrap, which is authoritative and self-heals. An
-unreachable bootstrap is deliberately distinct from "no registry": it
-falls through to the lookup, because reading an IANA outage as "no
-registry exists" would mark every domain in the estate `n/a` in one tick.
+unreachable bootstrap is deliberately distinct from "no registry": the row
+goes to `unreachable`, because reading an IANA outage as "no registry
+exists" would mark every domain in the estate `n/a` in one tick.
+
+**Delegated TLDs without RDAP ([#6189](https://github.com/spatiumnorth/spatiumddi/issues/6189)).**
+Many registries run no RDAP service (`.edu`, `.io`, `.co`, `.us`, `.de`,
+`.eu`, among others). When the bootstrap loaded and names no server for a
+`public` name's TLD, the row is `n/a` as well, not `unreachable`, and is
+picked up by itself if the TLD later gains RDAP. A row that had data from
+before (its TLD left the bootstrap) keeps its registrar, expiry and name
+servers, the page says they are no longer updated, and `domain_expiring`
+still evaluates the last known expiry date. Expiry for these TLDs needs
+port-43 WHOIS, which is not built
+([#6190](https://github.com/spatiumnorth/spatiumddi/issues/6190)).
+
+`whois_na_reason` on every domain read says which case an `n/a` row is:
+`reserved`, `reverse`, `undelegated` or `no_rdap_service`. It is null in
+every other state. `undelegated` means the TLD is not in SpatiumDDI's
+own list, so the page says that and not that the TLD is undelegated: a TLD
+delegated since the list was cut, with no RDAP server, reads the same way.
+
+An IDN TLD typed in its own script is matched in its `xn--` form, which is
+the only form IANA lists, both for the scope and for the RDAP lookup.
 
 The privacy improvement survives that: an internal-only name like
 `corp.lan` still reaches no registry. The bootstrap is a cached GET of one
@@ -3990,7 +4040,7 @@ domain name.
 | Zone detail | Pill beside the name, reason in the tooltip |
 | Create / edit zone | Live hint under the name field, classified server-side (`GET /dns/tld-registry/classify`) so there is exactly one implementation of the rules |
 | Importer previews (#128 / #744) | Scope column per zone row — a bulk import is where an estate full of `.lan` zones first becomes visible, and the last point before it is committed |
-| Domains (#85) | Same pill; non-public rows sit at `whois_state = n/a` |
+| Domains (#85) | Same pill; non-public rows, and public ones whose TLD has no RDAP service, sit at `whois_state = n/a` with `whois_na_reason` |
 | Copilot | `list_dns_zones` reports `name_scope` and accepts it as a filter |
 
 No new MCP tool (non-negotiable #13 — one field on an existing read), and

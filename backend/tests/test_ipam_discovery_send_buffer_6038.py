@@ -28,6 +28,7 @@ class _Socket:
         self._fail = fail
         self.attempts = 0
         self.sent: list[str] = []
+        self.options: dict[int, object] = {}
 
     def sendto(self, _packet: bytes, address: tuple[str, int]) -> None:
         self.attempts += 1
@@ -42,8 +43,8 @@ class _Socket:
     def setblocking(self, _flag: bool) -> None:
         pass
 
-    def setsockopt(self, *_args: object) -> None:
-        pass
+    def setsockopt(self, _level: int, option: int, value: object) -> None:
+        self.options[option] = value
 
     def close(self) -> None:
         for end in self._pair:
@@ -90,6 +91,14 @@ async def test_a_refused_send_is_repeated_for_the_same_host(
 
 
 @pytest.mark.asyncio
+async def test_the_send_buffer_asked_for_stays_small(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A newer kernel would grant a large one, and the burst it allows fills
+    the node's neighbour table (#6123)."""
+    fake, _result = await _sweep(monkeypatch, lambda _sock, _host: 0)
+    assert fake.options[real_socket.SO_SNDBUF] == 212992
+
+
+@pytest.mark.asyncio
 async def test_the_wait_is_bounded_and_the_hosts_left_are_named(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -128,7 +137,7 @@ async def test_a_host_that_was_not_pinged_is_not_reported_as_unseen(
     await db_session.commit()
     left = {"192.0.2.250", "192.0.2.251", "192.0.2.253"}
 
-    async def sweep(_network: str) -> SweepResult:
+    async def sweep(_network: str, **_kwargs: object) -> SweepResult:
         return SweepResult(not_probed=left, icmp_used=True)
 
     monkeypatch.setattr(task, "sweep_subnet", sweep)
@@ -171,7 +180,7 @@ async def test_the_tcp_fallback_tells_no_route_from_no_answer(
     async def connect(_host: str, _port: int) -> None:
         raise OSError(number, "refused")
 
-    async def no_icmp(_hosts: list[str], _timeout: float) -> None:
+    async def no_icmp(*_args: object) -> None:
         return None
 
     monkeypatch.setattr(discovery.asyncio, "open_connection", connect)

@@ -27,6 +27,7 @@ from sqlalchemy import func, select
 from app.api.deps import DB, CurrentUser
 from app.core.permissions import require_resource_permission
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
+from app.services.agents.metric_samples import counted_minute
 from app.services.feature_modules import require_module
 
 router = APIRouter()
@@ -184,7 +185,7 @@ async def dns_timeseries(
         func.sum(DNSMetricSample.recursion).label("recursion"),
         func.sum(DNSMetricSample.rate_dropped).label("rate_dropped"),
         func.sum(DNSMetricSample.rate_slipped).label("rate_slipped"),
-    ).where(DNSMetricSample.bucket_at >= since)
+    ).where(DNSMetricSample.bucket_at >= since, counted_minute(DNSMetricSample))
     if server_id is not None:
         stmt = stmt.where(DNSMetricSample.server_id == server_id)
     stmt = stmt.group_by(bucket_col).order_by(bucket_col)
@@ -248,7 +249,7 @@ async def dhcp_timeseries(
         func.sum(DHCPMetricSample.receive_drop).label("receive_drop"),
         func.sum(DHCPMetricSample.socket_drop).label("socket_drop"),
         func.sum(DHCPMetricSample.queue_evicted).label("queue_evicted"),
-    ).where(DHCPMetricSample.bucket_at >= since)
+    ).where(DHCPMetricSample.bucket_at >= since, counted_minute(DHCPMetricSample))
     if server_id is not None:
         stmt = stmt.where(DHCPMetricSample.server_id == server_id)
     stmt = stmt.group_by(bucket_col).order_by(bucket_col)

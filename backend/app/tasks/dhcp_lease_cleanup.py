@@ -123,7 +123,12 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
             .where(
                 DHCPLease.expires_at.is_not(None),
                 or_(
-                    and_(DHCPLease.state == "active", DHCPLease.expires_at < cutoff),
+                    # A declined lease holds its mirror until Kea's probation
+                    # is over (#6096), which is its expiry.
+                    and_(
+                        DHCPLease.state.in_(("active", "declined")),
+                        DHCPLease.expires_at < cutoff,
+                    ),
                     and_(
                         DHCPLease.state.in_(_ENDED_STATES),
                         DHCPLease.expires_at < delete_cutoff,
@@ -165,7 +170,7 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
         # 40P01, one side answered 500.
         resolved: list[tuple[DHCPLease, Any]] = []
         for lease in locked:
-            if lease.state != "active":
+            if lease.state not in ("active", "declined"):
                 continue  # already ended: only the second pass wants it
             resolved.append((lease, await _resolve_lease_subnet_id(db, lease, subnet_cache)))
         resolved.sort(key=lambda pair: _write_order(pair[1], pair[0].ip_address))
@@ -177,7 +182,12 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
             # the time-based sweep label (vs ``removed`` from the
             # pull-leases absence-delete branch) so consumers can tell
             # the two apart.
-            recorded_ends.record(db, lease, lease_state="expired", expired_at=now_ts)
+            recorded_ends.record(
+                db,
+                lease,
+                lease_state="declined" if lease.state == "declined" else "expired",
+                expired_at=now_ts,
+            )
             lease.state = "expired"
             # Remove the mirrored IPAM row if auto_from_lease — but only
             # within this lease's owning subnet. An address-only lookup

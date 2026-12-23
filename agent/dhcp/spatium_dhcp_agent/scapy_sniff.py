@@ -3,11 +3,24 @@
 The passive fingerprint, L2 MAC-sighting and Router-Advertisement sniffers all
 open an ``AsyncSniffer`` and decode what it reads. Two things have to be right
 before the socket opens, and neither shows in the sniffer's own "started" log.
+The DISCOVER watch (:mod:`.discover_watch`) shares the interface list and the
+liveness check.
 """
 
 from __future__ import annotations
 
-import os
+import fcntl
+import socket
+import struct
+import time
+from typing import Any
+
+#: How long a sniffer's ``start`` is given for its thread to fail on the socket
+#: open before it is called started.
+SNIFFER_SETTLE_SECONDS = 1.0
+
+_SIOCGIFFLAGS = 0x8913
+_IFF_UP = 0x1
 
 
 def load_layers() -> None:
@@ -54,20 +67,78 @@ def bind_relay_source_ports() -> None:
     _relay_ports_bound = True
 
 
+def interface_is_up(name: str) -> bool:
+    """Is the interface administratively up? False when it cannot be asked."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            reply = fcntl.ioctl(
+                sock.fileno(), _SIOCGIFFLAGS, struct.pack("256s", name.encode()[:15])
+            )
+    except OSError:
+        return False
+    return bool(struct.unpack_from("H", reply, 16)[0] & _IFF_UP)
+
+
 def sniff_interfaces(iface: str) -> list[str] | str | None:
     """What to hand ``AsyncSniffer(iface=...)`` for the configured ``iface``.
 
-    ``"any"`` is turned into the non-loopback interface names rather than
-    ``iface=None`` (scapy's "every interface" socket, whose frames scapy 2.8
-    types by a link layer of its own guessing). Loopback is left out: no
-    client frame arrives there. An interface that appears after start is not
-    watched until the agent restarts; ``None`` means the host has no interface
-    to name, and lets scapy pick its default.
+    ``"any"`` is turned into the names of the non-loopback interfaces that are
+    up, rather than ``iface=None`` (scapy's "every interface" socket, whose
+    frames scapy 2.8 types by a link layer of its own guessing). Loopback is
+    left out: no client frame arrives there. A down interface is left out too:
+    its socket fails with "Network is down", and that ends the whole sniffer
+    (#6146). An interface that appears or comes up after start is not watched
+    until the agent restarts; ``None`` means the host has no interface to name,
+    and lets scapy pick its default.
+
+    The names come from the kernel's interface table, not ``/sys/class/net``:
+    once the bonding driver is loaded that directory also holds the file
+    ``bonding_masters``, and one name scapy cannot open ends the whole sniffer,
+    the real interfaces included (#6146).
     """
     if iface != "any":
         return iface
     try:
-        names = sorted(n for n in os.listdir("/sys/class/net") if n != "lo")
+        names = sorted(
+            n for _i, n in socket.if_nameindex() if n != "lo" and interface_is_up(n)
+        )
     except OSError:
         return None
     return names or None
+
+
+def sniffer_alive(sniffer: Any, settle: float = 0.0) -> bool:
+    """Is the sniffer's thread alive (so its packet socket is open)?
+
+    ``AsyncSniffer.start()`` does not raise when a socket cannot open: scapy
+    opens it in the sniffer's own thread, which dies with the error
+    (``running`` still reads True). With ``settle``, waits that long for a
+    thread that is about to die on the open; a thread that outlives it holds
+    its sockets.
+    """
+    if sniffer is None:
+        return False
+    deadline = time.monotonic() + settle
+    while True:
+        thread = getattr(sniffer, "thread", None)
+        if thread is None or not thread.is_alive():
+            return False
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.05)
+
+
+def report_sniffer_died(log: Any, event: str, sniffer: Any, iface: str) -> None:
+    """Warn why the sniffer's thread is gone, naming ``CAP_NET_RAW`` only when
+    the socket open was refused."""
+    exc = getattr(sniffer, "exception", None)
+    denied = isinstance(exc, PermissionError)
+    log.warning(
+        event,
+        iface=iface,
+        error=repr(exc) if exc is not None else "sniffer thread exited",
+        missing_capability="CAP_NET_RAW" if denied else None,
+        hint=(
+            "the agent needs CAP_NET_RAW to open its packet socket" if denied else None
+        ),
+    )

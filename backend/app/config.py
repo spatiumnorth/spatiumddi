@@ -461,6 +461,10 @@ class Settings(BaseSettings):
     # render "SpatiumDDI Appliance v0.1.0 @ host-name" without an
     # extra round-trip into the OS.
     appliance_mode: bool = False
+    # #6123 — addresses all discovery sweeps together may have in a neighbour
+    # table. 0 = automatic (512; 4096 on the appliance, which raises the node's
+    # limit). See ``services.ipam.sweep_budget``.
+    ipam_sweep_neighbour_budget: int = 0
 
     # #3631 — supervisors sign their requests to the control plane. The
     # current form (``X-Appliance-Signature-Version: 2``) covers the method,

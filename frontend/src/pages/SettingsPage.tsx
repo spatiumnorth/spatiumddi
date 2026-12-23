@@ -17,6 +17,7 @@ import {
   ArrowRight,
   ArrowLeftRight,
   CheckCircle2,
+  ChevronDown,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -24,6 +25,7 @@ import {
   Search,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { Modal } from "@/components/ui/modal";
 import { Toggle } from "@/components/ui/toggle";
 import { AuditForwardTargets } from "@/components/AuditForwardTargets";
@@ -111,7 +113,7 @@ function Field({
     });
   });
   return (
-    <div className="flex items-center justify-between gap-8 py-3">
+    <div className="flex flex-col gap-2 py-3 md:flex-row md:items-center md:justify-between md:gap-8">
       <div>
         <div id={labelId} className="text-sm font-medium">
           {label}
@@ -120,7 +122,10 @@ function Field({
           <div className="text-xs text-muted-foreground">{description}</div>
         )}
       </div>
-      <div ref={controlsRef} className="flex-shrink-0">
+      <div
+        ref={controlsRef}
+        className="flex-shrink-0 max-md:max-w-full max-md:[&_input]:max-w-full max-md:[&_select]:max-w-full"
+      >
         {children}
       </div>
     </div>
@@ -1435,6 +1440,22 @@ export function SettingsPage() {
     staleTime: 60 * 60 * 1000,
   });
   const [search, setSearch] = useState("");
+  // #6063: below md (where the main sidebar becomes a drawer) the section
+  // list folds away behind a button above the content. The query is the
+  // exact complement of Tailwind's `md`, so it matches the classes here.
+  const narrow = useMediaQuery("not all and (min-width: 768px)");
+  const [listOpen, setListOpen] = useState(false);
+  const listId = useId();
+  const listToggleRef = useRef<HTMLButtonElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const focusHeading = useRef(false);
+  useEffect(() => {
+    // After a pick from the folded list: the content is showing again, so
+    // move focus to its heading, which names the section now open.
+    if (listOpen || !focusHeading.current) return;
+    focusHeading.current = false;
+    headingRef.current?.focus();
+  }, [listOpen]);
   // #2130 — sections that belong to a feature module exist only while it is
   // on. The agent bootstrap keys deliberately do NOT carry a module: agents
   // already deployed may still need them.
@@ -1633,106 +1654,170 @@ export function SettingsPage() {
   const inputCls =
     "rounded-md border bg-background px-3 py-1.5 text-sm disabled:opacity-60";
 
+  function openSection(id: SectionId) {
+    setActiveId(id);
+    if (!narrow) return;
+    focusHeading.current = true;
+    setListOpen(false);
+  }
+
+  function sectionButton(s: SectionDef) {
+    return (
+      <button
+        key={s.id}
+        aria-current={activeId === s.id ? "page" : undefined}
+        onClick={() => openSection(s.id)}
+        className={cn(
+          "block w-full rounded-md px-3 py-1.5 text-left text-sm hover:bg-accent",
+          activeId === s.id && "bg-accent font-medium",
+        )}
+      >
+        {s.title}
+      </button>
+    );
+  }
+
+  const intro = (
+    <div className="border-b px-4 py-3">
+      <h1 className="text-sm font-semibold">Settings</h1>
+      <p className="text-xs text-muted-foreground">
+        {isSuperadmin
+          ? "Configure SpatiumDDI."
+          : canWrite
+            ? "You can edit the settings delegated to your role; the rest need a superadmin."
+            : permsFailed
+              ? `View-only — ${PERMISSIONS_UNREADABLE}`
+              : unanswered
+                ? unanswered
+                : "View-only — you need write access on settings to edit."}
+      </p>
+    </div>
+  );
+
+  const sectionList = (
+    <>
+      <div className="border-b p-3">
+        <div className="relative">
+          <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter…"
+            className="w-full rounded-md border bg-background pl-7 pr-2 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+          />
+        </div>
+      </div>
+      <nav className="p-2">
+        {filteredSections.length === 0 && (
+          <p className="px-2 py-3 text-xs text-muted-foreground italic">
+            No sections match.
+          </p>
+        )}
+        {/* When filtering we drop the group headers so results read as a
+            single flat list; otherwise render grouped with separators. */}
+        {q
+          ? filteredSections.map(sectionButton)
+          : GROUP_ORDER.map((group, idx) => {
+              // Each group keeps its declared order — the grouping
+              // is intentional (e.g. IPAM Import/Export reads
+              // naturally grouped, not alphabetized).
+              const entries = visibleSections.filter((s) => s.group === group);
+              if (entries.length === 0) return null;
+              return (
+                <div
+                  key={group}
+                  className={cn(idx > 0 && "mt-3 border-t pt-3")}
+                >
+                  <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
+                    {group}
+                  </p>
+                  {entries.map(sectionButton)}
+                </div>
+              );
+            })}
+      </nav>
+    </>
+  );
+
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className={cn("flex h-full overflow-hidden", narrow && "flex-col")}>
       {inRouter && <SectionFromUrl onSection={setActiveId} />}
       {/* ── Sidebar ── */}
-      <ResizablePane
-        storageKey="settings"
-        defaultWidth={256}
-        label="Resize settings sections"
-        as="aside"
-        className="border-r bg-card overflow-y-auto"
-      >
-        <div className="border-b px-4 py-3">
-          <h1 className="text-sm font-semibold">Settings</h1>
-          <p className="text-xs text-muted-foreground">
-            {isSuperadmin
-              ? "Configure SpatiumDDI."
-              : canWrite
-                ? "You can edit the settings delegated to your role; the rest need a superadmin."
-                : permsFailed
-                  ? `View-only — ${PERMISSIONS_UNREADABLE}`
-                  : unanswered
-                    ? unanswered
-                    : "View-only — you need write access on settings to edit."}
-          </p>
-        </div>
-        <div className="border-b p-3">
-          <div className="relative">
-            <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter…"
-              className="w-full rounded-md border bg-background pl-7 pr-2 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
-            />
-          </div>
-        </div>
-        <nav className="p-2">
-          {filteredSections.length === 0 && (
-            <p className="px-2 py-3 text-xs text-muted-foreground italic">
-              No sections match.
-            </p>
+      {narrow ? (
+        <div
+          className={cn(
+            "flex flex-col border-b bg-card",
+            listOpen && "min-h-0 flex-1",
           )}
-          {/* When filtering we drop the group headers so results read as a
-              single flat list; otherwise render grouped with separators. */}
-          {q
-            ? filteredSections.map((s) => (
-                <button
-                  key={s.id}
-                  aria-current={activeId === s.id ? "page" : undefined}
-                  onClick={() => setActiveId(s.id)}
-                  className={cn(
-                    "block w-full rounded-md px-3 py-1.5 text-left text-sm hover:bg-accent",
-                    activeId === s.id && "bg-accent font-medium",
-                  )}
-                >
-                  {s.title}
-                </button>
-              ))
-            : GROUP_ORDER.map((group, idx) => {
-                // Each group keeps its declared order — the grouping
-                // is intentional (e.g. IPAM Import/Export reads
-                // naturally grouped, not alphabetized).
-                const entries = visibleSections.filter(
-                  (s) => s.group === group,
-                );
-                if (entries.length === 0) return null;
-                return (
-                  <div
-                    key={group}
-                    className={cn(idx > 0 && "mt-3 border-t pt-3")}
-                  >
-                    <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-                      {group}
-                    </p>
-                    {entries.map((s) => (
-                      <button
-                        key={s.id}
-                        aria-current={activeId === s.id ? "page" : undefined}
-                        onClick={() => setActiveId(s.id)}
-                        className={cn(
-                          "block w-full rounded-md px-3 py-1.5 text-left text-sm hover:bg-accent",
-                          activeId === s.id && "bg-accent font-medium",
-                        )}
-                      >
-                        {s.title}
-                      </button>
-                    ))}
-                  </div>
-                );
-              })}
-        </nav>
-      </ResizablePane>
+          onKeyDown={(e) => {
+            if (e.key !== "Escape" || !listOpen) return;
+            e.preventDefault();
+            setListOpen(false);
+            listToggleRef.current?.focus();
+          }}
+        >
+          {intro}
+          <div className={cn("px-4 py-2", listOpen && "border-b")}>
+            <button
+              ref={listToggleRef}
+              type="button"
+              aria-expanded={listOpen}
+              aria-controls={listOpen ? listId : undefined}
+              onClick={() => setListOpen((v) => !v)}
+              className="flex w-full items-center gap-2 rounded-md border bg-background px-3 py-2 text-left text-sm hover:bg-accent"
+            >
+              <span className="min-w-0 flex-1 break-words">
+                <span className="text-muted-foreground">Section: </span>
+                <span className="font-medium">{active.title}</span>
+              </span>
+              <ChevronDown
+                className={cn(
+                  "h-4 w-4 flex-shrink-0",
+                  listOpen && "rotate-180",
+                )}
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+          {listOpen && (
+            <div id={listId} className="min-h-0 flex-1 overflow-y-auto">
+              {sectionList}
+            </div>
+          )}
+        </div>
+      ) : (
+        <ResizablePane
+          storageKey="settings"
+          defaultWidth={256}
+          label="Resize settings sections"
+          as="aside"
+          className="border-r bg-card overflow-y-auto"
+        >
+          {intro}
+          {sectionList}
+        </ResizablePane>
+      )}
 
       {/* ── Main pane ── */}
-      <main className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-2xl space-y-5 p-8">
-          <div className="flex items-start justify-between gap-4">
+      {/* Hidden rather than unmounted under the open list, so a section's
+          own unsaved input survives. */}
+      <main
+        className={cn(
+          "min-w-0 flex-1 overflow-y-auto",
+          narrow && listOpen && "hidden",
+        )}
+      >
+        <div className="mx-auto max-w-2xl space-y-5 p-4 md:p-8">
+          <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between md:gap-4">
             <div>
-              <h2 className="text-lg font-semibold">{active.title}</h2>
+              <h2
+                ref={headingRef}
+                tabIndex={-1}
+                className="text-lg font-semibold focus:outline-none"
+              >
+                {active.title}
+              </h2>
               <p className="text-sm text-muted-foreground">
                 {active.description}
               </p>
@@ -1780,7 +1865,7 @@ export function SettingsPage() {
             </FormError>
           )}
 
-          <div className="rounded-lg border bg-card divide-y px-5">
+          <div className="rounded-lg border bg-card divide-y px-4 md:px-5">
             {activeId === "branding" && (
               <>
                 <Field

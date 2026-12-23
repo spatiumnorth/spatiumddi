@@ -23,6 +23,7 @@ from ldap3.core.exceptions import (
 )
 from ldap3.utils.conv import escape_filter_chars
 
+from app.core.auth.backup_list import split_backup_list
 from app.core.auth.user_sync import ExternalAuthResult
 from app.core.crypto import decrypt_dict
 from app.models.auth_provider import AuthProvider
@@ -110,15 +111,7 @@ class LDAPConfig:
         port_raw = cfg.get("port")
         port = int(port_raw) if port_raw is not None else (636 if use_ssl else 389)
 
-        backup_raw = cfg.get("backup_hosts") or []
-        backup_hosts: list[str] = []
-        if isinstance(backup_raw, list):
-            backup_hosts = [str(h).strip() for h in backup_raw if str(h).strip()]
-        elif isinstance(backup_raw, str):
-            # Accept a comma-or-newline-separated string for convenience.
-            backup_hosts = [
-                tok.strip() for tok in backup_raw.replace("\n", ",").split(",") if tok.strip()
-            ]
+        backup_hosts = split_backup_list(cfg.get("backup_hosts"))
 
         return cls(
             host=host,

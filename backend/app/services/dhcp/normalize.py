@@ -95,3 +95,15 @@ def canonical_duid(duid: str) -> str:
     if not _DUID_MIN_OCTETS <= octets <= _DUID_MAX_OCTETS:
         raise ValueError(f"DUID must be {_DUID_MIN_OCTETS}-{_DUID_MAX_OCTETS} octets")
     return ":".join(hexdigits[i : i + 2] for i in range(0, len(hexdigits), 2))
+
+
+def is_unidentified(mac: object, duid: str | None) -> bool:
+    """Does a lease report name no client? (#6096)
+
+    Kea clears the client's identity on a declined lease: a DHCPv4 row keeps
+    no hardware address (the agent sends all zeros), a DHCPv6 one the empty
+    DUID ``00:00:00``.
+    """
+    if duid:
+        return not duid.strip("0:- ")
+    return not str(mac or "").strip("0:-. ")
