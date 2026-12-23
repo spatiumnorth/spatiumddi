@@ -112,14 +112,19 @@ def test_skipped_interfaces_reads_kea_status(monkeypatch) -> None:
     errors = [
         "the interface eth1 is down",
         "the interface eth2 is not running",
-        "failed to open socket on interface eth3, reason: address in use",
+        (
+            "Failed to open socket on interface eth3, reason: failed to bind"
+            " fallback socket to address 192.0.2.1, port 67, reason: Address in"
+            " use - is another DHCP server running?"
+        ),
+        "the interface veth0 has no usable IPv4 addresses configured",
     ]
     monkeypatch.setattr(
         iw,
         "send_command",
         lambda *_a, **_k: {"arguments": {"sockets": {"errors": errors}}},
     )
-    assert iw.skipped_interfaces(Path("/x")) == {"eth1", "eth2"}
+    assert iw.skipped_interfaces(Path("/x")) == {"eth1", "eth2", "eth3"}
 
 
 def _loop(agent_cfg) -> Any:
@@ -154,7 +159,11 @@ def test_add_interface_sends_the_daemon_its_own_list(
     assert sent == []
     loop._live = object()
     assert loop.add_interface("dhcp4", "eth1") is True
-    assert sent == [("config-get", None), ("interface-add", {"interfaces": listed})]
+    assert sent == [
+        ("config-get", None),
+        ("interface-add", {"interfaces": listed}),
+        ("status-get", None),
+    ]
 
 
 def test_a_kea_without_interface_add_is_asked_once(tmp_path) -> None:
@@ -190,3 +199,110 @@ def test_kea_answering_not_supported_is_told_apart(tmp_path) -> None:
         with pytest.raises(KeaCommandUnsupported):
             send_command(path, "interface-add", {"interfaces": ["*"]})
         thread.join(5)
+
+
+# ── Retries that go on for days, and an add that opens nothing ────────
+
+
+def test_retries_go_on_after_days_of_refusals(tmp_path) -> None:
+    """2 ** 1024 does not fit a float: the count is reached in under four days
+    of a socket Kea cannot open (#6274)."""
+    kea = _Kea(tmp_path)
+    kea.takes = False
+    kea.skipped = {"eth1"}
+    kea.usable.add(("eth1", 3))
+    kea.watcher._waiting[("dhcp4", "eth1")] = (kea.clock.now, 5000)
+    kea.clock.now += iw.MAX_RETRY_SECONDS
+    kea.watcher.check()
+    assert kea.added == ["eth1"]
+
+
+def test_reload_retries_go_on_after_days_of_refusals(tmp_path) -> None:
+    clock = _Clock()
+    snaps = [frozenset({("eth0", 2, "192.0.2.1")})]
+    reloads: list[str] = []
+    watcher = iw.InterfaceAddressWatcher(
+        tmp_path / "conf",
+        lambda reason: reloads.append(reason) or False,
+        snapshot=lambda: snaps[-1],
+        clock=clock,
+    )
+    watcher.check()
+    snaps.append(frozenset({("eth0", 2, "192.0.2.2")}))
+    watcher.check()
+    watcher._failures = 5000
+    clock.now += iw.MAX_RETRY_SECONDS
+    watcher.check()
+    assert len(reloads) == 1
+
+
+def test_a_waiting_socket_is_not_asked_about_on_every_poll(tmp_path) -> None:
+    """Kea logs every command: a socket that never opens must not cost a
+    ``status-get`` at each poll."""
+    kea = _Kea(tmp_path)
+    kea.takes = False
+    kea.skipped = {"eth1"}
+    kea.usable.add(("eth1", 3))
+    kea.run(3600)
+    assert kea.asked <= 75
+
+
+def test_nothing_live_yet_is_not_logged_as_added(tmp_path) -> None:
+    kea = _Kea(tmp_path)
+    kea.skipped = {"eth1"}
+    kea.usable.add(("eth1", 3))
+    kea.watcher._add = lambda _daemon, name: kea.added.append(name)
+    with capture_logs() as logs:
+        kea.run(60)
+    assert kea.added, "asked again while nothing is live"
+    assert logs == []
+
+
+def test_an_add_that_opens_nothing_is_not_claimed(
+    monkeypatch, tmp_path, agent_cfg
+) -> None:
+    """Kea answers ``interface-add`` with success when the socket could not be
+    opened; only ``status-get`` says so. It is retried until it opens."""
+    held, listed = True, True
+    sent: list[str] = []
+    fault = "Failed to open socket on interface eth1, reason: Address in use"
+
+    def send(_socket: Path, command: str, arguments: Any = None, **_k: Any) -> dict:
+        nonlocal listed
+        sent.append(command)
+        if command == "interface-add":
+            listed = held  # Kea's list is what its last open said
+        if command == "status-get":
+            errors = [fault] if listed else []
+            return {"result": 0, "arguments": {"sockets": {"errors": errors}}}
+        config = {"Dhcp4": {"interfaces-config": {"interfaces": ["*"]}}}
+        return {"result": 0, "arguments": config}
+
+    monkeypatch.setattr(sync_mod, "send_command", send)
+    monkeypatch.setattr(iw, "send_command", send)
+    config = tmp_path / "kea-dhcp4.conf"
+    config.write_text('{"Dhcp4": {"interfaces-config": {"interfaces": ["*"]}}}')
+    clock = _Clock()
+    watcher = iw.SkippedSocketWatcher(
+        {"dhcp4": (tmp_path / "ctrl", config)},
+        _loop(agent_cfg).add_interface,
+        usable=lambda _daemon: frozenset({("eth1", 3)}),
+        clock=clock,
+    )
+
+    def run(seconds: float) -> None:
+        for _ in range(int(seconds / 5)):
+            watcher.check()
+            clock.now += 5
+
+    with capture_logs() as logs:
+        run(60)
+    events = [e["event"] for e in logs]
+    assert events and set(events) == {"dhcp_interface_socket_not_added"}
+    assert "config-reload" not in sent
+
+    held = False
+    with capture_logs() as logs:
+        run(600)
+    assert [e["event"] for e in logs] == ["dhcp_interface_socket_added"]
+    assert sent.count("interface-add") == len(events) + 1

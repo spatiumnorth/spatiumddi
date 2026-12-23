@@ -68,8 +68,16 @@ MAX_RETRY_SECONDS = 300.0
 #: How often Kea is asked what it skipped when no interface has changed, for a
 #: change too quick to be seen between two polls.
 SKIPPED_ASK_SECONDS = 60.0
-#: The two ways Kea says it skipped an interface a later link change can fix.
-_SKIPPED = re.compile(r"the interface (\S+) is (?:down|not running)")
+#: Doubling stops here: far past ``MAX_RETRY_SECONDS``, and a count left to
+#: grow overflows a float after a few days.
+_MAX_DOUBLINGS = 16
+#: The ways Kea says an interface has no socket that asking again can fix: it
+#: was down or had no carrier, or the socket could not be opened (port held).
+#: Not "has no usable IPv4 addresses", which every pod link draws.
+_SKIPPED = re.compile(
+    r"the interface (\S+) is (?:down|not running)"
+    r"|[Ff]ailed to open socket on interface ([^\s,]+)"
+)
 
 #: ``(ifname, ifindex, IPv4 address)``: one entry per address Kea could bind.
 Snapshot = frozenset[tuple[str, int, str]]
@@ -93,6 +101,12 @@ _IfAddrs._fields_ = [
     ("ifa_flags", ctypes.c_uint),
     ("ifa_addr", ctypes.POINTER(_SockAddrIn)),
 ]
+
+
+def _retry_wait(debounce: float, failures: int) -> float:
+    """How long to wait after ``failures`` refusals: doubling, capped."""
+    doublings = min(max(failures - 1, 0), _MAX_DOUBLINGS)
+    return min(debounce * 2**doublings, MAX_RETRY_SECONDS)
 
 
 def _getifaddrs_ipv4() -> list[tuple[str, str]]:
@@ -202,8 +216,7 @@ class InterfaceAddressWatcher:
             return False
         # A reload Kea keeps refusing is retried at doubling intervals (capped),
         # not every window forever.
-        wait = min(self._debounce * 2 ** max(self._failures - 1, 0), MAX_RETRY_SECONDS)
-        if now - self._since < wait:
+        if now - self._since < _retry_wait(self._debounce, self._failures):
             return False
         log.info(
             "dhcp_interface_addresses_changed",
@@ -229,17 +242,22 @@ class InterfaceAddressWatcher:
             self._stop.wait(self._poll)
 
 
+def unopened_interfaces(status: dict) -> set[str]:
+    """The interfaces a ``status-get`` reply names as left without a socket
+    that asking again can open."""
+    sockets = (status.get("arguments") or {}).get("sockets") or {}
+    found = (_SKIPPED.search(str(e)) for e in sockets.get("errors") or [])
+    return {m.group(1) or m.group(2) for m in found if m}
+
+
 def skipped_interfaces(socket_path: Path) -> set[str]:
-    """The interfaces the daemon on ``socket_path`` skipped as down or without
-    carrier when it last opened its sockets (``status-get``). Empty when it
-    does not answer."""
+    """``unopened_interfaces`` of the daemon on ``socket_path``, as it last
+    opened its sockets. Empty when it does not answer."""
     try:
         reply = send_command(socket_path, "status-get", timeout=3.0)
     except (KeaCtrlError, OSError):
         return set()
-    status = (reply.get("arguments") or {}).get("sockets") or {}
-    found = (_SKIPPED.search(str(e)) for e in status.get("errors") or [])
-    return {m.group(1) for m in found if m}
+    return unopened_interfaces(reply)
 
 
 def usable_interfaces(daemon: str) -> frozenset[tuple[str, int]]:
@@ -265,10 +283,14 @@ def serves_interfaces(config_path: Path) -> bool:
 
 
 class SkippedSocketWatcher:
-    """Calls ``add(daemon, name)`` when an interface Kea skipped has been
-    usable for the debounce window. A flapping link never is for that long,
-    and one that never comes never is, so neither draws a command; one that
-    is opened keeps its socket, so a later flap draws none either."""
+    """Calls ``add(daemon, name)`` when an interface Kea has no socket on has
+    been usable for the debounce window, and again, ever more slowly, while
+    Kea still has none. A flapping link never is usable for that long, and one
+    that never comes never is, so neither draws an add; one that is opened
+    keeps its socket, so a later flap draws none either.
+
+    ``add`` returns True when the socket is open, False when it is not, and
+    None when it could not ask Kea yet."""
 
     def __init__(
         self,
@@ -310,10 +332,14 @@ class SkippedSocketWatcher:
         now = self._clock()
         usable = self._usable(daemon)
         waiting = [key for key in self._waiting if key[0] == daemon]
+        due = any(
+            now - since >= _retry_wait(self._debounce, tries)
+            for since, tries in (self._waiting[key] for key in waiting)
+        )
         # Kea logs every command, so it is asked only when the answer can
-        # matter.
+        # matter: an interface changed, one is due, or a minute has passed.
         if (
-            not waiting
+            not due
             and usable == self._seen.get(daemon)
             and now - self._asked.get(daemon, 0.0) < SKIPPED_ASK_SECONDS
         ):
@@ -329,8 +355,7 @@ class SkippedSocketWatcher:
             since, tries = self._waiting.setdefault(key, (now, 0))
             # An interface Kea goes on refusing is retried at doubling
             # intervals (capped), not every window.
-            wait = min(self._debounce * 2 ** max(tries - 1, 0), MAX_RETRY_SECONDS)
-            if now - since < wait:
+            if now - since < _retry_wait(self._debounce, tries):
                 continue
             try:
                 ok = self._add(daemon, name)
@@ -344,7 +369,15 @@ class SkippedSocketWatcher:
                     k: v for k, v in self._waiting.items() if k[0] != daemon
                 }
                 return
-            log.info("dhcp_interface_socket_added", daemon=daemon, iface=name, ok=ok)
+            if ok is None:
+                self._waiting[key] = (now, tries)
+                continue
+            if ok:
+                log.info("dhcp_interface_socket_added", daemon=daemon, iface=name)
+            else:
+                log.warning(
+                    "dhcp_interface_socket_not_added", daemon=daemon, iface=name
+                )
             self._waiting[key] = (now, tries + 1)
 
     def run(self) -> None:
