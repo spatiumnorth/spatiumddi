@@ -65,7 +65,7 @@ from app.services.ipam.subnet_placeholders import (
     subnet_kind_for,
 )
 from app.services.ipam_io.parser import ParsedPayload
-from app.services.tenancy import session_scope
+from app.services.tenancy import find_space_by_name
 
 logger = structlog.get_logger(__name__)
 
@@ -203,12 +203,7 @@ async def _resolve_space(
             )
         return space
     if space_name:
-        stmt = select(IPSpace).where(IPSpace.name == space_name)
-        # Names are unique per tenant (#4263). A tenant user's session already
-        # sees only their tenant's spaces; anyone else matches an untenanted one.
-        if session_scope(db) is None:
-            stmt = stmt.where(IPSpace.tenant_id.is_(None))
-        space = (await db.execute(stmt.limit(1))).scalar_one_or_none()
+        space = await find_space_by_name(db, space_name)
         if space is not None:
             return space
     raise HTTPException(
@@ -1382,7 +1377,12 @@ def _count_dns_sync(result_obj: Any, canonical: str, ip: Any, published: bool) -
     (#2921); a name skipped for a reason an operator can act on is reported in
     ``errors``, as a sync that raised is. A subnet with no zone is the normal
     case and says nothing.
+    A row left on its old name because the new one is its own CNAME alias
+    (#6028) is reported there too.
     """
+    note = getattr(ip, "_dns_alias_note", None)
+    if note:
+        result_obj.errors.append(f"{canonical}: {note}")
     if published:
         result_obj.dns_synced += 1
         return

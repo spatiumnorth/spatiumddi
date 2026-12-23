@@ -395,6 +395,7 @@ def test_sigterm_during_the_idle_wait_exits_at_once_and_leaves_the_daemon(
         "QueryLogShipper",
         "RndcStatusPoller",
         "IngestWorker",
+        "DnssecGuard",
     ):
         monkeypatch.setattr(supervisor, n, _Idle)
     # The REAL idle wait, widened so only the event can end it early.

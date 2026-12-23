@@ -541,20 +541,29 @@ function TargetModal({
   const [clearSmtpPassword, setClearSmtpPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // #4135 — a new webhook URL (write-only, so any value typed is a move) or
-  // a moved SMTP host / port needs the stored credential entered again.
+  // #4135 — a new webhook URL (write-only, so any value typed is a move), a
+  // moved SMTP host / port or a changed SMTP CA certificate needs the stored
+  // credential entered again.
   const reaskWebhook = form.kind === "webhook";
   const reaskSmtp = form.kind === "smtp";
   const reask = useCredentialReask(
     reaskWebhook
       ? { url: form.url ?? "" }
-      : { smtp_host: form.smtp_host, smtp_port: form.smtp_port },
+      : {
+          smtp_host: form.smtp_host,
+          smtp_port: form.smtp_port,
+          ca_cert_pem: form.ca_cert_pem,
+        },
     !existingId
       ? null
       : reaskWebhook
         ? { url: "" }
         : reaskSmtp
-          ? { smtp_host: initial.smtp_host, smtp_port: initial.smtp_port }
+          ? {
+              smtp_host: initial.smtp_host,
+              smtp_port: initial.smtp_port,
+              ca_cert_pem: initial.ca_cert_pem,
+            }
           : null,
     () => {
       setForm((f) => ({ ...f, auth_header: null, smtp_password: null }));
@@ -573,6 +582,12 @@ function TargetModal({
     reask.asks(smtpPasswordSet) &&
     !clearSmtpPassword &&
     !form.smtp_password;
+
+  // Only the CA changed: the shared "new address" wording would be wrong.
+  const caChangedOnly =
+    reaskSmtp &&
+    form.smtp_host === initial.smtp_host &&
+    form.smtp_port === initial.smtp_port;
 
   const saveMut = useMutation({
     mutationFn: async () => {
@@ -615,6 +630,32 @@ function TargetModal({
       setError(formatApiError(e, "Save failed"));
     },
   });
+
+  // Shared by TLS syslog and email over STARTTLS / SSL.
+  const caField = () => (
+    <label className="block">
+      <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+        CA Certificate (PEM, optional)
+      </div>
+      <textarea
+        className={inputCls}
+        rows={4}
+        value={form.ca_cert_pem ?? ""}
+        onChange={(e) =>
+          setForm({
+            ...form,
+            ca_cert_pem: e.target.value || null,
+          })
+        }
+        placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----"
+      />
+      <div className="mt-1 text-[11px] text-muted-foreground">
+        Leave blank to use the system CA bundle.
+        {form.kind === "smtp" &&
+          " The server's certificate is always checked, and must name the SMTP host. For a private CA or a self-signed certificate, paste it here."}
+      </div>
+    </label>
+  );
 
   const isSyslog = form.kind === "syslog";
   const isWebhook = form.kind === "webhook";
@@ -780,28 +821,7 @@ function TargetModal({
               </label>
             </div>
 
-            {form.protocol === "tls" && (
-              <label className="block">
-                <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                  CA Certificate (PEM, optional)
-                </div>
-                <textarea
-                  className={inputCls}
-                  rows={4}
-                  value={form.ca_cert_pem ?? ""}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      ca_cert_pem: e.target.value || null,
-                    })
-                  }
-                  placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----"
-                />
-                <div className="mt-1 text-[11px] text-muted-foreground">
-                  Leave blank to use the system CA bundle.
-                </div>
-              </label>
-            )}
+            {form.protocol === "tls" && caField()}
           </>
         ) : isWebhook ? (
           <>
@@ -965,6 +985,7 @@ function TargetModal({
                 <option value="none">None (plain)</option>
               </select>
             </label>
+            {form.smtp_security !== "none" && caField()}
             <div className="grid grid-cols-2 gap-3">
               <label className="block">
                 <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -995,7 +1016,9 @@ function TargetModal({
                   required={mustEnterSmtpPassword}
                   placeholder={
                     reask.asks(smtpPasswordSet)
-                      ? reask.placeholder
+                      ? caChangedOnly
+                        ? "re-enter after the CA change"
+                        : reask.placeholder
                       : smtpPasswordSet
                         ? "(stored — leave blank to keep unchanged)"
                         : ""
@@ -1003,7 +1026,10 @@ function TargetModal({
                 />
                 {reask.asks(smtpPasswordSet) && (
                   <div className="mt-1 text-[11px] text-muted-foreground">
-                    {reask.hint} Or remove it below.
+                    {caChangedOnly
+                      ? "Re-enter the password after changing the CA certificate."
+                      : reask.hint}{" "}
+                    Or remove it below.
                   </div>
                 )}
               </label>

@@ -2906,7 +2906,9 @@ The initrd carries `md_mod` + `raid1` and a real `/etc/mdadm/mdadm.conf`
 with ARRAY lines — written from `mdadm --detail --scan` at install and
 **checked**, because a conf with no ARRAY line produces an initrd that
 cannot find root, and the install aborts there rather than at the first
-reboot.
+reboot. The same file sets `MAILADDR root`, which `mdadm --monitor`
+requires before it will run. The appliance has no `sendmail`, so array
+events are read from the journal (`mdmonitor.service`), not from mail.
 
 **Slot upgrades and rollbacks on a mirror (#3172).** On a mirrored box
 a slot is the md array (`/dev/md/root_a`, `/dev/md/root_b`), not the
@@ -3561,7 +3563,14 @@ installer excludes both paths from the live-root copy.
    - Before the download, if `saved_entry` names the slot about to be
      overwritten (an unrebooted "Set as default" / rollback onto it),
      the runner sets the default back to the running slot, so step 5's
-     fallback is the release that works (#5721).
+     fallback is the release that works (#5721). It checks again
+     before the write and after it, so a "Set as default" sent while
+     the apply runs does not skip the trial boot (#5971). It also
+     clears `next_entry` if that names this slot, as it does after an
+     earlier image was staged and not booted (#5967).
+     While it runs, `set-default`, `set-next-boot` and `rollback` are
+     refused, from the console and a shell too, and without the ESP
+     mounted at `/boot/efi` it writes nothing.
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,

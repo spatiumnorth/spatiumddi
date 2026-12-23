@@ -66,15 +66,15 @@ from app.models.time_bound_grant import TimeBoundGrant
 from app.models.wol_schedule import WolSchedule
 from app.services.dns.sync_check import reverse_zone_network
 
-# (label, model, column) for every SET NULL link we re-point.
-LINKS: tuple[tuple[str, Any, str], ...] = (
-    ("circuit A-end", Circuit, "a_end_subnet_id"),
-    ("circuit Z-end", Circuit, "z_end_subnet_id"),
-    ("NAT mapping", NATMapping, "internal_subnet_id"),
-    ("BACnet device", BACnetDevice, "subnet_id"),
-    ("DICOM application entity", DICOMApplicationEntity, "subnet_id"),
-    ("overlay site loopback", OverlaySite, "loopback_subnet_id"),
-    ("auto reverse zone link", DNSZone, "linked_subnet_id"),
+# (label, plural label, model, column) for every SET NULL link we re-point.
+LINKS: tuple[tuple[str, str, Any, str], ...] = (
+    ("circuit A-end", "circuit A-ends", Circuit, "a_end_subnet_id"),
+    ("circuit Z-end", "circuit Z-ends", Circuit, "z_end_subnet_id"),
+    ("NAT mapping", "NAT mappings", NATMapping, "internal_subnet_id"),
+    ("BACnet device", "BACnet devices", BACnetDevice, "subnet_id"),
+    ("DICOM application entity", "DICOM application entities", DICOMApplicationEntity, "subnet_id"),
+    ("overlay site loopback", "overlay site loopbacks", OverlaySite, "loopback_subnet_id"),
+    ("auto reverse zone link", "auto reverse zone links", DNSZone, "linked_subnet_id"),
 )
 
 
@@ -91,6 +91,12 @@ class Dependents:
     # Grants (role permissions, API-token grants, live time-bound grants) that
     # name the subnet(s) by id, keyed by resource_type.
     subnet_grants: int = 0
+
+
+def _count_links(dep: Dependents) -> str:
+    """The counted links as the split and merge warnings list them, plural and all."""
+    plurals = {label: plural for label, plural, _model, _col in LINKS}
+    return ", ".join(f"{n} {k if n == 1 else plurals[k]}" for k, n in sorted(dep.links.items()))
 
 
 async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Dependents:
@@ -126,7 +132,7 @@ async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Depe
         if wanted & set(_selector_subnet_ids(sch))
     ]
     out.subnet_grants = await count_grants(db, "subnet", [str(i) for i in subnet_ids])
-    for label, model, col in LINKS:
+    for label, _plural, model, col in LINKS:
         n = (
             await db.scalar(
                 select(func.count()).select_from(model).where(getattr(model, col).in_(subnet_ids))
@@ -331,7 +337,7 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
             "copied onto every child so the holders keep their access."
         )
     if dep.links:
-        what = ", ".join(f"{n} {k}" for k, n in sorted(dep.links.items()))
+        what = _count_links(dep)
         out.append(
             f"Links to the parent ({what}) are re-pointed to the first child "
             "(an auto reverse zone goes to the child it covers); review them afterwards."
@@ -457,7 +463,7 @@ async def _split_reverse_zone_links(
 
 
 async def _repoint_links(db: AsyncSession, old_ids: list[uuid.UUID], new_id: uuid.UUID) -> None:
-    for _label, model, col in LINKS:
+    for _label, _plural, model, col in LINKS:
         await db.execute(
             update(model)
             .where(getattr(model, col).in_(old_ids))
@@ -543,7 +549,7 @@ def merge_warnings(dep: Dependents) -> list[str]:
             "to it; re-grant on the merged subnet afterwards if intended."
         )
     if dep.links:
-        what = ", ".join(f"{n} {k}" for k, n in sorted(dep.links.items()))
+        what = _count_links(dep)
         out.append(f"Links to the sources ({what}) are re-pointed to the merged subnet.")
     return out
 

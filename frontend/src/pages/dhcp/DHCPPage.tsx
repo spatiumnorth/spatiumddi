@@ -3019,6 +3019,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
           <option value="">All states</option>
           <option value="expired">Expired</option>
           <option value="released">Released</option>
+          <option value="declined">Declined</option>
           <option value="removed">Removed</option>
           <option value="superseded">Superseded</option>
         </select>
@@ -3268,6 +3269,10 @@ export function ServerDetailView({
         if (result.statics_removed)
           scopeBits.push(
             `${countNoun(result.statics_removed, "reservation")} removed`,
+          );
+        if (result.addresses_kept?.length)
+          scopeBits.push(
+            `kept ${result.addresses_kept.join(", ")} (records attached)`,
           );
         // #1110 — shared with another Windows member that imports them.
         if (result.scopes_deferred)

@@ -323,14 +323,25 @@ async def test_background_rename_onto_own_a_alias_leaves_the_name_answering(
 async def test_background_rename_onto_own_cname_alias_keeps_the_1493_ptr_rule(
     db_session: AsyncSession,
 ) -> None:
-    """A CNAME alias on a background path is the #1441 skip, PTR rule included:
-    no PTR may name a CNAME (RFC 1912 section 2.4, #1493), and the DDNS path
-    must hear that nothing was published."""
+    """A background rename onto a CNAME alias neither deletes the alias nor
+    points a PTR at it (RFC 1912 section 2.4, #1493), and the DDNS path hears
+    that nothing was published. The old name stays published (#6028): retracting
+    it left the alias pointing at nothing and the machine with no name."""
     subnet, zone, ip, _alias = await _own_alias_setup(db_session, "CNAME")
+    before = await _zone_rows(db_session, ip)
+    ops = await _ops(db_session)
+
     ip.hostname = "www"
     published = await _sync_dns_record(db_session, ip, subnet, action="update")
     await db_session.flush()
-    assert await _zone_rows(db_session, ip) == [("www", "CNAME", "h1.corp.test.", True)]
+
+    assert await _zone_rows(db_session, ip) == before
+    assert before == [
+        ("30", "PTR", "h1.corp.test.", False),
+        ("h1", "A", "10.81.1.30", False),
+        ("www", "CNAME", "h1.corp.test.", True),
+    ]
+    assert await _ops(db_session) == ops
     assert published is False
     assert getattr(ip, "_dns_skipped_cname", False) is True
 

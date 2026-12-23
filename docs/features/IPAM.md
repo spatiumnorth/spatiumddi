@@ -49,6 +49,11 @@ zone or DHCP scope.
   reach a hold (their CIDRs are inside or exactly the union of existing
   subnets, which a hold cannot overlap); the check covers a hold that predates
   the guard.
+- **Block moves.** Moving a block to another space moves the active holds inside
+  its CIDR with it, and the move preview counts them. The move is refused if a
+  moved subnet or hold would overlap an active hold, or a moved hold a subnet,
+  in the target space. A hold wider than the moved block stays behind, with a
+  warning in the preview.
 - **Expiry.** An expired hold keeps holding and is flagged `expired`. Nothing
   frees it automatically: release it, convert it, or extend `expires_at`.
 - **Convert.** `POST /api/v1/ipam/holds/{id}/convert` ends the hold and runs
@@ -66,9 +71,8 @@ zone or DHCP scope.
   window, escalating as it nears; a hold already past its expiry is critical.
   It resolves when the hold is released, converted or extended.
 
-Not yet: self-service requests for a hold through the request portal, an
-option to free expired holds automatically, and showing held CIDRs in the
-free-space band and treemap.
+Not yet: self-service requests for a hold through the request portal and an
+option to free expired holds automatically.
 
 ---
 
@@ -1001,7 +1005,17 @@ Methods (run together per pass):
   worker's uid is outside `net.ipv4.ping_group_range`), it falls back
   to a TCP-connect probe across a small set of common ports — a
   connect success **or** a connection-refused (RST) both prove the host
-  is up. No raw sockets / CAP_NET_RAW required.
+  is up. No raw sockets / CAP_NET_RAW required. When the worker sits on the
+  swept network, a ping to an address nobody holds waits for ARP and keeps its
+  share of the socket's send buffer. The sweep waits for room and sends to the
+  same host again, so a mostly empty subnet takes longer: about 3 s per few
+  hundred empty addresses. The waiting is bounded (30 s plus 50 ms per host).
+  A host that could not be pinged, for that or for any other send error, is
+  logged (`ipam.discovery.hosts_not_pinged`), listed on the sweep's audit row
+  as `not_probed`, and not reported as `in_ipam_not_seen` while that sweep is
+  the latest one. The report gives their number as `not_probed`, and the
+  Reconciliation panel says it. The TCP fallback does the same for a connect
+  that never left the host (no route, for example).
 - **ARP scan** — reads the worker's own ARP cache (`/proc/net/arp`).
   Only useful for subnets the worker is L2-adjacent to, but it catches
   hosts that drop ICMP and enriches `mac_address`.
@@ -1049,7 +1063,7 @@ classification layer:
 | Column | Meaning |
 |---|---|
 | `classification` | `new` (never seen — raises the alert) · `acknowledged` (operator dismissed this `(ip, mac)`) · `known` (allowlisted, or on an allocated/reserved/static IP) |
-| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting |
+| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting, nor moves its `last_seen`, and a typed write (`ipam`, `dhcp_static`) never replaces `unifi` or `proxmox` either. A MAC only typed (`ipam`, `dhcp_static`) is not in the `new` queue, its counts or the alert; when it is first seen its `first_seen` restarts |
 | `is_randomized` | the MAC's locally-administered (privacy-randomised) bit is set — flagged, and skipped by the default alert so reconnecting phones don't storm |
 
 **Detection sources** (all route through
@@ -1260,6 +1274,11 @@ lists and detail, address search, free space, the planner, import and export, ut
 history, the stale-IP and hygiene reports and global search. Another tenant's rows are not
 hidden but absent, so counts and totals cover the tenant alone and an id outside it reads
 `404`. Two tenants may use the same CIDRs and the same space name.
+Where an import made by a user who is not a tenant user finds a space by name (the CSV /
+JSON / XLSX import and the NetBox and phpIPAM imports), only an install-wide space
+matches; a tenant's space is picked by id, and the NetBox and phpIPAM previews name its
+tenant. With one space per VRF / section, those previews also warn when a tenant has a space
+of one of the names: the import does not write into it and does not match the rows in it.
 
 What a tenant user cannot do in phase 1: assign DNS or DHCP server groups to IPAM rows,
 use the NAT and IPAM template catalogues, the DNS-sync and reverse-zone routes, the
@@ -1374,6 +1393,10 @@ signals:
   MAC differs from the recorded one. Operator-set `mac_address` is never
   overwritten by discovery, so a differing recent observation is a genuine
   "someone else is answering on this IP".
+  Only MACs seen on the network count (`sweep`, `snmp`, `dhcp_lease`,
+  `l2_sniff`): correcting a mistyped MAC on a reservation does not report the
+  old one. History rows written before the source was recorded all say `sweep`,
+  so an old correction can still show until it falls out of the rule's window.
 
 These have existed as **alert rules** since #369, which answers "tell me when
 this becomes true". The report answers "is it true right now", without
@@ -1650,7 +1673,7 @@ This maps to the `PlatformSettings` singleton model defined in `SYSTEM_ADMIN.md 
 - Show a **Purge** (Trash) button that permanently deletes after a confirmation modal
 - `DELETE /ipam/addresses/{id}?permanent=true` hard-deletes immediately
 
-The address's host record and PTR are deleted when it becomes an orphan, and re-created on Restore. Its DNS aliases are **withdrawn, not deleted** (#2604): they leave the served zone, sit in Trash under one deletion batch per address, and come back on Restore, a CNAME re-pointed at the address's current name. A record that took an alias's name while the address was an orphan makes the Restore a 409 naming it. The trash retention purge leaves these aliases alone while the address is still an orphan; purging or permanently deleting the address deletes them for good. An address restored with no hostname leaves its aliases withdrawn.
+The address's host record and PTR are deleted when it becomes an orphan, and re-created on Restore. Its DNS aliases are **withdrawn, not deleted** (#2604): they leave the served zone, sit in Trash under one deletion batch per address, and come back on Restore, a CNAME re-pointed at the address's current name. A record that took an alias's name while the address was an orphan makes the Restore a 409 naming it. The trash retention purge leaves these aliases alone while the address is still an orphan; purging or permanently deleting the address deletes them for good. An address restored with no hostname leaves its aliases withdrawn. Clearing an address's hostname withdraws its aliases the same way (see "CNAME aliases follow the address's name").
 
 Note: the current implementation uses `status = "orphan"` instead of a `deleted_at` column. The spec's "Show deleted toggle" and "recycle bin" concept can be revisited in a future density pass.
 
@@ -1802,6 +1825,42 @@ Storage, allocation, and the UI paths support IPv6 today. Specifically:
   (which accepts `?mac_address=` to preview the EUI-64 candidate). Unit
   coverage lives in `backend/tests/test_ipv6_allocation.py`, pinning the
   RFC 4291 Appendix A worked example.
+
+### CNAME aliases follow the address's name (#6028)
+
+A CNAME alias names its address, so it is rewritten when that name changes: on
+a rename (Edit IP, a DHCP reservation's hostname, an import) and on a move to
+another DNS zone. The alias stays in its own zone and points at the address's
+name there, or in the address's primary zone when it has none there. The
+record update is queued with the host record's. An A / AAAA alias holds the
+address itself and is not touched.
+
+**An alias you pointed somewhere else stays there.** Once its value has been
+edited through the DNS record API, IPAM no longer rewrites it, unless it still
+names the host the address is being renamed from.
+
+**Clearing the hostname** leaves a CNAME nothing to name, and the old name is
+free for another machine to take. The aliases go to the Trash, audited, and
+naming the address again in Edit IP publishes them under the new name. Where
+the name is cleared by something else (a reservation, an import), the CNAME
+aliases go to the Trash and the A / AAAA aliases stay. While the address has no
+name, the Trash refuses to restore a CNAME alias by hand (409): it would carry
+the name given up. Naming the address in Edit IP is the way back, and answers
+409 itself when another record has taken an alias's name meanwhile.
+
+**An address cannot be named after its own alias.** A name that holds a CNAME
+holds nothing else, so Edit IP answers 409, and so does creating, renaming or
+moving a DHCP reservation onto such a name (REST and the Copilot), before
+anything is written. Delete the alias first, or pick another name. A sync that
+cannot ask (an import, a DHCP pull or cutover, a lease, a restore from Trash)
+changes nothing in DNS instead: the address's records, PTR and aliases stay on
+the old name, and an import reports it in its result. Delete the alias and the
+next sync publishes the new name. A CNAME alias you pointed somewhere else is
+treated like anyone else's CNAME: no record is written at that name.
+
+**Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
+covers aliases left behind before this behaviour. Ticking it (or auto-sync)
+points it at the current name.
 
 ### ✅ 15.7 IP Alias Refresh + Delete Confirmation
 
@@ -2132,7 +2191,7 @@ Three IP enrichment columns landed in `2026.04.26-1` via migration
   2 days") on the row + a datetime picker in the edit modal.
 
 - **`ip_mac_history`** table — append-only record of every distinct
-  MAC ever observed against an IP, keyed
+  MAC seen on or written to an IP (`source` says which), keyed
   `(ip_address_id, mac_address)` with `first_seen` + `last_seen`
   timestamps. Written on every IP create/update where a MAC is
   present; surfaced via `GET /ipam/addresses/{id}/mac-history`

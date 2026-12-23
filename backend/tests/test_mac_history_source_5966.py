@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.alerts import AlertRule
 from app.models.auth import User
-from app.services.alerts import _matching_new_mac_seen_subjects
+from app.models.ipam import IpMacHistory
 from app.services.dhcp.static_ipam import upsert_ipam_for_static
 from app.services.ipam.discovery import record_mac_observation
 from app.services.ipam.presence import lookup_presence
@@ -26,7 +26,7 @@ from tests.test_mac_history_classify_5957 import GLOBAL_MAC, _hist, _ip
 
 
 @pytest.mark.asyncio
-async def test_ipam_create_reads_as_ipam_in_the_alert_and_api(
+async def test_ipam_create_is_recorded_as_ipam(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     headers = {"Authorization": f"Bearer {await _superadmin_token(db_session)}"}
@@ -40,12 +40,17 @@ async def test_ipam_create_reads_as_ipam_in_the_alert_and_api(
     )
     assert r.status_code == 201, r.text
 
-    rule = AlertRule(name="r", rule_type="new_mac_seen", severity="info")
-    ((_, _, message),) = await _matching_new_mac_seen_subjects(db_session, rule)
-    assert "(source: ipam)" in message
-    r = await client.get("/api/v1/new-devices/sightings", headers=headers)
+    # The address's history says who wrote it. Nothing has seen it, so it is
+    # not a new device (#6037).
+    r = await client.get(
+        "/api/v1/new-devices/sightings", headers=headers, params={"classification": ""}
+    )
     assert r.status_code == 200, r.text
-    assert [s["source"] for s in r.json()["items"]] == ["ipam"]
+    assert r.json()["items"] == []
+    row = (
+        await db_session.execute(select(IpMacHistory).where(IpMacHistory.mac_address == GLOBAL_MAC))
+    ).scalar_one()
+    assert row.source == "ipam"
 
 
 @pytest.mark.asyncio
@@ -82,18 +87,17 @@ async def test_an_edit_is_not_a_presence_sighting(db_session: AsyncSession) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "source, method, signal",
-    [("sweep", "arp", "arp"), ("l2_sniff", "l2_sniff", "arp"), ("sweep", "nmap", "ping")],
+    [("sweep", "arp", "ping"), ("l2_sniff", "l2_sniff", "arp"), ("sweep", "nmap", "ping")],
 )
 async def test_a_save_does_not_hide_a_real_sighting(
     client: AsyncClient, db_session: AsyncSession, source: str, method: str, signal: str
 ) -> None:
     """The address's own stamp says ``l2_sniff`` after a sniff and ``nmap`` after
-    a later scan; presence reads neither, so only the history row vouches. An
-    ``arp`` stamp is read, and is newer than the sweep's history row (#6100)."""
+    a later scan; presence reads neither, so only the history row vouches."""
     headers = {"Authorization": f"Bearer {await _superadmin_token(db_session)}"}
     ip = await _ip(db_session)
     ip.mac_address = GLOBAL_MAC
-    ip.last_seen_at = datetime.now(UTC)
+    ip.last_seen_at = datetime.now(UTC) - timedelta(minutes=1)
     ip.last_seen_method = method
     await db_session.flush()
     await record_mac_observation(db_session, ip.id, GLOBAL_MAC, source=source)
