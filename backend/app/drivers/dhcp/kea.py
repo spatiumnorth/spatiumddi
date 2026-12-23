@@ -19,6 +19,7 @@ from typing import Any
 
 import structlog
 
+from app.core.dhcp_pool_segments import served_segments
 from app.drivers.dhcp.base import (
     ClientClassDef,
     ConfigBundle,
@@ -30,7 +31,6 @@ from app.drivers.dhcp.base import (
     ScopeDef,
     StaticAssignmentDef,
 )
-from app.services.dhcp.pool_ranges import served_segments
 
 logger = structlog.get_logger(__name__)
 

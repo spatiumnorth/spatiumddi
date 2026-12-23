@@ -16,6 +16,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dhcp_pool_segments import subtract_ranges
 from app.drivers.dhcp.base import ConfigBundle, PoolDef, ScopeDef, ServerOptionsDef
 from app.drivers.dhcp.kea import KeaDriver
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer
@@ -23,7 +24,7 @@ from app.models.ipam import Subnet
 from app.services.dhcp import agent_bundle
 from app.services.dhcp.config_bundle import build_config_bundle
 from app.services.dhcp.pool_occupancy import compute_pool_occupancy_batch
-from app.services.dhcp.pool_ranges import subnet_served_ranges, subtract_ranges
+from app.services.dhcp.pool_ranges import subnet_served_ranges
 from tests.test_dhcp_reservation_identifier_6199 import _import_from_windows
 
 

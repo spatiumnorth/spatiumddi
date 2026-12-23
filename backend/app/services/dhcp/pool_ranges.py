@@ -14,66 +14,15 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dhcp_pool_segments import pool_bounds, served_segments
 from app.models.dhcp import DHCPPool, DHCPScope
-
-WITHHELD_POOL_TYPES = ("excluded", "reserved")
-
-
-def _bounds(pool: Any) -> tuple[int, int] | None:
-    """``(start, end)`` of a pool as ints, or None when it does not parse."""
-    try:
-        a = int(ipaddress.ip_address(str(pool.start_ip)))
-        b = int(ipaddress.ip_address(str(pool.end_ip)))
-    except ValueError:
-        return None
-    return min(a, b), max(a, b)
-
-
-def subtract_ranges(
-    start: int, end: int, withheld: Iterable[tuple[int, int]]
-) -> list[tuple[int, int]]:
-    """What is left of ``start``-``end`` once every withheld range is cut out."""
-    out: list[tuple[int, int]] = []
-    low = start
-    for ws, we in sorted(withheld):
-        if we < low or ws > end:
-            continue
-        if ws > low:
-            out.append((low, ws - 1))
-        low = we + 1
-    if low <= end:
-        out.append((low, end))
-    return out
-
-
-def served_segments(pool: Any, pools: Sequence[Any]) -> list[tuple[int, int]] | None:
-    """The parts of dynamic ``pool`` that ``pools`` (its scope's) do not withhold.
-
-    None when nothing is cut out of it, so a renderer can keep the pool exactly
-    as stored; an empty list when the whole pool is withheld.
-    """
-    bounds = _bounds(pool)
-    if bounds is None:
-        return None
-    start, end = bounds
-    withheld = [
-        b
-        for p in pools
-        if p.pool_type in WITHHELD_POOL_TYPES
-        and (b := _bounds(p)) is not None
-        and b[0] <= end
-        and b[1] >= start
-    ]
-    if not withheld:
-        return None
-    return subtract_ranges(start, end, withheld)
 
 
 def cut_pools[PoolT: Any](pools: Sequence[PoolT]) -> list[PoolT]:
@@ -102,7 +51,7 @@ def served_dynamic(pools: Sequence[Any]) -> list[tuple[int, int, Any]]:
     for pool in pools:
         if pool.pool_type != "dynamic":
             continue
-        bounds = _bounds(pool)
+        bounds = pool_bounds(pool)
         if bounds is None:
             continue
         segments = served_segments(pool, pools)

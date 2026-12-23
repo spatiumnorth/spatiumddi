@@ -28,8 +28,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dhcp_pool_segments import WITHHELD_POOL_TYPES, served_segments
 from app.models.dhcp import DHCPLease, DHCPPool, DHCPStaticAssignment
-from app.services.dhcp.pool_ranges import WITHHELD_POOL_TYPES, served_segments
 
 
 @dataclass(frozen=True)
