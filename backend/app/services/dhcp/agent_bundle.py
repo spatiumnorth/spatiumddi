@@ -71,7 +71,7 @@ RENDERED_BY_API = "api"
 # from an older revision reads as stale and is re-rendered, so an upgrade never
 # serves the previous renderer's bytes. Compared with ``>=``: an older process
 # never replaces a newer render during a rolling upgrade.
-RENDERER_REVISION = 1
+RENDERER_REVISION = 2
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
