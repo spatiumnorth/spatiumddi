@@ -756,6 +756,13 @@ async def _lock_scan(db: AsyncSession, scan_id: uuid.UUID) -> NmapScan | None:
     return await db.get(NmapScan, scan_id, populate_existing=True, with_for_update=True)
 
 
+async def _stop_process(proc: asyncio.subprocess.Process) -> None:
+    """Kill ``proc`` and wait for it. It may have ended just before the kill."""
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    await proc.wait()
+
+
 class _SpawnError(Exception):
     """nmap is there but could not be started."""
 
@@ -839,8 +846,7 @@ class _ScanRun:
                 if self.stopped or await self._cancelled():
                     if self.stopped != "cancelled":
                         logger.warning("nmap_scan_timeout", scan_id=str(self.scan_id))
-                    proc.kill()
-                    await proc.wait()
+                    await _stop_process(proc)
                     break
 
                 try:
@@ -870,11 +876,7 @@ class _ScanRun:
                     break
         finally:
             if proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except ProcessLookupError:
-                    pass
+                await _stop_process(proc)
             self.returncode = proc.returncode
             self.nmap_seconds += time.monotonic() - began
 

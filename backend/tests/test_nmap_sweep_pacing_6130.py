@@ -278,6 +278,16 @@ async def test_a_scan_out_of_time_says_what_it_covered(
     assert end is not None and end.get("exit") == "error"
 
 
+@pytest.mark.asyncio
+async def test_stopping_an_nmap_that_has_just_ended_is_not_an_error() -> None:
+    proc = await asyncio.create_subprocess_exec("true")
+    await proc.wait()
+
+    await runner._stop_process(proc)
+
+    assert proc.returncode == 0
+
+
 async def _subnet(db: AsyncSession, cidr: str) -> Subnet:
     space = IPSpace(name=f"sp-{uuid.uuid4().hex[:8]}")
     db.add(space)
