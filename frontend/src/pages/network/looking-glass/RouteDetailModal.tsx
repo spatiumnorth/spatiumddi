@@ -38,13 +38,10 @@ function SeenCaption({ path }: { path: BGPLGRouteDetailPath }) {
  *  the header chip + the plain-English prefix-context note. "Worst" means
  *  "least trustworthy", so a single invalid path colours the whole prefix
  *  invalid even if the other paths are valid/unknown. */
-function worstRpki(rpki: {
-  valid: number;
-  invalid: number;
-  unknown: number;
-}): BGPLGRpkiStatus {
-  if (rpki.invalid > 0) return "invalid";
-  if (rpki.unknown > 0) return "unknown";
+function worstRpki(paths: BGPLGRouteDetailPath[]): BGPLGRpkiStatus | null {
+  if (paths.length === 0) return null; // nothing announced, nothing to judge
+  if (paths.some((p) => p.rpki_status === "invalid")) return "invalid";
+  if (paths.some((p) => p.rpki_status === "unknown")) return "unknown";
   return "valid";
 }
 
@@ -67,7 +64,9 @@ type WinnerResult = { winner: BGPLGRouteDetailPath | null; reason: string };
  *  session), NOT a cross-router comparison — this helper is what answers
  *  "which router's view would actually win" when that's determinable. */
 function pickOverallWinner(paths: BGPLGRouteDetailPath[]): WinnerResult {
-  if (paths.length === 0) return { winner: null, reason: "No paths." };
+  if (paths.length === 0) {
+    return { winner: null, reason: "No path is announced now." };
+  }
   if (paths.length === 1) {
     return {
       winner: paths[0],
@@ -170,16 +169,19 @@ const DIVERGENT_CLS = "font-semibold text-amber-700 dark:text-amber-400";
 
 export function RouteDetailModal({
   prefix,
+  withdrawn = false,
   onClose,
 }: {
   prefix: string;
+  /** Also list withdrawn paths — set when the list it was opened from does. */
+  withdrawn?: boolean;
   onClose: () => void;
 }) {
   const [copied, setCopied] = useState(false);
 
   const detailQ = useQuery({
-    queryKey: ["bgp-lg-route-detail", prefix],
-    queryFn: () => lookingGlassApi.getRouteDetail(prefix),
+    queryKey: ["bgp-lg-route-detail", prefix, withdrawn],
+    queryFn: () => lookingGlassApi.getRouteDetail(prefix, { withdrawn }),
   });
 
   const communitiesQ = useQuery({
@@ -223,12 +225,21 @@ export function RouteDetailModal({
   const paths = d.paths;
   const summary = d.summary;
   const ipam = d.ipam;
-  const rpki = worstRpki(summary.rpki);
+  // Every verdict is about what is announced now: ``summary`` also counts the
+  // withdrawn paths, which the table only lists (#6206).
+  const live = paths.filter((p) => !p.withdrawn_at);
+  const withdrawnCount = paths.length - live.length;
+  const peerCount = new Set(live.map((p) => p.peer_id)).size;
+  const originAsns = [
+    ...new Set(live.flatMap((p) => (p.origin_asn == null ? [] : p.origin_asn))),
+  ].sort((a, b) => a - b);
+  const multiOrigin = originAsns.length > 1;
+  const rpki = worstRpki(live);
 
-  const { winner, reason: winnerReason } = pickOverallWinner(paths);
-  const referencePath = winner ?? paths.find((p) => p.is_best) ?? paths[0];
+  const { winner, reason: winnerReason } = pickOverallWinner(live);
+  const referencePath = winner ?? live.find((p) => p.is_best) ?? paths[0];
 
-  const originLabels = summary.distinct_origin_asns.map((asn) => {
+  const originLabels = originAsns.map((asn) => {
     const name = summary.origin_names[String(asn)];
     return name ? `AS${asn} (${name})` : `AS${asn}`;
   });
@@ -243,22 +254,28 @@ export function RouteDetailModal({
               <span className="break-all font-mono text-xl font-semibold">
                 {d.prefix}
               </span>
-              <RpkiPill status={rpki} />
+              {rpki && <RpkiPill status={rpki} />}
             </div>
             <div className="text-xs text-muted-foreground">
-              {summary.path_count} path{summary.path_count === 1 ? "" : "s"}{" "}
-              from {summary.peer_count} router
-              {summary.peer_count === 1 ? "" : "s"}
+              {countNoun(live.length, "path")} from{" "}
+              {countNoun(peerCount, "router")}
+              {withdrawnCount > 0 && ` · ${withdrawnCount} withdrawn`}
             </div>
           </div>
         </div>
 
         {/* Headline banner */}
-        {summary.multi_origin ? (
+        {live.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            {paths.length === 0
+              ? "No path is known for this prefix."
+              : "No path is announced now. The table shows the withdrawn paths."}
+          </p>
+        ) : multiOrigin ? (
           <div
             className={cn(
               "flex items-start gap-2 rounded-md border p-3 text-sm",
-              summary.rpki.invalid > 0
+              rpki === "invalid"
                 ? "border-rose-500/40 bg-rose-500/5 text-rose-800 dark:text-rose-300"
                 : "border-amber-500/40 bg-amber-500/5 text-amber-800 dark:text-amber-300",
             )}
@@ -266,9 +283,9 @@ export function RouteDetailModal({
             <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
             <div className="space-y-1">
               <div className="font-semibold">
-                Announced with {summary.distinct_origin_asns.length} different
-                origin ASNs ({originLabels.join(", ")}) — anycast, or a possible
-                origin hijack / route leak.
+                Announced with {originAsns.length} different origin ASNs (
+                {originLabels.join(", ")}) — anycast, or a possible origin
+                hijack / route leak.
               </div>
               <div className="text-xs opacity-90">
                 Review the origins in the table below. If this prefix isn&apos;t
@@ -277,13 +294,13 @@ export function RouteDetailModal({
               </div>
             </div>
           </div>
-        ) : summary.anycast_candidate ? (
+        ) : peerCount > 1 ? (
           <div className="flex items-start gap-2 rounded-md border border-sky-500/40 bg-sky-500/5 p-3 text-sm text-sky-800 dark:text-sky-300">
             <Info className="mt-0.5 h-4 w-4 flex-shrink-0" />
             <div>
               <span className="font-semibold">Anycast / multi-homed:</span> this
-              prefix is learned from {countNoun(summary.peer_count, "router")},
-              all originated by {originLabels.join(", ")}.
+              prefix is learned from {countNoun(peerCount, "router")}, all
+              originated by {originLabels.join(", ")}.
             </div>
           </div>
         ) : (
@@ -524,9 +541,11 @@ export function RouteDetailModal({
               <StatRow label="VRF" value={ipam.vrf_name ?? "—"} />
             </div>
           </div>
-          <p className="border-t pt-1.5 text-muted-foreground">
-            {RPKI_NOTE[rpki]}
-          </p>
+          {rpki && (
+            <p className="border-t pt-1.5 text-muted-foreground">
+              {RPKI_NOTE[rpki]}
+            </p>
+          )}
         </SectionCard>
 
         {/* Footer */}
@@ -535,9 +554,14 @@ export function RouteDetailModal({
             <AskAIButton
               context={[
                 `BGP prefix ${d.prefix}`,
-                `${countNoun(summary.path_count, "path")} from ${countNoun(summary.peer_count, "router")}`,
-                `origin ASN${summary.distinct_origin_asns.length === 1 ? "" : "s"}: ${originLabels.join(", ")}`,
-                summary.multi_origin
+                `${countNoun(live.length, "path")} from ${countNoun(peerCount, "router")}`,
+                withdrawnCount > 0
+                  ? countNoun(withdrawnCount, "withdrawn path")
+                  : null,
+                originAsns.length
+                  ? `origin ASN${originAsns.length === 1 ? "" : "s"}: ${originLabels.join(", ")}`
+                  : null,
+                multiOrigin
                   ? "multiple distinct origin ASNs (possible hijack/leak)"
                   : null,
                 ipam.subnet_name
