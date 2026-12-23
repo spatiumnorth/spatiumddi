@@ -29,6 +29,8 @@
 #   - installs SIGTERM/SIGINT traps that forward to the in-flight
 #     daemon AND flip a "stopping" flag so the outer loop doesn't
 #     retry during container shutdown;
+#   - checks the lease files and repairs one Kea could not open (#6295);
+#   - records a repeated fast exit for the agent to report (#6295);
 #   - crash-counts only fast exits (<30s uptime) so we don't
 #     eventually give up on a long-running daemon that happens to
 #     die after weeks of uptime.
@@ -74,6 +76,26 @@ KEA6_PID_FILE="/run/kea/kea-dhcp6.kea-dhcp6.pid"
 # entire container came back up with the tmpfs state intact.
 rm -f "$KEA_PID_FILE" "$KEA6_PID_FILE" 2>/dev/null || true
 
+# The lease files, v6 beside v4 as the agent derives it (config.py).
+LEASE_FILE="${KEA_LEASE_FILE:-/var/lib/kea/kea-leases4.csv}"
+LEASE_FILE6=$(printf '%s' "$LEASE_FILE" | sed 's/leases4/leases6/g')
+
+# #6295 — Kea refuses to start over a lease file whose first line is not its
+# header, so each file it reads is checked (and repaired) before EVERY start.
+# A healthy file is only read. A failure here must not keep Kea from starting.
+check_leases() {
+    # shellcheck disable=SC2086
+    $RUN_AS python3 -m spatium_dhcp_agent.lease_repair --family "$1" "$2" \
+        || echo "kea-dhcp$1: lease file check failed, starting Kea anyway" >&2
+}
+
+# #6295 — a daemon that exits again within 30 s is recorded for the agent's
+# heartbeat, which lives too briefly in a crash loop to notice on its own.
+record_down() {
+    # shellcheck disable=SC2086
+    $RUN_AS python3 -m spatium_dhcp_agent.kea_down --family "$1" --exit-code "$2" || true
+}
+
 supervise_kea() {
     STOPPING=0
     KEA_CHILD=
@@ -86,12 +108,13 @@ supervise_kea() {
     fails=0
     while [ "$STOPPING" -eq 0 ]; do
         rm -f "$KEA_PID_FILE" 2>/dev/null || true
+        check_leases 4 "$LEASE_FILE"
         start_ts=$(date +%s)
         # shellcheck disable=SC2086  # RUN_AS is a deliberate word list, or empty
         $RUN_AS kea-dhcp4 -c "$KEA_CFG" &
         KEA_CHILD=$!
-        wait "$KEA_CHILD" || true
-        code=$?
+        code=0
+        wait "$KEA_CHILD" || code=$?
         KEA_CHILD=
         [ "$STOPPING" -eq 1 ] && break
         end_ts=$(date +%s)
@@ -101,8 +124,13 @@ supervise_kea() {
         else
             fails=$((fails + 1))
         fi
+        if [ "$fails" -ge 2 ]; then
+            record_down 4 "$code"
+        fi
         if [ "$fails" -ge 5 ]; then
             echo "kea-dhcp4 crash-looping (5x in <30s), giving up code=$code" >&2
+            # Kea can exit 0 on its own; giving up is never a success.
+            [ "$code" -ne 0 ] || code=1
             return "$code"
         fi
         echo "kea-dhcp4 exited code=$code after ${runtime}s, restarting (attempt $fails/5)" >&2
@@ -119,12 +147,13 @@ supervise_kea6() {
     fails=0
     while [ "$STOPPING" -eq 0 ]; do
         rm -f "$KEA6_PID_FILE" 2>/dev/null || true
+        check_leases 6 "$LEASE_FILE6"
         start_ts=$(date +%s)
         # shellcheck disable=SC2086  # RUN_AS is a deliberate word list, or empty
         $RUN_AS kea-dhcp6 -c "$KEA_CFG6" &
         KEA6_CHILD=$!
-        wait "$KEA6_CHILD" || true
-        code=$?
+        code=0
+        wait "$KEA6_CHILD" || code=$?
         KEA6_CHILD=
         [ "$STOPPING" -eq 1 ] && break
         end_ts=$(date +%s)
@@ -134,8 +163,13 @@ supervise_kea6() {
         else
             fails=$((fails + 1))
         fi
+        if [ "$fails" -ge 2 ]; then
+            record_down 6 "$code"
+        fi
         if [ "$fails" -ge 5 ]; then
             echo "kea-dhcp6 crash-looping (5x in <30s), giving up code=$code" >&2
+            # Kea can exit 0 on its own; giving up is never a success.
+            [ "$code" -ne 0 ] || code=1
             return "$code"
         fi
         echo "kea-dhcp6 exited code=$code after ${runtime}s, restarting (attempt $fails/5)" >&2

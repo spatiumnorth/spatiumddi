@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -19,6 +21,8 @@ from .config import AgentConfig
 from .config_apply import ApplyStatus
 from .ha_tls import current_capabilities
 from .instance import AGENT_INSTANCE, AGENT_INSTANCE_HEADER
+from .kea_down import KeaDownWatch
+from .lease_repair import REPORT_DIR
 from .memory_stats import memory_report
 from .oom_watch import OomWatch, read_kea_pids
 from .spool import SpoolManager
@@ -28,6 +32,9 @@ log = structlog.get_logger(__name__)
 # How long a control plane that refused ``capabilities`` (it predates the
 # field) is left alone before the field is offered again.
 CAPABILITIES_RETRY_SECONDS = 600.0
+# The most lease-file repair reports one heartbeat carries (#6295); the control
+# plane's model takes no more.
+LEASE_REPAIRS_PER_BEAT = 20
 
 
 class HeartbeatClient:
@@ -44,6 +51,17 @@ class HeartbeatClient:
         # #2023 — the supervisor sets this. A standing OOM record outranks
         # ``daemon_status`` on the wire (see ``_wire_daemon``).
         self.oom_watch: OomWatch | None = None
+        # #6295 — a Kea daemon the entrypoint keeps restarting.
+        self.kea_down = KeaDownWatch(
+            cfg.state_dir,
+            {4: cfg.kea_control_socket, 6: cfg.kea_control_socket_v6},
+        )
+        # #6295 — reports of repaired lease files are files in the state dir,
+        # removed once a heartbeat carrying them is answered 200. A control
+        # plane that refuses the field is offered it again later: the report
+        # waits for the upgrade instead of being lost.
+        self._lease_repairs_retry_at = 0.0
+        self._reported_down = False
         # #882 — set by SyncLoop (constructed after this object, assigns itself
         # in). Rides the heartbeat's ``config`` field so the control plane can
         # tell a Kea that is up but running a REVERTED config apart from one
@@ -121,8 +139,8 @@ class HeartbeatClient:
         return self._kea_version_cached
 
     def _wire_daemon(self) -> dict[str, Any]:
-        """The ``daemon`` field to send: an OOM record (#2023) when one
-        stands, else the sync loop's own status.
+        """The ``daemon`` field to send: an OOM record (#2023) or a crash loop
+        (#6295) when one stands, else the sync loop's own status.
 
         An overlay rather than a ``daemon_status`` assignment because the sync
         loop writes ``{"status": "ok"}`` after every good reload, and a Kea
@@ -130,7 +148,33 @@ class HeartbeatClient:
         next apply, and an apply succeeding says nothing about whether Kea then
         survives its config."""
         oom = self.oom_watch.daemon_status() if self.oom_watch is not None else None
-        return oom if oom is not None else self.daemon_status
+        if oom is not None:
+            return oom
+        down = self.kea_down.daemon_status()
+        if down is not None:
+            self._reported_down = True
+            return down
+        if self._reported_down and not self.daemon_status:
+            # The sync loop has nothing to say (nothing to apply), and the
+            # control plane keeps the last word it got: take it back.
+            return {"status": "ok"}
+        return self.daemon_status
+
+    def _pending_lease_repairs(self) -> tuple[list[dict[str, Any]], list[Path]]:
+        reports: list[dict[str, Any]] = []
+        paths: list[Path] = []
+        directory = self.cfg.state_dir / REPORT_DIR
+        for path in sorted(directory.glob("*.json"))[:LEASE_REPAIRS_PER_BEAT]:
+            try:
+                report = json.loads(path.read_text())
+            except (OSError, ValueError) as exc:
+                log.warning("heartbeat_lease_repair_unreadable", error=str(exc))
+                path.unlink(missing_ok=True)
+                continue
+            if isinstance(report, dict):
+                reports.append(report)
+                paths.append(path)
+        return reports, paths
 
     def announce(self) -> None:
         """Name this process to the control plane before the boot apply (#4139).
@@ -191,6 +235,11 @@ class HeartbeatClient:
         }
         if time.monotonic() >= self._capabilities_retry_at:
             body["capabilities"] = current_capabilities()
+        repair_paths: list[Path] = []
+        if time.monotonic() >= self._lease_repairs_retry_at:
+            repairs, repair_paths = self._pending_lease_repairs()
+            if repairs:
+                body["lease_repairs"] = repairs
         if self.applied_subnet_ids is not None and not self._applied_field_unsupported:
             body["applied_subnet_ids"] = list(self.applied_subnet_ids)
         if self.discover_watch_state is not None and not self._discover_watch_unsupported:
@@ -217,7 +266,7 @@ class HeartbeatClient:
         # so it can no longer read those signals anyway.
         sent_token = self.token_ref[0]
         try:
-            with (self._client(timeout=3.0) if announce else self._client()) as c:
+            with self._client(timeout=3.0) if announce else self._client() as c:
                 resp = c.post(
                     "/api/v1/dhcp/agents/heartbeat",
                     json=body,
@@ -229,10 +278,21 @@ class HeartbeatClient:
                     and "capabilities" in resp.text
                 ):
                     log.warning("heartbeat_capabilities_field_unsupported")
-                    self._capabilities_retry_at = (
-                        time.monotonic() + CAPABILITIES_RETRY_SECONDS
-                    )
+                    self._capabilities_retry_at = time.monotonic() + CAPABILITIES_RETRY_SECONDS
                     body.pop("capabilities")
+                    resp = c.post(
+                        "/api/v1/dhcp/agents/heartbeat",
+                        json=body,
+                        headers=self._auth_headers(),
+                    )
+                if (
+                    resp.status_code == 422
+                    and "lease_repairs" in body
+                    and "lease_repairs" in resp.text
+                ):
+                    log.warning("heartbeat_lease_repairs_field_unsupported")
+                    self._lease_repairs_retry_at = time.monotonic() + CAPABILITIES_RETRY_SECONDS
+                    body.pop("lease_repairs")
                     resp = c.post(
                         "/api/v1/dhcp/agents/heartbeat",
                         json=body,
@@ -283,6 +343,9 @@ class HeartbeatClient:
                         headers=self._auth_headers(),
                     )
             if resp.status_code == 200:
+                if "lease_repairs" in body:
+                    for path in repair_paths:
+                        path.unlink(missing_ok=True)
                 data = resp.json()
                 rotated = data.get("rotated_token")
                 if rotated:
