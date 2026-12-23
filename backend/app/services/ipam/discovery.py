@@ -34,6 +34,7 @@ The read side (``build_reconciliation_report``) is pure-query and powers
 from __future__ import annotations
 
 import asyncio
+import errno
 import ipaddress
 import os
 import socket
@@ -46,6 +47,7 @@ import structlog
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit import AuditLog
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp.pool_ranges import subnet_served_ranges
 from app.services.ipam.new_device import (
@@ -72,6 +74,33 @@ _ICMP_TIMEOUT_S = 2.0
 _TCP_TIMEOUT_S = 1.0
 _TCP_CONCURRENCY = 128
 
+# Send errors that say "not now" about our own socket or host, not anything
+# about the target (#6038). A ping to an on-link address nobody holds sits in
+# the kernel waiting for ARP (about 3 s) and keeps its share of the send
+# buffer meanwhile, so a mostly empty subnet fills it.
+_SEND_RETRY_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS})
+# Asked for on the ICMP socket; the kernel caps it at ``net.core.wmem_max``.
+_ICMP_SNDBUF = 4 * 1024 * 1024
+# TCP connect errors that mean nothing left this host, so the target was never
+# asked. ``EHOSTUNREACH`` is not one: there it is what a failed ARP looks like.
+_TCP_NOT_SENT_ERRNOS = frozenset(
+    {
+        errno.ENETUNREACH,
+        errno.ENETDOWN,
+        errno.ENOBUFS,
+        errno.ENOMEM,
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.EADDRNOTAVAIL,
+        errno.EACCES,
+        errno.EPERM,
+    }
+)
+# Most time one sweep may spend getting its pings out: a flat part plus a part
+# per host, far above what a full ARP timeout per buffer-load needs.
+_SEND_BUDGET_BASE_S = 30.0
+_SEND_BUDGET_PER_HOST_S = 0.05
+
 
 @dataclass
 class SweepResult:
@@ -86,6 +115,8 @@ class SweepResult:
     ping_alive: set[str] = field(default_factory=set)  # answered ICMP / TCP
     arp: dict[str, str] = field(default_factory=dict)  # ip -> mac (ARP-complete)
     icmp_used: bool = False  # True when the real ICMP path ran (vs TCP fallback)
+    # Hosts no ping could be sent to: nothing was learned about them (#6038).
+    not_probed: set[str] = field(default_factory=set)
 
     @property
     def alive(self) -> set[str]:
@@ -140,9 +171,43 @@ def _icmp_echo(ident: int, seq: int) -> bytes:
     return header + payload
 
 
-async def _icmp_sweep(hosts: list[str], timeout: float) -> set[str] | None:
-    """Unprivileged ICMP echo sweep. Returns the live set, or None when
-    an ICMP datagram socket can't be created (caller falls back to TCP)."""
+async def _wait_writable(loop: asyncio.AbstractEventLoop, fd: int, timeout: float) -> None:
+    """Return once ``fd`` can take another send, or after ``timeout``."""
+    ready = asyncio.Event()
+    loop.add_writer(fd, ready.set)
+    try:
+        await asyncio.wait_for(ready.wait(), timeout)
+    except TimeoutError:
+        pass  # the caller re-checks its deadline
+    finally:
+        loop.remove_writer(fd)
+
+
+async def _send_ping(
+    sock: socket.socket, packet: bytes, host: str, deadline: float
+) -> OSError | None:
+    """Send one echo, waiting out a full send buffer. ``None`` once the kernel
+    has taken it, else the error that stopped it."""
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            sock.sendto(packet, (host, 0))
+            return None
+        except OSError as exc:
+            remaining = deadline - loop.time()
+            if exc.errno not in _SEND_RETRY_ERRNOS or remaining <= 0:
+                return exc
+            if exc.errno == errno.ENOBUFS:
+                # A full neighbour table or device queue: the socket still
+                # reads as writable, so only time helps.
+                await asyncio.sleep(min(0.1, remaining))
+            else:
+                await _wait_writable(loop, sock.fileno(), remaining)
+
+
+async def _icmp_sweep(hosts: list[str], timeout: float) -> tuple[set[str], set[str]] | None:
+    """Unprivileged ICMP echo sweep. Returns ``(alive, not_probed)``, or None
+    when an ICMP datagram socket can't be created (caller falls back to TCP)."""
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
     except (PermissionError, OSError) as exc:
@@ -150,7 +215,13 @@ async def _icmp_sweep(hosts: list[str], timeout: float) -> set[str] | None:
         return None
 
     sock.setblocking(False)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _ICMP_SNDBUF)
+    except OSError:
+        pass  # the default buffer only means more waiting
     alive: set[str] = set()
+    not_probed: set[str] = set()
+    send_error = ""
     loop = asyncio.get_running_loop()
     ident = os.getpid() & 0xFFFF
 
@@ -173,12 +244,14 @@ async def _icmp_sweep(hosts: list[str], timeout: float) -> set[str] | None:
         return None
 
     try:
+        deadline = loop.time() + _SEND_BUDGET_BASE_S + _SEND_BUDGET_PER_HOST_S * len(hosts)
         for i, host in enumerate(hosts):
-            try:
-                sock.sendto(_icmp_echo(ident, i & 0xFFFF), (host, 0))
-            except OSError:
+            error = await _send_ping(sock, _icmp_echo(ident, i & 0xFFFF), host, deadline)
+            if error is not None:
                 # One unreachable host (e.g. EHOSTUNREACH / no route) must
-                # not abort the whole sweep — skip it and keep blasting.
+                # not abort the whole sweep — record it and keep blasting.
+                not_probed.add(host)
+                send_error = str(error)
                 continue
             if i % 128 == 0:
                 await asyncio.sleep(0)  # cooperative yield while blasting
@@ -192,10 +265,21 @@ async def _icmp_sweep(hosts: list[str], timeout: float) -> set[str] | None:
             # regardless, so swallow and move on.
             pass
         sock.close()
-    return alive
+    if not_probed:
+        logger.warning(
+            "ipam.discovery.hosts_not_pinged",
+            not_pinged=len(not_probed),
+            hosts=len(hosts),
+            first=min(not_probed, key=ipaddress.ip_address),
+            last=max(not_probed, key=ipaddress.ip_address),
+            error=send_error,
+        )
+    return alive, not_probed
 
 
-async def _tcp_alive(host: str, ports: tuple[int, ...], timeout: float) -> bool:
+async def _tcp_alive(host: str, ports: tuple[int, ...], timeout: float) -> bool | None:
+    """True / False for up / no answer, None when no connect could be sent."""
+    not_sent = 0
     for port in ports:
         try:
             fut = asyncio.open_connection(host, port)
@@ -211,22 +295,32 @@ async def _tcp_alive(host: str, ports: tuple[int, ...], timeout: float) -> bool:
             return True
         except ConnectionRefusedError:
             return True  # host up, port closed — still alive
-        except (TimeoutError, OSError):
+        except TimeoutError:
             continue
-    return False
+        except OSError as exc:
+            if exc.errno in _TCP_NOT_SENT_ERRNOS:
+                not_sent += 1
+    return None if not_sent == len(ports) else False
 
 
-async def _tcp_sweep(hosts: list[str], timeout: float, concurrency: int) -> set[str]:
+async def _tcp_sweep(
+    hosts: list[str], timeout: float, concurrency: int
+) -> tuple[set[str], set[str]]:
+    """TCP-connect sweep. Returns ``(alive, not_probed)``."""
     sem = asyncio.Semaphore(concurrency)
     alive: set[str] = set()
+    not_probed: set[str] = set()
 
     async def probe(host: str) -> None:
         async with sem:
-            if await _tcp_alive(host, _TCP_PROBE_PORTS, timeout):
+            up = await _tcp_alive(host, _TCP_PROBE_PORTS, timeout)
+            if up:
                 alive.add(host)
+            elif up is None:
+                not_probed.add(host)
 
     await asyncio.gather(*(probe(h) for h in hosts))
-    return alive
+    return alive, not_probed
 
 
 def read_arp_table(path: str = "/proc/net/arp") -> dict[str, str]:
@@ -265,11 +359,13 @@ async def sweep_subnet(cidr: str) -> SweepResult | None:
 
     result = SweepResult()
     if hosts:
-        icmp_alive = await _icmp_sweep(hosts, _ICMP_TIMEOUT_S)
-        if icmp_alive is None:
-            result.ping_alive = await _tcp_sweep(hosts, _TCP_TIMEOUT_S, _TCP_CONCURRENCY)
+        icmp = await _icmp_sweep(hosts, _ICMP_TIMEOUT_S)
+        if icmp is None:
+            result.ping_alive, result.not_probed = await _tcp_sweep(
+                hosts, _TCP_TIMEOUT_S, _TCP_CONCURRENCY
+            )
         else:
-            result.ping_alive = icmp_alive
+            result.ping_alive, result.not_probed = icmp
             result.icmp_used = True
 
     # ARP cache — only keep entries that fall inside this subnet. An
@@ -286,13 +382,48 @@ async def sweep_subnet(cidr: str) -> SweepResult | None:
                     result.arp[ip] = mac
             except ValueError:
                 continue
+    result.not_probed -= result.alive  # ARP vouched for it anyway
     return result
+
+
+def pack_ranges(hosts: set[str]) -> list[str]:
+    """Addresses as ``first-last`` runs, short enough for an audit row."""
+    runs: list[list[ipaddress.IPv4Address]] = []
+    for address in sorted(ipaddress.IPv4Address(h) for h in hosts):
+        if runs and int(address) == int(runs[-1][1]) + 1:
+            runs[-1][1] = address
+        else:
+            runs.append([address, address])
+    return [f"{first}-{last}" for first, last in runs]
+
+
+async def _last_sweep_not_probed(db: AsyncSession, subnet: Subnet) -> list[tuple[int, int]]:
+    """The address runs the subnet's latest sweep could not ping."""
+    value = await db.scalar(
+        select(AuditLog.new_value)
+        .where(
+            AuditLog.resource_type == "subnet",
+            AuditLog.resource_id == str(subnet.id),
+            AuditLog.action == "discover",
+            AuditLog.result == "success",
+            # "Discover now" writes a ``discover`` row of its own when it
+            # queues the sweep; only the sweep's row says what it reached.
+            AuditLog.new_value.has_key("alive"),
+        )
+        .order_by(AuditLog.timestamp.desc())
+        .limit(1)
+    )
+    runs: list[tuple[int, int]] = []
+    for run in (value or {}).get("not_probed", []):
+        first, _, last = run.partition("-")
+        runs.append((int(ipaddress.ip_address(first)), int(ipaddress.ip_address(last))))
+    return runs
 
 
 # ── Reconciliation writer ───────────────────────────────────────────
 
 
-def _in_dynamic_pool(ip_int: int, ranges: list[tuple[int, int]]) -> bool:
+def _in_ranges(ip_int: int, ranges: list[tuple[int, int]]) -> bool:
     return any(s <= ip_int <= e for s, e in ranges)
 
 
@@ -362,7 +493,7 @@ async def reconcile_subnet(db: AsyncSession, subnet: Subnet, sweep: SweepResult)
         # DHCP pool (the DHCP server owns those slots).
         if ip_int == network_int or ip_int == broadcast_int:
             continue
-        if _in_dynamic_pool(ip_int, dynamic_ranges):
+        if _in_ranges(ip_int, dynamic_ranges):
             counts["skipped_pool"] += 1
             continue
 
@@ -476,7 +607,8 @@ async def build_reconciliation_report(
 
     * ``in_ipam_not_seen`` — allocated / reserved / static rows with no
       recent liveness signal (never seen, or ``last_seen_at`` older than
-      the stale window). "Allocated but nothing answered."
+      the stale window). "Allocated but nothing answered." A row the latest
+      sweep could not ping is left out: nothing asked it (#6038).
     * ``discovered_not_allocated`` — ``status='discovered'`` rows: seen
       on the wire but never formally allocated by an operator.
     * ``status_mismatch`` — rows marked ``available`` that are answering
@@ -503,6 +635,7 @@ async def build_reconciliation_report(
         }
 
     allocated_states = {"allocated", "reserved", "static_dhcp"}
+    not_probed = await _last_sweep_not_probed(db, subnet)
     in_ipam_not_seen: list[dict] = []
     discovered_not_allocated: list[dict] = []
     status_mismatch: list[dict] = []
@@ -510,7 +643,8 @@ async def build_reconciliation_report(
     for r in rows:
         seen_recent = r.last_seen_at is not None and r.last_seen_at >= stale_cutoff
         if r.status in allocated_states and not seen_recent:
-            in_ipam_not_seen.append(_entry(r))
+            if not _in_ranges(int(ipaddress.ip_address(str(r.address))), not_probed):
+                in_ipam_not_seen.append(_entry(r))
         elif r.status == "discovered":
             discovered_not_allocated.append(_entry(r))
         elif r.status == "available" and seen_recent:
@@ -521,6 +655,8 @@ async def build_reconciliation_report(
         "network": str(subnet.network),
         "generated_at": now.isoformat(),
         "stale_minutes": stale_minutes,
+        # Addresses of the subnet the latest sweep sent nothing to.
+        "not_probed": sum(last - first + 1 for first, last in not_probed),
         "last_discovery_at": (
             subnet.last_discovery_at.isoformat() if subnet.last_discovery_at else None
         ),
@@ -540,6 +676,7 @@ __all__ = [
     "SweepResult",
     "build_reconciliation_report",
     "enumerate_hosts",
+    "pack_ranges",
     "read_arp_table",
     "reconcile_subnet",
     "sweep_subnet",
