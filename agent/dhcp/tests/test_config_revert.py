@@ -275,3 +275,53 @@ def test_failing_cache_boot_reports_failed_not_ok(
     hb = _FakeHeartbeat()
     SyncLoop(agent_cfg, token_ref=[""], heartbeat=hb)
     assert hb.config_apply.status == STATUS_NO_PREVIOUS
+
+
+# ── refused, with nothing to fall back to (#6308) ──────────────────────────
+
+_IDLE = '{"Dhcp4": {"interfaces-config": {"interfaces": []}}}'
+
+
+def _idle_files(cfg: AgentConfig) -> None:
+    cfg.kea_config_path.write_text(_IDLE)
+    cfg.kea_config_path_v6.write_text(_IDLE.replace("Dhcp4", "Dhcp6"))
+
+
+def test_a_refused_first_bundle_leaves_the_file_kea_starts_from(
+    loop: SyncLoop, agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused document left there makes Kea exit on its next start, over and
+    over until the container gives up."""
+    _idle_files(agent_cfg)
+    _reject(monkeypatch, "no such pool")
+
+    assert _apply(loop, "bad-first") is False
+
+    assert agent_cfg.kea_config_path.read_text() == _IDLE
+
+
+def test_a_boot_from_a_refused_cache_leaves_the_file_kea_starts_from(
+    agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_layout(agent_cfg.state_dir)
+    save_config(agent_cfg.state_dir, _bundle("bad-first"), "bad-first")
+    _idle_files(agent_cfg)
+    monkeypatch.setattr(sync_mod, "config_reload", lambda s: {"result": 0})
+    _reject(monkeypatch, "no such pool")
+
+    SyncLoop(agent_cfg, token_ref=[""], heartbeat=_FakeHeartbeat())
+
+    assert agent_cfg.kea_config_path.read_text() == _IDLE
+
+
+def test_a_daemon_that_accepted_the_refused_bundle_keeps_its_file(
+    loop: SyncLoop, agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """kea-dhcp6 loads on its own; a refused v4 half must not undo it."""
+    _idle_files(agent_cfg)
+    _reject_containing(monkeypatch, "192.0.2.0/24", "no such pool")
+
+    assert _apply(loop, "bad-first") is False
+
+    assert agent_cfg.kea_config_path.read_text() == _IDLE
+    assert "kea6" in agent_cfg.kea_config_path_v6.read_text()

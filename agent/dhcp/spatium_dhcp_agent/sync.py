@@ -272,6 +272,7 @@ class SyncLoop:
         if bundle is not None:
             self._notify_bundle(bundle)
             self._current_etag = etag
+            on_disk = self._snapshot_kea_documents()
             try:
                 self._apply_bundle(
                     bundle,
@@ -315,6 +316,7 @@ class SyncLoop:
                 # fall back rather than leave Kea on the baked image config.
                 log.exception("bootstrap_cache_apply_failed")
                 if booting_from_previous:
+                    self._put_back_unaccepted(on_disk)
                     # It was the last-known-GOOD bundle that just failed, not
                     # ``current`` — ``etag`` was rebound to ``prev_etag`` above.
                     # Do NOT quarantine it: that would overwrite the record
@@ -335,7 +337,7 @@ class SyncLoop:
                 else:
                     if etag:
                         self._quarantine.record(etag, truncate_error(str(e)))
-                    self._bootstrap_fallback(etag, e)
+                    self._bootstrap_fallback(etag, e, on_disk)
 
     def _notify_bundle(self, bundle: dict[str, Any]) -> None:
         if self.on_bundle is None:
@@ -349,10 +351,13 @@ class SyncLoop:
         self.apply_status = status
         self.heartbeat.config_apply = status
 
-    def _bootstrap_fallback(self, failed_etag: str | None, exc: BaseException) -> None:
+    def _bootstrap_fallback(
+        self, failed_etag: str | None, exc: BaseException, on_disk: dict[str, Any]
+    ) -> None:
         """Boot from the last-known-good bundle after ``current`` failed (#882)."""
         prev_bundle, prev_etag = load_previous_config(self.cfg.state_dir)
         if prev_bundle is None or prev_etag == failed_etag:
+            self._put_back_unaccepted(on_disk)
             self._set_status(
                 ApplyStatus(
                     status=STATUS_NO_PREVIOUS,
@@ -369,6 +374,7 @@ class SyncLoop:
                 reload_retry_timeout=_BOOTSTRAP_RELOAD_TIMEOUT,
             )
         except Exception as revert_exc:
+            self._put_back_unaccepted(on_disk)
             self._set_status(
                 ApplyStatus(
                     status=STATUS_REVERT_FAILED,
@@ -406,16 +412,18 @@ class SyncLoop:
         daemon is fine — but ``_apply_bundle`` has already written the
         refused document to ``kea_config_path``, and that file is what Kea
         reads on its next start. Leaving it would turn a rejected apply into
-        a crash loop the next time the container restarts.
+        a crash loop the next time the container restarts. With no good
+        bundle to re-render, the document that was on disk is put back.
         """
         with self._apply_lock:
+            on_disk = self._snapshot_kea_documents()
             try:
                 self._apply_bundle(bundle, reload_kea=True, allow_incremental=True)
             except ConfigApplyError as e:
-                self._handle_apply_failure(etag, e.phase, e.cause)
+                self._handle_apply_failure(etag, e.phase, e.cause, on_disk)
                 return False
             except Exception as e:
-                self._handle_apply_failure(etag, None, e)
+                self._handle_apply_failure(etag, None, e, on_disk)
                 return False
 
             self._quarantine.clear()
@@ -432,13 +440,18 @@ class SyncLoop:
             return True
 
     def _handle_apply_failure(
-        self, etag: str, phase: str | None, cause: BaseException
+        self,
+        etag: str,
+        phase: str | None,
+        cause: BaseException,
+        on_disk: dict[str, Any],
     ) -> None:
         log.error("sync_apply_failed", etag=etag, phase=phase, error=str(cause))
         self._quarantine.record(etag, truncate_error(f"{phase or 'apply'}: {cause}"))
 
         prev_bundle, prev_etag = load_previous_config(self.cfg.state_dir)
         if prev_bundle is None:
+            self._put_back_unaccepted(on_disk)
             self._set_status(
                 ApplyStatus(
                     status=STATUS_NO_PREVIOUS,
@@ -453,6 +466,7 @@ class SyncLoop:
         try:
             self._apply_bundle(prev_bundle, reload_kea=True)
         except Exception as revert_exc:
+            self._put_back_unaccepted(on_disk)
             self._set_status(
                 ApplyStatus(
                     status=STATUS_REVERT_FAILED,
@@ -786,6 +800,7 @@ class SyncLoop:
         # #882 — reset per apply; set below once a daemon accepts the doc.
         self._reload_confirmed = False
         self._reloaded = set()
+        self._last_reload_results = {}
         # Issue #258 — explicit narrowing. Pre-#258 the inline
         # ternary fell through to ``bundle`` for ANY non-dict value
         # of ``bundle["bundle"]`` (list, str, None, …) and the
@@ -1275,6 +1290,27 @@ class SyncLoop:
         for path in (self.cfg.kea_config_path, self.cfg.kea_config_path_v6):
             files[path] = path.read_text() if path.exists() else None
         return {"files": files, "v6_unicast": self._v6_unicast_applied}
+
+    def _put_back_unaccepted(self, snapshot: dict[str, Any]) -> None:
+        """A bundle Kea refused and nothing to fall back to: put back the file
+        of every daemon that did not accept the last render (#6308).
+
+        Kea reads that file on its next start, and a refused one there makes it
+        exit until the container gives up. What was there before is a document
+        it ran, or the image's idle one, which answers nobody. No reload: the
+        refusing daemon never left its old document, and one that accepted keeps
+        both the new document and its file.
+        """
+        for daemon, path in (
+            ("dhcp4", self.cfg.kea_config_path),
+            ("dhcp6", self.cfg.kea_config_path_v6),
+        ):
+            text = snapshot["files"][path]
+            if text is None or self._last_reload_results.get(daemon) == RELOAD_OK:
+                continue
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(text)
+            tmp.replace(path)
 
     def _restore_kea_documents(self, snapshot: dict[str, Any]) -> None:
         """Put the snapshotted documents back, and reload from them only a

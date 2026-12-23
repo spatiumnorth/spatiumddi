@@ -1862,7 +1862,11 @@ the agent's bookkeeping. The `-t` check rejects *without* disturbing the
 running daemon, so Kea itself is fine either way — but the refused document
 has already been written to those paths, and that file is what Kea reads on
 its next start. Leaving it turns a rejected apply into a crash loop the next
-time the container restarts.
+time the container restarts. When there is no previous bundle to re-render
+(or Kea refuses that one too), the file of every daemon that did not accept
+the render is put back as it was, on a fresh server the idle configuration
+that answers nobody
+([#6308](https://github.com/spatiumnorth/spatiumddi/issues/6308)).
 
 Before #882 a refused config was reported as a **success**: the loop advanced
 its etag, called `_record_success()`, logged `dhcp_config_applied` and stamped
