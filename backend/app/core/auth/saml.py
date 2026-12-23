@@ -162,7 +162,7 @@ def parse_certificates(value: str) -> list[x509.Certificate]:
         try:
             der = base64.b64decode("".join(body.split()), validate=True)
             certs.append(x509.load_der_x509_certificate(der))
-        except ValueError:
+        except (ValueError, x509.InvalidVersion):
             raise SAMLServiceError(
                 f"certificate {number} of {len(bodies)} is not a valid X.509 certificate"
             ) from None
@@ -189,7 +189,7 @@ def _sp_pair_matches(cert: str, key: str) -> bool:
             and isinstance(public, rsa.RSAPublicKey)
             and private.public_key().public_numbers() == public.public_numbers()
         )
-    except (ValueError, TypeError, UnsupportedAlgorithm):
+    except (ValueError, TypeError, UnsupportedAlgorithm, x509.InvalidVersion):
         return False
 
 

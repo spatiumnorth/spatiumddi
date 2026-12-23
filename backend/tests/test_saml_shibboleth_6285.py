@@ -581,3 +581,26 @@ async def test_an_sp_key_must_be_unencrypted() -> None:
     )
     assert saml_module._sp_pair_matches(SP_CERT, SP_KEY)
     assert not saml_module._sp_pair_matches(SP_CERT, locked)
+
+
+def _with_x509_version_8(pem: str) -> str:
+    """``pem`` with a version number no X.509 certificate has, which
+    ``cryptography`` reports with an exception that is not a ``ValueError``."""
+    der = base64.b64decode("".join(pem.split("-----")[2].split()))
+    version_3 = b"\xa0\x03\x02\x01\x02"
+    assert version_3 in der
+    body = base64.b64encode(der.replace(version_3, b"\xa0\x03\x02\x01\x07", 1)).decode()
+    return f"-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"
+
+
+@pytest.mark.parametrize("field", ["idp_x509_cert", "sp_x509_cert"])
+async def test_a_certificate_of_an_unknown_version_is_refused_at_save(
+    client: AsyncClient, db_session: AsyncSession, field: str
+) -> None:
+    provider, _ = await _saml_provider(db_session)
+    resp = await client.put(
+        f"/api/v1/auth-providers/{provider.id}",
+        headers=await _admin(db_session),
+        json={"config": {**provider.config, field: _with_x509_version_8(SP_CERT)}},
+    )
+    assert resp.status_code == 422, resp.text

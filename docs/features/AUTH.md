@@ -524,6 +524,18 @@ The `AuthnRequest` asks for no authentication context: how the user proves
 who they are (password, MFA, Kerberos, a certificate) is the IdP's policy.
 SpatiumDDI does not read the context a Response names.
 
+**Providers configured before this.** Earlier releases asked for password
+authentication (`PasswordProtectedTransport`, exact). The IdP now chooses the
+method, so one such as AD FS or Entra ID may use Windows integrated
+authentication, a certificate or a passwordless method where it showed a
+password form before. That includes the re-authentication before MFA
+enrolment: `ForceAuthn` and a fresh `AuthnInstant` are still required, but an
+IdP can satisfy both without the user typing anything. If users must type a
+password or pass MFA, set that in the IdP's policy for this application. A
+provider that already had an SP certificate and matching key now also
+advertises an encryption key, so an IdP that reloads the metadata may start
+encrypting assertions.
+
 **No single logout.** SpatiumDDI does not take part in SAML single logout
 (SLO): its metadata advertises no `SingleLogoutService`, it sends no
 LogoutRequest, and signing out of SpatiumDDI ends only its own session. A
