@@ -16,6 +16,7 @@ import pytest
 
 from app.drivers import _winrm
 from app.drivers._winrm import (
+    _PS_UTF8_OUTPUT,
     MAX_ENCODED_COMMAND,
     WinRMCommandTooLong,
     encoded_command_len,
@@ -31,7 +32,9 @@ from app.drivers.dns.base import RecordChange, RecordData
 
 def test_encoded_command_len_matches_pywinrm_encoding() -> None:
     s = "Get-DhcpServerv4Scope | ConvertTo-Json"
-    assert encoded_command_len(s) == len(base64.b64encode(s.encode("utf-16-le")))
+    # ``run_ps`` prefixes its output-encoding line (#6168), and it counts.
+    sent = _PS_UTF8_OUTPUT + s
+    assert encoded_command_len(s) == len(base64.b64encode(sent.encode("utf-16-le")))
 
 
 def test_run_ps_rejects_oversized_script_before_dispatch() -> None:

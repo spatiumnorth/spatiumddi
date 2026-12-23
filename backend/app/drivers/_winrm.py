@@ -37,12 +37,19 @@ _OPERATION_TIMEOUT_SEC = 120
 _READ_TIMEOUT_SEC = 150
 
 
-# #4775 — the connect bound for the health probe and the MAC-block sync. pywinrm
-# has one timeout (``read_timeout_sec``) that also bounds the TCP connect, so a
-# host that answers nothing holds a call for the OS connect timeout (~127 s)
-# before it fails. ``run_ps(connect_timeout_sec=...)`` checks the port with this
-# short bound first.
+# #4775 / #6169 — the connect bound for every call. pywinrm has one timeout
+# (``read_timeout_sec``) that also bounds the TCP connect, so a host that answers
+# nothing holds a call for the OS connect timeout (~127 s) before it fails, past
+# the 60 s after which the web proxy gives up on the request. ``run_ps`` checks
+# the port with this short bound first.
 PROBE_CONNECT_TIMEOUT_SEC = 10.0
+
+# #6168 — PowerShell writes stdout (and stderr) in the console's OEM code page
+# (437, 850, ...) unless told otherwise, and ``run_ps`` decodes them as UTF-8, so
+# every non-ASCII name, TXT value or description came back damaged, and a later
+# write sent the damaged text to Windows. Prefixed to every script; the ``try``
+# is for a host with no console to set.
+_PS_UTF8_OUTPUT = "try{[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false}catch{}\n"
 
 
 class WinRMCommandTooLong(RuntimeError):
@@ -89,10 +96,11 @@ def ps_one_line(value: str | None) -> str:
 
 
 def encoded_command_len(script: str) -> int:
-    """Length of the base64 ``-EncodedCommand`` payload pywinrm would
-    send for ``script`` (UTF-16-LE → base64). Dispatchers use this to
-    pack a batch under ``MAX_ENCODED_COMMAND``."""
-    return len(base64.b64encode(script.encode("utf-16-le")))
+    """Length of the base64 ``-EncodedCommand`` payload ``run_ps`` would
+    send for ``script`` (its output-encoding line included, UTF-16-LE →
+    base64). Dispatchers use this to pack a batch under
+    ``MAX_ENCODED_COMMAND``."""
+    return len(base64.b64encode((_PS_UTF8_OUTPUT + script).encode("utf-16-le")))
 
 
 # The WinRM transports this build can actually speak (#1128). pywinrm names
@@ -204,10 +212,12 @@ def run_ps(
     overflow the CMD.EXE budget (split the batch and retry), or
     ``RuntimeError`` on a non-zero exit / WinRM transport error.
 
-    ``connect_timeout_sec`` (#4775) first opens a TCP connection to the WinRM
-    port with that bound and raises ``RuntimeError`` if it fails, so a host that
-    answers nothing fails in seconds instead of after pywinrm's ~135 s. Leave it
-    unset for long-running operations: it never shortens the read timeout.
+    Before the session, a TCP connection to the WinRM port is opened with
+    ``connect_timeout_sec`` (default ``PROBE_CONNECT_TIMEOUT_SEC``) and
+    ``RuntimeError`` raised if it fails, so a host that answers nothing fails in
+    seconds instead of after pywinrm's ~135 s (#4775, #6169). It bounds the
+    connect only, never a running script. Skipped when the environment routes
+    the endpoint through an HTTP proxy, which a direct connect cannot test.
     """
     # Guard the size BEFORE building a session so an oversized batch is a
     # clear, catchable error rather than a truncated-command failure.
@@ -221,6 +231,7 @@ def run_ps(
     # Deferred import: keeps celery-worker startup light and means hosts
     # that only run agent-based drivers don't need the pywinrm wheel.
     import winrm  # noqa: PLC0415
+    from requests.utils import get_environ_proxies  # noqa: PLC0415
 
     settings = effective_winrm_settings(creds)
     transport = settings["transport"]
@@ -236,13 +247,15 @@ def run_ps(
 
     _warn_insecure_transport(host, transport, use_tls, verify_tls)
 
-    if connect_timeout_sec is not None:
+    # pywinrm takes a proxy from the environment (HTTP_PROXY / HTTPS_PROXY /
+    # NO_PROXY); requests' own reading of those rules says whether one applies.
+    if not get_environ_proxies(endpoint):
+        bound = connect_timeout_sec or PROBE_CONNECT_TIMEOUT_SEC
         try:
-            socket.create_connection((host, port), timeout=connect_timeout_sec).close()
+            socket.create_connection((host, port), timeout=bound).close()
         except OSError as exc:
             raise RuntimeError(
-                f"{op_label}: cannot connect to {host}:{port} within "
-                f"{connect_timeout_sec:g}s: {exc}"
+                f"{op_label}: cannot connect to {host}:{port} within {bound:g}s: {exc}"
             ) from exc
 
     session = winrm.Session(
@@ -253,8 +266,8 @@ def run_ps(
         operation_timeout_sec=_OPERATION_TIMEOUT_SEC,
         read_timeout_sec=_READ_TIMEOUT_SEC,
     )
-    result = session.run_ps(script)
-    stdout = (result.std_out or b"").decode("utf-8", errors="replace")
+    result = session.run_ps(_PS_UTF8_OUTPUT + script)
+    stdout = (result.std_out or b"").decode("utf-8-sig", errors="replace")
     stderr = (result.std_err or b"").decode("utf-8", errors="replace")
     if result.status_code != 0:
         raise RuntimeError(
