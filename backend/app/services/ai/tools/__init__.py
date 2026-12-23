@@ -72,6 +72,7 @@ from app.services.ai.tools import (  # noqa: F401, E402
     syslog,
     tenants,
     tls_certs,
+    trusted_proxy,
     upgrades,
     vendor,
     webhooks,

@@ -185,6 +185,26 @@ describe("the acknowledgement routing", () => {
     expect(screen.queryByText(/last remote way in/i)).toBeNull();
   });
 
+  it("offers the proxy tick for the trusted-proxy 422 (#6129)", async () => {
+    await saveWith(
+      "This list does not include the trusted reverse proxy 192.0.2.5/32. " +
+        "Add the proxy to the list, or pass acknowledge_proxy_excluded=true.",
+    );
+    await screen.findByText(/trusted reverse proxy is not in this list/i);
+    const save = screen.getByRole<HTMLButtonElement>("button", {
+      name: /^save$/i,
+    });
+    expect(save.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox"));
+    setWebUIAccess.mockResolvedValueOnce(access);
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(setWebUIAccess).toHaveBeenLastCalledWith(
+        expect.objectContaining({ acknowledge_proxy_excluded: true }),
+      ),
+    );
+  });
+
   it("offers the escalation tick for the escalation 422", async () => {
     await saveWith(CONSOLE_ONLY_DETAIL);
     await screen.findByText(/closes the last remote way in/i);

@@ -160,12 +160,14 @@ function WebUIAccessModal({
   const [text, setText] = useState(current.allowed_cidrs.join("\n"));
   const [override, setOverride] = useState(false);
   const [ackConsoleOnly, setAckConsoleOnly] = useState(false);
+  const [ackProxy, setAckProxy] = useState(false);
   const save = useMutation({
     mutationFn: () =>
       firewallApi.setWebUIAccess({
         allowed_cidrs: parseCidrLines(text),
         override_lockout: override,
         acknowledge_console_only: ackConsoleOnly,
+        ...(ackProxy ? { acknowledge_proxy_excluded: true } : {}),
       }),
     onSuccess: onSaved,
   });
@@ -178,11 +180,15 @@ function WebUIAccessModal({
   const consoleOnlyError = errText.includes("acknowledge_console_only");
   const lockoutError =
     !consoleOnlyError && errText.includes("override_lockout");
+  // #6129 — asked last by the server, after the two above were accepted, so
+  // their ticks stay on screen (and ticked) while this one is offered.
+  const proxyError = errText.includes("acknowledge_proxy_excluded");
   const sshExcludesMe = Boolean(sshDoor?.restricted && !sshDoor.admits);
   /** Both ticks, and the refusal that asked for them, belong to one list. */
   const resetAcknowledgements = () => {
     setOverride(false);
     setAckConsoleOnly(false);
+    setAckProxy(false);
     save.reset();
   };
   const addMyIp = () => {
@@ -299,6 +305,23 @@ function WebUIAccessModal({
             </span>
           </label>
         )}
+        {proxyError && (
+          <label className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs">
+            <input
+              type="checkbox"
+              checked={ackProxy}
+              onChange={(e) => setAckProxy(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span>
+              <span className="font-medium">
+                The trusted reverse proxy is not in this list.
+              </span>{" "}
+              Every request through it would be refused, whoever sends it. Tick
+              to apply anyway.
+            </span>
+          </label>
+        )}
         {save.isError && (
           <FormError className="text-xs text-destructive">
             {formatApiError(save.error)}
@@ -317,7 +340,8 @@ function WebUIAccessModal({
             disabled={
               save.isPending ||
               (lockoutError && !override) ||
-              (consoleOnlyError && !ackConsoleOnly)
+              (consoleOnlyError && !ackConsoleOnly) ||
+              (proxyError && !ackProxy)
             }
             onClick={() => save.mutate()}
             className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50"

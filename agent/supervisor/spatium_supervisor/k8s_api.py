@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -3086,6 +3087,44 @@ def _synchronous_override(cfg: Any, instances: int, current_doc: dict) -> dict[s
     return {"synchronous": {"enabled": False}} if was_on else {}
 
 
+#: #6129 — written beside ``frontend.trustedProxyCidrs`` whenever this
+#: supervisor wrote it, so an empty setting clears only its own value and never
+#: one an operator put into the HelmChartConfig by hand. The chart ignores it.
+_TRUSTED_PROXY_MARKER = "trustedProxyCidrsManaged"
+
+
+def _trusted_proxy_override(cidrs: list[str] | None, current_doc: dict) -> dict[str, Any]:
+    """PURE (#6129): the ``frontend`` keys for the trusted reverse proxy.
+
+    ``None`` — the control plane did not say (one that predates the field):
+    nothing is owned, so the value in the release stays. A non-empty list is
+    written as the comma-separated string the chart puts into
+    ``FRONTEND_TRUSTED_PROXY_CIDRS``. An empty list writes ``""`` only over a
+    value this supervisor wrote (a merge cannot remove a key); otherwise
+    nothing, so an install that never used the setting keeps the values
+    firstboot rendered and records no extra helm revision (#1005).
+
+    Every entry is parsed again here: one that nginx refused would stop the
+    frontend from starting. A list with no usable entry at all changes
+    nothing."""
+    if cidrs is None:
+        return {}
+    good: list[str] = []
+    for raw in cidrs:
+        try:
+            good.append(str(ipaddress.ip_network(str(raw).strip(), strict=False)))
+        except ValueError:
+            log.warning("supervisor.trusted_proxy.entry_skipped", entry=str(raw)[:64])
+    if good:
+        return {"trustedProxyCidrs": ",".join(good), _TRUSTED_PROXY_MARKER: True}
+    if cidrs:
+        return {}
+    frontend = current_doc.get("frontend")
+    if isinstance(frontend, dict) and frontend.get(_TRUSTED_PROXY_MARKER):
+        return {"trustedProxyCidrs": "", _TRUSTED_PROXY_MARKER: False}
+    return {}
+
+
 def apply_control_plane_overrides(
     cp_size: int,
     control_plane_vip: str,
@@ -3096,6 +3135,7 @@ def apply_control_plane_overrides(
     cnpg_instances: int | None = None,
     postgres_synchronous: dict[str, Any] | None = None,
     cp_target: int | None = None,
+    trusted_proxy_cidrs: list[str] | None = None,
 ) -> tuple[bool, str | None]:
     """Durably set the spatium-control overrides: api / frontend / worker
     replicas + CNPG instances + redis sentinel replicas = ``cp_size``,
@@ -3140,6 +3180,10 @@ def apply_control_plane_overrides(
     ``postgres_synchronous_values``) renders ``postgresql.cnpg.synchronous``,
     clamped to the CNPG instance count; ``None`` (an older control plane that
     does not send it) renders the chart defaults, i.e. asynchronous.
+
+    #6129 — ``trusted_proxy_cidrs`` is the reverse proxy the frontend nginx
+    trusts (see ``_trusted_proxy_override``). A change to it changes the
+    frontend's env, so the Deployment rolls; an unchanged one writes nothing.
 
     #285 Phase 6 — ``web_ui_allowed_cidrs`` (empty = open) also lands on the
     frontend as ``loadBalancerSourceRanges``, so the MetalLB VIP path is
@@ -3204,7 +3248,8 @@ def apply_control_plane_overrides(
             | {
                 "controlPlaneVIP": vip,
                 "loadBalancerSourceRanges": cidrs,
-            },
+            }
+            | _trusted_proxy_override(trusted_proxy_cidrs, current_doc),
             "worker": dict(scaled) | sized.get("worker", {}),
             "slotImageMirror": {
                 "enabled": _slot_image_mirror_enabled(cp_size, current_doc)

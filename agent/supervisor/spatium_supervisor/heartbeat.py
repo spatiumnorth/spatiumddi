@@ -2473,6 +2473,9 @@ def heartbeat_once(
                 cnpg_instances=cnpg_instances,
                 postgres_synchronous=body_out.get("desired_postgres_synchronous") or {},
                 cp_target=None if hold else cp_target,
+                # #6129 — absent (an older control plane) is None, which
+                # leaves the release's value alone; [] is "none set".
+                trusted_proxy_cidrs=body_out.get("desired_trusted_proxy_cidrs"),
             )
             if cp_changed:
                 log.info(

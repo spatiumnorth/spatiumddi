@@ -774,7 +774,7 @@ state on its heartbeat:
 
   | HelmChartConfig | Supervisor-owned keys (source) |
   |---|---|
-  | `spatium-control` | `api` / `frontend` / `worker`: `replicas`, `podAntiAffinity`, `tolerations` (committed control-plane size); `api.service.trafficDistribution` (`PreferSameNode` at every size, #1805); `api.service.nodeLocal` (`true` at every size, #3645); `api.resources.limits.memory`, `worker.resources.limits.memory`, `worker.concurrency` (node RAM); `api.resources.limits.cpu`, `postgresql.resources.limits.cpu` (node CPU count, #2240); `frontend.controlPlaneVIP`, `frontend.loadBalancerSourceRanges` (MetalLB settings, Web UI source CIDRs); `slotImageMirror.enabled`; `postgresql.cnpg.instances`, `postgresql.cnpg.parameters.shared_buffers`, `postgresql.cnpg.parameters.max_connections` (connection budget, #2156), `postgresql.resources.requests.memory` + `.limits.memory` (size, node RAM, and the connection budget of the control-plane size, #2156); `api.databasePool.size` / `.maxOverflow` (control-plane size, #2156); `redis.kind`, `redis.sentinel.replicas` |
+  | `spatium-control` | `api` / `frontend` / `worker`: `replicas`, `podAntiAffinity`, `tolerations` (committed control-plane size); `api.service.trafficDistribution` (`PreferSameNode` at every size, #1805); `api.service.nodeLocal` (`true` at every size, #3645); `api.resources.limits.memory`, `worker.resources.limits.memory`, `worker.concurrency` (node RAM); `api.resources.limits.cpu`, `postgresql.resources.limits.cpu` (node CPU count, #2240); `frontend.controlPlaneVIP`, `frontend.loadBalancerSourceRanges` (MetalLB settings, Web UI source CIDRs); `frontend.trustedProxyCidrs` (the trusted reverse proxy, only once one has been set, #6129); `slotImageMirror.enabled`; `postgresql.cnpg.instances`, `postgresql.cnpg.parameters.shared_buffers`, `postgresql.cnpg.parameters.max_connections` (connection budget, #2156), `postgresql.resources.requests.memory` + `.limits.memory` (size, node RAM, and the connection budget of the control-plane size, #2156); `api.databasePool.size` / `.maxOverflow` (control-plane size, #2156); `redis.kind`, `redis.sentinel.replicas` |
   | `spatium-metallb` | `metallb.enabled`, `metallb.ipPool.addresses`, `metallb.frrk8s.external`, `metallb.bgp.enabled` / `.peers` / `.advertisements` (Network & Host → MetalLB) |
   | `spatiumddi-appliance` | `dns.useMetalLBVIP`, `dns.vip`, `dhcpKea.relayVIP` (MetalLB → Advanced) |
 
@@ -1682,6 +1682,18 @@ half is a default-on floor rather than a guarantee: **the two lockdowns
 compose.** An operator who scopes the Web UI *and* turns on `ssh_lockdown` with
 a scope that excludes them has closed both doors, and the console is what
 remains.
+
+**Trusted reverse proxy (#6129).** **Appliance → Fleet → Reverse proxy** names
+the proxy in front of the web UI, so audit rows carry the client's address
+(`platform_settings.trusted_proxy_cidrs`, empty by default;
+`GET/PUT /api/v1/appliance/trusted-proxy`, superadmin; Copilot read
+`find_trusted_proxy`). The seed supervisor writes it into the `spatium-control`
+HelmChartConfig as `frontend.trustedProxyCidrs`, so it survives restarts and
+upgrades and applies to every control-plane node; the frontend Deployment rolls
+only when the value changes. The Web UI source restriction above is judged on
+the proxy's address, so saving a list without a trusted proxy in it needs
+`acknowledge_proxy_excluded=true`. Operator steps:
+[REVERSE_PROXY.md](REVERSE_PROXY.md#the-os-appliance).
 
 ### The cross-setting guard (#1013)
 

@@ -77,6 +77,7 @@ from app.services.appliance.firewall_merge import (
     load_policy_set,
     reset_policy_cache,
 )
+from app.services.appliance.trusted_proxy import not_admitted, usable_entries
 
 router = APIRouter()
 
@@ -1384,7 +1385,9 @@ async def apply_posture(
 # the packet source, which is the proxy. The guard would clear an operator who
 # is about to be locked out. ``get_trusted_client_ip`` is nginx's
 # ``$remote_addr`` via X-Real-IP from a trusted proxy peer (#1221), i.e. the
-# address nftables sees.
+# address nftables sees — except behind a trusted reverse proxy (#6129), where
+# ``$remote_addr`` is the client and nftables sees the proxy, so the list is
+# also checked against the configured proxies.
 
 
 class WebUIAccessResponse(BaseModel):
@@ -1404,6 +1407,10 @@ class SetWebUIAccessRequest(BaseModel):
     #: from ``override_lockout`` — that one is a smaller statement, and may
     #: have been ticked for an unrelated reason.
     acknowledge_console_only: bool = False
+    #: Accept that a trusted reverse proxy (#6129) is not in the list: this
+    #: restriction judges the address that connects, so requests through that
+    #: proxy are cut off, whoever sends them.
+    acknowledge_proxy_excluded: bool = False
 
     @field_validator("allowed_cidrs")
     @classmethod
@@ -1500,6 +1507,21 @@ async def set_web_ui_access(
                 "this either way."
             ),
         )
+    # #6129 — behind a trusted reverse proxy ``ip`` above is the real client,
+    # but the door this list closes is judged on the proxy's address.
+    cut_off = not_admitted(
+        usable_entries(cfg.trusted_proxy_cidrs if cfg else []), body.allowed_cidrs
+    )
+    if cut_off and not body.acknowledge_proxy_excluded:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This list does not include the trusted reverse proxy {', '.join(cut_off)}. "
+                "The Web UI restriction judges the address that connects to the appliance, "
+                "which behind a proxy is the proxy's, so every request through it would be "
+                "refused. Add the proxy to the list, or pass acknowledge_proxy_excluded=true."
+            ),
+        )
     if cfg is None:
         cfg = PlatformSettings(id=1)
         db.add(cfg)
@@ -1523,6 +1545,7 @@ async def set_web_ui_access(
                     "override_lockout": body.override_lockout,
                     "acknowledge_console_only": body.acknowledge_console_only,
                     "console_only_result": report.console_only,
+                    "acknowledge_proxy_excluded": bool(cut_off),
                     "caller_ip": ip,
                 },
             )
