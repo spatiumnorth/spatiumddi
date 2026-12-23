@@ -92,6 +92,8 @@ from app.services.bgp.hijack_monitor import (
 # Aliased so it does not land in this module as a ``RULE_TYPE_*`` name:
 # ``cluster_upgrade_failed`` is owned by the upgrade orchestrator and is
 # deliberately not in ``RULE_TYPES`` (operators cannot create one).
+from app.services.ipam.mac_history import OBSERVED_SOURCES
+from app.services.ipam.new_device import TYPED_SOURCES
 from app.services.upgrades.alerts import (
     RULE_TYPE_CLUSTER_UPGRADE_FAILED as _CLUSTER_UPGRADE_FAILED,
 )
@@ -659,7 +661,7 @@ RULE_TYPE_DNSSEC_MULTI_SIGNER = "dnssec_multi_signer"
 #     ago (default 90). The gap stale_ip_count deliberately leaves (allocated-only).
 #   * unknown_mac_in_static_range — a 'reserved'/'static_dhcp' row whose
 #     ip_mac_history holds a recently-observed (≤ threshold_days, default 7) MAC
-#     differing from the recorded one — a squat.
+#     differing from the recorded one — a squat. Typed MACs don't count (#6037).
 RULE_TYPE_IP_FREE_BUT_RESPONDING = "ip_free_but_responding"
 RULE_TYPE_STALE_RESERVATION = "stale_reservation"
 RULE_TYPE_UNKNOWN_MAC_IN_STATIC_RANGE = "unknown_mac_in_static_range"
@@ -705,7 +707,7 @@ _ROGUE_RA_RECENCY_DAYS = 1
 
 # New-device (arpwatch) detection — issue #459. Subject = ip_mac_observation
 # (composite ``ip_id:mac``). Fires on ip_mac_history rows classified ``new``
-# (a MAC never seen before, not allowlisted, not on the known fleet) observed
+# and not merely typed on the address (a MAC never seen before, not allowlisted, not on the known fleet) observed
 # within ``threshold_days`` (default 7). Locally-administered (randomised) MACs
 # are excluded by default to avoid a reconnection storm — set the rule's
 # ``classification`` to ``"all"`` to include them. Auto-resolves once the MAC is
@@ -1449,10 +1451,13 @@ async def _matching_unknown_mac_in_static_range_subjects(
     """``reserved`` / ``static_dhcp`` IPs whose ip_mac_history holds a recently
     observed MAC differing from the recorded one (issue #369, case 3) — a squat.
 
-    The discovery sweep + SNMP poll log every observed MAC into ip_mac_history
-    (see services.ipam.discovery.record_mac_observation); operator-set
-    ``mac_address`` is never overwritten, so a differing recent history row is
-    a genuine "someone else is answering on this IP" signal.
+    The discovery sweep, SNMP poll, DHCP leases and L2 sniff log every observed
+    MAC into ip_mac_history (see
+    services.ipam.discovery.record_mac_observation); operator-set
+    ``mac_address`` is never overwritten, so a differing recent *sighting* is a
+    genuine "someone else is answering on this IP" signal. The table also holds
+    MACs typed on the address (#6037), which ``source`` tells apart. Rows written
+    before the source was recorded all say ``sweep``.
     """
     days = rule.threshold_days if rule.threshold_days is not None else _SQUAT_RECENCY_DAYS
     cutoff = datetime.now(UTC) - timedelta(days=max(1, days))
@@ -1465,6 +1470,8 @@ async def _matching_unknown_mac_in_static_range_subjects(
                 IPAddress.status.in_(("reserved", "static_dhcp")),
                 IPAddress.mac_address.is_not(None),
                 IpMacHistory.mac_address != IPAddress.mac_address,
+                # A MAC typed on the address never answered (#6037).
+                IpMacHistory.source.in_(OBSERVED_SOURCES),
                 IpMacHistory.last_seen >= cutoff,
             )
             .limit(_IP_HYGIENE_MAX_EVENTS)
@@ -2157,7 +2164,7 @@ async def _matching_new_mac_seen_subjects(
     rule: AlertRule,
 ) -> list[tuple[str, str, str]]:
     """ip_mac_history rows classified ``new`` + first seen within the recency
-    window (issue #459) — a MAC never seen before, not allowlisted, not on the
+    window, leaving out MACs only typed on an address (#6037) (issue #459) — a MAC never seen before, not allowlisted, not on the
     known fleet. One event per ``(ip, mac)`` pair so two MACs on one IP both
     surface. Auto-resolves once acknowledged / allowlisted (reclassified) or the
     sighting ages out of the window.
@@ -2172,6 +2179,7 @@ async def _matching_new_mac_seen_subjects(
     conds = [
         IpMacHistory.classification == "new",
         IpMacHistory.first_seen >= cutoff,
+        IpMacHistory.source.not_in(TYPED_SOURCES),
     ]
     if not include_randomized:
         conds.append(IpMacHistory.is_randomized.is_(False))

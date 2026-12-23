@@ -1,3 +1,4 @@
+import { ListReadError } from "@/components/ui/list-read-error";
 import { armRemovalFocus } from "@/components/ui/focus-return";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
@@ -475,7 +476,7 @@ function ErrorDetailRow({ id }: { id: string }) {
           <Loader2 className="h-4 w-4 animate-spin" />
         ) : detailQ.isError ? (
           <div role="alert" className="text-xs text-destructive">
-            Failed to load detail.
+            <ListReadError error={detailQ.error} what="this error's detail" />
           </div>
         ) : detailQ.data ? (
           <ErrorDetailContent detail={detailQ.data} />

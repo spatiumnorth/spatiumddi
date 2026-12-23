@@ -1271,7 +1271,7 @@ class FindDHCPLeaseHistoryArgs(BaseModel):
     ip_address: str | None = Field(default=None, description="IP or CIDR.")
     hostname_search: str | None = Field(default=None, description="Hostname substring.")
     lease_state: str | None = Field(
-        default=None, description="expired | released | removed | superseded."
+        default=None, description="expired | released | declined | removed | superseded."
     )
     server_id: str | None = Field(default=None, description="Filter to one DHCP server UUID.")
     days: int = Field(default=90, ge=1, le=3650, description="Trailing window in days.")

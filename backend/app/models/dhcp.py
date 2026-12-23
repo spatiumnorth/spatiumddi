@@ -1328,8 +1328,10 @@ DHCPRecordOp = DHCPConfigOp
 class DHCPLeaseHistory(UUIDPrimaryKeyMixin, Base):
     """Historical record of a DHCP lease that left the active set.
 
-    Written on absence-delete (pull_leases), time-based expiry sweep
-    (dhcp_lease_cleanup), and MAC-reassignment within pull_leases.
+    Written once per lease end: the agent's lease-events report
+    (released / expired / declined), the time-based expiry sweep
+    (dhcp_lease_cleanup), a teardown (``purge_lease``) and MAC-reassignment
+    within pull_leases. See ``services.dhcp.lease_history``.
     Retained for PlatformSettings.dhcp_lease_history_retention_days days
     (default 90).
     """

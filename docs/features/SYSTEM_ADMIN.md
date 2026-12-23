@@ -331,13 +331,20 @@ Settings → Audit Event Forwarding; see [OBSERVABILITY.md §5.1](../OBSERVABILI
 A target is a syslog collector (UDP / TCP / TLS, RFC 5424 JSON / CEF / LEEF,
 RFC 3164 or JSON lines), a webhook (generic, Slack, Teams, Discord) or an SMTP
 relay, and several can run at once (for example a local Loki and a remote
-SIEM). Every target carries the audit log and alert events, filtered by
+SIEM). An email target with STARTTLS or SSL checks the relay's certificate and
+host name; give it a private CA in **CA Certificate** (OBSERVABILITY.md §5.1,
+including the upgrade note). Every target carries the audit log and alert events, filtered by
 minimum severity and resource type. A syslog target can additionally opt into:
 
 - the **DNS query log** (`stream_dns_query_log`), filtered by server group,
   server, response code and query type, with optional sampling;
 - the **DHCP activity log** (`stream_dhcp_activity_log`), filtered by server
   group, server and Kea message code.
+
+Each target shows its last delivery result (delivered, failing since when and
+why, not tried yet, or, for UDP syslog, cannot tell), and superadmins see a
+notice while an enabled target is failing. After an upgrade, press **Test** on
+each email target. Details: OBSERVABILITY.md §5.1, "Delivery status".
 
 Both streams are off by default. They forward the entries the DNS and DHCP
 agents already ship to the control plane, so they work the same on every
@@ -925,6 +932,8 @@ Two things a drill needs that a backup doesn't, both checked up front so a drill
 
 - **`CREATEDB` on the database role.** The scratch database has to be created. On Kubernetes and appliance installs the umbrella chart grants this via CloudNativePG's `managed.roles` (`postgresql.cnpg.appRoleCreateDb`, default `true`), which reconciles onto existing clusters as well as new ones — the role CNPG's `initdb` creates has no `CREATEDB` and superuser access is switched off, so without the grant drills cannot run at all. On docker-compose the default `POSTGRES_USER` is a superuser and nothing is needed; if you run SpatiumDDI as a restricted role, grant it with `ALTER ROLE <user> CREATEDB;`.
 - **Room for a second copy of the database.** The scratch database lands on the *same* Postgres instance, so a drill temporarily doubles the space the database occupies. Postgres offers no portable way to query the free space on its own data volume, so the risk is bounded from the other side: a drill refuses to run when the live database exceeds **20 GiB**. Raise `SPATIUM_DRILL_MAX_DB_BYTES` (bytes; `0` disables the guard) once you have confirmed the volume has room. Sizing this wrong is the one way a read-only verification job can cause a real outage — on the appliance's default 8Gi volume, a 6 GB install would fill it.
+
+A drill whose worker was killed leaves its history row `running`. Once the row is older than a drill can legitimately take (85 minutes) and nothing holds the row's liveness lock, which a running drill keeps for its whole life, the drill sweep (or **Run now** on that destination) stamps it `error` with the reason, writes an audit entry and releases the destination's claim (#6039). This covers disabled and unscheduled destinations too. It is an `error`, so it says nothing about the archive and opens no alert.
 
 Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections on its next tick, once it is more than five minutes old (a drill's database is left alone while it is being set up).
 
