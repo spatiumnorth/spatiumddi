@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -40,6 +41,7 @@ from app.services.ipam.zone_binding import (
     assert_zones_exist,
     check_zone_uuid,
     check_zone_uuid_list,
+    stored_zone_uuid,
 )
 
 router = APIRouter(
@@ -328,15 +330,69 @@ async def _serialize(db: Any, row: IPAMTemplate) -> IPAMTemplateResponse:
     return resp
 
 
-async def _enforce_authored_zones(
-    db: DB, user: Any, zone_ids: list[Any], *, already: list[Any] | None = None
-) -> None:
-    """The token's zone grants, on the zones a template is authored with. Run
-    before the existence check, so the answer does not depend on whether the
-    zone exists."""
-    from app.api.v1.ipam.router import _enforce_zone_token_scope  # noqa: PLC0415
+# The template columns that point a carrier at another resource.
+_AUTHORED_FIELDS = (
+    "dns_group_id",
+    "dns_zone_id",
+    "dns_additional_zone_ids",
+    "dhcp_group_id",
+    "ddns_domain_override",
+)
 
-    await _enforce_zone_token_scope(db, user, None, zone_ids, already=already or [])
+
+def _as_carrier(values: dict[str, Any]) -> SimpleNamespace:
+    """``values`` of those columns, under the names a block or subnet uses."""
+    group_id = values.get("dns_group_id")
+    zone = stored_zone_uuid(values.get("dns_zone_id"))
+    extra = [stored_zone_uuid(z) for z in values.get("dns_additional_zone_ids") or []]
+    domain = (values.get("ddns_domain_override") or "").rstrip(".").lower()
+    return SimpleNamespace(
+        dns_group_ids=[str(group_id)] if group_id else [],
+        dns_zone_id=str(zone) if zone else None,
+        dns_additional_zone_ids=[str(z) for z in extra if z],
+        dhcp_server_group_id=values.get("dhcp_group_id"),
+        ddns_domain_override=domain or None,
+    )
+
+
+async def _require_authoring_rights(
+    db: DB,
+    user: Any,
+    applies_to: str,
+    values: dict[str, Any],
+    *,
+    stored: dict[str, Any] | None = None,
+) -> None:
+    """403 when saving a template would name, change or clear a resource the
+    caller could not by applying it: the rules of :func:`_require_apply_rules`,
+    held against what the template stored before. A value left as it was
+    passes. Run before the existence check, so the answer does not depend on
+    whether the named resource exists."""
+    from app.api.v1.ipam.router import (  # noqa: PLC0415 — router includes this module
+        _assert_scoped_item_bindings,
+        _enforce_zone_token_scope,
+    )
+
+    old, new = _as_carrier(stored or {}), _as_carrier(values)
+    old_zones = {old.dns_zone_id, *old.dns_additional_zone_ids}
+    named = sorted(
+        {z for z in (new.dns_zone_id, *new.dns_additional_zone_ids) if z and z not in old_zones}
+    )
+    await _enforce_zone_token_scope(db, user, None, named)
+
+    rtype = "ip_block" if applies_to == "block" else "subnet"
+    fields: tuple[str, ...] = ("dns_group_ids", "dhcp_server_group_id", "ddns_domain_override")
+    if rtype == "ip_block":
+        # A grant scoped to one block cannot change its zones either.
+        fields += ("dns_zone_id", "dns_additional_zone_ids")
+    _assert_scoped_item_bindings(user, rtype, vars(new), old, fields)
+    if rtype == "subnet" and not user_has_permission(user, "write", "subnet"):
+        for zone_id in named:
+            if not user_has_permission(user, "write", "dns_zone", zone_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Permission denied: need 'write' on 'dns_zone' {zone_id}",
+                )
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────
@@ -373,9 +429,7 @@ async def list_templates(
 async def create_template(
     body: IPAMTemplateCreate, current_user: CurrentUser, db: DB
 ) -> IPAMTemplateResponse:
-    await _enforce_authored_zones(
-        db, current_user, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])]
-    )
+    await _require_authoring_rights(db, current_user, body.applies_to, body.model_dump())
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     row = IPAMTemplate(**body.model_dump())
     db.add(row)
@@ -445,15 +499,12 @@ async def update_template(
     )
     clear_flags = {k: v for k, v in changes.items() if k.startswith("clear_") and v}
     direct_changes = {k: v for k, v in changes.items() if not k.startswith("clear_")}
-    await _enforce_authored_zones(
-        db,
-        current_user,
-        [
-            direct_changes.get("dns_zone_id"),
-            *(direct_changes.get("dns_additional_zone_ids") or []),
-        ],
-        already=[row.dns_zone_id, *(row.dns_additional_zone_ids or [])],
-    )
+    stored = {name: getattr(row, name) for name in _AUTHORED_FIELDS}
+    saved = {
+        name: None if clear_flags.get(f"clear_{name}") else direct_changes.get(name, value)
+        for name, value in stored.items()
+    }
+    await _require_authoring_rights(db, current_user, row.applies_to, saved, stored=stored)
     await assert_zones_exist(
         db,
         [

@@ -2457,6 +2457,8 @@ A carrier gets that link only when the caller could make the forced
 stamp themselves (and, for a block layout, the carve); otherwise the
 apply or create still writes what it was allowed to and the apply
 response says ``instance_recorded: false``.
+Saving a template checks the editor's rights on the zones and other
+resources it newly names or changes (see ``docs/PERMISSIONS.md``).
 Block templates with ``child_layout`` carve sub-subnets sequentially
 on apply (and on create); idempotent — sub-subnets already at a
 target CIDR are skipped. Admin → Platform → IPAM Templates page
