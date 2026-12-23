@@ -16,7 +16,7 @@ import ipaddress
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
-from typing import Any, TypeVar
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,8 +24,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dhcp import DHCPPool, DHCPScope
 
 WITHHELD_POOL_TYPES = ("excluded", "reserved")
-
-_PoolT = TypeVar("_PoolT", bound=Any)
 
 
 def _bounds(pool: Any) -> tuple[int, int] | None:
@@ -78,14 +76,14 @@ def served_segments(pool: Any, pools: Sequence[Any]) -> list[tuple[int, int]] | 
     return subtract_ranges(start, end, withheld)
 
 
-def cut_pools(pools: Sequence[_PoolT]) -> list[_PoolT]:
+def cut_pools[PoolT: Any](pools: Sequence[PoolT]) -> list[PoolT]:
     """``pools`` (dataclasses) with each dynamic one replaced by what it serves.
 
     Used on the agent bundle: an agent older than the renderer fix drops the
     ``excluded`` rows and renders every dynamic pool as sent, so the ranges
     have to arrive already cut (#6198). The other pool types pass through.
     """
-    out: list[_PoolT] = []
+    out: list[PoolT] = []
     for pool in pools:
         segments = served_segments(pool, pools) if pool.pool_type == "dynamic" else None
         if segments is None:
