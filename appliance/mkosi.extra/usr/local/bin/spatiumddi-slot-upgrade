@@ -384,7 +384,10 @@ elif { [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -eq 137 ]; } \
         && [ $(($(uptime_secs) - apply_from)) -ge "$APPLY_TIMEOUT_SECONDS" ]; then
     # 137 too: `timeout -k` reports it when the apply needed the SIGKILL.
     fail "apply timed out after ${APPLY_TIMEOUT_SECONDS}s (stalled download or dd) — see slot-upgrade.log"
-elif [ "$apply_rc" -gt 128 ]; then
+elif [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -gt 128 ]; then
+    # 124 before the limit: some builds of `timeout` answer that, not 143,
+    # when they are told to stop themselves.
+    [ "$apply_rc" -ne 124 ] || apply_rc=143
     # #6072 — killed by something else (kill, the OOM killer, a shutdown).
     fail "the apply was killed after $(($(uptime_secs) - apply_from))s (signal $((apply_rc - 128))) — see slot-upgrade.log and the journal for what killed it"
 else
