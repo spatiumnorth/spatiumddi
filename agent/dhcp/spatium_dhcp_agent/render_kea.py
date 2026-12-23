@@ -1398,13 +1398,19 @@ def _ha_active_names(failover: Any) -> tuple[str, str] | None:
     return (first, second) if first and second else None
 
 
-def _split_by_hand(name: str, classes: dict[str, dict[str, Any]]) -> bool:
+def _split_by_hand(
+    name: str, names: tuple[str, str], classes: dict[str, dict[str, Any]]
+) -> bool:
     """True when a pool restricted to ``name`` already picks an HA server: the
-    class is ``HA_<server>``, or its test reaches one through ``member()``."""
+    class is ``HA_<server>``, or its test reaches one through ``member()``.
+    Only the pair's own names count: an operator's class that merely starts
+    with ``HA_`` (say ``HA_sensors``) is an ordinary restriction, and its pool
+    must still be split."""
+    own = {f"HA_{n}" for n in names}
     pending, seen = [name], set()
     while pending:
         current = pending.pop()
-        if current.startswith("HA_"):
+        if current in own:
             return True
         if current in seen:
             continue
@@ -1432,7 +1438,7 @@ def _halves_classes(
     if not restriction:
         first, second = ([f"HA_{n}", HA_REQUEST_CLASS] for n in names)
         return first, second
-    if _split_by_hand(restriction, classes):
+    if _split_by_hand(restriction, names, classes):
         return None
     own = classes.get(restriction)
     testable = (

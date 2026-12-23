@@ -211,6 +211,19 @@ def test_a_pool_split_by_hand_is_left_as_written(
     ]
 
 
+def test_an_operator_class_named_like_an_ha_class_is_still_split() -> None:
+    """``HA_sensors`` is not one of the pair's servers, so a pool restricted to
+    it is not split by hand: left whole it would be shared again."""
+    bundle = _bundle(
+        _pool("10.54.0.100", "10.54.0.109", class_restriction="HA_sensors"),
+        classes=[_class("HA_sensors", "option[60].hex == 'ha'")],
+    )
+    assert [c for _, c in _pools(bundle)] == [
+        ["SPATIUM_HA1_HA_sensors"],
+        ["SPATIUM_HA2_HA_sensors"],
+    ]
+
+
 @pytest.mark.parametrize("mode", ["hot-standby", "standalone", None])
 def test_only_load_balancing_splits(mode: str | None) -> None:
     bundle = _bundle(_pool("10.54.0.100", "10.54.0.109"), classes=[])
