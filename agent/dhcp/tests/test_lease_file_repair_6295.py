@@ -78,12 +78,16 @@ def test_a_file_kea_accepts_is_never_touched(live: Path, header: bytes) -> None:
     before = live.stat()
     assert check(live, 4) == []
     assert live.read_bytes() == content
-    assert (live.stat().st_ino, live.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert (live.stat().st_ino, live.stat().st_mtime_ns) == (
+        before.st_ino,
+        before.st_mtime_ns,
+    )
     assert os.listdir(live.parent) == [live.name]
 
 
 @pytest.mark.parametrize(
-    "header", [H4 + b"\r", b"\xef\xbb\xbf" + H4, H4[:30], H4[: H4.index(b",hostname")], b""]
+    "header",
+    [H4 + b"\r", b"\xef\xbb\xbf" + H4, H4[:30], H4[: H4.index(b",hostname")], b""],
 )
 def test_headers_kea_refuses(header: bytes) -> None:
     assert not header_accepted(header, 4)
@@ -93,12 +97,17 @@ def test_headers_kea_refuses(header: bytes) -> None:
     ("content", "kept", "dropped"),
     [
         pytest.param(b"\0" * 5000, [], 0, id="all-zeros"),
-        pytest.param(b"\0" * 4096 + lines(H4, row(1), row(2)), [1, 2], 0, id="zeros-first"),
+        pytest.param(
+            b"\0" * 4096 + lines(H4, row(1), row(2)), [1, 2], 0, id="zeros-first"
+        ),
         pytest.param(H4[:30], [], 0, id="header-cut"),
         pytest.param(H4[:30] + b"\n" + lines(row(1)), [1], 0, id="header-cut-rows"),
         pytest.param(lines(row(1), row(2)), [1, 2], 0, id="header-missing"),
         pytest.param(
-            os.urandom(3000).replace(b"\n", b"x") + b"\n" + lines(row(2)), [2], 1, id="junk"
+            os.urandom(3000).replace(b"\n", b"x") + b"\n" + lines(row(2)),
+            [2],
+            1,
+            id="junk",
         ),
         pytest.param(b"\n\n", [], 0, id="newlines"),
         pytest.param(lines(H4, row(1)).replace(b"\n", b"\r\n"), [1], 0, id="crlf"),
@@ -107,11 +116,16 @@ def test_headers_kea_refuses(header: bytes) -> None:
         pytest.param(b"x\n" + row(1) + b"\n" + row(2), [1], 2, id="no-final-newline"),
         # #6280: no lease from a line holding zero bytes.
         pytest.param(
-            b"x\n" + b"\0" * 9 + row(1) + b"\n" + lines(row(2)), [2], 2, id="row-behind-zeros"
+            b"x\n" + b"\0" * 9 + row(1) + b"\n" + lines(row(2)),
+            [2],
+            2,
+            id="row-behind-zeros",
         ),
     ],
 )
-def test_damaged_shapes(live: Path, content: bytes, kept: list[int], dropped: int) -> None:
+def test_damaged_shapes(
+    live: Path, content: bytes, kept: list[int], dropped: int
+) -> None:
     live.write_bytes(content)
     os.chmod(live, 0o640)
     [report] = check(live, 4)
@@ -208,7 +222,9 @@ def test_an_empty_live_file_is_said_once(live: Path) -> None:
     assert check(live, 4) == []
 
 
-def test_an_empty_live_file_beside_the_rotated_one_is_an_interrupted_cleanup(live: Path) -> None:
+def test_an_empty_live_file_beside_the_rotated_one_is_an_interrupted_cleanup(
+    live: Path,
+) -> None:
     live.write_bytes(b"")
     live.with_name(live.name + ".1").write_bytes(lines(H4, row(1)))
     assert check(live, 4) == []
@@ -236,7 +252,9 @@ def test_a_pid_file_kea_would_refuse(live: Path, content: bytes, removed: bool) 
     assert pid_file.exists() is not removed
 
 
-def test_a_running_cleanup_keeps_its_files(live: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_running_cleanup_keeps_its_files(
+    live: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(lease_repair, "lfc_running", lambda _live: True)
     pid_file = live.with_name(live.name + ".pid")
     pid_file.write_bytes(b"")
@@ -265,7 +283,9 @@ def test_copies_are_bounded(live: Path) -> None:
     assert [c.stat().st_size for c in copies(live)] == [13, 14, 15]
 
 
-def test_a_failed_repair_changes_nothing(live: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_failed_repair_changes_nothing(
+    live: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     content = b"\0" * 10 + b"\n" + lines(row(1))
     live.write_bytes(content)
 
@@ -321,7 +341,9 @@ def test_an_endless_line_is_read_in_pieces(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.parametrize("size", [1024, 1000])
-def test_zero_bytes_are_counted_across_pieces(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
+def test_zero_bytes_are_counted_across_pieces(
+    monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
     monkeypatch.setattr(lease_repair, "_MAX_LINE", 256)
     result = salvage(io.BytesIO(b"\0" * size), io.BytesIO(), 4)
     assert (result.zero_bytes, result.rows_kept, result.rows_dropped) == (size, 0, 0)

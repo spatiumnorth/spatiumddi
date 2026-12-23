@@ -242,15 +242,22 @@ class HeartbeatClient:
                 body["lease_repairs"] = repairs
         if self.applied_subnet_ids is not None and not self._applied_field_unsupported:
             body["applied_subnet_ids"] = list(self.applied_subnet_ids)
-        if self.discover_watch_state is not None and not self._discover_watch_unsupported:
+        if (
+            self.discover_watch_state is not None
+            and not self._discover_watch_unsupported
+        ):
             try:
                 body["discover_watch"] = self.discover_watch_state()
-            except Exception as exc:  # noqa: BLE001 — telemetry must never cost liveness
+            except (
+                Exception
+            ) as exc:  # noqa: BLE001 — telemetry must never cost liveness
                 log.warning("heartbeat_discover_watch_state_failed", error=str(exc))
         if self.spool_manager is not None and not self._spool_field_unsupported:
             try:
                 body["spool"] = self._spool_with_pending(self.spool_manager.status())
-            except Exception as exc:  # noqa: BLE001 — telemetry must never cost liveness
+            except (
+                Exception
+            ) as exc:  # noqa: BLE001 — telemetry must never cost liveness
                 log.warning("heartbeat_spool_status_failed", error=str(exc))
         # #4193 — what the container, Kea and this agent actually use. Best
         # effort: an unreadable field is left out, and with nothing readable
@@ -278,7 +285,9 @@ class HeartbeatClient:
                     and "capabilities" in resp.text
                 ):
                     log.warning("heartbeat_capabilities_field_unsupported")
-                    self._capabilities_retry_at = time.monotonic() + CAPABILITIES_RETRY_SECONDS
+                    self._capabilities_retry_at = (
+                        time.monotonic() + CAPABILITIES_RETRY_SECONDS
+                    )
                     body.pop("capabilities")
                     resp = c.post(
                         "/api/v1/dhcp/agents/heartbeat",
@@ -291,7 +300,9 @@ class HeartbeatClient:
                     and "lease_repairs" in resp.text
                 ):
                     log.warning("heartbeat_lease_repairs_field_unsupported")
-                    self._lease_repairs_retry_at = time.monotonic() + CAPABILITIES_RETRY_SECONDS
+                    self._lease_repairs_retry_at = (
+                        time.monotonic() + CAPABILITIES_RETRY_SECONDS
+                    )
                     body.pop("lease_repairs")
                     resp = c.post(
                         "/api/v1/dhcp/agents/heartbeat",
@@ -333,7 +344,11 @@ class HeartbeatClient:
                         json=body,
                         headers=self._auth_headers(),
                     )
-                if resp.status_code == 422 and "memory" in body and '"memory"' in resp.text:
+                if (
+                    resp.status_code == 422
+                    and "memory" in body
+                    and '"memory"' in resp.text
+                ):
                     log.warning("heartbeat_memory_block_unsupported")
                     self._memory_block_unsupported = True
                     body.pop("memory")

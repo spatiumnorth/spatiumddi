@@ -256,7 +256,9 @@ def _prune_copies(path: Path) -> None:
         try:
             old.unlink()
         except OSError as exc:
-            log.warning("kea_lease_file_copy_prune_failed", file=str(old), error=str(exc))
+            log.warning(
+                "kea_lease_file_copy_prune_failed", file=str(old), error=str(exc)
+            )
 
 
 def _set_aside(path: Path) -> Path:
@@ -431,7 +433,9 @@ def _check_file(path: Path, live: Path, family: int) -> dict[str, object] | None
     return _report(path, family, "bad_header", copy, result)
 
 
-def check(live: Path, family: int, state_dir: Path | None = None) -> list[dict[str, object]]:
+def check(
+    live: Path, family: int, state_dir: Path | None = None
+) -> list[dict[str, object]]:
     """Check every file Kea reads for ``live`` and repair what would stop it."""
     reports: list[dict[str, object]] = []
     if lfc_running(live):

@@ -49,7 +49,9 @@ def test_the_record_clears_once_the_daemon_stays_up(
     agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch, uptime: int, cleared: bool
 ) -> None:
     monkeypatch.setattr(
-        kea_down, "send_command", lambda *a, **k: {"result": 0, "arguments": {"uptime": uptime}}
+        kea_down,
+        "send_command",
+        lambda *a, **k: {"result": 0, "arguments": {"uptime": uptime}},
     )
     client = _client(agent_cfg)
     kea_down.record_exit(agent_cfg.state_dir, 4, 139)
@@ -65,7 +67,9 @@ def test_the_degraded_word_is_taken_back(
     kea_down.record_exit(agent_cfg.state_dir, 4, 1)
     assert client._wire_daemon()["status"] == "degraded"
     monkeypatch.setattr(
-        kea_down, "send_command", lambda *a, **k: {"result": 0, "arguments": {"uptime": 60}}
+        kea_down,
+        "send_command",
+        lambda *a, **k: {"result": 0, "arguments": {"uptime": 60}},
     )
     assert client._wire_daemon() == {"status": "ok"}
 
@@ -85,7 +89,10 @@ class _Plane:
         for field in self.refuses:
             if field in body:
                 return httpx.Response(
-                    422, json={"detail": [{"loc": ["body", field], "type": "extra_forbidden"}]}
+                    422,
+                    json={
+                        "detail": [{"loc": ["body", field], "type": "extra_forbidden"}]
+                    },
                 )
         return httpx.Response(self.status, json={})
 
@@ -114,13 +121,17 @@ def test_a_repair_is_reported_once(agent_cfg: AgentConfig) -> None:
     assert list(queue.glob("*.json")) == []
 
 
-def test_a_report_waits_for_a_control_plane_that_answers(agent_cfg: AgentConfig) -> None:
+def test_a_report_waits_for_a_control_plane_that_answers(
+    agent_cfg: AgentConfig,
+) -> None:
     queue = _queue(agent_cfg)
     _send(agent_cfg, _Plane(status=503))
     assert len(list(queue.glob("*.json"))) == 1
 
 
-def test_an_older_control_plane_still_gets_the_heartbeat(agent_cfg: AgentConfig) -> None:
+def test_an_older_control_plane_still_gets_the_heartbeat(
+    agent_cfg: AgentConfig,
+) -> None:
     queue = _queue(agent_cfg)
     plane = _Plane(refuses=("lease_repairs",))
     client = _send(agent_cfg, plane)
@@ -142,7 +153,9 @@ def test_the_supervise_loop_checks_records_and_exits_with_keas_code(
     code=$?`` reported 0 for every death."""
     name = "supervise_kea" if family == "4" else "supervise_kea6"
     match = re.search(
-        rf"^{name}\(\) \{{.*?^\}}$", ENTRYPOINT.read_text(encoding="utf-8"), re.S | re.M
+        rf"^{name}\(\) \{{.*?^\}}$",
+        ENTRYPOINT.read_text(encoding="utf-8"),
+        re.DOTALL | re.MULTILINE,
     )
     assert match
     calls = tmp_path / "calls"
@@ -160,7 +173,9 @@ record_down() {{ echo "down $1 $2" >> {calls}; }}
 rc=0; ( {name} ) || rc=$?
 echo "rc=$rc"
 """)
-    proc = subprocess.run(["dash", str(script)], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run(
+        ["dash", str(script)], capture_output=True, text=True, timeout=30, check=False
+    )
     assert f"rc={expected}" in proc.stdout, proc.stdout + proc.stderr
     assert f"giving up code={kea_exit}" in proc.stderr
     seen = calls.read_text().splitlines()
@@ -177,7 +192,7 @@ def test_one_name_for_both_families_leaves_the_v4_file_alone(tmp_path: Path) -> 
     match = re.search(
         r"^LEASE_FILE=.*?^check_leases\(\) \{.*?^\}$",
         ENTRYPOINT.read_text(encoding="utf-8"),
-        re.S | re.M,
+        re.DOTALL | re.MULTILINE,
     )
     assert match
     lease_file = tmp_path / "dhcp.csv"
@@ -201,7 +216,9 @@ check_leases 6 "$LEASE_FILE6"
         "KEA_LEASE_FILE": str(lease_file),
         "CACHE_DIR": str(tmp_path / "state"),
     }
-    proc = subprocess.run(["dash", str(script)], capture_output=True, env=env, timeout=30)
+    proc = subprocess.run(
+        ["dash", str(script)], capture_output=True, env=env, timeout=30, check=False
+    )
     assert proc.returncode == 0, proc.stderr
     assert lease_file.read_bytes() == content, proc.stdout + proc.stderr
     assert list(tmp_path.glob("dhcp.csv.*")) == []
