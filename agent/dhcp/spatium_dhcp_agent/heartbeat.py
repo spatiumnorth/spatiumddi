@@ -19,6 +19,7 @@ from .config import AgentConfig
 from .config_apply import ApplyStatus
 from .ha_tls import current_capabilities
 from .instance import AGENT_INSTANCE, AGENT_INSTANCE_HEADER
+from .key_id import AGENT_KEY_ID_HEADER, key_id
 from .memory_stats import memory_report
 from .oom_watch import OomWatch, read_kea_pids
 from .spool import SpoolManager
@@ -307,6 +308,8 @@ class HeartbeatClient:
         return {
             "Authorization": f"Bearer {self.token_ref[0]}",
             AGENT_INSTANCE_HEADER: AGENT_INSTANCE,
+            # #4738
+            AGENT_KEY_ID_HEADER: key_id(self.cfg.agent_key),
         }
 
     def run(self) -> None:

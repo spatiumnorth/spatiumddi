@@ -12,7 +12,6 @@
   pages, every step is audited without a secret, and a rotated secret
   nobody has collected raises the existing `secret_expiring` alert.
   The new `find_rotation_policies` Copilot tool is read-only.
-  Agent pre-shared keys are not rotated yet.
 
 ### Migrations
 

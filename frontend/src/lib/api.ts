@@ -6369,7 +6369,21 @@ export interface DNSServer {
   modified_at: string;
 }
 
+export interface DnstapSettings {
+  enabled: boolean;
+  message_types: string[];
+  target: "file" | "tcp" | "syslog";
+  host: string;
+  port: number | null;
+  format: "json" | "dnstap";
+  sample_rate: number;
+  zones: string[];
+  file_max_mb: number;
+  file_keep: number;
+}
+
 export interface DNSServerOptions {
+  dnstap: DnstapSettings | null;
   id: string | null; // null until the group's options are first saved (#3302)
   group_id: string;
   forwarders: string[];
@@ -6387,6 +6401,8 @@ export interface DNSServerOptions {
   query_log_enabled: boolean;
   /** Per-query RCODE logging (#914). BIND9 only; requires query_log_enabled. */
   response_log_enabled: boolean;
+  /** Keep one query in N at the agent (#4730); 1 keeps every query. */
+  query_log_sample_rate?: number;
   query_log_channel: string;
   query_log_file: string;
   query_log_severity: string;
@@ -6607,6 +6623,7 @@ export interface DNSZone {
   linked_subnet_id: string | null;
   domain_id?: string | null;
   dnssec_enabled: boolean;
+  statistics_enabled: boolean;
   // #1762 — signed on a group with more than one DNS server, each signing
   // with its own keys (validating resolvers SERVFAIL on the mismatch).
   dnssec_multi_signer?: boolean;
@@ -11995,6 +12012,10 @@ export interface DNSQueryLogRow {
   rcode?: string | null;
   /** RRs in the answer section. NOERROR with 0 is a NODATA response. */
   answer_count?: number | null;
+  /** Sampling (#4730): the agent logs one query in `sample_rate`, and this
+   * row stands for `sample_weight` of them (1 for an always-kept error row). */
+  sample_rate?: number;
+  sample_weight?: number;
   /**
    * How the server produced the answer (#4251): authoritative / cache /
    * forwarded / recursion. `null` means the server's log does not say
@@ -12106,6 +12127,10 @@ export interface DNSQueryAnalyticsResponse extends AgentLogScopeEcho {
    * as "no failures".
    */
   rcode_distribution?: DNSQueryAnalyticsRow[];
+  /** The log is a 1-in-`sample_rate` sample (#4730); totals and the qtype /
+   * rcode / names / clients panels are the agent's exact counters. */
+  sampled?: boolean;
+  sample_rate?: number;
 }
 
 /** One scored per-client DNS behaviour window (issue #699). */
@@ -13839,6 +13864,24 @@ export interface DNSMetricsPoint {
   rate_slipped: number;
 }
 
+export interface DNSZoneStats {
+  zone_id: string;
+  name: string;
+  view: string | null;
+  queries: number;
+  noerror: number;
+  nxdomain: number;
+  servfail: number;
+  points: { t: string; queries: number; covered_seconds: number }[];
+}
+
+export interface DNSZoneStatsSeries {
+  window: MetricsWindow;
+  bucket_seconds: number;
+  zone_total: number;
+  zones: DNSZoneStats[];
+}
+
 export interface DNSMetricsSeries {
   window: MetricsWindow;
   bucket_seconds: number;
@@ -13881,6 +13924,10 @@ export interface DHCPMetricsSeries {
 }
 
 export const metricsApi = {
+  dnsZoneStats: (params: { window?: MetricsWindow; server_id?: string } = {}) =>
+    api
+      .get<DNSZoneStatsSeries>("/metrics/dns/zones", { params })
+      .then((r) => r.data),
   dnsTimeseries: (
     params: { window?: MetricsWindow; server_id?: string } = {},
   ) =>
@@ -16512,6 +16559,54 @@ export const agentBootstrapKeysApi = {
   reveal: (password?: string, totpCode?: string) =>
     api
       .post<AgentBootstrapKeysReveal>("/admin/agent-keys/reveal", {
+        password,
+        totp_code: totpCode,
+      })
+      .then((r) => r.data),
+};
+
+// #4738 — changing an agent pre-shared key: the overlap during which the
+// previous key can still register. The key itself is changed in the
+// deployment's environment, never through the API.
+export type AgentKeyKind = "dns" | "dhcp" | "lg";
+
+export interface AgentKeyRotationKind {
+  kind: AgentKeyKind;
+  env_var: string;
+  configured: boolean;
+  overlap_open: boolean;
+  key_changed: boolean;
+  opened_at: string | null;
+  opened_by: string | null;
+  agents: {
+    id: string;
+    name: string;
+    key_state: "current" | "previous" | "other" | "unknown";
+    last_seen_at: string | null;
+  }[];
+}
+
+export const agentKeyRotationApi = {
+  status: () =>
+    api
+      .get<{ kinds: AgentKeyRotationKind[] }>("/admin/agent-keys/rotation")
+      .then((r) => r.data.kinds),
+  open: (kind: AgentKeyKind, password?: string, totpCode?: string) =>
+    api
+      .post<AgentKeyRotationKind>(`/admin/agent-keys/rotation/${kind}`, {
+        password,
+        totp_code: totpCode,
+      })
+      .then((r) => r.data),
+  end: (
+    kind: AgentKeyKind,
+    force: boolean,
+    password?: string,
+    totpCode?: string,
+  ) =>
+    api
+      .post<AgentKeyRotationKind>(`/admin/agent-keys/rotation/${kind}/end`, {
+        force,
         password,
         totp_code: totpCode,
       })
@@ -23446,6 +23541,10 @@ export type LoRaWANChannelPlan =
   | "CN470"
   | "AU915"
   | "AS923"
+  | "AS923-1"
+  | "AS923-2"
+  | "AS923-3"
+  | "AS923-4"
   | "KR920"
   | "IN865"
   | "RU864"
@@ -23596,6 +23695,54 @@ export interface LoRaWANNetIDListResponse {
   offset: number;
 }
 
+export interface LoRaWANImportColumnMap {
+  gateway_eui: string;
+  address?: string;
+  name?: string;
+  vendor?: string;
+  model_name?: string;
+  location?: string;
+  channel_plan?: string;
+  port?: string;
+  notes?: string;
+}
+
+export interface LoRaWANImportRequest {
+  csv_text: string;
+  column_map: LoRaWANImportColumnMap;
+  delimiter?: "," | ";" | "\t" | "|";
+  overwrite_existing?: boolean;
+  space_id?: string;
+}
+
+export interface LoRaWANImportRow {
+  line: number;
+  gateway_eui: string;
+  action: "create" | "update" | "skip" | "error";
+  reason: string;
+  address: string;
+  ip_address_id: string | null;
+  fields: Record<string, unknown>;
+}
+
+export interface LoRaWANImportPreview {
+  rows: LoRaWANImportRow[];
+  create_count: number;
+  update_count: number;
+  skip_count: number;
+  error_count: number;
+  max_rows: number;
+}
+
+export interface LoRaWANImportCommit {
+  rows: LoRaWANImportRow[];
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: number;
+  gateway_ids: string[];
+}
+
 export const lorawanApi = {
   listNetIDs: (params?: { limit?: number; offset?: number; tag?: string[] }) =>
     api
@@ -23636,6 +23783,14 @@ export const lorawanApi = {
       .patch<LoRaWANGateway>(`/lorawan/gateways/${id}`, data)
       .then((r) => r.data),
   removeGateway: (id: string) => api.delete(`/lorawan/gateways/${id}`),
+  importPreview: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportPreview>("/lorawan/gateways/import/preview", data)
+      .then((r) => r.data),
+  importCommit: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportCommit>("/lorawan/gateways/import/commit", data)
+      .then((r) => r.data),
   // 404 = "no LoRaWAN gateway recorded for this IP" — a normal answer.
   byAddress: (ipAddressId: string) =>
     api

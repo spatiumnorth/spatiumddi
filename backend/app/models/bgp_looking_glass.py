@@ -105,6 +105,9 @@ class LookingGlassCollector(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Boolean, nullable=False, default=False, server_default=sa_text("false")
     )
     agent_token_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Fingerprint of the pre-shared key the agent is configured with, from
+    #: registration and heartbeats (#4738). Never returned by the API.
+    agent_key_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
     agent_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Source IP of the most recent agent heartbeat — operator-visible so a
     # NAT'd / distributed collector can be identified. See dns_server.last_seen_ip.
