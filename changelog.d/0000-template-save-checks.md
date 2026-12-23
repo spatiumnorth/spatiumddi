@@ -1,0 +1,3 @@
+### Fixed
+
+- Creating or editing an IPAM template now checks the editor's rights on what the template names, by the same rules as applying it, and refuses with a 403 otherwise: DNS zones added or removed, DNS server group, DHCP server group, DDNS settings and child layout. A value left as it was is not checked, so templates saved before the upgrade keep working and can still be edited. Editors with `write` on every subnet (for a subnet template) or every IP block (for a block template) are not affected, except that adding or changing a block template's child layout also needs `write` on subnets.

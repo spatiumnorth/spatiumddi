@@ -24,7 +24,11 @@ from sqlalchemy.exc import IntegrityError
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.dns_names import validate_fqdn
-from app.core.permissions import require_resource_permission, user_has_permission
+from app.core.permissions import (
+    require_resource_permission,
+    scoped_grant_refusal,
+    user_has_permission,
+)
 from app.core.update_nulls import resolve_update_changes
 from app.models.dns import DNS_TTL_MAX
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
@@ -33,6 +37,7 @@ from app.services.ipam.templates import (
     apply_template_to_block,
     apply_template_to_subnet,
     carve_children,
+    ddns_fields_set_by,
     find_block_instances,
     find_subnet_instances,
     planned_changes,
@@ -330,13 +335,18 @@ async def _serialize(db: Any, row: IPAMTemplate) -> IPAMTemplateResponse:
     return resp
 
 
-# The template columns that point a carrier at another resource.
+# The template columns a save holds the editor's rights on: the ones that point
+# a carrier at another resource, the DDNS settings, and the carve layout.
 _AUTHORED_FIELDS = (
     "dns_group_id",
     "dns_zone_id",
     "dns_additional_zone_ids",
     "dhcp_group_id",
     "ddns_domain_override",
+    "ddns_enabled",
+    "ddns_hostname_policy",
+    "ddns_ttl",
+    "child_layout",
 )
 
 
@@ -352,6 +362,9 @@ def _as_carrier(values: dict[str, Any]) -> SimpleNamespace:
         dns_additional_zone_ids=[str(z) for z in extra if z],
         dhcp_server_group_id=values.get("dhcp_group_id"),
         ddns_domain_override=domain or None,
+        ddns_enabled=bool(values.get("ddns_enabled")),
+        ddns_hostname_policy=values.get("ddns_hostname_policy") or "client_or_generated",
+        ddns_ttl=values.get("ddns_ttl"),
     )
 
 
@@ -363,11 +376,11 @@ async def _require_authoring_rights(
     *,
     stored: dict[str, Any] | None = None,
 ) -> None:
-    """403 when saving a template would name, change or clear a resource the
+    """403 when saving a template would name, change or clear something the
     caller could not by applying it: the rules of :func:`_require_apply_rules`,
-    held against what the template stored before. A value left as it was
-    passes. Run before the existence check, so the answer does not depend on
-    whether the named resource exists."""
+    held against what the template stored before (the schema defaults on
+    create). A value left as it was passes. Run before the existence check, so
+    the answer does not depend on whether the named resource exists."""
     from app.api.v1.ipam.router import (  # noqa: PLC0415 — router includes this module
         _assert_scoped_item_bindings,
         _enforce_zone_token_scope,
@@ -383,16 +396,46 @@ async def _require_authoring_rights(
     rtype = "ip_block" if applies_to == "block" else "subnet"
     fields: tuple[str, ...] = ("dns_group_ids", "dhcp_server_group_id", "ddns_domain_override")
     if rtype == "ip_block":
-        # A grant scoped to one block cannot change its zones either.
-        fields += ("dns_zone_id", "dns_additional_zone_ids")
+        # A grant scoped to one block cannot change its zones either, nor the
+        # DDNS settings the subnets under it inherit.
+        fields += (
+            "dns_zone_id",
+            "dns_additional_zone_ids",
+            "ddns_enabled",
+            "ddns_hostname_policy",
+            "ddns_ttl",
+        )
     _assert_scoped_item_bindings(user, rtype, vars(new), old, fields)
-    if rtype == "subnet" and not user_has_permission(user, "write", "subnet"):
-        for zone_id in named:
-            if not user_has_permission(user, "write", "dns_zone", zone_id):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Permission denied: need 'write' on 'dns_zone' {zone_id}",
-                )
+    if rtype == "ip_block":
+        # A layout carves subnets, which the apply asks write on 'subnet' for.
+        layout = values.get("child_layout")
+        if layout is not None and layout != (stored or {}).get("child_layout"):
+            _require_target_write(user, "subnet")
+        return
+    if user_has_permission(user, "write", "subnet"):
+        return
+    # DDNS settings that differ from the defaults turn an inheriting subnet's
+    # DDNS inheritance off when applied (``_locks_ddns``).
+    locking = ddns_fields_set_by(new)
+    if locking and not ddns_fields_set_by(old):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=scoped_grant_refusal(locking[0], rtype),
+        )
+    for zone_id in named:
+        if not user_has_permission(user, "write", "dns_zone", zone_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission denied: need 'write' on 'dns_zone' {zone_id}",
+            )
+    # A reapply takes a zone the template no longer names off every instance.
+    removed = old_zones - {new.dns_zone_id, *new.dns_additional_zone_ids} - {None}
+    if not all(user_has_permission(user, "write", "dns_zone", z) for z in removed):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: need 'write' on every DNS zone this change "
+            "removes from the template",
+        )
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────

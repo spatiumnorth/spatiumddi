@@ -3,15 +3,25 @@ names or changes, by the rules an apply follows. A value left as it was passes."
 
 from __future__ import annotations
 
+import hashlib
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.tenant_binding import TENANT_REFUSED_DETAIL
 from app.core.permissions import scoped_grant_refusal
+from app.core.security import generate_api_token
+from app.models.audit import AuditLog
+from app.models.auth import APIToken
 from app.models.dhcp import DHCPServerGroup
 from app.models.ipam import IPAMTemplate
+from app.models.tenant import Tenant
+from app.models.time_bound_grant import TimeBoundGrant
+from tests._tenancy_helpers import bearer, make_user, reset_scope
 from tests.test_template_zone_scope_instances import (
     _session,
     _template,
@@ -194,17 +204,255 @@ async def test_clearing_a_server_group_or_domain_is_a_change(
     assert r.json()["detail"] == scoped_grant_refusal(shown, "subnet")
 
 
-@pytest.mark.parametrize(("applies_to", "expected"), [("subnet", 200), ("block", 403)])
-async def test_clearing_a_zone_follows_the_apply_rule(
-    client: AsyncClient, db_session: AsyncSession, applies_to: str, expected: int
+REMOVAL_REFUSAL = (
+    "Permission denied: need 'write' on every DNS zone this change removes from the template"
+)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"clear_dns_zone_id": True},
+        {"dns_zone_id": None},
+        {"clear_dns_additional_zone_ids": True},
+        {"dns_additional_zone_ids": None},
+        {"dns_additional_zone_ids": []},
+    ],
+)
+async def test_removing_a_zone_needs_write_on_it(
+    client: AsyncClient, db_session: AsyncSession, change: dict
 ) -> None:
     w = await _world(db_session)
-    t = IPAMTemplate(name="c", applies_to=applies_to, dns_zone_id=str(w["z2"].id))
+    extra = uuid.uuid4()  # a zone that is gone answers like one that is not
+    t = IPAMTemplate(
+        name="c",
+        applies_to="subnet",
+        dns_zone_id=str(w["z2"].id),
+        dns_additional_zone_ids=[str(extra)],
+    )
     db_session.add(t)
+    stranger = await _author(db_session)
+    holder = await _author(db_session, _zone_write(w["z2"].id), _zone_write(extra))
+    await db_session.commit()
+
+    r = await client.put(f"{URL}/{t.id}", headers=stranger, json=change)
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == REMOVAL_REFUSAL
+    r = await client.put(f"{URL}/{t.id}", headers=stranger, json={"description": "still editable"})
+    assert r.status_code == 200, r.text
+    r = await client.put(f"{URL}/{t.id}", headers=holder, json=change)
+    assert r.status_code == 200, r.text
+
+
+async def test_replacing_a_zone_needs_write_on_the_one_removed(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    w = await _world(db_session)
+    t = IPAMTemplate(name="r", applies_to="subnet", dns_zone_id=str(w["z1"].id))
+    db_session.add(t)
+    new_only = await _author(db_session, _zone_write(w["z2"].id))
+    both = await _author(db_session, _zone_write(w["z1"].id), _zone_write(w["z2"].id))
+    await db_session.commit()
+    body = {"dns_zone_id": str(w["z2"].id)}
+
+    r = await client.put(f"{URL}/{t.id}", headers=new_only, json=body)
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == REMOVAL_REFUSAL
+    # Another spelling of the stored zone, or moving it between the two
+    # columns, removes nothing.
+    r = await client.put(
+        f"{URL}/{t.id}", headers=new_only, json={"dns_zone_id": str(w["z1"].id).upper()}
+    )
+    assert r.status_code == 200, r.text
+    moved = {"clear_dns_zone_id": True, "dns_additional_zone_ids": [str(w["z1"].id)] * 2}
+    r = await client.put(f"{URL}/{t.id}", headers=new_only, json=moved)
+    assert r.status_code == 200, r.text
+    r = await client.put(
+        f"{URL}/{t.id}", headers=both, json=body | moved | {"clear_dns_zone_id": False}
+    )
+    assert r.status_code == 200, r.text
+
+
+async def test_type_wide_write_removes_a_zone_without_a_zone_grant(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    w = await _world(db_session)
+    t = IPAMTemplate(name="w", applies_to="subnet", dns_zone_id=str(w["z2"].id))
+    db_session.add(t)
+    writer = await _author(db_session, {"action": "write", "resource_type": "subnet"})
+    # A grant on one subnet is not a grant on every subnet.
+    one = await _author(
+        db_session,
+        {"action": "write", "resource_type": "subnet", "resource_id": str(w["subnet"].id)},
+    )
+    await db_session.commit()
+    body = {"clear_dns_zone_id": True}
+    r = await client.put(f"{URL}/{t.id}", headers=one, json=body)
+    assert r.status_code == 403, r.text
+    r = await client.put(f"{URL}/{t.id}", headers=writer, json=body)
+    assert r.status_code == 200, r.text
+
+
+async def test_a_time_bound_zone_grant_counts(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    w = await _world(db_session)
+    t = IPAMTemplate(name="tb", applies_to="subnet", dns_zone_id=str(w["z2"].id))
+    db_session.add(t)
+    user = await _user(db_session, superadmin=False, perms=[_AUTHOR])
+    db_session.add(
+        TimeBoundGrant(
+            group_id=user.groups[0].id,
+            action="write",
+            resource_type="dns_zone",
+            resource_id=str(w["z2"].id),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    await db_session.commit()
+    r = await client.put(f"{URL}/{t.id}", headers=_session(user), json={"clear_dns_zone_id": True})
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("ddns_enabled", True), ("ddns_hostname_policy", "always_generate"), ("ddns_ttl", 60)],
+)
+async def test_block_template_ddns_settings_need_write_on_every_block(
+    client: AsyncClient, db_session: AsyncSession, field: str, value: object
+) -> None:
+    w = await _world(db_session)
+    t = await _template(db_session, "block", w)
+    h = await _author(db_session)
+    writer = await _author(db_session, {"action": "write", "resource_type": "ip_block"})
+    await db_session.commit()
+    want = scoped_grant_refusal(field, "ip_block")
+
+    r = await client.post(URL, headers=h, json=_new("block", **{field: value}))
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == want
+    r = await client.put(f"{URL}/{t.id}", headers=h, json={field: value})
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == want
+    r = await client.put(f"{URL}/{t.id}", headers=writer, json={field: value})
+    assert r.status_code == 200, r.text
+    # Sent back as stored, it is not a change.
+    r = await client.put(f"{URL}/{t.id}", headers=h, json={field: value, "description": "d"})
+    assert r.status_code == 200, r.text
+
+
+async def test_a_subnet_template_cannot_start_setting_ddns_without_write_on_every_subnet(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Applying DDNS settings turns an inheriting subnet's DDNS inheritance
+    off, which a grant short of every subnet may not do."""
+    w = await _world(db_session)
+    t = await _template(db_session, "subnet", w)
+    h = await _author(db_session)
+    writer = await _author(db_session, {"action": "write", "resource_type": "subnet"})
+    await db_session.commit()
+
+    r = await client.post(URL, headers=h, json=_new(ddns_enabled=True))
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == scoped_grant_refusal("ddns_enabled", "subnet")
+    r = await client.put(f"{URL}/{t.id}", headers=h, json={"ddns_ttl": 60})
+    assert r.status_code == 403, r.text
+    r = await client.put(f"{URL}/{t.id}", headers=writer, json={"ddns_ttl": 60})
+    assert r.status_code == 200, r.text
+    # A template that sets DDNS already: the values are ones such an editor
+    # can set on a subnet that no longer inherits.
+    r = await client.put(f"{URL}/{t.id}", headers=h, json={"ddns_ttl": 120})
+    assert r.status_code == 200, r.text
+
+
+async def test_a_carve_layout_needs_write_on_subnets(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    layout = {"children": [{"prefix": 24, "name_template": "n{n}"}]}
+    blocks = {"action": "write", "resource_type": "ip_block"}
+    h = await _author(db_session, blocks)
+    both = await _author(db_session, blocks, {"action": "write", "resource_type": "subnet"})
+    await db_session.commit()
+    detail = "Permission denied: need 'write' on 'subnet'"
+
+    r = await client.post(URL, headers=h, json=_new("block", child_layout=layout))
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == detail
+    r = await client.post(URL, headers=both, json=_new("block", child_layout=layout))
+    assert r.status_code == 201, r.text
+    url = f"{URL}/{r.json()['id']}"
+    r = await client.put(url, headers=h, json={"child_layout": layout, "tags": {"a": "b"}})
+    assert r.status_code == 200, r.text
+    changed = {"children": [{"prefix": 25, "name_template": "n{n}"}]}
+    r = await client.put(url, headers=h, json={"child_layout": changed})
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == detail
+    # Dropping the layout carves nothing.
+    r = await client.put(url, headers=h, json={"clear_child_layout": True})
+    assert r.status_code == 200, r.text
+
+
+async def test_a_refusal_writes_nothing_and_is_audited(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    w = await _world(db_session)
+    t = await _template(db_session, "subnet", w)
     h = await _author(db_session)
     await db_session.commit()
-    r = await client.put(f"{URL}/{t.id}", headers=h, json={"clear_dns_zone_id": True})
-    assert r.status_code == expected, r.text
+    r = await client.put(
+        f"{URL}/{t.id}", headers=h, json={"description": "new", "clear_dns_zone_id": True}
+    )
+    assert r.status_code == 403, r.text
+    await db_session.refresh(t)
+    assert (t.description, t.dns_zone_id) == ("", str(w["z2"].id))
+    rows = (
+        (await db_session.execute(select(AuditLog).where(AuditLog.result == "denied")))
+        .scalars()
+        .all()
+    )
+    assert len(rows) == 1
+
+
+async def test_tenant_users_and_resource_bound_tokens_cannot_save_templates(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    w = await _world(db_session)
+    t = await _template(db_session, "subnet", w)
+    tenant = Tenant(name=f"tn-{uuid.uuid4().hex[:8]}")
+    db_session.add(tenant)
+    await db_session.flush()
+    tenant_headers = bearer(await make_user(db_session, tenant=tenant, permissions=[_AUTHOR]))
+    # The two kinds of resource grant a token can be issued with.
+    owner = await _user(db_session, superadmin=True)
+    tokens = []
+    for rtype, rid in (("subnet", w["subnet"].id), ("dns_zone", w["z2"].id)):
+        raw, _, _ = generate_api_token()
+        db_session.add(
+            APIToken(
+                name=f"tok-{rtype}",
+                token_hash=hashlib.sha256(raw.encode()).hexdigest(),
+                prefix=raw[:10],
+                scope="user",
+                user_id=owner.id,
+                created_by_user_id=owner.id,
+                scopes=[],
+                resource_grants=[{"action": "*", "resource_type": rtype, "resource_id": str(rid)}],
+            )
+        )
+        tokens.append({"Authorization": f"Bearer {raw}"})
+    await db_session.commit()
+
+    url = f"{URL}/{t.id}"
+    requests = (("POST", URL, _new()), ("PUT", url, {"description": "x"}))
+    for h, detail in (
+        (tenant_headers, TENANT_REFUSED_DETAIL),
+        *((token, "'manage_ipam_templates'") for token in tokens),
+    ):
+        for method, target, body in requests:
+            r = await client.request(method, target, headers=h, json=body)
+            assert r.status_code == 403, r.text
+            assert detail in r.json()["detail"]
+            reset_scope(db_session)
 
 
 async def test_a_zone_limited_token_and_a_superadmin(
