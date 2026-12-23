@@ -15,6 +15,9 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
+import redis
+from celery.worker import state as worker_state
+from kombu import Connection
 
 from app.celery_app import (
     DNS_LOOKUP_STALL_S,
@@ -27,6 +30,7 @@ from app.celery_app import (
     REDIS_SOCKET_TIMEOUT_S,
     WORKER_TERMINATION_GRACE_S,
     SpatiumConsumer,
+    _keep_running_messages_unacked,
     build_redis_transport_options,
     celery_app,
 )
@@ -395,30 +399,42 @@ def test_retry_rejected_by_the_broker_is_requeued(monkeypatch):
     assert info.value.requeue is False
 
 
-class _FakeBrokerConnection:
-    """Stands in for kombu's Connection after a Sentinel master was lost.
+# ── A lost broker connection under running tasks (#6150) ────────────────
+#
+# Real kombu channels against a port nothing listens on: only the ping that
+# opens a channel is faked.
 
-    ``close`` raises what kombu 5.7.0's ``restore_unacked`` -> ``_connparams``
-    raises once ``collect()`` has dropped ``transport.client`` (#4159).
-    """
-
-    def __init__(self):
-        self.closed = False
-
-    def collect(self, socket_timeout=None):
-        pass
-
-    def close(self):
-        self.closed = True
-        raise AttributeError("'NoneType' object has no attribute 'hostname'")
+_DEAD_BROKERS = {
+    "redis": ("redis://127.0.0.1:1/0", {}),
+    "sentinel": ("sentinel://127.0.0.1:1/0", {"master_name": "mymaster"}),
+}
 
 
-def test_consumer_reconnect_survives_failed_unacked_restore():
-    """The AttributeError from the channel close must not escape the consumer
-    loop as an unrecoverable error: the worker has to go on reconnecting."""
-    from types import SimpleNamespace
+@pytest.fixture(params=sorted(_DEAD_BROKERS))
+def broker(request, monkeypatch):
+    monkeypatch.setattr(redis.Redis, "ping", lambda self, **kw: True)
+    url, options = _DEAD_BROKERS[request.param]
+    conn = Connection(url, transport_options={**options, "socket_connect_timeout": 0.5})
+    yield conn
+    conn.release()
 
-    from app.celery_app import SpatiumConsumer
+
+class _FakeRequest:
+    def __init__(self, channel, tag):
+        self.message = SimpleNamespace(channel=channel, delivery_tag=tag)
+        channel.qos._delivered[tag] = self.message
+
+
+def test_reconnect_does_not_restore_the_message_of_a_running_task(broker, monkeypatch):
+    """Restoring it starts the same task beside itself: the running task is not
+    cancelled. A message no child has accepted is still restored."""
+    channel = broker.default_channel
+    restored: list[str] = []
+    monkeypatch.setattr(channel.qos, "restore_by_tag", lambda tag, **kw: restored.append(tag))
+    running = _FakeRequest(channel, "running")
+    waiting = _FakeRequest(channel, "waiting")
+    monkeypatch.setattr(worker_state, "active_requests", {running})
+    monkeypatch.setattr(worker_state, "reserved_requests", {running, waiting})
 
     consumer = object.__new__(SpatiumConsumer)
     consumer.app = SimpleNamespace(
@@ -427,21 +443,44 @@ def test_consumer_reconnect_survives_failed_unacked_restore():
             worker_cancel_long_running_tasks_on_connection_loss=False,
         )
     )
-    conn = _FakeBrokerConnection()
-    consumer.connection = conn
+    consumer.connection = broker
+    consumer.on_connection_error_after_connected(redis.ConnectionError("refused"))
 
-    consumer.on_connection_error_after_connected(ConnectionError("refused"))
-
-    assert conn.closed is True
+    assert restored == ["waiting"]
     assert consumer.connection is None
+
+
+def test_kombu_and_celery_still_have_the_names_this_uses(broker):
+    """Every lookup is a ``getattr``, so a rename would be silent: this says so."""
+    from celery.worker.request import Request
+    from kombu.message import Message
+
+    assert isinstance(broker.default_channel.qos._delivered, dict)
+    message = Message(body=([], {}, {}), delivery_tag="t", headers={"id": "i", "task": "x"})
+    task = SimpleNamespace(
+        name="x", backend=None, acks_late=True, ignore_result=True, time_limit=None,
+        soft_time_limit=None, rate_limit=None,
+    )  # fmt: skip
+    assert Request(message, app=celery_app, decoded=True, task=task).message is message
+
+
+def test_reconnect_survives_a_request_without_the_expected_attributes(monkeypatch):
+    class Bare:
+        pass
+
+    bare = Bare()
+    monkeypatch.setattr(worker_state, "active_requests", {bare})
+    _keep_running_messages_unacked()
+
+
+def test_running_tasks_are_not_cancelled_on_connection_loss():
+    assert celery_app.conf.worker_cancel_long_running_tasks_on_connection_loss is False
 
 
 def test_stats_broker_info_is_json_native_on_sentinel_4330():
     """``inspect stats`` replies carry the consumer connection's info(); a Sentinel
     broker's ``sentinel_kwargs`` holds a redis ``Retry`` kombu cannot encode, and
     the password, so the stats report must omit it (#4330)."""
-    from types import SimpleNamespace
-
     from kombu import Connection
     from kombu.utils.imports import symbol_by_name
     from kombu.utils.json import dumps

@@ -1467,6 +1467,7 @@ async def _preview_delete_scope(
 ) -> PreviewResult:
     from app.api.v1.dhcp.phone_profiles import refuse_scope_removal_orphaning_classes
     from app.models.dhcp import DHCPLease, DHCPScope
+    from app.services.dhcp.static_ipam import scope_alias_count  # noqa: PLC0415
 
     scope = await db.get(DHCPScope, args.scope_id)
     if scope is None:
@@ -1492,6 +1493,15 @@ async def _preview_delete_scope(
     ).scalar_one()
     if lease_count:
         cascade += f" + {lease_count} dynamic lease" + ("s" if lease_count != 1 else "")
+    # #6135 — the aliases of the reserved addresses: a soft delete keeps them,
+    # a permanent one takes them with the address.
+    alias_count = await scope_alias_count(db, [scope.id])
+    if alias_count:
+        noun = "DNS alias" if alias_count == 1 else "DNS aliases"
+        if args.permanent:
+            cascade += f" + {alias_count} {noun} of reserved addresses, deleted for good"
+        else:
+            cascade += f" ({alias_count} {noun} of reserved addresses kept until the Trash purge)"
     if args.permanent:
         suffix = (
             f" — {cascade} (unrecoverable; pushes a remove-scope write-through "
@@ -1866,14 +1876,30 @@ async def _preview_delete_group(
     if live:
         return PreviewResult(ok=False, detail=_group_holds_scopes(g.name, live))
     if in_trash:
-        return PreviewResult(
-            ok=True,
-            detail="ready",
-            preview_text=(
-                f"Delete DHCP server group `{g.name}` and, for good, its "
-                f"{in_trash} scope(s) in Trash with their pools and reservations"
-            ),
+        from app.models.dhcp import DHCPScope  # noqa: PLC0415
+        from app.services.dhcp.static_ipam import scope_alias_count  # noqa: PLC0415
+
+        text = (
+            f"Delete DHCP server group `{g.name}` and, for good, its "
+            f"{in_trash} scope(s) in Trash with their pools and reservations"
         )
+        scope_ids = (
+            (
+                await db.execute(
+                    select(DHCPScope.id)
+                    .where(DHCPScope.group_id == args.group_id)
+                    .execution_options(include_deleted=True)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        # #6135 — the addresses those reservations kept go with their aliases.
+        alias_count = await scope_alias_count(db, list(scope_ids))
+        if alias_count:
+            noun = "DNS alias" if alias_count == 1 else "DNS aliases"
+            text += f", and {alias_count} {noun} of their reserved addresses"
+        return PreviewResult(ok=True, detail="ready", preview_text=text)
     return PreviewResult(
         ok=True, detail="ready", preview_text=f"Delete empty DHCP server group `{g.name}`"
     )

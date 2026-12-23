@@ -18,7 +18,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
-from sqlalchemy import String, asc, desc, func, or_, select, text
+from sqlalchemy import String, asc, desc, func, or_, select, text, tuple_
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.api.tenant_binding import TENANT_REFUSED_DETAIL
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
@@ -105,6 +106,7 @@ from app.services.dns.sync_check import (
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
     ipam_authors_zone,
+    is_released_address,
     resolve_reverse_zone,
 )
 from app.services.e911.delete_guard import (
@@ -153,11 +155,13 @@ from app.services.ipam.probe_policy import resolve_probe_policy
 from app.services.ipam.subnet_boundary import boundary_addresses
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
+    address_delete_audit,
     create_placeholder_rows,
     find_untouched_gateway_row,
     gateway_target_problem,
     has_boundary_rows,
     holds_placeholder_rows,
+    lock_if_still_there,
 )
 from app.services.ipam.utilization import (
     block_allocated,
@@ -1651,6 +1655,41 @@ async def _assert_scoped_zones(
             )
 
 
+def _refuse_tenant_probing(db: AsyncSession, detail: str = TENANT_REFUSED_DETAIL) -> None:
+    """Scheduled discovery and device profiling probe the customer's network,
+    so a tenant user may not turn them on, or up: the rule Discover now and
+    Profile follow (#6027)."""
+    if session_scope(db) is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+_TENANT_PROBE_TUNING_DETAIL = (
+    "A tenant user cannot make discovery or profiling run more often or change the scan preset"
+)
+
+
+def _guard_tenant_probe_update(db: AsyncSession, subnet: Subnet, body: "SubnetUpdate") -> None:
+    """Re-sending a stored setting, turning a probe off and running it less
+    often are not turning it on or up. The settings of a probe that is off
+    send nothing, so they are not held."""
+    for flag in ("discovery_enabled", "auto_profile_on_dhcp_lease"):
+        if getattr(body, flag) and not getattr(subnet, flag):
+            _refuse_tenant_probing(db)
+    interval = body.discovery_interval_minutes
+    refresh = body.auto_profile_refresh_days
+    preset = body.auto_profile_preset
+    discovering = subnet.discovery_enabled and body.discovery_enabled is not False
+    profiling = subnet.auto_profile_on_dhcp_lease and body.auto_profile_on_dhcp_lease is not False
+    if (discovering and interval is not None and interval < subnet.discovery_interval_minutes) or (
+        profiling
+        and (
+            (refresh is not None and refresh < subnet.auto_profile_refresh_days)
+            or (preset is not None and preset != subnet.auto_profile_preset)
+        )
+    ):
+        _refuse_tenant_probing(db, _TENANT_PROBE_TUNING_DETAIL)
+
+
 async def _assert_scoped_subnet_changes(
     db: AsyncSession, user: Any, subnet: Subnet, changes: Mapping[str, Any]
 ) -> None:
@@ -2785,6 +2824,8 @@ async def _withdraw_aliases(
     ip: IPAddress,
     *,
     only: Collection[uuid.UUID] | None = None,
+    batch_id: uuid.UUID | None = None,
+    detach: bool = False,
 ) -> int:
     """Take the address's aliases out of DNS without losing them (#2604).
 
@@ -2796,6 +2837,10 @@ async def _withdraw_aliases(
     Must run BEFORE ``_sync_dns_record(action="delete")``, which would
     otherwise delete them for good. ``only`` limits it to those record IDs.
     ``user`` is None for a background sync. Returns how many were withdrawn.
+
+    A deleted DHCP reservation (#6135) passes its own ``batch_id``, which no
+    restore of the address brings back, and ``detach``, which unlinks the
+    trashed records from the row (``orphan_aliases.freed_alias_batch_id``).
     """
     query = select(DNSRecord).where(
         DNSRecord.ip_address_id == ip.id,
@@ -2808,7 +2853,7 @@ async def _withdraw_aliases(
     if not rows:
         return 0
     now = datetime.now(UTC)
-    batch_id = orphan_alias_batch_id(ip.id)
+    batch_id = batch_id or orphan_alias_batch_id(ip.id)
     for rec in rows:
         zone = rec.zone
         if zone is not None and ipam_authors_zone(zone):
@@ -2825,6 +2870,8 @@ async def _withdraw_aliases(
         rec.deleted_at = now
         rec.deleted_by_user_id = user.id if user else None
         rec.deletion_batch_id = batch_id
+        if detach:
+            rec.ip_address_id = None
         # Held to commit: this runs between DNS writes, and an audit row flushed
         # here would take the audit-chain lock ahead of them (#3503).
         defer_audit(
@@ -2842,7 +2889,37 @@ async def _withdraw_aliases(
             ),
         )
     await db.flush()
+    if detach:
+        # The same host reserved, deleted and reserved again shares one batch.
+        # Keep the latest copy of each name, or one Restore brings back two.
+        await db.execute(
+            sa_delete(DNSRecord)
+            .where(
+                DNSRecord.deletion_batch_id == batch_id,
+                DNSRecord.deleted_at.is_not(None),
+                DNSRecord.id.not_in([rec.id for rec in rows]),
+                tuple_(DNSRecord.zone_id, func.lower(DNSRecord.name)).in_(
+                    {(rec.zone_id, rec.name.lower()) for rec in rows}
+                ),
+            )
+            .execution_options(include_deleted=True, synchronize_session=False)
+        )
     return len(rows)
+
+
+async def _has_host_records(db: AsyncSession, ip: IPAddress) -> bool:
+    """Does the address have a generated A / AAAA / PTR of its own published?"""
+    res = await db.execute(
+        select(DNSRecord.id)
+        .where(
+            DNSRecord.ip_address_id == ip.id,
+            DNSRecord.auto_generated.is_(True),
+            DNSRecord.ip_alias.is_(False),
+            DNSRecord.record_type.in_(("A", "AAAA", "PTR")),
+        )
+        .limit(1)
+    )
+    return res.first() is not None
 
 
 async def _aliases_to_restore(
@@ -7489,6 +7566,8 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             detail="API token is bound to a specific subnet and cannot create new subnets",
         )
     _require_type_write(current_user, "subnet")
+    if body.discovery_enabled or body.auto_profile_on_dhcp_lease:
+        _refuse_tenant_probing(db)
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     if await db.get(IPSpace, body.space_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
@@ -8819,6 +8898,7 @@ async def update_subnet(
     # (block, customer, site, VLAN, DHCP / DNS servers) nor at a DNS zone it
     # does not already publish into: the grant names this subnet only.
     _require_type_write(current_user, "subnet", resource_id=subnet_id)
+    _guard_tenant_probe_update(db, subnet, body)
     await _assert_scoped_subnet_changes(db, current_user, subnet, _sent_fields(body))
     await _assert_dns_groups_exist(db, body.dns_group_ids, already=subnet.dns_group_ids)
 
@@ -9019,14 +9099,15 @@ async def update_subnet(
     # path after Resize #2413 and the import #2979). The old default "Gateway"
     # row is retired with its PTR; a renamed / DNS-bearing / owned one is the
     # operator's and is kept, as is a reserved row already at the new address.
+    # #6149 — every address this edit removes gets its own delete row, added
+    # with the subnet's below, after the last zone write (#3503).
+    removed_address_audits: list[AuditLog] = []
     if manages_gateway_row:
-        if old_gateway_row is not None:
-            # The row before the zones the sync locks (``lock_order``, #3723):
-            # a permanent zone delete takes them in that order (#3691).
-            await db.execute(
-                select(IPAddress.id).where(IPAddress.id == old_gateway_row.id).with_for_update()
-            )
+        # The row before the zones the sync locks (``lock_order``, #3723):
+        # deleting it last took them the other way round from a zone delete.
+        if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
             await _sync_dns_record(db, old_gateway_row, subnet, action="delete")
+            removed_address_audits.append(address_delete_audit(current_user, old_gateway_row))
             await db.delete(old_gateway_row)
             await db.flush()
         if subnet.gateway:
@@ -9056,11 +9137,15 @@ async def update_subnet(
         is_v6 = isinstance(net, ipaddress.IPv6Network)
         if net.prefixlen < (127 if is_v6 else 31):
             auto_statuses = {"network", "broadcast"}
+            # Locked, so of two concurrent removals only one sees each row.
             existing_result = await db.execute(
-                select(IPAddress).where(
+                select(IPAddress)
+                .where(
                     IPAddress.subnet_id == subnet.id,
                     IPAddress.status.in_(auto_statuses),
                 )
+                .order_by(IPAddress.id)
+                .with_for_update()
             )
             existing_auto = existing_result.scalars().all()
 
@@ -9098,10 +9183,12 @@ async def update_subnet(
             else:
                 # Remove: permanently delete network/broadcast records
                 for addr in existing_auto:
+                    removed_address_audits.append(address_delete_audit(current_user, addr))
                     await db.delete(addr)
                 await db.flush()
                 await _update_utilization(db, subnet.id)
 
+    db.add_all(removed_address_audits)
     db.add(
         _audit(
             current_user,
@@ -10175,6 +10262,14 @@ class _DnsSyncStaleResp(BaseModel):
     ip_id: uuid.UUID | None = None
 
 
+class _DnsSyncHeldBackResp(BaseModel):
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    # The address's host records exist and keep answering; False: they are not there.
+    published: bool
+
+
 class DnsSyncPreviewResponse(BaseModel):
     subnet_id: uuid.UUID
     forward_zone_id: uuid.UUID | None
@@ -10194,6 +10289,9 @@ class DnsSyncPreviewResponse(BaseModel):
     missing: list[_DnsSyncMissingResp]
     mismatched: list[_DnsSyncMismatchResp]
     stale: list[_DnsSyncStaleResp]
+    # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+    # the sync writes and deletes nothing for them.
+    held_back: list[_DnsSyncHeldBackResp] = []
 
 
 class DnsSyncRecordKey(BaseModel):
@@ -10240,6 +10338,8 @@ class DnsSyncSummaryResponse(BaseModel):
     stale: int
     total: int
     has_drift: bool
+    # #6134 — not part of ``total``: see ``DnsSyncPreviewResponse.held_back``.
+    held_back: int = 0
     # As on the preview: why no drift does not mean the PTRs are all there.
     reverse_zone_skipped_reason: str | None = None
     reverse_view_gap: str | None = None
@@ -10270,6 +10370,7 @@ async def dns_sync_summary(
         stale=stale,
         total=total,
         has_drift=total > 0,
+        held_back=len(report.held_back),
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
     )
@@ -10301,6 +10402,7 @@ async def dns_sync_preview(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -10801,6 +10903,7 @@ async def dns_sync_preview_block(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -10883,6 +10986,7 @@ async def dns_sync_preview_space(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -11265,10 +11369,11 @@ async def _enrich_addresses(db: AsyncSession, rows: list[IPAddress]) -> None:
     """
     counts = await _alias_counts_for(db, rows)
     # #2100 — with NAT mappings switched off the count is neither shown nor
-    # worth a query; report 0 rather than leak a hidden surface's data.
-    nat_counts = (
-        await _nat_mapping_counts_for(db, rows) if await is_module_enabled(db, "ipam.nat") else {}
-    )
+    # worth a query; report 0 rather than leak a hidden surface's data. A tenant
+    # user is refused the NAT pages (one catalogue for the install), so the
+    # count follows them (#4263).
+    nat_shown = session_scope(db) is None and await is_module_enabled(db, "ipam.nat")
+    nat_counts = await _nat_mapping_counts_for(db, rows) if nat_shown else {}
     vendors = await bulk_lookup_vendors(
         db, [str(ip.mac_address) if ip.mac_address else None for ip in rows]
     )
@@ -12112,6 +12217,17 @@ async def update_address(
             # the address again brings them back under the new name.
             await _withdraw_aliases(db, current_user, ip)
             await _sync_dns_record(db, ip, subnet, action="delete")
+    elif (
+        subnet
+        and old_status == "available"
+        and is_released_address(ip)
+        and not (hostname_changed or zone_changed or extra_zones_touched)
+        and not await _has_host_records(db, ip)
+    ):
+        # #6134 — a free address a released client's MAC or DUID is still on,
+        # with nothing published. Edit IP sends the old name back on every Save,
+        # so editing a description would publish the deleted host again.
+        pass
     elif (
         subnet
         and not dns_zone_explicit

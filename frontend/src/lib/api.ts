@@ -635,6 +635,17 @@ export interface DnsSyncPreview {
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
+  /** #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+   * the sync writes and deletes nothing for them. */
+  held_back?: DnsSyncHeldBack[];
+}
+
+export interface DnsSyncHeldBack {
+  ip_id: string;
+  ip_address: string;
+  hostname: string;
+  /** Its host records exist and keep answering; false: they are not there. */
+  published: boolean;
 }
 
 export interface DnsSyncCommitResult {
@@ -654,6 +665,8 @@ export interface DnsSyncSummary {
   stale: number;
   total: number;
   has_drift: boolean;
+  /** #6134 — not part of ``total``; see ``DnsSyncPreview.held_back``. */
+  held_back?: number;
   /** Why the counts say nothing about some PTRs, as on the preview. */
   reverse_zone_skipped_reason?: string | null;
   reverse_view_gap?: string | null;
@@ -10646,6 +10659,10 @@ export const dhcpApi = {
   // #62: returns the full axios response (may be 202 queued-for-approval —
   // see ipamApi.deleteSpace). Do NOT add ``.then((r) => r.data)``.
   deleteScope: (id: string) => api.delete(`/dhcp/scopes/${id}`),
+  previewDeleteScope: (id: string) =>
+    api
+      .get<{ alias_count: number }>(`/dhcp/scopes/${id}/delete-preview`)
+      .then((r) => r.data),
 
   listPools: (scopeId: string) =>
     api.get<DHCPPool[]>(`/dhcp/scopes/${scopeId}/pools`).then((r) => r.data),
@@ -10755,6 +10772,14 @@ export const dhcpApi = {
       .then((r) => r.data),
   deleteStatic: (_scopeId: string, staticId: string) =>
     api.delete(`/dhcp/statics/${staticId}`),
+  // #6135 — the DNS aliases that go to the Trash with the reservation.
+  previewDeleteStatic: (staticId: string) =>
+    api
+      .get<{
+        alias_count: number;
+        aliases: { fqdn: string; record_type: string; value: string }[];
+      }>(`/dhcp/statics/${staticId}/delete-preview`)
+      .then((r) => r.data),
 
   listClientClasses: (groupId: string) =>
     api

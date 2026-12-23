@@ -620,6 +620,37 @@ Either way, the Kea agent picks up the new `ConfigBundle` (a group wake fires +
 the ETag shifts) and renders the host reservation within seconds. The **Static
 Assignments** tab lists every reservation across the group's scopes.
 
+**Deleting a reservation** frees its address (#6134). The IPAM row goes back to
+`available` and loses what the reservation put on it (name, MAC, DUID); the
+description, tags, custom fields and owner stay. The A / AAAA and PTR records
+are removed. Where a live lease already holds the address, the row becomes that
+lease's row instead.
+
+The address's **DNS aliases go to the Trash** (#6135). The delete confirmation
+lists them, and so does `GET /api/v1/dhcp/statics/{id}/delete-preview`
+(`alias_count`, plus the names of those you may read). A superadmin can restore
+them from Administration → Trash once the address is reserved or allocated again
+**under the same name** in the same subnet. While the address is free, under
+another name or gone, the restore is refused (409): add the alias anew.
+Deleting a scope is different: a soft delete keeps an address that has aliases,
+and its aliases, until the Trash purge deletes them for good.
+`GET /api/v1/dhcp/scopes/{id}/delete-preview` and the delete dialog give the
+count.
+
+Before this fix the freed address kept the name, so **Sync DNS** reported its
+withdrawn records as missing. An `available` address that still carries a
+client's MAC or DUID is now listed apart, under **Free addresses not published**
+(`held_back` in `dns-sync/preview` and the count in `dns-sync/summary`): the sync
+and auto-sync neither create nor delete its records, and saving it in Edit IP
+under the same name does not publish it. An `available` address with a name you
+typed, and no MAC or DUID, is published as before. To publish a held-back name,
+set the address to `allocated`.
+
+If an earlier sync already republished a deleted host, its records keep
+answering: the list marks it "Records still answer". They are not offered as
+stale, because nothing tells them from a name you want on a free address. Clear
+the hostname on the freed address to withdraw them.
+
 **Caveats / common "nothing happened" traps:**
 
 - **A MAC is mandatory — a blank MAC is rejected, not silent.** Allocating a
@@ -1653,7 +1684,14 @@ DHCPLease (not persisted long-term — cached in Redis, written to DB for histor
 
 - **Kea (agent)**: the agent tails Kea's lease CSV and posts each lease change
   to `POST /api/v1/dhcp/agents/lease-events` in batches, spooling them on disk
-  while the control plane is unreachable
+  while the control plane is unreachable.
+  `last_seen_at` on the lease, and on its IPAM address, is the client's last
+  grant or renewal (Kea's `starts_at`), not the last report: the agent re-sends
+  its whole lease table after a start and after an outage (#6144). The agent
+  stamps each request with its host's clock (`X-Agent-Time`), so a Kea host
+  whose clock is off, or a renewal replayed after an outage, is dated in the
+  control plane's time. Without the header (an older agent) a renewal is dated
+  at the report
 - **Agentless (Windows DHCP, FortiGate)**: the `auto_pull_dhcp_leases` Celery
   task pulls leases through the driver API on the interval set in
   `dhcp_pull_leases_interval_seconds` (see §15)
@@ -1681,6 +1719,10 @@ removed) or was reassigned to a different MAC — gives operators a
 - One row per server per lease, where a lease is one address, one client and
   one start time. An agent re-reading its lease file, a replayed spool and the
   sweep do not write it twice. Each member of a Kea HA pair records its own.
+- A declined lease (the client found the address already in use) shows as
+  `declined` with the client it was granted to, keeps no DNS name, and its
+  address stays taken in IPAM until Kea's probation period ends
+  (`decline-probation-period`, 24 h). Needs a DHCP agent that reports declines.
 - The expiry sweep deletes an ended `dhcp_lease` row (expired, released or
   declined) 24 hours after its expiry, once history holds it.
 - Surfaced on the DHCP server detail as a new **Lease History**

@@ -1024,14 +1024,19 @@ Group names, like IP space names, are unique per tenant, so two customers can bo
 an `Admins` group and a `Corporate` space. Names outside any tenant stay unique install
 wide.
 
-A tenant user sees the IPAM surface (the console hides navigation they have no use for,
-and hides or disables the DHCP, address set, DNS alias, Sync DNS, hold, discovery, nmap,
-Wake and blocklist-check controls inside IPAM); every route that has not been made
-tenant-aware answers `403`. See
-[PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263) for how tenant and role combine and
-what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes and leases,
-audit history, alerts, dashboards and reports per tenant, a Tenant Admin role, per-tenant
-quotas and webhooks, and rules for server groups shared between tenants.
+A tenant user sees the IPAM surface (the console hides navigation they have no use for, and
+hides or disables the DHCP, address set, DNS alias, Sync DNS, hold, discovery, nmap, Wake
+and blocklist-check controls inside IPAM, along with the DNS and DHCP settings, the
+customer, site, provider, VRF, ASN, VLAN and custom field pickers, the subnet tabs and the
+address panels that read refused routes; the "Inherit from parent" box stays). Populate from
+DNS and the NAT count on an address follow the DNS and NAT pages, so a tenant user has
+neither. A tenant user cannot turn a subnet's scheduled discovery or its profiling of new
+leases on, nor, where one is on, make it run more often or change the scan preset; turning
+either off or slowing it is allowed. Every route that has not been made tenant-aware answers
+`403`. See [PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263) for how tenant and role
+combine and what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes
+and leases, audit history, alerts, dashboards and reports per tenant, a Tenant Admin role,
+per-tenant quotas and webhooks, and rules for server groups shared between tenants.
 
 ## Open items
 
