@@ -1719,7 +1719,42 @@ DHCPLease (not persisted long-term — cached in Redis, written to DB for histor
 - **Agentless (Windows DHCP, FortiGate)**: the `auto_pull_dhcp_leases` Celery
   task pulls leases through the driver API on the interval set in
   `dhcp_pull_leases_interval_seconds` (see §15)
+  A poll that lists a lease again is not a sighting (#6155): `last_seen_at`
+  moves when the lease is new, when the address has a new client, or when the
+  server rewrote the lease's expiry, which it does at a renewal. See
+  [what presence means for polled leases](#what-last_seen_at-means-for-a-polled-lease)
 - Leases are used to update `IPAddress.status`, `IPAddress.last_seen`, and trigger DDNS
+
+### What `last_seen_at` means for a polled lease
+
+Windows gives no start time for a lease, only `LeaseExpiryTime`. So a device
+reads as seen at its **last renewal**, not at the last poll. A client renews
+about half-way through its lease (every 4 days on an 8-day scope), so a
+presence window shorter than half the lease time reads a device that is still
+there as away between renewals. Where that matters, shorten the scope's lease
+time or add another signal: a discovery sweep (ping / ARP) or SNMP ARP polling.
+The stale-IP report does not list lease mirrors, so it is not affected.
+
+- The stamp is the time of the poll that first shows the new expiry. After the
+  server was unreachable, a renewal made meanwhile is dated at the first poll
+  that succeeds again. A lease first met after its expiry (Windows lists it
+  until its cleanup runs) is dated at the expiry.
+- **Shorter lease time.** The first renewal after the scope's lease time was
+  shortened moves the expiry earlier. It counts while the new expiry is still
+  ahead. Changing the lease time alone moves no expiry.
+- **Reservations** have no expiry on Windows, so their renewals cannot be seen.
+  A reserved client is stamped when its lease is first listed (an
+  `InactiveReservation` is not imported, so also each time it comes back), and
+  otherwise needs a sweep or SNMP to read present.
+- **Unlimited leases** never move their expiry: seen when first listed only.
+- **Upgrading** stamps nothing as new. Leases already held keep the stamp of the
+  last poll before the upgrade until they are renewed, so they age out of a
+  short presence window in the meantime.
+- A server added, or re-added, stamps every lease it lists as seen at its first
+  poll: nothing says when each was last renewed.
+
+The same stamp goes to the lease, its IPAM address and the MAC history. A
+FortiGate's leases follow the same rule, on the expiry it reports.
 
 ### DDNS on renewal (#3776)
 

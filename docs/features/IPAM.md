@@ -1531,7 +1531,10 @@ subnet) and `freshness_s`.
   the identity may rotate per network.
 - **Polled DHCP.** Leases from a Windows DHCP server arrive by polling, so their
   state can lag; `freshness_s` is then the lease-pull interval, and null for
-  agent-reported leases.
+  agent-reported leases. It says nothing about `last_seen_at`, which is the last
+  renewal a poll saw, not the last poll (#6155). A reserved or unlimited lease
+  shows no renewals at all. See
+  [DHCP: polled leases](DHCP.md#what-last_seen_at-means-for-a-polled-lease).
 - **Grant or renewal (Kea).** A DHCP agent re-sends every lease after a
   restart or a control-plane outage; an unchanged lease is not a new sighting.
   A device that renews less often than the window needs another signal (ARP,

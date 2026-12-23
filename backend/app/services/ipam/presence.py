@@ -10,9 +10,9 @@ lifetime after the device leaves. ``present`` is true only when the MAC has an
 ``window_seconds``. The signals, freshest wins:
 
 * ``dhcp``  — the lease's own ``last_seen_at`` and a ``dhcp`` stamp on an IPAM
-  row. For a Kea agent's lease that is the client's last grant or renewal; a
-  re-sent, unchanged lease does not move it (#6144). A polled (Windows) lease
-  is stamped on every poll that lists it;
+  row. That is the client's last grant or renewal, not the last report: a
+  lease a Kea agent re-sends unchanged does not move it (#6144), and nor does a
+  poll of a Windows lease whose expiry stayed the same (#6155);
 * ``arp`` / ``ping`` / ``snmp`` — ``IPAddress.last_seen_at`` /
   ``last_seen_method`` for an address carrying the MAC, and ``ip_mac_history``
   sightings (``l2_sniff`` -> ``arp``, ``sweep`` -> ``ping``).
