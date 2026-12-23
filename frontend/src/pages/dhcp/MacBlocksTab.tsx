@@ -10,6 +10,7 @@ import {
   type DHCPMACBlock,
   type DHCPMACBlockReason,
   type DHCPMACBlockWrite,
+  type DHCPServerDenyEntries,
 } from "@/lib/api";
 import {
   Modal,
@@ -24,6 +25,7 @@ import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 import { UngroupedServerNote } from "./UngroupedServerNote";
+import { ServerDenyEntries } from "./ServerDenyEntries";
 
 const REASON_LABELS: Record<DHCPMACBlockReason, string> = {
   rogue: "Rogue device",
@@ -119,6 +121,12 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
     queryKey: ["dhcp-mac-blocks", groupId],
     queryFn: () =>
       groupId ? dhcpApi.listMacBlocks(groupId) : Promise.resolve([]),
+    enabled: !!groupId,
+  });
+
+  const { data: serverEntries = [], error: serverEntriesError } = useQuery({
+    queryKey: ["dhcp-mac-blocks", groupId, "server-entries"],
+    queryFn: () => dhcpApi.listServerDenyEntries(groupId),
     enabled: !!groupId,
   });
 
@@ -313,6 +321,8 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
         )}
       </div>
 
+      <ServerDenyEntries servers={serverEntries} error={serverEntriesError} />
+
       {showCreate && (
         <MacBlockModal groupId={groupId} onClose={() => setShowCreate(false)} />
       )}
@@ -326,7 +336,7 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
       {del && (
         <DeleteConfirmModal
           title="Unblock MAC"
-          description={`Remove the block on ${del.mac_address}? The device will immediately be able to request leases again.`}
+          description={unblockText(del.mac_address, serverEntries)}
           onConfirm={() => delMut.mutate(del.id)}
           onClose={() => {
             delMut.reset();
@@ -342,6 +352,16 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
       )}
     </div>
   );
+}
+
+// A Deny entry somebody added on a Windows server outlives the block (#6180).
+function unblockText(mac: string, servers: DHCPServerDenyEntries[]): string {
+  const held = servers
+    .filter((s) => s.entries.some((e) => e.mac_address === mac.toLowerCase()))
+    .map((s) => s.server_name);
+  return held.length
+    ? `Remove the block on ${mac}? ${held.join(", ")} also has a Deny entry for it that SpatiumDDI did not add: that entry stays, and the device stays blocked there.`
+    : `Remove the block on ${mac}? The device will immediately be able to request leases again.`;
 }
 
 type MacBlockModalProps = {

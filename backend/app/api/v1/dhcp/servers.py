@@ -34,7 +34,7 @@ from app.core.stored_secret_guard import (
 from app.core.update_nulls import changed_keys, snapshot
 from app.drivers._winrm import validate_transport, winrm_settings_diff
 from app.drivers.dhcp import is_agentless, is_cloud, is_read_only
-from app.drivers.dhcp.base import MACBlockDef
+from app.drivers.dhcp.base import MACBlockDef, MACSyncError
 from app.drivers.dhcp.fortigate import test_fortigate_credentials
 from app.drivers.dhcp.registry import _DRIVERS as _DHCP_DRIVERS
 from app.drivers.dhcp.registry import CLOUD_DHCP_DRIVERS, get_driver
@@ -59,6 +59,7 @@ from app.services.appliance.ownership import owning_appliance_for_dhcp_server
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
+from app.services.dhcp.deny_filter import deny_state, other_entries_warning
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.stats import (
@@ -1371,20 +1372,27 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             )
             for r in mb_rows
         ]
-        # The same skip as the periodic task (#4759): the sync makes the deny
-        # list match the blocks, so on a server that never had one it would
-        # remove the entries an operator added by hand.
-        if desired or s.mac_blocks_pushed:
-            if desired:
-                # Set before the call: a partly refused change has still
-                # pushed entries that a later unblock must remove.
-                s.mac_blocks_pushed = True
-            try:
-                driver = get_driver(s.driver)
-                mac_added, mac_removed = await driver.sync_mac_blocks(s, desired=desired)
-                s.mac_blocks_pushed = bool(desired)
-            except Exception as exc:  # noqa: BLE001 — don't fail the lease sync
-                result.errors.append(f"sync_mac_blocks failed: {exc}")
+        # Called with no blocks too, unlike the periodic task (#4759): it
+        # removes only what SpatiumDDI added, and reads the other entries for
+        # the MAC Blocks page.
+        if desired:
+            # Set before the call: a partly refused change has still pushed
+            # entries that a later unblock must remove.
+            s.mac_blocks_pushed = True
+        try:
+            driver = get_driver(s.driver)
+            outcome = await driver.sync_mac_blocks(s, desired=desired)
+        except Exception as exc:  # noqa: BLE001 — don't fail the lease sync
+            result.errors.append(f"sync_mac_blocks failed: {exc}")
+            seen = exc.result if isinstance(exc, MACSyncError) else None
+            s.deny_filter_state = deny_state(s.deny_filter_state, seen, str(exc))
+        else:
+            mac_added, mac_removed = outcome.added, outcome.removed
+            s.mac_blocks_pushed = bool(desired)
+            s.deny_filter_state = deny_state(s.deny_filter_state, outcome, None)
+            warning = other_entries_warning(s.name, outcome)
+            if warning:
+                result.warnings.append(warning)
 
     write_audit(
         db,

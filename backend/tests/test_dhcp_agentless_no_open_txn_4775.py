@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers import _winrm
 from app.drivers.dhcp import windows as dhcp_windows
+from app.drivers.dhcp.base import MACSyncResult
 from app.models.dhcp import DHCPMACBlock, DHCPServer, DHCPServerGroup
 from app.tasks import dhcp_health, dhcp_mac_blocks
 from tests.conftest import _TestSessionLocal
@@ -114,9 +115,9 @@ async def test_mac_sync_runs_with_no_open_transaction(
     seen: list[bool] = []
 
     class _Drv:
-        async def sync_mac_blocks(self, server: Any, *, desired: Any) -> tuple[int, int]:
+        async def sync_mac_blocks(self, server: Any, *, desired: Any) -> MACSyncResult:
             seen.append(_any_open_txn(sessions))
-            return (1, 0)
+            return MACSyncResult(added=1)
 
     monkeypatch.setattr(dhcp_mac_blocks, "get_driver", lambda _n: _Drv())
     result = await dhcp_mac_blocks._run_sync(force=True)

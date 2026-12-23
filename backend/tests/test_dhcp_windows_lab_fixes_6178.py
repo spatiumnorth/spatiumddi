@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dhcp import windows
 from app.drivers.dhcp.base import MACBlockDef, ReservationItem
-from app.models.dhcp import DHCPPool, DHCPScope
+from app.models.dhcp import DHCPMACBlock, DHCPPool, DHCPScope, DHCPServer
 from app.services.dhcp import pull_leases as pl
 from app.services.dhcp import windows_writethrough as wt
 from app.services.dhcp_import import windows_dhcp_pull
@@ -296,36 +296,65 @@ def _block(n: int) -> MACBlockDef:
     return MACBlockDef(mac_address=f"02:00:00:00:00:{n:02x}", reason="rogue", description="")
 
 
+def _counts(result: Any) -> tuple[int, int]:
+    return (result.added, result.removed)
+
+
+_OURS = windows.MAC_BLOCK_MARKER + "rogue"
+
+
 @pytest.mark.asyncio
-async def test_a_block_turns_the_deny_list_on_and_an_unblock_removes_it(
+async def test_a_block_turns_the_deny_list_on_and_an_unblock_removes_only_ours(
     driver, monkeypatch
 ) -> None:
-    server = FakeFilterServer({"0A-00-00-00-00-99": "added by hand"})
+    by_hand = {"0A-00-00-00-00-99": "added by hand", "0A-00-00-00-00-98": ""}
+    server = FakeFilterServer(by_hand)
     monkeypatch.setattr(windows, "_run_ps", server)
 
-    assert await driver.sync_mac_blocks(_SERVER, desired=[_block(1)]) == (1, 1)
-    # The hand-added entry goes before the list is switched on.
+    result = await driver.sync_mac_blocks(_SERVER, desired=[_block(1)])
+    assert _counts(result) == (1, 0)
+    assert result.enabled_now is True and result.deny_enabled is True
+    assert {e["mac"] for e in result.others} == set(by_hand)
     assert server.enabled is True
-    assert set(server.entries) == {"02-00-00-00-00-01"}
+    assert server.entries == {**by_hand, "02-00-00-00-00-01": _OURS}
 
-    assert await driver.sync_mac_blocks(_SERVER, desired=[]) == (0, 1)
-    assert server.entries == {}
+    assert _counts(await driver.sync_mac_blocks(_SERVER, desired=[])) == (0, 1)
+    assert server.entries == by_hand
     assert server.enabled is True  # never switched off
 
 
 @pytest.mark.asyncio
-async def test_a_disabled_list_is_enabled_even_with_nothing_to_change(driver, monkeypatch) -> None:
-    server = FakeFilterServer({"02-00-00-00-00-01": "rogue"})
+async def test_a_block_over_a_hand_added_entry_changes_nothing_on_it(driver, monkeypatch) -> None:
+    server = FakeFilterServer({"02-00-00-00-00-01": "printer we banned"}, enabled=True)
     monkeypatch.setattr(windows, "_run_ps", server)
-    assert await driver.sync_mac_blocks(_SERVER, desired=[_block(1)]) == (0, 0)
+    for desired in ([_block(1)], []):
+        assert _counts(await driver.sync_mac_blocks(_SERVER, desired=desired)) == (0, 0)
+        assert server.entries == {"02-00-00-00-00-01": "printer we banned"}
+
+
+@pytest.mark.asyncio
+async def test_an_unmarked_entry_from_an_earlier_release_is_kept(driver, monkeypatch) -> None:
+    """1.0.x and 1.1.0 wrote the reason or description with no marker, which
+    cannot be told from a hand-added entry."""
+    server = FakeFilterServer({"02-00-00-00-00-01": "rogue"}, enabled=True)
+    monkeypatch.setattr(windows, "_run_ps", server)
+    assert _counts(await driver.sync_mac_blocks(_SERVER, desired=[])) == (0, 0)
+    assert server.entries == {"02-00-00-00-00-01": "rogue"}
+
+
+@pytest.mark.asyncio
+async def test_a_disabled_list_is_enabled_even_with_nothing_to_change(driver, monkeypatch) -> None:
+    server = FakeFilterServer({"02-00-00-00-00-01": _OURS})
+    monkeypatch.setattr(windows, "_run_ps", server)
+    assert _counts(await driver.sync_mac_blocks(_SERVER, desired=[_block(1)])) == (0, 0)
     assert server.enabled is True
-    assert await driver.sync_mac_blocks(_SERVER, desired=[_block(1)]) == (0, 0)
+    assert _counts(await driver.sync_mac_blocks(_SERVER, desired=[_block(1)])) == (0, 0)
     assert len(server.scripts) == 3  # read, enable, read
 
 
 @pytest.mark.asyncio
 async def test_a_refused_removal_is_an_error_not_a_count(driver, monkeypatch) -> None:
-    server = FakeFilterServer({"02-00-00-00-00-01": "rogue"}, enabled=True)
+    server = FakeFilterServer({"02-00-00-00-00-01": _OURS}, enabled=True)
     server.refuse = {"02-00-00-00-00-01"}
     monkeypatch.setattr(windows, "_run_ps", server)
     with pytest.raises(RuntimeError, match="refused"):
@@ -337,7 +366,7 @@ async def test_a_large_block_list_is_sent_in_several_scripts(driver, monkeypatch
     server = FakeFilterServer({})
     monkeypatch.setattr(windows, "_run_ps", server)
     blocks = [_block(n) for n in range(1, 151)]
-    assert await driver.sync_mac_blocks(_SERVER, desired=blocks) == (150, 0)
+    assert _counts(await driver.sync_mac_blocks(_SERVER, desired=blocks)) == (150, 0)
     assert all(
         windows.encoded_command_len(s) <= windows.MAX_ENCODED_COMMAND for s in server.scripts
     )
@@ -345,11 +374,11 @@ async def test_a_large_block_list_is_sent_in_several_scripts(driver, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_manual_sync_leaves_a_server_that_never_had_a_block_alone(
+async def test_manual_sync_records_and_warns_about_entries_added_on_the_server(
     client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``sync-leases`` must apply the periodic task's skip: now that removal
-    works, syncing with no blocks would delete hand-added deny entries."""
+    """With nothing blocked a manual sync removes nothing that is not ours;
+    it records the other entries for the MAC Blocks page."""
     from app.api.v1.dhcp import servers as servers_api
     from app.core.security import create_access_token, hash_password
     from app.models.auth import User
@@ -365,18 +394,80 @@ async def test_manual_sync_leaves_a_server_that_never_had_a_block_alone(
     db_session.add(user)
     await db_session.commit()
     _patch(monkeypatch, [])
-    calls: list[Any] = []
+    server = FakeFilterServer({"0A-00-00-00-00-99": "added by hand"}, enabled=True)
+    real = windows.WindowsDHCPReadOnlyDriver()
 
     class _Drv:
-        async def sync_mac_blocks(self, _server: Any, *, desired: Any) -> tuple[int, int]:
-            calls.append(desired)
-            return (0, 0)
+        async def sync_mac_blocks(self, srv_: Any, *, desired: Any) -> Any:
+            monkeypatch.setattr(windows, "_run_ps", server)
+            monkeypatch.setattr(windows, "_load_credentials", lambda s: {})
+            return await real.sync_mac_blocks(srv_, desired=desired)
 
     monkeypatch.setattr(servers_api, "get_driver", lambda _name: _Drv())
     monkeypatch.setattr(servers_api, "is_agentless", lambda _name: True)
-    r = await client.post(
-        f"/api/v1/dhcp/servers/{srv.id}/sync-leases",
-        headers={"Authorization": f"Bearer {create_access_token(str(user.id))}"},
-    )
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    r = await client.post(f"/api/v1/dhcp/servers/{srv.id}/sync-leases", headers=headers)
     assert r.status_code == 200, r.text
-    assert calls == []
+    assert any("0A-00-00-00-00-99" in w for w in r.json()["warnings"])
+    assert server.entries == {"0A-00-00-00-00-99": "added by hand"}
+
+    listed = await client.get(
+        f"/api/v1/dhcp/server-groups/{srv.server_group_id}/mac-blocks/server-entries",
+        headers=headers,
+    )
+    assert listed.status_code == 200, listed.text
+    (row,) = listed.json()
+    assert row["enabled"] is True and row["error"] is None and row["read_at"]
+    assert row["entries"] == [
+        {"mac_address": "0a:00:00:00:00:99", "description": "added by hand", "also_blocked": False}
+    ]
+
+
+def test_a_server_that_cannot_be_read_keeps_what_was_read_and_says_so() -> None:
+    from app.services.dhcp.deny_filter import deny_state
+
+    before = {"read_at": "2026-12-22T00:00:00+00:00", "entries": [{"mac": "X"}], "enabled": True}
+    after = deny_state(before, None, "timed out")
+    assert after == {**before, "error": "timed out"}
+    assert deny_state(None, None, "timed out") == {"error": "timed out"}
+
+
+@pytest.mark.asyncio
+async def test_the_periodic_sync_records_the_entries_and_the_copilot_lists_them(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.drivers.dhcp.base import MACSyncResult
+    from app.services.ai.tools.dhcp import ListDHCPMACBlocksArgs, list_dhcp_mac_blocks
+    from app.tasks import dhcp_mac_blocks
+    from tests.test_dhcp_agentless_intervals_4759 import _use_test_db
+
+    srv, _scope, _subnet = await _fixture(db_session)
+    group_id, srv_id = srv.server_group_id, srv.id
+    db_session.add(DHCPMACBlock(group_id=group_id, mac_address="02:00:00:00:00:01"))
+    await db_session.commit()
+
+    class _Drv:
+        async def sync_mac_blocks(self, _server: Any, *, desired: Any) -> MACSyncResult:
+            return MACSyncResult(
+                added=1,
+                deny_enabled=True,
+                enabled_now=True,
+                others=({"mac": "0A-00-00-00-00-99", "description": "added by hand"},),
+            )
+
+    monkeypatch.setattr(dhcp_mac_blocks, "get_driver", lambda _name: _Drv())
+    _use_test_db(monkeypatch, dhcp_mac_blocks)
+    await dhcp_mac_blocks._run_sync(force=True)
+
+    db_session.expire_all()
+    row = await db_session.get(DHCPServer, srv_id)
+    assert row is not None and row.deny_filter_state is not None
+    assert row.deny_filter_state["entries"][0]["mac"] == "0A-00-00-00-00-99"
+
+    listed = await list_dhcp_mac_blocks(
+        db_session, None, ListDHCPMACBlocksArgs(group_id=str(group_id))  # type: ignore[arg-type]
+    )
+    assert [(r["source"], r["mac_address"]) for r in listed] == [
+        ("spatiumddi", "02:00:00:00:00:01"),
+        ("added_on_server", "0a:00:00:00:00:99"),
+    ]

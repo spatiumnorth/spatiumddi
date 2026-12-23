@@ -88,6 +88,8 @@ from app.drivers.dhcp.base import (
     ExclusionItem,
     ExclusionResult,
     MACBlockDef,
+    MACSyncError,
+    MACSyncResult,
     RemoveReservationItem,
     ReservationItem,
     ReservationResult,
@@ -452,6 +454,18 @@ def _ps_failover_op(data: dict[str, Any]) -> str:
 
 
 # The deny filter list and whether Windows applies it (#6180).
+# Starts the description of every Deny entry SpatiumDDI adds. Only an entry
+# that still starts with it is ever removed; anything else, including what
+# releases before 1.1.2 wrote, is somebody else's and stays (#6180).
+MAC_BLOCK_MARKER = "[SpatiumDDI] "
+_MAC_BLOCK_DESCRIPTION_MAX = 200
+
+
+def _deny_description(block: MACBlockDef) -> str:
+    text = " ".join((block.description or block.reason or "").split())
+    return (MAC_BLOCK_MARKER + text)[:_MAC_BLOCK_DESCRIPTION_MAX]
+
+
 _PS_READ_DENY_FILTER = """
 $ErrorActionPreference = 'Stop'
 $entries = @(Get-DhcpServerv4Filter -List Deny |
@@ -1139,20 +1153,22 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
 
     async def sync_mac_blocks(
         self, server: Any, *, desired: Sequence[MACBlockDef]
-    ) -> tuple[int, int]:
-        """Reconcile this server's Windows DHCP deny filter list.
+    ) -> MACSyncResult:
+        """Reconcile SpatiumDDI's entries on this server's Deny filter list.
 
         Reads the deny list and whether it is enabled, removes the entries
-        that are not in ``desired``, adds the missing ones and, when there is
-        anything to block, turns the Deny list on — Windows ignores the
-        entries of a disabled list (#6180). Entries are removed before the
-        list is enabled, so one added by hand on the server is not switched on
-        by it. SpatiumDDI never turns the list off. Filters are server-global
-        on Windows, so this covers every scope.
+        SpatiumDDI added (``MAC_BLOCK_MARKER``) that are no longer in
+        ``desired``, adds the missing ones and, when there is anything to
+        block, turns the Deny list on — Windows ignores the entries of a
+        disabled list (#6180). That also enforces entries somebody else
+        added; those are never changed or removed, a desired MAC that has one
+        is not added again, and they come back in ``others``. SpatiumDDI never
+        turns the list off. Filters are server-global on Windows, so this
+        covers every scope.
 
-        Returns ``(added, removed)``, counting only what Windows accepted.
-        Raises when any change was refused (after trying all of them) so the
-        caller surfaces it instead of drifting silently.
+        Counts only what Windows accepted. Raises :class:`MACSyncError` when
+        any change was refused (after trying all of them) so the caller
+        surfaces it instead of drifting silently.
         """
         creds = _load_credentials(server)
 
@@ -1161,7 +1177,7 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
         desc_by_dash: dict[str, str] = {}
         for mb in desired:
             dash = mb.mac_address.lower().replace(":", "-").upper()
-            desc_by_dash[dash] = mb.description or mb.reason or ""
+            desc_by_dash[dash] = _deny_description(mb)
 
         state_raw = await asyncio.to_thread(
             _run_ps,
@@ -1178,10 +1194,15 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
                 existing[mac] = str(row.get("description") or "")
 
         to_add = sorted(set(desc_by_dash) - set(existing))
-        to_remove = sorted(set(existing) - set(desc_by_dash))
-        enable = bool(desc_by_dash) and state.get("enabled") is not True
+        ours = {m for m, d in existing.items() if d.startswith(MAC_BLOCK_MARKER)}
+        to_remove = sorted(ours - set(desc_by_dash))
+        others = tuple(
+            {"mac": m, "description": d} for m, d in sorted(existing.items()) if m not in ours
+        )
+        enabled = state.get("enabled") is True
+        enable = bool(desc_by_dash) and not enabled
         if not to_add and not to_remove and not enable:
-            return (0, 0)
+            return MACSyncResult(deny_enabled=enabled, others=others)
 
         ops: list[dict[str, str]] = [{"op": "remove", "mac": mac} for mac in to_remove]
         ops += [{"op": "add", "mac": mac, "desc": desc_by_dash[mac]} for mac in to_add]
@@ -1204,13 +1225,20 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
             added=added,
             removed=removed,
             enabled_deny_list=enable,
-            # Named so an entry added by hand on the server can be restored.
             removed_entries=[{"mac": m, "description": existing[m]} for m in to_remove],
+            other_entries=len(others),
+        )
+        outcome = MACSyncResult(
+            added=added,
+            removed=removed,
+            deny_enabled=enabled or enable,
+            enabled_now=enable,
+            others=others,
         )
         if errors:
             more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""
-            raise RuntimeError(f"deny filter change refused: {errors[0]}{more}")
-        return (added, removed)
+            raise MACSyncError(f"deny filter change refused: {errors[0]}{more}", outcome)
+        return outcome
 
     # ── reads ──────────────────────────────────────────────────────────
     # (health_check continues below.)

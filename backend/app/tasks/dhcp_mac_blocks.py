@@ -9,8 +9,9 @@ render, not per-object writes.
 
 A server is skipped, with no WinRM round trip, when no block applies to it
 and ``DHCPServer.mac_blocks_pushed`` says nothing was ever pushed. Removing
-the last block still syncs once (the flag is still set), which clears the
-server's filter list and then drops the flag.
+the last block still syncs once (the flag is still set), which removes
+SpatiumDDI's entries and then drops the flag. Entries somebody else added
+stay, and are recorded in ``DHCPServer.deny_filter_state`` (#6180).
 
 The task is idempotent: if the deny-list already matches the desired
 set, the driver issues zero cmdlets and returns ``(0, 0)``. Runs on
@@ -32,10 +33,11 @@ from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_connect_args
 from app.drivers.dhcp import is_agentless
-from app.drivers.dhcp.base import MACBlockDef
+from app.drivers.dhcp.base import MACBlockDef, MACSyncError
 from app.drivers.dhcp.registry import get_driver
 from app.models.dhcp import DHCPMACBlock, DHCPServer
 from app.models.settings import PlatformSettings
+from app.services.dhcp.deny_filter import deny_state, other_entries_warning
 from app.services.feature_modules import is_module_enabled
 from app.tasks._interval_gate import interval_skip
 from app.tasks.module_gate import module_gated
@@ -43,16 +45,18 @@ from app.tasks.module_gate import module_gated
 logger = structlog.get_logger(__name__)
 
 
-async def _set_pushed(
-    session_factory: async_sessionmaker[AsyncSession], server: DHCPServer, pushed: bool
+async def _record(
+    session_factory: async_sessionmaker[AsyncSession], server: DHCPServer, **values: Any
 ) -> None:
     async with session_factory() as db:
         # Deleted while the call ran: nothing to record.
         fresh = await db.get(DHCPServer, server.id)
         if fresh is not None:
-            fresh.mac_blocks_pushed = pushed
+            for name, value in values.items():
+                setattr(fresh, name, value)
             await db.commit()
-    server.mac_blocks_pushed = pushed
+    for name, value in values.items():
+        setattr(server, name, value)
 
 
 async def _run_sync(force: bool = False) -> dict[str, Any]:
@@ -137,12 +141,18 @@ async def _run_sync(force: bool = False) -> dict[str, Any]:
             if desired and not server.mac_blocks_pushed:
                 # Recorded before the call: a partly refused change has still
                 # pushed entries that a later unblock must remove (#6180).
-                await _set_pushed(session_factory, server, True)
+                await _record(session_factory, server, mac_blocks_pushed=True)
 
             try:
-                added, removed = await driver.sync_mac_blocks(server, desired=desired)
+                outcome = await driver.sync_mac_blocks(server, desired=desired)
             except Exception as exc:  # noqa: BLE001 — one server shouldn't poison the run
                 errors.append(f"{server.name}: {exc}")
+                seen = exc.result if isinstance(exc, MACSyncError) else None
+                await _record(
+                    session_factory,
+                    server,
+                    deny_filter_state=deny_state(server.deny_filter_state, seen, str(exc)),
+                )
                 logger.warning(
                     "dhcp_mac_blocks_sync_failed",
                     server=str(server.id),
@@ -151,11 +161,18 @@ async def _run_sync(force: bool = False) -> dict[str, Any]:
                 )
                 continue
 
-            if server.mac_blocks_pushed != bool(desired):
-                await _set_pushed(session_factory, server, bool(desired))
+            await _record(
+                session_factory,
+                server,
+                mac_blocks_pushed=bool(desired),
+                deny_filter_state=deny_state(server.deny_filter_state, outcome, None),
+            )
+            warning = other_entries_warning(server.name, outcome)
+            if outcome.enabled_now and warning:
+                logger.warning("dhcp_mac_blocks_deny_list_enabled", detail=warning)
             servers_synced += 1
-            total_added += added
-            total_removed += removed
+            total_added += outcome.added
+            total_removed += outcome.removed
 
         return {
             "status": "ok",

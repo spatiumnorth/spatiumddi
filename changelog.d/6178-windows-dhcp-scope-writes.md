@@ -9,7 +9,7 @@
   can be changed, and a DNS server Windows cannot reach no longer makes
   the save fail. A call that hits a PowerShell confirmation prompt now
   fails at once instead of hanging. A MAC block now turns on the server's Deny filter
-  list, and unblocking removes the entry. **Note:** deny entries added
-  by hand on a server where SpatiumDDI manages MAC blocks are now
-  really removed, as documented (they are logged first). Test
-  Connection shows the server version.
+  list, and unblocking removes the entry. SpatiumDDI removes only the Deny
+  entries it added: entries added by hand, or written by an earlier release,
+  are kept and listed under **MAC Blocks**. **Note:** turning the Deny list
+  on also enforces those entries. Test Connection shows the server version.
