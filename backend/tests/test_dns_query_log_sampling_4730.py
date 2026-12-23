@@ -23,6 +23,7 @@ from app.models.auth import Group, Role, User
 from app.models.dns import DNSServer, DNSServerGroup, DNSServerOptions
 from app.models.logs import DNSQueryLogCounter, DNSQueryLogEntry
 from app.services.dns.agent_config import build_config_bundle, render_bundle_body
+from app.tasks.dns_server_removal import remove_server_with_session
 
 pytestmark = pytest.mark.asyncio
 
@@ -411,3 +412,75 @@ async def test_stream_event_and_counter_keys_are_sane(db_session: AsyncSession) 
     assert ev["sample_rate"] == 7 and ev["sample_weight"] == 7
     keys = (await db_session.execute(select(DNSQueryLogCounter.key))).scalars().all()
     assert "badname.test" in keys
+
+
+async def test_removing_a_server_keeps_the_exact_totals(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#6065: the rows outlive the server, so the counters must too."""
+    server = await _server(db_session)
+    await _ingest(
+        db_session,
+        server,
+        lines=[_q(1, "a.example.test")],
+        sample_rate=20,
+        counters={
+            "total": 6_000,
+            "qtype": {"A": 6_000},
+            "client": {"10.1.2.3": 6_000},
+            "at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+        },
+    )
+    await _ingest(db_session, server, lines=[_q(2, "b.example.test")])
+    await db_session.commit()
+    h = await _token(db_session, None)
+
+    async def read() -> dict[str, Any]:
+        r = await client.post("/api/v1/logs/dns-queries/analytics", json={}, headers=h)
+        assert r.status_code == 200, r.text
+        return dict(r.json())
+
+    before = await read()
+    assert before["total_queries"] == 6_001
+    gone = await client.delete(
+        f"/api/v1/dns/groups/{server.group_id}/servers/{server.id}", headers=h
+    )
+    assert gone.status_code == 202, gone.text
+    done = await remove_server_with_session(db_session, server.id)
+    assert done["status"] == "removed", done
+    after = await read()
+    assert after["total_queries"] == 6_001
+    for panel in ("qtype_distribution", "top_clients", "top_qnames", "top_views"):
+        assert after[panel] == before[panel], panel
+
+    # A caller who may not read orphaned rows gets none of their counters.
+    other = await _server(db_session)
+    await db_session.commit()
+    scoped = await _token(
+        db_session,
+        [{"action": "read", "resource_type": "server", "resource_id": str(other.id)}],
+    )
+    body = (await client.post("/api/v1/logs/dns-queries/analytics", json={}, headers=scoped)).json()
+    assert body["total_queries"] == 0
+
+
+async def test_no_share_of_a_sampled_total_exceeds_the_whole(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The view split is an estimate and can overshoot the exact total."""
+    server = await _server(db_session)
+    await _ingest(
+        db_session,
+        server,
+        lines=[_q(1, "a.example.test"), _q(2, "a.example.test")],
+        sample_rate=100,
+        counters={
+            "total": 150,
+            "at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+        },
+    )
+    await db_session.commit()
+    h = await _token(db_session, None)
+    body = (await client.post("/api/v1/logs/dns-queries/analytics", json={}, headers=h)).json()
+    assert body["total_queries"] == 150
+    assert body["top_views"] == [{"key": "internal", "count": 150}]

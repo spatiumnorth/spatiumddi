@@ -441,6 +441,33 @@ def _merge_exact(
     return sorted(merged.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
 
 
+def _counter_filter(
+    server_ids: Sequence[uuid.UUID],
+    since: datetime | None,
+    until: datetime | None,
+    include_orphans: bool,
+) -> list[Any]:
+    """The counters that belong with the rows :func:`_server_scope` selects.
+
+    A removed server's rows lose their ``server_id`` while its counters keep
+    it (#6065), so an orphaned counter is one that names no server.
+    """
+    scope: Any = DNSQueryLogCounter.server_id.in_(list(server_ids))
+    if include_orphans:
+        scope = or_(scope, DNSQueryLogCounter.server_id.not_in(select(DNSServer.id)))
+    cfilter: list[Any] = [scope]
+    if since is not None:
+        cfilter.append(DNSQueryLogCounter.bucket_at >= since.replace(second=0, microsecond=0))
+    if until is not None:
+        cfilter.append(DNSQueryLogCounter.bucket_at <= until)
+    return cfilter
+
+
+def _within_total(rows: list[tuple[str, int]], total: int) -> list[tuple[str, int]]:
+    """No single figure larger than the total it is shown as a share of."""
+    return [(key, min(n, total)) for key, n in rows]
+
+
 async def _sampled_analytics(
     db: AsyncSession,
     base_filter: list[Any],
@@ -449,6 +476,7 @@ async def _sampled_analytics(
     until: datetime | None,
     limit: int,
     sample_rate: int,
+    include_orphans: bool,
 ) -> DNSQueryAnalytics:
     """Analytics over a window that holds a sampled log (#4730).
 
@@ -456,11 +484,7 @@ async def _sampled_analytics(
     is in ``dns_query_log_counter``. Exact figures are those two added up. A
     sampled-in row is never counted again here, or it would be counted twice.
     """
-    cfilter: list[Any] = [DNSQueryLogCounter.server_id.in_(list(server_ids))]
-    if since is not None:
-        cfilter.append(DNSQueryLogCounter.bucket_at >= since.replace(second=0, microsecond=0))
-    if until is not None:
-        cfilter.append(DNSQueryLogCounter.bucket_at <= until)
+    cfilter = _counter_filter(server_ids, since, until, include_orphans)
     exact_rows = [*base_filter, DNSQueryLogEntry.sample_rate == 1]
 
     async def _counts(dim: str) -> dict[str, int]:
@@ -501,19 +525,31 @@ async def _sampled_analytics(
         .order_by(func.sum(DNSQueryLogEntry.sample_weight).desc())
         .limit(25)
     )
+    total = int(counter_total + exact_total)
+    views = [(str(r.view), int(r.n)) for r in (await db.execute(view_stmt)).all()]
+    # The estimate can overshoot the exact total; scale it down so the views'
+    # shares never add to more than the whole (#6065).
+    estimated = sum(n for _, n in views)
+    if estimated > total:
+        views = [(view, n * total // estimated) for view, n in views]
     return DNSQueryAnalytics(
-        total_queries=int(counter_total + exact_total),
-        top_qnames=_merge_exact(
-            await _counts("name"), await _row_counts(DNSQueryLogEntry.qname), limit
+        total_queries=total,
+        top_qnames=_within_total(
+            _merge_exact(await _counts("name"), await _row_counts(DNSQueryLogEntry.qname), limit),
+            total,
         ),
-        top_clients=_merge_exact(
-            await _counts("client"), await _row_counts(DNSQueryLogEntry.client_ip), limit
+        top_clients=_within_total(
+            _merge_exact(
+                await _counts("client"), await _row_counts(DNSQueryLogEntry.client_ip), limit
+            ),
+            total,
         ),
-        qtype_distribution=_merge_exact(
-            await _counts("qtype"), await _row_counts(DNSQueryLogEntry.qtype), 25
+        qtype_distribution=_within_total(
+            _merge_exact(await _counts("qtype"), await _row_counts(DNSQueryLogEntry.qtype), 25),
+            total,
         ),
-        top_views=[(str(r.view), int(r.n)) for r in (await db.execute(view_stmt)).all()],
-        rcode_distribution=rcodes,
+        top_views=views,
+        rcode_distribution=_within_total(rcodes, total),
         sampled=True,
         sample_rate=sample_rate,
     )
@@ -557,11 +593,7 @@ async def dns_query_analytics(
     # takes the original path untouched. The counters have one dimension each,
     # so they cannot be narrowed by the #4072 filters: a filtered sampled
     # window sums the matching rows' weights instead (an estimate).
-    cfilter: list[Any] = [DNSQueryLogCounter.server_id.in_(list(server_ids))]
-    if since is not None:
-        cfilter.append(DNSQueryLogCounter.bucket_at >= since.replace(second=0, microsecond=0))
-    if until is not None:
-        cfilter.append(DNSQueryLogCounter.bucket_at <= until)
+    cfilter = _counter_filter(server_ids, since, until, include_orphans)
     window = [
         _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans),
         *_dns_query_filters(since=since, until=until),
@@ -576,7 +608,7 @@ async def dns_query_analytics(
     narrowed = any((q, qtype, client_ip, view, rcode, answer_source))
     if sampled and not narrowed:
         return await _sampled_analytics(
-            db, base_filter, server_ids, since, until, limit, int(max_rate)
+            db, base_filter, server_ids, since, until, limit, int(max_rate), include_orphans
         )
 
     measure: Any = func.sum(DNSQueryLogEntry.sample_weight) if sampled else func.count()

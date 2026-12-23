@@ -518,6 +518,7 @@ backend/alembic/versions/c8a3f1e94d27_user_mfa.py:drop_column:52
 backend/alembic/versions/c8a3f207e51b_per_list_feed_wildcard_flag.py:drop_column:47
 backend/alembic/versions/c8d2f47a90b3_multicast_domain.py:drop_constraint_fk:115
 backend/alembic/versions/c8d2f47a90b3_multicast_domain.py:drop_table:123
+backend/alembic/versions/c8d3f5a7e219_query_log_counters_outlive_server.py:drop_constraint_fk:25
 backend/alembic/versions/c8d5e2a9f736_audit_forward_settings.py:drop_column:102
 backend/alembic/versions/c8d5e2a9f736_audit_forward_settings.py:drop_column:103
 backend/alembic/versions/c8d5e2a9f736_audit_forward_settings.py:drop_column:104
