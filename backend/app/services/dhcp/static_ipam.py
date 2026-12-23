@@ -45,14 +45,14 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, cast
 
 import structlog
 from fastapi import HTTPException
-from sqlalchemy import String, func, or_, select, text
+from sqlalchemy import String, and_, func, or_, select, text
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -87,6 +87,7 @@ __all__ = [
     "candidate_scopes_for_ipam_row",
     "detach_ipam_for_static",
     "exchange_mirror_rows",
+    "lock_reservation_rows",
     "lock_static_rows",
     "plan_scope_overwrite",
     "publish_handover_ddns",
@@ -488,6 +489,9 @@ async def upsert_ipam_for_static(
     new_audits: list[AuditLog] = []
     # Find or create the IPAM row for this IP within the scope's subnet. First,
     # so a binding on a row left behind can be carried onto it (#3964).
+    # #6208 — held before anything is read or written: read unlocked, a row a
+    # delete was removing was then written to, and answered 500.
+    await lock_reservation_rows(db, scope.subnet_id, [st.id], [ip_str])
     stmt = select(IPAddress).where(
         IPAddress.subnet_id == scope.subnet_id, IPAddress.address == ip_str
     )
@@ -650,6 +654,38 @@ async def lock_static_rows(db: AsyncSession, st: DHCPStaticAssignment) -> list[I
         .execution_options(populate_existing=True)
     )
     return list(res.scalars().all())
+
+
+async def lock_reservation_rows(
+    db: AsyncSession,
+    subnet_id: uuid.UUID,
+    static_ids: Iterable[uuid.UUID],
+    addresses: Iterable[str],
+) -> None:
+    """Row-lock what a write of these reservations touches in IPAM: their
+    mirror rows and the rows at ``addresses``, in one id-ordered pass (#6208).
+
+    Called before the reservation row is written, so a writer that has changed
+    one and not flushed it takes the address first, as an address delete does.
+    ``no_autoflush`` keeps that change unflushed until the rows are held, and
+    only ids are selected, so no pending address row is read over. A delete
+    that got there first is waited for.
+    """
+    with db.no_autoflush:
+        await db.execute(
+            select(IPAddress.id)
+            .where(
+                or_(
+                    IPAddress.static_assignment_id.in_([str(i) for i in static_ids]),
+                    and_(
+                        IPAddress.subnet_id == subnet_id,
+                        IPAddress.address.in_(list(addresses)),
+                    ),
+                )
+            )
+            .order_by(IPAddress.id)
+            .with_for_update()
+        )
 
 
 async def _release_moved_row(

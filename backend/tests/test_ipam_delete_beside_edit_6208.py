@@ -33,6 +33,7 @@ from app.models.dhcp import DHCPScope, DHCPServerGroup
 from app.models.ipam import IPAddress
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import DeleteSubnetArgs
+from app.services.dhcp import pull_leases
 from tests.test_dhcp_static_readdress_live_lease import _superadmin_token
 
 pytestmark = pytest.mark.asyncio
@@ -581,3 +582,82 @@ async def _reservation(
     )
     assert address_id
     return static.id, address_id
+
+
+async def test_reservation_created_on_an_address_being_deleted(
+    client: AsyncClient, db_session: AsyncSession, engine: AsyncEngine, race: Race
+) -> None:
+    """The create read the row unlocked and then wrote a row that was gone: a
+    500. It waits for the delete and makes a new one."""
+    net = await make_net(client, db_session, 144)
+    group = DHCPServerGroup(name=uuid.uuid4().hex[:8])
+    db_session.add(group)
+    await db_session.flush()
+    scope = DHCPScope(group_id=group.id, subnet_id=net.subnet_id, name="s", is_active=True)
+    db_session.add(scope)
+    await db_session.commit()
+    victim = await add_address(engine, net, 30)
+    race.hold(router, "_update_utilization")
+
+    async def _reserve(db: AsyncSession, user: User) -> Any:
+        return await statics.create_static(
+            scope.id,
+            statics.StaticCreate(
+                ip_address=net.address(30),
+                mac_address="aa:bb:cc:62:08:44",
+                hostname="res",
+                force=True,
+            ),
+            db,
+            user,
+        )
+
+    deleted, reserved = await race.run(net.user_id, delete(victim), _reserve)
+    succeeded(deleted, reserved)
+    rows = (
+        await db_session.execute(
+            select(IPAddress.id, IPAddress.status).where(IPAddress.address == net.address(30))
+        )
+    ).all()
+    assert len(rows) == 1 and rows[0][0] != victim and rows[0][1] == "static_dhcp", rows
+
+
+@pytest.mark.parametrize("change", ["rename", "move"])
+async def test_windows_pull_of_a_reservation_beside_a_delete_of_its_address(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,
+    race: Race,
+    change: str,
+) -> None:
+    """The pull wrote the reservation and then the address row: a delete that
+    held the address deadlocked with it."""
+    net = await make_net(client, db_session, {"rename": 145, "move": 146}[change])
+    _static_id, address_id = await _reservation(db_session, engine, net)
+    wire = {
+        "ip_address": net.address(30 if change == "rename" else 31),
+        "mac_address": "aa:bb:cc:62:08:40",
+        "hostname": "renamed",
+    }
+
+    async def _pull(db: AsyncSession, user: User) -> Any:
+        scope = (
+            await db.execute(select(DHCPScope).where(DHCPScope.subnet_id == net.subnet_id))
+        ).scalar_one()
+        await pull_leases._merge_statics(
+            db,
+            scope,
+            {"subnet_cidr": net.address(0) + "/24", "statics": [wire]},
+            pull_leases.PullLeasesResult(),
+            snapshot_at=datetime.now(UTC) + timedelta(minutes=1),
+        )
+        await db.commit()
+
+    race.hold(router, "_remove_linked_statics")
+    deleted, pulled = await race.run(net.user_id, delete(address_id), _pull)
+    succeeded(deleted)
+    # The reservation went with its address; the pull writes nothing to it, and
+    # the next pass reads the server again.
+    if isinstance(pulled, BaseException):
+        assert "StaleDataError" in type(pulled).__name__, repr(pulled)
+    assert await _left(engine, [address_id]) == {}

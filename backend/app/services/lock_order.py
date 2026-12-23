@@ -9,7 +9,9 @@ them takes its locks in ONE order:
 
 1. ``dhcp_lease`` rows, ascending ``id``;
 2. ``ip_address`` rows (the lease mirrors and any other address the work
-   touches), ascending ``id``;
+   touches), ascending ``id``. A writer of a reservation takes its address
+   rows here, before it writes the reservation row
+   (``static_ipam.lock_reservation_rows``, #6208), as an address delete does;
 3. ``dns_zone`` rows, ascending ``id``, forward and reverse alike. A DNS
    write bumps its zone's serial, an UPDATE that holds the zone row until
    commit, so "locking a zone" and "writing a record into it" are the same
