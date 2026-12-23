@@ -243,3 +243,14 @@ def test_the_probe_budget_counts_from_the_initial_delay() -> None:
     assert mod.probe_budget_s(API_PROBES["livenessProbe"]) == 130
     assert mod.probe_budget_s(OLD_MIRROR_PROBES["livenessProbe"]) == 55
     assert mod.probe_budget_s({}) == 30  # the kubelet's 0 + 10 * 3
+
+
+def test_a_mirror_without_the_apis_startup_probe_fails(tmp_path: Path) -> None:
+    """#6289 — the mirror is the api's process: the same start, the same budget."""
+    startup = {"httpGet": {"path": "/health/live", "port": "http"},
+               "periodSeconds": 5, "timeoutSeconds": 5, "failureThreshold": 120}
+    api = _probed("api", "api", {**API_PROBES, "startupProbe": startup})
+    mirror = _probed("slot-image-mirror", "slot-image-mirror", API_PROBES)
+    r = _run(api + mirror, tmp_path)
+    assert r.returncode == 1
+    assert "startupProbe is missing; the api carries one" in r.stderr
