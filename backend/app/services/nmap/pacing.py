@@ -1,0 +1,150 @@
+"""Scan a subnet with nmap a part at a time, within the neighbour budget (#6130).
+
+The worker usually reaches a LAN through its node, so the node asks ARP (or
+neighbour discovery) for every address nmap probes, and holds an entry for each:
+1024 by default, shared by the node and its pods. nmap given a whole /20 fills
+that table, and then reports live addresses as down. So a subnet is handed to
+nmap in parts, each one booked in the budget the discovery sweeps share
+(``services.ipam.sweep_budget``, #6123), and the results are put back together.
+
+A scan of one address takes one entry and is not booked.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
+
+from app.services.ipam import sweep_budget
+
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+# Where nothing answers, nmap has no round-trip time to go by and slows to
+# about 2.5 addresses a second: 100 s for an empty /24. Given a whole subnet it
+# learns from whoever does answer, which a part with nobody in it cannot. So a
+# scan in several parts gets a floor, in packets a second.
+_PART_MIN_RATE = 500
+# An operator who set the pace keeps it.
+_PACE_OPTIONS = ("--min-rate", "--max-rate", "--scan-delay", "--max-scan-delay")
+_PACE_OPTIONS += ("--max-parallelism",)
+_SLOW_TIMING = frozenset({"0", "1", "2", "paranoid", "sneaky", "polite"})
+
+# Port states that only a reply from the host can produce.
+_REPLY_PORT_STATES = frozenset({"open", "closed", "unfiltered"})
+
+
+def paced_network(argv: Sequence[str]) -> Network | None:
+    """The subnet an nmap command line (target last) has to scan in parts, or
+    None for a single address, a name, or ``-sL`` (which sends nothing)."""
+    if "-sL" in argv or "/" not in argv[-1]:
+        return None
+    net = ipaddress.ip_network(argv[-1], strict=False)
+    return net if net.num_addresses > 1 else None
+
+
+def part_size() -> int:
+    """Most addresses to hand nmap at once: a /24, or a quarter of the budget
+    where that is larger (the appliance), to start nmap less often."""
+    return max(sweep_budget.STEP, sweep_budget.table_share() // 4)
+
+
+def rate_floor(argv: Sequence[str], net: Network) -> list[str]:
+    """Options to add for a subnet that takes several parts."""
+    if net.num_addresses <= part_size():
+        return []
+    for token, following in zip(argv, [*argv[1:], ""], strict=True):
+        if token.split("=", 1)[0] in _PACE_OPTIONS:
+            return []
+        if token.startswith("-T") and (token[2:] or following) in _SLOW_TIMING:
+            return []
+    return ["--min-rate", str(_PART_MIN_RATE)]
+
+
+def part_targets(net: Network, offset: int, count: int) -> list[str]:
+    """nmap targets for ``count`` addresses of ``net`` from ``offset``."""
+    first = net.network_address + offset
+    return [str(n) for n in ipaddress.summarize_address_range(first, first + (count - 1))]
+
+
+def describe(net: Network, offset: int, count: int) -> str:
+    first = net.network_address + offset
+    return f"{first} - {first + (count - 1)}"
+
+
+def _replied(host: ET.Element) -> bool:
+    """Whether an ``<host>`` element shows the address answered anything."""
+    status = host.find("status")
+    if status is None or status.get("state") != "up":
+        return False
+    if status.get("reason") != "user-set":
+        return True
+    # ``-Pn`` calls every address up: look for a port that replied.
+    states = [e.get("state") for e in host.findall("ports/port/state")]
+    states += [e.get("state") for e in host.findall("ports/extraports")]
+    return any(s in _REPLY_PORT_STATES for s in states)
+
+
+def answered_count(xml_str: str | None) -> int | None:
+    """How many addresses of one part answered, None when nmap's XML cannot
+    say (it was killed or crashed)."""
+    if not xml_str:
+        return None
+    try:
+        root = ET.fromstring(xml_str)
+    except ET.ParseError:
+        return None
+    return sum(1 for host in root.findall("host") if _replied(host))
+
+
+class MergedXml:
+    """The parts' ``-oX`` documents as one: the first one's header, every
+    part's hosts, and the host counts added up."""
+
+    def __init__(self) -> None:
+        self._root: ET.Element | None = None
+
+    def add(self, xml_str: str | None) -> None:
+        if not xml_str:
+            return
+        try:
+            root = ET.fromstring(xml_str)
+        except ET.ParseError:
+            return  # a part nmap did not finish writing
+        if self._root is None:
+            self._root = root
+            return
+        stats = self._root.find("runstats")
+        at = list(self._root).index(stats) if stats is not None else len(self._root)
+        for host in root.findall("host"):
+            self._root.insert(at, host)
+            at += 1
+        total, more = self._root.find("runstats/hosts"), root.find("runstats/hosts")
+        if total is not None and more is not None:
+            for key in ("up", "down", "total"):
+                total.set(key, str(int(total.get(key, "0")) + int(more.get(key, "0"))))
+
+    def text(self) -> str | None:
+        if self._root is None:
+            return None
+        return ET.tostring(self._root, encoding="unicode")
+
+    def hosts_up(self) -> int:
+        if self._root is None:
+            return 0
+        return sum(
+            1
+            for host in self._root.findall("host")
+            if (status := host.find("status")) is not None and status.get("state") == "up"
+        )
+
+
+__all__ = [
+    "MergedXml",
+    "answered_count",
+    "describe",
+    "paced_network",
+    "part_size",
+    "part_targets",
+    "rate_floor",
+]
