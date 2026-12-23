@@ -423,7 +423,7 @@ async def _saw_token(stream: asyncio.StreamReader, token: bytes) -> bool:
 
 async def _replay_clean(
     source, db_url: str, *, producer=None, prelude: str | None = None, postlude: str = ""
-) -> None:
+) -> str:
     r"""Clear the schema and replay a SQL script, in ONE transaction (#1363).
 
     ``source`` yields the script's bytes: a plain dump read from disk, or
@@ -443,6 +443,8 @@ async def _replay_clean(
     never let it get there. When the producer fails, psql is killed with its
     stdin still open — the server then sees the connection drop mid
     transaction and rolls everything back, the clearing included.
+
+    Returns psql's stderr, where the postlude reports what it did.
 
     Success is psql ACKNOWLEDGING the end of the script, not just exiting 0:
     a per-run token is ``\echo``-ed after the last statement, and only its
@@ -578,14 +580,21 @@ async def _replay_clean(
         raise BackupRestoreError(
             f"replay failed (psql exit {psql.returncode}): {err}; nothing was applied"
         )
+    return (await psql_stderr).decode(errors="replace")
 
 
-async def _run_psql(script: bytes | Path, db_url: str) -> None:
-    """Replay a plain-format (Phase 1) dump over a cleared schema (#1363)."""
-    await _replay_clean(_script_chunks(script), db_url, postlude=host_intents.replay_postlude())
+async def _run_psql(script: bytes | Path, db_url: str) -> list[str]:
+    """Replay a plain-format (Phase 1) dump over a cleared schema (#1363).
+
+    Returns the warnings about what was not restored (#6151).
+    """
+    report = await _replay_clean(
+        _script_chunks(script), db_url, postlude=host_intents.replay_postlude()
+    )
+    return host_intents.restore_warnings(report)
 
 
-async def _run_pg_restore(dump_path: Path, db_url: str) -> None:
+async def _run_pg_restore(dump_path: Path, db_url: str) -> list[str]:
     """Replay a ``--format=custom`` archive (Phase 2+) over a cleared schema.
 
     ``pg_restore`` turns the archive into its SQL script (``--file=-``), and
@@ -615,7 +624,7 @@ async def _run_pg_restore(dump_path: Path, db_url: str) -> None:
             yield chunk
 
     try:
-        await _replay_clean(
+        report = await _replay_clean(
             script(), db_url, producer=producer, postlude=host_intents.replay_postlude()
         )
     finally:
@@ -623,6 +632,7 @@ async def _run_pg_restore(dump_path: Path, db_url: str) -> None:
         # a failure before it gets that far (terminating connections, starting
         # psql), which would otherwise leave pg_restore blocked on a full pipe.
         await _stop(producer)
+    return host_intents.restore_warnings(report)
 
 
 # #1693 — the foreign keys of the tables a selective restore reloads are set
@@ -819,7 +829,7 @@ def _selective_postlude(tables: list[str]) -> str:
     )
 
 
-async def _run_selective_restore(dump_path: Path, db_url: str, tables: list[str]) -> None:
+async def _run_selective_restore(dump_path: Path, db_url: str, tables: list[str]) -> list[str]:
     """Empty ``tables`` and reload their rows from a custom-format archive,
     in ONE transaction (#1693).
 
@@ -872,7 +882,7 @@ async def _run_selective_restore(dump_path: Path, db_url: str, tables: list[str]
             yield chunk
 
     try:
-        await _replay_clean(
+        report = await _replay_clean(
             script(),
             db_url,
             producer=producer,
@@ -883,6 +893,7 @@ async def _run_selective_restore(dump_path: Path, db_url: str, tables: list[str]
         # As in _run_pg_restore: reap the producer on a failure before the
         # replay owned it.
         await _stop(producer)
+    return host_intents.restore_warnings(report)
 
 
 async def _write_pre_restore_safety_dump(db) -> str | None:
@@ -1445,15 +1456,15 @@ async def _apply_backup_restore_inner(
             dump_path.write_bytes(db_bytes)
             # Empty the selection + everything CASCADE reaches, and reload
             # that same closure, in one transaction (#1693).
-            await _run_selective_restore(dump_path, db_url, restored_tables)
+            host_warnings = await _run_selective_restore(dump_path, db_url, restored_tables)
         elif dump_format == "custom":
             dump_path = Path(tmpdir) / "database.dump"
             dump_path.write_bytes(db_bytes)
-            await _run_pg_restore(dump_path, db_url)
+            host_warnings = await _run_pg_restore(dump_path, db_url)
         else:
             # Streamed from the bytes already in memory: staging them on
             # disk only to read them back cost a full write of the dump.
-            await _run_psql(db_bytes, db_url)
+            host_warnings = await _run_psql(db_bytes, db_url)
 
     # A restore ends every session, as its notice says (sessions). Right after
     # the replay commits, before the migration, the fold and the rewrap: a
@@ -1668,11 +1679,9 @@ async def _apply_backup_restore_inner(
     if fold_warning:
         post_warnings.append(fold_warning)
     post_warnings.extend(adoption.warnings)
-    # #6151 — the replay dropped them; say so where an appliance is affected.
-    if identity_snapshot is not None and (
-        restored_tables is None or "appliance" in restored_tables
-    ):
-        post_warnings.append(host_intents.DROPPED_WARNING)
+    # #6151 — what the replay found pending in the archive and dropped. The
+    # ``or []`` is for tests that stand a replay in with a stub.
+    post_warnings.extend(host_warnings or [])
 
     # Say plainly that the restore reached past the ticked sections.
     # An operator who picked "DNS" and finds their IPAM rows reverted

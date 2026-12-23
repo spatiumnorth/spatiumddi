@@ -3861,8 +3861,16 @@ put-back, and any other restore, drops the archive's one-time requests in the
 same transaction as the replay: the scheduled OS upgrade, Boot once / set
 default, a reboot, a "clear failed upgrade" and an etcd snapshot restore. A
 rolling upgrade the archive holds as running is marked aborted, so the worker
-does not drive it again. The node stays on the release you rolled back to until
-somebody schedules an upgrade, which works as usual. It is the release that
+does not drive it again. The restore's warnings name what was dropped and on
+which node, and say nothing when nothing was pending. The node stays on the
+release you rolled back to until somebody schedules an upgrade, which works as
+usual. A rolling upgrade stopped this way can leave a node cordoned, as an
+operator's Abort can; uncordon it by hand. If the drop itself fails, the restore
+still completes and its warnings say to check Fleet before you reboot.
+
+Cluster membership is **not** covered: an archive taken while a promote, a
+demote or a node replacement was under way still asks for it, so check Fleet
+after restoring such an archive. It is the release that
 **runs** the restore that does this, so after a put-back served by 1.1.1 or
 earlier, cancel the scheduled upgrade in Fleet and check the next boot slot
 before you reboot.

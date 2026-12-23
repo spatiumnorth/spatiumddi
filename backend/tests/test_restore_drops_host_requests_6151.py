@@ -42,14 +42,19 @@ pytestmark = pytest.mark.skipif(
 
 _TEST_DB = _URL.rsplit("/", 1)[1]
 _IMAGE = "https://cp/api/v1/appliance/upgrade-images/x/raw.xz?t=y#a=0123456789ab"
+_MODEL_COLUMNS = set(Appliance.__table__.columns.keys())
+_HAS_TRIAL = "trial_approval" in _MODEL_COLUMNS
 
 
 async def _seed_pending_requests(db: AsyncSession) -> None:
     """An appliance with every kind of one-time request pending, plus the
     standing configuration a restore must keep, and two upgrade runs."""
     der = uuid.uuid4().bytes
+    # #6071's column, seeded where the model has it.
+    newer = {"trial_approval": {"version": "1.1.1", "boot_id": None}} if _HAS_TRIAL else {}
     db.add(
         Appliance(
+            **newer,
             hostname="node1",
             public_key_der=der,
             public_key_fingerprint=hashlib.sha256(der).hexdigest(),
@@ -63,7 +68,6 @@ async def _seed_pending_requests(db: AsyncSession) -> None:
             desired_slot_image_tls_insecure=True,
             desired_next_boot_slot="slot_b",
             desired_default_slot="slot_b",
-            trial_approval={"version": "1.1.1", "boot_id": None},
             reboot_requested=True,
             reboot_requested_at=datetime.now(UTC),
             reboot_requested_boot_id="boot-1",
@@ -75,6 +79,22 @@ async def _seed_pending_requests(db: AsyncSession) -> None:
     for state in ("running", "halted"):
         db.add(SystemUpgradeRun(kind="cluster_rolling", state=state, target_version="1.1.1"))
     await db.commit()
+
+
+def _assert_answer_names_the_requests(warnings: list[str]) -> None:
+    said = "\n".join(warnings)
+    for label in (
+        "OS upgrade",
+        "Boot once",
+        "set default slot",
+        *(["trial boot approval"] if _HAS_TRIAL else []),
+        "reboot",
+        "clear failed upgrade",
+        "etcd snapshot restore",
+    ):
+        assert f"{label} on node1" in said
+    assert "rolling upgrade to 1.1.1" in said
+    assert "Could not drop" not in said
 
 
 @pytest.fixture
@@ -103,7 +123,7 @@ def _assert_requests_dropped(row: dict, runs: dict[str, str]) -> None:
     pending = {
         column: row[column]
         for column in host_intents.APPLIANCE_REQUEST_COLUMNS
-        if row[column] not in (None, False)
+        if row.get(column) not in (None, False)
     }
     assert pending == {}
     # What the node is, and is configured to do, is the archive's.
@@ -155,9 +175,9 @@ async def test_the_put_back_does_not_bring_the_scheduled_upgrade_back(
     await _put_back()
     _assert_requests_dropped(*await _restored(scratch))
 
-    # Over a database that now has an appliance, the answer says what was left out.
+    # The answer says what was left out, and on which node.
     outcome = await _put_back()
-    assert host_intents.DROPPED_WARNING in outcome.warnings
+    _assert_answer_names_the_requests(outcome.warnings)
 
 
 @pytest.mark.asyncio
@@ -168,7 +188,7 @@ async def test_a_plain_archive_drops_them_too(
     dump = tmp_path / "old.sql"
     await _pg_dump(_TEST_DB, dump, "plain")
 
-    await restore._run_psql(dump, _url_for(scratch))
+    _assert_answer_names_the_requests(await restore._run_psql(dump, _url_for(scratch)))
 
     _assert_requests_dropped(*await _restored(scratch))
 
@@ -190,8 +210,9 @@ async def test_an_archive_without_the_newer_columns_still_restores(
     finally:
         await _drop_db(source)
 
-    await restore._run_pg_restore(dump, _url_for(scratch))
+    said = await restore._run_pg_restore(dump, _url_for(scratch))
 
+    assert [w for w in said if "OS upgrade on node1; reboot on node1" in w]
     conn = await asyncpg.connect(_dsn(_url_for(scratch)))
     try:
         row = dict(await conn.fetchrow("SELECT * FROM appliance"))
@@ -230,7 +251,63 @@ async def test_a_selective_restore_only_touches_the_tables_it_reloads(
         await _drop_db(dest)
 
 
+@pytest.mark.asyncio
+async def test_nothing_pending_adds_no_warning(
+    db_session: AsyncSession, scratch: str, tmp_path: Path
+) -> None:
+    """An appliance restore with nothing pending has nothing to say: a warning
+    keeps the restore dialog open and reads as an action to take."""
+    der = uuid.uuid4().bytes
+    db_session.add(
+        Appliance(
+            hostname="node1",
+            public_key_der=der,
+            public_key_fingerprint=hashlib.sha256(der).hexdigest(),
+            state="approved",
+        )
+    )
+    db_session.add(SystemUpgradeRun(kind="cluster_rolling", state="succeeded", target_version="1"))
+    await db_session.commit()
+    dump = tmp_path / "quiet.dump"
+    await _pg_dump(_TEST_DB, dump, "custom")
+
+    assert await restore._run_pg_restore(dump, _url_for(scratch)) == []
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_that_fails_keeps_the_restore_and_says_so(
+    scratch: str, tmp_path: Path
+) -> None:
+    """The requests are an add-on to the restore: a schema the cleanup cannot
+    write (here a column with no default to go back to, and a run table without
+    the columns it sets) must not lose the restore, or be silent."""
+    source = await _create_db(
+        "CREATE TABLE appliance (hostname text, reboot_requested boolean NOT NULL);"
+        "INSERT INTO appliance VALUES ('node1', true);"
+        "CREATE TABLE system_upgrade_run (state text, target_version text);"
+        "INSERT INTO system_upgrade_run VALUES ('running', '1.1.1');"
+    )
+    dump = tmp_path / "odd.dump"
+    try:
+        await _pg_dump(source, dump, "custom")
+    finally:
+        await _drop_db(source)
+
+    said = await restore._run_pg_restore(dump, _url_for(scratch))
+
+    assert len(said) == 1
+    assert said[0].startswith("Could not drop the requests")
+    conn = await asyncpg.connect(_dsn(_url_for(scratch)))
+    try:
+        assert await conn.fetchval("SELECT hostname FROM appliance") == "node1"
+        assert await conn.fetchval("SELECT state FROM system_upgrade_run") == "running"
+    finally:
+        await conn.close()
+
+
 def test_every_listed_column_is_on_the_model() -> None:
     """The replay skips a column the database does not have, so a misspelt or
-    renamed one would be skipped without a word."""
-    assert set(host_intents.APPLIANCE_REQUEST_COLUMNS) <= set(Appliance.__table__.columns.keys())
+    renamed one would be skipped without a word. ``trial_approval`` is #6071's,
+    listed ahead of the model so that either merge order drops it."""
+    assert set(host_intents.APPLIANCE_REQUEST_COLUMNS) - _MODEL_COLUMNS <= {"trial_approval"}
+    assert set(host_intents._REQUEST_LABELS) <= set(host_intents.APPLIANCE_REQUEST_COLUMNS)
