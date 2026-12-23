@@ -3333,6 +3333,12 @@ existing `.env` — firstboot mints and persists one the first time it
 runs on a build that carries the Looking Glass, so an A/B slot upgrade
 picks it up rather than only fresh installs.
 
+To change an agent key (`DNS_AGENT_KEY`, `DHCP_AGENT_KEY`, `LG_AGENT_KEY`), edit it in
+`/etc/spatiumddi/.env` on the control-plane node the appliance was installed on first, then reboot
+that node. The boot writes the new key into the cluster, and the api and worker restart once by
+themselves to read it (#6218). An agent that registers with the key from its own settings needs the
+new key too.
+
 Recipe, schema table, and Azure / AWS / Proxmox / PXE examples:
 [`appliance/cloud-init/README.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/appliance/cloud-init/README.md)
 plus `spatium-preseed-control-plane.yaml.example` +
