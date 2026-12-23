@@ -168,9 +168,10 @@ class LookupWhoisDomainArgs(BaseModel):
         "registrant org, expiry / creation / updated dates, the "
         "DNSSEC status, and the published nameservers. Uses RDAP, or "
         "port-43 WHOIS where the TLD has no RDAP service (.edu, .io, .us, "
-        ".me, .de); ``source`` says which and ``fetched_at`` when. The .edu "
-        "registry forbids automated lookups: look up a .edu name only when "
-        "the user asks about that name, never in a batch or on a schedule. "
+        ".me, .de); ``source`` says which and ``fetched_at`` when. .edu is "
+        "not looked up here: its registry forbids automated lookups, so only "
+        "a person's Refresh WHOIS on the Domains page asks it (``list_domains`` "
+        "shows what was last read). "
         ".co is not available (the registry forbids storing its data). "
         "Fields named in ``unpublished_fields`` are never published by that "
         "registry. Same path the Domains page uses for refresh."
@@ -198,6 +199,18 @@ async def lookup_whois_domain(
                     "detail": (
                         f"Registration data is not available for .{tld}: the registry's "
                         "terms do not allow SpatiumDDI to store it, so no lookup is made."
+                    ),
+                }
+            # A model or an MCP client calling a tool is not a person
+            # pressing Refresh, which is all this registry allows.
+            if whois.is_manual_only(args.name.strip()):
+                return {
+                    "name": args.name,
+                    "manual_refresh_only": True,
+                    "detail": (
+                        f"The .{tld} registry does not allow automated lookups, so none "
+                        "was made. Press Refresh WHOIS on the domain under Domains "
+                        "(add it there first); list_domains shows what was last read."
                     ),
                 }
             try:

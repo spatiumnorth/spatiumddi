@@ -686,11 +686,11 @@ async def test_copilot_tools_return_the_same_fields(
     assert abs(gap) < timedelta(milliseconds=1)
 
     out = await lookup_whois_domain(
-        db_session, None, LookupWhoisDomainArgs(name="mit.edu")  # type: ignore[arg-type]
+        db_session, None, LookupWhoisDomainArgs(name="about.us")  # type: ignore[arg-type]
     )
     assert out["source"] == "whois"
-    assert out["registrant_org"] == "Massachusetts Institute of Technology"
-    assert out["unpublished_fields"] == ["registrar", "dnssec_signed"]
+    assert out["registrant_org"] == "Registry Services, LLC"
+    assert out["unpublished_fields"] == []
     assert out["fetched_at"]
 
     server.mode = "silent"
@@ -866,6 +866,23 @@ async def test_copilot_says_co_is_not_available(
 
 
 # ── .edu: only when a person asks ────────────────────────────────────
+
+
+@pytest.mark.parametrize("name", ["mit.edu", " MIT.EDU. "])
+async def test_copilot_does_not_ask_the_edu_registry(
+    db_session: AsyncSession, server: FakeWhois, name: str
+) -> None:
+    """A tool call, from a model or an MCP client, is not a person's Refresh."""
+    from app.services.ai.tools.whois import LookupWhoisDomainArgs, lookup_whois_domain
+
+    out = await lookup_whois_domain(
+        db_session, None, LookupWhoisDomainArgs(name=name)  # type: ignore[arg-type]
+    )
+
+    assert server.queries == []  # not even IANA
+    assert out["manual_refresh_only"] is True
+    assert "Refresh WHOIS" in out["detail"]
+    assert "error" not in out
 
 
 def _as_task(monkeypatch: pytest.MonkeyPatch, db: AsyncSession) -> Any:
