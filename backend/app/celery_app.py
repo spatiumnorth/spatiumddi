@@ -1217,8 +1217,8 @@ class SpatiumConsumer(Consumer):
     query per 2 s while no master exists. Side effect: celery's
     ``broker_connection_max_retries`` (100) is now spent in roughly 3.5-8
     minutes of continuous broker outage instead of ~45, after which the
-    worker exits and its restart policy brings it back; the k8s liveness
-    probe (5 x 30 s) restarts it sooner than either.
+    worker exits and its restart policy brings it back. The k8s liveness
+    probe (``app.worker_liveness``) does not count a broker outage for 300 s.
     """
 
     class Blueprint(Consumer.Blueprint):
