@@ -168,6 +168,7 @@ from app.services.ipam.utilization import (
     block_subnet_contribution_sql,
     block_utilization_percent,
     counts_toward_utilization,
+    disable_jit_for_transaction,
 )
 from app.services.ipam.vendor_rollup import count_by_vendor, find_devices
 from app.services.ipam.zone_binding import (
@@ -886,6 +887,7 @@ async def _update_blocks_utilization(
         .order_by(IPBlock.id)
         .with_for_update(key_share=True)
     )
+    await disable_jit_for_transaction(db)
     for block_id in order:
         await _recount_block(db, blocks[block_id])
 
