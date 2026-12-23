@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import structlog
@@ -28,6 +29,10 @@ from app.core.crypto import encrypt_dict
 from app.core.permissions import require_resource_permission
 from app.core.ssrf import assert_safe_target
 from app.core.stored_secret_guard import (
+    VERIFY_TLS_DEFAULTS,
+    WINRM_TLS_DEFAULTS,
+    require_secret_for_changed_connection,
+    require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
 )
@@ -723,6 +728,38 @@ def _queue_first_health_check(server_id: uuid.UUID) -> None:
         logger.warning("dhcp_first_health_check_not_queued", server_id=str(server_id))
 
 
+def _require_secret_for_weaker_server_tls(server: DHCPServer, body: Any) -> None:
+    """422 when an edit keeps the stored WinRM password or FortiGate token but
+    checks the connection less strictly."""
+    from app.core.crypto import decrypt_dict  # noqa: PLC0415
+
+    windows = body.windows_credentials
+    # Read the blob only for an edit that sends credential settings, so a blob
+    # that cannot be decrypted never blocks a rename.
+    if not server.credentials_encrypted or not (
+        isinstance(windows, WindowsCredentialsInput) or body.cloud_credentials
+    ):
+        return
+    try:
+        stored = decrypt_dict(server.credentials_encrypted)
+    except ValueError:
+        return  # nothing readable is kept; the merge below reports it
+    if isinstance(windows, WindowsCredentialsInput):
+        require_secret_for_weaker_tls(
+            stored,
+            windows.model_dump(exclude_none=True),
+            secret="password",
+            defaults=WINRM_TLS_DEFAULTS,
+        )
+    if body.cloud_credentials:
+        require_secret_for_weaker_tls(
+            stored,
+            body.cloud_credentials,
+            secret="api_token",
+            defaults=VERIFY_TLS_DEFAULTS,
+        )
+
+
 @router.get("/{server_id}", response_model=ServerResponse)
 async def get_server(server_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerResponse:
     s = await db.get(DHCPServer, server_id)
@@ -783,6 +820,8 @@ async def update_server(
         destination=("host", "port"),
         secrets={"credentials": None if driver_switched else s.credentials_encrypted},
     )
+    if not driver_switched:
+        _require_secret_for_weaker_server_tls(s, body)
     before = snapshot(s, changes)
     for k, v in changes.items():
         setattr(s, k, v)
@@ -1106,6 +1145,12 @@ async def test_windows_credentials_endpoint(
                     detail="Server has no stored credentials to merge against",
                 )
             existing = decrypt_dict(s.credentials_encrypted)
+            require_secret_for_changed_connection(
+                SimpleNamespace(**{**WINRM_TLS_DEFAULTS, **existing, "host": s.host}),
+                {**creds, "host": body.host},
+                destination=("host",),
+                secrets={"password": existing.get("password")},
+            )
             existing.update(creds)
             creds = existing
         creds.setdefault("transport", "ntlm")
@@ -1122,6 +1167,12 @@ async def test_windows_credentials_endpoint(
         if not s.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
         creds = decrypt_dict(s.credentials_encrypted)
+        require_secret_for_changed_connection(
+            s,
+            {"host": body.host},
+            destination=("host",),
+            secrets={"password": creds.get("password")},
+        )
         host = body.host or s.host
     else:
         raise HTTPException(
@@ -1160,6 +1211,14 @@ async def test_fortigate_credentials_endpoint(
                     detail="Server has no stored credentials to merge against",
                 )
             existing = decrypt_dict(s.credentials_encrypted)
+            require_secret_for_changed_connection(
+                SimpleNamespace(
+                    **{**VERIFY_TLS_DEFAULTS, **existing, "host": s.host, "port": s.port}
+                ),
+                {**creds, "host": body.host, "port": body.port},
+                destination=("host", "port"),
+                secrets={"api_token": existing.get("api_token")},
+            )
             existing.update(creds)
             creds = existing
             host = host or s.host
@@ -1173,6 +1232,12 @@ async def test_fortigate_credentials_endpoint(
         if not s.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
         creds = decrypt_dict(s.credentials_encrypted)
+        require_secret_for_changed_connection(
+            s,
+            {"host": body.host, "port": body.port},
+            destination=("host", "port"),
+            secrets={"api_token": creds.get("api_token")},
+        )
         host = body.host or s.host
         port = body.port or s.port
     else:

@@ -454,7 +454,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="vSphere target not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "password": body.password},
+            {
+                "host": body.host,
+                "port": body.port,
+                "password": body.password,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"password": stored.password_encrypted},
         )

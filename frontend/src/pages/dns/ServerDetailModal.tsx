@@ -514,7 +514,7 @@ function ZonesTab({ serverId }: { serverId: string }) {
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-zone-state", serverId],
     queryFn: () => dnsApi.getServerZoneState(serverId),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
 
   if (isLoading) return <LoadingBlock />;
@@ -666,7 +666,7 @@ function SyncTab({ serverId }: { serverId: string }) {
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-pending-ops", serverId],
     queryFn: () => dnsApi.getServerPendingOps(serverId),
-    refetchInterval: 15_000,
+    refetchInterval: pollUnlessRefused(15_000),
   });
 
   if (isLoading) return <LoadingBlock />;

@@ -419,6 +419,7 @@ function HostModal({
     { connectionType, endpoint },
     host && { connectionType: host.connection_type, endpoint: host.endpoint },
     () => setClientKeyPem(""),
+    host && { stored: {}, caBundle: caBundlePem },
   );
   const mustEnter =
     connectionType === "tcp" && reask.asks(host?.client_key_present);
