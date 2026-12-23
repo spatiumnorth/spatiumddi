@@ -1378,10 +1378,16 @@ async def commit_import(
             held_back += 1
         warnings.extend(result.warnings)
     if held_back:
+        # The guided cutover takes Windows servers only.
+        cutover = (
+            ", or move it with the guided Windows cutover, which does both"
+            if preview.source == "windows_dhcp"
+            else ""
+        )
         warnings.append(
             f"{held_back} scope(s) were imported disabled, so SpatiumDDI does not serve "
             "them yet. Enable each one once the source server has stopped answering for "
-            "it, or move it with the guided Windows cutover, which does both."
+            f"it{cutover}."
         )
     classes_created = await _commit_client_classes(
         db,

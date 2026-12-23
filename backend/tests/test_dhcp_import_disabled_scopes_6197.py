@@ -50,13 +50,36 @@ async def test_windows_scopes_are_imported_disabled(
     # The preview says so, and the result does too.
     assert "disabled" in done["preview"]["activation_note"]
     assert done["commit"]["scopes"][0]["is_active"] is False
-    assert any("imported disabled" in w for w in done["commit"]["warnings"])
+    held = [w for w in done["commit"]["warnings"] if "imported disabled" in w]
+    assert len(held) == 1 and "guided Windows cutover" in held[0]
     assert (await _scope(db_session)).is_active is False
     # Nothing reaches the Kea server.
     server = await db_session.get(DHCPServer, server_id)
     assert server is not None
     bundle = await build_config_bundle(db_session, server)
     assert not [s for s in bundle.scopes if s.is_active]
+
+
+@pytest.mark.asyncio
+async def test_a_kea_file_is_not_sent_to_the_windows_cutover(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The guided cutover takes Windows servers only."""
+    done = await _import_from_windows(db_session, client, monkeypatch)
+    resp = await client.post(
+        "/api/v1/dhcp/import/kea/commit",
+        json={
+            **done["commit_body"],
+            "plan": {**done["preview"], "source": "kea"},
+            "conflict_actions": {"10.250.5.0/24": {"action": "overwrite"}},
+            "enable_scopes": False,
+        },
+        headers=done["headers"],
+    )
+    assert resp.status_code == 200, resp.text
+    held = [w for w in resp.json()["warnings"] if "imported disabled" in w]
+    assert len(held) == 1
+    assert held[0].endswith("has stopped answering for it.")
 
 
 @pytest.mark.asyncio
