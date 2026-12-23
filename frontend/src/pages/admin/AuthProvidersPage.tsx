@@ -126,9 +126,11 @@ const SECRETS_EXAMPLES: Record<AuthProviderType, string> = {
 }`,
 };
 
+// No ``port``: the structured form spreads these under the stored config, and
+// without one sign-in takes 389 or 636 by ``use_ssl`` (#6301). The box shows
+// that; the config gets a port only when somebody types one.
 const LDAP_DEFAULTS = {
   host: "",
-  port: 636,
   backup_hosts: "",
   use_ssl: true,
   start_tls: false,
@@ -375,8 +377,11 @@ function LdapConfigFields({
       return { ...LDAP_DEFAULTS };
     }
   }, [form.config_json]);
+  // An emptied port box stays empty while it has the focus, so that a new
+  // number can be typed; the config then has no port, which is the default.
+  const [portCleared, setPortCleared] = useState(false);
 
-  function setCfg(patch: Partial<typeof LDAP_DEFAULTS>) {
+  function setCfg(patch: Partial<typeof LDAP_DEFAULTS> & { port?: number }) {
     const next = { ...cfg, ...patch };
     setForm((prev) => ({
       ...prev,
@@ -409,8 +414,13 @@ function LdapConfigFields({
           <input
             id="auth-providers-port"
             type="number"
-            value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            value={portCleared ? "" : String(secretPortOf("ldap", cfg))}
+            onChange={(e) => {
+              const typed = e.target.value;
+              setPortCleared(!typed);
+              setCfg({ port: typed ? Number(typed) : undefined });
+            }}
+            onBlur={() => setPortCleared(false)}
             className={input}
           />
         </div>
