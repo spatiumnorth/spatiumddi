@@ -40,7 +40,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -101,6 +101,17 @@ async def claim_batch(
     )
     claimed = (await db.execute(stmt)).scalar_one_or_none()
     return claimed is not None
+
+
+async def batch_ingested(db: AsyncSession, *, server_id: uuid.UUID, batch_id: str | None) -> bool:
+    """Is ``batch_id``'s receipt already committed? A read only: for a writer
+    that commits something ahead of :func:`claim_batch` (#6290)."""
+    if batch_id is None:
+        return False
+    stmt = select(AgentIngestReceipt.batch_id).where(
+        AgentIngestReceipt.server_id == server_id, AgentIngestReceipt.batch_id == batch_id
+    )
+    return (await db.execute(stmt)).first() is not None
 
 
 class IngestAck(BaseModel):

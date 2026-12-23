@@ -61,6 +61,7 @@ from app.services.ipam.new_device import (
     is_locally_administered,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.lock_order import lock_address_rows
 
 logger = structlog.get_logger(__name__)
 
@@ -567,8 +568,24 @@ async def reconcile_subnet(db: AsyncSession, subnet: Subnet, sweep: SweepResult)
     broadcast_int = int(net.broadcast_address) if skip_endpoints else None
     dynamic_ranges = await _dynamic_pool_ranges(db, subnet.id)
 
+    # #6290: the rows this pass stamps, locked ascending id before the first
+    # write (``app.services.lock_order``). Each MAC observation below flushes
+    # the row before it, so they were otherwise taken in the sweep's order.
+    seen_ids = await db.execute(
+        select(IPAddress.id).where(
+            IPAddress.subnet_id == subnet.id, IPAddress.address.in_(list(sweep.alive))
+        )
+    )
+    await lock_address_rows(db, seen_ids.scalars().all())
+
     existing_rows = list(
-        (await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet.id)))
+        (
+            await db.execute(
+                select(IPAddress)
+                .where(IPAddress.subnet_id == subnet.id)
+                .execution_options(populate_existing=True)
+            )
+        )
         .scalars()
         .all()
     )
