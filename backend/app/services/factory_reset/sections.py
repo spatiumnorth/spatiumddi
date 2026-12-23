@@ -75,6 +75,7 @@ class FactorySection:
 AUTH_RBAC_TABLES: tuple[str, ...] = (
     "user_session",
     "api_token",
+    "agent_psk_overlap",
     "auth_group_mapping",
     "auth_provider",
     "group_role",
@@ -189,11 +190,13 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_tsig_key",
             "dns_trust_anchor",
             "dns_query_log_entry",
+            "dns_query_log_counter",
             "dns_client_window",
             "dns_rpz_hit",
             "dns_zone_transfer_event",
             "dns_threat_mute",
             "dns_metric_sample",
+            "dns_zone_metric_sample",
             "subnet_domain",
             "domain",
         ),
@@ -352,6 +355,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_secondary_zone_state",
             "dns_server_zone_state",
             "dns_zone",
+            "dns_zone_metric_sample",
             "dns_zone_update_acl",
             "dnssec_key",
             "erl_binding",
@@ -466,6 +470,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         tables=(
             "audit_log",
             "dns_query_log_entry",
+            "dns_query_log_counter",
             # Query-derived behavioural data about clients, plus the
             # operator triage decisions on it (client IPs, reasons,
             # operator names) — someone wiping an appliance before

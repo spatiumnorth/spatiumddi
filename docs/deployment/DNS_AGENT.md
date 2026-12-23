@@ -135,7 +135,7 @@ pairing-code workflow.
 
 - **AgentID** — UUID generated once on first boot, persisted in `/var/lib/spatium-dns-agent/agent-id`. Survives restarts; stable across re-registrations.
 - **Fingerprint** — SHA-256 of a locally-generated ed25519 public key, sent with registration; pinned on the `DNSServer` row. A changed fingerprint on re-registration triggers `pending_approval=true` (anti-hijack).
-- **Bootstrap key** rotation: admin rotates `DNS_AGENT_KEY`; existing agents already hold a valid JWT and are unaffected until re-bootstrap.
+- **Bootstrap key** rotation: admin rotates `DNS_AGENT_KEY`; existing agents already hold a valid JWT and are unaffected until re-bootstrap. To keep the previous key registering agents while they are moved, open an overlap first ([AUTH.md](../features/AUTH.md#changing-an-agent-pre-shared-key-issue-4738)).
 
 ### Approval flow
 

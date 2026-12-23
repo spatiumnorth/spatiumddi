@@ -12,7 +12,7 @@ operator who deletes it keeps it deleted. The downgrade leaves it alone, since
 by then it may carry operator edits and its events.
 
 Revision ID: c5a1e9d4f730
-Revises: a6d2e8f1b573
+Revises: c4738a1f5e20
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "c5a1e9d4f730"
-down_revision: str | None = "a6d2e8f1b573"
+down_revision: str | None = "c4738a1f5e20"
 branch_labels: str | None = None
 depends_on: str | None = None
 

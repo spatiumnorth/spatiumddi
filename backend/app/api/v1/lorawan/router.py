@@ -9,6 +9,8 @@ Endpoints under ``/lorawan``:
 * ``/gateways/{id}`` — read / patch / delete
 * ``/gateways/by-address/{ip_address_id}`` — the gateway anchored to an
   IPAM address, mirroring the BACnet/DICOM IP-detail-modal lookup
+* ``/gateways/import/{preview,commit}`` — CSV ingest of an existing
+  gateway inventory (``app.services.lorawan.importer``)
 
 Permissions: every endpoint is gated on ``lorawan_gateway`` at the
 router level (GET→read, POST/PATCH→write, DELETE→delete; superadmin
@@ -28,7 +30,7 @@ Server-side validation beyond the field bounds mirrored from
   must not overlap any other block — both checked
   at write time for an immediate 422/409, in addition to the
   background conformity checks that catch a row that arrived by
-  another path (restore, future importer).
+  another path (a restore, say).
 
 Zero network I/O: this surface never talks LoRaWAN. No root keys
 (AppKey / NwkKey) or session keys are ever accepted here — see the
@@ -48,9 +50,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ownership._audit import write_audit
-from app.core.permissions import require_resource_permission
-from app.models.ipam import IPAddress
+from app.core.permissions import require_permission, require_resource_permission
+from app.models.auth import User
+from app.models.ipam import IPAddress, IPSpace
 from app.models.lorawan import (
     LORAWAN_CHANNEL_PLANS,
     LORAWAN_DEFAULT_PORT,
@@ -63,17 +67,27 @@ from app.models.lorawan import (
     LoRaWANGateway,
     LoRaWANNetID,
 )
-from app.services.api_token_scopes import token_write
+from app.services.api_token_scopes import read_only_post, token_write
 from app.services.ipam.live_address import get_live_address
+from app.services.lorawan.importer import (
+    MAX_IMPORT_ROWS,
+    LoRaWANImportError,
+    PlannedRow,
+    apply_plan,
+    parse_rows,
+    plan_import,
+)
 from app.services.lorawan.registry import (
     GatewayEUIConflict,
     assert_eui_available,
+    eui_search_needle,
     find_overlapping_block,
     get_netid_or_none,
     lock_block_writes,
     netid_prefix_range,
     netid_rfu_bits_set,
     netid_type_from_value,
+    normalize_eui,
     sync_subnet_id,
 )
 from app.services.tags import apply_tag_filter
@@ -85,21 +99,21 @@ router = APIRouter(
 
 LoRaWANGatewaySource = Literal["manual", "import"]
 LoRaWANChannelPlan = Literal[
-    "EU868", "US915", "CN470", "AU915", "AS923", "KR920", "IN865", "RU864", "EU433", "other"
+    "EU868",
+    "US915",
+    "CN470",
+    "AU915",
+    "AS923",
+    "AS923-1",
+    "AS923-2",
+    "AS923-3",
+    "AS923-4",
+    "KR920",
+    "IN865",
+    "RU864",
+    "EU433",
+    "other",
 ]
-
-_GATEWAY_EUI_HEX_CHARS = 16
-
-
-def _normalize_eui(raw: str) -> str:
-    """Strip ``:``/``-`` separators and lower-case to 16 hex characters."""
-    cleaned = raw.replace(":", "").replace("-", "").strip().lower()
-    if len(cleaned) != _GATEWAY_EUI_HEX_CHARS or any(c not in "0123456789abcdef" for c in cleaned):
-        raise ValueError(
-            f"gateway_eui must be {_GATEWAY_EUI_HEX_CHARS} hex characters (EUI-64), got {raw!r}"
-        )
-    return cleaned
-
 
 # ── Schemas ─────────────────────────────────────────────────────────
 
@@ -200,7 +214,7 @@ class LoRaWANGatewayCreate(BaseModel):
     @field_validator("gateway_eui")
     @classmethod
     def _v_eui(cls, v: str) -> str:
-        return _normalize_eui(v)
+        return normalize_eui(v)
 
     @field_validator("channel_plan")
     @classmethod
@@ -239,7 +253,7 @@ class LoRaWANGatewayUpdate(BaseModel):
     def _v_eui(cls, v: str | None) -> str | None:
         if v is None:
             return None
-        return _normalize_eui(v)
+        return normalize_eui(v)
 
     @field_validator("channel_plan")
     @classmethod
@@ -287,6 +301,70 @@ class LoRaWANGatewayListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class LoRaWANImportColumnMap(BaseModel):
+    """Which CSV header feeds which gateway field.
+
+    Mirrors ``app.services.lorawan.importer.IMPORTABLE_FIELDS``. Header
+    matching ignores case and separators.
+    """
+
+    gateway_eui: str = Field(..., min_length=1, max_length=255)
+    address: str | None = Field(default=None, max_length=255)
+    name: str | None = Field(default=None, max_length=255)
+    vendor: str | None = Field(default=None, max_length=255)
+    model_name: str | None = Field(default=None, max_length=255)
+    location: str | None = Field(default=None, max_length=255)
+    channel_plan: str | None = Field(default=None, max_length=255)
+    port: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None, max_length=255)
+
+
+class LoRaWANImportRequest(BaseModel):
+    """The same body for preview and commit."""
+
+    csv_text: str = Field(..., min_length=1)
+    column_map: LoRaWANImportColumnMap
+    delimiter: Literal[",", ";", "\t", "|"] = ","
+    overwrite_existing: bool = Field(
+        default=False,
+        description=(
+            "When false, a registered gateway EUI is skipped. When true, its "
+            "mapped and filled fields are overwritten."
+        ),
+    )
+    space_id: uuid.UUID | None = Field(
+        default=None, description="Restrict address matching to one IP space."
+    )
+
+
+class LoRaWANImportRow(BaseModel):
+    line: int
+    gateway_eui: str
+    action: Literal["create", "update", "skip", "error"]
+    reason: str = ""
+    address: str = ""
+    ip_address_id: uuid.UUID | None = None
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+
+class LoRaWANImportPreviewResponse(BaseModel):
+    rows: list[LoRaWANImportRow]
+    create_count: int
+    update_count: int
+    skip_count: int
+    error_count: int
+    max_rows: int = MAX_IMPORT_ROWS
+
+
+class LoRaWANImportCommitResponse(BaseModel):
+    rows: list[LoRaWANImportRow]
+    created: int
+    updated: int
+    skipped: int
+    errors: int
+    gateway_ids: list[uuid.UUID]
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
@@ -695,6 +773,9 @@ def _apply_gateway_filters(
             LoRaWANGateway.model_name.ilike(needle),
             LoRaWANGateway.gateway_eui.ilike(needle),
         ]
+        # The EUI is stored bare, but is printed with separators.
+        if eui := eui_search_needle(q):
+            clauses.append(LoRaWANGateway.gateway_eui.contains(eui))
         stmt = stmt.where(or_(*clauses))
     return stmt
 
@@ -913,3 +994,82 @@ async def get_gateway_by_address(
             status_code=404, detail="No LoRaWAN gateway recorded for this IP address"
         )
     return _gateway_to_read(gateway, ip)
+
+
+# ── CSV import ──────────────────────────────────────────────────────
+
+
+async def _build_plan(db: AsyncSession, user: User, body: LoRaWANImportRequest) -> list[PlannedRow]:
+    if body.space_id is not None and (await db.get(IPSpace, body.space_id)) is None:
+        raise HTTPException(status_code=422, detail="space_id not found")
+    try:
+        parsed = parse_rows(
+            body.csv_text,
+            column_map=body.column_map.model_dump(exclude_none=True),
+            delimiter=body.delimiter,
+        )
+    except LoRaWANImportError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await plan_import(
+        db,
+        parsed,
+        may_see=lambda row: owner_may_know_address(user, row),
+        overwrite_existing=body.overwrite_existing,
+        space_id=body.space_id,
+    )
+
+
+def _rows_out(plan: list[PlannedRow]) -> list[LoRaWANImportRow]:
+    return [LoRaWANImportRow.model_validate(row, from_attributes=True) for row in plan]
+
+
+@router.post(
+    "/gateways/import/preview",
+    response_model=LoRaWANImportPreviewResponse,
+    # ``@read_only_post`` relaxes the router gate to ``read``; an import
+    # preview still needs what the commit needs (#3302).
+    dependencies=[Depends(require_permission("write", "lorawan_gateway"))],
+)
+@read_only_post
+async def import_preview(
+    body: LoRaWANImportRequest, db: DB, user: CurrentUser
+) -> LoRaWANImportPreviewResponse:
+    """Parse and plan the CSV without writing anything."""
+    plan = await _build_plan(db, user, body)
+    return LoRaWANImportPreviewResponse(
+        rows=_rows_out(plan),
+        create_count=sum(1 for r in plan if r.action == "create"),
+        update_count=sum(1 for r in plan if r.action == "update"),
+        skip_count=sum(1 for r in plan if r.action == "skip"),
+        error_count=sum(1 for r in plan if r.action == "error"),
+    )
+
+
+@token_write("Imports LoRaWAN gateways from CSV")
+@router.post(
+    "/gateways/import/commit",
+    response_model=LoRaWANImportCommitResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def import_commit(
+    body: LoRaWANImportRequest, db: DB, user: CurrentUser
+) -> LoRaWANImportCommitResponse:
+    """Apply the import. Valid rows land in one transaction; bad rows are reported."""
+    plan = await _build_plan(db, user, body)
+    try:
+        outcome = await apply_plan(db, plan, user=user)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="The registry changed while importing; preview the file again",
+        ) from exc
+    return LoRaWANImportCommitResponse(
+        rows=_rows_out(plan),
+        created=outcome.created,
+        updated=outcome.updated,
+        skipped=outcome.skipped,
+        errors=outcome.errors,
+        gateway_ids=outcome.gateway_ids,
+    )

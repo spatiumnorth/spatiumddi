@@ -39,6 +39,7 @@ from .bootstrap import reauthenticate
 from .cache import save_token
 from .config import AgentConfig
 from .config_apply import ApplyStatus
+from .key_id import AGENT_KEY_ID_HEADER, key_id
 
 log = structlog.get_logger(__name__)
 
@@ -110,7 +111,11 @@ class HeartbeatClient:
                 resp = c.post(
                     "/api/v1/looking-glass/agents/heartbeat",
                     json=body,
-                    headers={"Authorization": f"Bearer {self.token_ref[0]}"},
+                    headers={
+                        "Authorization": f"Bearer {self.token_ref[0]}",
+                        # #4738
+                        AGENT_KEY_ID_HEADER: key_id(self.cfg.lg_agent_key),
+                    },
                 )
             if resp.status_code == 200:
                 data = resp.json()
