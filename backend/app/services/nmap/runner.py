@@ -44,13 +44,13 @@ from datetime import UTC, datetime
 from typing import Any, Final
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.db import task_connect_args
 from app.models.nmap import NmapScan
-from app.services.ipam import sweep_budget
+from app.services.ipam import sweep_budget, sweep_queue
 from app.services.ipam.probe_policy import check_probe_target
 from app.services.nmap import pacing
 
@@ -114,7 +114,17 @@ _SCAN_TIMEOUT_SECONDS = 8 * 60
 _SCAN_WALL_SECONDS = 30 * 60
 # How long the live output stream may stay open: past the longest scan.
 STREAM_CAP_SECONDS = _SCAN_WALL_SECONDS + 60
+# One subnet scan in several parts runs at a time. It waits for the neighbour
+# budget for minutes while holding its worker slot, and several would take every
+# slot from the other tasks; side by side they would only share the same budget.
+# The others stay queued and ask again this often.
+_QUEUE_NAME = "nmap-subnet-scan"
+QUEUE_RETRY_SECONDS = 10
+_QUEUED_NOTICE = "# Waiting for another subnet scan to finish\n"
 _CANCEL_CHECK_SECONDS = 1.0
+# Past this a subnet is unlikely to fit: an empty part of 256 addresses takes
+# about 5 s of nmap, so 16,384 addresses already take 5 of the 8 minutes.
+_LARGE_SUBNET_ADDRESSES = 1 << 14
 _RENEW_SECONDS = 5.0
 _WAITING_NOTICE_SECONDS = 15.0
 
@@ -718,24 +728,32 @@ async def _flush_stdout(
     """Persist accumulated stdout lines to the row.
 
     Appends to ``raw_stdout`` only; an operator's cancel is read by
-    :func:`_scan_status`.
+    :func:`_scan_status`. The row may be gone: a second cancel deletes it.
     """
     if not buffer:
         return
-    row = await db.get(NmapScan, scan_id)
-    if row is None:
-        return
-    blob = "".join(buffer)
-    row.raw_stdout = (row.raw_stdout or "") + blob
+    await db.execute(
+        update(NmapScan)
+        .where(NmapScan.id == scan_id)
+        .values(raw_stdout=func.coalesce(NmapScan.raw_stdout, "") + "".join(buffer))
+        .execution_options(synchronize_session=False)
+    )
     await db.commit()
     buffer.clear()
 
 
 async def _scan_status(db: AsyncSession, scan_id: uuid.UUID) -> str | None:
-    """The row's status as the database has it now, not the session's copy."""
+    """The row's status as the database has it now, not the session's copy.
+    None once the row has been deleted."""
     status = await db.scalar(select(NmapScan.status).where(NmapScan.id == scan_id))
     await db.commit()
     return status
+
+
+async def _lock_scan(db: AsyncSession, scan_id: uuid.UUID) -> NmapScan | None:
+    """The row as the database has it, locked until the next commit, so that a
+    cancel cannot land between reading its status and writing over it."""
+    return await db.get(NmapScan, scan_id, populate_existing=True, with_for_update=True)
 
 
 class _SpawnError(Exception):
@@ -770,7 +788,11 @@ class _ScanRun:
             text = self.detail
         else:
             text = f"nmap exited with code {self.returncode}"
-        return f"{text}; {self.coverage}" if self.coverage else text
+        if not self.coverage:
+            return text
+        if self.stopped in ("timeout", "wall"):
+            return f"{text}; {self.coverage}; scan it in smaller blocks"
+        return f"{text}; {self.coverage}"
 
     async def _flush(self, *, now: bool = False) -> None:
         due = now or time.monotonic() - self._last_flush >= _STDOUT_FLUSH_INTERVAL_SECONDS
@@ -781,7 +803,8 @@ class _ScanRun:
     async def _cancelled(self) -> bool:
         if time.monotonic() - self._last_check >= _CANCEL_CHECK_SECONDS:
             self._last_check = time.monotonic()
-            if await _scan_status(self.db, self.scan_id) == "cancelled":
+            # No row: a second cancel deletes a cancelled scan.
+            if await _scan_status(self.db, self.scan_id) in ("cancelled", None):
                 self.stopped = "cancelled"
         return self.stopped == "cancelled"
 
@@ -868,6 +891,12 @@ class _ScanRun:
         overridden = (await check_probe_target(self.db, argv[-1])).blocked
         in_one = False
         xml: str | None = None
+        open_only = "--open" in argv
+        if total > _LARGE_SUBNET_ADDRESSES:
+            self.buffer.append(
+                f"# {total} addresses may not be scanned within the time limit; "
+                "if the scan fails, scan the subnet in smaller blocks\n"
+            )
         try:
             while offset < total:
                 booking = await self._book(
@@ -908,7 +937,7 @@ class _ScanRun:
                     merged.add(xml)
                     # nmap closes the document only when it has finished, so a
                     # part killed just after that still counts as covered.
-                    answered = pacing.answered_count(xml)
+                    answered = pacing.answered_count(xml, open_only)
                     if answered is not None or (not self.stopped and self.returncode == 0):
                         offset += booking.count
                     if self.stopped or self.returncode != 0:
@@ -933,7 +962,7 @@ class _ScanRun:
             )
         else:
             self.buffer.append(f"# Scanned all {total} addresses; {merged.hosts_up()} hosts up\n")
-        return merged.text()
+        return merged.text(shlex.join(argv), self.coverage or None)
 
     async def _book(
         self,
@@ -979,7 +1008,7 @@ class _Renewal:
             self._budget.renew(self._booking, pacing.answered_hold())
 
 
-async def run_scan(scan_id: uuid.UUID) -> None:
+async def run_scan(scan_id: uuid.UUID) -> str | None:
     """Drive one scan to completion.
 
     Loads the scan row, marks it ``running``, spawns nmap, line-buffers
@@ -988,12 +1017,17 @@ async def run_scan(scan_id: uuid.UUID) -> None:
     (:mod:`app.services.nmap.pacing`). On any exception the row lands in
     ``failed`` with ``error_message`` populated.
 
+    Returns ``"deferred"``, leaving the row queued, when a subnet scan has to
+    wait for another one; the caller asks again later.
+
     Safe to invoke from a Celery task body via ``asyncio.run``. Owns
     its own engine + session — does not share with the calling
     request handler's session.
     """
     engine, factory = _new_engine_factory()
     xml_path: str | None = None
+    queue: sweep_queue.SweepQueue | None = None
+    place: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
     try:
         async with factory() as db:
             scan = await db.get(NmapScan, scan_id)
@@ -1006,7 +1040,7 @@ async def run_scan(scan_id: uuid.UUID) -> None:
 
             # Operator cancelled before we picked it up — bow out.
             if scan.status == "cancelled":
-                return
+                return None
 
             # XML lands on disk in parallel to stdout so the operator
             # sees human-readable output streaming while we still get a
@@ -1038,8 +1072,25 @@ async def run_scan(scan_id: uuid.UUID) -> None:
                 scan.finished_at = datetime.now(UTC)
                 await db.commit()
                 logger.warning("nmap_argv_invalid", scan_id=str(scan_id), error=str(exc))
-                return
+                return None
 
+            if net is not None and net.num_addresses > pacing.part_size():
+                queue = sweep_queue.SweepQueue(_QUEUE_NAME, places=1)
+                if not queue.take(str(scan_id), sweep_queue.RUNNING_TTL_S):
+                    if not scan.raw_stdout:
+                        await _flush_stdout(db, scan_id, [_QUEUED_NOTICE])
+                    queue.close()
+                    queue = None
+                    return "deferred"
+                place = queue.renewing(str(scan_id))
+                place.__enter__()
+
+            # Resolving a name takes time: a cancel since the row was read wins.
+            locked = await _lock_scan(db, scan_id)
+            if locked is None or locked.status == "cancelled":
+                await db.commit()
+                return None
+            scan = locked
             scan.status = "running"
             scan.started_at = datetime.now(UTC)
             scan.command_line = " ".join(shlex.quote(a) for a in argv)
@@ -1068,20 +1119,21 @@ async def run_scan(scan_id: uuid.UUID) -> None:
                 scan.finished_at = datetime.now(UTC)
                 await db.commit()
                 logger.error("nmap_binary_missing", error=str(exc))
-                return
+                return None
             except _SpawnError as exc:
                 scan.status = "failed"
                 scan.error_message = f"failed to spawn nmap: {exc}"
                 scan.finished_at = datetime.now(UTC)
                 await db.commit()
                 logger.exception("nmap_spawn_failed", scan_id=str(scan_id))
-                return
+                return None
 
-            scan_row = await db.get(NmapScan, scan_id)
+            # Locked: the cancel is written by the API, and one that arrives
+            # now waits and then finds a finished scan.
+            scan_row = await _lock_scan(db, scan_id)
             if scan_row is None:
-                return
-            # The cancel is written by the API: read it, not this session's copy.
-            await db.refresh(scan_row)
+                await db.commit()
+                return None
             scan_row.raw_stdout = (scan_row.raw_stdout or "") + "".join(run.buffer)
             scan_row.raw_xml = full_xml
             scan_row.exit_code = run.returncode
@@ -1139,7 +1191,12 @@ async def run_scan(scan_id: uuid.UUID) -> None:
                 exit_code=run.returncode,
                 duration_s=scan_row.duration_seconds,
             )
+            return None
     finally:
+        if queue is not None:
+            place.__exit__(None, None, None)
+            queue.release(str(scan_id))
+            queue.close()
         if xml_path is not None:
             with contextlib.suppress(Exception):
                 os.unlink(xml_path)

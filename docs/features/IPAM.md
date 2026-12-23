@@ -1103,10 +1103,21 @@ A /24 is one part, and nmap runs as it always did.
   `--max-parallelism`, or `-T0` to `-T2`). A part in which nothing answers gives
   nmap no round-trip time to go by, and it would take about 100 s for each empty
   /24.
+- One subnet scan that needs several parts runs at a time. It holds a worker
+  slot while it waits for room, so the others stay queued, and take their turn
+  in no fixed order. Single addresses, and subnets that fit one part, do not
+  queue.
 - nmap may run for 8 minutes in all; waiting for room is not counted, and the
   whole scan ends after 30 minutes. A scan that runs out of time is marked
   failed, lists the hosts from the parts it finished and names the addresses it
   did not cover.
+- A /16 rarely fits: at about 5 s for an empty /24 it needs some 20 minutes of
+  nmap at a budget of 512. Scan a subnet of more than about 16,000 addresses in
+  smaller blocks; the live output says so when such a scan starts.
+- A subnet behind a router takes no entry per address, but the worker cannot
+  tell, so it is paced the same way: a /20 where every address answers takes
+  minutes rather than seconds. Raise the budget (below) if every subnet you scan
+  is routed.
 - Cancelling a scan stops it within seconds. A subnet marked do-not-probe while
   the scan runs is not probed by the parts that follow.
 - A killed worker's share of the budget is free again within a minute.

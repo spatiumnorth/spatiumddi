@@ -97,24 +97,31 @@ def _replied(host: ET.Element) -> bool:
     return any(s in _REPLY_PORT_STATES for s in states)
 
 
-def answered_count(xml_str: str | None) -> int | None:
+def answered_count(xml_str: str | None, open_only: bool = False) -> int | None:
     """How many addresses of one part answered, None when nmap's XML cannot
-    say (it was killed or crashed)."""
+    say (it was killed or crashed). With ``--open`` nmap leaves out every host
+    that has no open port, so only its host count says who answered."""
     if not xml_str:
         return None
     try:
         root = ET.fromstring(xml_str)
     except ET.ParseError:
         return None
-    return sum(1 for host in root.findall("host") if _replied(host))
+    listed = sum(1 for host in root.findall("host") if _replied(host))
+    stats = root.find("runstats/hosts")
+    if open_only and stats is not None:
+        return max(listed, int(stats.get("up", "0")))
+    return listed
 
 
 class MergedXml:
     """The parts' ``-oX`` documents as one: the first one's header, every
-    part's hosts, and the host counts added up."""
+    part's hosts and whole-scan script results, the host counts and run times
+    added up, and the last one's end."""
 
     def __init__(self) -> None:
         self._root: ET.Element | None = None
+        self._elapsed = 0.0
 
     def add(self, xml_str: str | None) -> None:
         if not xml_str:
@@ -123,32 +130,56 @@ class MergedXml:
             root = ET.fromstring(xml_str)
         except ET.ParseError:
             return  # a part nmap did not finish writing
+        finished = root.find("runstats/finished")
+        if finished is not None:
+            self._elapsed += float(finished.get("elapsed") or 0)
         if self._root is None:
             self._root = root
             return
         stats = self._root.find("runstats")
         at = list(self._root).index(stats) if stats is not None else len(self._root)
-        for host in root.findall("host"):
-            self._root.insert(at, host)
-            at += 1
+        for child in root:
+            if child.tag in ("prescript", "host", "postscript"):
+                self._root.insert(at, child)
+                at += 1
         total, more = self._root.find("runstats/hosts"), root.find("runstats/hosts")
         if total is not None and more is not None:
             for key in ("up", "down", "total"):
                 total.set(key, str(int(total.get(key, "0")) + int(more.get(key, "0"))))
+        end = self._root.find("runstats/finished")
+        if end is not None and finished is not None:
+            end.attrib.clear()
+            end.attrib.update(finished.attrib)
 
-    def text(self) -> str | None:
+    def text(self, args: str, error: str | None = None) -> str | None:
+        """The document. ``args`` is the command line of the whole scan and
+        ``error`` says why it does not cover all of it."""
         if self._root is None:
             return None
-        return ET.tostring(self._root, encoding="unicode")
+        self._root.set("args", args)
+        end = self._root.find("runstats/finished")
+        hosts = self._root.find("runstats/hosts")
+        if end is not None:
+            elapsed = f"{self._elapsed:.2f}"
+            end.set("elapsed", elapsed)
+            if hosts is not None:
+                end.set(
+                    "summary",
+                    f"Nmap done at {end.get('timestr', '')}; {hosts.get('total')} IP addresses "
+                    f"({hosts.get('up')} hosts up) scanned in {elapsed} seconds",
+                )
+            if error is not None:
+                end.set("exit", "error")
+                end.set("errormsg", error)
+        body = ET.tostring(self._root, encoding="unicode")
+        return f'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE nmaprun>\n{body}\n'
 
     def hosts_up(self) -> int:
+        """nmap's own count: with ``--open`` not every host up is listed."""
         if self._root is None:
             return 0
-        return sum(
-            1
-            for host in self._root.findall("host")
-            if (status := host.find("status")) is not None and status.get("state") == "up"
-        )
+        stats = self._root.find("runstats/hosts")
+        return int(stats.get("up", "0")) if stats is not None else 0
 
 
 __all__ = [

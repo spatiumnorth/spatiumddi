@@ -333,7 +333,9 @@ async def cancel_scan(scan_id: uuid.UUID, db: DB, current_user: CurrentUser) -> 
     in any terminal state (completed / failed / cancelled / timeout)
     is removed entirely — that's the "delete old scan" path.
     """
-    row = await db.get(NmapScan, scan_id)
+    # Locked, as the runner locks it to write the result: whichever comes
+    # second sees what the first did.
+    row = await db.get(NmapScan, scan_id, with_for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="Scan not found")
     target = str(row.target_ip)
@@ -391,8 +393,9 @@ async def bulk_delete_scans(
     cancelled = 0
     deleted = 0
     now = datetime.now(UTC)
-    for sid in scan_ids:
-        row = await db.get(NmapScan, sid)
+    # In one order, so two bulk calls cannot lock each other out.
+    for sid in sorted(set(scan_ids)):
+        row = await db.get(NmapScan, sid, with_for_update=True)
         if row is None:
             continue
         target = str(row.target_ip)

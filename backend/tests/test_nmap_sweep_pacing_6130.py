@@ -14,10 +14,11 @@ import json
 import sys
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPBlock, IPSpace, Subnet
@@ -69,7 +70,7 @@ with open(xml, "w") as out:
     for a in up:
         out.write('<host><status state="up" reason="echo-reply"/>')
         out.write('<address addr="%s" addrtype="ipv4"/></host>' % a)
-    out.write('<runstats><finished/><hosts up="%d" down="%d" total="%d"/></runstats>'
+    out.write('<runstats><finished timestr="then" elapsed="1.50"/><hosts up="%d" down="%d" total="%d"/></runstats>'
               % (len(up), len(addresses) - len(up), len(addresses)))
     out.write("</nmaprun>")
 print("Nmap done", flush=True)
@@ -122,6 +123,10 @@ async def _scan(db: AsyncSession, scan_id: uuid.UUID) -> NmapScan:
     ).scalar_one()
 
 
+async def _set_status(db: AsyncSession, scan_id: uuid.UUID, status: str) -> None:
+    await db.execute(update(NmapScan).where(NmapScan.id == scan_id).values(status=status))
+
+
 def _up(scan: NmapScan) -> set[str]:
     return {h["address"] for h in (scan.summary_json or {}).get("hosts") or []}
 
@@ -149,6 +154,14 @@ async def test_a_full_20_is_reported_whole(db_session: AsyncSession, nmap: _Nmap
     assert _up(scan) == _all("10.61.16.0/20")
     assert nmap.data["peak"] <= sweep_budget.TABLE_SHARE
     assert '<hosts up="4096" down="0" total="4096" />' in scan.raw_xml
+    # The end of the document speaks for all sixteen parts, not the first.
+    runstats = ET.fromstring(scan.raw_xml).find("runstats")
+    assert runstats is not None
+    finished = runstats.find("finished")
+    assert finished is not None
+    assert finished.get("elapsed") == "24.00"
+    assert "4096 IP addresses (4096 hosts up)" in finished.get("summary", "")
+    assert ET.fromstring(scan.raw_xml).get("args", "").endswith(" 10.61.16.0/20")
     assert "Scanned all 4096 addresses; 4096 hosts up" in scan.raw_stdout
     assert "--min-rate 500 10.61.16.0/20" in scan.command_line
 
@@ -172,11 +185,11 @@ async def test_a_24_is_one_nmap_run_with_its_own_xml(db_session: AsyncSession, n
 async def test_two_scans_at_once_share_the_budget(db_session: AsyncSession, nmap: _Nmap) -> None:
     nmap.set(up="all")
     first = await _queue(db_session, "10.62.0.0/22")
-    second = await _queue(db_session, "10.62.4.0/22")
+    second = await _queue(db_session, "10.62.4.0/24")
 
     await asyncio.gather(runner.run_scan(first), runner.run_scan(second))
 
-    for scan_id, cidr in ((first, "10.62.0.0/22"), (second, "10.62.4.0/22")):
+    for scan_id, cidr in ((first, "10.62.0.0/22"), (second, "10.62.4.0/24")):
         assert _up(await _scan(db_session, scan_id)) == _all(cidr)
     assert nmap.data["peak"] <= sweep_budget.TABLE_SHARE
 
@@ -260,6 +273,9 @@ async def test_a_scan_out_of_time_says_what_it_covered(
     covered = len(_up(scan))
     assert covered and covered % 256 == 0 and covered < 1024
     assert f"({covered} of 1024" in scan.error_message
+    assert "scan it in smaller blocks" in scan.error_message
+    end = ET.fromstring(scan.raw_xml).find("runstats/finished")
+    assert end is not None and end.get("exit") == "error"
 
 
 async def _subnet(db: AsyncSession, cidr: str) -> Subnet:
@@ -371,3 +387,113 @@ def test_a_booking_lasts_as_long_as_it_is_renewed(
     if isinstance(budget, sweep_budget.RedisBudget):
         assert not budget._broken
     budget.close()
+
+
+@pytest.mark.asyncio
+async def test_a_second_subnet_scan_waits_its_turn_without_holding_a_worker(
+    db_session: AsyncSession, nmap: _Nmap
+) -> None:
+    nmap.set(up=[], sleep=1.0)
+    first = await _queue(db_session, "10.68.0.0/22")
+    second = await _queue(db_session, "10.68.4.0/22")
+    task = asyncio.create_task(runner.run_scan(first))
+    await _until(lambda: len(nmap.data["runs"]) == 1)
+
+    # Handed back at once, to be asked again: not slept on in the worker.
+    assert await asyncio.wait_for(runner.run_scan(second), 3) == "deferred"
+    scan = await _scan(db_session, second)
+    assert scan.status == "queued"
+    assert "Waiting for another subnet scan" in scan.raw_stdout
+    await db_session.commit()
+
+    await task
+    nmap.set(up=[])
+    assert await runner.run_scan(second) is None
+    assert (await _scan(db_session, second)).status == "completed"
+
+
+def test_the_task_queues_itself_again_when_deferred(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.tasks import nmap as nmap_task
+
+    async def deferred(_scan_id: uuid.UUID) -> str:
+        return "deferred"
+
+    asked: dict[str, int] = {}
+
+    class _Again(Exception):
+        pass
+
+    def retry(**kwargs: int) -> _Again:
+        asked.update(kwargs)
+        return _Again()
+
+    monkeypatch.setattr(nmap_task, "run_scan", deferred)
+    monkeypatch.setattr(nmap_task.run_scan_task, "retry", retry)
+    with pytest.raises(_Again):
+        nmap_task.run_scan_task(str(uuid.uuid4()))
+    assert asked["countdown"] == runner.QUEUE_RETRY_SECONDS
+    assert asked["max_retries"] > nmap_task.run_scan_task.max_retries
+
+
+@pytest.mark.parametrize("target", ["10.69.0.0/22", "192.0.2.9"])
+@pytest.mark.asyncio
+async def test_a_scan_cancelled_and_then_deleted_stops(
+    db_session: AsyncSession, nmap: _Nmap, target: str
+) -> None:
+    nmap.set(up=[], sleep=20.0)
+    scan_id = await _queue(db_session, target)
+    task = asyncio.create_task(runner.run_scan(scan_id))
+    await _until(lambda: len(nmap.data["runs"]) == 1)
+
+    # The second DELETE of a cancelled scan removes the row.
+    await db_session.execute(delete(NmapScan).where(NmapScan.id == scan_id))
+    await db_session.commit()
+    await asyncio.wait_for(task, 10)
+
+    assert len(nmap.data["runs"]) == 1
+
+
+@pytest.mark.parametrize("target", ["10.70.0.0/24", "192.0.2.9"])
+@pytest.mark.asyncio
+async def test_a_cancel_that_lands_as_the_scan_finishes_wins(
+    db_session: AsyncSession, nmap: _Nmap, target: str
+) -> None:
+    nmap.set(up=[], sleep=1.0)
+    scan_id = await _queue(db_session, target)
+    task = asyncio.create_task(runner.run_scan(scan_id))
+    await _until(lambda: len(nmap.data["runs"]) == 1)
+
+    # Written and not yet committed while nmap ends: the runner cannot see it,
+    # and must not write "completed" over it once it is committed.
+    await _set_status(db_session, scan_id, "cancelled")
+    await asyncio.sleep(2.5)
+    await db_session.commit()
+    await asyncio.wait_for(task, 10)
+
+    assert (await _scan(db_session, scan_id)).status == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_the_target_is_resolved_wins(
+    db_session: AsyncSession, nmap: _Nmap, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scan_id = await _queue(db_session, "192.0.2.9")
+
+    async def cancelled_meanwhile(target: str) -> str:
+        await _set_status(db_session, scan_id, "cancelled")
+        await db_session.commit()
+        return target
+
+    monkeypatch.setattr(runner, "resolve_target", cancelled_meanwhile)
+    await runner.run_scan(scan_id)
+
+    assert (await _scan(db_session, scan_id)).status == "cancelled"
+    assert nmap.data["runs"] == []
+
+
+def test_open_does_not_hide_who_answered() -> None:
+    """``--open`` leaves a host with only closed ports out of the XML, but it
+    answered and its neighbour entry stays."""
+    xml = '<nmaprun><runstats><hosts up="200" down="56" total="256"/></runstats></nmaprun>'
+    assert pacing.answered_count(xml, open_only=True) == 200
+    assert pacing.answered_count(xml) == 0
