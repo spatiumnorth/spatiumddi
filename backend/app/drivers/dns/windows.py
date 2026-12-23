@@ -1231,13 +1231,15 @@ def _ps_apply_record(change: RecordChange) -> str:
         mv = ps_single_quote(match_value)
         pred = _ps_value_predicate(rtype, "$_.RecordData", mv)
         value_filter = f" | Where-Object {{ {pred} }}"
+    # #6211 — without -Node the read also returns records below the name, and
+    # removing those deletes other names, so anything else that came back stops
+    # the write. These comments stay out of the script: it counts against the
+    # WinRM command-line budget.
     delete = f"""
 if (-not (Get-DnsServerZone -Name '{zone}' -ErrorAction SilentlyContinue)) {{
     Write-Output 'zone ''{zone}'' not present on server; delete is a no-op'
 }} else {{
     $rrs = @(Get-DnsServerResourceRecord -ZoneName '{zone}' -Name '{name}' -RRType {rtype} -Node -ErrorAction SilentlyContinue)
-    # Without -Node the read also returns records below the name, and removing
-    # those deletes other names. Refuse if anything else came back.
     if ($rrs | ?{{ $_.HostName -ne '{name}' }}) {{
         throw 'Reading ''{name}'' in ''{zone}'' returned records at other names; nothing was removed.'
     }}
