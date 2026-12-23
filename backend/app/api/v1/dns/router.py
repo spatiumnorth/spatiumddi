@@ -74,6 +74,7 @@ from app.core.dns_names import (
     validate_hostname,
     validate_record_owner,
 )
+from app.core.json_equality import json_equal
 from app.core.permissions import (
     _token_grants_for,
     is_effective_superadmin,
@@ -11867,7 +11868,7 @@ async def update_record(
     # An untouched Save sends every field the dialog shows; only a field whose
     # value differs is a change (#2463). Nothing changed → nothing to bump,
     # queue or audit.
-    changes = {k: v for k, v in changes.items() if getattr(record, k) != v}
+    changes = {k: v for k, v in changes.items() if not json_equal(getattr(record, k), v)}
     if not changes:
         record.provider_warning = None  # type: ignore[attr-defined]
         await attach_record_icons(db, [record])

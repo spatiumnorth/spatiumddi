@@ -20,6 +20,8 @@ from app.core.update_nulls import changed_keys
 from app.models.base import Base
 from app.models.conformity import ConformityPolicy
 from app.models.ddi_mirror import DDIMirrorObject
+from app.models.dhcp import DHCPScope, DHCPServerGroup, DHCPStaticAssignment
+from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.ddi_mirror.base import SourceObject
 from app.services.ddi_mirror.reconcile import _same as _mirrored_same
@@ -129,6 +131,48 @@ async def test_a_conformity_policy_edit_stores_and_audits_it(
     assert r.status_code == 200, r.text
     await db_session.refresh(policy)
     assert _same_json(policy.check_args, {"x": True})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stored", "sent"), _FLIPS)
+async def test_a_reservation_and_a_dns_record_store_the_new_tag(
+    client: AsyncClient, db_session: AsyncSession, stored: Any, sent: Any
+) -> None:
+    """Both drop unchanged fields with a comparison of their own."""
+    headers = await _headers(db_session)
+    _, subnet, _ = await _rows(db_session, 1)
+    dhcp = DHCPServerGroup(name=f"g6148-{uuid.uuid4().hex[:6]}", description="")
+    dns = DNSServerGroup(name=f"n6148-{uuid.uuid4().hex[:6]}")
+    db_session.add_all([dhcp, dns])
+    await db_session.flush()
+    scope = DHCPScope(group_id=dhcp.id, subnet_id=subnet.id, is_active=True)
+    zone = DNSZone(group_id=dns.id, name="b6148.example.com.", zone_type="primary", kind="forward")
+    db_session.add_all([scope, zone])
+    await db_session.flush()
+    static = DHCPStaticAssignment(
+        scope_id=scope.id,
+        ip_address="10.148.1.20",
+        mac_address="02:61:48:00:00:01",
+        tags={"x": stored},
+    )
+    record = DNSRecord(
+        zone_id=zone.id,
+        name="www",
+        fqdn=f"www.{zone.name}",
+        record_type="A",
+        value="192.0.2.1",
+        tags={"x": stored},
+    )
+    db_session.add_all([static, record])
+    await db_session.commit()
+    for url, row in (
+        (f"/api/v1/dhcp/statics/{static.id}", static),
+        (f"/api/v1/dns/groups/{dns.id}/zones/{zone.id}/records/{record.id}", record),
+    ):
+        r = await client.put(url, headers=headers, json={"tags": {"x": sent}})
+        assert r.status_code == 200, r.text
+        await db_session.refresh(row)
+        assert _same_json(row.tags, {"x": sent}), url
 
 
 @pytest.mark.asyncio

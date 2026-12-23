@@ -16,6 +16,7 @@ from app.api.v1.dhcp._mac import canonicalize_mac
 from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.dns_names import validate_optional_hostname
+from app.core.json_equality import json_equal
 from app.core.permissions import require_resource_permission
 from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
 from app.models.audit import AuditLog
@@ -212,7 +213,7 @@ def _comparable(field: str, v: Any) -> Any:
 
 def _same_value(field: str, current: Any, sent: Any) -> bool:
     """True when ``sent`` is the stored ``current`` value, however spelled."""
-    return bool(_comparable(field, current) == _comparable(field, sent))
+    return json_equal(_comparable(field, current), _comparable(field, sent))
 
 
 @router.get("/scopes/{scope_id}/statics", response_model=list[StaticResponse])
