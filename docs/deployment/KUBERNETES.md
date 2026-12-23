@@ -1165,9 +1165,11 @@ appliance) and in `k8s/base/`.
 | The node or the container is short of CPU | not, as long as one probe in three answers: it has 50 s, of which the worker's answer may take 20 s |
 | All pool children are stuck, the main process is fine | not: the ping is answered by the main process |
 
-A restart from the probe looks like an ordinary stop: exit code 0, reason
-`Completed`, `Warm shutdown` in the log. The pod's events say `failed liveness
-probe`. A task that is running gets 90 s to finish.
+A restart from the probe can look like an ordinary stop: exit code 0, reason
+`Completed`, `Warm shutdown` in the log. A main process that is really hung
+cannot act on the stop and is killed after the 90 s: exit code 137, reason
+`Error`. Either way the pod's events say `failed liveness probe`. A task that
+is running gets those 90 s to finish.
 
 ### Worker `NET_RAW`
 
