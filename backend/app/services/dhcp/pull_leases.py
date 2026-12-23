@@ -1288,9 +1288,9 @@ def _warn_shared_networks(
         if choice.subnet is None:
             result.warnings.append(
                 f"scope {net}: this network is in IP spaces {where} and none of them can be "
-                f"told apart as server group {choice.group_name!r}'s, so nothing was imported "
-                f"or changed for it. Assign the right subnet (or its block or space) to that "
-                f"group."
+                f"told apart as server group {choice.group_name!r}'s, so its scope, "
+                f"reservations and addresses were not imported or updated. Assign the right "
+                f"subnet (or its block or space) to that group."
             )
         elif choice.stray:
             result.warnings.append(

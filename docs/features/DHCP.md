@@ -2206,7 +2206,7 @@ While the scheduled pull (or another Sync) is reconciling the same server, `sync
 
 The first lease pull against a Windows DHCP server also imports its scopes — scopes found on the server but not in SpatiumDDI are created with their options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
 
-**The same network in several IP spaces (#6200).** A Windows scope names only its network. The sync keeps the subnet the group's scope is already on, else takes the one assigned to the server's group (on the subnet, its block or its space). If neither names exactly one, nothing is imported or changed for that network, leases included from IPAM, and the sync warns. The one-shot importer follows the same rule when no IP space is picked. A duplicate scope an earlier release made is no longer refreshed once the right subnet is assigned to the group; note that deleting it in SpatiumDDI also deletes the scope on the Windows server.
+**The same network in several IP spaces (#6200).** A Windows scope names only its network. The sync keeps the subnet the group's scope is already on, else takes the one assigned to the server's group (on the subnet, its block or its space). If neither names exactly one, the network's scope, reservations and IPAM addresses are not imported or updated, and the sync warns. The leases are still listed, and one that ends is removed as usual. The one-shot importer follows the same rule when no IP space is picked. A duplicate scope an earlier release made is no longer refreshed once the right subnet is assigned to the group; note that deleting it in SpatiumDDI also deletes the scope on the Windows server.
 
 ### 15.5a When a write fails
 
