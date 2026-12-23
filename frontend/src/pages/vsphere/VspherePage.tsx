@@ -481,6 +481,7 @@ function TargetModal({
     { host, port },
     target && { host: target.host, port: target.port },
     () => setPassword(""),
+    target && { stored: { verifyTls: target.verify_tls }, verifyTls, caBundle },
   );
   const mustEnter = reask.asks(target?.password_present);
   const [spaceId, setSpaceId] = useState(target?.ipam_space_id ?? "");

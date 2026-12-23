@@ -4695,8 +4695,30 @@ export interface AuditForwardTarget {
   dns_query_sample_percent: number;
   log_stream_dropped_total: number;
   log_stream_last_drop_at: string | null;
+  // #6036 — the stored delivery result. ``unconfirmed`` is UDP syslog,
+  // where arrival cannot be known.
+  delivery_state: AuditForwardDeliveryState;
+  last_success_at: string | null;
+  last_failure_at: string | null;
+  failing_since: string | null;
+  last_error: string | null;
   created_at: string;
   modified_at: string;
+}
+
+export type AuditForwardDeliveryState =
+  | "not_tried"
+  | "ok"
+  | "failing"
+  | "unconfirmed";
+
+/** An enabled target that has been failing for a minute or more. */
+export interface AuditForwardFailingTarget {
+  id: string;
+  name: string;
+  kind: AuditForwardKind;
+  failing_since: string;
+  last_error: string | null;
 }
 
 export type AuditForwardLogFilterKey =
@@ -4842,6 +4864,12 @@ export const settingsApi = {
       .then((r) => r.data),
   deleteAuditTarget: (id: string) =>
     api.delete(`/settings/audit-forward-targets/${id}`),
+  listFailingAuditTargets: () =>
+    api
+      .get<
+        AuditForwardFailingTarget[]
+      >("/settings/audit-forward-targets/failing")
+      .then((r) => r.data),
   testAuditTarget: (id: string) =>
     api
       .post<{
@@ -6270,6 +6298,8 @@ export interface DNSServer {
   has_credentials: boolean;
   /** Stored WinRM settings (windows_dns with credentials), else null. */
   winrm_settings?: WinRMSettings | null;
+  /** Stored certificate check (technitium_api with credentials), else null. */
+  verify_tls?: boolean | null;
   /** True when the driver runs from the control plane (no agent). Used
    * by the UI to hide approval / agent-registration affordances. */
   is_agentless: boolean;

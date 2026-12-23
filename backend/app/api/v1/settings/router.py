@@ -65,7 +65,7 @@ from app.models.settings import (
 )
 from app.services import audit_forward as audit_forward_svc
 from app.services import feature_modules as fm_svc
-from app.services import log_stream_forward
+from app.services import forward_status, log_stream_forward
 from app.services.api_token_scopes import token_write
 from app.services.appliance.access import console_only_detail, covers, effective_doors
 from app.services.appliance.apt import (
@@ -3908,8 +3908,26 @@ class AuditTargetResponse(BaseModel):
     dns_query_sample_percent: int
     log_stream_dropped_total: int
     log_stream_last_drop_at: datetime | None
+    # #6036 — the stored delivery result. ``delivery_state`` is ``not_tried``
+    # (nothing sent since it was added or changed), ``ok``, ``failing`` or
+    # ``unconfirmed`` (UDP syslog: arrival cannot be known).
+    delivery_state: str
+    last_success_at: datetime | None
+    last_failure_at: datetime | None
+    failing_since: datetime | None
+    last_error: str | None
     created_at: datetime
     modified_at: datetime
+
+
+class AuditTargetFailing(BaseModel):
+    """One enabled target the console notice names (#6036)."""
+
+    id: str
+    name: str
+    kind: str
+    failing_since: datetime
+    last_error: str | None
 
 
 def _target_to_response(t: AuditForwardTarget) -> AuditTargetResponse:
@@ -3944,6 +3962,11 @@ def _target_to_response(t: AuditForwardTarget) -> AuditTargetResponse:
         dns_query_sample_percent=int(t.dns_query_sample_percent or 100),
         log_stream_dropped_total=int(t.log_stream_dropped_total or 0),
         log_stream_last_drop_at=t.log_stream_last_drop_at,
+        delivery_state=forward_status.delivery_state(t),
+        last_success_at=t.last_success_at,
+        last_failure_at=t.last_failure_at,
+        failing_since=t.failing_since,
+        last_error=t.last_error,
         created_at=t.created_at,
         modified_at=t.modified_at,
     )
@@ -3973,6 +3996,25 @@ _AUDIT_PLAIN_FIELDS = (
     "stream_dhcp_activity_log",
     "log_stream_filters",
     "dns_query_sample_percent",
+)
+# A change to one of these, or a new secret, makes the stored delivery result
+# (#6036) describe a connection the target no longer has.
+_AUDIT_CONNECTION_FIELDS = (
+    "kind",
+    "format",
+    "host",
+    "port",
+    "protocol",
+    "facility",
+    "ca_cert_pem",
+    "webhook_flavor",
+    "smtp_host",
+    "smtp_port",
+    "smtp_security",
+    "smtp_username",
+    "smtp_from_address",
+    "smtp_to_addresses",
+    "smtp_reply_to",
 )
 # Columns that are NULL-able; an explicit null on an update clears them.
 _AUDIT_NULLABLE_FIELDS = {
@@ -4237,6 +4279,29 @@ async def list_audit_targets(current_user: SuperAdmin, db: DB) -> list[AuditTarg
     return [_target_to_response(t) for t in res.scalars().all()]
 
 
+@router.get("/audit-forward-targets/failing", response_model=list[AuditTargetFailing])
+async def list_failing_audit_targets(current_user: SuperAdmin, db: DB) -> list[AuditTargetFailing]:
+    """Enabled targets that have been failing for a minute or more (#6036):
+    what the console notice shows. Empty when nothing is wrong."""
+    res = await db.execute(
+        select(AuditForwardTarget)
+        .where(AuditForwardTarget.enabled.is_(True))
+        .where(forward_status.failing_long_enough())
+        .order_by(AuditForwardTarget.name)
+    )
+    return [
+        AuditTargetFailing(
+            id=str(t.id),
+            name=t.name,
+            kind=t.kind,
+            failing_since=t.failing_since,
+            last_error=t.last_error,
+        )
+        for t in res.scalars().all()
+        if t.failing_since is not None
+    ]
+
+
 @router.post(
     "/audit-forward-targets",
     response_model=AuditTargetResponse,
@@ -4281,7 +4346,15 @@ async def update_audit_target(
     old_value = _forward_snapshot(row)
     _drop_streams_on_switch(row, body)
     _check_merged_target(row, body)
+    connection = [getattr(row, f) for f in _AUDIT_CONNECTION_FIELDS]
+    was_enabled = row.enabled
     _apply_body(row, body)
+    if (
+        connection != [getattr(row, f) for f in _AUDIT_CONNECTION_FIELDS]
+        or any(v is not None for v in (body.url, body.auth_header, body.smtp_password))
+        or (row.enabled and not was_enabled)
+    ):
+        forward_status.reset_row(row)
     _audit_forward_target(db, current_user, "update", row, old_value=old_value)
     try:
         await db.commit()
@@ -4317,11 +4390,16 @@ async def test_audit_target(
     A UDP syslog target answers ``status: "sent"`` (``confirmed: false``), not
     ``ok``: UDP cannot confirm delivery (#4237).
 
+    The result is stored on the target (#6036): a success clears a failure, a
+    failure starts one.
+
     The event is flagged ``action="test_forward"`` so the operator can
     filter it out in the collector if they want. Doesn't land in
     ``audit_log`` — this is explicit probe traffic, not an audit.
     """
-    row = await db.get(AuditForwardTarget, target_id)
+    # Every column read now: ``record_now`` compares ``modified_at`` with the
+    # value the Test was made with, and cannot lazy-load it later.
+    row = await db.get(AuditForwardTarget, target_id, populate_existing=True)
     if row is None:
         raise HTTPException(status_code=404, detail="Target not found")
 
@@ -4354,6 +4432,12 @@ async def test_audit_target(
 
             smtp_password = decrypt_str(row.smtp_password_encrypted)
         except Exception as exc:  # noqa: BLE001
+            await forward_status.record_now(
+                db,
+                row,
+                ok=False,
+                error="The stored SMTP password cannot be decrypted. Enter it again and save.",
+            )
             raise HTTPException(
                 status_code=500,
                 detail=f"failed to decrypt SMTP password: {exc}",
@@ -4390,26 +4474,30 @@ async def test_audit_target(
         reason = audit_forward_svc._failure_reason(  # noqa: SLF001
             exc, url, auth_header, smtp_password
         )
+        await forward_status.record_now(db, row, ok=False, error=reason)
         raise HTTPException(status_code=502, detail=f"delivery failed: {reason}") from exc
     if outcome != audit_forward_svc.DELIVERED:
         # #1577: a filtered target, a misconfigured one, or a rejected
         # webhook used to report "ok" here because delivery was merely
         # attempted.
         # #3931: say why, not just the outcome word (already redacted).
-        raise HTTPException(
-            status_code=502, detail=f"delivery failed: {reasons[0] if reasons else outcome}"
-        )
-    if row.kind == "syslog" and row.protocol == "udp":
+        reason = reasons[0] if reasons else outcome
+        await forward_status.record_now(db, row, ok=False, error=reason)
+        raise HTTPException(status_code=502, detail=f"delivery failed: {reason}")
+    # Read before ``record_now``: its rollback on a failed write expires ``row``.
+    name, udp = row.name, forward_status.is_udp(row.kind, row.protocol)
+    await forward_status.record_now(db, row, ok=True)
+    if udp:
         # #4237: UDP only hands a datagram to the network. Nothing connects
         # first, so a wrong host, port or firewall looks exactly like success;
         # never claim a delivery here. The real forwarder is unchanged.
         return {
             "status": "sent",
-            "target": row.name,
+            "target": name,
             "confirmed": False,
             "detail": "sent over UDP: delivery cannot be confirmed",
         }
-    return {"status": "ok", "target": row.name}
+    return {"status": "ok", "target": name}
 
 
 # ── InfluxDB push export (issue #889) ──────────────────────────────────────────

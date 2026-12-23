@@ -274,6 +274,23 @@ _SECRET_DESTINATION_KEYS = (
 )
 
 
+#: The LDAP config keys behind each TLS setting, for the refusal text.
+_LDAP_TLS_KEYS = {
+    "use_tls": "use_ssl / start_tls",
+    "verify_tls": "tls_insecure",
+    "ca_bundle_pem": "tls_ca_cert_file",
+}
+
+
+def _ldap_tls(config: dict[str, Any]) -> dict[str, Any]:
+    """An LDAP config's TLS settings under the names the guard reads."""
+    return {
+        "use_tls": bool(config.get("use_ssl", True) or config.get("start_tls", False)),
+        "verify_tls": not config.get("tls_insecure", False),
+        "ca_bundle_pem": str(config.get("tls_ca_cert_file") or ""),
+    }
+
+
 @router.put("/{provider_id}", response_model=ProviderResponse)
 async def update_provider(
     provider_id: uuid.UUID, body: ProviderUpdate, db: DB, user: SuperAdmin
@@ -293,6 +310,14 @@ async def update_provider(
             destination=_SECRET_DESTINATION_KEYS,
             secrets={"secrets": provider.secrets_encrypted},
         )
+        if provider.type == "ldap":
+            require_secret_with_destination_change(
+                SimpleNamespace(**_ldap_tls(old_cfg)),
+                {**_ldap_tls(body.config), "secrets": body.secrets},
+                destination=(),
+                secrets={"secrets": provider.secrets_encrypted},
+                labels=_LDAP_TLS_KEYS,
+            )
 
     changes: dict[str, Any] = {}
     if body.name is not None and body.name != provider.name:
