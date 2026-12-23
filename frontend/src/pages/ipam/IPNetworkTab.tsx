@@ -2,8 +2,11 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { ExternalLink, Loader2, Network as NetworkIcon } from "lucide-react";
 
+import { ListReadError } from "@/components/ui/list-read-error";
 import { networkApi } from "@/lib/api";
+import { isRefused } from "@/lib/refusal";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
 import { cn } from "@/lib/utils";
 import { FdbTypePill, humanTime } from "@/pages/network/_shared";
 
@@ -31,7 +34,14 @@ const PILL_BASE =
 // passthrough surfaces the phone on the voice VLAN and the PC on the
 // data VLAN. Each tuple gets its own row, sorted by ``last_seen DESC``.
 export function IPNetworkTab({ addressId }: { addressId: string }) {
-  const { data: rows = [], isLoading, isError } = useNetworkContext(addressId);
+  const {
+    data: rows = [],
+    isLoading,
+    isError,
+    error,
+  } = useNetworkContext(addressId);
+  // Its 403 is the tenancy's, which no permission lifts.
+  const tenantRefusal = useTenantRefusal();
   // Devices are added on /network behind write on network devices (#4588).
   const canAddDevice = usePermissions().can("write", "manage_network_devices");
 
@@ -44,9 +54,16 @@ export function IPNetworkTab({ addressId }: { addressId: string }) {
     );
   }
   if (isError) {
+    // #6053 — a refusal is the reader's permissions, not a fault.
     return (
-      <p className="text-xs text-destructive">
-        Failed to load network context.
+      <p role="alert" className="text-xs">
+        <ListReadError error={error} what="network context" />
+        {isRefused(error) && !tenantRefusal && (
+          <span className="text-muted-foreground">
+            {" "}
+            Seeing it needs read permission on IP addresses.
+          </span>
+        )}
       </p>
     );
   }

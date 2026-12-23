@@ -11,6 +11,8 @@ same tick.
 Per-target dispatch is mutexed by ``drill_last_status =
 "in_progress"``, which the runner stamps on entry — a drill that
 spans several ticks (a large archive can) won't double up.
+Each tick also closes the history rows of drills whose process died
+(:func:`~app.services.backup.drill.reap_dead_drill_rows`, #6039).
 
 A drill replays a full dump into a scratch database, so it is
 substantially more expensive than a backup. That cost is the
@@ -34,6 +36,7 @@ from app.models.backup import BackupTarget
 from app.services.backup.drill import (
     DrillError,
     drill_mutex_is_stale,
+    reap_dead_drill_rows,
     reap_orphaned_scratch_dbs,
     run_drill_for_target,
 )
@@ -56,6 +59,9 @@ async def _sweep() -> dict[str, int]:
             reaped = len(await reap_orphaned_scratch_dbs(live_db_url=str(settings.database_url)))
         except DrillError as exc:
             logger.warning("restore_drill_reap_failed", error=str(exc))
+        # Every destination, due or not: a disabled or unscheduled one is
+        # never picked up below, and its dead row would read "running" for good.
+        dead_rows = await reap_dead_drill_rows(db)
         rows = (
             (
                 await db.execute(
@@ -95,6 +101,7 @@ async def _sweep() -> dict[str, int]:
         "fired": fired,
         "skipped_in_progress": skipped_in_progress,
         "reaped_scratch_dbs": reaped,
+        "reaped_dead_drills": dead_rows,
     }
 
 
