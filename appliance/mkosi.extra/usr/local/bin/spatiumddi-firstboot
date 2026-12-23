@@ -2583,6 +2583,11 @@ CONTROL_CHART_RELEASED=0
 # early on. While a chart keeps failing Helm retries and each try leaves a
 # finished Job for that hour (#4749 saw 217 at once): retention is unchanged.
 CONTROL_MIGRATE_SEEN=0
+# Set once any look sees this slot's migrate step refuse the database (#6321).
+# Looked for during the wait too: a Job that runs out of retries takes its pod,
+# and the log, with it.
+CONTROL_SCHEMA_AHEAD=0
+CONTROL_SCHEMA_LOOK_S=60
 
 control_converge_budget() {
     local now budget
@@ -2624,6 +2629,31 @@ control_migrate_ran() {
         END { exit ok ? 0 : 1 }'
 }
 
+# #6321 — did this slot's migrate step meet a database a newer release has
+# already migrated (a rollback)? Alembic then says it cannot locate the
+# revision, on every retry, so the Job reads active though it can never run:
+# this slot's release cannot run on the database, and a revert goes back to the
+# one that can. The pods restart in place (restartPolicy OnFailure), so both
+# the running attempt and the last failed one are read.
+control_schema_ahead() {
+    local pods name log previous
+    pods=$(/usr/local/bin/k3s kubectl --request-timeout=10s -n spatium get pods \
+        -l "app.kubernetes.io/component=migrate,app.kubernetes.io/instance=spatium-control" \
+        --sort-by=.metadata.creationTimestamp \
+        -o 'jsonpath={range .items[*]}{.metadata.name}{"|"}{.spec.containers[0].image}{"\n"}{end}' \
+        2>/dev/null) || return 1
+    for name in $(printf '%s\n' "$pods" | awk -F'|' -v want=":${SPATIUMDDI_VERSION}" '
+        { n = length($2) - length(want) }
+        n >= 0 && substr($2, n + 1) == want { print $1 }' | tail -n 3); do
+        for previous in false true; do
+            log=$(/usr/local/bin/k3s kubectl --request-timeout=10s -n spatium logs "$name" \
+                --previous="$previous" --tail=200 2>/dev/null) || continue
+            case "$log" in *"Can't locate revision identified by"*) return 0 ;; esac
+        done
+    done
+    return 1
+}
+
 # The "control plane not converged" flag. The supervisor ships it in the
 # heartbeat's cluster_health (control_plane_not_converged) to the Fleet
 # drilldown; the next boot that finds the api converged removes it. Also
@@ -2647,7 +2677,7 @@ record_control_not_converged() {
 control_now_s() { uptime_s 2>/dev/null || date +%s; }
 
 control_converged_allow_commit() {
-    local budget deadline now
+    local budget deadline now look
     if [ "$CONTROL_CHART_RELEASED" != 1 ]; then
         rm -f "$CONTROL_NOT_CONVERGED_FILE"
         return 0
@@ -2674,9 +2704,14 @@ control_converged_allow_commit() {
     # Deadline against the clock: the kubectl calls take time the poll count
     # never saw, and the budget leaves the unit's margin.
     deadline=$(( $(control_now_s) + budget ))
+    look=$(( $(control_now_s) + CONTROL_SCHEMA_LOOK_S ))
     while [ "$(control_now_s)" -lt "$deadline" ]; do
         sleep "$CONTROL_CONVERGE_POLL_S"
         if is_trial_boot && [ "$CONTROL_MIGRATE_SEEN" != 1 ] && control_migrate_ran; then CONTROL_MIGRATE_SEEN=1; fi
+        if is_trial_boot && [ "$CONTROL_SCHEMA_AHEAD" != 1 ] && [ "$(control_now_s)" -ge "$look" ]; then
+            look=$(( $(control_now_s) + CONTROL_SCHEMA_LOOK_S ))
+            if control_schema_ahead; then CONTROL_SCHEMA_AHEAD=1; fi
+        fi
         if control_chart_converged; then
             rm -f "$CONTROL_NOT_CONVERGED_FILE"
             echo "Control chart applied: the api runs ${SPATIUMDDI_VERSION}."
@@ -2686,6 +2721,17 @@ control_converged_allow_commit() {
     is_trial_boot || return 0
     echo "ERROR: the control chart did not apply within ${budget}s: the api is not running ${SPATIUMDDI_VERSION}." >&2
     echo "       Check: k3s kubectl -n kube-system get helmchart spatium-control" >&2
+    # #6321 — asked before "has the migrate Job run": one that cannot run is
+    # active while it retries, and committing for it would keep the release
+    # that cannot run over the one that can.
+    if [ "$CONTROL_SCHEMA_AHEAD" = 1 ] || control_schema_ahead; then
+        echo "       ${SPATIUMDDI_VERSION} cannot run on this database: a newer release migrated it." >&2
+        echo "       trial boot: NOT committing this slot; next reboot boots the other slot again." >&2
+        echo "       To stay on ${SPATIUMDDI_VERSION}: put the pre-upgrade snapshot back, then commit" >&2
+        echo "       this slot (Fleet: Approve trial) before the next reboot." >&2
+        record_control_not_converged "${SPATIUMDDI_VERSION} cannot run on this database, which a newer release migrated. The slot was not committed: the next reboot boots the other slot again. To stay on ${SPATIUMDDI_VERSION}, put the pre-upgrade snapshot back, then approve the trial." release-cannot-run
+        return 1
+    fi
     if [ "$CONTROL_MIGRATE_SEEN" = 1 ] || control_migrate_ran; then
         # The new build's migrate Job has run, so the previous release's api
         # would face a newer schema: a revert is the unsafe choice.
@@ -2703,7 +2749,7 @@ control_converged_allow_commit() {
 # ── Readiness wait + slot commit ─────────────────────────────────────────────
 # Phase 8c — commit the active slot as the durable default after a
 # successful trial boot. spatium-upgrade-slot set-next-boot writes a
-# one-shot saved_entry to grubenv via grub-reboot; that's auto-cleared
+# one-shot next_entry to grubenv via grub-reboot; that's auto-cleared
 # on this boot. If THIS boot is healthy, we make the swap permanent
 # via grub-set-default. If anything fails before this point, the
 # previous slot's saved_entry stays in grubenv → next reboot reverts.

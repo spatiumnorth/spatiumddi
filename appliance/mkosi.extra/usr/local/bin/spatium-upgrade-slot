@@ -2182,12 +2182,17 @@ def cmd_rollback(_args) -> int:
 
 
 def _clear_unstored_commit_record() -> None:
-    """Remove firstboot's record that this trial's commit was not stored: it
-    just was, so its warning about the next reboot no longer holds (#5973). A
-    record of a chart that never applied stays."""
+    """Remove firstboot's record that this slot was not committed, now that it
+    is: its warning about the next reboot no longer holds. That is a commit
+    grubenv did not take (#5973), or a release that could not run on the
+    database until the snapshot was put back (#6321). A record of a chart that
+    never applied stays."""
     try:
         record = json.loads(_NOT_CONVERGED_FILE.read_text(encoding="utf-8"))
-        if isinstance(record, dict) and record.get("reason") == "commit-not-stored":
+        if isinstance(record, dict) and record.get("reason") in (
+            "commit-not-stored",
+            "release-cannot-run",
+        ):
             _NOT_CONVERGED_FILE.unlink()
     except (OSError, ValueError):
         pass  # no record, or not one to judge; the next converged boot removes it
