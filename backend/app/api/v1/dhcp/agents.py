@@ -330,7 +330,8 @@ class LeaseEvent(BaseModel):
     ends_at: datetime | None = None
     expires_at: datetime | None = None
     # A memfile deletion record (``lease4-del`` / ``lease6-del``, #1287): the
-    # lease is gone on the server. It carries no real times, never creates a
+    # lease is gone on the server. It carries no end, and as its start that of
+    # the lease it ended (#6251; an older agent sends none). It never creates a
     # lease row, and only retires one the control plane still lists.
     deleted: bool = False
 
@@ -491,6 +492,32 @@ def _lease_identity(
     if duid:
         return (norm_ip(ip), "duid", norm_duid(duid), iaid)
     return (norm_ip(ip), "mac", norm_mac(mac or ""))
+
+
+def _is_end(ev: LeaseEvent) -> bool:
+    """Does this event say the lease is over?"""
+    return ev.deleted or ev.state != "active"
+
+
+def _ended_starts(events: list[LeaseEvent]) -> list[datetime | None]:
+    """For each event that ends a lease, the start of the lease it ended (#6251).
+
+    A current agent sends it. An older one sends a deletion record with no time
+    at all; it ends the grant that precedes it in Kea's file, so it takes that
+    one's start when the batch holds both. None for a grant, or when unknown.
+    """
+    granted: dict[tuple[Any, ...], datetime] = {}
+    ended: list[datetime | None] = []
+    for ev in events:
+        key = _lease_identity(ev.ip_address, ev.mac_address, ev.duid, ev.iaid)
+        if not _is_end(ev):
+            if ev.starts_at is not None:
+                granted[key] = ev.starts_at
+            ended.append(None)
+            continue
+        start = ev.starts_at or (granted.get(key) if ev.deleted else None)
+        ended.append(_utc(start) if start is not None else None)
+    return ended
 
 
 class LeaseEventBatch(BaseModel):
@@ -1764,7 +1791,8 @@ async def _ingest_lease_events(
     # that recorded one has committed.
     # An end is of the start its event reports, or, for a deletion record, of
     # the start the row holds (from storage, or from an earlier event here).
-    ended_ips = {norm_ip(ev.ip_address) for ev in events if ev.deleted or ev.state != "active"}
+    ended_starts = _ended_starts(events)
+    ended_ips = {norm_ip(ev.ip_address) for ev in events if _is_end(ev)}
     recorded_ends = await RecordedLeaseEnds.load(
         db,
         server_ids=[server.id],
@@ -1776,11 +1804,36 @@ async def _ingest_lease_events(
                     for ev in events
                     if not ev.deleted
                 ),
+                *(
+                    (norm_ip(ev.ip_address), ended)
+                    for ev, ended in zip(events, ended_starts, strict=True)
+                    if ev.deleted
+                ),
                 *((norm_ip(str(row.ip_address)), row.starts_at) for row in existing_leases),
             )
             if ip in ended_ips
         ],
     )
+
+    # #6251 — after a start the agent sends Kea's lease file from the first
+    # row, and a spool replays old events: a release, and the grant before it,
+    # that were applied already. ``over`` holds, per lease, the latest start
+    # history has an end of and this batch ends again. A grant of the lease up
+    # to that start is that past too.
+    over: dict[tuple[Any, ...], datetime] = {}
+    replayed: set[int] = set()
+    for idx in range(len(events) - 1, -1, -1):
+        ev, ended = events[idx], ended_starts[idx]
+        if ev.ip_address in in_trash or is_unidentified(ev.mac_address, ev.duid):
+            continue
+        key = _lease_identity(ev.ip_address, ev.mac_address, ev.duid, ev.iaid)
+        if _is_end(ev):
+            if ended is not None and recorded_ends.holds_start(
+                server.id, ev.ip_address, ev.mac_address, ev.duid, ev.iaid, ended
+            ):
+                over[key] = max(ended, over.get(key, ended))
+        elif ev.starts_at is not None and key in over and _utc(ev.starts_at) <= over[key]:
+            replayed.add(idx)
 
     # Upsert every DHCPLease first, then a single flush so new rows get
     # their ids before we wire dhcp_lease_id on the IPAM mirror.
@@ -1791,6 +1844,9 @@ async def _ingest_lease_events(
     for idx, ev in enumerate(events):
         if ev.ip_address in in_trash:
             stale.add(idx)  # #3733: its scope is in the Trash
+            continue
+        if idx in replayed:
+            stale.add(idx)
             continue
         if is_unidentified(ev.mac_address, ev.duid):
             holder = _declining_lease(ev)
@@ -1810,6 +1866,19 @@ async def _ingest_lease_events(
         # — which filters `expires_at IS NOT NULL` — can never reap the row.
         expires_at = ev.expires_at or ev.ends_at
         lease = lease_by_key.get(key)
+        # #6251 — the end of a lease that history holds already takes nothing
+        # away: from a lease that is over, or from a later grant of the same
+        # client. An end history does not hold is applied, whatever its age.
+        ended = ended_starts[idx]
+        if lease is not None and ended is not None:
+            newest = latest_start.get(key, lease.starts_at)
+            if (
+                lease.state != "active" or (newest is not None and ended < _utc(newest))
+            ) and recorded_ends.holds_start(
+                lease.server_id, ev.ip_address, ev.mac_address, ev.duid, ev.iaid, ended
+            ):
+                stale.add(idx)
+                continue
         cut_short = False
         # #6051: Kea's lease table gives a released lease a lifetime of 0, so
         # the snapshot reports it with no start time, and ``ends_at`` is the
@@ -1832,14 +1901,12 @@ async def _ingest_lease_events(
                 cut_short = True
             if lease.expires_at is None or _utc(lease.expires_at) > now:
                 lease.expires_at = now
-            lease.last_seen_at = now
         elif lease is not None and ev.state == "declined":
             # #6096: the row keeps who was granted the address and when. It
             # now runs to the end of Kea's probation period.
             lease.state = "declined"
             lease.ends_at = ev.ends_at
             lease.expires_at = expires_at
-            lease.last_seen_at = now
         elif lease is None:
             lease = DHCPLease(
                 server_id=server.id,
@@ -1854,7 +1921,7 @@ async def _ingest_lease_events(
                 starts_at=starts_at,
                 ends_at=ev.ends_at,
                 expires_at=expires_at,
-                last_seen_at=_first_sighting(ev.starts_at, now, offset),
+                last_seen_at=_first_sighting(starts_at, now, offset),
                 # #844 — wire the scope FK at ingestion so downstream
                 # consumers (lease cleanup, mirror scoping) never have to
                 # fall back to the space-ambiguous CIDR match.
@@ -1880,8 +1947,11 @@ async def _ingest_lease_events(
             lease.starts_at = starts_at
             lease.ends_at = ev.ends_at
             lease.expires_at = expires_at
-            # #6144 — only a grant or a renewal is a sighting.
-            sighted = _lease_sighted(held_start, ev.starts_at, now, offset)
+            # #6144 — only a grant or a renewal is a sighting. Kea's lease
+            # table reports a released lease with no start: not one (#6251).
+            sighted = (ev.starts_at is not None or ev.state == "active") and _lease_sighted(
+                held_start, ev.starts_at, now, offset
+            )
             if sighted:
                 at = _sighting_time(ev.starts_at, now, offset)
                 if lease.last_seen_at is None or at > lease.last_seen_at:
@@ -1947,6 +2017,16 @@ async def _ingest_lease_events(
             detail="A concurrent lease report for this server landed first; retry.",
             headers={"Retry-After": "1"},
         ) from exc
+
+    # #6251 — the IPAM row and its DNS records follow each lease's last event
+    # in the batch. A release that a later grant of the same client follows
+    # is recorded above and takes neither away.
+    last_event = {
+        _lease_identity(ev.ip_address, ev.mac_address, ev.duid, ev.iaid): idx
+        for idx, ev in enumerate(events)
+        if idx not in stale
+    }
+    stale |= set(range(len(events))) - set(last_event.values())
 
     mirror_subnet_ids = {sn.id for sn in subnet_for_ip.values() if sn is not None}
 
