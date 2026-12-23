@@ -2952,7 +2952,7 @@ something lesser:**
   disk can wear two different names);
 * the **live install medium**, the same #554 guard the target gets — a
   preseed naming the USB as `mirror_disk` is that bug through a new door;
-* a member that is already an md member or one path of a multipath map.
+* a member of somebody else's md array, or one path of a multipath map.
 
 The mirror is **not offered on the reinstall-keeping-`/var` path**:
 `KEEP_VAR` reuses the existing partition table, and converting to a
@@ -2962,7 +2962,20 @@ takes the full-wipe path — its disks are tagged `[RAID member — mirror
 destroyed]` in the picker rather than refused, because the installer
 stops and zeroes its own arrays before the wipe. Somebody else's array
 is still refused outright: wiping one member of it degrades it
-silently, which is what #995 filed the refusal for.
+silently, which is what #995 filed the refusal for. Every array on a
+disk has to be the installer's own, not only one of them.
+
+**An install that stopped after creating the arrays and before
+formatting them can be run again (#6284).** Those arrays carry no
+filesystem label, so they are recognised by what the installer wrote
+before them, and all of it has to hold: a raid1 named `any:state`,
+`any:root_a`, `any:root_b` or `any:var`, on the partition number that
+name belongs to, with partition 2 of every member's disk still named
+`spatium-incomplete`. Anything else is refused, and the message names the
+array and the `mdadm --stop` / `mdadm --zero-superblock` commands that
+remove it. Disks left that way by an installer from before 1.1.2 have no
+`spatium-incomplete` mark, so those commands are the way through for
+them too.
 
 **The survivor has to boot, which takes three things beyond the array
 itself**, each of which fails differently and quietly:

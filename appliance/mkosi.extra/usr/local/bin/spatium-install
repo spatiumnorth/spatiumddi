@@ -1622,10 +1622,10 @@ _disk_wwn() {
 # no failover — an install that looks like it worked. Likewise wiping
 # one member of a live md array degrades it silently.
 _disk_hazard() {
-    local dev="$1" real base holder
+    local dev="$1" real base holder foreign="" sys="${SYS_BLOCK:-/sys/block}"
     real=$(readlink -f "$dev" 2>/dev/null || echo "$dev")
     base=$(basename "$real")
-    # A member of an assembled md array.
+    # A member of an assembled (or inactive) md array.
     #
     # #999 Part C2 — EXCEPT one that is a member of a SpatiumDDI mirror.
     # Refusing those meant a mirrored appliance could never be
@@ -1637,21 +1637,44 @@ _disk_hazard() {
     # offered with its own tag rather than blocked. Somebody ELSE's array
     # is still refused: wiping one member of it degrades it silently,
     # which is what #995 filed this for.
-    for holder in "/sys/block/$base"/holders/md* "/sys/block/$base"/*/holders/md*; do
+    #
+    # #6284 — EVERY array on the disk has to be ours, not only the first
+    # one found: a disk can carry our mirror next to somebody else's array.
+    for holder in "$sys/$base"/holders/md* "$sys/$base"/*/holders/md*; do
         [ -e "$holder" ] || continue
-        _md_array_is_ours "/dev/$(basename "$holder")" && return 0
-        printf '%s' "part of the software RAID array ${holder##*/}, which installing here would degrade"
-        return 0
+        _md_array_is_ours "/dev/$(basename "$holder")" && continue
+        foreign+=" ${holder##*/}"
     done
+    if [ -n "$foreign" ]; then
+        # shellcheck disable=SC2086  # md device names, one word each
+        _md_refusal $foreign
+        return 0
+    fi
     # One path of a multipath device: dm-multipath has claimed it.
-    for holder in "/sys/block/$base"/holders/dm-*; do
+    for holder in "$sys/$base"/holders/dm-*; do
         [ -e "$holder" ] || continue
         if [ "$(cat "$holder/dm/uuid" 2>/dev/null | cut -d- -f1)" = "mpath" ]; then
-            printf '%s' "one path of a multipath device — installing to a single path gives the installed system no failover"
+            printf '%s' "one path of a multipath device — installing to a single path gives the installed system no failover. Install to the multipath map (/dev/mapper/…) instead"
             return 0
         fi
     done
     printf ''
+}
+
+# Why arrays that are not ours stop the install, and the way out. All of a
+# disk's arrays at once, so one pair of commands clears it.
+_md_refusal() {
+    local md name what="" stop="" members="" m word="array"
+    [ "$#" -gt 1 ] && word="arrays"
+    for md in "$@"; do
+        name=$(mdadm --detail --export "/dev/$md" 2>/dev/null | sed -n 's/^MD_NAME=//p') || name=""
+        what+="${what:+, }$md${name:+ (name $name)}"
+        stop+=" /dev/$md"
+        for m in "${SYS_BLOCK:-/sys/block}/$md"/slaves/*; do
+            [ -e "$m" ] && members+=" /dev/${m##*/}"
+        done
+    done
+    printf '%s' "part of the software RAID $word $what, which this installer does not recognise as its own: installing here would destroy what is on it. If it is half of a mirror, connect the other disk and restart. If nothing on it is needed, run 'mdadm --stop$stop' and then 'mdadm --zero-superblock${members:- <members>}' in a shell, and start the installer again"
 }
 
 # #999 Part C2 — is this md array one WE built?
@@ -1659,15 +1682,52 @@ _disk_hazard() {
 # Identified by the filesystem label on the array itself: the installer
 # mkfs's the mirrored arrays with the same five labels a single-disk
 # install uses. An array carrying one of them is a SpatiumDDI layout the
-# installer knows how to stop and re-create; anything else belongs to
-# the operator and stays refused.
+# installer knows how to stop and re-create. One with no such label is
+# ours only if an install stopped before it got that far (#6284); anything
+# else belongs to the operator and stays refused.
 _md_array_is_ours() {
     local md="$1" label
     label=$(lsblk -nro LABEL "$md" 2>/dev/null | head -1)
     case "$label" in
         root_a|root_b|var|state) return 0 ;;
-        *) return 1 ;;
     esac
+    _md_array_is_unfinished_install "$md"
+}
+
+# #6284 — an array this installer created and then never put a filesystem
+# on: the install stopped between ``mdadm --create`` and mkfs. All of:
+#   * raid1, with the name _create_mirror_arrays gave it (--homehost=any
+#     --name=..., read back as "any:<name>"),
+#   * every member is the partition number that name belongs on, and
+#   * that member's disk still names partition 2 $INSTALL_INCOMPLETE_NAME
+#     (#6247): this installer wrote the table and no install on it has
+#     finished, so there is nothing on it to lose.
+# The name alone is not enough: somebody else's array may well be "var".
+_md_array_is_unfinished_install() {
+    local md="$1" sys="${SYS_BLOCK:-/sys/block}"
+    local member part num disk p2 sb name=""
+    command -v mdadm >/dev/null 2>&1 || return 1
+    local slaves=("$sys/$(basename "$(readlink -f "$md" 2>/dev/null || echo "$md")")"/slaves/*)
+    for member in "${slaves[@]}"; do
+        [ -e "$member" ] || return 1
+        num="" disk=""
+        for part in "$sys"/*/"${member##*/}"/partition; do
+            [ -e "$part" ] || continue
+            num=$(cat "$part")
+            disk=${part%/*/partition}
+        done
+        [ -n "$num" ] || return 1
+        # The member's superblock, not ``--detail``: an inactive array (one
+        # half of a pair) reports no level there.
+        sb=$(mdadm --examine --export "/dev/${member##*/}" 2>/dev/null) || return 1
+        grep -qx 'MD_LEVEL=raid1' <<<"$sb" || return 1
+        name=$(sed -n 's/^MD_NAME=any://p' <<<"$sb")
+        [ -n "$name" ] && [ "${_MD_NAMES[$num]:-}" = "$name" ] || return 1
+        p2=$(partx -g -r -o NR,NAME "/dev/${disk##*/}" 2>/dev/null \
+                | awk '$1 == 2 {print $2}') || return 1
+        [ "$p2" = "$INSTALL_INCOMPLETE_NAME" ] || return 1
+    done
+    log "md array $md ($name) is from an install that never finished; it can be replaced"
 }
 
 # #1045 — resolve a partition of THIS disk by its ext4 filesystem label.
@@ -2415,8 +2475,14 @@ pick_disk() {
         local why_not
         why_not=$(_disk_hazard "$TARGET_DISK")
         if [ -n "$why_not" ]; then
+            # The RAID refusal names every array and member (#6284): size
+            # the box to it.
+            why_not="$TARGET_DISK is $why_not."$'\n\n'"Nothing has been written."
+            why_not="$(_whiptail_scroll_hint "$why_not" 74)$why_not"
+            # shellcheck disable=SC2046  # the flag must vanish, not become ""
             whiptail --backtitle "$BACKTITLE" --title "Unsupported target" \
-                --msgbox "$TARGET_DISK is $why_not."$'\n\n'"Installing to software RAID or to a multipath LUN is not supported yet (issue #999). Pick a plain disk, or break the array / disable multipathing first."$'\n\n'"Nothing has been written." 16 74 || true
+                $(_whiptail_scroll_flag "$why_not" 74) \
+                --msgbox "$why_not" "$(_whiptail_height "$why_not" 74)" 74 || true
             continue
         fi
         local DISK_BYTES small_os=0
@@ -4479,6 +4545,30 @@ _stop_arrays_on() {
     return 0
 }
 
+# #6284 — clear a freshly made partition before it goes into an array.
+#
+# The new table puts the partitions where the old one had them, so an
+# earlier mirror's superblocks are still there, and udev assembles from
+# them as soon as the table is read: ``mdadm --create`` then fails with
+# "Device or resource busy". _stop_arrays_on cannot cover this, because it
+# zeroes the members of the disk it was given and by the time it reaches
+# the second disk the arrays are stopped. Only ever called for partitions
+# of the two disks this install has just repartitioned.
+_clear_old_member() {
+    local newpart="$1" kname holder
+    kname=$(basename "$(readlink -f "$newpart" 2>/dev/null || echo "$newpart")")
+    for holder in "${SYS_CLASS_BLOCK:-/sys/class/block}/$kname"/holders/md*; do
+        [ -e "$holder" ] || continue
+        log "Stopping md array ${holder##*/} (left over on $newpart)"
+        mdadm --stop "/dev/${holder##*/}" >> "$INSTALL_LOG" 2>&1 || \
+            log "WARN: could not stop /dev/${holder##*/}"
+    done
+    mdadm --examine "$newpart" >/dev/null 2>&1 || return 0
+    log "Erasing the old RAID superblock on $newpart"
+    mdadm --zero-superblock "$newpart" >> "$INSTALL_LOG" 2>&1 || \
+        log "WARN: could not zero the md superblock on $newpart"
+}
+
 # #999 Part C2 — build the four raid1 arrays across the two members.
 #
 # ``--metadata=1.2`` (the mdadm default, stated explicitly because the
@@ -4507,6 +4597,8 @@ _create_mirror_arrays() {
         dev1=$(partition_node "$idx" "$TARGET_DISK")
         dev2=$(partition_node "$idx" "$TARGET_DISK2")
         md=$(md_node "$idx")
+        _clear_old_member "$dev1"
+        _clear_old_member "$dev2"
         log "Creating raid1 $md from $dev1 + $dev2"
         if ! mdadm --create "$md" \
                 --level=1 --raid-devices=2 --metadata=1.2 \
@@ -5036,7 +5128,7 @@ _assert_safe_wipe_target() {
     if [ -z "$why" ]; then
         local hazard
         hazard=$(_disk_hazard "$disk")
-        [ -n "$hazard" ] && why="$what $disk is $hazard. Install to the whole disk, or to the multipath map (/dev/mapper/…) rather than one of its paths."
+        [ -n "$hazard" ] && why="$what $disk is $hazard."
     fi
 
     if [ -z "$why" ]; then
@@ -5061,8 +5153,12 @@ _assert_safe_wipe_target() {
         preseed_halt "Refusing to wipe the preseeded target disk:"$'\n\n'"$why"
     fi
     set +x
+    why+=$'\n\n'"Nothing has been written. Pick a different disk."
+    why="$(_whiptail_scroll_hint "$why" 72)$why"
+    # shellcheck disable=SC2046  # the flag must vanish, not become ""
     whiptail --backtitle "$BACKTITLE" --title "Unsafe target disk" \
-        --msgbox "$why"$'\n\n'"Nothing has been written. Pick a different disk." 14 72 \
+        $(_whiptail_scroll_flag "$why" 72) \
+        --msgbox "$why" "$(_whiptail_height "$why" 72)" 72 \
         || true
     on_cancel "pre-wipe safety check ($disk)"
 }
