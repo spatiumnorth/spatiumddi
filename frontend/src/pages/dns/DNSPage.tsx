@@ -1798,24 +1798,21 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
 
   const testMut = useMutation({
     mutationFn: () => {
-      const useStored =
-        editing && hasExistingCreds && !winPassword && !winUsername;
-      if (useStored) {
-        return dnsApi.testWindowsCredentials({
-          host,
-          server_id: server!.id,
-        });
-      }
+      // The settings as the dialog shows them. A blank user name or password
+      // is left out, so the API fills it from the stored credential (and asks
+      // for the password where that may not be sent to this address, #6300).
+      const creds: Partial<WindowsDNSCredentials> = winrmSettingsPayload({
+        port: winPort,
+        transport: winTransport ?? "ntlm",
+        useTls: winUseTLS,
+        verifyTls: winVerifyTLS,
+      });
+      if (winUsername) creds.username = winUsername;
+      if (winPassword) creds.password = winPassword;
       return dnsApi.testWindowsCredentials({
         host,
-        credentials: {
-          username: winUsername,
-          password: winPassword,
-          winrm_port: parseInt(winPort, 10) || 5985,
-          transport: winTransport,
-          use_tls: winUseTLS,
-          verify_tls: winVerifyTLS,
-        },
+        credentials: creds,
+        ...(editing && hasExistingCreds ? { server_id: server!.id } : {}),
       });
     },
     onSuccess: setTestResult,
@@ -2517,18 +2514,25 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                 disabled={
                   testMut.isPending ||
                   !host ||
-                  (!winUsername &&
-                    !(editing && hasExistingCreds && !winPassword))
+                  mustEnterWinPassword ||
+                  (!winUsername && !(editing && hasExistingCreds))
                 }
                 className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
               >
                 {testMut.isPending ? "Testing…" : "Test Connection"}
               </button>
-              {editing && hasExistingCreds && !winUsername && !winPassword && (
-                <span className="text-[11px] text-muted-foreground">
-                  will use stored credentials
-                </span>
-              )}
+              {editing &&
+                hasExistingCreds &&
+                !mustEnterWinPassword &&
+                !(winUsername && winPassword) && (
+                  <span className="text-[11px] text-muted-foreground">
+                    {winUsername
+                      ? "will use the stored password"
+                      : winPassword
+                        ? "will use the stored user name"
+                        : "will use stored credentials"}
+                  </span>
+                )}
               {testResult && (
                 <span
                   role={testResult.ok ? "status" : "alert"}

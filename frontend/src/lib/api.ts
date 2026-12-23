@@ -10514,7 +10514,8 @@ export const dhcpApi = {
       .then((r) => r.data),
   testWindowsCredentials: (body: {
     host: string;
-    credentials?: WindowsDHCPCredentials;
+    // Partial with ``server_id``: the stored credential fills the rest.
+    credentials?: Partial<WindowsDHCPCredentials>;
     server_id?: string;
   }) =>
     api
