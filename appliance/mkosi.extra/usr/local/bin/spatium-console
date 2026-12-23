@@ -3711,6 +3711,11 @@ def upgrade_status() -> tuple[str, str] | None:
         # rolls up to whatever state_val we managed to read above.
         pass
 
+    # #6220 — a power loss leaves the trigger and "in-flight" behind until the
+    # supervisor reaps them; nothing is applying after a reboot.
+    if state_val == "in-flight" and _from_an_earlier_boot(_state_stamp_age(state_text)):
+        return ("Upgrade interrupted — run it again", "bold red")
+
     # In-flight beats everything else — the trigger file's still
     # present so the runner hasn't completed (or is currently
     # mid-dd). ``state=in-flight`` confirms it.
@@ -3734,23 +3739,43 @@ def upgrade_status() -> tuple[str, str] | None:
 
 
 # P1.6 — slot-upgrade step → ordinal, for the "step N/5" progress label.
-# The host-side spatium-upgrade-slot runner writes a step name into
-# ``slot-upgrade.progress``; map the known names to a 1-based ordinal.
+# The host-side runners write a step name into ``slot-upgrade.progress``
+# (spatium-upgrade-slot: downloading / verifying / writing / bootloader;
+# spatiumddi-slot-upgrade: queued / arming); map them to a 1-based ordinal.
+# A step not listed here ("queued") is shown by name, without a number.
 _SLOT_STEPS = {
     "download": 1, "downloading": 1,
     "verify": 2, "checksum": 2, "verifying": 2,
     "writing": 3, "dd": 3,
-    "uuid": 4, "grub": 4,
-    "sync": 5, "sync-versions": 5, "finalize": 5,
+    "uuid": 4, "grub": 4, "bootloader": 4,
+    "sync": 5, "sync-versions": 5, "finalize": 5, "arming": 5,
 }
 _SLOT_STEP_COUNT = 5
+# The runner re-stamps "in-flight" every 60 s for as long as it lives.
+_SLOT_STAMP_MAX_AGE_S = 300
+UPTIME_FILE = Path("/proc/uptime")
+
+
+def _state_stamp_age(state_line: str) -> float | None:
+    """Seconds since the stamp in ``<word> <ISO time>``; None if unreadable."""
+    try:
+        return time.time() - datetime.fromisoformat(state_line.split()[1]).timestamp()
+    except (IndexError, ValueError):
+        return None
+
+
+def _from_an_earlier_boot(age: float | None) -> bool:
+    try:
+        uptime = float(UPTIME_FILE.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    return age is not None and age > uptime
 
 
 def read_slot_upgrade_progress() -> dict:
     """P1.6 — slot-upgrade progress from ``slot-upgrade.progress`` JSON
-    (``{"step": "writing", "pct": 62, "at": <unix ts>}``). {} when the file
-    is absent / unreadable / malformed. Pure file read; safe on the data
-    tier (NEVER the render path)."""
+    (``{"step": "writing", "pct": null, "at": "<ISO time>"}``). {} when the
+    file is absent / unreadable / malformed. Pure file read."""
     try:
         raw = (_RELEASE_STATE_DIR / "slot-upgrade.progress").read_text(encoding="utf-8")
         out = json.loads(raw)
@@ -3760,18 +3785,20 @@ def read_slot_upgrade_progress() -> dict:
 
 
 def active_slot_upgrade() -> dict | None:
-    """P1.6 — the progress dict IFF a slot apply is actively in flight: the
-    progress file exists and its ``at`` timestamp is fresh (<5 min). Returns
-    None when there's no file or it's stale — a crashed / finished apply
-    leaves a stale file behind, and we must not show a permanent
-    "Upgrading…" on a box that's actually idle."""
-    p = read_slot_upgrade_progress()
-    at = p.get("at")
-    if not p or not isinstance(at, (int, float)):
+    """P1.6 — the progress dict ({} if unreadable) IFF a slot apply is running,
+    else None.
+
+    #6220 — judged by the runner's ``slot-upgrade-pending.state``, not by the
+    progress file: ``at`` there is written once per step, and the write step
+    lasts minutes. "in-flight" counts while its stamp is fresh and from this
+    boot, so a killed apply does not leave a permanent "Upgrading…"."""
+    line = _read_state_line("slot-upgrade-pending.state")
+    age = _state_stamp_age(line)
+    if line.split()[:1] != ["in-flight"] or age is None:
         return None
-    if time.time() - float(at) > 300:
+    if age > _SLOT_STAMP_MAX_AGE_S or _from_an_earlier_boot(age):
         return None
-    return p
+    return read_slot_upgrade_progress()
 
 
 def _etc_overlay_missing() -> bool:
@@ -4737,6 +4764,16 @@ def render_kpi_slot(state: "DashboardState") -> Panel:
     ver_a = "incomplete write" if ver_a == "incomplete" else ver_a
     ver_b = "incomplete write" if ver_b == "incomplete" else ver_b
 
+    # #6220 — the slot carries the incomplete-write record for as long as it
+    # is being written; while the apply runs that is not a failure.
+    prog = active_slot_upgrade()
+    target = "B" if cur == "A" else "A"
+    if prog is not None:
+        if target == "A" and ver_a == "incomplete write":
+            ver_a = "being written"
+        elif target == "B" and ver_b == "incomplete write":
+            ver_b = "being written"
+
     def slot_row(letter: str, ver: str) -> Text:
         booted = letter == cur
         t = Text()
@@ -4754,15 +4791,12 @@ def render_kpi_slot(state: "DashboardState") -> Panel:
     rows = [slot_row("A", ver_a), slot_row("B", ver_b)]
 
     border = "green"
-    prog = active_slot_upgrade()
     ustatus = upgrade_status() if state.role in ("appliance", "application") else None
     nxt = state.slot_next_entry
     if prog is not None:
-        # P1.6 — a slot apply is dd'ing right now. Show which slot, the
-        # step ordinal, and a live % bar (dropped when pct is absent, e.g.
-        # a bootloader/sync step with no byte count). The target is the
-        # inactive slot.
-        target = "B" if cur == "A" else "A"
+        # P1.6 — a slot apply is running. Show which slot (the inactive
+        # one), the step ordinal, and a live % bar (dropped when pct is
+        # absent: only the download has a byte count).
         step = str(prog.get("step", "")).lower()
         step_n = _SLOT_STEPS.get(step)
         pct = prog.get("pct")
@@ -5473,13 +5507,20 @@ def _start_power_action(console: Console, state: "DashboardState | None", action
         console.print(f"\n\n[bold yellow]{msg}[/bold yellow]\n")
 
 
+def _power_question(question: str) -> str:
+    """#6220 — say so when the reboot or power-off would cut an upgrade off."""
+    if active_slot_upgrade() is None:
+        return question
+    return f"An OS upgrade is running and will not finish. {question}"
+
+
 def do_reboot(console: Console, state: "DashboardState | None" = None) -> None:
-    if confirm_modal(console, "Reboot the appliance now?"):
+    if confirm_modal(console, _power_question("Reboot the appliance now?")):
         _start_power_action(console, state, "reboot", "Rebooting")
 
 
 def do_shutdown(console: Console, state: "DashboardState | None" = None) -> None:
-    if confirm_modal(console, "Power off the appliance now?"):
+    if confirm_modal(console, _power_question("Power off the appliance now?")):
         _start_power_action(console, state, "poweroff", "Powering off")
 
 
