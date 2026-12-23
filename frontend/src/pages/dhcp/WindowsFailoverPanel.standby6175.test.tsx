@@ -1,9 +1,9 @@
 /**
  * @vitest-environment jsdom
  *
- * Windows has no -ServerRole on Set-DhcpServerv4Failover (#6175): a change to
- * hot standby makes the server it runs on Active, so the Edit dialog's role
- * picks the side and no server_role is sent.
+ * Windows has no -ServerRole on Set-DhcpServerv4Failover (#6175) and keeps the
+ * roles fixed when the relationship was created, so the Edit dialog offers no
+ * role on a change to hot standby and sends none.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -85,10 +85,7 @@ afterEach(() => {
 });
 
 describe("Changing a relationship to hot standby", { timeout: 30000 }, () => {
-  it.each([
-    ["Active", "a"],
-    ["Standby", "b"],
-  ])("with dhcp1 as %s it runs on side %s", async (role, serverId) => {
+  it("offers no role and sends none", async () => {
     render(
       <QueryClientProvider client={new QueryClient()}>
         <WindowsFailoverPanel groupId="g-1" />
@@ -100,9 +97,8 @@ describe("Changing a relationship to hot standby", { timeout: 30000 }, () => {
     fireEvent.change(await screen.findByDisplayValue("Load balance"), {
       target: { value: "HotStandby" },
     });
-    fireEvent.change(screen.getByDisplayValue("Active"), {
-      target: { value: role },
-    });
+    expect(screen.queryByDisplayValue("Active")).toBeNull();
+    screen.getByText(/role fixed when the\s+relationship was created/);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(h.update).toHaveBeenCalled(), {
       timeout: 10000,
@@ -110,7 +106,7 @@ describe("Changing a relationship to hot standby", { timeout: 30000 }, () => {
     expect(h.update).toHaveBeenCalledWith("g-1", "dhcp1-dhcp2", {
       mode: "HotStandby",
       reserve_percent: 5,
-      server_id: serverId,
+      server_id: "a",
     });
   });
 });

@@ -382,13 +382,15 @@ async def update_relationship(
     """``Set-DhcpServerv4Failover`` on one side.
 
     Windows applies ``load_balance_percent`` to the server the cmdlet runs on
-    (the partner gets the complement), and a change into hot standby makes that
-    server the Active one, so either must say which side it means —
+    (the partner gets the complement), so it must say which side it means —
     ``server_id`` — or the outcome would depend on which side SpatiumDDI
     happened to pick. Otherwise any drivable side will do.
 
-    The cmdlet has no ``-ServerRole`` (#6175): ``server_role`` is accepted only
-    when it says what the result will be anyway, and is never sent.
+    The cmdlet has no ``-ServerRole`` (#6175), and a change into hot standby
+    does NOT make the server it runs on Active: Windows gives each side the
+    role fixed when the relationship was created, whichever side runs it
+    (checked on Server 2025). So ``server_role`` is accepted only when it names
+    the role the side already has, and is never sent.
     """
     sides, rows = await _relationship_sides(db, group, name)
     if not any(v is not None for v in changes.values()):
@@ -396,6 +398,9 @@ async def update_relationship(
     new_mode = changes.get("mode")
     switching = new_mode == "HotStandby" and new_mode != rows[0].mode
     changes = dict(changes)
+    # Windows refuses the mode a relationship already has ("already in ... mode").
+    if new_mode == rows[0].mode:
+        changes["mode"] = None
     role = changes.pop("server_role", None)
     _validate_tuning(
         mode=new_mode,
@@ -406,21 +411,20 @@ async def update_relationship(
         state_switch_interval_seconds=changes.get("state_switch_interval_seconds"),
         require_role=False,
     )
-    per_side = switching or role is not None or changes.get("load_balance_percent") is not None
+    per_side = role is not None or changes.get("load_balance_percent") is not None
     if per_side and server_id is None:
         raise WindowsServingRefused(
-            "load_balance_percent and server_role are one side's values, and a change to "
-            "hot standby makes the server it runs on Active — say which side with server_id."
+            "load_balance_percent and server_role are one side's values — say which side "
+            "with server_id."
         )
     if server_id is not None:
         server, rel = _pick_side(sides, rows, server_id, "server the change runs on")
         _assert_manageable(server)
-        if role is not None and role != ("Active" if switching else rel.server_role):
+        if role is not None and (switching or role != rel.server_role):
             raise WindowsServingRefused(
-                f"server_role '{role}' cannot be set on {server.name}. Windows cannot change "
-                f"the role of an existing hot-standby relationship (delete it and create it "
-                f"again), and a change into hot standby makes the server it runs on Active — "
-                f"give the server_id of the side that should be Active."
+                f"server_role '{role}' cannot be set on {server.name}. Windows gives each side "
+                f"the role fixed when the relationship was created, also after a change of "
+                f"mode. Leave server_role out, or delete the relationship and create it again."
             )
     else:
         runnable = [s for s in sides if failover_management_blocker(s) is None]

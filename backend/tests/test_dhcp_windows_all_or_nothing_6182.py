@@ -297,7 +297,7 @@ async def test_failover_create_cannot_prompt_and_update_sends_no_server_role(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("role", "status"), [(None, 200), ("Active", 200), ("Standby", 422)])
+@pytest.mark.parametrize(("role", "status"), [(None, 200), ("Active", 422), ("Standby", 422)])
 async def test_switching_to_hot_standby_needs_no_role(
     client: AsyncClient,
     db_session: AsyncSession,
@@ -326,7 +326,8 @@ async def test_switching_to_hot_standby_needs_no_role(
 
     monkeypatch.setattr(fo_manage, "get_driver", lambda _n: _Drv())
     monkeypatch.setattr(fo_manage, "failover_management_blocker", lambda _s: None)
-    body: dict[str, Any] = {"mode": "HotStandby", "server_id": str(w["dhcp1"].id)}
+    # Windows keeps the roles fixed at creation, so no side has to be named.
+    body: dict[str, Any] = {"mode": "HotStandby"}
     if role:
         body["server_role"] = role
     resp = await client.patch(
@@ -337,3 +338,38 @@ async def test_switching_to_hot_standby_needs_no_role(
     assert resp.status_code == status, resp.text
     if status == 200:
         assert sent == {"name": "r", "mode": "HotStandby"}
+
+
+@pytest.mark.asyncio
+async def test_the_mode_a_relationship_already_has_is_not_sent(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.dhcp import windows_failover_manage as fo_manage
+
+    w = await _world(db_session)
+    token = await _token(db_session)
+    await _observe(db_session, w["dhcp1"], [_rel("r", "dhcp2")])
+    await db_session.commit()
+    sent: dict[str, Any] = {}
+
+    class _Drv:
+        async def update_failover_relationship(self, server: Any, **kw: Any) -> Any:
+            sent.update(kw)
+            return {"ok": True, "error": None, "relationships": []}
+
+        async def get_scopes(self, server: Any) -> list[Any]:
+            return []
+
+        async def get_failover_relationships(self, server: Any) -> Any:
+            return {"ok": True, "error": None, "relationships": []}
+
+    monkeypatch.setattr(fo_manage, "get_driver", lambda _n: _Drv())
+    monkeypatch.setattr(fo_manage, "failover_management_blocker", lambda _s: None)
+    resp = await client.patch(
+        f"/api/v1/dhcp/server-groups/{w['group'].id}/failover/relationships/r",
+        json={"mode": "LoadBalance", "max_client_lead_time_seconds": 1800},
+        headers=_auth(token),
+    )
+    assert resp.status_code == 200, resp.text
+    assert sent.get("mode") is None
+    assert sent["max_client_lead_time_seconds"] == 1800

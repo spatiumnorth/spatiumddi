@@ -77,8 +77,8 @@ export function RelationshipModal({
   // Windows applies a load-balance share to the server the cmdlet runs on, so
   // an edit runs on — and shows the values of — one named side. For a create
   // that side is the server it is created on. A hot-standby role is chosen at
-  // create; a change INTO hot standby makes the server it runs on Active, and
-  // the role of an existing hot-standby pair cannot be changed (#6175).
+  // create and Windows keeps it: a change INTO hot standby does not take one,
+  // and the role of an existing hot-standby pair cannot be changed (#6175).
   const editSide = relationship?.sides[0];
   const currentMode = relationship?.mode as DHCPFailoverMode | undefined;
   const [name, setName] = useState(relationship?.name ?? "");
@@ -126,6 +126,7 @@ export function RelationshipModal({
   });
 
   const roleFixed = editing && currentMode === "HotStandby";
+  const switchingToStandby = editing && !roleFixed && mode === "HotStandby";
 
   const action = useFailoverAction(groupId, (r) => {
     onDone(r);
@@ -167,12 +168,7 @@ export function RelationshipModal({
     }
     if (modeChanged) body.mode = mode;
     if (Object.keys(body).length === 0) return null;
-    // The role picks the side the switch runs on: that one becomes Active.
-    const runsOn =
-      modeChanged && mode === "HotStandby" && role === "Standby"
-        ? relationship!.sides[1]
-        : editSide;
-    body.server_id = runsOn?.server_id ?? null;
+    body.server_id = editSide?.server_id ?? null;
     return body as DHCPFailoverRelationshipUpdate;
   };
   const mut = useMutation(
@@ -323,31 +319,34 @@ export function RelationshipModal({
             </Field>
           ) : (
             <div className="grid grid-cols-2 gap-3">
-              <Field
-                label={`${sideName}'s role`}
-                hint={
-                  roleFixed
-                    ? "Windows cannot change it. Delete the relationship and create it again."
-                    : undefined
-                }
-              >
-                <select
-                  className={inputCls}
-                  value={role}
-                  disabled={roleFixed}
-                  onChange={(e) =>
-                    setRole(e.target.value as "Active" | "Standby")
+              {switchingToStandby ? (
+                <p className="text-xs text-muted-foreground">
+                  Windows gives each server the role fixed when the relationship
+                  was created. To choose the roles, delete the relationship and
+                  create it again.
+                </p>
+              ) : (
+                <Field
+                  label={`${sideName}'s role`}
+                  hint={
+                    roleFixed
+                      ? "Windows cannot change it. Delete the relationship and create it again."
+                      : undefined
                   }
                 >
-                  <option value="Active">Active</option>
-                  <option
-                    value="Standby"
-                    disabled={editing && relationship!.sides.length < 2}
+                  <select
+                    className={inputCls}
+                    value={role}
+                    disabled={roleFixed}
+                    onChange={(e) =>
+                      setRole(e.target.value as "Active" | "Standby")
+                    }
                   >
-                    Standby
-                  </option>
-                </select>
-              </Field>
+                    <option value="Active">Active</option>
+                    <option value="Standby">Standby</option>
+                  </select>
+                </Field>
+              )}
               <Field label="Reserve (%)">
                 <input
                   type="number"

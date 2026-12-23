@@ -5,5 +5,5 @@
   Windows refuses is undone on every server of the group, and one that
   cannot be reached is found before anything is written. Creating a
   failover relationship no longer hangs, and changing one to hot standby
-  works: the server the change runs on becomes Active. An address import
+  works; Windows keeps the roles fixed when the relationship was created. An address import
   no longer keeps Static DHCP addresses that Windows refused to reserve.
