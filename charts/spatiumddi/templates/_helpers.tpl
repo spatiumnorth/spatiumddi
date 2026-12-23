@@ -1563,3 +1563,24 @@ generated on this render. Empty (required ref) otherwise.
 {{- printf "%s-agent-keys" (include "spatiumddi.fullname" .) -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+#6289 — the startup probe of the api's process (the api and the slot-image
+mirror). Takes the merged ``probes`` map; renders nothing with
+``startup.enabled: false``. The numbers are repeated here so that a values set
+without the key (``helm upgrade --reuse-values`` from an older release) still
+gets the probe. mergeOverwrite keeps an explicit 0 / false.
+*/}}
+{{- define "spatiumddi.apiStartupProbe" -}}
+{{- $p := mergeOverwrite (dict "enabled" true "initialDelaySeconds" 0 "periodSeconds" 5 "timeoutSeconds" 5 "failureThreshold" 120) (deepCopy (.startup | default dict)) -}}
+{{- if $p.enabled }}
+startupProbe:
+  httpGet:
+    path: /health/live
+    port: http
+  initialDelaySeconds: {{ $p.initialDelaySeconds }}
+  periodSeconds: {{ $p.periodSeconds }}
+  timeoutSeconds: {{ $p.timeoutSeconds }}
+  failureThreshold: {{ $p.failureThreshold }}
+{{- end }}
+{{- end -}}
