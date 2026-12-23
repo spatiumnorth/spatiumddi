@@ -191,19 +191,50 @@ async def another_client_holds_address(
     return res.first() is not None
 
 
+async def another_lease_declined(db: AsyncSession, lease: DHCPLease, *, now: datetime) -> bool:
+    """Is ``lease``'s address held by a declined lease still in probation? (#6096)
+
+    On this server or a partner of its group: something else on the network
+    uses the address, so ending an older lease of it must not free it in IPAM.
+    """
+    group_id = (
+        select(DHCPServer.server_group_id).where(DHCPServer.id == lease.server_id).scalar_subquery()
+    )
+    res = await db.execute(
+        select(DHCPLease.id)
+        .join(DHCPServer, DHCPServer.id == DHCPLease.server_id)
+        .where(
+            DHCPLease.ip_address == lease.ip_address,
+            DHCPLease.id != lease.id,
+            DHCPLease.state == "declined",
+            DHCPLease.expires_at > now,
+            or_(
+                DHCPLease.server_id == lease.server_id,
+                DHCPServer.server_group_id == group_id,
+            ),
+        )
+        .limit(1)
+    )
+    return res.first() is not None
+
+
 async def address_still_held(db: AsyncSession, lease: DHCPLease, *, now: datetime) -> bool:
     """Does anything besides ``lease`` still hold its address?
 
     Either a partner server of the group (:func:`peer_holds_active_lease`,
     #1110) or another client on the same server
-    (:func:`another_client_holds_address`, #1318). The IPAM mirror and its
+    (:func:`another_client_holds_address`, #1318), or a declined lease in
+    probation (:func:`another_lease_declined`, #6096). The IPAM mirror and its
     DDNS records belong to the address, so every path that tears them down
     when a lease ends asks this one question: the lease-event release, the
     expiry sweep and :func:`purge_lease`.
     """
-    return await peer_holds_active_lease(db, lease, now=now) or await another_client_holds_address(
-        db, lease, now=now
-    )
+    if await peer_holds_active_lease(db, lease, now=now):
+        return True
+    if await another_client_holds_address(db, lease, now=now):
+        return True
+    # A declined lease's own decline is not held up by a partner's copy of it.
+    return lease.state != "declined" and await another_lease_declined(db, lease, now=now)
 
 
 async def purge_lease(

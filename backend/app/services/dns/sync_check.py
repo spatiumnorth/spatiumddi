@@ -6,7 +6,9 @@ Drift buckets:
 - **missing**:    IPAM expects an A or PTR record (allocated IP with hostname
                   + an effective forward/reverse zone), but no record exists
                   (either ``ip.dns_record_id`` is NULL, or it points to a row
-                  that was deleted out-of-band).
+                  that was deleted out-of-band). Not an ``available`` address
+                  still carrying a released client's MAC or DUID, which is
+                  listed in ``held_back`` instead (#6134).
 - **mismatched**: A record exists for the IP but its name/value differs from
                   what IPAM would create today (e.g. hostname was renamed but
                   the record didn't update, or someone edited the record
@@ -121,6 +123,17 @@ class BlockedItem:
 
 
 @dataclass
+class HeldBackItem:
+    """A released address whose name is not published automatically (#6134)."""
+
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    # Its host records exist and keep answering; False means they are not there.
+    published: bool
+
+
+@dataclass
 class DriftReport:
     subnet_id: uuid.UUID
     forward_zone_id: uuid.UUID | None
@@ -143,6 +156,9 @@ class DriftReport:
     # while their reverse zone is pinned to one view: the PTR answers there
     # only, and the other views get none. None otherwise.
     reverse_view_gap: str | None = None
+    # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+    # nothing is created or deleted for them, and the operator is told.
+    held_back: list[HeldBackItem] = field(default_factory=list)
 
 
 # ── Effective DNS resolution (duplicated minimally to avoid a router import) ─
@@ -833,6 +849,7 @@ async def _aggregate(db: AsyncSession, subnet_ids: Sequence[uuid.UUID]) -> Drift
         agg.mismatched.extend(sub_report.mismatched)
         agg.stale.extend(sub_report.stale)
         agg.blocked.extend(sub_report.blocked)
+        agg.held_back.extend(sub_report.held_back)
     return agg
 
 
@@ -1631,7 +1648,54 @@ async def compute_subnet_dns_drift(
         )
 
     report.missing = await _drop_operator_held(db, report.missing)
+    _hold_back_released(report, ips, recs_by_ip)
     return report
+
+
+def is_released_address(ip: IPAddress) -> bool:
+    """A free address that still carries a client's MAC or DUID (#6134).
+
+    Its holder released it (before #6134, a deleted DHCP reservation left the
+    name too), so publishing its name would answer for a host that is gone. An
+    ``available`` address with a name alone, one an operator typed, is not one.
+    """
+    return bool(ip.status == "available" and (ip.mac_address or ip.duid) and not ip.auto_from_lease)
+
+
+def _hold_back_released(
+    report: DriftReport,
+    ips: Sequence[IPAddress],
+    recs_by_ip: dict[uuid.UUID, list[DNSRecord]],
+) -> None:
+    """Move released addresses out of ``missing`` and into ``held_back`` (#6134).
+
+    Said rather than silently skipped. An address whose name is still published
+    (an earlier sync republished it, or an operator typed the MAC and the name)
+    is listed too: the two cannot be told apart, so it is not called stale.
+    """
+    released = {ip.id: ip for ip in ips if is_released_address(ip) and (ip.hostname or "").strip()}
+    if not released:
+        return
+    unpublished = {m.ip_id for m in report.missing if m.ip_id in released}
+    report.missing = [m for m in report.missing if m.ip_id not in released]
+    # One whose name a CNAME holds as well (#6090) is said here only: deleting
+    # the CNAME, as the other list advises, would not publish it.
+    unpublished |= {b.ip_id for b in report.blocked if b.ip_id in released}
+    report.blocked = [b for b in report.blocked if b.ip_id not in released]
+    for ip_id, ip in released.items():
+        published = any(
+            not r.ip_alias and r.record_type in ("A", "AAAA", "PTR")
+            for r in recs_by_ip.get(ip_id, [])
+        )
+        if published or ip_id in unpublished:
+            report.held_back.append(
+                HeldBackItem(
+                    ip_id=ip_id,
+                    ip_address=str(ip.address),
+                    hostname=ip.hostname or "",
+                    published=published,
+                )
+            )
 
 
 def _rr_identity(

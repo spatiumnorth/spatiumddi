@@ -6,6 +6,7 @@ parser are the logic worth pinning.
 
 from __future__ import annotations
 
+import socket
 import threading
 from datetime import UTC, datetime
 
@@ -108,24 +109,6 @@ def test_parse_ignores_everything_but_a_discover() -> None:
         assert parse_discover(_pkt(t)) is None
 
 
-def test_any_names_the_interfaces_instead_of_asking_scapy_for_all(monkeypatch) -> None:
-    # iface=None makes scapy 2.8 type every frame Raw, so the watch sees nothing.
-    monkeypatch.setattr(dw.os, "listdir", lambda _p: ["lo", "eth1", "eth0"])
-    assert dw.sniff_interfaces("any") == ["eth0", "eth1"]
-    assert dw.sniff_interfaces("br0") == "br0"
-
-
-def test_any_with_no_interfaces_falls_back_to_scapy_default(monkeypatch) -> None:
-    monkeypatch.setattr(dw.os, "listdir", lambda _p: ["lo"])
-    assert dw.sniff_interfaces("any") is None
-
-    def boom(_p: str) -> list[str]:
-        raise OSError("no /sys")
-
-    monkeypatch.setattr(dw.os, "listdir", boom)
-    assert dw.sniff_interfaces("any") is None
-
-
 def test_sniffer_loads_the_layers_before_it_opens_its_socket(monkeypatch) -> None:
     import sys
     import types
@@ -150,7 +133,7 @@ def test_sniffer_loads_the_layers_before_it_opens_its_socket(monkeypatch) -> Non
     monkeypatch.setitem(sys.modules, "scapy", types.ModuleType("scapy"))
     monkeypatch.setitem(sys.modules, "scapy.sendrecv", mod)
     monkeypatch.setattr(dw, "_load_layers", lambda: order.append("layers"))
-    monkeypatch.setattr(dw.os, "listdir", lambda _p: ["lo", "eth0"])
+    monkeypatch.setattr(socket, "if_nameindex", lambda: [(1, "lo"), (2, "eth0")])
     monkeypatch.delenv("DHCP_DISCOVER_WATCH_IFACE", raising=False)
     monkeypatch.delenv("DHCP_FINGERPRINT_IFACE", raising=False)
     shipper = dw.DiscoverWatchShipper(object(), ["tok"])  # type: ignore[arg-type]

@@ -469,3 +469,29 @@ async def test_an_ipv6_name_held_by_a_cname_is_refused(
     for r in refused:
         assert r.status_code == 409, r.text
         assert "AAAA record" in r.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_released_address_is_listed_once_as_held_back(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Deleting the CNAME would not publish a released address (#6134), so it is
+    not listed with that advice as well."""
+    headers, sid, zone = await _setup(client, db_session)
+    db_session.add(_cname(zone, "held"))
+    db_session.add(
+        IPAddress(
+            subnet_id=uuid.UUID(sid),
+            address=ADDR,
+            status="available",
+            hostname="held",
+            mac_address="02:00:00:00:60:90",
+            forward_zone_id=zone.id,
+        )
+    )
+    await db_session.commit()
+
+    report = await _preview(client, headers, sid)
+
+    assert report["blocked"] == [] and report["missing"] == []
+    assert [(h["ip_address"], h["published"]) for h in report["held_back"]] == [(ADDR, False)]
