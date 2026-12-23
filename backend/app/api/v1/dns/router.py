@@ -3971,6 +3971,7 @@ async def test_windows_credentials_endpoint(
         stored Fernet-encrypted credentials are decrypted and used.
     """
     if body.credentials is not None:
+        host = body.host
         creds = body.credentials.model_dump(exclude_none=True)
         if not creds.get("username") or not creds.get("password"):
             # Partial patch (e.g. transport-only) → merge with stored
@@ -4005,12 +4006,12 @@ async def test_windows_credentials_endpoint(
             )
             existing.update(creds)
             creds = existing
+            host = host or srv.host
         creds.setdefault("transport", "ntlm")
         creds.setdefault("use_tls", False)
         creds.setdefault("verify_tls", False)
         # #426: HTTPS WinRM listens on 5986, not 5985 — derive from use_tls.
         creds.setdefault("winrm_port", 5986 if creds.get("use_tls") else 5985)
-        host = body.host
     elif body.server_id is not None:
         srv = await db.get(DNSServer, body.server_id)
         if srv is None:
@@ -4031,6 +4032,8 @@ async def test_windows_credentials_endpoint(
             detail="Provide either 'credentials' (dry-run) or 'server_id' (stored)",
         )
 
+    if not host:
+        raise HTTPException(status_code=400, detail="host is required")
     ok, msg = await test_winrm_credentials(host, creds)
     return TestResult(ok=ok, message=msg)
 
