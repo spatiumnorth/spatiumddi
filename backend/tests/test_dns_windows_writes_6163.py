@@ -110,7 +110,8 @@ async def test_cmdlet_write_restores_what_it_removed(win: _Windows, batched: boo
     else:
         await _apply(change)
     (script,) = win.writes
-    assert script.index("Remove-DnsServerResourceRecord") < script.index("catch")
+    caught = re.search(r"\$f\s*=\s*\$_", script)
+    assert caught and script.index("Remove-DnsServerResourceRecord") < caught.start()
     assert "-InputObject" in script
     assert "restoring the previous records also failed" in script
 

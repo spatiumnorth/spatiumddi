@@ -12,7 +12,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from app.drivers._winrm import MAX_ENCODED_COMMAND, encoded_command_len
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from app.drivers.dns.windows import _pack_record_chunks, _ps_apply_record, _ps_apply_record_batch
 from tests.test_dns_agentless_rrset import _batch_payload
@@ -83,14 +82,11 @@ def test_batch_cname_delete_has_no_value() -> None:
     assert "dv" not in ops[0]
 
 
-def test_value_delete_batches_fit_the_encoded_command_budget() -> None:
+def test_value_deletes_are_batched_by_count_not_by_command_length() -> None:
     eligible = [(i, _del(f"10.0.{i // 250}.{i % 250 + 1}")) for i in range(60)]
     chunks = _pack_record_chunks(eligible)
-    assert len(chunks) > 1
-    for chunk in chunks:
-        assert encoded_command_len(_ps_apply_record_batch([c for _, c in chunk])) <= (
-            MAX_ENCODED_COMMAND
-        )
+    assert [len(c) for c in chunks] == [25, 25, 10]
+    assert [i for c in chunks for i, _ in c] == list(range(60))
 
 
 # ── Path A: RFC 2136 (no WinRM credentials) ──────────────────────────

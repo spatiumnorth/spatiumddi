@@ -45,9 +45,6 @@ import dns.rdataclass
 import dns.rdatatype
 from app.core.crypto import decrypt_dict
 from app.drivers._winrm import (
-    MAX_ENCODED_COMMAND,
-    WinRMCommandTooLong,
-    encoded_command_len,
     ps_single_quote,
     ps_single_quote_escape,
 )
@@ -72,6 +69,7 @@ from app.drivers.dns.base import (
     RecordChange,
     RecordChangeResult,
     RecordData,
+    RRsetMember,
     ServerOptions,
     TsigKey,
     ZoneData,
@@ -121,17 +119,22 @@ _SUPPORTED_RECORD_TYPES = (
 _TARGET_TYPES = frozenset({"CNAME", "NS", "PTR", "MX", "SRV"})
 
 
-# Hard upper bound on ops per WinRM round-trip in the batch dispatcher
-# (``apply_record_changes``). This is a sanity cap only — the REAL gate
-# is the encoded-command-line budget (CMD.EXE ~8191 chars; see
-# app/drivers/_winrm.py). #426: ``_pack_record_chunks`` packs each chunk
-# under ``MAX_ENCODED_COMMAND`` by measuring the actual built script, so
-# a chunk of large TXT (DKIM/SPF/DMARC) records can't silently overflow
-# the cmdline — the previous fixed count of 6 had no length check and a
-# few big TXT records would blow the cap and fail the whole chunk.
-# **To go much higher**, switch pywinrm for pypsrp: PSRP uses the WSMan
-# Runspace protocol instead of CMD.EXE and removes the 8K ceiling.
+# Ops per WinRM round-trip in the batch dispatcher (``apply_record_changes``).
+# A script over the CMD.EXE command-line budget (#426) is sent on stdin, so
+# this bounds how much one round trip carries, not its encoded size.
 _WINRM_MAX_BATCH_OPS = 25
+
+
+# One record write at a time on a server. A write removes a name's records and
+# adds the new set, so two scripts running together each saw the other's
+# half-done set and could leave the name with a few values or none. The API and
+# the worker are separate processes, so the lock lives on the Windows server;
+# it is released when the script's process ends.
+_PS_WRITE_LOCK = (
+    "$m=New-Object Threading.Mutex($false,'Global\\SpatiumDDI-DNS-write')\n"
+    "try{$g=$m.WaitOne(110000)}catch [Threading.AbandonedMutexException]{$g=$true}\n"
+    "if(-not $g){throw 'Another record write is still running on this server.'}\n"
+)
 
 
 def _strip_txt_quotes(value: str) -> str:
@@ -200,13 +203,14 @@ def _qualified(change: RecordChange) -> RecordChange:
     zone = (change.zone_name or "").rstrip(".")
     rrset = change.rrset
     if rrset is not None:
-        rrset = dataclasses.replace(
-            rrset,
-            members=tuple(
-                dataclasses.replace(m, value=_qualify_target(rtype, m.value, zone))
-                for m in rrset.members
-            ),
-        )
+        # ``host1`` and ``host1.<zone>.`` are one record once qualified, and
+        # Windows refuses the second add, which failed every write at the name.
+        members: dict[tuple[str, Any, Any, Any], RRsetMember] = {}
+        for m in rrset.members:
+            value = _qualify_target(rtype, m.value, zone)
+            key = (value.lower().rstrip("."), m.priority, m.weight, m.port)
+            members.setdefault(key, dataclasses.replace(m, value=value))
+        rrset = dataclasses.replace(rrset, members=tuple(members.values()))
     record = dataclasses.replace(
         change.record, value=_qualify_target(rtype, change.record.value, zone)
     )
@@ -253,47 +257,22 @@ def _desired_after(change: RecordChange, current: list[RecordData]) -> list[Reco
 
 
 def _pack_blocks(blocks: list[str]) -> list[list[int]]:
-    """Indexes of ``blocks`` packed into scripts under the command budget."""
-    chunks: list[list[int]] = []
-    current: list[int] = []
-    for i in range(len(blocks)):
-        trial = [*current, i]
-        script = blocks_script([blocks[j] for j in trial])
-        if current and encoded_command_len(script) > MAX_ENCODED_COMMAND:
-            chunks.append(current)
-            current = [i]
-        else:
-            current = trial
-    if current:
-        chunks.append(current)
-    return chunks
+    """Indexes of ``blocks``, ``_WINRM_MAX_BATCH_OPS`` to a script."""
+    size = _WINRM_MAX_BATCH_OPS
+    return [list(range(len(blocks)))[i : i + size] for i in range(0, len(blocks), size)]
 
 
 def _pack_record_chunks(
     eligible: list[tuple[int, RecordChange]],
 ) -> list[list[tuple[int, RecordChange]]]:
-    """Greedily pack ``(orig_idx, change)`` pairs into chunks whose built
-    PowerShell batch script stays under the encoded-command budget (and
-    the ``_WINRM_MAX_BATCH_OPS`` sanity cap). A single op that won't fit
-    even alone still ships as a one-op chunk; the dispatcher catches the
-    resulting WinRMCommandTooLong and fails just that op (#426)."""
-    chunks: list[list[tuple[int, RecordChange]]] = []
-    current: list[tuple[int, RecordChange]] = []
+    """``(orig_idx, change)`` pairs, ``_WINRM_MAX_BATCH_OPS`` to a script.
 
-    def fits(candidate: list[tuple[int, RecordChange]]) -> bool:
-        script = _ps_apply_record_batch([c for _, c in candidate])
-        return encoded_command_len(script) <= MAX_ENCODED_COMMAND
-
-    for pair in eligible:
-        trial = current + [pair]
-        if current and (len(trial) > _WINRM_MAX_BATCH_OPS or not fits(trial)):
-            chunks.append(current)
-            current = [pair]
-        else:
-            current = trial
-    if current:
-        chunks.append(current)
-    return chunks
+    A script over the command-line budget goes over stdin (``_run_ps``), so
+    the chunks are no longer cut to fit it: with the restore-on-failure code
+    in the wrapper, only one to six records fitted a command line, and a bulk
+    edit of a few hundred took minutes of round trips."""
+    size = _WINRM_MAX_BATCH_OPS
+    return [eligible[i : i + size] for i in range(0, len(eligible), size)]
 
 
 class WindowsDNSDriver(DNSDriver):
@@ -495,7 +474,7 @@ class WindowsDNSDriver(DNSDriver):
             if not result.ok:
                 raise RuntimeError(f"windows_dns: {result.error}")
         else:
-            await asyncio.to_thread(_run_ps, server, creds, _ps_apply_record(sent))
+            await asyncio.to_thread(_run_ps, server, creds, _PS_WRITE_LOCK + _ps_apply_record(sent))
         logger.info(
             "windows_dns.apply_record_change",
             path="winrm",
@@ -578,22 +557,10 @@ class WindowsDNSDriver(DNSDriver):
             covers.append([i])
 
         for chunk in _pack_blocks(blocks):
-            script = blocks_script([blocks[j] for j in chunk])
+            script = _PS_WRITE_LOCK + blocks_script([blocks[j] for j in chunk])
             stand_ins = [changes[covers[j][0]] for j in chunk]
             # ``change_index`` inside each block is its position in ``blocks``.
-            try:
-                raw = await asyncio.to_thread(_run_ps, server, creds, script)
-            except WinRMCommandTooLong:
-                # One block that does not fit alone (a very long TXT value).
-                for j in chunk:
-                    errors.update(
-                        dict.fromkeys(
-                            covers[j],
-                            "these values are too long to publish over WinRM in one "
-                            "command, so nothing was changed",
-                        )
-                    )
-                continue
+            raw = await asyncio.to_thread(_run_ps, server, creds, script)
             outcomes = _parse_record_batch_results(raw, stand_ins, indexes=chunk)
             for j, outcome in zip(chunk, outcomes, strict=True):
                 if not outcome.ok:
@@ -620,8 +587,8 @@ class WindowsDNSDriver(DNSDriver):
         Routing matches the singular path:
 
         * On a server with credentials, A / AAAA / CNAME / PTR / MX / SRV /
-          delegation NS are packed by ``_pack_record_chunks`` under the
-          encoded-command budget (#426), one script per chunk; TXT, NAPTR,
+          delegation NS are packed by ``_pack_record_chunks``, one script per
+          chunk; TXT, NAPTR,
           CAA, SSHFP, TLSA and the apex NS go through ``_apply_blocks_winrm``.
         * Everything else (an unsupported type, or any record on a
           credentials-less server) falls through to the RFC 2136 path.
@@ -674,28 +641,16 @@ class WindowsDNSDriver(DNSDriver):
         if rfc2136_ops:
             await asyncio.gather(*(_one_rfc2136(i, c) for i, c in rfc2136_ops))
 
-        # WinRM dispatch — chunked into single-script round trips. #426:
-        # pack each chunk under the encoded-command-line budget instead of a
-        # fixed op count, so a chunk of large TXT (DKIM/SPF/DMARC) records
-        # can't silently overflow the CMD.EXE cap. An over-budget single op
-        # fails just itself; nothing aborts the whole reconcile.
+        # WinRM dispatch — chunked into single-script round trips.
         if winrm_eligible:
             creds = _load_credentials(server)
             chunks = _pack_record_chunks(winrm_eligible)
             total_chunks = len(chunks)
             for chunk_index, chunk in enumerate(chunks):
                 batch_changes = [c for _, c in chunk]
-                script = _ps_apply_record_batch(batch_changes)
-                try:
-                    raw = await asyncio.to_thread(_run_ps, server, creds, script)
-                    batch_results = _parse_record_batch_results(raw, batch_changes)
-                except WinRMCommandTooLong as exc:
-                    # 1-op chunk that still won't fit (an absurd TXT value) —
-                    # fail just it, keep the rest of the reconcile going.
-                    batch_results = [
-                        RecordChangeResult(ok=False, change=c, error=str(exc))
-                        for c in batch_changes
-                    ]
+                script = _PS_WRITE_LOCK + _ps_apply_record_batch(batch_changes)
+                raw = await asyncio.to_thread(_run_ps, server, creds, script)
+                batch_results = _parse_record_batch_results(raw, batch_changes)
                 ok_count = sum(1 for r in batch_results if r.ok)
                 failed_count = len(batch_results) - ok_count
                 logger.info(
@@ -1213,8 +1168,14 @@ def _run_ps(server: Any, creds: dict[str, Any], script: str) -> str:
     Thin wrapper over the shared :func:`app.drivers._winrm.run_ps`
     chokepoint (transport/TLS/timeout/size-budget). Blocking — call via
     ``asyncio.to_thread``.
+
+    A script too long for a command line goes over stdin: one RRset, or the
+    read of one long-named zone, cannot be split, and putting the old records
+    back doubles the size of a write.
     """
-    return _winrm_run_ps(getattr(server, "host", ""), creds, script, op_label="dns")
+    return _winrm_run_ps(
+        getattr(server, "host", ""), creds, script, op_label="dns", stdin_if_too_long=True
+    )
 
 
 def _parse_zones(raw: str) -> list[dict[str, Any]]:
@@ -1677,16 +1638,11 @@ def _ps_apply_record_batch(changes: Sequence[RecordChange]) -> str:
     blob = json.dumps(ops, separators=(",", ":")).encode("utf-8")
     payload_b64 = base64.b64encode(blob).decode("ascii")
 
-    # Script aggressively minified. ``pywinrm.run_ps`` base64-encodes
-    # with UTF-16-LE then sends via ``powershell -encodedcommand <b64>``
-    # as a single CMD.EXE command line — hard-capped at 8191 chars by
-    # Windows. Base64 costs ×1.33, UTF-16-LE costs ×2, so each raw
-    # script char eats ~2.67 chars of command-line budget. The caller
-    # (_pack_record_chunks) measures the built script's encoded length
-    # and packs each chunk under MAX_ENCODED_COMMAND, so this wrapper's
-    # size is accounted for automatically rather than via a fixed count.
+    # Script aggressively minified: ``pywinrm.run_ps`` sends it base64 of
+    # UTF-16-LE on one CMD.EXE command line, so a small batch that stays short
+    # goes that way and only a larger one over stdin (``_run_ps``).
     # #1980 — only ships when some op is a per-value delete, so every other
-    # batch keeps its existing size against the encoded-command budget. The
+    # batch stays as short as it was. The
     # record data is captured as ``$rd`` before the ``switch``, because a
     # switch rebinds ``$_`` to its own subject inside each branch. ``dv`` is
     # only ever set for a type with a branch here; ``default`` keeps the

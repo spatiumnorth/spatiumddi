@@ -2475,7 +2475,7 @@ When AD-integrated zones refuse AXFR (the default ACL), Path B pulls records via
 
 - A write replaces the records at one name and type. If Windows refuses any of them, the previous records are put back and the op fails with Windows' message ([#6163](https://github.com/spatiumnorth/spatiumddi/issues/6163)).
 - The zone's own (apex) NS records are never replaced as a set: SpatiumDDI adds the name servers it holds and removes one only when you delete it, so the NS records Windows created stay. It never removes the last one ([#6156](https://github.com/spatiumnorth/spatiumddi/issues/6156)).
-- A TXT value over 254 bytes is published as several strings and read back as one value ([#6166](https://github.com/spatiumnorth/spatiumddi/issues/6166)). An explicit split (`"one" "two"`) keeps its strings; each may be at most 254 bytes. Longer and NAPTR records are added with `dnscmd.exe`, which ships with the DNS role. A value too long for one WinRM command (about 1500 characters) is refused and nothing changes.
+- A TXT value over 254 bytes is published as several strings and read back as one value ([#6166](https://github.com/spatiumnorth/spatiumddi/issues/6166)). An explicit split (`"one" "two"`) keeps its strings; each may be at most 254 bytes. Longer and NAPTR records are added with `dnscmd.exe`, which ships with the DNS role.
 - A TXT set whose strings cannot all be read from the server is not overwritten.
 
 **Zone list:**

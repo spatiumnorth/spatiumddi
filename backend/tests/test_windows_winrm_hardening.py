@@ -177,28 +177,17 @@ def _txt_changes(n: int, value_len: int) -> list[tuple[int, RecordChange]]:
     return out
 
 
-def test_dns_pack_blocks_splits_large_txt() -> None:
-    # A handful of big DKIM-sized TXT records must split across scripts,
-    # each under the encoded budget.
+def test_dns_pack_blocks_splits_by_count() -> None:
+    # A script over the command-line budget goes over stdin, so blocks are
+    # packed by count, not by encoded length.
     blocks = [
-        rrset_block(
-            i,
-            "example.com",
-            r.name,
-            "TXT",
-            [],
-            [r],
-            3600,
-        )
-        for i, (_, c) in enumerate(_txt_changes(12, 350))
-        for r in [c.record]
+        rrset_block(i, "example.com", c.record.name, "TXT", [], [c.record], 3600)
+        for i, (_, c) in enumerate(_txt_changes(30, 350))
     ]
     chunks = dns_win._pack_blocks(blocks)
-    assert len(chunks) >= 2
-    for chunk in chunks:
-        script = blocks_script([blocks[i] for i in chunk])
-        assert encoded_command_len(script) <= MAX_ENCODED_COMMAND
-    assert sum(len(c) for c in chunks) == len(blocks)
+    assert [len(c) for c in chunks] == [25, 5]
+    assert [i for c in chunks for i in c] == list(range(30))
+    assert encoded_command_len(blocks_script(blocks[:25])) > MAX_ENCODED_COMMAND
 
 
 def test_dns_txt_value_quote_stripped() -> None:

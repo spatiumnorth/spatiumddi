@@ -646,9 +646,7 @@ class DNSDriver(ABC):
 
 BIND9 + any future driver gets the plural interface for free via the default loop.
 
-**Windows batch sizing — length-measured chunks (issue #426).** The real constraint isn't WinRM's envelope cap (`MaxEnvelopeSize` defaults to 500 KB) but the way `pywinrm.run_ps` ships the script: UTF-16-LE → base64 → `powershell.exe -EncodedCommand <b64>` → **single CMD.EXE command line, hard-capped at ~8191 chars by Windows**. Base64 costs ×1.33, UTF-16-LE costs ×2, so each raw script char eats ~2.67 chars of command-line budget.
-
-Rather than a fixed op count, `_pack_record_chunks` greedily packs each chunk and measures the **actual built script** against `MAX_ENCODED_COMMAND` (7800, in [`drivers/_winrm.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/_winrm.py)) via `encoded_command_len`, so a chunk of large TXT (DKIM/SPF/DMARC) records can't silently overflow the cmdline. `_WINRM_MAX_BATCH_OPS = 25` is a coarse sanity cap on top of the length check. A single op that won't fit even alone still ships as a one-op chunk; the dispatcher catches the resulting too-long error and fails just that op. (The previous fixed count of 6 had no length check — a few big TXT records would blow the cap and fail the whole chunk.)
+**Windows batch sizing.** `pywinrm.run_ps` ships a script as UTF-16-LE → base64 → `powershell.exe -EncodedCommand <b64>`, a **single CMD.EXE command line capped at ~8191 chars by Windows**, about 2 900 characters of script (#426). The DNS driver packs `_WINRM_MAX_BATCH_OPS = 25` record sets into each script whatever its size, and a script over `MAX_ENCODED_COMMAND` (7800, in [`drivers/_winrm.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/_winrm.py)) is handed to PowerShell on **stdin** instead (`stdin_if_too_long`), so a long zone name, a name with many values or a long TXT is never refused for its size. Windows DHCP still packs its batches under the command-line budget.
 
 **Script layout.** One invocation carries data-only JSON with short keys (`i/op/z/n/t/v/ttl/pr/w/p`) and a single dispatch wrapper:
 
