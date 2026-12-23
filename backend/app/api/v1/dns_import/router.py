@@ -29,6 +29,7 @@ from app.models.dns import DNSServer, DNSServerGroup
 from app.services.api_token_scopes import read_only_post, token_write
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.powerdns_alias import group_can_resolve_alias
+from app.services.dns.record_ops import zone_provision_warnings
 from app.services.dns.tld_registry import effective_registry
 from app.services.dns_import import (
     CLOUD_DRIVERS,
@@ -594,7 +595,9 @@ async def bind9_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db))
+    return out
 
 
 # ── Windows DNS endpoints (Phase 2) ──────────────────────────────────
@@ -758,7 +761,9 @@ async def windows_dns_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db))
+    return out
 
 
 # ── PowerDNS endpoints (Phase 3) ─────────────────────────────────────
@@ -906,7 +911,9 @@ async def powerdns_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db))
+    return out
 
 
 # ── Technitium endpoints (issue #744) ────────────────────────────────
@@ -1044,7 +1051,9 @@ async def technitium_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db))
+    return out
 
 
 # ── Cloud DNS endpoints (issue #37, Part B) ──────────────────────────
@@ -1185,4 +1194,6 @@ async def cloud_dns_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db))
+    return out

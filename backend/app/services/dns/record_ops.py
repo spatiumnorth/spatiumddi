@@ -1475,6 +1475,10 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                     )
                     outcomes[server.id] = str(exc)[:500] or exc.__class__.__name__
     done = len(outcomes) == len(servers) and all(e is None for e in outcomes.values())
+    names = {srv.id: srv.name for srv in servers}
+    failures = "; ".join(
+        f"{names[sid]}: {' '.join(e.split())[:300]}" for sid, e in outcomes.items() if e is not None
+    )
     async with AsyncSession(bind) as s:
         await s.execute(
             update(DNSZone)
@@ -1486,7 +1490,8 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             .values(
                 agentless_create_due_at=(
                     None if done else datetime.now(UTC) + AGENTLESS_ZONE_CREATE_RETRY
-                )
+                ),
+                agentless_create_error=failures or None,
             )
             .execution_options(synchronize_session=False)
         )
@@ -1507,6 +1512,28 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                 )
         await s.commit()
     return outcomes
+
+
+async def note_zone_seen_at_provider(
+    db: AsyncSession, zone: DNSZone, server: DNSServer, *, error: str | None, created: bool
+) -> None:
+    """Carry Sync with Servers' view of an outstanding create onto the zone
+    (#6157): its refusal, or that the zone is now there. ``created`` is True
+    when the sync's own push made it (#1771). A group with a second agentless
+    server leaves the marker to the sweep, which asks every one of them."""
+    if zone.agentless_create_due_at is None:
+        return
+    if error is not None:
+        zone.agentless_create_error = f"{server.name}: {' '.join(error.split())[:300]}"
+        return
+    if {s.id for s in await _agentless_zone_targets(db, zone.group_id)} != {server.id}:
+        return
+    zone.agentless_create_due_at = None
+    zone.agentless_create_error = None
+    if created:
+        zone.agentless_created_server_ids = sorted(
+            set(zone.agentless_created_server_ids or []) | {str(server.id)}
+        )
 
 
 async def servers_not_created_by_us(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
@@ -1543,8 +1570,70 @@ async def provision_zone_at_agentless_servers(db: AsyncSession, zone: DNSZone) -
     # its record ops; the sweep picks the zone up if that process dies.
     zone.agentless_create_due_at = datetime.now(UTC) + AGENTLESS_DISPATCH_GRACE
     await db.flush()
+    note_zone_provision(db, zone.id)
     _defer_unit(db, _AgentlessUnit(server_id=None, op_rows=[], batched=False, zone_id=zone.id))
     return True
+
+
+# #6157 — the zones a request queued for, or found still waiting on, a
+# provider create. Read back after its commit so the answer can say which of
+# them are not on the server.
+_ZONE_PROVISIONS_KEY = "spatium_zone_provisions"
+_ZONE_WARNING_LIMIT = 5
+
+
+def note_zone_provision(db: AsyncSession, zone_id: uuid.UUID) -> None:
+    db.sync_session.info.setdefault(_ZONE_PROVISIONS_KEY, set()).add(zone_id)
+
+
+def zone_not_on_server_message(zone: DNSZone) -> str:
+    """One sentence for a zone whose ``agentless_create_due_at`` is set."""
+    label = "Reverse zone" if zone.kind == "reverse" else "Zone"
+    if zone.agentless_create_error:
+        return (
+            f"{label} {zone.name} could not be created on the DNS server "
+            f"({zone.agentless_create_error}). SpatiumDDI keeps the zone and retries "
+            "every few minutes; its records are not published until then."
+        )
+    return (
+        f"{label} {zone.name} is not on the DNS server yet. SpatiumDDI creates it in the "
+        "background; its records are not published until then."
+    )
+
+
+def zone_not_on_server_messages(zones: Sequence[DNSZone]) -> list[str]:
+    """``zone_not_on_server_message`` for each pending zone, bounded: a /17
+    waits on 128 of them. Failed ones first."""
+    pending = sorted(
+        (z for z in zones if z.agentless_create_due_at is not None),
+        key=lambda z: (z.agentless_create_error is None, z.name),
+    )
+    out = [zone_not_on_server_message(z) for z in pending[:_ZONE_WARNING_LIMIT]]
+    if len(pending) > _ZONE_WARNING_LIMIT:
+        out.append(
+            f"{len(pending) - _ZONE_WARNING_LIMIT} more zones are not on the DNS server yet."
+        )
+    return out
+
+
+async def zone_provision_warnings(db: AsyncSession) -> list[str]:
+    """What the caller of this request has to be told about the zones it needed
+    on an agentless server. Call AFTER the commit: the create runs from it."""
+    ids = db.sync_session.info.get(_ZONE_PROVISIONS_KEY)
+    if not ids:
+        return []
+    zones = (
+        (
+            await db.execute(
+                select(DNSZone)
+                .where(DNSZone.id.in_(sorted(ids)), DNSZone.agentless_create_due_at.is_not(None))
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return zone_not_on_server_messages(zones)
 
 
 async def _ensure_pending_zones_for_ops(

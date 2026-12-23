@@ -177,6 +177,7 @@ import {
   syncJobToGroupResult,
   type ResolverPreset,
 } from "@/lib/api";
+import { WarningNotes } from "@/components/ui/warning-notes";
 import {
   allowListCaption,
   blockedDomainsCaption,
@@ -5445,6 +5446,14 @@ export function ZoneDetailView({
             {zone.primary_ns && ` · ${zone.primary_ns}`}
             {serverState && <ZoneSyncPill state={serverState} />}
           </p>
+          <WarningNotes
+            notes={
+              zone.provider_create_warning
+                ? [zone.provider_create_warning]
+                : undefined
+            }
+            className="mt-1"
+          />
         </div>
         {/* #996 — three visible actions, the rest folded into two menus.
             This row had ELEVEN peer buttons and did not wrap, so at

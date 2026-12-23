@@ -242,8 +242,10 @@ from app.services.dns.record_ops import (
     enqueue_record_op,
     enqueue_record_ops_batch,
     enqueue_record_ops_bulk,
+    note_zone_seen_at_provider,
     queued_op_counts,
     record_op_payload,
+    zone_not_on_server_message,
 )
 from app.services.dns.resolver_presets import (
     all_presets,
@@ -2292,6 +2294,10 @@ class ZoneResponse(BaseModel):
     # server (agentless API): SpatiumDDI will not keep it signed. Derived at
     # serialisation.
     dnssec_unmanaged_warning: bool = False
+    # #6157 — set when the zone is not on its group's agentless server yet:
+    # one sentence saying so, with the server's refusal when a create failed.
+    # Derived at serialisation from ``agentless_create_due_at`` / ``_error``.
+    provider_create_warning: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -2325,6 +2331,8 @@ async def _zones_out(db: DB, zones: Sequence[DNSZone]) -> list[ZoneResponse]:
         row.name_scope = scope.scope
         row.dnssec_multi_signer = bool(z.dnssec_enabled) and z.group_id in multi
         row.dnssec_unmanaged_warning = bool(z.dnssec_enabled) and z.group_id in unmanaged
+        if z.agentless_create_due_at is not None:
+            row.provider_create_warning = zone_not_on_server_message(z)
         row.name_scope_detail = ZoneNameScopeDetail(
             scope=scope.scope,
             reason=scope.reason,
@@ -4377,9 +4385,13 @@ async def _sync_single_server(
         for zone in db_zones_res.scalars().all():
             bare = zone.name.rstrip(".")
             if bare in server_zone_set:
+                await note_zone_seen_at_provider(db, zone, server, error=None, created=False)
                 continue
             try:
                 changed = await driver.apply_zone_change(server, zone, "create")
+                await note_zone_seen_at_provider(
+                    db, zone, server, error=None, created=changed is not False
+                )
                 if changed is False:
                     # Already on the server (a zone the listing hid from this
                     # token): adopted, not pushed (#1771).
@@ -4400,6 +4412,7 @@ async def _sync_single_server(
                 )
             except Exception as exc:  # noqa: BLE001 — per-zone isolation
                 zones_push_to_server_errors.append(f"{bare}: {exc}")
+                await note_zone_seen_at_provider(db, zone, server, error=str(exc), created=False)
                 logger.warning(
                     "dns.sync_from_server.zone_push_failed",
                     server=str(server.id),

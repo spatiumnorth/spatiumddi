@@ -490,6 +490,12 @@ async def ensure_reverse_zones_for_subnet(
         )
         if zone is not None:
             out.append(zone)
+            if zone.agentless_create_due_at is not None:
+                # #6157 — an earlier create is still outstanding: the caller
+                # is told about it too, not only about a zone made just now.
+                from app.services.dns.record_ops import note_zone_provision  # noqa: PLC0415
+
+                note_zone_provision(db, zone.id)
     if any(z.name not in by_name for z in out):
         # One wake for the whole set, however many zones it created (a /17
         # makes 128): the collector is a set, flushed once after the commit,

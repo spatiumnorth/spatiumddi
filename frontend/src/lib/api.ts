@@ -538,6 +538,8 @@ export interface PlanApplyResult {
   block_ids: string[];
   subnet_ids: string[];
   applied_at: string;
+  /** #6157 — reverse zones an agentless DNS server does not have, and why. */
+  warnings?: string[];
 }
 
 /** Effective fragile-device probe verdict for a subnet (#722).
@@ -635,6 +637,8 @@ export interface DnsSyncPreview {
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
+  /** #6157 — zones an agentless DNS server does not have, and why. */
+  zone_warnings?: string[];
   /** #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
    * the sync writes and deletes nothing for them. */
   held_back?: DnsSyncHeldBack[];
@@ -670,6 +674,7 @@ export interface DnsSyncSummary {
   /** Why the counts say nothing about some PTRs, as on the preview. */
   reverse_zone_skipped_reason?: string | null;
   reverse_view_gap?: string | null;
+  zone_warnings?: string[];
 }
 
 export interface SubnetVLANRef {
@@ -716,6 +721,9 @@ export interface SubnetUtilizationPoint {
 }
 
 export interface Subnet {
+  /** #6157 — only on the answer to a create / update / resize: what could not
+   * be done on an agentless DNS server, and why. */
+  warnings?: string[];
   id: string;
   space_id: string;
   block_id: string;
@@ -2240,6 +2248,7 @@ export const ipamApi = {
       .post<{
         created: { subnet: string; zone: string }[];
         skipped: number;
+        warnings?: string[];
       }>(`/ipam/spaces/${spaceId}/reverse-zones/backfill`)
       .then((r) => r.data),
   backfillReverseZonesBlock: (blockId: string) =>
@@ -2247,6 +2256,7 @@ export const ipamApi = {
       .post<{
         created: { subnet: string; zone: string }[];
         skipped: number;
+        warnings?: string[];
       }>(`/ipam/blocks/${blockId}/reverse-zones/backfill`)
       .then((r) => r.data),
   backfillReverseZonesSubnet: (subnetId: string) =>
@@ -2254,6 +2264,7 @@ export const ipamApi = {
       .post<{
         created: { subnet: string; zone: string }[];
         skipped: number;
+        warnings?: string[];
       }>(`/ipam/subnets/${subnetId}/reverse-zones/backfill`)
       .then((r) => r.data),
   purgeOrphans: (subnetId: string, ipIds: string[]) =>
@@ -2467,6 +2478,8 @@ export interface ImportCommitResponse {
   skipped: number;
   auto_created_blocks: number;
   errors: string[];
+  /** #6157 — reverse zones an agentless DNS server does not have, and why. */
+  dns_warnings?: string[];
 }
 
 export interface AddressImportCommitResponse {
@@ -6588,6 +6601,8 @@ export interface DNSZone {
   dnssec_multi_signer?: boolean;
   /** Signed on an agentless Technitium API group; SpatiumDDI won't keep it signed. */
   dnssec_unmanaged_warning?: boolean;
+  /** #6157 — set while the zone is not on its group's agentless server. */
+  provider_create_warning?: string | null;
   auto_tls_probe?: boolean;
   dnssec_policy_id?: string | null;
   // Dynamic-update (RFC 2136) ACL toggle (issue #641). ACL rows are
