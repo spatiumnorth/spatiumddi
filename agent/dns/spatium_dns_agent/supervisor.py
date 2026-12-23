@@ -17,6 +17,7 @@ import structlog
 from .admin_pusher import RndcStatusPoller
 from .bootstrap import ensure_token
 from .config import AgentConfig
+from .dnssec_guard import DnssecGuard
 from .drivers.base import DriverBase
 from .drivers.bind9 import Bind9Driver
 from .drivers.powerdns import PowerDNSDriver
@@ -173,6 +174,7 @@ def run(cfg: AgentConfig) -> int:
     query_log: QueryLogShipper | None = None
     rndc_status: RndcStatusPoller | None = None
     ingest: IngestWorker | None = None
+    dnssec_guard: DnssecGuard | None = None
     if cfg.driver == "bind9":
         metrics = MetricsPoller(cfg, token_ref, spool=spools.get("metrics"))
         query_log = QueryLogShipper(cfg, token_ref, spool=spools.get("query_log"))
@@ -181,6 +183,14 @@ def run(cfg: AgentConfig) -> int:
         # AXFRs dynamic zones from loopback and ships unknown records to
         # the control plane. (PowerDNS runs its own variant, #1524.)
         ingest = IngestWorker(cfg, token_ref)
+        # #6011 — watches that signed zones are served signed.
+        dnssec_guard = DnssecGuard(
+            driver,
+            lambda: syncer.applied_zones(),
+            rerender=lambda: syncer.request_rerender(),
+            resign=lambda zones: syncer.request_resign(zones),
+        )
+        syncer.dnssec_guard = dnssec_guard
         threads.extend(
             [
                 threading.Thread(target=metrics.run, name="metrics", daemon=True),
@@ -189,6 +199,7 @@ def run(cfg: AgentConfig) -> int:
                     target=rndc_status.run, name="rndc-status", daemon=True
                 ),
                 threading.Thread(target=ingest.run, name="ingest", daemon=True),
+                threading.Thread(target=dnssec_guard.run, name="dnssec-guard", daemon=True),
             ]
         )
     elif cfg.driver == "powerdns":
@@ -235,6 +246,8 @@ def run(cfg: AgentConfig) -> int:
             rndc_status.stop()
         if ingest is not None:
             ingest.stop()
+        if dnssec_guard is not None:
+            dnssec_guard.stop()
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)

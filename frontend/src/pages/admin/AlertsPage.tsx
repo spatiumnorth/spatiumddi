@@ -28,7 +28,7 @@ import {
 } from "@/lib/api";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { errMsg } from "@/pages/dhcp/_shared";
 import { AskAIButton } from "@/components/copilot/AskAIButton";
 import {
@@ -267,8 +267,8 @@ export function RuleEditorModal({
         )}
         {catalogue.isError && (
           <FormError>
-            Could not load the rule types
-            {existing ? "; its parameters cannot be edited here." : "."}
+            <ListReadError error={catalogue.error} what="the rule types" />
+            {existing ? " Its parameters cannot be edited here." : ""}
           </FormError>
         )}
         {existing && types && !spec && (

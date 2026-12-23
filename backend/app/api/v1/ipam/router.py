@@ -8200,6 +8200,9 @@ class ReconciliationReport(BaseModel):
     #: ``None`` when discovery has never run for this subnet — which is why
     #: an empty report must not read as "everything is reconciled".
     last_discovery_at: datetime | None = None
+    #: Addresses the latest sweep could not ping. Rows among them are left out
+    #: of ``in_ipam_not_seen``, so an empty bucket says nothing about them.
+    not_probed: int = 0
     counts: ReconciliationCounts
     in_ipam_not_seen: list[ReconciliationEntry]
     discovered_not_allocated: list[ReconciliationEntry]
@@ -9693,6 +9696,8 @@ class BlockMovePreviewResponse(BaseModel):
     descendant_blocks_trashed: int = 0
     descendant_subnets_count: int
     descendant_ip_addresses_total: int
+    # Active subnet holds that move with the block (#5997).
+    active_holds_count: int = 0
     reparent_chain_block_ids: list[str]
     integration_blockers: list[_MoveIntegrationBlocker]
     warnings: list[str]
@@ -9713,6 +9718,7 @@ class BlockMoveCommitResponse(BaseModel):
     subnets_moved: int
     addresses_in_moved_subtree: int
     reparented_block_ids: list[str]
+    holds_moved: int = 0
 
 
 async def _require_move_target_write(
@@ -9777,6 +9783,7 @@ async def move_block_preview(
         descendant_blocks_trashed=len(plan.descendant_block_ids) - live_descendants,
         descendant_subnets_count=len(plan.descendant_subnet_ids),
         descendant_ip_addresses_total=plan.descendant_ip_count,
+        active_holds_count=len(plan.hold_ids),
         reparent_chain_block_ids=plan.reparent_chain_block_ids,
         integration_blockers=[
             _MoveIntegrationBlocker(
@@ -9838,6 +9845,7 @@ async def move_block_commit(
                 "subnets_moved": result.subnets_moved,
                 "addresses_in_moved_subtree": result.addresses_in_moved_subtree,
                 "reparented_block_ids": result.reparented_block_ids,
+                "holds_moved": result.holds_moved,
             },
         )
     )
@@ -9853,6 +9861,7 @@ async def move_block_commit(
         subnets_moved=result.subnets_moved,
         addresses_in_moved_subtree=result.addresses_in_moved_subtree,
         reparented_block_ids=result.reparented_block_ids,
+        holds_moved=result.holds_moved,
     )
 
 
@@ -11939,12 +11948,13 @@ class MacHistoryEntry(BaseModel):
 async def list_mac_history(
     address_id: uuid.UUID, current_user: CurrentUser, db: DB
 ) -> list[MacHistoryEntry]:
-    """List every distinct MAC ever observed on this IP, newest first.
+    """List every distinct MAC seen on or written to this IP, newest first.
 
     The history is appended on every IP create/update where a MAC is
     present — see ``_record_mac_history``. Each entry carries the
-    ``first_seen`` (initial insert) and ``last_seen`` (most recent
-    bump) timestamps; the spread tells operators how long the MAC
+    ``first_seen`` (initial insert, or the first sighting of a MAC
+    that was only typed) and ``last_seen`` (the latest sighting, or
+    the latest write when there was none) timestamps; the spread tells operators how long the MAC
     has been associated with the IP. Permission gate is the same
     ``read:ip_address`` the parent endpoint uses (router-level).
     """
@@ -12237,10 +12247,10 @@ async def update_address(
     # ``reserved_until`` can't accidentally trip the sweeper later.
     if "status" in changes and ip.status != "reserved":
         ip.reserved_until = None
-    # On every successful update, if the row carries a MAC, bump
-    # the history. Touching the MAC triggers a new (or refreshed)
-    # row; leaving it alone refreshes ``last_seen`` for the
-    # existing observation.
+    # On every successful update, if the row carries a MAC, record it.
+    # Touching the MAC adds (or refreshes) a row; leaving it alone
+    # refreshes ``last_seen`` unless the MAC has been seen on the
+    # network, whose time a save does not move (#6037).
     if ip.mac_address:
         await _record_mac_history(db, ip.id, str(ip.mac_address))
     if soft_field_actually_changed:

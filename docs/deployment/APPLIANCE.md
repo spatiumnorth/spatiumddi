@@ -2906,7 +2906,9 @@ The initrd carries `md_mod` + `raid1` and a real `/etc/mdadm/mdadm.conf`
 with ARRAY lines — written from `mdadm --detail --scan` at install and
 **checked**, because a conf with no ARRAY line produces an initrd that
 cannot find root, and the install aborts there rather than at the first
-reboot.
+reboot. The same file sets `MAILADDR root`, which `mdadm --monitor`
+requires before it will run. The appliance has no `sendmail`, so array
+events are read from the journal (`mdmonitor.service`), not from mail.
 
 **Slot upgrades and rollbacks on a mirror (#3172).** On a mirrored box
 a slot is the md array (`/dev/md/root_a`, `/dev/md/root_b`), not the

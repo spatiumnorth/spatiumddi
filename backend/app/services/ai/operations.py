@@ -5241,6 +5241,34 @@ _APPL_VALID_ROLES = {
 _APPL_DNS_ROLES = {"dns-bind9", "dns-powerdns", "dns-technitium"}
 
 
+async def _assign_role_blocklist_warning(
+    db: AsyncSession, user: User, row: Any, args: AssignApplianceRoleArgs
+) -> str | None:
+    """#6052 — a DNS server this assignment moves into, or starts in, a group
+    whose blocklists its engine does not apply. A warning, never a refusal."""
+    from app.models.dns import DNSServerGroup  # noqa: PLC0415
+    from app.services.appliance.ownership import (  # noqa: PLC0415
+        DNS_ROLE_DRIVER,
+        current_dns_drivers,
+    )
+    from app.services.dns.blocklist_coverage import unapplied_blocklist_warning  # noqa: PLC0415
+
+    drivers = [DNS_ROLE_DRIVER[r] for r in args.roles if r in DNS_ROLE_DRIVER]
+    if not drivers:
+        return None
+    if "dns_group_id" in args.model_fields_set:
+        group_id = UUID(args.dns_group_id) if args.dns_group_id else None
+    else:
+        group_id = row.assigned_dns_group_id
+    engine_kept = drivers[0] in current_dns_drivers(row)
+    if group_id is None or (group_id == row.assigned_dns_group_id and engine_kept):
+        return None
+    group = await db.get(DNSServerGroup, group_id)
+    if group is None:
+        return None
+    return await unapplied_blocklist_warning(db, user, group, drivers[0])
+
+
 async def _preview_assign_appliance_role(
     db: AsyncSession, user: User, args: AssignApplianceRoleArgs
 ) -> PreviewResult:
@@ -5322,6 +5350,8 @@ async def _preview_assign_appliance_role(
     if move_problems:
         return PreviewResult(ok=False, detail=" ".join(move_problems))
 
+    blocklist_warning = await _assign_role_blocklist_warning(db, user, row, args)
+
     preview_lines = [
         f"Assign roles to **{row.hostname}** ({appliance_uuid})",
         f"roles: {', '.join(args.roles) if args.roles else '(idle)'}",
@@ -5334,6 +5364,8 @@ async def _preview_assign_appliance_role(
         preview_lines.append(f"dhcp_group_id: {args.dhcp_group_id}")
     elif "dhcp_group_id" in args.model_fields_set:
         preview_lines.append("dhcp_group_id: (unassigned — clears the current group)")
+    if blocklist_warning:
+        preview_lines.append(f"Warning: {blocklist_warning}")
     preview_lines.append(
         "The supervisor's next heartbeat reads the new role set + "
         "starts / stops service containers accordingly."

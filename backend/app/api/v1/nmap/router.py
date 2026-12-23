@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import DB, CurrentUser, authenticate_bearer
 from app.api.pagination import MAX_PAGE
 from app.api.stream_auth import StreamAuthGuard
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.probe_guard import enforce_probe_target
 from app.core.celery_dispatch import dispatch
 from app.core.permissions import require_permission, user_has_permission
@@ -187,7 +188,8 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
     ip_address_id = body.ip_address_id
     if ip_address_id is not None:
         ip_row = await get_live_address(db, ip_address_id)
-        if ip_row is None:
+        # An address the caller cannot read answers as an unknown id.
+        if ip_row is None or not owner_may_know_address(current_user, ip_row):
             raise HTTPException(status_code=422, detail="ip_address_id not found")
         # If only ip_address_id was provided (target_ip is the IPAM
         # row's address), prefer the canonical INET form from the row.

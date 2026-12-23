@@ -806,6 +806,11 @@ async def restore_row(
             },
         )
 
+    # Write the un-stamped rows now (#6029): left to the first query of a
+    # best-effort push below, a constraint violation was swallowed there and
+    # the request went on in a failed transaction.
+    await db.flush()
+
     # Soft-delete pushed a remove-scope to every agentless (Windows) member
     # (#616); the restore owes them the inverse or the scope comes back in
     # SpatiumDDI only and the two silently diverge. Runs after restore_batch has
