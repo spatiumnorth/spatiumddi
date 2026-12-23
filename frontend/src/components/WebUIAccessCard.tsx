@@ -180,8 +180,9 @@ function WebUIAccessModal({
   const consoleOnlyError = errText.includes("acknowledge_console_only");
   const lockoutError =
     !consoleOnlyError && errText.includes("override_lockout");
-  // #6129 — asked last by the server, after the two above were accepted, so
-  // their ticks stay on screen (and ticked) while this one is offered.
+  // #6129 — asked last by the server, after the two above were accepted. A
+  // tick already given stays in the request, and on screen, while this one is
+  // offered.
   const proxyError = errText.includes("acknowledge_proxy_excluded");
   const sshExcludesMe = Boolean(sshDoor?.restricted && !sshDoor.admits);
   /** Both ticks, and the refusal that asked for them, belong to one list. */
@@ -267,7 +268,7 @@ function WebUIAccessModal({
             {cidrs.length === 1 ? "" : "s"}.
           </p>
         )}
-        {lockoutError && (
+        {(lockoutError || (proxyError && override)) && (
           <label className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs">
             <input
               type="checkbox"
@@ -286,7 +287,7 @@ function WebUIAccessModal({
         {/* The escalation gets its own tick rather than a sterner sentence in
             the one above: what is being accepted is a larger thing, and the
             server will not take the smaller acknowledgement for it. */}
-        {consoleOnlyError && (
+        {(consoleOnlyError || (proxyError && ackConsoleOnly)) && (
           <label className="flex items-start gap-2 rounded-md border border-rose-500/50 bg-rose-500/10 p-2 text-xs">
             <input
               type="checkbox"

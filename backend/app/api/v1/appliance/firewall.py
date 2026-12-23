@@ -1470,6 +1470,10 @@ async def set_web_ui_access(
     # protect — and re-sending a list that already excludes you has always
     # re-raised tier 1 for the same reason.
     report = effective_doors(cfg, ip, web_ui_cidrs=body.allowed_cidrs)
+    # #6129 — behind a trusted reverse proxy ``ip`` is the real client, but the
+    # door this list closes is judged on the proxy's address.
+    proxies = usable_entries(cfg.trusted_proxy_cidrs if cfg else [])
+    cut_off = not_admitted(proxies, body.allowed_cidrs)
     if report.console_only and not body.acknowledge_console_only:
         raise HTTPException(status_code=422, detail=console_only_detail(report))
     if (
@@ -1497,6 +1501,12 @@ async def set_web_ui_access(
             if report.ssh.restricted
             else "SSH is not source-restricted"
         )
+        behind_proxy = (
+            " If you reach this page through the trusted reverse proxy, the address "
+            "that has to be in the list is the proxy's, not yours."
+            if proxies
+            else ""
+        )
         raise HTTPException(
             status_code=422,
             detail=(
@@ -1504,15 +1514,16 @@ async def set_web_ui_access(
                 "is not covered by the allow-list, so this would lock you out of the very "
                 "session making the change. Add your IP / network to the list, or pass "
                 f"override_lockout=true. {ssh_desc}, and the appliance console recovers "
-                "this either way."
+                f"this either way.{behind_proxy}"
             ),
         )
-    # #6129 — behind a trusted reverse proxy ``ip`` above is the real client,
-    # but the door this list closes is judged on the proxy's address.
-    cut_off = not_admitted(
-        usable_entries(cfg.trusted_proxy_cidrs if cfg else []), body.allowed_cidrs
-    )
     if cut_off and not body.acknowledge_proxy_excluded:
+        ssh_too = (
+            ""
+            if report.ssh.admits
+            else " SSH does not admit your address either: if the proxy is your only way "
+            "in, only the appliance console is left."
+        )
         raise HTTPException(
             status_code=422,
             detail=(
@@ -1520,6 +1531,7 @@ async def set_web_ui_access(
                 "The Web UI restriction judges the address that connects to the appliance, "
                 "which behind a proxy is the proxy's, so every request through it would be "
                 "refused. Add the proxy to the list, or pass acknowledge_proxy_excluded=true."
+                f"{ssh_too}"
             ),
         )
     if cfg is None:

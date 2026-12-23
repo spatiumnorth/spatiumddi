@@ -205,6 +205,19 @@ describe("the acknowledgement routing", () => {
     );
   });
 
+  it("keeps an earlier tick on screen while the proxy one is asked (#6129)", async () => {
+    await saveWith(LOCKOUT_DETAIL);
+    await screen.findByText(/cut off this session/i);
+    fireEvent.click(screen.getByRole("checkbox"));
+    setWebUIAccess.mockRejectedValueOnce(
+      axios422("pass acknowledge_proxy_excluded=true."),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await screen.findByText(/trusted reverse proxy is not in this list/i);
+    const boxes = screen.getAllByRole<HTMLInputElement>("checkbox");
+    expect(boxes.map((b) => b.checked)).toEqual([true, false]);
+  });
+
   it("offers the escalation tick for the escalation 422", async () => {
     await saveWith(CONSOLE_ONLY_DETAIL);
     await screen.findByText(/closes the last remote way in/i);

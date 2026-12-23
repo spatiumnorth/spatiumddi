@@ -18,7 +18,13 @@ from app.core.permissions import is_effective_superadmin
 from app.models.auth import User
 from app.models.settings import PlatformSettings
 from app.services.ai.tools.base import register_tool
-from app.services.appliance.trusted_proxy import broad_reasons, node_subnets, not_admitted
+from app.services.appliance.trusted_proxy import (
+    broad_reasons,
+    cluster_networks,
+    node_subnets,
+    not_admitted,
+    usable_entries,
+)
 
 
 class FindTrustedProxyArgs(BaseModel):
@@ -55,11 +61,12 @@ async def find_trusted_proxy(
             ),
         }
     cfg = await db.get(PlatformSettings, 1)
-    cidrs = list(cfg.trusted_proxy_cidrs or []) if cfg else []
+    cidrs = usable_entries(cfg.trusted_proxy_cidrs) if cfg else []
+    broad = broad_reasons(cidrs, await node_subnets(db), await cluster_networks(db))
     return {
         "supported": True,
         "cidrs": cidrs,
-        "broad_warnings": broad_reasons(cidrs, await node_subnets(db)),
+        "broad_warnings": broad,
         "blocked_by_web_ui": not_admitted(cidrs, cfg.web_ui_allowed_cidrs or []) if cfg else [],
         "summary": (
             "No reverse proxy is trusted."

@@ -151,8 +151,10 @@ function TrustedProxyModal({
         <p className="text-xs text-muted-foreground">
           One address or CIDR range per line, IPv4 or IPv6, up to{" "}
           {current.max_entries}. List only the proxy itself (every proxy, if
-          there is a chain): a listed host can choose the client address that is
-          recorded. Leave empty to trust none.
+          there is a chain): a listed host can write any client address it likes
+          into the audit log, and with it get past the per-address sign-in limit
+          and an ACME account&rsquo;s source restriction. Leave empty to trust
+          none.
         </p>
         <label className="block">
           <span className="text-xs text-muted-foreground">Proxy addresses</span>
@@ -190,11 +192,9 @@ function TrustedProxyModal({
               className="mt-0.5"
             />
             <span>
-              <span className="font-medium">
-                Trust this whole range anyway.
-              </span>{" "}
-              Any host in it could then write any client address into the audit
-              log.
+              <span className="font-medium">Trust this anyway.</span> Whatever
+              connects from there could then write any client address into the
+              audit log.
             </span>
           </label>
         )}

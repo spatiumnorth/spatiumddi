@@ -24,9 +24,11 @@ from app.models.settings import PlatformSettings
 from app.services.appliance.trusted_proxy import (
     MAX_ENTRIES,
     broad_reasons,
+    cluster_networks,
     node_subnets,
     not_admitted,
     parse_entries,
+    usable_entries,
 )
 
 router = APIRouter()
@@ -53,7 +55,7 @@ class TrustedProxyResponse(BaseModel):
     #: that is not yet trusted it is the proxy's address.
     caller_ip: str | None
     node_subnets: list[TrustedProxyNodeSubnet]
-    #: Entries that trust more than a proxy (/0, or a node's whole network).
+    #: Entries that trust more than a proxy (see ``broad_reasons``).
     broad_warnings: list[str]
     #: Trusted proxies the Web UI source restriction does not let through.
     blocked_by_web_ui: list[str]
@@ -61,7 +63,8 @@ class TrustedProxyResponse(BaseModel):
 
 class SetTrustedProxyRequest(BaseModel):
     cidrs: list[str] = Field(default_factory=list, max_length=MAX_ENTRIES * 4)
-    #: Required when an entry is /0 or contains a node's network.
+    #: Required when an entry trusts more than a proxy: wider than /24 (IPv4)
+    #: or /64 (IPv6), or holding a node's or the cluster's own addresses.
     acknowledge_broad: bool = False
 
     @field_validator("cidrs")
@@ -72,8 +75,10 @@ class SetTrustedProxyRequest(BaseModel):
 
 async def _response(db: DB, cfg: PlatformSettings | None, request: Request) -> TrustedProxyResponse:
     supported = bool(settings.appliance_mode)
-    cidrs = list(cfg.trusted_proxy_cidrs or []) if cfg else []
+    # A row edited by hand must not 500 the page that would let it be fixed.
+    cidrs = usable_entries(cfg.trusted_proxy_cidrs) if cfg else []
     subnets = await node_subnets(db) if supported else []
+    cluster = await cluster_networks(db) if supported else []
     return TrustedProxyResponse(
         supported=supported,
         unsupported_reason=None if supported else UNSUPPORTED_REASON,
@@ -81,7 +86,7 @@ async def _response(db: DB, cfg: PlatformSettings | None, request: Request) -> T
         max_entries=MAX_ENTRIES,
         caller_ip=get_trusted_client_ip(request),
         node_subnets=[TrustedProxyNodeSubnet(node=s.node, network=str(s.network)) for s in subnets],
-        broad_warnings=broad_reasons(cidrs, subnets),
+        broad_warnings=broad_reasons(cidrs, subnets, cluster),
         blocked_by_web_ui=not_admitted(cidrs, cfg.web_ui_allowed_cidrs or []) if cfg else [],
     )
 
@@ -103,7 +108,7 @@ async def set_trusted_proxy(
     old = list(cfg.trusted_proxy_cidrs or []) if cfg else []
     if body.cidrs == old:
         return await _response(db, cfg, request)
-    broad = broad_reasons(body.cidrs, await node_subnets(db))
+    broad = broad_reasons(body.cidrs, await node_subnets(db), await cluster_networks(db))
     if broad and not body.acknowledge_broad:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,

@@ -1692,7 +1692,8 @@ HelmChartConfig as `frontend.trustedProxyCidrs`, so it survives restarts and
 upgrades and applies to every control-plane node; the frontend Deployment rolls
 only when the value changes. The Web UI source restriction above is judged on
 the proxy's address, so saving a list without a trusted proxy in it needs
-`acknowledge_proxy_excluded=true`. Operator steps:
+`acknowledge_proxy_excluded=true`. A trusted host chooses the address that is
+recorded, so anything wider than one proxy needs `acknowledge_broad=true`. Operator steps:
 [REVERSE_PROXY.md](REVERSE_PROXY.md#the-os-appliance).
 
 ### The cross-setting guard (#1013)

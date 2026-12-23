@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 import yaml
 
 from spatium_supervisor import k8s_api
@@ -95,3 +96,64 @@ def test_an_unparseable_entry_never_reaches_the_release(monkeypatch: Any) -> Non
     assert kube.written_values["frontend"]["trustedProxyCidrs"] == "192.0.2.5/32"
     assert _apply(kube, ["nope"], monkeypatch) is False
     assert kube.written_values["frontend"]["trustedProxyCidrs"] == "192.0.2.5/32"
+
+
+def test_an_entry_is_never_widened_or_given_a_zone(monkeypatch: Any) -> None:
+    kube = _Stateful(chart=_CHART)
+    _apply(kube, ["192.0.2.5/32", "198.51.100.7/24", "fe80::1%eth0"], monkeypatch)
+    assert kube.written_values["frontend"]["trustedProxyCidrs"] == "192.0.2.5/32"
+
+
+def _deployment(value: str, manager: str) -> dict:
+    owned = {'k:{"name":"FRONTEND_TRUSTED_PROXY_CIDRS"}': {"f:value": {}}}
+    fields = {
+        "f:spec": {
+            "f:template": {
+                "f:spec": {"f:containers": {'k:{"name":"frontend"}': {"f:env": owned}}}
+            }
+        }
+    }
+    env = [{"name": "FRONTEND_TRUSTED_PROXY_CIDRS", "value": value}]
+    return {
+        "metadata": {"managedFields": [{"manager": manager, "fieldsV1": fields}]},
+        "spec": {"template": {"spec": {"containers": [{"name": "frontend", "env": env}]}}},
+    }
+
+
+@pytest.mark.parametrize(
+    ("live", "manager", "desired", "removed"),
+    [
+        # helm would fail every upgrade on this one.
+        ("192.0.2.99", "kubectl-set", ["192.0.2.5/32"], True),
+        # helm's own value, on its way to being changed by helm.
+        ("192.0.2.99/32", "helm", ["192.0.2.5/32"], False),
+        # Same value: a server-side apply does not conflict.
+        ("192.0.2.5/32", "kubectl-set", ["192.0.2.5/32"], False),
+        # Setting empty: a hand-set value stays.
+        ("192.0.2.99", "kubectl-set", [], False),
+    ],
+)
+def test_a_hand_set_env_is_removed_so_helm_can_set_it(
+    live: str, manager: str, desired: list[str], removed: bool, monkeypatch: Any
+) -> None:
+    kube = _Stateful(chart=_CHART)
+    patches: list[dict] = []
+
+    def request(method, path, body=None, content_type=None):
+        if "/deployments/" not in path:
+            return kube(method, path, body, content_type)
+        if method == "PATCH":
+            assert content_type == "application/strategic-merge-patch+json"
+            patches.append(json.loads(body))
+            return (200, "{}")
+        return (200, json.dumps(_deployment(live, manager)))
+
+    # The list is already in the release: only the env was changed by hand.
+    _apply(kube, desired, monkeypatch)
+    wrote = _apply(request, desired, monkeypatch)  # type: ignore[arg-type]
+    assert bool(patches) is removed
+    # Removing the variable is followed by a helm run that puts it back.
+    assert wrote is removed
+    if removed:
+        container = patches[0]["spec"]["template"]["spec"]["containers"][0]
+        assert container["env"] == [{"name": "FRONTEND_TRUSTED_PROXY_CIDRS", "$patch": "delete"}]

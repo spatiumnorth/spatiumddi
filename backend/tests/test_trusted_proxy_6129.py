@@ -9,6 +9,7 @@ reports the caller as 127.0.0.1.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
 import uuid
 
@@ -133,12 +134,58 @@ def test_too_many_entries_are_refused() -> None:
 
 
 def test_what_counts_as_too_broad() -> None:
-    lan = NodeSubnet("a", __import__("ipaddress").ip_network("192.0.2.0/24"))
-    bare = NodeSubnet("b", __import__("ipaddress").ip_network("198.51.100.7/32"))
+    lan = NodeSubnet("a", ipaddress.ip_network("192.0.2.0/24"))
+    ip = ipaddress.ip_address("198.51.100.7")
+    bare = NodeSubnet("b", ipaddress.ip_network(ip), ip)
     for cidr in ("0.0.0.0/0", "::/0", "192.0.2.0/24", "192.0.0.0/16", "198.51.100.0/24"):
         assert broad_reasons([cidr], [lan, bare]), cidr
-    for cidr in ("192.0.2.5/32", "192.0.2.0/25", "198.51.100.7/32", "2001:db8::/32"):
+    for cidr in ("192.0.2.5/32", "192.0.2.0/25", "2001:db8::/64", "203.0.113.0/24"):
         assert broad_reasons([cidr], [lan, bare]) == [], cidr
+
+
+@pytest.mark.parametrize(
+    "cidrs",
+    [
+        ["::/1", "8000::/1"],
+        ["0.0.0.0/1", "128.0.0.0/1"],
+        ["172.16.0.0/12"],
+        ["2001:db8::/48"],
+        ["10.42.0.0/32"],  # a flannel address: traffic forwarded between nodes
+        ["10.43.0.10/32"],
+    ],
+)
+def test_a_wide_or_cluster_range_needs_saying_so_without_any_node(cidrs: list[str]) -> None:
+    cluster = [ipaddress.ip_network("10.42.0.0/16"), ipaddress.ip_network("10.43.0.0/16")]
+    assert len(broad_reasons(cidrs, [], cluster)) == len(cidrs)
+
+
+@pytest.mark.parametrize("cidr", ["192.0.2.10/32", "2001:db8:1::10/128", "2001:db8:1::/64"])
+async def test_a_nodes_own_address_and_its_ipv6_lan_need_saying_so(
+    client: AsyncClient, db_session: AsyncSession, cidr: str
+) -> None:
+    # An IPv4 cluster: the node IP is v4, the web UI answers over IPv6 too.
+    await _node(db_session, addresses=["192.0.2.10/24", "2001:db8:1::10/64", "fe80::1/64"])
+    _, h = await _user(db_session)
+    r = await client.put(URL, headers=h, json={"cidrs": [cidr]})
+    assert r.status_code == 422 and "acknowledge_broad" in r.text, r.text
+
+
+async def test_the_clusters_default_networks_need_saying_so(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, h = await _user(db_session)
+    r = await client.put(URL, headers=h, json={"cidrs": ["10.42.0.1"]})
+    assert r.status_code == 422 and "10.42.0.0/16" in r.text, r.text
+
+
+async def test_a_hand_edited_row_does_not_break_the_page(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, h = await _user(db_session)
+    db_session.add(PlatformSettings(id=1, trusted_proxy_cidrs=["junk;", "192.0.2.6/32"]))
+    await db_session.commit()
+    r = await client.get(URL, headers=h)
+    assert r.status_code == 200 and r.json()["cidrs"] == ["192.0.2.6/32"], r.text
 
 
 def test_which_proxies_the_web_ui_list_shuts_out() -> None:
@@ -254,6 +301,20 @@ async def test_web_ui_restriction_must_admit_the_trusted_proxy(
     body = {"allowed_cidrs": ["127.0.0.0/8"]}
     r = await client.put(WEB_UI, headers=h, json=body)
     assert r.status_code == 422 and "acknowledge_proxy_excluded" in r.text, r.text
+    assert "SSH does not admit" not in r.text
+    # With SSH closed to this address too, the refusal says what is left.
+    row = await db_session.get(PlatformSettings, 1)
+    assert row is not None
+    row.ssh_lockdown = True
+    row.ssh_allowed_source_networks = ["198.51.100.0/24"]
+    await db_session.commit()
+    r = await client.put(WEB_UI, headers=h, json=body)
+    assert r.status_code == 422 and "SSH does not admit" in r.text, r.text
+    row.ssh_lockdown = False
+    await db_session.commit()
+    # The proxy alone is a sound list, and the lockout refusal says why it asks.
+    r = await client.put(WEB_UI, headers=h, json={"allowed_cidrs": ["192.0.2.5/32"]})
+    assert r.status_code == 422 and "the proxy's, not yours" in r.text, r.text
     r = await client.put(WEB_UI, headers=h, json=body | {"acknowledge_proxy_excluded": True})
     assert r.status_code == 200, r.text
     assert (await client.get(URL, headers=h)).json()["blocked_by_web_ui"] == ["192.0.2.5/32"]
