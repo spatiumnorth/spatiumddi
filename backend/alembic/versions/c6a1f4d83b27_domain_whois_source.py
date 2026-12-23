@@ -1,7 +1,7 @@
 """Domain registration data: its source, and why the last lookup failed (#6190).
 
 Revision ID: c6a1f4d83b27
-Revises: a4e7c91d3b58
+Revises: c8d3f5a7e219
 Create Date: 2026-12-23 08:00:00.000000
 """
 
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "c6a1f4d83b27"
-down_revision = "a4e7c91d3b58"
+down_revision = "c8d3f5a7e219"
 branch_labels = None
 depends_on = None
 
@@ -28,6 +28,15 @@ def upgrade() -> None:
         "UPDATE domain SET data_fetched_at = whois_last_checked_at "
         "WHERE data_source = 'rdap' "
         "AND whois_state IN ('ok', 'drift', 'expiring', 'expired')"
+    )
+    # The DNSSEC alert rule recorded "unsigned" for domains no registry had
+    # ever answered for. Left in place, the first answer for a signed name
+    # would read as a change. These baselines were never delivered.
+    op.execute(
+        "DELETE FROM alert_event e USING alert_rule r, domain d "
+        "WHERE r.id = e.rule_id AND r.rule_type = 'domain_dnssec_status_changed' "
+        "AND e.subject_id = d.id::text AND d.data_source IS NULL "
+        "AND e.last_observed_value->>'from' IS NULL"
     )
 
 

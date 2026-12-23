@@ -15,7 +15,12 @@ import {
   type DomainWhoisState,
   formatApiError,
 } from "@/lib/api";
-import { lookupErrorText, notPublished, whoisNaText } from "@/lib/domainWhois";
+import {
+  formatRegistryDate,
+  lookupErrorText,
+  notPublished,
+  whoisNaText,
+} from "@/lib/domainWhois";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -65,8 +70,10 @@ function parseTextareaList(raw: string): string[] {
 function ExpiryBadge({
   expiresAt,
   unpublished = false,
+  source,
 }: {
   expiresAt: string | null;
+  source?: string | null;
   unpublished?: boolean;
 }) {
   const days = daysUntil(expiresAt);
@@ -89,7 +96,7 @@ function ExpiryBadge({
     cls =
       "bg-amber-100 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400";
   }
-  const date = new Date(expiresAt).toLocaleDateString();
+  const date = formatRegistryDate(expiresAt, source, false);
   return (
     <span className="inline-flex items-center gap-2">
       <span className="text-xs tabular-nums text-muted-foreground">{date}</span>
@@ -799,6 +806,7 @@ function DomainRow({
         <ExpiryBadge
           expiresAt={domain.expires_at}
           unpublished={notPublished(domain, "expires_at")}
+          source={domain.data_source}
         />
       </td>
       <td className="px-3 py-2">

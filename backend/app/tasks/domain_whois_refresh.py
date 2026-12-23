@@ -144,7 +144,7 @@ async def _refresh_due_async() -> dict[str, Any]:
                 d.whois_last_checked_at = now
                 continue
 
-            if result.lookup_error == "deferred":
+            if result.lookup_error in ("deferred", "too_soon"):
                 deferred += 1
                 continue
             if result.via_whois and result.skipped_reason is None:

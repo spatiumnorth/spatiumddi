@@ -11,7 +11,11 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { Domain } from "@/lib/api";
-import { lookupErrorText, whoisNaText } from "@/lib/domainWhois";
+import {
+  formatRegistryDate,
+  lookupErrorText,
+  whoisNaText,
+} from "@/lib/domainWhois";
 
 let current: Partial<Domain> = {};
 
@@ -107,6 +111,65 @@ describe("registration data from WHOIS (#6190)", () => {
     expect(value("Data Source")).toMatch(/^WHOIS, fetched /);
     expect(value("Expires")).toBe("Not published by the registry");
     expect(value("Registrar")).toBe("Not published by the registry");
+  });
+
+  // UTC-5 is west of the registry's midnight, UTC+13 east of its noon.
+  it.each(["America/Toronto", "Pacific/Auckland", "UTC"])(
+    "prints a date-only WHOIS expiry as the registry does in %s",
+    async (zone) => {
+      const before = process.env.TZ;
+      process.env.TZ = zone;
+      try {
+        current = { ...DE, expires_at: "2027-07-31T00:00:00.000Z" };
+        mount("/admin/domains/dom-1");
+        await screen.findByText("Data Source");
+        expect(value("Expires")).toBe(
+          new Date(2027, 6, 31).toLocaleDateString(),
+        );
+      } finally {
+        process.env.TZ = before;
+      }
+    },
+  );
+
+  it.each(["America/Toronto", "Pacific/Auckland"])(
+    "prints the same day in the list in %s",
+    async (zone) => {
+      const before = process.env.TZ;
+      process.env.TZ = zone;
+      try {
+        current = {
+          ...DE,
+          expires_at: "2027-07-31T00:00:00.000Z",
+          unpublished_fields: [],
+        };
+        mount("/admin/domains");
+        expect(
+          await screen.findByText(new Date(2027, 6, 31).toLocaleDateString()),
+        ).toBeTruthy();
+      } finally {
+        process.env.TZ = before;
+      }
+    },
+  );
+
+  it("knows the stored-answer shape of a date too", () => {
+    expect(formatRegistryDate("2027-07-31T00:00:00+00:00", "whois")).toBe(
+      new Date(2027, 6, 31).toLocaleDateString(),
+    );
+  });
+
+  it("leaves a value that has a time in local time", () => {
+    for (const [iso, source] of [
+      ["2034-06-01T04:00:00Z", "rdap"],
+      ["2027-02-24T23:59:59Z", "whois"],
+      ["2027-07-31T00:00:00.000Z", "rdap"],
+      ["2027-07-31T00:00:00.500Z", "whois"],
+    ]) {
+      expect(formatRegistryDate(iso, source)).toBe(
+        new Date(iso).toLocaleString(),
+      );
+    }
   });
 
   it("says a blocked port is not a registry fault and keeps the data", async () => {

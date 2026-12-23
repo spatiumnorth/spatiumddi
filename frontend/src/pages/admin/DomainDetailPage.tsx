@@ -24,6 +24,7 @@ import { RdapPanel } from "@/components/network/rdap-panel";
 import {
   NOT_PUBLISHED,
   dataSourceLabel,
+  formatRegistryDate,
   lookupErrorText,
   notPublished,
   whoisNaText,
@@ -616,7 +617,7 @@ export function DomainDetailPage() {
                 domain,
                 "registered_at",
                 domain.registered_at
-                  ? new Date(domain.registered_at).toLocaleString()
+                  ? formatRegistryDate(domain.registered_at, domain.data_source)
                   : null,
               )}
             />
@@ -626,7 +627,7 @@ export function DomainDetailPage() {
                 domain,
                 "expires_at",
                 domain.expires_at
-                  ? new Date(domain.expires_at).toLocaleString()
+                  ? formatRegistryDate(domain.expires_at, domain.data_source)
                   : null,
               )}
             />

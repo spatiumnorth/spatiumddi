@@ -3624,6 +3624,11 @@ async def _evaluate_domain_transition_rule(
     for d in rows:
         subject_id = str(d.id)
         current_value = getattr(d, field_name)
+        # #6190 — ``dnssec_signed`` defaults to False, so before any registry
+        # has answered it is not an observation: a baseline of it would turn
+        # the first answer for a signed name into a "change".
+        if field_name == "dnssec_signed" and d.data_source is None:
+            continue
         # Bool / nullable string both serialise into JSON cleanly.
         if open_by_subject.get(subject_id) is not None:
             # Already an open transition for this domain — wait it

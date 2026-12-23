@@ -60,6 +60,9 @@ MAX_TURN_WAIT_SECONDS = 12.0
 BACKOFF_BASE_SECONDS = 3600
 BACKOFF_MAX_SECONDS = 24 * 3600
 _STRIKE_MEMORY_SECONDS = 48 * 3600
+# One name is asked at most this often, so a Refresh pressed again (or by a
+# second person) sends nothing. Scheduled lookups are daily at most.
+MIN_REPEAT_SECONDS = 60
 # A server that could not be connected to is not dialled again for this long,
 # so a sweep behind a firewall does not spend a connect timeout on every row.
 _DOWN_MEMORY_SECONDS = 60.0
@@ -76,7 +79,8 @@ class WhoisError(Exception):
     ``code`` is stored on the domain row (``lookup_error``) and is one of:
     ``connect_timeout``, ``connect_refused``, ``connect_failed``, ``timeout``,
     ``empty``, ``too_large``, ``blocked_address``, ``rate_limited``,
-    ``not_found``, ``unreadable``, ``invalid_name``, ``deferred``.
+    ``not_found``, ``unreadable``, ``invalid_name``, ``deferred``, and
+    ``too_soon`` (asked moments ago; never stored).
     """
 
     def __init__(self, code: str, server: str | None = None) -> None:
@@ -122,7 +126,7 @@ def _iso_date(value: str) -> datetime:
         raise _Unreadable("date")
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise _Unreadable("date") from exc
 
 
@@ -236,6 +240,13 @@ def _parse_edu(domain: str, lines: list[str]) -> Record:
     )
 
 
+def _same_name(shown: str, domain: str) -> bool:
+    try:
+        return shown.lower().encode("idna").decode("ascii") == domain
+    except UnicodeError:
+        return False
+
+
 def _parse_de(domain: str, lines: list[str]) -> Record:
     """DENIC: name servers and a change date; no registrar, holder or expiry."""
     fields: dict[str, list[str]] = {}
@@ -245,7 +256,9 @@ def _parse_de(domain: str, lines: list[str]) -> Record:
         key, sep, value = line.partition(":")
         if sep:
             fields.setdefault(key.strip(), []).append(value.strip())
-    if fields.get("Domain", [""])[0].lower() != domain:
+    # An IDN record may print the name in Unicode, with the A-label beside it.
+    names = fields.get("Domain-Ace", []) + fields.get("Domain", [])
+    if not any(_same_name(name, domain) for name in names):
         raise _Unreadable("not a record for this name")
     # ``Changed`` is the last line of a record, so its presence shows the
     # record arrived whole.
@@ -292,13 +305,15 @@ REGISTRIES: dict[str, Registry] = {
         _parse_de,
         _lines_re(r"^Status:\s*free\s*$"),
         unpublished=("registrar", "registrant_org", "registered_at", "expires_at"),
-        query="-T dn {}",
+        # Without ``ace`` DENIC answers "invalid" to an IDN's A-label.
+        query="-T dn,ace {}",
     ),
 }
 
 _RATE_RE = re.compile(
-    r"limit exceeded|rate limit|exceeded .{0,40}(limit|quota|rate)|quota exceeded"
-    r"|too many (requests|queries|connections)|query limit|try again later",
+    r"limit\b.{0,30}\b(exceeded|reached)|exceeded .{0,40}(limit|quota|rate)"
+    r"|(quota|queries) exceeded|rate limit|query limit|try again later"
+    r"|too many (requests|queries|connections)",
     re.IGNORECASE,
 )
 # A refusal is a line or two. A real answer's terms of use also speak of rate
@@ -313,7 +328,9 @@ def parse_answer(tld: str, domain: str, text: str) -> dict[str, Any]:
     ``unreadable``) rather than returning a partial record.
     """
     registry = REGISTRIES[tld]
-    text = text.replace("\r\n", "\n")
+    # The answer is outside data: a NUL would fail the database write, and
+    # other control or direction characters only disguise what a page shows.
+    text = "".join(c if c.isprintable() or c in "\n\t" else " " for c in text.replace("\r\n", "\n"))
     if registry.not_found.search(text):
         raise WhoisError("not_found")
     try:
@@ -409,19 +426,23 @@ def _delay(strikes: int) -> int:
     return int(min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * 2 ** min(strikes - 1, 10)))
 
 
+async def _claim(key: str, seconds: float) -> bool:
+    """Take ``key`` for ``seconds``; False while someone else holds it."""
+    try:
+        return bool(await _redis("set", key, 1, nx=True, px=max(1, int(seconds * 1000))))
+    except Exception:  # noqa: BLE001
+        if _local_get(key):
+            return False
+        _local[key] = (1, time.monotonic() + seconds)
+        return True
+
+
 async def _take_turn(server: str) -> None:
     """Wait for this server's next slot; ``deferred`` if the queue is long."""
     key = f"spatium:whois:gap:{server}"
     deadline = time.monotonic() + MAX_TURN_WAIT_SECONDS
-    gap_ms = int(MIN_GAP_SECONDS * 1000)
     while True:
-        try:
-            free = bool(await _redis("set", key, 1, nx=True, px=max(1, gap_ms)))
-        except Exception:  # noqa: BLE001
-            free = not _local_get(key)
-            if free:
-                _local[key] = (1, time.monotonic() + MIN_GAP_SECONDS)
-        if free:
+        if await _claim(key, MIN_GAP_SECONDS):
             return
         if time.monotonic() >= deadline:
             raise WhoisError("deferred", server)
@@ -429,6 +450,9 @@ async def _take_turn(server: str) -> None:
 
 
 # ── Transport ────────────────────────────────────────────────────────
+
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 
 def _address_allowed(address: str) -> bool:
@@ -440,8 +464,10 @@ def _address_allowed(address: str) -> bool:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
-    mapped = getattr(ip, "ipv4_mapped", None)
-    ip = mapped or ip
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    # NAT64 reaches the IPv4 address in the low 32 bits: judge that one.
+    if ip.version == 6 and ip in _NAT64:
+        ip = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
     return ip.is_global and not ip.is_multicast
 
 
@@ -587,6 +613,10 @@ async def server_for(tld: str) -> str | None:
     else:
         named = re.search(r"^whois:[ \t]*(\S+)[ \t]*$", text, re.MULTILINE | re.IGNORECASE)
         server = named.group(1).lower().rstrip(".") if named else None
+        # Checked here too: the name is stored on the row even when no parser
+        # means it is never dialled.
+        if server is not None and not _valid_server(server):
+            raise WhoisError("unreadable", IANA_SERVER)
     _iana_cache[tld] = (server, time.monotonic() + _IANA_CACHE_SECONDS)
     return server
 
@@ -601,6 +631,8 @@ async def lookup_domain(name: str, server: str) -> dict[str, Any]:
     tld = domain.rsplit(".", 1)[-1]
     if await backoff_seconds(server):
         raise WhoisError("rate_limited", server)
+    if MIN_REPEAT_SECONDS and not await _claim(f"spatium:whois:name:{domain}", MIN_REPEAT_SECONDS):
+        raise WhoisError("too_soon", server)
     await _take_turn(server)
     text = await _exchange(server, REGISTRIES[tld].query.format(domain))
     try:

@@ -286,6 +286,27 @@ async def refresh_one_domain(
     ):
         outcome = await _lookup_whois(domain.name)
 
+    if outcome.error == "too_soon":
+        # Asked moments ago: the row already says what that asking found.
+        return DomainRefreshResult(
+            rdap_reachable=False,
+            skipped_reason=None,
+            via_whois=True,
+            lookup_error=outcome.error,
+            state_before=state_before,
+            state_after=state_before,
+            state_changed=False,
+            registrar_before=registrar_before,
+            registrar_after=registrar_before,
+            registrar_changed=False,
+            nameserver_drift_before=drift_before,
+            nameserver_drift_after=drift_before,
+            nameserver_drift_changed=False,
+            dnssec_signed_before=dnssec_before,
+            dnssec_signed_after=dnssec_before,
+            dnssec_signed_changed=False,
+        )
+
     parsed = outcome.parsed
     via_whois = outcome.source == "whois"
     hours = max(1, interval_hours)

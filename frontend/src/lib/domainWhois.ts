@@ -74,6 +74,23 @@ export function lookupErrorText(domain: Domain): string | null {
   }
 }
 
+/**
+ * A registration or expiry date as the registry means it. Some WHOIS answers
+ * (.edu) give a day with no time, stored as midnight UTC: converted to the
+ * browser's zone that reads as the day before west of UTC, so such a value is
+ * printed as that day. Anything with a time is an instant, shown in local time.
+ */
+export function formatRegistryDate(
+  iso: string,
+  source: unknown,
+  withTime = true,
+): string {
+  const date = new Date(iso);
+  if (source === "whois" && /T00:00:00(\.0+)?(Z|\+00:00)$/.test(iso))
+    return date.toLocaleDateString(undefined, { timeZone: "UTC" });
+  return withTime ? date.toLocaleString() : date.toLocaleDateString();
+}
+
 /** "RDAP" / "WHOIS", or null before any lookup has answered. */
 export function dataSourceLabel(domain: Domain): string | null {
   return domain.data_source ? domain.data_source.toUpperCase() : null;

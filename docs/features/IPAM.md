@@ -2602,7 +2602,7 @@ WHOIS answers are free text, so SpatiumDDI reads them per registry:
 | `.us` | yes | yes | yes | yes | yes |
 | `.de` | not published | not published | not published | not published | yes |
 
-Name servers and the last change date are read for all of them. A field a registry never publishes shows *Not published by the registry*; no expiry alert can be expected for `.de`. Any other TLD without RDAP reads `n/a` ("answers WHOIS in a format SpatiumDDI does not read"), and its domain names are not sent.
+Name servers and the last change date are read for all of them. A field a registry never publishes shows *Not published by the registry*; no expiry alert can be expected for `.de`. `.edu` publishes days without a time, and the page shows the day as the registry prints it, in any browser time zone. Any other TLD without RDAP reads `n/a` ("answers WHOIS in a format SpatiumDDI does not read"), and its domain names are not sent.
 
 The page and the API say where the facts came from (`data_source`: `rdap` or `whois`) and when (`data_fetched_at`). A lookup that fails sets `whois_state` to `unreachable` with a `lookup_error`, and keeps the previous registrar, expiry and name servers:
 
@@ -2617,7 +2617,7 @@ The page and the API say where the facts came from (`data_source`: `rdap` or `wh
 | `invalid_name` | the stored name is not a valid domain name and was not sent |
 | `deferred` | other lookups were waiting for that server; the next sweep runs it |
 
-Registries forbid bulk querying. A row answered over WHOIS is asked at most daily whatever the refresh interval, queries to one server are 3 s apart, and one hourly sweep asks at most 20 names per TLD, so a large estate is spread over the day. Contact names, phone numbers and addresses are never stored, and neither is the answer text.
+Registries forbid bulk querying. A row answered over WHOIS is asked at most daily by the sweep whatever the refresh interval, a *Refresh WHOIS* within a minute of the last query for that name sends nothing and leaves the row as it is, queries to one server are 3 s apart, and one hourly sweep asks at most 20 names per TLD, so a large estate is spread over the day. Contact names, phone numbers and addresses are never stored, and neither is the answer text.
 
 ### Customer / Site / Provider
 

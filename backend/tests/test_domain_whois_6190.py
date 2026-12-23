@@ -40,7 +40,7 @@ _QUERIES = {
     "google.co": "co",
     "about.us": "us",
     "nic.me": "me",
-    "-T dn denic.de": "de",
+    "-T dn,ace denic.de": "de",
 }
 
 
@@ -58,6 +58,7 @@ class FakeWhois:
         self.answers: dict[str, str | bytes] = {}
         self.mode: str | None = None
         self.no_server: set[str] = set()
+        self.servers: dict[str, str] = {}
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -65,7 +66,9 @@ class FakeWhois:
             self.queries.append(raw)
             query = raw.decode().rstrip("\r\n")
             if "." not in query:
-                server = None if query in self.no_server else f"whois.nic.{query}"
+                server = self.servers.get(query, f"whois.nic.{query}")
+                if query in self.no_server:
+                    server = None
                 writer.write(_iana(query, server).encode())
             elif self.mode == "slow":
                 await asyncio.sleep(5)
@@ -102,6 +105,8 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(whois, "_redis", _no_redis)
     monkeypatch.setattr(whois, "MIN_GAP_SECONDS", 0.0)
+    # Tests refresh one name repeatedly; the floor has its own test.
+    monkeypatch.setattr(whois, "MIN_REPEAT_SECONDS", 0, raising=False)
     monkeypatch.setattr(rdap, "_get_bootstrap", _bootstrap)
     whois.reset_caches()
 
@@ -458,7 +463,7 @@ async def test_de_says_what_is_not_published(
     assert "expires_at" in body["unpublished_fields"]
     assert "registrar" in body["unpublished_fields"]
     assert body["dnssec_signed"] is True
-    assert server.domain_queries == [b"-T dn denic.de\r\n"]
+    assert server.domain_queries == [b"-T dn,ace denic.de\r\n"]
 
 
 @pytest.mark.parametrize(
@@ -701,3 +706,135 @@ async def test_copilot_tools_return_the_same_fields(
         db_session, None, LookupWhoisDomainArgs(name="nic.io")  # type: ignore[arg-type]
     )
     assert (out["lookup_error"], out["lookup_server"]) == ("empty", "whois.nic.io")
+
+
+# ── what a registry may put in an answer ─────────────────────────────
+
+
+@pytest.mark.parametrize("junk", ["\x00", "\x1b[31m", "\u202e", "\x08"])
+def test_control_characters_never_reach_a_column(junk: str) -> None:
+    """Postgres refuses NUL in text and JSONB, which would fail the whole
+    sweep's commit; the others only disguise what a page shows."""
+    text = _sample("io").replace("Internet Computer", f"Internet{junk}Computer")
+    text = text.replace("serverDeleteProhibited https", f"server{junk}DeleteProhibited https")
+    got = whois.parse_answer("io", "nic.io", text)
+    assert all(c.isprintable() for c in got["registrant_org"])
+    assert all(c.isprintable() for s in got["raw"]["status"] for c in s)
+
+
+async def test_nul_in_an_answer_is_stored(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    server.answers["nic.io"] = _sample("io").replace("Internet Computer", "Internet\x00Computer")
+    h = await _admin(db_session)
+    body = await _refresh(client, h, await _add(db_session, "nic.io"))
+    assert body["whois_state"] == "ok"
+    assert body["registrant_org"] == "Internet Computer Bureau Ltd"
+
+
+@pytest.mark.parametrize("named", ["a" * 300 + ".example", "whois.example:4343", "10.0.0.1"])
+async def test_a_bad_server_name_from_iana_is_not_stored(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois, named: str
+) -> None:
+    """``lookup_server`` is 255 wide, and a TLD with no parser never reached the
+    check made before dialling."""
+    server.servers["eu"] = named
+    h = await _admin(db_session)
+    body = await _refresh(client, h, await _add(db_session, "europa.eu"))
+    assert body["lookup_server"] in (None, "whois.iana.org")
+    assert server.domain_queries == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Your connection limit has been exceeded. Please slow down.\n",
+        "% Error: 55000000002 Connection refused; access control limit reached.\n",
+        "Number of allowed queries exceeded.\n",
+    ],
+)
+def test_other_rate_refusals_are_recognised(text: str) -> None:
+    with pytest.raises(whois.WhoisError) as err:
+        whois.parse_answer("io", "nic.io", text)
+    assert err.value.code == "rate_limited"
+
+
+def test_a_year_that_overflows_in_utc_is_unreadable() -> None:
+    text = _sample("io").replace("2027-05-01T00:00:02Z", "9999-12-31T23:59:59-01:00")
+    with pytest.raises(whois.WhoisError) as err:
+        whois.parse_answer("io", "nic.io", text)
+    assert err.value.code == "unreadable"
+
+
+@pytest.mark.parametrize("shown", ["xn--mnchen-3ya.de", "münchen.de"])
+def test_de_idn_record(shown: str) -> None:
+    text = _sample("de").replace("Domain: denic.de", f"Domain: {shown}")
+    assert whois.parse_answer("de", "xn--mnchen-3ya.de", text)["nameservers"]
+
+
+def test_de_idn_is_asked_for_in_ace_form() -> None:
+    """DENIC answers ``Status: invalid`` to an A-label without ``ace``."""
+    assert whois.REGISTRIES["de"].query.format("xn--mnchen-3ya.de") == (
+        "-T dn,ace xn--mnchen-3ya.de"
+    )
+
+
+@pytest.mark.parametrize("address", ["64:ff9b::a00:1", "64:ff9b::7f00:1"])
+def test_nat64_of_a_private_address_is_refused(address: str) -> None:
+    assert whois._address_allowed(address) is False
+
+
+def test_nat64_of_a_public_address_is_allowed() -> None:
+    assert whois._address_allowed("64:ff9b::5db8:d70e")
+
+
+# ── one name, pressed again ──────────────────────────────────────────
+
+
+async def test_a_second_refresh_at_once_asks_nothing(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    server: FakeWhois,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(whois, "MIN_REPEAT_SECONDS", 60)
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+    first = await _refresh(client, h, d)
+
+    again = [await _refresh(client, h, d) for _ in range(3)]
+
+    assert len(server.domain_queries) == 1
+    for body in again:
+        for key in ("whois_state", "lookup_error", "data_fetched_at", "whois_last_checked_at"):
+            assert body[key] == first[key], key
+
+
+# ── the first lookup after an upgrade ────────────────────────────────
+
+
+async def test_first_answer_is_not_a_dnssec_change(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois
+) -> None:
+    from sqlalchemy import select
+
+    from app.models.alerts import AlertEvent, AlertRule
+    from app.services.alerts import _evaluate_domain_transition_rule
+
+    rule = AlertRule(name="d", rule_type="domain_dnssec_status_changed", severity="warning")
+    db_session.add(rule)
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.me", whois_state="unreachable")
+
+    async def _evaluate() -> None:
+        await _evaluate_domain_transition_rule(
+            db_session, rule, field_name="dnssec_signed", rule_label="DNSSEC", now=datetime.now(UTC)
+        )
+        await db_session.commit()
+
+    await _evaluate()  # never looked up: nothing is known to change from
+    await _refresh(client, h, d)
+    await _evaluate()
+
+    events = (await db_session.execute(select(AlertEvent))).scalars().all()
+    assert [e.resolved_at is None for e in events] == [False]

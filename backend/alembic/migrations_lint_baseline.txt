@@ -476,10 +476,10 @@ backend/alembic/versions/c5f2a9b18e34_ipam_linkage_subnet_domains_bulk.py:drop_c
 backend/alembic/versions/c5f2a9b18e34_ipam_linkage_subnet_domains_bulk.py:drop_constraint_fk:108
 backend/alembic/versions/c5f2a9b18e34_ipam_linkage_subnet_domains_bulk.py:drop_constraint_fk:109
 backend/alembic/versions/c5f2a9b18e34_ipam_linkage_subnet_domains_bulk.py:drop_table:105
-backend/alembic/versions/c6a1f4d83b27_domain_whois_source.py:drop_column:35
-backend/alembic/versions/c6a1f4d83b27_domain_whois_source.py:drop_column:36
-backend/alembic/versions/c6a1f4d83b27_domain_whois_source.py:drop_column:37
-backend/alembic/versions/c6a1f4d83b27_domain_whois_source.py:drop_column:38
+backend/alembic/versions/c6a1f4d83b27_domain_whois_source.py:drop_column:44
+backend/alembic/versions/c6a1f4d83b27_domain_whois_source.py:drop_column:45
+backend/alembic/versions/c6a1f4d83b27_domain_whois_source.py:drop_column:46
+backend/alembic/versions/c6a1f4d83b27_domain_whois_source.py:drop_column:47
 backend/alembic/versions/c6c3137e3554_appliance_slot_image_upload.py:drop_table:110
 backend/alembic/versions/c6d2e84f1a97_subnet_skip_reverse_zone.py:drop_column:39
 backend/alembic/versions/c7a3e1f90d24_subnet_utilization_history.py:drop_table:47
