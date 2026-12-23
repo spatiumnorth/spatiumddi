@@ -904,6 +904,7 @@ Import behavior:
 - **Dry run first**: always show a preview table of what will be created/updated before committing
 - **Conflict handling**: `skip` / `overwrite` / `fail` on existing networks (selectable per import)
 - **Parent detection**: automatically places imported subnets under the correct block in the hierarchy
+- **While a subnet import runs** ([#6312](https://github.com/spatiumnorth/spatiumddi/issues/6312)): a write that adds or widens a range in the same IP space waits its turn (423 after 20 s, retry). Other writes and logins go on until the import's final write, when it takes the audit log's lock; with `overwrite` that write includes the changes to existing subnets, which is long when the file moves many gateways. A block or subnet the import writes into that is deleted meanwhile makes the import answer 409 and change nothing
 - **Custom fields**: mapped by column name / JSON key
 
 ### IP Range Export

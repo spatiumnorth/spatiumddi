@@ -1,0 +1,3 @@
+### Fixed
+
+- A large subnet import from a file no longer stops everyone else: it held the audit log's lock from its first row to its end, so a change anywhere, or a login, waited and answered 503. It now takes that lock only for its final write; with `overwrite`, that write includes the changes to the subnets the space already held, so a file that moves thousands of their gateways still holds it for most of the run. The import and its preview also no longer slow down as the IP space fills up. If a block or subnet the import writes into is deleted while it runs, the import now answers 409 and changes nothing ([#6312](https://github.com/spatiumnorth/spatiumddi/issues/6312), [#6313](https://github.com/spatiumnorth/spatiumddi/issues/6313)).
