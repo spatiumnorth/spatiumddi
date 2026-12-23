@@ -2,6 +2,7 @@ from app.models.acme import ACMEAccount
 from app.models.acme_client import ACMEClientAccount, ACMEHTTPChallenge, ACMEOrder
 from app.models.address_set import ADDRESS_SET_RANGE_KINDS, AddressSet
 from app.models.agent_ingest import AgentIngestReceipt
+from app.models.agent_psk import AgentPskOverlap
 from app.models.ai import AIChatMessage, AIChatSession, AIProvider
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.appliance import (
@@ -121,7 +122,7 @@ from app.models.ipam import (
     VLANMapping,
 )
 from app.models.kubernetes import KubernetesCluster
-from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
+from app.models.logs import DHCPLogEntry, DNSQueryLogCounter, DNSQueryLogEntry
 from app.models.lorawan import LoRaWANDevAddrBlock, LoRaWANGateway, LoRaWANNetID
 from app.models.meraki import MerakiOrg
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
@@ -289,11 +290,13 @@ __all__ = [
     "DHCPRecordOp",
     "NATMapping",
     "AgentIngestReceipt",
+    "AgentPskOverlap",
     "DNSMetricSample",
     "DHCPMetricSample",
     "DNSClientWindow",
     "DNSThreatMute",
     "DNSQueryLogEntry",
+    "DNSQueryLogCounter",
     "DHCPLogEntry",
     "CloudEndpoint",
     "DockerHost",

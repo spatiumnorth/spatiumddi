@@ -33,6 +33,7 @@ _NO_SERVE_STALE = "the Technitium agent does not apply serve-stale settings"
 #: table from this dict, so an entry added here is refused, warned about and
 #: disabled on the options page with no second edit.
 UNSUPPORTED_OPTIONS: dict[str, tuple[Any, str]] = {
+    "dnstap": (None, "Technitium has no dnstap output"),
     "minimal_responses": (False, "Technitium has no minimal-responses setting"),
     "tcp_clients": (None, "Technitium has no TCP client limit setting"),
     "clients_per_query": (None, "Technitium has no clients-per-query setting"),
@@ -72,6 +73,7 @@ UNSUPPORTED_OPTIONS: dict[str, tuple[Any, str]] = {
     # PowerDNS front.
     "query_log_enabled": (False, _NO_QUERY_LOG),
     "response_log_enabled": (False, _NO_QUERY_LOG),
+    "query_log_sample_rate": (1, _NO_QUERY_LOG),
     "query_log_severity": ("info", _NO_QUERY_LOG),
     "query_log_print_category": (True, _NO_QUERY_LOG),
     "query_log_print_severity": (True, _NO_QUERY_LOG),

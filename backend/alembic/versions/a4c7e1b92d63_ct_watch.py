@@ -5,7 +5,7 @@ Three tables: ``ct_watch_domain`` (operator-chosen domains + schedule),
 serial so a re-run is idempotent) and ``ct_watch_allowed_issuer``.
 
 Revision ID: a4c7e1b92d63
-Revises: a6d2e8f1b573
+Revises: c4738a1f5e20
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "a4c7e1b92d63"
-down_revision: str | None = "a6d2e8f1b573"
+down_revision: str | None = "c4738a1f5e20"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 

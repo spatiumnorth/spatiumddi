@@ -1,6 +1,6 @@
 import { copyOrAlert } from "@/lib/clipboard";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
-import { pluralize } from "@/lib/count-noun";
+import { countNoun, pluralize } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -58,6 +58,7 @@ import {
   type DNSRenderedConfigFile,
   type DNSServer,
   type DNSServerEventEntry,
+  type DNSZoneStats,
   type MetricsWindow,
 } from "@/lib/api";
 
@@ -961,6 +962,94 @@ function QueryLogRow({ entry }: { entry: DNSQueryLogRow }) {
 
 // ── Stats tab ─────────────────────────────────────────────────────────────
 
+/** #5974 — the busiest zones with per-zone statistics on, on this server. */
+function ZoneStatsCard({
+  serverId,
+  window: win,
+}: {
+  serverId: string;
+  window: MetricsWindow;
+}) {
+  const stats = useQuery({
+    queryKey: ["dns-server-zone-stats", serverId, win],
+    queryFn: () =>
+      metricsApi.dnsZoneStats({ server_id: serverId, window: win }),
+    refetchInterval: pollUnlessRefused(60_000),
+  });
+  const zones = stats.data?.zones ?? [];
+  // Queries a second over the newest bucket the agent has reported into.
+  const rate = (z: DNSZoneStats) => {
+    const last = z.points[z.points.length - 1];
+    return last ? round2(last.queries / last.covered_seconds) : 0;
+  };
+
+  return (
+    <div className="rounded-md border bg-card">
+      <div className="border-b px-3 py-2">
+        <h4 className="text-xs font-semibold uppercase tracking-wider">
+          Per-zone queries
+        </h4>
+      </div>
+      {stats.isLoading ? (
+        <LoadingBlock />
+      ) : stats.isError ? (
+        <p role="alert" className="p-3 text-xs text-destructive">
+          Could not load the per-zone statistics.
+        </p>
+      ) : zones.length === 0 ? (
+        <p className="p-3 text-xs text-muted-foreground">
+          No per-zone data. Switch on &ldquo;Per-zone query statistics&rdquo; in
+          a zone&apos;s settings; counts arrive a minute or two later.
+        </p>
+      ) : (
+        <div className="max-h-72 overflow-auto">
+          <table className="w-full text-xs">
+            <thead className="sticky top-0 bg-card text-left text-muted-foreground">
+              <tr>
+                <th className="px-3 py-1.5 font-medium">Zone</th>
+                <th className="px-3 py-1.5 text-right font-medium">QPS now</th>
+                <th className="px-3 py-1.5 text-right font-medium">Queries</th>
+                <th className="px-3 py-1.5 text-right font-medium">NXDOMAIN</th>
+                <th className="px-3 py-1.5 text-right font-medium">SERVFAIL</th>
+              </tr>
+            </thead>
+            <tbody>
+              {zones.map((z) => (
+                <tr key={z.zone_id} className="border-t">
+                  <td className="break-all px-3 py-1.5">
+                    {z.name.replace(/\.$/, "")}
+                    {z.view && (
+                      <span className="text-muted-foreground"> ({z.view})</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {rate(z)}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {z.queries.toLocaleString()}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {z.nxdomain.toLocaleString()}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {z.servfail.toLocaleString()}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {stats.data && stats.data.zone_total > zones.length && (
+            <p className="border-t px-3 py-1.5 text-xs text-muted-foreground">
+              The busiest {zones.length} of{" "}
+              {countNoun(stats.data.zone_total, "zone")}.
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function StatsTab({ serverId }: { serverId: string }) {
   const [win, setWin] = useState<MetricsWindow>("24h");
 
@@ -1116,6 +1205,8 @@ function StatsTab({ serverId }: { serverId: string }) {
           />
         </p>
       )}
+      <ZoneStatsCard serverId={serverId} window={win} />
+
       {/* The cards would read "No data in window." over a read that was
           refused or failed (#3148): withhold them, the sentence above says
           why. */}

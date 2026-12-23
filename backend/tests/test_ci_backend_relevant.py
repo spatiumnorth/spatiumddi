@@ -52,6 +52,12 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     "test_appliance_firewall_render.py": (
         "agent/supervisor/spatium_supervisor/firewall_renderer.py"
     ),
+    # #4738 — every agent package computes the same key fingerprint.
+    "test_agent_psk_overlap_4738.py": (
+        "agent/dns/spatium_dns_agent/key_id.py",
+        "agent/dhcp/spatium_dhcp_agent/key_id.py",
+        "agent/looking-glass/spatium_lg_agent/key_id.py",
+    ),
     # #1468 — the group-name rule must match the supervisor's own pattern.
     "test_appliance_group_names.py": ("agent/supervisor/spatium_supervisor/role_orchestrator.py"),
     # #3026 — the supervisor's "is the booted slot the target?" copy must

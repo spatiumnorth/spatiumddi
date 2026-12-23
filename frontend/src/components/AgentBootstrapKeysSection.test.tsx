@@ -25,6 +25,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     ...actual,
     authApi: { ...actual.authApi, myPermissions },
     agentBootstrapKeysApi: { reveal },
+    agentKeyRotationApi: { status: vi.fn().mockResolvedValue([]) },
   };
 });
 
