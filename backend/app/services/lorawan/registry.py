@@ -3,8 +3,7 @@
 :func:`netid_prefix_range` is the one place the Type-to-bit-widths table
 (``app.models.lorawan.LORAWAN_NETID_TYPE_BITS``) turns into an actual
 32-bit DevAddr range. Every other caller — the API's 422 on an
-out-of-range block, the conformity check, and a future CSV
-importer — goes through this function rather than re-deriving the
+out-of-range block and the conformity check — goes through this function rather than re-deriving the
 arithmetic, so the three can never disagree with each other.
 
 See ``app.models.lorawan`` for the specification citation and the
@@ -43,6 +42,27 @@ class GatewayEUIConflict(Exception):
         super().__init__(
             f"LoRaWAN gateway EUI {gateway_eui} is already used by {label or existing_id}"
         )
+
+
+_GATEWAY_EUI_HEX_CHARS = 16
+
+
+def normalize_eui(raw: str) -> str:
+    """Strip ``:``/``-`` separators and lower-case to 16 hex characters."""
+    cleaned = raw.replace(":", "").replace("-", "").strip().lower()
+    if len(cleaned) != _GATEWAY_EUI_HEX_CHARS or any(c not in "0123456789abcdef" for c in cleaned):
+        raise ValueError(
+            f"gateway_eui must be {_GATEWAY_EUI_HEX_CHARS} hex characters (EUI-64), got {raw!r}"
+        )
+    return cleaned
+
+
+def eui_search_needle(q: str) -> str | None:
+    """A typed EUI fragment as stored (no separators, lower case), else None."""
+    cleaned = q.replace(":", "").replace("-", "").strip().lower()
+    if cleaned and all(c in "0123456789abcdef" for c in cleaned):
+        return cleaned
+    return None
 
 
 def netid_type_from_value(netid_value: int) -> int:
@@ -169,11 +189,13 @@ async def get_netid_or_none(db: AsyncSession, netid_id: uuid.UUID) -> LoRaWANNet
 __all__ = [
     "GatewayEUIConflict",
     "assert_eui_available",
+    "eui_search_needle",
     "find_overlapping_block",
     "get_netid_or_none",
     "lock_block_writes",
     "netid_rfu_bits_set",
     "netid_prefix_range",
     "netid_type_from_value",
+    "normalize_eui",
     "sync_subnet_id",
 ]
