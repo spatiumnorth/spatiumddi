@@ -861,9 +861,9 @@ on, the one Windows gave it. On a busy subnet a naive switch is
 therefore a wave of duplicate-address complaints during the exact
 window an operator is least able to absorb them.
 
-`POST …/items/{id}/lease-handover/preview` reads the live Windows lease
-table (`get_leases` already filters to the states Windows considers
-live) and classifies every lease; `…/commit` writes the `create`
+`POST …/items/{id}/lease-handover/preview` reads the live leases of the
+item's Windows scope, and of no other (`get_scope_leases` already filters
+to the states Windows considers live), and classifies every one; `…/commit` writes the `create`
 entries as `DHCPStaticAssignment` rows on the managed scope, so a
 renewing client is offered **the address it already holds**. Same
 stateless preview → commit contract as the importers: the plan comes
@@ -871,10 +871,10 @@ back from the client, and every entry is re-classified against live DB
 state on the way in.
 
 - `create` — becomes a reservation.
-- `skip` — outside the managed scope's subnet (leases are selected by
-  subnet containment, because the driver's neutral lease dict carries
-  no scope id), already reserved with that address, or carrying a
-  client id that is not a MAC.
+- `skip` — outside the managed scope's subnet, already reserved with that
+  address, or carrying a client id that is not a MAC. A lease outside the
+  subnet means the Windows scope is wider than the subnet: that client gets
+  no reservation, and both the preview and the commit warn about it.
 - `conflict` — the MAC is already reserved to a *different* address on
   this scope, or the address is already reserved to a different MAC.
   Never overwritten; resolve those by hand.
