@@ -134,7 +134,7 @@ class FortiGateCredentialsInput(BaseModel):
     """FortiGate API-token credentials (for driver='fortigate').
 
     Stored Fernet-encrypted on ``DHCPServer.credentials_encrypted`` as
-    ``{api_token, vdom, verify_tls}``. The token is never returned; the
+    ``{api_token, vdom, verify_tls, ca_bundle_pem}``. The token is never returned; the
     response echoes only ``has_credentials`` + the non-secret ``vdom``.
 
     All fields optional to support partial edits (change ``vdom`` /
@@ -145,6 +145,8 @@ class FortiGateCredentialsInput(BaseModel):
     api_token: str | None = None
     vdom: str | None = None
     verify_tls: bool | None = None
+    # Without the field a bundle sent to the test endpoint is dropped unread.
+    ca_bundle_pem: str | None = None
 
 
 class ServerCreate(BaseModel):
@@ -466,7 +468,8 @@ class TestFortiGateCredentialsRequest(BaseModel):
     * **Post-save** — pass ``server_id`` only; stored Fernet-encrypted
       credentials are decrypted and used. A partial ``credentials`` dict
       (e.g. a new ``vdom`` without the token) is merged with the stored
-      blob when ``server_id`` is also supplied.
+      blob when ``server_id`` is also supplied. With a token, ``server_id``
+      supplies only the stored CA bundle, when the request carries none.
     """
 
     host: str | None = None
@@ -1249,6 +1252,20 @@ async def test_fortigate_credentials_endpoint(
             creds = existing
             host = host or s.host
             port = body.port or s.port
+        elif body.server_id is not None and creds.get("ca_bundle_pem") is None:
+            # A newly typed token, the CA bundle box left blank: blank keeps
+            # the stored bundle on Save, so the test uses it too. Only the
+            # bundle is taken from the stored blob, never the stored token.
+            s = await db.get(DHCPServer, body.server_id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="Server not found")
+            if s.credentials_encrypted:
+                try:
+                    bundle = decrypt_dict(s.credentials_encrypted).get("ca_bundle_pem")
+                except ValueError:
+                    bundle = None  # unreadable blob: a new token must still be testable
+                if bundle:
+                    creds["ca_bundle_pem"] = bundle
         creds.setdefault("vdom", "root")
         creds.setdefault("verify_tls", True)
     elif body.server_id is not None:

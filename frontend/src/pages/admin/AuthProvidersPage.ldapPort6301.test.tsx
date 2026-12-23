@@ -158,3 +158,32 @@ describe("an LDAP provider without a stored port (#6301)", () => {
     expect(create.mock.calls[0][0].config).not.toHaveProperty("port");
   });
 });
+
+describe.each([
+  ["radius", "Auth port", ["Auth port", "Timeout (seconds)", "Retries"]],
+  ["tacacs", "Port", ["Port", "Timeout (seconds)"]],
+])("an emptied %s number box (#6302)", (kind, portLabel, labels) => {
+  const stored = { server: "192.0.2.6", port: 1645, timeout: 9, retries: 2 };
+
+  it("stores no value instead of 0", async () => {
+    provider = { ...row({}), type: kind, config: stored };
+    page();
+    fireEvent.click(await screen.findByTitle(/Edit/));
+    await screen.findByDisplayValue("corp-ldap");
+    for (const label of labels) {
+      const box = screen.getByLabelText<HTMLInputElement>(label);
+      type(label, "");
+      expect(box.value).toBe("");
+      fireEvent.blur(box);
+    }
+    // The default sign-in uses is shown once the box loses the focus.
+    expect(screen.getByLabelText<HTMLInputElement>(portLabel).value).toBe(
+      kind === "radius" ? "1812" : "49",
+    );
+    // The port moved, so the shared secret is asked for again.
+    type(/Shared secret/i, "typed");
+    const config = await sentConfig();
+    for (const key of ["port", "timeout"]) expect(config[key]).not.toBe(0);
+    if (kind === "radius") expect(config.retries).not.toBe(0);
+  });
+});

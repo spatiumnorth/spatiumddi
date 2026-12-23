@@ -190,6 +190,38 @@ const TACACS_DEFAULTS = {
 
 type ModalMode = "create" | "edit";
 
+// A number setting of a password provider. An emptied box stays empty while it
+// has the focus, so that a new number can be typed; the config then has no
+// value for it, which sign-in reads as the default (#6302). It never writes 0
+// for an empty box: the API refuses that.
+function ConfigNumberInput({
+  id,
+  value,
+  className,
+  onChange,
+}: {
+  id: string;
+  value: unknown;
+  className: string;
+  onChange: (value: number | undefined) => void;
+}) {
+  const [cleared, setCleared] = useState(false);
+  return (
+    <input
+      id={id}
+      type="number"
+      value={cleared ? "" : String(value ?? "")}
+      onChange={(e) => {
+        const typed = e.target.value;
+        setCleared(!typed);
+        onChange(typed ? Number(typed) : undefined);
+      }}
+      onBlur={() => setCleared(false)}
+      className={className}
+    />
+  );
+}
+
 // The config keys that decide where a provider's stored secret is sent (#4135).
 const SECRET_DESTINATION_KEYS = [
   "host",
@@ -377,10 +409,6 @@ function LdapConfigFields({
       return { ...LDAP_DEFAULTS };
     }
   }, [form.config_json]);
-  // An emptied port box stays empty while it has the focus, so that a new
-  // number can be typed; the config then has no port, which is the default.
-  const [portCleared, setPortCleared] = useState(false);
-
   function setCfg(patch: Partial<typeof LDAP_DEFAULTS> & { port?: number }) {
     const next = { ...cfg, ...patch };
     setForm((prev) => ({
@@ -411,16 +439,10 @@ function LdapConfigFields({
           <label htmlFor="auth-providers-port" className={label}>
             Port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-port"
-            type="number"
-            value={portCleared ? "" : String(secretPortOf("ldap", cfg))}
-            onChange={(e) => {
-              const typed = e.target.value;
-              setPortCleared(!typed);
-              setCfg({ port: typed ? Number(typed) : undefined });
-            }}
-            onBlur={() => setPortCleared(false)}
+            value={secretPortOf("ldap", cfg)}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1032,11 +1054,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-auth-port" className={label}>
             Auth port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-auth-port"
-            type="number"
             value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1064,11 +1085,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-timeout-seconds" className={label}>
             Timeout (seconds)
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-timeout-seconds"
-            type="number"
             value={cfg.timeout}
-            onChange={(e) => setCfg({ timeout: Number(e.target.value) || 0 })}
+            onChange={(timeout) => setCfg({ timeout })}
             className={input}
           />
         </div>
@@ -1076,11 +1096,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-retries" className={label}>
             Retries
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-retries"
-            type="number"
             value={cfg.retries}
-            onChange={(e) => setCfg({ retries: Number(e.target.value) || 0 })}
+            onChange={(retries) => setCfg({ retries })}
             className={input}
           />
         </div>
@@ -1203,11 +1222,10 @@ function TacacsConfigFields({
           <label htmlFor="auth-providers-port-2" className={label}>
             Port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-port-2"
-            type="number"
             value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1234,11 +1252,10 @@ function TacacsConfigFields({
         <label htmlFor="auth-providers-timeout-seconds-2" className={label}>
           Timeout (seconds)
         </label>
-        <input
+        <ConfigNumberInput
           id="auth-providers-timeout-seconds-2"
-          type="number"
           value={cfg.timeout}
-          onChange={(e) => setCfg({ timeout: Number(e.target.value) || 0 })}
+          onChange={(timeout) => setCfg({ timeout })}
           className={input}
         />
       </div>
