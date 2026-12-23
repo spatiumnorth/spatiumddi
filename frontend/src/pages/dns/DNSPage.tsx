@@ -15268,7 +15268,7 @@ export function SyncWithServersResultModal({
                       )}
                       {srv.result.zones_skipped_system.length > 0 && (
                         <div className="text-[11px] text-muted-foreground">
-                          Skipped Windows system zones:{" "}
+                          Zones not imported or synced:{" "}
                           <span className="font-mono">
                             {srv.result.zones_skipped_system.join(", ")}
                           </span>
