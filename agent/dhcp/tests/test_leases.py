@@ -9,6 +9,8 @@ each event carries ``ip_address`` / ``mac_address`` / ``expires_at``.
 
 from __future__ import annotations
 
+import csv
+
 from spatium_dhcp_agent.leases import _parse_row
 
 
@@ -134,3 +136,11 @@ def test_deletion_row_is_flagged_and_carries_no_times() -> None:
     assert ev["starts_at"] is None and ev["ends_at"] is None and ev["expires_at"] is None
     live = _parse_row(_row())
     assert live is not None and live["deleted"] is False
+
+
+def test_release_row_is_a_deletion_that_says_released() -> None:
+    """#6051: a client's release, as Kea 3.2.1 with lease affinity writes it."""
+    line = "172.31.51.100,02:00:00:00:51:01,,0,1797927544,1,0,0,rel,3,,0"
+    ev = _parse_row(next(csv.reader([line])))
+    assert ev is not None
+    assert (ev["state"], ev["deleted"]) == ("released", True)
