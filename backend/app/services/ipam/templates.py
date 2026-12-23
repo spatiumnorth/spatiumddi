@@ -199,11 +199,13 @@ def _locks_ddns(target: Any, template: IPAMTemplate) -> bool:
 
 
 def _apply_to_carrier(
-    template: IPAMTemplate, target: IPBlock | Subnet, *, force: bool
+    template: IPAMTemplate, target: IPBlock | Subnet, *, force: bool, record: bool = True
 ) -> list[str]:
     """Stamp ``template`` onto an existing block or subnet per the apply
     policy. Returns the column names that were actually written, the DDNS
-    lock's ``ddns_inherit_settings`` included. Caller commits.
+    lock's ``ddns_inherit_settings`` included. ``record`` False leaves
+    ``applied_template_id`` as it is, so a later reapply does not take the
+    carrier as an instance. Caller commits.
     """
     lock_ddns = _locks_ddns(target, template)
     written: list[str] = []
@@ -218,7 +220,8 @@ def _apply_to_carrier(
     if lock_ddns:
         target.ddns_inherit_settings = False
         written.append("ddns_inherit_settings")
-    target.applied_template_id = template.id
+    if record:
+        target.applied_template_id = template.id
     return written
 
 
@@ -247,6 +250,7 @@ def apply_template_to_block(
     block: IPBlock,
     *,
     force: bool = False,
+    record: bool = True,
 ) -> list[str]:
     """Stamp ``template`` values onto ``block``. Returns the list of
     column names that were actually written. Caller commits.
@@ -255,7 +259,7 @@ def apply_template_to_block(
         raise TemplateError(
             f"Template {template.name!r} applies to {template.applies_to!r}, not 'block'."
         )
-    return _apply_to_carrier(template, block, force=force)
+    return _apply_to_carrier(template, block, force=force, record=record)
 
 
 def apply_template_to_subnet(
@@ -263,12 +267,13 @@ def apply_template_to_subnet(
     subnet: Subnet,
     *,
     force: bool = False,
+    record: bool = True,
 ) -> list[str]:
     if template.applies_to != "subnet":
         raise TemplateError(
             f"Template {template.name!r} applies to {template.applies_to!r}, not 'subnet'."
         )
-    return _apply_to_carrier(template, subnet, force=force)
+    return _apply_to_carrier(template, subnet, force=force, record=record)
 
 
 # ── Pre-fill on create ────────────────────────────────────────────────
