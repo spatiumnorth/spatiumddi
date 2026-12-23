@@ -141,14 +141,16 @@ class DNSQueryLogCounter(Base):
     out or not, so these are the figures that stay correct when the log is a
     1-in-N sample. Rows accumulate (a replayed batch is deduplicated by its
     ``batch_id`` before it gets here) and age out with the query log.
+
+    ``server_id`` has no foreign key: removing a server keeps its log rows, so
+    its counters stay too, or past totals would drop (#6065). A counter whose
+    server no longer exists is read with the orphaned log rows.
     """
 
     __tablename__ = "dns_query_log_counter"
     __table_args__ = (Index("ix_dns_query_log_counter_bucket", "bucket_at"),)
 
-    server_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("dns_server.id", ondelete="CASCADE"), primary_key=True
-    )
+    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     bucket_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     dimension: Mapped[str] = mapped_column(String(16), primary_key=True)
     key: Mapped[str] = mapped_column(String(512), primary_key=True)
