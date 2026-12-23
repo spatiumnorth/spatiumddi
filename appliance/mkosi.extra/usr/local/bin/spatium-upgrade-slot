@@ -2057,11 +2057,11 @@ def _slot_entry(partlabel: str) -> str:
 
 
 def cmd_set_next_boot(args) -> int:
-    """Set the inactive slot as the next boot's default — ONE SHOT.
+    """Boot a slot on the next start — ONE SHOT.
 
-    Uses `grub-reboot` which sets saved_entry to the target for the
-    next boot only; after that boot, grub auto-reverts to the previous
-    saved_entry. The safety net: if the new slot fails to boot (kernel
+    Uses `grub-reboot`, which sets ``next_entry`` to the target; grub
+    clears it on that boot, and ``saved_entry`` (the durable default) is
+    untouched, so the boot after it takes the default again. The safety net: if the new slot fails to boot (kernel
     panic, k3s never ready, a baked image missing, etc.) the system falls
     back to the last-good slot automatically — no operator intervention
     needed.
@@ -2124,7 +2124,8 @@ def cmd_set_next_boot(args) -> int:
     # #999 Part C2 — grubenv lives on the ESP, which is NOT mirrored.
     # Without this the mirror member would boot the previously-armed slot.
     _sync_mirror_esp()
-    print(f"  grubenv saved_entry now = {current} (next boot only)")
+    # #6322 — next_entry is the slot that boots next; saved_entry is not.
+    print(f"  grubenv next_entry = {target} (next boot only); saved_entry stays {current}")
     print()
     print(f"Active slot stays {active['partlabel']} until you `reboot`.")
     print(f"On reboot you'll boot into {target}; once k3s is ready with every baked image,")
