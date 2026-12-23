@@ -554,7 +554,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Proxmox endpoint not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "token_secret": body.token_secret},
+            {
+                "host": body.host,
+                "port": body.port,
+                "token_secret": body.token_secret,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"token_secret": stored.token_secret_encrypted},
         )

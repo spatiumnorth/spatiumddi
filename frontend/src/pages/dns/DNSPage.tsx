@@ -16,6 +16,7 @@ import {
 } from "react";
 import { useSharedSessionSet } from "./zoneTreeState";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { BlocklistCoverageWarning } from "@/components/dns/BlocklistCoverageWarning";
 import { FormError } from "@/components/ui/form-error";
 import { humanTime } from "../network/_shared";
 import { primaryNsError } from "@/lib/primary-ns";
@@ -501,7 +502,7 @@ const SELF_HOSTED_CRED_FIELDS: Record<string, CloudCredField[]> = {
       label: "Verify the TLS certificate",
       checkbox: true,
       checkboxDefault: true,
-      help: "Turn off only for a self-signed certificate you have no way to trust — the token is sent on every request. When editing, this shows the default rather than the stored value (credentials are never returned); the stored value is kept unless you tick or untick it.",
+      help: "Turn off only for a self-signed certificate you have no way to trust — the token is sent on every request.",
     },
   ],
 };
@@ -1728,6 +1729,10 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   const [cloudClearCreds, setCloudClearCreds] = useState(false);
 
   const hasExistingCreds = !!server?.has_credentials;
+  // What the certificate checkbox shows until it is touched: the stored
+  // setting where the API returns it (technitium_api), else verify.
+  const storedVerifyTLS =
+    server?.driver === driver ? (server?.verify_tls ?? true) : true;
 
   // #4135 — a moved host / port needs the stored WinRM password or API token
   // entered again (or cleared).
@@ -1741,6 +1746,20 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
         return rest;
       });
     },
+    driver === "windows_dns"
+      ? winSeed && {
+          stored: winSeed,
+          useTls: winUseTLS,
+          verifyTls: winVerifyTLS,
+          transport: winTransport,
+        }
+      : {
+          stored: { verifyTls: storedVerifyTLS },
+          verifyTls:
+            cloudCreds.verify_tls === undefined
+              ? storedVerifyTLS
+              : cloudCreds.verify_tls === "true",
+        },
   );
   const mustEnterWinPassword =
     driver === "windows_dns" &&
@@ -2222,6 +2241,9 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             placeholder="Optional notes"
           />
         </Field>
+        {!editing && (
+          <BlocklistCoverageWarning groupId={groupId} driver={driver} />
+        )}
         {editing && (
           <>
             <Field label="Server group">
@@ -2258,6 +2280,13 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                   group&rsquo;s zones are discarded, and the agent picks up the
                   new group&rsquo;s config on its next poll.
                 </p>
+              )}
+              {(targetGroupId !== server!.group_id ||
+                driver !== server!.driver) && (
+                <BlocklistCoverageWarning
+                  groupId={targetGroupId}
+                  driver={driver}
+                />
               )}
             </Field>
             <label className="flex items-start gap-2 text-sm">
@@ -2557,7 +2586,11 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                       className="mt-0.5"
                       checked={
                         (cloudCreds[f.key] ??
-                          String(f.checkboxDefault ?? true)) === "true"
+                          String(
+                            f.key === "verify_tls"
+                              ? storedVerifyTLS
+                              : (f.checkboxDefault ?? true),
+                          )) === "true"
                       }
                       onChange={(e) =>
                         setCloudCreds((c) => ({
@@ -9479,6 +9512,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     data: opts,
     isFetching,
     isError: optsError,
+    error: optsErrorValue,
   } = useQuery({
     queryKey: ["dns-options", groupId],
     queryFn: () => dnsApi.getOptions(groupId),
@@ -10007,7 +10041,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     if (optsError && !isFetching)
       return (
         <p className="text-sm text-destructive">
-          Could not load the group's options.
+          <ListReadError error={optsErrorValue} what="the group's options" />
         </p>
       );
     return <p className="text-sm text-muted-foreground">Loading…</p>;
@@ -12817,6 +12851,11 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
     queryKey: ["dns-views", group.id],
     queryFn: () => dnsApi.listViews(group.id),
   });
+  const { data: servers = [] } = useQuery({
+    queryKey: ["dns-servers", group.id],
+    queryFn: () => dnsApi.listServers(group.id),
+  });
+  const nonApplying = servers.filter((s) => s.applies_blocklists === false);
   const viewIds = useMemo(() => new Set(views.map((v) => v.id)), [views]);
   const viewName = useMemo(
     () => new Map(views.map((v) => [v.id, v.name])),
@@ -13194,6 +13233,19 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
       {listError && lists.length === 0 && (
         <p className="text-sm">
           <ListReadError error={listError} what="blocking lists" />
+        </p>
+      )}
+
+      {/* #6052 — a mixed group is allowed, so name who does not apply them. */}
+      {nonApplying.length > 0 && applied.some((l) => l.enabled) && (
+        <p
+          role="note"
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs text-amber-700 dark:border-amber-900 dark:bg-amber-900/20 dark:text-amber-400"
+        >
+          Blocklists are not applied by{" "}
+          {nonApplying.map((s) => `${s.name} (${s.driver})`).join(", ")}. A
+          query to {nonApplying.length === 1 ? "that server" : "those servers"}{" "}
+          for a listed name is answered.
         </p>
       )}
 

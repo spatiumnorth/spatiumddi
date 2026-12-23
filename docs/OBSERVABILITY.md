@@ -465,6 +465,32 @@ the one function every target kind sends through, and on a copy: the
 stored audit row is unchanged. Typed-event webhook deliveries are
 redacted the same way.
 
+**Fields.** An audit event carries `id`, `timestamp`, `action`,
+`resource_type`, `resource_id`, `resource_display`, `result`,
+`user_id`, `user_display_name`, `auth_source`, `source_ip`,
+`changed_fields`, `old_value` and `new_value`. The JSON formats and a
+generic webhook send these names as they are.
+
+`source_ip` is the address the audit row holds: the client of the
+request, which behind a trusted reverse proxy is the proxy's
+`X-Real-IP`. It is `null` when the row has none. Not every row records
+an address: sign-in and account security events, refused requests and
+appliance registration do, while most ordinary create / update / delete
+rows do not, and neither does a change made by a worker or the
+scheduler. **Test** sends your own address.
+
+| Output | Where the source address goes |
+|---|---|
+| `rfc5424_json`, `rfc3164`, `json_lines`, generic webhook | `source_ip` |
+| `rfc5424_cef` | `src` for IPv4; `c6a2` with `c6a2Label=Source IPv6 Address` for IPv6 |
+| `rfc5424_leef` | `src` (IPv4 or IPv6) |
+| Slack, Teams, Discord | `… by <user> from <address>` |
+| Email | a `Source IP:` line, and the summary line above |
+
+CEF, LEEF, chat and email leave it out when there is none. CEF and LEEF
+also leave out a value that is not an IP address. Alert and digest
+events have no source address.
+
 **Transports.**
 - **Syslog UDP** — `socket.sendto`, fire-and-forget, one syscall.
 - **Syslog TCP** — `asyncio.open_connection`, 5 s connect timeout.
@@ -504,7 +530,31 @@ redacted the same way.
 - **SMTP email** — stdlib `smtplib` driven through
   `asyncio.to_thread` (no extra dep). Supports `starttls` / `ssl` /
   plaintext, optional auth (Fernet-encrypted password at rest).
-  Subject + body rendered from the audit row.
+  Subject + body rendered from the audit row. Alerts, forwarded audit
+  rows, the daily digest and **Test** all send through this one path.
+- **Mail server certificate** — with `starttls` or `ssl`, the server's
+  certificate is checked every time: it must chain to a trusted CA, be
+  in date, and name the **SMTP Host** (Subject Alternative Name; an IP
+  address as host needs that IP in the certificate). TLS 1.2 is the
+  minimum. For a private CA or a self-signed certificate, paste the CA
+  (or the certificate itself) in the target's **CA Certificate** field
+  (`ca_cert_pem`). The field replaces the system CA store for that
+  target, as it does for TLS syslog. There is no option to skip the
+  check. Changing or clearing the field on a target with a stored
+  password needs the password in the same save. `none` sends
+  unencrypted, with no certificate to check.
+- **When the check fails**, the mail is not sent. **Test** says that the
+  certificate could not be verified, why (unknown CA, name mismatch,
+  expired) and what to do, and the API and worker logs carry the same
+  sentence in `audit_forward_target_failed`. Nothing else reports it:
+  a target has no stored delivery status, and an alert event only
+  records `delivered_smtp: false`. Run **Test** on every email target
+  after an upgrade or a certificate change.
+- **Upgrade note:** earlier releases did not check the certificate.
+  A relay with a self-signed or private-CA certificate, or one reached
+  by a name or IP address its certificate does not list, stops
+  receiving mail after the upgrade until the target has the CA, or the
+  matching host name.
 
 **Syslog output formats** (per-target). Webhook targets always
 deliver JSON and ignore this setting.
@@ -546,6 +596,43 @@ CEF and LEEF carry the same severity on their own **numeric** scales
 about how severe the same event was. LEEF's `sev` is new — LEEF 2.0
 defines it as an integer 1–10, and a word there is not something QRadar
 can map, so it would have left every alert at default severity.
+
+**Delivery status (#6036).** Each target keeps its last delivery result:
+`last_success_at`, `last_failure_at`, `failing_since` and `last_error` (the
+sentence **Test** shows, with secrets removed). The API returns them with a
+`delivery_state`, the Settings list shows them, and so does the copilot tool
+`find_audit_forward_targets`.
+
+| `delivery_state` | Meaning |
+|---|---|
+| `ok` | The latest known result is a delivery. |
+| `failing` | The latest known result is a failure; `failing_since` is when the run of failures began. |
+| `not_tried` | Nothing has been sent since the target was added or its connection settings changed. |
+| `unconfirmed` | UDP syslog. UDP cannot confirm arrival, so it is never reported as working. A send that fails locally (the name does not resolve, no route) still shows `failing`. |
+
+- **Console notice.** A superadmin (the only user who can read the targets)
+  sees a notice on every page while an **enabled** target has been failing for
+  a minute or more with no success, so one lost delivery that another makes
+  good within that minute is not announced. A target that succeeds again
+  within a minute of each failure is never announced; the list shows its
+  latest result. It can take about two minutes to appear or clear. It goes away after a successful delivery or **Test**, or when the
+  target is disabled or deleted. A target that fails and then has nothing more
+  to send stays failing until it next sends; use **Test**.
+- **Reset.** Changing how a target connects (kind, format, host, port,
+  protocol, TLS or SMTP settings, URL or a secret), or enabling it again,
+  clears the stored result. Renaming it or changing its filters does not.
+  Restoring a backup clears every stored result.
+- **Saving a target is itself an audit event**, sent to that target unless its
+  filters drop it, so a new result often appears right after a save.
+- **After an upgrade**, press **Test** on each email target (and any other you
+  rely on): a target that has sent nothing yet cannot be reported as failing.
+- **Limits.** Writes are merged and rate limited: a change of state is stored
+  within about five seconds, a time is refreshed at most once a minute, and a
+  process that stops in between can lose its last result. An event a target's
+  filters drop is not a delivery and changes nothing. The pre-multi-target
+  flat settings, used only when no target exists, keep no result. Events still
+  record `delivered_smtp: false` and the like, and the log line
+  `audit_forward_target_failed` is unchanged.
 
 **Per-target filters.**
 - `min_severity` — drop events below this bucket (info / warn /
@@ -1290,6 +1377,16 @@ rule and subject); events resolve automatically when the subject
 clears. Delivery reuses the **Audit Event Forwarding** syslog +
 webhook targets — one SIEM destination for both audit and alerts.
 
+While an event stays open its `message` is kept current, without
+notifying again (delivery happens on open and on a severity raise).
+For a rule that judges a magnitude against a threshold or a score (subnet
+and pool occupancy, packet and query rates, node pressure, the DNS threat
+rules, the appliance disk and storage rules and the like) the message stays
+as it was when the event opened or last escalated, and ends in
+`[now: ...]` with what has changed since (#2839). For every other rule the
+message is the latest one in full, so a time such as "answered on the wire
+at ..." is the latest answer (#4720, #4934, #6124).
+
 A pass is built to fail safely (#2261). Each rule runs in its own
 savepoint, so a rule whose query errors or times out is logged as
 `alert_rule_eval_failed` and skipped while the rest of the pass
@@ -1547,6 +1644,7 @@ multi-target delivery with pluggable wire formats.
 - Multi-target syslog (UDP / TCP / TLS), HTTP webhook, SMTP email, Slack / Teams / Discord chat
 - Wire formats: RFC 5424 JSON, CEF, LEEF, RFC 3164, JSON lines
 - Per-target filters
+- Per-target delivery status, with a console notice while a target is failing
 
 ### Typed-event webhooks
 
