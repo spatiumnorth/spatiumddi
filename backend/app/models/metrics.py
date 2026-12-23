@@ -14,7 +14,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, PrimaryKeyConstraint
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, PrimaryKeyConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -112,3 +112,25 @@ class DHCPMetricSample(Base):
 
 
 __all__ = ["DNSMetricSample", "DHCPMetricSample"]
+
+
+class DNSZoneMetricSample(Base):
+    """Per-zone query counters, for the zones with statistics on (#5974)."""
+
+    __tablename__ = "dns_zone_metric_sample"
+    __table_args__ = (
+        PrimaryKeyConstraint("server_id", "zone_id", "bucket_at", name="pk_dns_zone_metric_sample"),
+        Index("ix_dns_zone_metric_sample_zone_bucket", "zone_id", "bucket_at"),
+    )
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("dns_server.id", ondelete="CASCADE"), nullable=False
+    )
+    zone_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("dns_zone.id", ondelete="CASCADE"), nullable=False
+    )
+    bucket_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    queries: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    noerror: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    nxdomain: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    servfail: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)

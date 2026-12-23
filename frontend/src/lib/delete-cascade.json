@@ -44,6 +44,7 @@
     "dns_secondary_zone_state": "per-secondary transfer status reported by an agent, not operator-entered",
     "dns_server_zone_state": "per-server zone sync status reported by an agent, not operator-entered",
     "dns_trust_anchor": "validation trust anchors held on the group's views; part of the view's configuration",
+    "dns_zone_metric_sample": "derived per-zone query statistics, not operator-entered",
     "erl_binding": "the delete is refused while an E911 location binding names the row, so it never cascades",
     "ip_mac_history": "the address's own MAC history; it is the address, not a separate object",
     "subnet_domain": "link row between a subnet and a DNS zone; the zone keeps existing",

@@ -2,6 +2,7 @@ import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Antenna,
   Building2,
   Copy,
   ExternalLink,
@@ -27,6 +28,7 @@ import {
   dnsblApi,
   ipamApi,
   lookingGlassApi,
+  lorawanApi,
   multicastApi,
   nmapApi,
   otApi,
@@ -662,12 +664,14 @@ export function IPDetailModal({
               the network.multicast feature module is disabled. */}
           <MulticastMembershipsSection addressId={addr.id} />
 
-          {/* BACnet/IP device (issue #541), OT descriptor (issue #542)
-              and DICOM AE (issue #723). Each self-hides when its module
-              is off or the address carries no such sidecar. */}
+          {/* BACnet/IP device (issue #541), OT descriptor (issue #542),
+              DICOM AE (issue #723) and LoRaWAN gateway (#4747). Each
+              self-hides when its module is off or the address carries no
+              such sidecar. */}
           <BACnetDeviceSection addressId={addr.id} />
           <OTDeviceSection addressId={addr.id} />
           <DICOMAESection addressId={addr.id} />
+          <LoRaWANGatewaySection addressId={addr.id} />
 
           {/* Covering BGP route (issue #566 Phase 3). Hidden when the
               network.looking_glass module is off or nothing in the
@@ -1050,6 +1054,52 @@ function DICOMAESection({ addressId }: { addressId: string }) {
         </div>
         <div className="text-muted-foreground">
           Port {ae.port} · {ae.role} · {ae.device_class}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── LoRaWAN gateway (issue #4747) ─────────────────────────────────
+//
+// The gateway anchored to this address. 404 means "not a gateway".
+
+export function LoRaWANGatewaySection({ addressId }: { addressId: string }) {
+  const { enabled, ready } = useFeatureModules();
+  const canRead = usePermissions().can("read", "lorawan_gateway");
+  const lorawanEnabled = ready && enabled("network.lorawan") && canRead;
+
+  const q = useQuery({
+    queryKey: ["lorawan-gateway-by-ip", addressId],
+    queryFn: () => lorawanApi.byAddress(addressId),
+    enabled: lorawanEnabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  if (!lorawanEnabled) return null;
+  const gw = q.data;
+  if (!gw) return null;
+
+  return (
+    <div>
+      <div className="mb-1 flex items-center gap-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+        <Antenna className="h-3 w-3" /> LoRaWAN gateway
+      </div>
+      <div className="space-y-1 rounded-md border px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono text-[13px] font-semibold">
+            {gw.gateway_eui}
+          </span>
+          {gw.name && <span>{gw.name}</span>}
+        </div>
+        <div className="text-muted-foreground">
+          {[gw.vendor, gw.model_name, gw.location]
+            .filter(Boolean)
+            .join(" · ") || "No vendor / location recorded"}
+        </div>
+        <div className="text-muted-foreground">
+          Port {gw.port} · {gw.channel_plan ?? "no channel plan"}
         </div>
       </div>
     </div>
