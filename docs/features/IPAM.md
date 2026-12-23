@@ -1842,6 +1842,11 @@ neither A / AAAA nor PTR.
 A lease whose client asks for a CNAME's name keeps the name the address is
 already published under.
 
+An additional zone that has no record of the address has nothing to keep, so it
+takes the **new** name at once, and Sync DNS offers it when it is missing, unless
+a CNAME holds the name in that zone too
+([#6230](https://github.com/spatiumnorth/spatiumddi/issues/6230)).
+
 The old name stays taken while DNS still has it: creating, Next available,
 renaming or bulk allocating another address at it answers the same name
 collision as before (`force` still goes past it).

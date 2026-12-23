@@ -3578,6 +3578,52 @@ async def _retract_host_records(db: AsyncSession, ip: IPAddress) -> bool:
     return True
 
 
+async def _adoptable_host_record(
+    db: AsyncSession, ip: IPAddress, zone_id: uuid.UUID, owner: str, rtype: str
+) -> DNSRecord | None:
+    """The operator's record that is this address's host record in ``zone_id``,
+    so IPAM writes none beside it (#1867, #5826)."""
+    return await _linked_operator_record(
+        db, ip, zone_id, name=owner, rtype=rtype
+    ) or await _operator_record_twin(db, zone_id, name=owner, rtype=rtype, value=str(ip.address))
+
+
+async def _publish_host_record(
+    db: AsyncSession,
+    ip: IPAddress,
+    zone: DNSZone,
+    owner: str,
+    rtype: str,
+    ttl: int | None,
+) -> tuple[DNSRecord, Any]:
+    """Write one IPAM-authored host record and queue its create op."""
+    record = DNSRecord(
+        zone_id=zone.id,
+        name=owner,
+        fqdn=f"{owner}.{zone.name.rstrip('.')}",
+        record_type=rtype,
+        value=str(ip.address),
+        ttl=ttl,
+        auto_generated=True,
+        ip_address_id=ip.id,
+        created_by_user_id=ip.created_by_user_id,
+    )
+    db.add(record)
+    await db.flush()
+    op = await _enqueue_dns_op(
+        db,
+        zone,
+        "create",
+        owner,
+        rtype,
+        str(ip.address),
+        ttl,
+        ip=ip,
+        stamped_record_id=record.id,
+    )
+    return record, op
+
+
 async def _sync_dns_record(
     db: AsyncSession,
     ip: IPAddress,
@@ -3937,6 +3983,7 @@ async def _sync_dns_record(
     # old name until the CNAME is gone, and the next sync moves them. (An
     # address with nothing published publishes nothing, #1441.) The doors with
     # somebody to tell refuse before they get here (``hostname_cname_refusal``).
+    # An additional zone with no record yet is not part of the hold (#6230).
     if (
         not is_default_gateway_name
         and zone is not None
@@ -3978,6 +4025,22 @@ async def _sync_dns_record(
             (r for r in existing_records if r not in dropped),
             key=lambda r: r.zone_id != effective_zone_id,
         )
+        # #6230 — the hold is the old name's. An additional zone with no record
+        # of this address has nothing to keep, so it takes the new one, unless a
+        # CNAME holds it there too.
+        published_zones = {r.zone_id for r in kept}
+        for extra_id in desired_zone_ids:
+            if extra_id == effective_zone_id or extra_id in published_zones:
+                continue
+            extra = await db.get(DNSZone, extra_id)
+            if (
+                extra is None
+                or (forward_rtype, extra_id) in skip_create
+                or await _cname_at(db, extra, ip, forward_rtype)
+                or await _adoptable_host_record(db, ip, extra_id, owner, forward_rtype) is not None
+            ):
+                continue
+            await _publish_host_record(db, ip, extra, owner, forward_rtype, ttl)
         # With the last record gone and no PTR, nothing is left on a former name.
         published = bool(kept) or await _has_own_ptr(db, ip)
         if kept:
@@ -4088,15 +4151,7 @@ async def _sync_dns_record(
                     if not is_primary_zone:
                         cname_extra.append((target_zone, None))
                     continue
-                twin = await _linked_operator_record(
-                    db, ip, desired_zone_id, name=owner, rtype=forward_rtype
-                ) or await _operator_record_twin(
-                    db,
-                    desired_zone_id,
-                    name=owner,
-                    rtype=forward_rtype,
-                    value=str(ip.address),
-                )
+                twin = await _adoptable_host_record(db, ip, desired_zone_id, owner, forward_rtype)
                 if twin is not None:
                     # #1867 — the operator already wrote this record: link
                     # it, write no twin. #5826 — and when the address is
@@ -4109,39 +4164,17 @@ async def _sync_dns_record(
                     continue
                 if (forward_rtype, desired_zone_id) in skip_create:
                     continue  # #2471 — the operator unticked this record
-                new_rec = DNSRecord(
-                    zone_id=desired_zone_id,
-                    name=owner,
-                    fqdn=target_fqdn,
-                    record_type=forward_rtype,
-                    value=str(ip.address),
-                    ttl=ttl,
-                    auto_generated=True,
-                    ip_address_id=ip.id,
-                    created_by_user_id=ip.created_by_user_id,
+                new_rec, op = await _publish_host_record(
+                    db, ip, target_zone, owner, forward_rtype, ttl
                 )
-                db.add(new_rec)
-                await db.flush()
-                is_primary = desired_zone_id == effective_zone_id
-                if is_primary:
+                if is_primary_zone:
                     ip.dns_record_id = new_rec.id
                     ip.forward_zone_id = effective_zone_id
-                op = await _enqueue_dns_op(
-                    db,
-                    target_zone,
-                    "create",
-                    owner,
-                    forward_rtype,
-                    str(ip.address),
-                    ttl,
-                    ip=ip,
-                    stamped_record_id=new_rec.id,
-                )
                 # #428 — for an agentless (Windows DNS) primary the op
                 # applies synchronously; if it failed, don't leave
                 # dns_record_id stamped or DDNS idempotency never retries.
                 # Agent-based ops are 'pending' and self-heal via the bundle.
-                if is_primary and getattr(op, "state", None) == "failed":
+                if is_primary_zone and getattr(op, "state", None) == "failed":
                     ip.dns_record_id = None
             elif existing.record_type != forward_rtype:
                 # Address family swap (v4↔v6) — delete the stale record

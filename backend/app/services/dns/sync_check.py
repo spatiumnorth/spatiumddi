@@ -1293,8 +1293,9 @@ async def compute_subnet_dns_drift(
 
         # ── A CNAME at the name (#6090) ──────────────────────────────────────
         # ``_sync_dns_record`` writes no host record beside one. An address
-        # that is published keeps all it has, so nothing else is offered for
-        # it; one with nothing published just has no A / AAAA and no PTR.
+        # that is published keeps all it has, so nothing is offered for it but
+        # an additional zone that has no record of it (#6230); one with nothing
+        # published just has no A / AAAA and no PTR.
         blocked_primary = False
         # Names an additional zone still serves, which its aliases stay on.
         kept_here: set[str] = set()
@@ -1348,6 +1349,25 @@ async def compute_subnet_dns_drift(
                     r for r in primary_forward_records if r.zone_id != name_zone.id
                 ]
         if blocked_primary and ip_forward_records:
+            # #6230 — the published records stay on the old name; an additional
+            # zone that has none is still owed the new one.
+            for xz in [] if is_default_gateway else extra_zones:
+                x_name, x_value = _expected_a(ip.hostname, str(ip.address), xz.name)
+                if not any(r.zone_id == xz.id for r in ip_forward_records) and not (
+                    _own_alias_serves(recs_by_ip.get(ip.id, []), xz.id, x_name, forward_rtype)
+                ):
+                    report.missing.append(
+                        MissingItem(
+                            ip_id=ip.id,
+                            ip_address=str(ip.address),
+                            hostname=ip.hostname,
+                            record_type=forward_rtype,
+                            expected_name=x_name,
+                            expected_value=x_value,
+                            zone_id=xz.id,
+                            zone_name=xz.name,
+                        )
+                    )
             continue
 
         # ── Forward A / AAAA ─────────────────────────────────────────────────
