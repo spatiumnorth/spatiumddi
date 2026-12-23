@@ -39,6 +39,8 @@ def _named(*names: str) -> list[str]:
         "kea\tb",
         "kéa",
         'kea"b',
+        # Works in the peers list today: renaming it would split a running pair.
+        "kea'b",
         "kea\\b",
         "kea(b),#//",
         "kea-b\u00a0",
@@ -62,7 +64,8 @@ def test_a_name_kea_takes_is_left_alone(name: str) -> None:
         ("ke\u0301a", "kea-bbbbbbbb"),
         ("\u0441\u0435\u0440\u0432\u0435\u0440", "server-bbbbbbbb"),
         ("kea-\U0001f600", "kea--bbbbbbbb"),
-        ("kea'b", "keab-bbbbbbbb"),
+        (" kea'b", "kea'b"),
+        ("\u4e2d'kea", "kea-bbbbbbbb"),
         ("kea\nb", "keab-bbbbbbbb"),
         ("   ", "server-bbbbbbbb"),
     ],

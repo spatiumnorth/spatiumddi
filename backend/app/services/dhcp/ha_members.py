@@ -70,22 +70,28 @@ _KEA_TRIMMED = " \t\n"
 
 
 def _kea_can_take(char: str) -> bool:
-    """Whether a peer name may carry ``char`` (measured on kea-dhcp4 3.2.1).
+    """Whether Kea's config parser takes ``char`` (measured on kea-dhcp4 3.2.1).
 
-    Kea's config parser refuses a ``\\uXXXX`` escape above U+00FF, which is how
-    the agent writes such a character. An apostrophe or a newline cannot be
-    written inside the quoted string of ``member('HA_<name>')``.
+    It refuses a ``\\uXXXX`` escape above U+00FF, which is how the agent writes
+    such a character.
     """
-    return ord(char) <= 0xFF and char not in "'\n"
+    return ord(char) <= 0xFF
 
 
 def kea_peer_names(participants: Iterable[DHCPServer]) -> dict[uuid.UUID, str]:
     """The name each HA participant goes by in Kea, keyed by server id (#6272).
 
     The server's own name wherever Kea can take it, so a pair that works today
-    keeps the names it has. Otherwise the ends are trimmed, the characters Kea
-    cannot take are left out, and the start of the server's id is appended. Two
-    participants that would end up with one name are told apart the same way.
+    keeps the names it has: a member that gets a new name before its partner
+    does is refused by it, and may answer no client until the pair agrees again.
+    Otherwise the ends are trimmed, the characters Kea cannot take are left out,
+    and the start of the server's id is appended. Two participants that would
+    end up with one name are told apart the same way.
+
+    An apostrophe is kept in a name that is otherwise usable. It cannot be
+    written inside ``member('HA_<name>')``, but only a restricted pool's split
+    needs that, and a derived name leaves it out. An inner newline cannot be
+    typed in a form and is replaced.
 
     Resolved here and not in the agent, so both members of a pair get the same
     names whatever version their agents are.
@@ -94,10 +100,10 @@ def kea_peer_names(participants: Iterable[DHCPServer]) -> dict[uuid.UUID, str]:
     names: dict[uuid.UUID, str] = {}
     for server in members:
         trimmed = server.name.strip(_KEA_TRIMMED)
-        safe = "".join(filter(_kea_can_take, trimmed))
-        if safe and safe == trimmed:
+        if trimmed and "\n" not in trimmed and all(map(_kea_can_take, trimmed)):
             names[server.id] = trimmed
         else:
+            safe = "".join(c for c in trimmed if _kea_can_take(c) and c not in "'\n")
             names[server.id] = f"{safe.strip(_KEA_TRIMMED) or 'server'}-{server.id.hex[:8]}"
     shared = {name for name, count in Counter(names.values()).items() if count > 1}
     for server in members:
