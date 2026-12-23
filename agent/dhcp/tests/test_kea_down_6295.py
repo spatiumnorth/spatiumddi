@@ -9,9 +9,11 @@ first beat of the next container on.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -165,3 +167,41 @@ echo "rc=$rc"
     assert seen.count(f"check {family} l{family}") == 5
     # From the second fast exit on.
     assert seen.count(f"down {family} {kea_exit}") == 4
+
+
+@pytest.mark.skipif(shutil.which("dash") is None, reason="needs dash")
+def test_one_name_for_both_families_leaves_the_v4_file_alone(tmp_path: Path) -> None:
+    """A ``KEA_LEASE_FILE`` without "leases4" derives the same name for v6. The
+    v6 check then rewrote the good v4 file under a v6 header, dropping every
+    lease."""
+    match = re.search(
+        r"^LEASE_FILE=.*?^check_leases\(\) \{.*?^\}$",
+        ENTRYPOINT.read_text(encoding="utf-8"),
+        re.S | re.M,
+    )
+    assert match
+    lease_file = tmp_path / "dhcp.csv"
+    content = (
+        b"address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,"
+        b"fqdn_rev,hostname,state,user_context,pool_id\n"
+        b"10.0.0.5,02:00:00:00:00:05,,3600,1900000000,1,0,0,h,0,,0\n"
+    )
+    lease_file.write_bytes(content)
+    (tmp_path / "python3").symlink_to(sys.executable)
+    script = tmp_path / "run.sh"
+    script.write_text(f"""set -eu
+RUN_AS=""
+{match.group(0)}
+check_leases 4 "$LEASE_FILE"
+check_leases 6 "$LEASE_FILE6"
+""")
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "PYTHONPATH": str(Path(__file__).parents[1]),
+        "KEA_LEASE_FILE": str(lease_file),
+        "CACHE_DIR": str(tmp_path / "state"),
+    }
+    proc = subprocess.run(["dash", str(script)], capture_output=True, env=env, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert lease_file.read_bytes() == content, proc.stdout + proc.stderr
+    assert list(tmp_path.glob("dhcp.csv.*")) == []
