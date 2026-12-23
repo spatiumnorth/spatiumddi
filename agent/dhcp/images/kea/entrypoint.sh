@@ -76,19 +76,18 @@ KEA6_PID_FILE="/run/kea/kea-dhcp6.kea-dhcp6.pid"
 # entire container came back up with the tmpfs state intact.
 rm -f "$KEA_PID_FILE" "$KEA6_PID_FILE" 2>/dev/null || true
 
-# The lease files, v6 beside v4 as the agent derives it (config.py).
+# The lease files, v6 beside v4 under the name the agent derives too (#6324).
+# A kea-dhcp6 file left under the old shared name moves to it before any start.
 LEASE_FILE="${KEA_LEASE_FILE:-/var/lib/kea/kea-leases4.csv}"
-LEASE_FILE6=$(printf '%s' "$LEASE_FILE" | sed 's/leases4/leases6/g')
+LEASE_FILE6=$(python3 -m spatium_dhcp_agent.lease_files name "$LEASE_FILE")
+# shellcheck disable=SC2086
+$RUN_AS python3 -m spatium_dhcp_agent.lease_files hand-over "$LEASE_FILE" \
+    || echo "entrypoint: lease file hand-over failed, starting Kea anyway" >&2
 
 # #6295 — Kea refuses to start over a lease file whose first line is not its
 # header, so each file it reads is checked (and repaired) before EVERY start.
 # A healthy file is only read. A failure here must not keep Kea from starting.
 check_leases() {
-    # A KEA_LEASE_FILE with no "leases4" in it gives both families one name.
-    # That file is kea-dhcp4's: checked as v6, a good one would be rewritten.
-    if [ "$1" = 6 ] && [ "$2" = "$LEASE_FILE" ]; then
-        return 0
-    fi
     # shellcheck disable=SC2086
     $RUN_AS python3 -m spatium_dhcp_agent.lease_repair --family "$1" "$2" \
         || echo "kea-dhcp$1: lease file check failed, starting Kea anyway" >&2
