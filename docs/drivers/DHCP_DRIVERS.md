@@ -287,6 +287,8 @@ Kea's built-in `libdhcp_ha.so` hook handles pool coordination between paired ser
   - **Upgrade.** The first apply after an agent upgrade adds the two hooks to the document, which is a non-subnet change and reloads in full: one HA disturbance per member, so upgrade the standby, then the primary.
 - The driver does **not** replicate leases itself — Kea's hook talks directly to the peer's HA listener. SpatiumDDI just renders the config.
 
+**Load-balancing pool split (#6262).** `libdhcp_ha.so` adds the class `HA_<server name>` of the server responsible for a query, by the client's hash, in `buffer4_receive`, so before any other class is evaluated; it does not divide the pools. `render_kea._split_pools_for_load_balancing` cuts each dynamic `subnet4` pool in two. An unrestricted pool's halves carry `client-classes: ["HA_<server>", "SPATIUM_HA_REQUEST"]` (a pool's classes are alternatives); `SPATIUM_HA_REQUEST` is `pkt4.msgtype == 3`. A restricted pool's halves each carry one class testing `member('<class>') and (member('HA_<server>') or member('SPATIUM_HA_REQUEST'))`. The request class is what keeps existing leases: without it Kea NAKed 250 of 500 renewals after the split (measured on a kea-dhcp4 3.2.1 pair), because a lease lies in the other server's half as often as not. The control-plane preview (`KeaDriver.render_config`) renders neither HA nor the split.
+
 ### HA peer authentication
 
 The HA hook's dedicated listener (`:8000`) accepts HA commands — `lease4-update`, `lease4-del`, `dhcp-disable`, `ha-sync-complete-notify` and the rest — so only the group's own peers should be able to talk to it. Kea HA peers authenticate to each other with a generated per-group credential.

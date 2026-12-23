@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import re
 import socket
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -1366,6 +1367,149 @@ def _multi_threading(server: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# #6262 — Kea's load balancing decides which server ANSWERS a client, from a
+# hash of its identifier (the class ``HA_<server name>``, added by the HA hook
+# before any other class is evaluated). It does not decide which addresses that
+# server may offer. With one shared pool both servers walk it from the same
+# place, and two new clients arriving together are offered the same address.
+# The HA manual requires each pool to be split between the two servers, so the
+# agent splits it.
+#
+# The split alone would renumber about half of an existing pool: a lease lies in
+# the other server's half as often as not, and Kea NAKs a renewal of an address
+# the client's classes do not allow. A DHCPREQUEST names the address it wants,
+# and Kea grants it only when it is free or already this client's, so both
+# halves admit a DHCPREQUEST (``HA_REQUEST_CLASS``). Only a DHCPDISCOVER, where
+# the server chooses the address, is held to the client's own half.
+HA_REQUEST_CLASS = "SPATIUM_HA_REQUEST"
+# A class for one pool half of a class-restricted pool: ``SPATIUM_HA1_<class>``.
+HA_HALF_CLASS_PREFIX = "SPATIUM_HA"
+# Classes Kea defines itself, which ``member()`` accepts.
+_KEA_BUILTIN_CLASSES = ("ALL", "KNOWN", "UNKNOWN", "BOOTP")
+
+
+def _ha_active_names(failover: Any) -> tuple[str, str] | None:
+    """The two load-balancing servers' names, primary first, or ``None`` when
+    the pools are not to be split (any other mode, or no pair)."""
+    if not isinstance(failover, dict) or failover.get("mode") != "load-balancing":
+        return None
+    by_role = {p.get("role"): p.get("name") for p in failover.get("peers") or []}
+    first, second = by_role.get("primary"), by_role.get("secondary")
+    return (first, second) if first and second else None
+
+
+def _split_by_hand(name: str, classes: dict[str, dict[str, Any]]) -> bool:
+    """True when a pool restricted to ``name`` already picks an HA server: the
+    class is ``HA_<server>``, or its test reaches one through ``member()``."""
+    pending, seen = [name], set()
+    while pending:
+        current = pending.pop()
+        if current.startswith("HA_"):
+            return True
+        if current in seen:
+            continue
+        seen.add(current)
+        test = str((classes.get(current) or {}).get("test") or "")
+        pending.extend(re.findall(r"member\(\s*'([^']*)'\s*\)", test))
+    return False
+
+
+def _halves_classes(
+    restriction: str | None,
+    names: tuple[str, str],
+    classes: dict[str, dict[str, Any]],
+) -> tuple[list[str], list[str]] | None:
+    """The ``client-classes`` of the two halves of a pool, or ``None`` to leave
+    the pool whole.
+
+    A pool's classes are alternatives in Kea, so a restricted pool cannot just
+    list both conditions: each half gets a class testing the restriction AND the
+    server. Those classes are added to ``classes``. ``member()`` can only name a
+    class Kea evaluates from the packet: one with a test, or a built-in. A
+    restriction to any other (assigned by a reservation, or not defined) stays
+    on the whole pool.
+    """
+    if not restriction:
+        first, second = ([f"HA_{n}", HA_REQUEST_CLASS] for n in names)
+        return first, second
+    if _split_by_hand(restriction, classes):
+        return None
+    own = classes.get(restriction)
+    testable = (
+        bool(own.get("test")) and not own.get("only-in-additional-list")
+        if own is not None
+        else restriction in _KEA_BUILTIN_CLASSES
+        or restriction.startswith("VENDOR_CLASS_")
+    )
+    if not testable or any("'" in n for n in (restriction, *names)):
+        _log.warning("kea_ha_pool_not_split", client_class=restriction)
+        return None
+    halves = []
+    for index, server in enumerate(names, start=1):
+        half = f"{HA_HALF_CLASS_PREFIX}{index}_{restriction}"
+        classes.setdefault(
+            half,
+            {
+                "name": half,
+                "test": f"member('{restriction}') and "
+                f"(member('HA_{server}') or member('{HA_REQUEST_CLASS}'))",
+            },
+        )
+        halves.append([half])
+    return halves[0], halves[1]
+
+
+def _split_pools_for_load_balancing(
+    subnets: list[dict[str, Any]],
+    rendered_classes: list[dict[str, Any]],
+    failover: Any,
+) -> None:
+    """Cut every dynamic ``subnet4`` pool in two, the lower half for the primary
+    and the upper for the secondary (#6262). Mutates both lists.
+
+    Both servers render the same halves, whichever of them this is. A pool of
+    one address cannot be cut and stays shared. Hot standby has one active
+    server and is left alone, as is DHCPv6, which has no HA (#1238).
+    """
+    names = _ha_active_names(failover)
+    if names is None:
+        return
+    # Defined first: ``member()`` only accepts a class declared before it.
+    request = {"name": HA_REQUEST_CLASS, "test": "pkt4.msgtype == 3"}
+    classes = {HA_REQUEST_CLASS: request}
+    classes.update({c["name"]: c for c in rendered_classes})
+    split_any = False
+    for subnet in subnets:
+        pools: list[dict[str, Any]] = []
+        for pool in subnet.get("pools") or []:
+            start_text, _, end_text = pool["pool"].partition("-")
+            start = ipaddress.IPv4Address(start_text.strip())
+            end = ipaddress.IPv4Address(end_text.strip())
+            halves = (
+                _halves_classes(pool.get("client-class"), names, classes)
+                if end > start
+                else None
+            )
+            if halves is None:
+                pools.append(pool)
+                continue
+            split_any = True
+            middle = start + (int(end) - int(start)) // 2
+            for bounds, allowed in zip(((start, middle), (middle + 1, end)), halves):
+                half = {k: v for k, v in pool.items() if k != "client-class"}
+                half["pool"] = f"{bounds[0]} - {bounds[1]}"
+                half["client-classes"] = allowed
+                pools.append(half)
+        if pools:
+            subnet["pools"] = pools
+    if split_any:
+        known = {c["name"] for c in rendered_classes}
+        rendered_classes.insert(0, request)
+        rendered_classes.extend(
+            c for n, c in classes.items() if n not in known and n != HA_REQUEST_CLASS
+        )
+
+
 def _v6_interfaces(
     interfaces: list[str] | tuple[str, ...], unicast: list[tuple[str, str]] | None
 ) -> list[str]:
@@ -1603,6 +1747,9 @@ def render(
     # dropped and enforces the blocklist too.
     drop_expr = _build_drop_expression(bundle.get("mac_blocks") or [])
     _add_mac_blocklist_class(rendered_classes, drop_expr, family="ipv4")
+
+    # #6262 — after every other class, so a pool's restriction is defined.
+    _split_pools_for_load_balancing(dhcp4["subnet4"], rendered_classes, failover)
 
     if rendered_classes:
         dhcp4["client-classes"] = rendered_classes

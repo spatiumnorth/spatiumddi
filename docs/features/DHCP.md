@@ -2022,7 +2022,30 @@ When two DHCP server containers serve the same pool, they must not hand the same
 ### Modes
 
 - **`hot-standby`** — one active peer + one passive standby. The primary serves all clients; the standby takes over on `partner-down`. Secondary peer's role is rendered as `standby` in the HA hook.
-- **`load-balancing`** — both peers active; Kea splits traffic by hash of client identifier. Secondary peer's role is rendered as `secondary`.
+- **`load-balancing`** — both peers active; Kea splits traffic by hash of client identifier. Secondary peer's role is rendered as `secondary`. Every dynamic pool is split between the two (below).
+
+#### Load-balancing: each pool is split in two (#6262)
+
+Kea's load balancing decides which server *answers* a client. It does not decide which addresses that server may offer: with one shared pool, two new clients that arrive together can be offered the same address, and Kea's own manual requires the pool to be divided. The agent does this when it renders the config, so the pool in SpatiumDDI stays one pool, with one occupancy figure:
+
+- Each dynamic DHCPv4 pool is cut in the middle. The primary (the first member) offers from the lower half, the secondary from the upper half. An odd address goes to the lower half.
+- A server only chooses from its half when it answers a **DHCPDISCOVER**. A **DHCPREQUEST** (renew, rebind, or a client rebooting with the address it remembers) may use either half, so a lease taken before the split keeps its address.
+- In `partner-down` or maintenance the surviving server serves both halves and renews every lease.
+
+What this costs, compared with one shared pool:
+
+- **Half a pool can run out while the other half is free.** Which half a new client is offered from depends on its identifier, so a client whose half is full gets no offer, in normal operation and in `partner-down` alike. Leave spare room in a load-balancing pool. In a pool of two or three addresses, a given client can use only one or two of them.
+- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's half is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool whose start or end you move. Give a device that needs a fixed address a reservation; reservations are honoured in either half.
+
+Pools that are **not** split:
+
+- A pool of one address. Both servers can offer it.
+- A pool you already divided by hand with a client class that is `HA_<server name>`, or that tests `member('HA_<server name>')`. It is rendered as you wrote it.
+- A pool restricted to a class SpatiumDDI cannot combine with the server's: a class with no match expression (assigned only by reservations), or a name that is not one of the group's classes or a Kea built-in. The agent logs `kea_ha_pool_not_split`, and two clients of that class can still be offered one address.
+
+A restricted pool that is split shows up in Kea as two classes, `SPATIUM_HA1_<class>` and `SPATIUM_HA2_<class>`, each requiring your class and the server's share.
+
+Both members have to run an agent that splits. During an upgrade of the pair, while one member still offers from the whole pool, the same address can still be given twice. `hot-standby` and standalone servers are rendered as before.
 
 ### What the agent ships
 
@@ -2320,6 +2343,9 @@ rule here has been surfaced to an operator, not just silently logged.
   more Kea members is served by every member independently, with no
   lease coordination; the UI flags an enabled stateful one `v6: no HA`. DHCPv6 HA is
   [#1258](https://github.com/spatiumnorth/spatiumddi/issues/1258).
+- **Load-balancing splits every dynamic pool** between the two
+  partners (#6262, see §14). One server's half can fill while the
+  other's is free.
 - **Two HA partners.** `libdhcp_ha.so` pairs two servers; a third or
   later Kea member renders as a `backup` peer (#332), which receives
   lease updates but takes no part in the heartbeat.
