@@ -68,6 +68,7 @@ from app.models.dhcp import (
 )
 from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress, Subnet
+from app.services.dhcp.pool_ranges import served_dynamic
 
 logger = structlog.get_logger(__name__)
 
@@ -178,7 +179,7 @@ async def _pick_target(
     taken: set[str],
 ) -> tuple[ipaddress.IPv4Address, str, str]:
     """First free address in the scope's reserved pools, else outside every pool."""
-    dynamic = _ranges(pools, "dynamic")
+    dynamic = served_dynamic(pools)
     excluded = _ranges(pools, "excluded")
     for s, e, pool in _ranges(pools, "reserved"):
         for i in range(s, min(e, s + _MAX_SCAN) + 1):
@@ -341,7 +342,7 @@ async def preview_reprovision(
             raise ReprovisionError(
                 422, "The target is the lease's own address; pick an address outside the pool."
             )
-        pool = _in_any(int(target), _ranges(pools, "dynamic"))
+        pool = _in_any(int(target), served_dynamic(pools))
         if pool is not None:
             raise ReprovisionError(
                 422,

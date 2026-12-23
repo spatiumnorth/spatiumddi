@@ -73,7 +73,9 @@ RENDERED_BY_API = "api"
 # never replaces a newer render during a rolling upgrade.
 # 2: #6539 gives a PXE chain rule its iPXE test, puts chain rules first and
 # adds ``excludes_ipxe``.
-RENDERER_REVISION = 2
+# 3: #6198 cuts excluded ranges out of the pools and #6199 drops the client id
+# of a reservation with a MAC; both must reach agents at upgrade.
+RENDERER_REVISION = 3
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:

@@ -8605,6 +8605,8 @@ export interface DHCPImportPreview {
   total_pools: number;
   total_reservations: number;
   address_family_histogram: Record<string, number>;
+  /** What commit does to the scopes' enabled state unless told (#6197). */
+  activation_note?: string | null;
 }
 
 export interface DHCPImportConflictDecision {
@@ -8620,6 +8622,7 @@ export interface DHCPImportCommitScope {
   pools_created: number;
   reservations_created: number;
   error: string | null;
+  is_active?: boolean | null;
 }
 
 export interface DHCPImportCommitResult {
@@ -8651,6 +8654,8 @@ interface DHCPImportCommitBody {
   ipam_block_id?: string | null;
   plan: DHCPImportPreview;
   conflict_actions: Record<string, DHCPImportConflictDecision>;
+  /** Enable the scopes as the source has them; see MIGRATION.md (#6197). */
+  enable_scopes?: boolean;
 }
 
 export const dhcpImportApi = {

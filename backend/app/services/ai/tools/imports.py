@@ -133,6 +133,8 @@ async def find_dhcp_import_preview(
             for s in preview.scopes[:100]
         ],
         "warnings": list(preview.warnings)[:20],
+        # #6197 — what a commit does to the scopes' enabled state.
+        "activation": "New scopes are imported disabled.",
     }
 
 
