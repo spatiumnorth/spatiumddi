@@ -1684,7 +1684,14 @@ DHCPLease (not persisted long-term — cached in Redis, written to DB for histor
 
 - **Kea (agent)**: the agent tails Kea's lease CSV and posts each lease change
   to `POST /api/v1/dhcp/agents/lease-events` in batches, spooling them on disk
-  while the control plane is unreachable
+  while the control plane is unreachable.
+  `last_seen_at` on the lease, and on its IPAM address, is the client's last
+  grant or renewal (Kea's `starts_at`), not the last report: the agent re-sends
+  its whole lease table after a start and after an outage (#6144). The agent
+  stamps each request with its host's clock (`X-Agent-Time`), so a Kea host
+  whose clock is off, or a renewal replayed after an outage, is dated in the
+  control plane's time. Without the header (an older agent) a renewal is dated
+  at the report
 - **Agentless (Windows DHCP, FortiGate)**: the `auto_pull_dhcp_leases` Celery
   task pulls leases through the driver API on the interval set in
   `dhcp_pull_leases_interval_seconds` (see §15)

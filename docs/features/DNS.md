@@ -787,13 +787,35 @@ so there is no private-key custody.
   exist and a few of its records (a later change signs the apex again, so the
   NS set alone does not tell): a zone served without signatures is signed
   again from its raw copy (taken out of the configuration
-  and put back, as a start of the agent does), and one that stays unsigned is
-  named on the server row. Upgrading restarts the agent, which signs every zone
-  afresh. Do **not** mend such a zone with `rndc sign` or Unsign + Sign: with
+  and put back), and one that stays unsigned is named on the server row. A
+  start of the agent keeps a zone's signed copy (see below), but not one the
+  watch found unsigned, nor one whose DNSKEY set is not signed by a key the
+  parent's DS may name: such a zone is signed again from its raw copy at the
+  start. Do **not** mend such a zone with `rndc sign` or Unsign + Sign: with
   the old KSK retiring, both leave the DNSKEY set signed by the CSK alone, so
   the zone is bogus until the parent's DS moves. PowerDNS and Technitium have
   no such move: their agents sign only a zone that has no keys, always with a
   KSK + ZSK pair.
+- **Restarts keep the signed copy (#6139, #6138).** BIND keeps a signed
+  zone's signed copy and its journal (`<zone>.db.signed`, `.signed.jnl`)
+  beside the zone's file. The agent hard-links both into each new rendered
+  tree, so a restart of the server, a reboot or an upgrade finds them: the zone
+  is served signed from the first answer, at the serial it had, however large
+  it is. Records changed while the agent was down are signed on top of that
+  copy and served under a later serial. BIND signs the zone again from the
+  unsigned one only where there is nothing sound to start from: the pair does
+  not load (`named-compilezone -j` is asked, because named answers SERVFAIL for
+  a zone started on a mismatched or cut-off pair), the journal is shorter than
+  its header says (named loads such a journal and applies half of its last
+  change), a signature in it was made by a key whose private file is gone
+  (named would serve the old records for good), the watch above marked it, or
+  no copy is left. The agent then logs
+  `bind9_signed_zone_starts_without_signed_copy` with the last serial it could
+  find (a journal's end, an older copy) and serves past it. Where it finds none,
+  which can happen on the first start after an upgrade from 1.1.0, the zone's
+  serial may be lower than a secondary's until the primary's passes it; the log
+  says so. A secondary in that state can be brought up to date with
+  `rndc retransfer <zone>` on it.
 - **Key cleanup (#2309).** When a zone stops being signed on a BIND9
   server — unsigned, deleted, or moved to another group — the agent removes
   its `K<zone>.+…` files from the key directory once the zone has stayed
@@ -3232,7 +3254,9 @@ journal, and from the signed copy for an inline-signed zone. The zone keeps
 that serial if its data is unchanged, and serves one past it otherwise, the
 same rule a running named's freeze applies. A secondary that already holds the
 higher serial keeps transferring. A serial that cannot be read leaves the
-render's.
+render's. Where only the serial differs between the next render and the file
+named loaded, the agent keeps the file's serial, so a zone nothing changed in
+is not reloaded at every later apply (#6140).
 
 As with the ingest's own rule, the RRset is the unit. A third party's apex NS
 record is not carried, and neither is an extra value at a name and type the

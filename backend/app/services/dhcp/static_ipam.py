@@ -1145,7 +1145,8 @@ async def remirror_available_rows_with_live_leases(
 
     Operator edits (``user_modified_at``) are respected the way the
     integration mirrors respect them. A row an operator edited AFTER the lease
-    was last reported is their later word, and the backstop leaves it alone
+    was last seen (its grant or renewal, #6144; a polled lease's last poll) is
+    their later word, and the backstop leaves it alone
     (the lease's own next report still takes it, as it always has). A row
     edited before that is mirrored, but its hostname stays the operator's.
 

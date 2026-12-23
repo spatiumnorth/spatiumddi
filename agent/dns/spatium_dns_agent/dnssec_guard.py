@@ -13,8 +13,9 @@ named is also asked, with DO, for names in each signed zone. The apex alone
 does not tell: a later change to the zone signs the apex again and leaves every
 other record without a signature, so a name that does not exist and a few of
 the zone's own records are asked too. A zone that keeps answering without
-signatures is signed again from its raw copy, as a start of the agent does, and
-reported on the server row if that does not help.
+signatures is signed again from its raw copy, and reported on the server row if
+that does not help. The driver is told, so that a start of the agent, which
+otherwise keeps the signed copy (#6139), signs such a zone from the raw one.
 
 What needs doing is read from named each time, so it holds across a restart of
 the agent or of named.
@@ -383,6 +384,7 @@ class DnssecGuard:
         if bare is None:
             return CHECK_SECONDS
         if not bare:
+            self.driver.note_zone_signatures(t.zone, t.view, True)
             self._zones.pop(t.key, None)
             return CHECK_SECONDS
         now = self.clock()
@@ -405,5 +407,6 @@ class DnssecGuard:
         z.bare_since = z.pending_since = z.serial = None
         z.queued = True
         log.warning("dnssec_zone_unsigned", zone=t.label, attempt=z.attempts)
+        self.driver.note_zone_signatures(t.zone, t.view, False)
         stripped.append((t.zone, t.view))
         return BARE_CONFIRM_SECONDS / 2
