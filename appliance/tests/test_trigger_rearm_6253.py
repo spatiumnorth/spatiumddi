@@ -53,6 +53,8 @@ class Node:
         self.state: dict[str, str] = {}
         self.started_at: dict[str, float] = {}
         self.started: list[str] = []
+        self.calls: list[tuple[str, ...]] = []
+        self.path_state = "active"
 
     def local(self, path: str) -> Path:
         return self.root / "fs" / path.lstrip("/")
@@ -65,16 +67,13 @@ class Node:
         return target
 
     def systemctl(self, verb: str, *args: str) -> str:
-        if verb == "list-units":
-            return "".join(f"{n} loaded active waiting d\n" for n in _shipped())
+        self.calls.append((verb, *args))
         if verb == "start":
             self.started.append(args[-1])
             return ""
         unit = args[0]
         if unit.endswith(".path"):
-            service, watches = _shipped()[unit]
-            out = f"Unit={service}\n"
-            return out + "".join(f"Paths={self.local(p)} ({k})\n" for p, k in watches)
+            return f"ActiveState={self.path_state}\n"
         stamp = ""
         if unit in self.started_at:
             when = datetime.fromtimestamp(self.started_at[unit], UTC)
@@ -101,7 +100,7 @@ def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Node:
     monkeypatch.setattr(module, "RUN_DIR", tmp_path / "run")
     monkeypatch.setattr(module, "systemctl", n.systemctl)
     monkeypatch.setattr(module, "boot_time", lambda: time.time() - 3600)
-    # At --boot the script reads the shipped unit files; point them at the fake fs.
+    # The script reads the shipped unit files; point them at the fake fs.
     units = tmp_path / "units"
     units.mkdir()
     for unit in UNIT_DIR.glob("spatium*.path"):
@@ -205,15 +204,40 @@ def test_a_symlink_is_not_a_trigger(node: Node) -> None:
     assert node.tick() == []
 
 
+def test_an_idle_node_costs_no_systemctl(node: Node) -> None:
+    node.boot()
+    assert node.tick() == []
+    assert node.calls == []
+
+
+def test_a_trigger_left_in_place_is_asked_about_once(node: Node) -> None:
+    """The k3s token stays for good; the timer must not query it every 20 s."""
+    node.boot()
+    node.write(JOIN, age=600)
+    node.started_at[JOIN_UNIT] = time.time() - 599
+    node.tick()
+    node.calls.clear()
+    assert node.tick() == []
+    assert node.calls == []
+
+
+def test_a_stopped_path_unit_starts_nothing(node: Node) -> None:
+    node.boot()
+    node.write(JOIN, age=45)
+    node.path_state = "inactive"
+    assert node.tick() == []
+
+
 def test_one_unreadable_unit_does_not_stop_the_others(
     node: Node, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def systemctl(verb: str, *args: str) -> str:
-        if verb == "show" and args[0] == "spatiumddi-apt-reload.path":
+        if verb == "show" and args[0] == "spatiumddi-apt-reload.service":
             raise OSError("boom")
         return node.systemctl(verb, *args)
 
     monkeypatch.setattr(node.module, "systemctl", systemctl)
     node.boot()
+    node.write("/var/lib/spatiumddi/release-state/apt-config-pending", age=45)
     node.write(JOIN, age=45)
     assert node.tick() == [JOIN_UNIT]

@@ -8,9 +8,9 @@ file that is already there (systemd.path(5)). The writer then waits on a file
 that stays for good, a promoted node reading ``joining`` (#6253). #1825 fixed
 this for the slot upgrade alone.
 
-``spatiumddi-trigger-rearm.timer`` runs this every 20 s. For every active
-``spatium*.path`` unit it takes each ``PathChanged=`` file and starts the
-runner when all of these hold:
+``spatiumddi-trigger-rearm.timer`` runs this every 20 s. It takes each
+``PathChanged=`` file of the ``spatium*.path`` units and, for one that is there
+and whose path unit is active, starts the runner when all of these hold:
 
 * the file is at least ``GRACE_S`` old (the watch starts a runner within
   milliseconds);
@@ -90,38 +90,34 @@ def boot_time() -> float:
     raise OSError(f"no btime in {PROC_STAT}")
 
 
-def unit_file_triggers() -> list[str]:
-    """The watched files as the shipped units name them. Read from the files,
-    not from systemd: at ``--boot`` the units are not up yet."""
+def unit_files() -> list[tuple[str, str, list[str]]]:
+    """``(path unit, its service, the files it watches)`` as the units ship.
+    Read from the files, not from systemd: at ``--boot`` the units are not up
+    yet, and a tick that finds no trigger then costs no ``systemctl`` at all."""
     found = []
     for unit in sorted(UNIT_DIR.glob("spatium*.path")):
-        for line in unit.read_text(encoding="utf-8").splitlines():
+        service, files = f"{unit.stem}.service", []
+        try:
+            lines = unit.read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError) as exc:
+            say(f"{unit.name}: {exc}")
+            continue
+        for line in lines:
             key, _, value = line.partition("=")
-            if key.strip() in _WATCHES and value.strip():
-                found.append(value.strip())
+            key, value = key.strip(), value.strip()
+            if key == "Unit":
+                service = value
+            elif key in _WATCHES and value:
+                files.append(value)
+        found.append((unit.name, service, files))
     return found
 
 
 def record_boot_leftovers() -> None:
     if load("leftovers.json") is not None:
         return  # once per boot: a later run would call a waiting trigger old
-    found = [identity(path) for path in unit_file_triggers()]
+    found = [identity(path) for _unit, _service, files in unit_files() for path in files]
     save("leftovers.json", {item[0]: True for item in found if item})
-
-
-def watched(path_unit: str) -> tuple[str, list[str]]:
-    """``(service, files)`` of one path unit."""
-    service, files = "", []
-    for line in systemctl("show", path_unit, "-p", "Unit", "-p", "Paths").splitlines():
-        key, _, value = line.partition("=")
-        if key == "Unit":
-            service = value
-        elif key == "Paths":
-            # "<path> (PathChanged)"
-            name, _, kind = value.rpartition(" (")
-            if kind.rstrip(")") in _WATCHES:
-                files.append(name)
-    return service, files
 
 
 def runner(service: str) -> tuple[str, float | None]:
@@ -148,21 +144,20 @@ def runner(service: str) -> tuple[str, float | None]:
     return values.get("ActiveState", ""), started
 
 
+def active(unit: str) -> bool:
+    """Whether the watch is meant to be running: a stopped or masked path unit
+    starts nothing, and neither does this."""
+    return systemctl("show", unit, "-p", "ActiveState").strip() == "ActiveState=active"
+
+
 def tick() -> None:
     leftovers = load("leftovers.json")
     starts = load("starts.json") or {}
     pending: dict[str, int] = {}
-    units = systemctl(
-        "list-units", "--type=path", "--state=active", "--plain", "--no-legend", "--full"
-    )
     now = time.time()
-    for line in units.splitlines():
-        unit = line.split()[0] if line.split() else ""
-        if not unit.startswith("spatium"):
-            continue
-        try:
-            service, files = watched(unit)
-            for path in files:
+    for unit, service, files in unit_files():
+        for path in files:
+            try:
                 item = identity(path)
                 if item is None:
                     continue
@@ -178,17 +173,23 @@ def tick() -> None:
                 elif mtime < boot_time():
                     # --boot did not run; the clock is all there is.
                     continue
+                if not active(unit):
+                    continue
                 state, started = runner(service)
                 if state not in ("inactive", "failed"):
                     continue
                 if started is not None and started >= mtime:
+                    # Picked up, and left in place: this write is done with.
+                    # The k3s token stays for good; asking about it every 20 s
+                    # would be most of what this costs.
+                    pending[key] = MAX_STARTS
                     continue
                 say(f"{path} was not picked up in {int(now - mtime)}s; starting {service}")
                 systemctl("start", "--no-block", service)
                 pending[key] = count + 1
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            # One unit that cannot be read must not stop the others.
-            say(f"{unit}: {exc}")
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                # One unit that cannot be read must not stop the others.
+                say(f"{unit}: {exc}")
     if pending != starts:
         save("starts.json", pending)
 

@@ -976,7 +976,9 @@ class _JoinFirewallGate:
     def hold(self, body_hash: str | None, transition_id: str | None, log: Any) -> bool:
         """True while the join must not start. ``body_hash`` is the drop-in
         this heartbeat wants in force; None when there is no peer to open the
-        ports to (no peers sent, or an old control plane), which holds nothing."""
+        ports to (no peers sent, or an old control plane), which holds nothing.
+        "" when there are peers but no body this node will load (the renderer
+        refused it), which no applied hash ever matches."""
         if body_hash is None:
             self.clear()
             return False
@@ -1803,7 +1805,9 @@ def heartbeat_once(
         body["cluster_join_state"] = "failed"
         body["cluster_join_reason"] = _join_firewall_gate.reason
         body["cluster_transition_id"] = _join_firewall_gate.transition_id or ""
-        body["cluster_join_state_age_s"] = 0.0
+        # No age: it would prove this verdict for a promote made since (#1903),
+        # which only the transition id may do.
+        body["cluster_join_state_age_s"] = None
     # #170 Wave D follow-up — surface the outcome of the previous
     # heartbeat's compose-lifecycle apply. Empty / None on the first
     # heartbeat or before any role assignment has been issued.
@@ -2404,8 +2408,9 @@ def heartbeat_once(
         _join_firewall_gate.clear()
     if desired_cluster_role == "member":
         # #6252 — with peers to reach, the join waits until the ruleset naming
-        # them is loaded.
-        wanted_hash = firewall_hash if cluster_peer_cidrs else None
+        # them is loaded. A refused body (None) holds too: nothing says the
+        # ruleset in force opens the ports.
+        wanted_hash = (firewall_hash or "") if cluster_peer_cidrs else None
         transition_id = body_out.get("desired_cluster_transition_id")
         if appliance_state.maybe_fire_cluster_join(
             desired_cluster_role,

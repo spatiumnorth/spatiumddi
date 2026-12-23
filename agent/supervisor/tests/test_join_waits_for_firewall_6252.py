@@ -202,6 +202,15 @@ def test_no_peers_and_no_firewall_block_holds_nothing(host: Host) -> None:
     assert host.sleeps == 0
 
 
+def test_a_refused_body_holds_the_join(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The #593 guard wrote nothing: nothing says the ports are open."""
+    monkeypatch.setattr(firewall_peer_audit, "would_self_partition", lambda *a, **k: True)
+    monkeypatch.setattr(firewall_peer_audit, "local_node_is_etcd_member", lambda: None)
+    _beat(host, _promote(cluster_peer_cidrs=["not-a-cidr"], firewall_settings={}))
+    assert not host.firewall.exists()
+    assert not host.join.exists()
+
+
 def test_only_the_first_held_pass_waits(host: Host) -> None:
     _beat(host, _promote())
     first = host.sleeps
@@ -221,6 +230,8 @@ def test_a_firewall_that_never_loads_is_reported_and_never_joined_over(host: Hos
     assert "firewall" in sent["cluster_join_reason"]
     assert "error:dry-run-post" in sent["cluster_join_reason"]
     assert sent["cluster_transition_id"] == "promote-1"
+    # An age would let this verdict stand for a later promote (#1903).
+    assert sent["cluster_join_state_age_s"] is None
     assert not host.join.exists()
 
     # Loaded after all, while the control plane still asks: join, and stop
