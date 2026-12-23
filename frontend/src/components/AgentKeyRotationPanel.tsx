@@ -222,9 +222,9 @@ function OverlapModal({
         {end && behind.length > 0 && (
           <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-2 text-xs">
             <p>
-              Not on the new key: {behind.map((a) => a.name).join(", ")}. Such
-              an agent keeps running, but cannot register again until it is
-              given the new key.
+              Not on the current key: {behind.map((a) => a.name).join(", ")}.
+              Such an agent keeps running, but after this it can register again
+              only with the key the control plane has now.
             </p>
             <label className="flex items-center gap-2 font-medium">
               <input

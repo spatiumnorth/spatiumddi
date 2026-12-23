@@ -969,6 +969,8 @@ API token):
    again. An agent on an older release sends none: it shows what it presented
    the last time it registered, or *Not reported*. To make one register again,
    delete the `agent_token.jwt` file in its state directory and restart it.
+   Do that only when its key is accepted now: without the file, a DNS agent
+   answers no queries until it has registered.
 5. **End key change.** The previous key stops registering. This is refused
    while any agent is not on the current key, unless you tick **End anyway**.
    Nothing ends an overlap by itself.
