@@ -14,6 +14,21 @@ An archive records what was, not what to do now. So the replay itself drops
 these, in its own transaction: no heartbeat or sweep ever reads one. The
 operator schedules it again when they want it, which mints a fresh image URL
 that the supervisor acts on.
+
+Control-plane cluster membership (#6256) is a fact about the nodes, not
+configuration, and the install being restored over knows it better than the
+archive: a replayed ``leaving`` row made a healthy member leave the cluster and
+wipe itself. So the replay reads the live appliance rows before it clears them
+(:data:`CAPTURE_LIVE_MEMBERSHIP`) and, still in its transaction:
+
+* a row the live install has too (same id) keeps the live membership columns, a
+  pending change included: that change was under way before the restore;
+* a row only the archive has loses its pending promote / demote / eviction. It
+  also loses its ``cluster_role`` when the live install has a formed cluster (a
+  seed), which therefore does not include it. A node that is a member after all
+  says so: its ``ready`` report settles the row again. With no live cluster to
+  compare with (a fresh or lost database) the role is kept, so the control plane
+  is never sized down on a guess, and the warnings name the node.
 """
 
 from __future__ import annotations
@@ -26,8 +41,8 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 # ``appliance`` columns that ask the host to do something once. Each is put
-# back to its default. Standing configuration (roles, mounts, interfaces) and
-# cluster membership (``desired_cluster_role``) are not requests of that kind.
+# back to its default. Standing configuration (roles, mounts, interfaces) is not
+# a request, and cluster membership has its own rules (below).
 APPLIANCE_REQUEST_COLUMNS = (
     # Schedule OS upgrade.
     "desired_appliance_version",
@@ -62,10 +77,54 @@ _REQUEST_LABELS = {
     "desired_restore_snapshot": "etcd snapshot restore",
 }
 
+# Membership columns a row takes from the live install (#6256). ``state`` and
+# ``revoked_at`` are here because the control-plane size counts approved rows
+# only; the identity carry (:mod:`.appliance_identity`) puts them back after the
+# replay, too late for a heartbeat in between. ``node_ip`` / ``node_ips`` are
+# what the peer firewalls are built from.
+_LIVE_COLUMNS = (
+    "state",
+    "revoked_at",
+    "cluster_role",
+    "desired_cluster_role",
+    "cluster_join_state",
+    "cluster_join_reason",
+    "cluster_join_state_at",
+    "cluster_transition_id",
+    "cluster_transition_at",
+    "desired_k3s_server_url",
+    "desired_k3s_join_token_encrypted",
+    "k3s_join_token_encrypted",
+    "evict_requested",
+    "evict_after_demote",
+    "node_ip",
+    "node_ips",
+)
+
+# What a row only the archive has is set to. HAS_PRIMARY is whether the live
+# install has a formed cluster. A join state that reports a change under way
+# goes; ``ready`` and ``failed`` stay as the record of what happened.
+_KEPT_STATE = "NOT HAS_PRIMARY AND cluster_join_state IN ('ready', 'failed')"
+_ARCHIVE_ONLY = {
+    "cluster_role": "CASE WHEN NOT HAS_PRIMARY THEN cluster_role END",
+    "cluster_join_state": f"CASE WHEN {_KEPT_STATE} THEN cluster_join_state END",
+    "cluster_join_reason": f"CASE WHEN {_KEPT_STATE} THEN cluster_join_reason END",
+    "cluster_join_state_at": f"CASE WHEN {_KEPT_STATE} THEN cluster_join_state_at END",
+    "desired_cluster_role": "NULL",
+    "cluster_transition_id": "NULL",
+    "cluster_transition_at": "NULL",
+    "desired_k3s_server_url": "NULL",
+    "desired_k3s_join_token_encrypted": "NULL",
+    "evict_requested": "DEFAULT",
+    "evict_after_demote": "DEFAULT",
+}
+
 # The replay's DO blocks report on psql's stderr, as warnings: the dump's script
 # raises ``client_min_messages`` above NOTICE.
 _MARKER = "spatium-host-intent"
-_REPORT_RE = re.compile(_MARKER + r"-(dropped|run|failed): (.*)")
+_REPORT_RE = re.compile(
+    _MARKER + r"-(dropped|run|failed|change|member|removed|unproven|membership): (.*)"
+)
 
 _STOPPED_RUN = (
     "Stopped by a database restore, which does not resume a rolling upgrade. Check "
@@ -107,6 +166,137 @@ END
 $spatium$;
 """
 
+# Runs after the replay has locked the tables and before it clears them.
+CAPTURE_LIVE_MEMBERSHIP = f"""
+DO $spatium$
+BEGIN
+    IF to_regclass('public.appliance') IS NOT NULL THEN
+        CREATE TEMPORARY TABLE spatium_live_appliance ON COMMIT DROP AS
+            SELECT to_jsonb(t) AS j FROM public.appliance t;
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING '{_MARKER}-membership: %', SQLERRM;
+END
+$spatium$;
+"""
+
+# As for the requests, the columns are those the restored table has.
+_SETTLE_MEMBERSHIP = """
+DO $spatium$
+DECLARE
+    has_primary boolean;
+    from_live text;
+    archive_only text;
+    dropped text;
+    changed text;
+    removed text;
+    unproven text;
+BEGIN
+    IF to_regclass('public.appliance') IS NULL THEN
+        RETURN;
+    END IF;
+    IF to_regclass('pg_temp.spatium_live_appliance') IS NULL THEN
+        CREATE TEMPORARY TABLE spatium_live_appliance (j jsonb) ON COMMIT DROP;
+    END IF;
+    SELECT EXISTS (
+        SELECT 1 FROM pg_temp.spatium_live_appliance WHERE j ->> 'cluster_role' = 'primary'
+    ) INTO has_primary;
+    CREATE TEMPORARY TABLE spatium_cluster_rows ON COMMIT DROP AS
+        SELECT a.j, l.j AS live,
+               -- The identity carry replaces such a row with the live one.
+               EXISTS (
+                   SELECT 1 FROM pg_temp.spatium_live_appliance h
+                    WHERE lower(h.j ->> 'hostname') = lower(a.j ->> 'hostname')
+               ) AS name_is_live
+          FROM (SELECT to_jsonb(t) AS j FROM public.appliance t) a
+          LEFT JOIN pg_temp.spatium_live_appliance l ON l.j ->> 'id' = a.j ->> 'id';
+
+    SELECT string_agg(p.label || ' on ' || p.hosts, '; ' ORDER BY p.label) INTO dropped
+      FROM (
+        SELECT k.label, string_agg(r.j ->> 'hostname', ', ' ORDER BY r.j ->> 'hostname') AS hosts
+          FROM pg_temp.spatium_cluster_rows r
+         CROSS JOIN LATERAL (VALUES
+            ('promote', r.j ->> 'desired_cluster_role' = 'member',
+             r.live ->> 'desired_cluster_role' = 'member'),
+            ('demote', r.j ->> 'desired_cluster_role' = 'none',
+             r.live ->> 'desired_cluster_role' = 'none'),
+            ('node replacement or eviction', r.j ->> 'evict_requested' = 'true',
+             r.live ->> 'evict_requested' = 'true')
+         ) AS k (label, archived, under_way)
+         WHERE k.archived AND k.under_way IS NOT TRUE
+           AND coalesce(r.live, r.j) ->> 'revoked_at' IS NULL
+         GROUP BY k.label
+      ) AS p;
+    SELECT string_agg(
+               format('%s (archive: %s, kept: %s)', j ->> 'hostname',
+                      coalesce(j ->> 'cluster_role', 'not a member'),
+                      coalesce(live ->> 'cluster_role', 'not a member')),
+               ', ' ORDER BY j ->> 'hostname') INTO changed
+      FROM pg_temp.spatium_cluster_rows
+     WHERE live IS NOT NULL AND live ->> 'revoked_at' IS NULL
+       AND (j ->> 'cluster_role') IS DISTINCT FROM (live ->> 'cluster_role');
+    SELECT string_agg(j ->> 'hostname', ', ' ORDER BY j ->> 'hostname')
+               FILTER (WHERE has_primary),
+           string_agg(j ->> 'hostname', ', ' ORDER BY j ->> 'hostname')
+               FILTER (WHERE NOT has_primary AND j ->> 'cluster_role' = 'member')
+      INTO removed, unproven
+      FROM pg_temp.spatium_cluster_rows
+     WHERE live IS NULL AND NOT name_is_live
+       AND j ->> 'cluster_role' IS NOT NULL AND j ->> 'revoked_at' IS NULL;
+
+    SELECT string_agg(format('%1$I = (jsonb_populate_record(a, l.j)).%1$I', column_name), ', ')
+      INTO from_live
+      FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'appliance'
+       AND column_name IN ({live_columns});
+    IF from_live IS NOT NULL THEN
+        EXECUTE 'UPDATE public.appliance AS a SET ' || from_live
+             || ' FROM pg_temp.spatium_live_appliance l'
+             || $q$ WHERE l.j ->> 'id' = to_jsonb(a) ->> 'id'$q$;
+    END IF;
+    SELECT string_agg(
+               format('%I = %s', c.column_name,
+                      replace(v.expression, 'HAS_PRIMARY', has_primary::text)), ', ')
+      INTO archive_only
+      FROM information_schema.columns c
+      JOIN (VALUES {archive_only}) AS v (col, expression) ON v.col = c.column_name
+     WHERE c.table_schema = 'public' AND c.table_name = 'appliance';
+    IF archive_only IS NOT NULL THEN
+        EXECUTE 'UPDATE public.appliance AS a SET ' || archive_only
+             || ' WHERE NOT EXISTS (SELECT 1 FROM pg_temp.spatium_live_appliance l'
+             || $q$ WHERE l.j ->> 'id' = to_jsonb(a) ->> 'id')$q$;
+    END IF;
+
+    -- Only now: a warning raised before a failed UPDATE would still go out.
+    IF dropped IS NOT NULL THEN
+        RAISE WARNING '{marker}-change: %', dropped;
+    END IF;
+    IF changed IS NOT NULL THEN
+        RAISE WARNING '{marker}-member: %', changed;
+    END IF;
+    IF removed IS NOT NULL THEN
+        RAISE WARNING '{marker}-removed: %', removed;
+    END IF;
+    IF unproven IS NOT NULL THEN
+        RAISE WARNING '{marker}-unproven: %', unproven;
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING '{marker}-membership: %', SQLERRM;
+END
+$spatium$;
+"""
+
+
+def _settle_membership_sql() -> str:
+    # ``replace``, not ``format``: the block has its own ``%`` and quoting.
+    values = ", ".join(f"('{c}', $e${e}$e$)" for c, e in _ARCHIVE_ONLY.items())
+    return (
+        _SETTLE_MEMBERSHIP.replace("{marker}", _MARKER)
+        .replace("{live_columns}", ", ".join(f"'{c}'" for c in _LIVE_COLUMNS))
+        .replace("{archive_only}", values)
+    )
+
+
 _STOP_RUNNING_UPGRADES = """
 DO $spatium$
 DECLARE
@@ -136,7 +326,7 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
     """SQL for the end of a replay's transaction.
 
     ``tables`` is what a selective restore reloads, None for a full one. A
-    table the replay does not touch keeps the live install's own requests.
+    table the replay does not touch keeps the live install's own rows.
     """
     sql = ""
     if tables is None or "appliance" in tables:
@@ -145,6 +335,7 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
             columns=", ".join(f"'{c}'" for c in APPLIANCE_REQUEST_COLUMNS),
             labels=", ".join(f"('{c}', '{label}')" for c, label in _REQUEST_LABELS.items()),
         )
+        sql += _settle_membership_sql()
     if tables is None or "system_upgrade_run" in tables:
         sql += _STOP_RUNNING_UPGRADES.format(marker=_MARKER, reason=_STOPPED_RUN)
     return sql
@@ -153,28 +344,60 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
 def restore_warnings(replay_stderr: str) -> list[str]:
     """What the restore answer says about :func:`replay_postlude`, read off the
     replay's stderr. Empty when the archive held nothing pending."""
-    found: dict[str, list[str]] = {"dropped": [], "run": [], "failed": []}
+    found: dict[str, list[str]] = {}
     for match in _REPORT_RE.finditer(replay_stderr):
-        found[match.group(1)].append(match.group(2).strip())
+        found.setdefault(match.group(1), []).append(match.group(2).strip())
     warnings: list[str] = []
-    if found["dropped"]:
+    if found.get("dropped"):
         warnings.append(
             "Not restored, because the archive held them as still pending: "
             f"{'; '.join(found['dropped'])}. Schedule them again from Fleet if you still "
             "want them."
         )
-    if found["run"]:
+    if found.get("run"):
         warnings.append(
             f"The rolling upgrade to {', '.join(found['run'])} that the archive held as "
             "running was marked aborted and will not resume. Check that no node is still "
             "cordoned, then plan it again if you still want it."
         )
-    if found["failed"]:
+    if found.get("failed"):
         logger.error("backup_restore_host_requests_not_dropped", errors=found["failed"])
         warnings.append(
             "Could not drop the requests the archive held as pending "
             f"({'; '.join(found['failed'])}), so the appliances may act on them. Check Fleet "
             "for a scheduled OS upgrade or reboot and for a running rolling upgrade, cancel "
             "what you do not want, and check the next boot slot before you reboot."
+        )
+    if found.get("change"):
+        warnings.append(
+            "Not restored, because a restore never starts a cluster change: the archive held "
+            f"these as still pending: {'; '.join(found['change'])}. Check the control plane in "
+            "Fleet, and do it again if you still want it."
+        )
+    if found.get("member"):
+        warnings.append(
+            "Control-plane membership is what this install had before the restore, not the "
+            f"archive's: {', '.join(found['member'])}."
+        )
+    if found.get("removed"):
+        warnings.append(
+            "Not restored as control-plane members, because this install's cluster did not "
+            f"have them: {', '.join(found['removed'])}. One that is still a member says so on "
+            "its next heartbeat."
+        )
+    if found.get("unproven"):
+        warnings.append(
+            f"The archive lists {', '.join(found['unproven'])} as control-plane members, and "
+            "this install had no cluster to check that against. They count towards the "
+            "control-plane size and quorum. If one no longer exists, use Replace on its row "
+            "in Fleet."
+        )
+    if found.get("membership"):
+        logger.error("backup_restore_cluster_membership_not_kept", errors=found["membership"])
+        warnings.append(
+            "Could not keep this install's control-plane membership "
+            f"({'; '.join(found['membership'])}), so the appliances may act on what the "
+            "archive held: a node can leave or join the cluster. Check the control plane in "
+            "Fleet now, and clear any promote, demote or replacement you do not want."
         )
     return warnings

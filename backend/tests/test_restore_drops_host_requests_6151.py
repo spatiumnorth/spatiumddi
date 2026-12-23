@@ -126,9 +126,10 @@ def _assert_requests_dropped(row: dict, runs: dict[str, str]) -> None:
         if row.get(column) not in (None, False)
     }
     assert pending == {}
-    # What the node is, and is configured to do, is the archive's.
+    # What the node is, and is configured to do, is the archive's. A pending
+    # promote is not (#6256).
     assert row["installed_appliance_version"] == "1.1.0"
-    assert row["desired_cluster_role"] == "member"
+    assert row["desired_cluster_role"] is None
     assert "dns-bind9" in row["assigned_roles"]
     # A running rolling upgrade is not resumed; a halted one waits for the operator.
     assert set(runs) == {"aborted", "halted"}
