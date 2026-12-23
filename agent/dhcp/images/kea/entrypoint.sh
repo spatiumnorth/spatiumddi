@@ -47,6 +47,8 @@ set -eu
 # and goes back to sleep. Both daemons inherit this, and a value already set
 # wins. Kea has no setting for it, only this variable, so the image build
 # checks Kea still reads it and scripts/kea-link-down-check.sh measures it.
+# Reported upstream as https://gitlab.isc.org/isc-projects/kea/-/work_items/5000;
+# the variable can go once a Kea release carries the fix from ISC.
 export KEA_EVENT_HANDLER_TYPE="${KEA_EVENT_HANDLER_TYPE:-poll}"
 
 # Ensure state + runtime dirs are writable by the agent user.

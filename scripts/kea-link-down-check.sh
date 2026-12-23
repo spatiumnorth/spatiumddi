@@ -47,8 +47,9 @@ import fcntl, json, os, socket, struct, sys, time
 
 SOCKET = "/run/kea/kea4-ctrl-socket"
 CONFIG = os.environ.get("KEA_CONFIG_PATH", "/etc/kea/kea-dhcp4.conf")
-#: Percent of one core. Idle Kea measures 0, the fault measures about 100.
-LIMIT = 25
+#: Percent of one core. Idle Kea measures 0, the fault measures about 100, and
+#: less on a starved host: 29 when the container has only 0.3 of a CPU.
+LIMIT = 10
 
 
 def cannot(why):
