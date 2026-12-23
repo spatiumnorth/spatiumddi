@@ -18,7 +18,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
-from sqlalchemy import String, asc, desc, func, or_, select, text
+from sqlalchemy import String, asc, desc, func, or_, select, text, tuple_
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
@@ -106,6 +106,7 @@ from app.services.dns.sync_check import (
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
     ipam_authors_zone,
+    is_released_address,
     resolve_reverse_zone,
 )
 from app.services.e911.delete_guard import (
@@ -2823,6 +2824,8 @@ async def _withdraw_aliases(
     ip: IPAddress,
     *,
     only: Collection[uuid.UUID] | None = None,
+    batch_id: uuid.UUID | None = None,
+    detach: bool = False,
 ) -> int:
     """Take the address's aliases out of DNS without losing them (#2604).
 
@@ -2834,6 +2837,10 @@ async def _withdraw_aliases(
     Must run BEFORE ``_sync_dns_record(action="delete")``, which would
     otherwise delete them for good. ``only`` limits it to those record IDs.
     ``user`` is None for a background sync. Returns how many were withdrawn.
+
+    A deleted DHCP reservation (#6135) passes its own ``batch_id``, which no
+    restore of the address brings back, and ``detach``, which unlinks the
+    trashed records from the row (``orphan_aliases.freed_alias_batch_id``).
     """
     query = select(DNSRecord).where(
         DNSRecord.ip_address_id == ip.id,
@@ -2846,7 +2853,7 @@ async def _withdraw_aliases(
     if not rows:
         return 0
     now = datetime.now(UTC)
-    batch_id = orphan_alias_batch_id(ip.id)
+    batch_id = batch_id or orphan_alias_batch_id(ip.id)
     for rec in rows:
         zone = rec.zone
         if zone is not None and ipam_authors_zone(zone):
@@ -2863,6 +2870,8 @@ async def _withdraw_aliases(
         rec.deleted_at = now
         rec.deleted_by_user_id = user.id if user else None
         rec.deletion_batch_id = batch_id
+        if detach:
+            rec.ip_address_id = None
         # Held to commit: this runs between DNS writes, and an audit row flushed
         # here would take the audit-chain lock ahead of them (#3503).
         defer_audit(
@@ -2880,7 +2889,37 @@ async def _withdraw_aliases(
             ),
         )
     await db.flush()
+    if detach:
+        # The same host reserved, deleted and reserved again shares one batch.
+        # Keep the latest copy of each name, or one Restore brings back two.
+        await db.execute(
+            sa_delete(DNSRecord)
+            .where(
+                DNSRecord.deletion_batch_id == batch_id,
+                DNSRecord.deleted_at.is_not(None),
+                DNSRecord.id.not_in([rec.id for rec in rows]),
+                tuple_(DNSRecord.zone_id, func.lower(DNSRecord.name)).in_(
+                    {(rec.zone_id, rec.name.lower()) for rec in rows}
+                ),
+            )
+            .execution_options(include_deleted=True, synchronize_session=False)
+        )
     return len(rows)
+
+
+async def _has_host_records(db: AsyncSession, ip: IPAddress) -> bool:
+    """Does the address have a generated A / AAAA / PTR of its own published?"""
+    res = await db.execute(
+        select(DNSRecord.id)
+        .where(
+            DNSRecord.ip_address_id == ip.id,
+            DNSRecord.auto_generated.is_(True),
+            DNSRecord.ip_alias.is_(False),
+            DNSRecord.record_type.in_(("A", "AAAA", "PTR")),
+        )
+        .limit(1)
+    )
+    return res.first() is not None
 
 
 async def _aliases_to_restore(
@@ -10223,6 +10262,14 @@ class _DnsSyncStaleResp(BaseModel):
     ip_id: uuid.UUID | None = None
 
 
+class _DnsSyncHeldBackResp(BaseModel):
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    # The address's host records exist and keep answering; False: they are not there.
+    published: bool
+
+
 class DnsSyncPreviewResponse(BaseModel):
     subnet_id: uuid.UUID
     forward_zone_id: uuid.UUID | None
@@ -10242,6 +10289,9 @@ class DnsSyncPreviewResponse(BaseModel):
     missing: list[_DnsSyncMissingResp]
     mismatched: list[_DnsSyncMismatchResp]
     stale: list[_DnsSyncStaleResp]
+    # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+    # the sync writes and deletes nothing for them.
+    held_back: list[_DnsSyncHeldBackResp] = []
 
 
 class DnsSyncRecordKey(BaseModel):
@@ -10288,6 +10338,8 @@ class DnsSyncSummaryResponse(BaseModel):
     stale: int
     total: int
     has_drift: bool
+    # #6134 — not part of ``total``: see ``DnsSyncPreviewResponse.held_back``.
+    held_back: int = 0
     # As on the preview: why no drift does not mean the PTRs are all there.
     reverse_zone_skipped_reason: str | None = None
     reverse_view_gap: str | None = None
@@ -10318,6 +10370,7 @@ async def dns_sync_summary(
         stale=stale,
         total=total,
         has_drift=total > 0,
+        held_back=len(report.held_back),
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
     )
@@ -10349,6 +10402,7 @@ async def dns_sync_preview(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -10849,6 +10903,7 @@ async def dns_sync_preview_block(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -10931,6 +10986,7 @@ async def dns_sync_preview_space(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -12160,6 +12216,17 @@ async def update_address(
             # the address again brings them back under the new name.
             await _withdraw_aliases(db, current_user, ip)
             await _sync_dns_record(db, ip, subnet, action="delete")
+    elif (
+        subnet
+        and old_status == "available"
+        and is_released_address(ip)
+        and not (hostname_changed or zone_changed or extra_zones_touched)
+        and not await _has_host_records(db, ip)
+    ):
+        # #6134 — a free address a released client's MAC or DUID is still on,
+        # with nothing published. Edit IP sends the old name back on every Save,
+        # so editing a description would publish the deleted host again.
+        pass
     elif (
         subnet
         and not dns_zone_explicit

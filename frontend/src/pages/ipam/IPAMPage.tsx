@@ -105,6 +105,7 @@ import {
   type VLAN,
   type DHCPLeaseSyncResult,
   type DnsSyncCommitResult,
+  type DnsSyncHeldBack,
   type DnsSyncPreview,
   type MacHistoryEntry,
   type NATMapping,
@@ -8847,11 +8848,17 @@ export function DnsSyncModal({
                     No drift in the records checked, but see the reverse zone
                     warning above.
                   </p>
-                ) : (
+                ) : data.held_back?.length ? null : (
+                  // Nor while addresses are held back: listed below (#6134).
                   <p className="text-sm text-emerald-600">
                     ✓ In sync — no drift detected.
                   </p>
                 ))}
+
+              {/* #6134 — said, not silently skipped. */}
+              {!!data.held_back?.length && (
+                <HeldBackSection items={data.held_back} />
+              )}
 
               {/* Missing */}
               {data.missing.length > 0 && (
@@ -9166,6 +9173,38 @@ export function OrphansModal({
         </div>
       </div>
     </Modal>
+  );
+}
+
+/** #6134 — free addresses whose name Sync DNS does not publish by itself. */
+function HeldBackSection({ items }: { items: DnsSyncHeldBack[] }) {
+  return (
+    <div>
+      <h3 className="text-sm font-semibold">
+        Free addresses not published{" "}
+        <span className="font-normal text-muted-foreground">
+          ({items.length})
+        </span>
+      </h3>
+      <p className="mb-1 text-xs text-muted-foreground">
+        These addresses are Available but still carry a client&apos;s MAC or
+        DUID, so Sync DNS neither creates nor deletes their records. To publish
+        a name, set the address to Allocated. If the host is gone, clear its
+        host name in Edit IP, which also withdraws its records.
+      </p>
+      <ul className="divide-y rounded-md border">
+        {items.map((h) => (
+          <li key={h.ip_id} className="px-3 py-2">
+            <div className="font-mono text-xs">
+              {h.ip_address} ({h.hostname})
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              {h.published ? "Records still answer" : "No records"}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -10602,11 +10641,21 @@ export function SyncAllModal({
                   {dnsSummary.reverse_view_gap}
                 </p>
               </div>
-            ) : (
+            ) : dnsSummary.held_back ? null : (
+              // Nor while addresses are held back: the note below (#6134).
               <p className="text-sm text-emerald-600 dark:text-emerald-400">
                 In sync — no DNS drift detected.
               </p>
             ))}
+          {!!dnsSummary?.held_back && (
+            <p className="mb-2 text-xs text-muted-foreground">
+              {dnsSummary.held_back === 1
+                ? "1 free address still carries a client's MAC or DUID and is"
+                : `${dnsSummary.held_back} free addresses still carry a client's MAC or DUID and are`}{" "}
+              not published automatically. Review DNS changes lists{" "}
+              {dnsSummary.held_back === 1 ? "it" : "them"}.
+            </p>
+          )}
           {dnsSummary && dnsSummary.has_drift && (
             <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
               <p className="font-medium text-amber-700 dark:text-amber-400">
@@ -10634,11 +10683,13 @@ export function SyncAllModal({
           </button>
           <button
             onClick={onOpenDnsDetails}
-            disabled={dhcpBusy || !dnsSummary?.has_drift}
+            disabled={
+              dhcpBusy || !(dnsSummary?.has_drift || dnsSummary?.held_back)
+            }
             title={
               dhcpBusy
                 ? "Wait for DHCP sync to finish"
-                : !dnsSummary?.has_drift
+                : !(dnsSummary?.has_drift || dnsSummary?.held_back)
                   ? "No DNS drift to apply"
                   : "Review and apply DNS changes"
             }
@@ -13004,6 +13055,8 @@ export function BulkDeleteAddressesModal({
   const chosen = (addresses ?? []).filter((a) => ipIds.includes(a.id));
   const named = chosen.slice(0, RECORDS_SHOWN);
   const unnamed = ipIds.length - named.length;
+  // #6135 — the list above is capped, so the aliases are also totalled.
+  const aliasTotal = chosen.reduce((n, a) => n + (a.alias_count ?? 0), 0);
 
   const mutation = useMutation({
     mutationFn: () => ipamApi.bulkDeleteAddresses({ ip_ids: ipIds, permanent }),
@@ -13084,6 +13137,13 @@ export function BulkDeleteAddressesModal({
               <li className="text-muted-foreground">and {unnamed} more</li>
             )}
           </ul>
+        )}
+        {aliasTotal > 0 && (
+          <p className="text-xs">
+            {countNoun(aliasTotal, "DNS alias", "DNS aliases")} of these
+            addresses {aliasTotal === 1 ? "leaves" : "leave"} DNS with them
+            {permanent ? ", deleted for good" : ""}.
+          </p>
         )}
         <label className="flex items-center gap-2 text-xs">
           <input
