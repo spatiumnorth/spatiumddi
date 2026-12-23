@@ -64,6 +64,14 @@ request addressed to the VIP and forwards most of them to another node's
 Kea, so counting by MAC alone (``PACKET_HOST``) would report all of them as
 evicted on the node that only forwarded them.
 
+**Only where Kea has a socket** (#6282). The config says what Kea was asked
+to serve, not what it opened: an interface that was down when Kea loaded it,
+and came up with its addresses unchanged, has no socket and nothing reads
+what arrives there. So an interface is counted only while Kea holds a UDP
+socket on its address and port 67 (:func:`kea_listen_addresses`), which it
+does in both socket modes. A request that Kea never read is not one it
+evicted.
+
 Unknown mode, no kea-dhcp4 config at all, or interfaces that cannot be
 resolved, is unmeasured (``None``).
 
@@ -122,6 +130,7 @@ _SKF_AD_IFINDEX = (-0x1000 + 8) & 0xFFFFFFFF
 # be longer than this. More than that (a host with hundreds of addressed
 # interfaces) is reported unmeasured rather than approximated.
 MAX_FILTER_IFACES = 200
+_PROC_UDP4 = "/proc/net/udp"
 _IPV4_BROADCAST = 0xFFFFFFFF
 _SIOCGIFADDR = 0x8915
 
@@ -362,21 +371,63 @@ def _ipv4_of(name: str) -> int | None:
     return int(struct.unpack_from("!I", res, 20)[0])
 
 
+def kea_listen_addresses(
+    path: str = _PROC_UDP4, uid: int | None = None
+) -> set[int] | None:
+    """The IPv4 addresses Kea holds a UDP port-67 socket on, as integers.
+
+    kea-dhcp4 binds one to each address it serves: in ``udp`` mode it is the
+    socket it reads, in ``raw`` mode the fallback beside the AF_PACKET socket,
+    which it closes again if the raw one cannot be opened. So an address that
+    is not here is one Kea is not listening on. Only sockets of this user
+    count (the entrypoint runs Kea and the agent as the same one), so another
+    program's DHCP server is not taken for Kea. ``None`` when the table
+    cannot be read.
+    """
+    me = os.geteuid() if uid is None else uid
+    try:
+        with open(path, encoding="ascii", errors="replace") as fh:
+            lines = fh.read().splitlines()[1:]  # [0] is the column header
+    except OSError:
+        return None
+    out: set[int] = set()
+    for line in lines:
+        fields = line.split()
+        try:
+            addr, port = fields[1].split(":")
+            if int(port, 16) != DHCP4_SERVER_PORT or int(fields[7]) != me:
+                continue
+            # The kernel prints the network-order address as a host integer.
+            out.add(int.from_bytes(struct.pack("=I", int(addr, 16)), "big"))
+        except (IndexError, ValueError):
+            continue
+    return out
+
+
 class Resolved(NamedTuple):
     ifindexes: tuple[int, ...]
     addresses: tuple[int, ...]
+    # Interfaces Kea is to serve that have an address and no socket of Kea's.
+    unlistened: tuple[str, ...] = ()
 
 
-def _resolve_intake(cfg: IntakeConfig) -> Resolved | None:
-    """Kea's interfaces -> the ifindexes and addresses it serves on.
+def _resolve_intake(
+    cfg: IntakeConfig,
+    listening: Callable[[], set[int] | None] = kea_listen_addresses,
+) -> Resolved | None:
+    """Kea's interfaces -> the ifindexes and addresses it is listening on.
 
     ``*`` is every non-loopback interface that has an IPv4 address. A listed
     interface that does not exist, or has no IPv4 address, is left out,
-    which is right: kea cannot serve DHCPv4 on it either. ``None`` (so:
-    unmeasured) when there are more of either than a filter can express.
-    Both tuples are sorted so a re-resolve that finds the same interfaces
-    compares equal.
+    which is right: kea cannot serve DHCPv4 on it either. So is one whose
+    address Kea holds no socket on (#6282), named in ``unlistened``. ``None``
+    (so: unmeasured) when Kea's sockets cannot be read, or there are more of
+    either than a filter can express. All three tuples are sorted so a
+    re-resolve that finds the same interfaces compares equal.
     """
+    bound = listening()
+    if bound is None:
+        return None
     pinned = dict(cfg.pinned)
     if "*" in cfg.interfaces:
         names = [n for _i, n in socket.if_nameindex() if n != "lo"]
@@ -384,6 +435,7 @@ def _resolve_intake(cfg: IntakeConfig) -> Resolved | None:
         names = list(dict.fromkeys(cfg.interfaces))
     found: set[int] = set()
     addrs: set[int] = set()
+    unlistened: set[str] = set()
     for name in names:
         try:
             idx = socket.if_nametoindex(name)
@@ -399,11 +451,16 @@ def _resolve_intake(cfg: IntakeConfig) -> Resolved | None:
             addr = _ipv4_of(name)
         if addr is None:
             continue
+        if addr not in bound:
+            unlistened.add(name)
+            continue
         found.add(idx)
         addrs.add(addr)
     if len(found) > MAX_FILTER_IFACES or len(addrs) > MAX_FILTER_IFACES:
         return None
-    return Resolved(tuple(sorted(found)), tuple(sorted(addrs)))
+    return Resolved(
+        tuple(sorted(found)), tuple(sorted(addrs)), tuple(sorted(unlistened))
+    )
 
 
 class ArrivalCounter:
@@ -411,8 +468,9 @@ class ArrivalCounter:
 
     ``config`` returns kea-dhcp4's intake as rendered (re-read every
     sample). The counting socket is (re)opened whenever that — or the
-    interfaces and addresses it resolves to — changes, and the sample that
-    opens it is ``None``: the window it would cover started part-way through.
+    interfaces and addresses Kea is listening on — changes, and the sample
+    that opens it is ``None``: the window it would cover started part-way
+    through.
 
     ``None`` throughout when the socket cannot be opened, which is the
     normal answer on a deployment that does not grant ``CAP_NET_RAW``: it
@@ -432,6 +490,17 @@ class ArrivalCounter:
         self._sock: _CountingSocket | None = None
         self._key: tuple[object, ...] | None = None
         self._open_failed_key: tuple[object, ...] | None = None
+        self._unlistened: tuple[str, ...] = ()
+        self._unlistened_logged: tuple[str, ...] = ()
+
+    def _note_unlistened(self, names: tuple[str, ...]) -> None:
+        """Say which interfaces are left out, once, when two samples in a row
+        agree: Kea closes and reopens its sockets on every reload."""
+        if names == self._unlistened and names != self._unlistened_logged:
+            if names:
+                log.warning("kea_not_listening", interfaces=list(names))
+            self._unlistened_logged = names
+        self._unlistened = names
 
     def _close(self) -> None:
         if self._sock is not None:
@@ -451,6 +520,7 @@ class ArrivalCounter:
         if cfg is None or resolved is None:
             self._close()
             return None
+        self._note_unlistened(resolved.unlistened)
         key = (cfg.mode, resolved.ifindexes, resolved.addresses)
         if self._sock is not None and key == self._key:
             try:
@@ -538,7 +608,12 @@ class QueueEvictionEstimator:
         received: int | None,
         arrived_during: int | None = 0,
     ) -> int | None:
-        if arrived is None or socket_drop is None or received is None or arrived_during is None:
+        if (
+            arrived is None
+            or socket_drop is None
+            or received is None
+            or arrived_during is None
+        ):
             self._u = None
             return None
         if self._u is None:
@@ -555,7 +630,9 @@ class QueueEvictionEstimator:
         self._zero = min(self._zero, max(self._prev_u, upper))
         if self._prev_l is not None:
             pair = min(self._prev_l, lower)
-            self._confirmed = pair if self._confirmed is None else max(self._confirmed, pair)
+            self._confirmed = (
+                pair if self._confirmed is None else max(self._confirmed, pair)
+            )
         if self._confirmed is not None and upper < self._confirmed:
             # Nothing is evicted after the fact: an upper bound below what
             # was confirmed means the confirmation was a backlog, or traffic
@@ -581,6 +658,7 @@ __all__ = [
     "arrival_age_seconds",
     "build_filter",
     "kea_intake_config",
+    "kea_listen_addresses",
     "kea_packet_queue_size",
     "pack_filter",
 ]

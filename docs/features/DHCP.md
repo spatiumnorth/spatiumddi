@@ -1445,6 +1445,20 @@ fingerprint sniffer, so nothing new is granted. The filter counts:
 - in `udp` mode (`dhcp_socket_mode: relay`) unicast only, because Kea's
   UDP sockets are bound to interface addresses and never see a broadcast.
 
+*Only where Kea has a socket* (#6282). The configuration says which
+interfaces Kea was asked to serve, not which it opened. An interface that
+was down when Kea loaded its configuration, and came up with its addresses
+unchanged, has no socket: nothing reads the requests that arrive there, and
+they were counted as evicted, with an alert that blamed the CPU. An
+interface is now counted only while Kea holds a UDP socket on its address
+and port 67 (`/proc/net/udp`, sockets of the agent's own user; Kea has one
+in both socket modes). Requests on any other interface are not counted as
+loss, and the agent logs `kea_not_listening` with the interface names when
+that set changes. Kea's own log says why it has no socket
+(`DHCPSRV_OPEN_SOCKET_FAIL`). No alert is raised for this: an operator whose
+clients on one interface get no address should look for those two lines.
+Restarting the DHCP service once the interface is up makes Kea open it.
+
 > **Why not an nftables counter.** The issue proposed one on the
 > appliance. Reading it needs `CAP_NET_ADMIN`, which neither the DHCP pod
 > nor the supervisor pod holds, so a root host runner would have had to
