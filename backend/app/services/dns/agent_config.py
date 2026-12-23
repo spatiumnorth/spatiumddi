@@ -66,6 +66,7 @@ from app.services.dns.dnssec_trust import (
     effective_dnssec_validation,
     render_as_initial_key,
 )
+from app.services.dns.dnstap import bundle_block as dnstap_block
 from app.services.dns.ingest import EXTERNAL_IMPORT_SOURCE
 from app.services.dns.named_conf_validation import (
     ADDRESS_MATCH_LIST_OPTIONS,
@@ -1537,6 +1538,10 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             # one SOA per serial (``soa_timers.served_soa_timers``).
             **served_soa_timers(z, serves_soa_timers),
         }
+        # #5974 — per-zone counters, present only when asked for, so every
+        # other zone's copy (and the etag) is unchanged.
+        if server.driver == "bind9" and getattr(z, "statistics_enabled", False):
+            base_zp["statistics"] = True
         # A forward zone's OWN upstream transport (#2121). It used to inherit
         # the group's ``forward_transport``; an agent older than #2121 ignores
         # these keys and keeps inheriting, so the fix needs the agent upgraded
@@ -1794,6 +1799,11 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         # an upgrade reloads nothing. BIND9-only: PowerDNS / Technitium have
         # no such setting and the API refuses a non-default value for them.
         options_block["allow_query_cache"] = list(opts.allow_query_cache or [])
+    # #5974 — dnstap, shipped only while on, so a group without it keeps its
+    # bundle and etag. BIND9-only (the API refuses it elsewhere).
+    if server.driver == "bind9" and opts is not None:
+        if (dnstap := dnstap_block(opts.dnstap)) is not None:
+            options_block["dnstap"] = dnstap
     # #4730 — the agent samples the query log at 1 in N and reads the rate from
     # the bundle. Shipped only when sampling is on (N > 1), so a group that
     # never enabled it keeps its bundle (and etag) byte-identical; the agent
