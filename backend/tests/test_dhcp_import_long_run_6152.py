@@ -387,10 +387,113 @@ async def test_a_change_waiting_on_the_import_is_told_so(
     await _ended(client, env, run["run_id"])
 
 
+async def test_a_change_waiting_on_another_lock_is_not_told_it_is_the_import(
+    db_session: AsyncSession,
+    client: AsyncClient,
+    redis: _Redis,
+    monkeypatch: pytest.MonkeyPatch,
+    short_timeout_db: None,
+) -> None:
+    env = await _estate(db_session, dns=True)
+    plan = await _plan(client, env, RESERVATIONS)
+    zone = await db_session.get(DNSZone, env["zone"])
+    assert zone is not None
+    other = DNSZone(
+        group_id=zone.group_id,
+        name="other.example.org.",
+        zone_type="primary",
+        primary_ns="ns1.other.example.org.",
+        admin_email="admin.other.example.org.",
+    )
+    db_session.add(other)
+    await db_session.commit()
+    record_url = f"/api/v1/dns/groups/{zone.group_id}/zones/{other.id}/records"
+    gate = _Gate(monkeypatch)
+    run = (
+        await client.post(
+            f"{BASE}/kea/commit", headers=env["h"], json=_body(env, plan, background=True)
+        )
+    ).json()
+    await asyncio.wait_for(gate.inside.wait(), 30)
+
+    # The import holds its own zone; someone else holds this one.
+    async with _TestSessionLocal() as holder:
+        await holder.execute(select(DNSZone.id).where(DNSZone.id == other.id).with_for_update())
+        blocked = await client.post(
+            record_url,
+            headers=env["h"],
+            json={"name": "byhand", "record_type": "A", "value": "10.9.9.9"},
+        )
+        await holder.rollback()
+
+    assert blocked.status_code == 503, blocked.text
+    assert "DHCP import" not in blocked.json()["detail"]
+    gate.release.set()
+    await _ended(client, env, run["run_id"])
+
+
+async def test_a_run_is_listed_again_after_redis_lost_its_data(
+    db_session: AsyncSession,
+    client: AsyncClient,
+    redis: _Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = await _estate(db_session)
+    plan = await _plan(client, env, RESERVATIONS)
+    gate = _Gate(monkeypatch)
+    run = (
+        await client.post(
+            f"{BASE}/kea/commit", headers=env["h"], json=_body(env, plan, background=True)
+        )
+    ).json()
+    await asyncio.wait_for(gate.inside.wait(), 30)
+
+    redis.store.clear()
+    redis.sorted.clear()
+    gate.release.set()
+    await asyncio.gather(*router_mod._background)
+
+    listed = (await client.get(f"{BASE}/runs", headers=env["h"])).json()
+    assert [(r["run_id"], r["status"]) for r in listed] == [(run["run_id"], "succeeded")]
+
+
+async def test_an_end_redis_did_not_take_is_written_when_it_is_back(
+    db_session: AsyncSession,
+    client: AsyncClient,
+    redis: _Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runs, "END_RETRY_S", 0.05)
+    env = await _estate(db_session)
+    plan = await _plan(client, env, RESERVATIONS)
+    gate = _Gate(monkeypatch)
+    run = (
+        await client.post(
+            f"{BASE}/kea/commit", headers=env["h"], json=_body(env, plan, background=True)
+        )
+    ).json()
+    await asyncio.wait_for(gate.inside.wait(), 30)
+    real_set = redis.set
+
+    async def away(*a: Any, **k: Any) -> Any:
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(redis, "set", away)
+    gate.release.set()
+    await asyncio.gather(*router_mod._background)
+    monkeypatch.setattr(redis, "set", real_set)
+    await asyncio.wait_for(asyncio.gather(*runs._unwritten), 30)
+
+    ended = (await client.get(f"{BASE}/runs/{run['run_id']}", headers=env["h"])).json()
+    assert ended["status"] == "succeeded", ended
+    assert ended["result"]["total_reservations_created"] == 3
+    assert not any(k.startswith(runs.ACTIVE_PREFIX) for k in redis.store)
+
+
 async def test_a_timeout_with_no_import_keeps_its_own_answer(
     db_session: AsyncSession, redis: _Redis
 ) -> None:
-    assert await runs.import_hold_detail() is None
+    assert await runs.import_hold_detail(TimeoutError()) is None
 
 
 async def test_preview_says_a_large_scope_holds_its_zone(

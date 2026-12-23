@@ -75,15 +75,19 @@ const running: DHCPImportRun = {
 let sent: InternalAxiosRequestConfig[] = [];
 let run: DHCPImportRun;
 let listed: DHCPImportRun[];
+let apiDown: boolean;
 const originalAdapter = api.defaults.adapter;
 
 beforeEach(() => {
   sent = [];
   run = running;
   listed = [];
+  apiDown = false;
   api.defaults.adapter = (config) => {
     const url = config.url ?? "";
     sent.push(config);
+    if (apiDown && url.startsWith("/dhcp/import/runs"))
+      return Promise.reject(new Error("Bad gateway"));
     let data: unknown = [];
     let status = 200;
     if (url.endsWith("/auth/me/permissions"))
@@ -175,6 +179,7 @@ describe("a long DHCP import (#6152)", () => {
       {
         ...running,
         status: "failed",
+        finished_at: "2026-12-22T10:05:00+00:00",
         error: "the api stopped before this import finished",
       },
     ];
@@ -187,6 +192,40 @@ describe("a long DHCP import (#6152)", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("the api stopped before");
   });
+
+  it("keeps reading a run with no end time, whose end may still come", async () => {
+    // What a lapsed claim reads as: failed, but never finished.
+    listed = [{ ...running, status: "failed", error: "the api stopped" }];
+    run = listed[0];
+    renderPage();
+    await screen.findByText(/Another Admin/);
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    await screen.findByRole("alert");
+
+    run = {
+      ...running,
+      status: "succeeded",
+      finished_at: "2026-12-22T10:05:00+00:00",
+      result,
+    };
+    await screen.findByText("Import complete", undefined, { timeout: 5000 });
+  }, 15000);
+
+  it("keeps the followed run on screen while the api is away", async () => {
+    listed = [running];
+    renderPage();
+    await screen.findByText(/Another Admin/);
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    await screen.findByRole("progressbar");
+
+    apiDown = true;
+
+    await screen.findByText(/Cannot read the progress/, undefined, {
+      timeout: 6000,
+    });
+    expect(screen.getByText(/Another Admin/)).toBeTruthy();
+    expect(screen.getByRole("progressbar")).toBeTruthy();
+  }, 15000);
 
   it("says what an Overwrite deleted", () => {
     render(<CommitResultPanel result={result} onReset={vi.fn()} />);

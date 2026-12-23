@@ -299,7 +299,10 @@ for a scope of 500 reservations or more.
 
 Each scope is one transaction: if the import stops, the scopes already written
 are kept and the one being written leaves nothing. An api restart stops it; the
-run then reads **failed**, and a new preview shows what is left.
+run then reads **failed** (at once after a normal stop, within two minutes if the
+process was killed), and a new preview shows what is left. A Redis outage does
+not stop an import: how it ended is written when Redis is back (tried for an
+hour), and until then the run cannot be read, or reads failed with no end time.
 
 For API clients, `POST …/{source}/commit` is unchanged and answers with the
 result when done; a proxy may give up first (the bundled web server waits ten

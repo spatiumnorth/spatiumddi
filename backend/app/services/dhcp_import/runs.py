@@ -23,11 +23,12 @@ import asyncio
 import hashlib
 import uuid
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.engine import Engine
 
 from app.db import AsyncSessionLocal
 from app.services.dns import sync_job as sj
@@ -41,10 +42,13 @@ INDEX_KEY = "spatium:dhcp-import:runs"
 KEPT_RUNS = 20
 
 INTERRUPTED = (
-    "the api stopped before this import finished. Scopes it had already written "
-    "are kept and the one it was writing was not; run the preview again to see "
-    "what is left."
+    "the api stopped before this import finished, or could not record how it "
+    "ended. Scopes it had already written are kept and one it had not finished "
+    "was not; run the preview again to see what is left."
 )
+# How long, and how often, the end of a run is written again while Redis is away.
+END_RETRY_S = 5
+END_RETRIES = 720
 
 # Seam for the tests, which have their own engine.
 session_factory: Any = AsyncSessionLocal
@@ -59,6 +63,12 @@ class ImportRunStore(sj.SyncJobStore):
 
     def stale_error(self, status: str) -> str:
         return INTERRUPTED
+
+    async def save(self, job: dict[str, Any]) -> None:
+        await super().save(job)
+        # Listed again on every write: a Redis that restarted without its data
+        # gets the record back from the next write, and must list it too.
+        await self.index(job["job_id"], datetime.fromisoformat(job["created_at"]).timestamp())
 
     async def index(self, job_id: str, score: float) -> None:
         try:
@@ -92,6 +102,10 @@ class ImportRunBusy(Exception):
     def __init__(self, run: dict[str, Any] | None) -> None:
         super().__init__("the same import is already running")
         self.run = run
+
+
+# Ended runs whose record Redis has not taken yet.
+_unwritten: set[asyncio.Task[None]] = set()
 
 
 class ImportRun:
@@ -150,7 +164,6 @@ class ImportRun:
             if holder is not None:
                 raise ImportRunBusy(await store.load(sj.claim_job_id(holder)))
             await store.save(job)
-            await store.index(job_id, datetime.now(UTC).timestamp())
         except BaseException:
             await store.release(key, owner)
             await store.aclose()
@@ -164,12 +177,14 @@ class ImportRun:
             await asyncio.sleep(sj.HEARTBEAT_S)
             await self.store.extend(self.job["claim_key"], self.owner)
 
-    async def update(self, **fields: Any) -> None:
+    async def update(self, **fields: Any) -> bool:
         self.job.update(fields)
         try:
             await self.store.save(self.job)
         except sj.SyncJobStoreUnavailable as exc:
             logger.warning("dhcp_import_run_save_failed", error=str(exc))
+            return False
+        return True
 
     # ── ImportProgress (``services.dhcp_import.commit``) ──
 
@@ -196,13 +211,29 @@ class ImportRun:
 
     async def _end(self, **fields: Any) -> None:
         # The record first: a claim released before it would read as a dead run.
-        await self.update(
+        if await self.update(
             finished_at=sj.now_iso(),
             current_scope=None,
             held_subnets=[],
             held_zones=[],
             **fields,
-        )
+        ):
+            await self._close()
+            return
+        # Redis is away. Without this a finished import would read, for good,
+        # as one the api stopped under. The claim keeps its heartbeat meanwhile.
+        task = asyncio.create_task(self._end_later())
+        _unwritten.add(task)
+        task.add_done_callback(_unwritten.discard)
+
+    async def _end_later(self) -> None:
+        for _ in range(END_RETRIES):
+            await asyncio.sleep(END_RETRY_S)
+            if await self.update():
+                break
+        await self._close()
+
+    async def _close(self) -> None:
         if self._beat is not None:
             self._beat.cancel()
             await asyncio.gather(self._beat, return_exceptions=True)
@@ -227,7 +258,15 @@ async def _any_locked(db: Any, model: Any, ids: list[str]) -> bool:
     return len(free) < len(present)
 
 
-async def _held_detail() -> str | None:
+@event.listens_for(Engine, "handle_error")
+def _note_timed_out_statement(context: Any) -> None:
+    """Keep what a timed-out statement was about, so that a change which waited
+    on some other row is not told it waited on an import. Runs on errors only."""
+    if isinstance(context.original_exception, TimeoutError):
+        context.original_exception.statement_values = repr(context.parameters)
+
+
+async def _held_detail(values: str) -> str | None:
     from app.models.dns import DNSZone  # noqa: PLC0415
     from app.models.ipam import Subnet  # noqa: PLC0415
 
@@ -236,8 +275,9 @@ async def _held_detail() -> str | None:
         running = [r for r in await store.recent() if r["status"] == sj.RUNNING]
     finally:
         await store.aclose()
-    subnets = [i for r in running for i in r.get("held_subnets", [])]
-    zones = [i for r in running for i in r.get("held_zones", [])]
+    # Only the rows the timed-out statement named.
+    subnets = [i for r in running for i in r.get("held_subnets", []) if i in values]
+    zones = [i for r in running for i in r.get("held_zones", []) if i in values]
     if not subnets and not zones:
         return None
     async with session_factory() as db:
@@ -250,13 +290,17 @@ async def _held_detail() -> str | None:
             await db.rollback()
 
 
-async def import_hold_detail() -> str | None:
-    """The text for a change that timed out while a running import holds rows,
-    or None. Asked only after a timeout: it reads the running imports and
-    checks, without waiting, that their rows really are locked, so a database
-    that is away keeps its own answer."""
+async def import_hold_detail(exc: BaseException) -> str | None:
+    """The text for a change that timed out on a row a running import holds, or
+    None. Asked only after a timeout: the statement that timed out must name a
+    subnet or zone an import reports, and that row is checked, without waiting,
+    to really be locked, so another lock or a database that is away keeps its
+    own answer."""
+    values = getattr(exc, "statement_values", "")
+    if not values:
+        return None
     try:
-        return await asyncio.wait_for(_held_detail(), timeout=5)
-    except Exception as exc:  # noqa: BLE001 — the generic answer stands
-        logger.info("dhcp_import_hold_check_failed", error_class=type(exc).__name__)
+        return await asyncio.wait_for(_held_detail(values), timeout=5)
+    except Exception as err:  # noqa: BLE001 — the generic answer stands
+        logger.info("dhcp_import_hold_check_failed", error_class=type(err).__name__)
         return None

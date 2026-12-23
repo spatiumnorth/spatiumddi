@@ -344,6 +344,12 @@ function extractError(err: unknown): string {
 
 const RUN_POLL_MS = 2000;
 
+/** Still running, or reported failed only because its claim is gone: that one
+ *  has no end time, and a later read can bring the real end (Redis back). */
+function runIsOpen(run: DHCPImportRun): boolean {
+  return run.status === "running" || !run.finished_at;
+}
+
 /** Follows one commit to its end. The import runs in the api, so leaving the
  *  page does not stop it. */
 export function RunPanel({
@@ -363,7 +369,7 @@ export function RunPanel({
       return run;
     },
     refetchInterval: (q) =>
-      q.state.data && q.state.data.status !== "running" ? false : RUN_POLL_MS,
+      q.state.data && !runIsOpen(q.state.data) ? false : RUN_POLL_MS,
   });
   const run = runQ.data;
 
@@ -456,10 +462,12 @@ export function RecentImports() {
     queryFn: () => dhcpImportApi.runs(),
     enabled: isSuperadmin,
     refetchInterval: (q) =>
-      q.state.data?.some((r) => r.status === "running") ? RUN_POLL_MS : false,
+      q.state.data?.some(runIsOpen) ? RUN_POLL_MS : false,
   });
   const runs = (runsQ.data ?? []).slice(0, 5);
-  if (runsQ.isError)
+  // Only with nothing to show: a poll that fails later must not take away the
+  // list and the run being followed (an api restart).
+  if (runsQ.isError && !runsQ.data)
     return (
       <p className="mb-4 text-xs">
         <ListReadError error={runsQ.error} what="the recent imports" />

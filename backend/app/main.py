@@ -1465,12 +1465,11 @@ def create_app() -> FastAPI:
         response: Response = dependency_down_response(request.method, request.url.path, exc, logger)
         # #6152 — a change that timed out on a row a running DHCP import holds
         # is not a database fault, and is told so.
-        if request.method not in ("GET", "HEAD", "OPTIONS") and isinstance(
-            first_leaf(exc), TimeoutError
-        ):
+        leaf = first_leaf(exc)
+        if request.method not in ("GET", "HEAD", "OPTIONS") and isinstance(leaf, TimeoutError):
             from app.services.dhcp_import.runs import import_hold_detail  # noqa: PLC0415
 
-            if detail := await import_hold_detail():
+            if detail := await import_hold_detail(leaf):
                 from fastapi.responses import JSONResponse  # noqa: PLC0415
 
                 return JSONResponse(
