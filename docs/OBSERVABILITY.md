@@ -530,7 +530,31 @@ events have no source address.
 - **SMTP email** — stdlib `smtplib` driven through
   `asyncio.to_thread` (no extra dep). Supports `starttls` / `ssl` /
   plaintext, optional auth (Fernet-encrypted password at rest).
-  Subject + body rendered from the audit row.
+  Subject + body rendered from the audit row. Alerts, forwarded audit
+  rows, the daily digest and **Test** all send through this one path.
+- **Mail server certificate** — with `starttls` or `ssl`, the server's
+  certificate is checked every time: it must chain to a trusted CA, be
+  in date, and name the **SMTP Host** (Subject Alternative Name; an IP
+  address as host needs that IP in the certificate). TLS 1.2 is the
+  minimum. For a private CA or a self-signed certificate, paste the CA
+  (or the certificate itself) in the target's **CA Certificate** field
+  (`ca_cert_pem`). The field replaces the system CA store for that
+  target, as it does for TLS syslog. There is no option to skip the
+  check. Changing or clearing the field on a target with a stored
+  password needs the password in the same save. `none` sends
+  unencrypted, with no certificate to check.
+- **When the check fails**, the mail is not sent. **Test** says that the
+  certificate could not be verified, why (unknown CA, name mismatch,
+  expired) and what to do, and the API and worker logs carry the same
+  sentence in `audit_forward_target_failed`. Nothing else reports it:
+  a target has no stored delivery status, and an alert event only
+  records `delivered_smtp: false`. Run **Test** on every email target
+  after an upgrade or a certificate change.
+- **Upgrade note:** earlier releases did not check the certificate.
+  A relay with a self-signed or private-CA certificate, or one reached
+  by a name or IP address its certificate does not list, stops
+  receiving mail after the upgrade until the target has the CA, or the
+  matching host name.
 
 **Syslog output formats** (per-target). Webhook targets always
 deliver JSON and ignore this setting.

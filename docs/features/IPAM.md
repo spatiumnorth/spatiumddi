@@ -1005,7 +1005,17 @@ Methods (run together per pass):
   worker's uid is outside `net.ipv4.ping_group_range`), it falls back
   to a TCP-connect probe across a small set of common ports — a
   connect success **or** a connection-refused (RST) both prove the host
-  is up. No raw sockets / CAP_NET_RAW required.
+  is up. No raw sockets / CAP_NET_RAW required. When the worker sits on the
+  swept network, a ping to an address nobody holds waits for ARP and keeps its
+  share of the socket's send buffer. The sweep waits for room and sends to the
+  same host again, so a mostly empty subnet takes longer: about 3 s per few
+  hundred empty addresses. The waiting is bounded (30 s plus 50 ms per host).
+  A host that could not be pinged, for that or for any other send error, is
+  logged (`ipam.discovery.hosts_not_pinged`), listed on the sweep's audit row
+  as `not_probed`, and not reported as `in_ipam_not_seen` while that sweep is
+  the latest one. The report gives their number as `not_probed`, and the
+  Reconciliation panel says it. The TCP fallback does the same for a connect
+  that never left the host (no route, for example).
 - **ARP scan** — reads the worker's own ARP cache (`/proc/net/arp`).
   Only useful for subnets the worker is L2-adjacent to, but it catches
   hosts that drop ICMP and enriches `mac_address`.
@@ -1053,7 +1063,7 @@ classification layer:
 | Column | Meaning |
 |---|---|
 | `classification` | `new` (never seen — raises the alert) · `acknowledged` (operator dismissed this `(ip, mac)`) · `known` (allowlisted, or on an allocated/reserved/static IP) |
-| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting |
+| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting, nor moves its `last_seen`, and a typed write (`ipam`, `dhcp_static`) never replaces `unifi` or `proxmox` either. A MAC only typed (`ipam`, `dhcp_static`) is not in the `new` queue, its counts or the alert; when it is first seen its `first_seen` restarts |
 | `is_randomized` | the MAC's locally-administered (privacy-randomised) bit is set — flagged, and skipped by the default alert so reconnecting phones don't storm |
 
 **Detection sources** (all route through
@@ -1383,6 +1393,10 @@ signals:
   MAC differs from the recorded one. Operator-set `mac_address` is never
   overwritten by discovery, so a differing recent observation is a genuine
   "someone else is answering on this IP".
+  Only MACs seen on the network count (`sweep`, `snmp`, `dhcp_lease`,
+  `l2_sniff`): correcting a mistyped MAC on a reservation does not report the
+  old one. History rows written before the source was recorded all say `sweep`,
+  so an old correction can still show until it falls out of the rule's window.
 
 These have existed as **alert rules** since #369, which answers "tell me when
 this becomes true". The report answers "is it true right now", without
@@ -2181,7 +2195,7 @@ Three IP enrichment columns landed in `2026.04.26-1` via migration
   2 days") on the row + a datetime picker in the edit modal.
 
 - **`ip_mac_history`** table — append-only record of every distinct
-  MAC ever observed against an IP, keyed
+  MAC seen on or written to an IP (`source` says which), keyed
   `(ip_address_id, mac_address)` with `first_seen` + `last_seen`
   timestamps. Written on every IP create/update where a MAC is
   present; surfaced via `GET /ipam/addresses/{id}/mac-history`

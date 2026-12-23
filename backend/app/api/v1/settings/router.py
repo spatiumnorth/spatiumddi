@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import re
+import ssl
 import uuid
 from datetime import UTC, datetime
 from ipaddress import ip_network
@@ -3677,6 +3678,7 @@ class AuditTargetBody(BaseModel):
     port: int = 514
     protocol: str = "udp"
     facility: int = 16
+    # syslog over TLS, and smtp with starttls / ssl. Blank = system CA store.
     ca_cert_pem: str | None = None
     # webhook. Both are write-only and Fernet-encrypted at rest (#1502):
     # for a Slack / Discord / Teams target the URL IS the credential. Same
@@ -3706,6 +3708,11 @@ class AuditTargetBody(BaseModel):
     stream_dhcp_activity_log: bool = False
     log_stream_filters: dict[str, list[str]] | None = None
     dns_query_sample_percent: int = Field(default=100, ge=1, le=100)
+
+    @field_validator("ca_cert_pem")
+    @classmethod
+    def _blank_ca_is_none(cls, v: str | None) -> str | None:
+        return v if v and v.strip() else None
 
     @field_validator("log_stream_filters")
     @classmethod
@@ -3776,6 +3783,8 @@ class AuditTargetBody(BaseModel):
             smtp_port=self.smtp_port,
             smtp_from_address=self.smtp_from_address,
             smtp_to_addresses=self.smtp_to_addresses,
+            smtp_security=self.smtp_security,
+            ca_cert_pem=self.ca_cert_pem,
         )
         _check_log_streams(
             self.kind,
@@ -3816,6 +3825,8 @@ def _check_kind_config(
     smtp_port: int,
     smtp_from_address: str,
     smtp_to_addresses: list[str] | None,
+    smtp_security: str,
+    ca_cert_pem: str | None,
 ) -> None:
     """Per-kind completeness of a target's final field values (#1581).
 
@@ -3840,6 +3851,11 @@ def _check_kind_config(
         recipients = [a for a in (smtp_to_addresses or []) if a and a.strip()]
         if not recipients:
             raise ValueError("smtp_to_addresses must contain at least one recipient")
+        if smtp_security != "none" and ca_cert_pem:
+            try:
+                audit_forward_svc.mail_tls_context(ca_cert_pem)
+            except (ssl.SSLError, ValueError) as exc:
+                raise ValueError("ca_cert_pem must be a PEM-encoded CA certificate") from exc
 
 
 class AuditTargetUpdate(AuditTargetBody):
@@ -4070,6 +4086,8 @@ def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None
             smtp_port=int(merged("smtp_port") or 0),
             smtp_from_address=merged("smtp_from_address") or "",
             smtp_to_addresses=list(to_addrs) if to_addrs else None,
+            smtp_security=merged("smtp_security"),
+            ca_cert_pem=merged("ca_cert_pem"),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -4114,7 +4132,9 @@ def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None
         require_secret_with_destination_change(
             t,
             carried,
-            destination=("smtp_host", "smtp_port", *weakened),
+            # The CA decides which server is accepted, so changing or
+            # clearing it asks for the password too.
+            destination=("smtp_host", "smtp_port", "ca_cert_pem", *weakened),
             secrets={"smtp_password": t.smtp_password_encrypted},
             transport=weakened,
         )

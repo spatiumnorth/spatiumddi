@@ -5070,6 +5070,14 @@ function ReconciliationModal({
         {isLoading && (
           <p className="text-sm text-muted-foreground">Loading report…</p>
         )}
+        {!!report?.not_probed && (
+          <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            {countNoun(report.not_probed, "address", "addresses")} could not be
+            pinged in the last sweep, so{" "}
+            {report.not_probed === 1 ? "it is" : "they are"} not listed under
+            Allocated but not seen.
+          </p>
+        )}
         {report && (
           <div className="space-y-4">
             {buckets.map((b) => (
@@ -11413,10 +11421,10 @@ export function MacHistoryModal({
     <Modal title={`MAC history — ${address.address}`} onClose={onClose} wide>
       <div className="space-y-3">
         <p className="text-xs text-muted-foreground">
-          Every distinct MAC ever assigned to this IP, newest activity first.
-          <code className="font-mono">last_seen</code> bumps on every IP write
-          that carries the same MAC; a MAC change appends a new row instead of
-          overwriting the previous one.
+          Every distinct MAC seen on or written to this IP, newest activity
+          first. <code className="font-mono">Last seen</code> is the latest
+          sighting on the network, or the latest write for a MAC never seen
+          there. A MAC change adds a row and keeps the previous one.
         </p>
         {isLoading ? (
           <p className="text-sm text-muted-foreground">Loading…</p>
