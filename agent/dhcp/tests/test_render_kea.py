@@ -601,6 +601,32 @@ def test_v6_separate_socket_and_lease_paths(wire_bundle_v6: dict) -> None:
     assert out["Dhcp6"]["lease-database"]["name"] == "/var/lib/kea/kea-leases6.csv"
 
 
+@pytest.mark.parametrize("interfaces", [["*"], ["eth0"]])
+def test_dhcp6_retries_a_socket_that_did_not_open(
+    wire_bundle_v6: dict, interfaces: list[str]
+) -> None:
+    """#6330 — kea-dhcp6 binds the link-local address, which the kernel refuses
+    while duplicate address detection runs. Kea tries once unless told to
+    retry, so a fresh container answered no directly attached client."""
+    wire_bundle_v6["server"] = {"interfaces": interfaces}
+    ic = render(wire_bundle_v6, v6_unicast=[("eth0", "fd00::2")])["Dhcp6"][
+        "interfaces-config"
+    ]
+    assert ic["service-sockets-max-retries"] == 5
+    assert ic["service-sockets-retry-wait-time"] == 2000
+    # Exhausted retries must leave the daemon serving what did open.
+    assert "service-sockets-require-all" not in ic
+
+
+def test_dhcp6_socket_retry_leaves_dhcp4_and_the_idle_skeleton_alone(
+    wire_bundle: dict, wire_bundle_v6: dict
+) -> None:
+    for out in (render(wire_bundle), render(wire_bundle_v6)):
+        assert "service-sockets-max-retries" not in out["Dhcp4"]["interfaces-config"]
+    idle = render(wire_bundle)["Dhcp6"]["interfaces-config"]
+    assert idle == {"interfaces": []}
+
+
 def test_dhcp6_idle_skeleton_always_emitted(wire_bundle: dict) -> None:
     """The agent runs kea-dhcp6 always-on (dual-stack), so a pure-v4
     bundle must still render a VALID idle Dhcp6 skeleton — binds nothing

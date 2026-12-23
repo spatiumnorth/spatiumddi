@@ -1366,6 +1366,19 @@ def _multi_threading(server: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+#: #6330 — have kea-dhcp6 try again for a socket that did not open. It binds an
+#: interface's link-local address, which the kernel refuses while duplicate
+#: address detection runs (1-2 s after the link comes up, measured), and Kea
+#: by default tries once: a fresh container then answered no directly attached
+#: client until its next reload. Five tries 2 s apart. Kea retries on a timer,
+#: only for what is not open yet, and serves meanwhile; after the last try it
+#: logs DHCP6_OPEN_SOCKETS_FAILED and keeps running (``require-all`` stays off).
+_V6_SOCKET_RETRY = {
+    "service-sockets-max-retries": 5,
+    "service-sockets-retry-wait-time": 2000,
+}
+
+
 def _v6_interfaces(
     interfaces: list[str] | tuple[str, ...], unicast: list[tuple[str, str]] | None
 ) -> list[str]:
@@ -1663,7 +1676,11 @@ def render(
     # addresses are detected live rather than configured.
     v6_interfaces = _v6_interfaces(interfaces, v6_unicast) if v6_scopes else []
     dhcp6: dict[str, Any] = {
-        "interfaces-config": {"interfaces": v6_interfaces},
+        "interfaces-config": {
+            "interfaces": v6_interfaces,
+            # #6330 — the idle skeleton opens nothing, so has nothing to retry.
+            **(_V6_SOCKET_RETRY if v6_scopes else {}),
+        },
         # Match host reservations on DUID (v6-native, issue #368) then
         # hw-address. Mirrors the backend Dhcp6 block.
         "host-reservation-identifiers": ["duid", "hw-address"],
