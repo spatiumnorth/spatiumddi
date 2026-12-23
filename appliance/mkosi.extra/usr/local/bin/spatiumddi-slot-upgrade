@@ -195,6 +195,9 @@ stop_inflight_ticker() {
 }
 
 fail() {  # $1 = human reason
+    # systemd goes on signalling processes a stopping unit starts, and the
+    # helpers below write the result; they inherit the ignore.
+    trap '' TERM INT HUP
     stop_inflight_ticker  # before the terminal write so it can't be reverted
     echo
     echo "  ✗ $1"
@@ -214,6 +217,7 @@ fail() {  # $1 = human reason
 # a no-op then.
 on_exit() {
     local rc=$?
+    trap '' TERM INT HUP
     stop_inflight_ticker
     if [ -f "${TRIGGER}.state" ]; then
         local st
@@ -353,6 +357,9 @@ apply_rc=0
 apply_from=$(uptime_secs)
 timeout --kill-after=30 "$APPLY_TIMEOUT_SECONDS" \
     "$UPGRADE_SLOT_BIN" "${APPLY_ARGS[@]}" || apply_rc=$?
+# Before anything below forks: the signal that ended the apply may still be
+# going round the cgroup.
+[ "$apply_rc" -eq 0 ] || trap '' TERM INT HUP
 if [ "$apply_rc" -eq 0 ]; then
     echo
     echo "  apply succeeded — calling set-next-boot"

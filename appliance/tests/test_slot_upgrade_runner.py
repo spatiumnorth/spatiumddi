@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -191,6 +192,30 @@ def test_sigterm_mid_apply_trap_writes_failed(tmp_path: Path) -> None:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGTERM)
     proc.wait(timeout=15)
+    assert _state(tmp_path).startswith("failed ")
+    prog = (tmp_path / "slot-upgrade.progress").read_text(encoding="utf-8")
+    assert "was killed" in prog and "signal 15" in prog
+
+
+def test_a_stop_still_signalling_does_not_lose_the_reason(tmp_path: Path) -> None:
+    """systemd also signals what a stopping unit starts afterwards, such as the
+    ``mktemp`` that writes the result."""
+    signalled = tmp_path / "stopping"
+    stub = _write_stub(tmp_path, f"touch {signalled}\nkill -TERM $$")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "mktemp").write_text(
+        f'#!/bin/bash\n[ -e {signalled} ] && kill -TERM $$\nexec {shutil.which("mktemp")} "$@"\n',
+        encoding="utf-8",
+    )
+    (tools / "mktemp").chmod(0o755)
+    _seed_trigger(tmp_path)
+    subprocess.run(
+        ["bash", str(RUNNER)],
+        env=_env(tmp_path, stub, PATH=f"{tools}:{os.environ['PATH']}"),
+        capture_output=True,
+        timeout=30,
+    )
     assert _state(tmp_path).startswith("failed ")
     prog = (tmp_path / "slot-upgrade.progress").read_text(encoding="utf-8")
     assert "was killed" in prog and "signal 15" in prog
