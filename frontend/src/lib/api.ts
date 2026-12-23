@@ -6254,6 +6254,8 @@ export interface DNSServer {
   has_credentials: boolean;
   /** Stored WinRM settings (windows_dns with credentials), else null. */
   winrm_settings?: WinRMSettings | null;
+  /** Stored certificate check (technitium_api with credentials), else null. */
+  verify_tls?: boolean | null;
   /** True when the driver runs from the control plane (no agent). Used
    * by the UI to hide approval / agent-registration affordances. */
   is_agentless: boolean;

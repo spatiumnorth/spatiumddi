@@ -24,7 +24,11 @@ from .commit import (
     CommitResult,
     CommitScopeResult,
     commit_import,
+<<<<<<< HEAD
     describe_overwrites,
+=======
+    describe_mirrors,
+>>>>>>> origin/release/1.1.1
     detect_conflicts,
     drop_invalid_options,
     drop_invalid_pools,
@@ -50,7 +54,11 @@ __all__ = [
     "ScopeConflict",
     "WindowsDHCPImportError",
     "commit_import",
+<<<<<<< HEAD
     "describe_overwrites",
+=======
+    "describe_mirrors",
+>>>>>>> origin/release/1.1.1
     "detect_conflicts",
     "drop_invalid_options",
     "drop_invalid_pools",

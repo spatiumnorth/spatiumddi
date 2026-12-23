@@ -549,7 +549,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="OPNsense firewall not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "api_secret": body.api_secret},
+            {
+                "host": body.host,
+                "port": body.port,
+                "api_secret": body.api_secret,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"api_secret": stored.api_secret_encrypted},
         )

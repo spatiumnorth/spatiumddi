@@ -257,6 +257,7 @@ scope on the matched subnet**: **skip** (default) or **overwrite**
 recreate). Client classes are group-scoped and created once, skipping
 any that already exist by name.
 
+<<<<<<< HEAD
 **Overwrite** of a live scope treats the IPAM addresses of the old
 scope's reservations the way Delete Scope does (#6000). The preview
 lists, per scope, what will happen to each, and the commit decides again
@@ -278,6 +279,49 @@ on the state it finds:
   reserves any more, is **freed** and the binding deactivated (#3964).
 
 A scope in the Trash cannot be overwritten (#5815).
+=======
+### Reservations and IPAM addresses
+
+Each imported reservation gets the IPAM address the static reservation form
+would give it: status `static_dhcp`, the reservation's host name and MAC, a
+link to the reservation, an audit entry, and, for a named reservation in a
+subnet with a DNS zone, its A (or AAAA) and PTR records. These records are in
+SpatiumDDI's zones; a server you are migrating from is not touched. The
+preview says per scope how many addresses will be recorded and how many get
+DNS records, and the result says how many were.
+
+The import does not take over an address IPAM already records as something
+else: another host name or MAC, status `reserved` / `deprecated` / `orphan`,
+an address an integration manages, or the subnet's network or broadcast
+address. That address is left exactly as it is and named in the warnings. The
+reservation is still imported, and editing it later makes IPAM follow it. An
+address that agrees (same MAC or none, same host name or none) is marked as
+the reservation's and keeps its description, tags and custom fields.
+
+A live reservation holds its address with or without an IPAM row: Allocate IP,
+next-available, bulk allocate and the request portal will not give it out. A
+row for it can still be made by hand with the reservation's MAC. The subnet
+page may still draw such an address as free, and the utilisation count does
+not include it.
+
+**Overwrite** keeps the IPAM address of a reservation the file makes again
+(same address and MAC): the row itself stays, with its aliases, custom fields
+and links, and takes the file's host name. The address of a reservation the
+file no longer has is deleted with its records and whatever hangs off it, as
+when a reservation made by hand goes with its scope. That includes an address
+you recorded by hand that an earlier import took over, so check those before
+overwriting with a trimmed file.
+
+**Imports made before this** stored the reservations without IPAM rows. No
+migration adds them. Editing a reservation and saving a change (its
+description is enough) creates its row and DNS records.
+
+**Large files** take time: each reservation costs some tens of queries, so
+thousands of them run for minutes (5,000 took about six on a busy
+development box). The bundled web server waits ten minutes for the commit; a
+proxy of your own in front of it may give up sooner, but the commit still
+runs to its end.
+>>>>>>> origin/release/1.1.1
 
 ### Not imported
 
@@ -509,7 +553,8 @@ live IPAM, DNS or DHCP, and never writes to the source (only `GET` is sent).
 Deleting a target deletes its mirror and nothing else.
 
 **Safe by default.** The password is Fernet-encrypted at rest and never
-returned; changing the URL or username requires re-entering it. TLS is verified
+returned; changing the URL or username, turning TLS verification off, or
+changing the CA bundle requires re-entering it. TLS is verified
 (optionally against a pasted CA bundle); turning verification off is an explicit
 per-source setting. Pulls are paged (`page_size` 50–1000), one request at a
 time with a short pause between pages, a 30 s request timeout, a per-kind object
