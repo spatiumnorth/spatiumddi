@@ -55,9 +55,7 @@ def test_the_first_real_config_does_not_reload_kea_again(
         reloads.append(reason)
         return True
 
-    watcher = InterfaceAddressWatcher(
-        conf, reopen, debounce=10.0, clock=lambda: now[0]
-    )
+    watcher = InterfaceAddressWatcher(conf, reopen, debounce=10.0, clock=lambda: now[0])
     assert interface_snapshot(conf) is None
     watcher.check()
     conf.write_text(json.dumps({"Dhcp4": {"interfaces-config": {"interfaces": ["*"]}}}))
