@@ -45,6 +45,8 @@ logger = structlog.get_logger(__name__)
 BATCH_SIZE = 5000
 
 # Tables whose rows are detached from the server and kept.
+# ``dns_query_log_counter`` is kept too and needs nothing here: it has no
+# foreign key, so it keeps the removed server's id (#6065).
 HISTORY_TABLES = ("dns_query_log_entry", "dns_rpz_hit", "dns_zone_transfer_event")
 
 # Tables whose rows go with the server. Fixed names, never user input.

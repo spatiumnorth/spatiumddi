@@ -120,7 +120,7 @@ from app.models.ipam import (
     VLANMapping,
 )
 from app.models.kubernetes import KubernetesCluster
-from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
+from app.models.logs import DHCPLogEntry, DNSQueryLogCounter, DNSQueryLogEntry
 from app.models.lorawan import LoRaWANDevAddrBlock, LoRaWANGateway, LoRaWANNetID
 from app.models.meraki import MerakiOrg
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
@@ -293,6 +293,7 @@ __all__ = [
     "DNSClientWindow",
     "DNSThreatMute",
     "DNSQueryLogEntry",
+    "DNSQueryLogCounter",
     "DHCPLogEntry",
     "CloudEndpoint",
     "DockerHost",

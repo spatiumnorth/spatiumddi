@@ -6401,6 +6401,8 @@ export interface DNSServerOptions {
   query_log_enabled: boolean;
   /** Per-query RCODE logging (#914). BIND9 only; requires query_log_enabled. */
   response_log_enabled: boolean;
+  /** Keep one query in N at the agent (#4730); 1 keeps every query. */
+  query_log_sample_rate?: number;
   query_log_channel: string;
   query_log_file: string;
   query_log_severity: string;
@@ -12010,6 +12012,10 @@ export interface DNSQueryLogRow {
   rcode?: string | null;
   /** RRs in the answer section. NOERROR with 0 is a NODATA response. */
   answer_count?: number | null;
+  /** Sampling (#4730): the agent logs one query in `sample_rate`, and this
+   * row stands for `sample_weight` of them (1 for an always-kept error row). */
+  sample_rate?: number;
+  sample_weight?: number;
   /**
    * How the server produced the answer (#4251): authoritative / cache /
    * forwarded / recursion. `null` means the server's log does not say
@@ -12121,6 +12127,10 @@ export interface DNSQueryAnalyticsResponse extends AgentLogScopeEcho {
    * as "no failures".
    */
   rcode_distribution?: DNSQueryAnalyticsRow[];
+  /** The log is a 1-in-`sample_rate` sample (#4730); totals and the qtype /
+   * rcode / names / clients panels are the agent's exact counters. */
+  sampled?: boolean;
+  sample_rate?: number;
 }
 
 /** One scored per-client DNS behaviour window (issue #699). */
@@ -23408,6 +23418,10 @@ export type LoRaWANChannelPlan =
   | "CN470"
   | "AU915"
   | "AS923"
+  | "AS923-1"
+  | "AS923-2"
+  | "AS923-3"
+  | "AS923-4"
   | "KR920"
   | "IN865"
   | "RU864"
@@ -23558,6 +23572,54 @@ export interface LoRaWANNetIDListResponse {
   offset: number;
 }
 
+export interface LoRaWANImportColumnMap {
+  gateway_eui: string;
+  address?: string;
+  name?: string;
+  vendor?: string;
+  model_name?: string;
+  location?: string;
+  channel_plan?: string;
+  port?: string;
+  notes?: string;
+}
+
+export interface LoRaWANImportRequest {
+  csv_text: string;
+  column_map: LoRaWANImportColumnMap;
+  delimiter?: "," | ";" | "\t" | "|";
+  overwrite_existing?: boolean;
+  space_id?: string;
+}
+
+export interface LoRaWANImportRow {
+  line: number;
+  gateway_eui: string;
+  action: "create" | "update" | "skip" | "error";
+  reason: string;
+  address: string;
+  ip_address_id: string | null;
+  fields: Record<string, unknown>;
+}
+
+export interface LoRaWANImportPreview {
+  rows: LoRaWANImportRow[];
+  create_count: number;
+  update_count: number;
+  skip_count: number;
+  error_count: number;
+  max_rows: number;
+}
+
+export interface LoRaWANImportCommit {
+  rows: LoRaWANImportRow[];
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: number;
+  gateway_ids: string[];
+}
+
 export const lorawanApi = {
   listNetIDs: (params?: { limit?: number; offset?: number; tag?: string[] }) =>
     api
@@ -23598,6 +23660,14 @@ export const lorawanApi = {
       .patch<LoRaWANGateway>(`/lorawan/gateways/${id}`, data)
       .then((r) => r.data),
   removeGateway: (id: string) => api.delete(`/lorawan/gateways/${id}`),
+  importPreview: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportPreview>("/lorawan/gateways/import/preview", data)
+      .then((r) => r.data),
+  importCommit: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportCommit>("/lorawan/gateways/import/commit", data)
+      .then((r) => r.data),
   // 404 = "no LoRaWAN gateway recorded for this IP" — a normal answer.
   byAddress: (ipAddressId: string) =>
     api
