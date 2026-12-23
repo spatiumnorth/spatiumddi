@@ -816,6 +816,19 @@ so there is no private-key custody.
   serial may be lower than a secondary's until the primary's passes it; the log
   says so. A secondary in that state can be brought up to date with
   `rndc retransfer <zone>` on it.
+- **Views and unsigning do not take the serial back (#6215).** A signed zone
+  is served ahead of the serial SpatiumDDI holds, by each re-signing. When a
+  zone moves to other views (its first view, its last, a view added, removed or
+  renamed) BIND loads it from another file (or a view that shares a copy
+  through `in-view` takes up another), and when it is unsigned or signed
+  again BIND loads it anew. Before the swap the agent asks BIND what it serves
+  (or reads the zone's files where BIND does not answer, and at a start), and
+  renders the zone one past it unless the render's serial is already later. A
+  zone in several views goes past the latest of them. While the zone is still
+  signed, or in a group with views, SpatiumDDI's own serial can stay behind the
+  served one: each later change is served past what BIND held, and the drift
+  report does not count a server ahead of SpatiumDDI's serial as behind. After unsigning in a group
+  without views, SpatiumDDI takes the served serial as its own (#5297).
 - **Key cleanup (#2309).** When a zone stops being signed on a BIND9
   server — unsigned, deleted, or moved to another group — the agent removes
   its `K<zone>.+…` files from the key directory once the zone has stayed
@@ -3228,6 +3241,17 @@ named cannot load it either, so the render replaces it, as it did before
 #2850, and `bind9_dynamic_records_lost` names the zone whose RFC 2136 records
 went with it. A zone whose live file is still exactly a render, with no
 journal, is not read back.
+
+**A refused zone keeps its journal too (#6147).** A zone whose new file
+`named-checkzone` refuses stays on its last good copy (#1403), and that copy is
+the zone file together with the journal beside it, where the newest records
+wait until named writes the file. On a running named the journal is linked
+next to the kept file. At a start the agent writes out the file with the
+journal applied, which is what named would have loaded. A journal that does not
+fit its file is left out, because named does not load a zone over one. With no
+room to stage the kept copy it goes in by hard link, and where that fails too
+the apply fails with nothing changed. This holds for every primary zone, dynamic
+or not.
 
 **A mirror the third party deleted stays deleted.** The reverse also happens
 inside that window: a third party deletes a record the ingest has already
