@@ -1338,6 +1338,8 @@ def _maybe_apply_firewall(
                 profile=profile.name,
                 body_hash=body_hash[:12],
             )
+        # #6298 — nothing to write over one an earlier boot left.
+        appliance_state.drop_leftover_trigger(_NFT_TRIGGER_PATH)
         return body_hash
 
     try:
@@ -1349,6 +1351,7 @@ def _maybe_apply_firewall(
         # rename ensures the runner sees a complete trigger file
         # rather than a half-written one.
         tmp.replace(_NFT_TRIGGER_PATH)
+        appliance_state.record_trigger_boot(_NFT_TRIGGER_PATH)
         # #593 — a body we were willing to write is, by construction, one that
         # doesn't partition us. Drop any refusal marker so a healed node stops
         # reporting a divergence it no longer has.
@@ -2406,6 +2409,8 @@ def heartbeat_once(
     # .state sidecar that collect() ships on the next heartbeat; the
     # backend then settles cluster_role + clears the desired-state.
     desired_cluster_role = body_out.get("desired_cluster_role")
+    # #6298 — first, so what follows sees only a join or leave of this boot.
+    appliance_state.drop_leftover_cluster_triggers()
     if desired_cluster_role != "member":
         _join_firewall_gate.clear()
     if desired_cluster_role == "member":
