@@ -1383,7 +1383,8 @@ class SyncLoop:
         so every poll is a 304. A daemon that did take the bundle is skipped
         as unchanged by the re-apply.
         """
-        if RELOAD_UNREACHABLE not in self._last_reload_results.values():
+        unreached = RELOAD_UNREACHABLE in self._last_reload_results.values()
+        if not unreached or self._live is None:
             return
         before = self.apply_status
         if not self.reapply_current_bundle("kea_unreachable"):
@@ -1391,7 +1392,7 @@ class SyncLoop:
         if before.status == STATUS_REVERTED:
             # Still not what the control plane saved.
             self._set_status(before)
-        if self._reload_confirmed and self._live is not None:
+        if self._reload_confirmed:
             # Accepted now, so it is what a later bad bundle falls back to.
             # ``commit_config`` skips a live bundle that is not ``current``.
             commit_config(self.cfg.state_dir, self._live[1])
