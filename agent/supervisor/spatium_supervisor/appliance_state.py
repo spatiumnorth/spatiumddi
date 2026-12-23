@@ -2816,6 +2816,8 @@ def maybe_fire_cluster_join(
     join_token: str | None,
     transition_id: str | None = None,
     transition_age_s: float | None = None,
+    *,
+    hold: Callable[[], bool] | None = None,
 ) -> bool:
     """Write the cluster-join trigger when the control plane asks this
     node to join the k3s control-plane cluster as a server.
@@ -2849,6 +2851,10 @@ def maybe_fire_cluster_join(
     target it acted on in its reason field (``ready\\t<server_url>``), which
     is what lets us tell "already joined THIS seed" apart from "promoted to
     a different seed and must re-join".
+
+    ``hold`` is asked last, once every check above would let the join fire;
+    True keeps the trigger unwritten and counts no attempt (#6252: the host
+    firewall is not ready for the join yet).
     """
     if detect_deployment_kind() != "appliance":
         return False
@@ -2896,6 +2902,8 @@ def maybe_fire_cluster_join(
         max_attempts=_CLUSTER_JOIN_MAX_ATTEMPTS,
         retry_delay_s=_cluster_join_retry_delay_s,
     ):
+        return False
+    if hold is not None and hold():
         return False
     try:
         _CLUSTER_JOIN_TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
