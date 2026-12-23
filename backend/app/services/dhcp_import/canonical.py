@@ -29,7 +29,8 @@ ImportSource = Literal["kea", "windows_dhcp", "isc_dhcp"]
 # ``rename`` — a DHCP scope is keyed by its subnet, not a name, and you
 # can't meaningfully rename a subnet. ``skip`` leaves the existing scope
 # alone; ``overwrite`` deletes it (cascading pools + statics) and
-# recreates from the import.
+# recreates from the import, keeping the reservation addresses something
+# hangs off (#6000).
 ConflictAction = Literal["skip", "overwrite"]
 
 
@@ -147,6 +148,12 @@ class ScopeConflict:
     # operator restores or purges it from Trash first, or skips.
     soft_deleted: bool = False
     action: ConflictAction = "skip"
+    # What ``overwrite`` would do to the addresses of the existing scope's
+    # reservations (#6000): delete them, keep them (something hangs off them),
+    # or free them and deactivate their E911 binding (#3964).
+    overwrite_removes: list[str] = field(default_factory=list)
+    overwrite_keeps: list[str] = field(default_factory=list)
+    overwrite_frees: list[str] = field(default_factory=list)
 
 
 @dataclass

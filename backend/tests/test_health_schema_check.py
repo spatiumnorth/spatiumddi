@@ -702,7 +702,7 @@ async def test_a_check_that_cannot_run_fails_closed_and_is_retried(
     assert response.status_code == 503
     assert response.json()["checks"]["schema"] == (
         f"error: schema at {NEWER} is newer than this image's head {expected}, and its "
-        "tables and columns could not be checked: OSError: catalog read failed"
+        "tables and columns could not be checked: OSError"
     )
     monkeypatch.setattr(schema_module, "missing_objects", real)
     response = await client.get("/health/ready")

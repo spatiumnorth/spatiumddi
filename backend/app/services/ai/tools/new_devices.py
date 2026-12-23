@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.auth import User
 from app.models.ipam import IPAddress, IpMacHistory, MACAllowlist, Subnet
 from app.services.ai.tools.base import register_tool
-from app.services.ipam.new_device import new_device_counts
+from app.services.ipam.new_device import new_device_counts, not_merely_typed
 from app.services.oui import bulk_lookup_vendors, normalize_mac_key
 
 _MODULE = "security.new_device_watch"
@@ -49,7 +49,9 @@ class FindNewDevicesArgs(BaseModel):
     description=(
         "List recently first-seen MAC addresses (new-device / arpwatch review "
         "queue). Each row has the IP, subnet, MAC, OUI vendor, source (dhcp_lease "
-        "/ snmp / sweep / l2_sniff), classification, randomised flag, and "
+        "/ snmp / sweep / l2_sniff / ipam / dhcp_static / unifi / proxmox; a new "
+        "row is never one only typed on the address), "
+        "classification, randomised flag, and "
         "first/last-seen times. Defaults to unacknowledged new devices in the "
         "last 7 days. Use this to answer 'what new devices showed up?'."
     ),
@@ -68,6 +70,7 @@ async def find_new_devices(
         .where(
             IpMacHistory.classification == args.classification,
             IpMacHistory.first_seen >= cutoff,
+            not_merely_typed(),
         )
         .order_by(IpMacHistory.first_seen.desc())
         .limit(args.limit)

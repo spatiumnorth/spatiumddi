@@ -803,6 +803,13 @@ reservations stayed live and un-stamped under a hidden parent:
 - and the approval-workflow preview reported a **zero blast radius** for a scope
   holding hundreds of reservations.
 
+The reservations of one deleted scope are checked against each other too (#6029).
+An address kept through the Trash can still be edited: a MAC or DUID that another
+of those reservations holds stays on the address, with a warning, and does not
+reach the reservation. If two of them already hold the same one, Restore answers
+409 naming both addresses; change it on whichever of the two is still in IPAM,
+then restore.
+
 Restore is conflict-checked per row: while the scope sat in the trash a live
 scope in the same group may have claimed one of its MACs, so
 `default_conflict_check` refuses the restore rather than resurrecting a
@@ -810,6 +817,14 @@ group-wide duplicate the create path would have refused. The two reservation
 uniqueness rules are **partial** unique indexes (`WHERE deleted_at IS NULL`), so
 a trashed reservation never holds the `(scope, mac)` / `(scope, ip)` slot against
 a live one.
+
+A reservation's address normally leaves IPAM with the scope and is re-created on
+Restore. One that something hangs off (a DNS alias, an E911 binding, a device
+descriptor) stays, and can be edited meanwhile. An edit by a user who may write
+reservations reaches the trashed reservation too (#5651). One that does not (no
+`write` / `delete` on `dhcp_static`, a MAC clash) stays on the address: Restore
+leaves the address as it is and warns that the restored reservation is out of
+step (#5925).
 
 ### Agentless write-through fires on the soft path (#616)
 
@@ -866,7 +881,7 @@ wholesale path:
 | Trash permanent-delete | `api/v1/admin/trash.py::permanent_delete_from_trash` |
 | Nightly purge sweep | `tasks/trash_purge.py::_release_ipam_mirrors` |
 | DHCP server-group delete | `services/ai/operations_risky.py::_apply_delete_group` |
-| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` |
+| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` (keeps the addresses something hangs off, as a scope going to the Trash does; see [MIGRATION.md](MIGRATION.md), #6000) |
 
 The row is released to `available` (not `allocated`): a leftover `allocated` row
 is skipped by the agent's lease-mirror refresh, so it would shadow a future
@@ -894,19 +909,35 @@ background teardown still running), the delete answers `409` with
 `Retry-After: 60` and hands the rest to that teardown; retry once it has
 finished.
 
-### Known gap — Windows scope sync (issue #620)
+### A reservation removed or moved on a Windows server (#620, #6025)
 
-`services/dhcp/pull_leases.py::_upsert_scope` still Core-`DELETE`s a Windows
-scope's reservations and re-inserts them from the wire without going through the
-release path, so a **UI-created reservation's IPAM mirror can be stranded on the
-next Windows scope sync**. It is deliberately *not* patched with a plain detach:
-that reconciler runs on a schedule, and a detach would tear down and recreate the
-forward A record on every pass for reservations that never changed. It needs a
-re-point-by-IP reconcile instead.
+The Windows pull diff-merges a scope's reservations by MAC, so an unchanged one
+keeps its row and its IPAM mirror. A reservation the server no longer lists is
+deleted with its mirror row, **unless something hangs off the address**: a DNS
+alias, OT device, BACnet/IP device, multicast membership or DICOM AE. That
+address is kept, as Delete Scope keeps it: `allocated` with no reservation, or
+taken over by another reservation that names it (a new client on the same
+address, or another scope's reservation). An address only an E911 binding names
+is freed and the binding deactivated (#3964).
 
-The `IPAddress.static_assignment_id` `varchar` → `uuid` FK retype is deferred
-alongside it — it breaks the #296 rolling-upgrade contract and needs a
-two-release expand/contract.
+A reservation that **moves** to another address takes its aliases and device
+records with it (an A / AAAA alias is published again at the new address). If
+the new address already has its own OT device, or the same multicast
+membership, the old address is kept, with no name, for what could not move.
+The same applies when a reservation's address is edited here. Reservations that
+swap addresses (or rotate three or more) keep their own IPAM rows, which change
+address with them, so each host's aliases, device records, tags and description
+stay with that host.
+
+The poll runs unattended, so it says what it kept: `addresses_kept` in the
+**Sync leases** answer and in the sync's audit row, a
+`dhcp_pull_reservation_addresses_kept` log line, and an `ip_address` audit row
+per kept address. The empty-wire floor (#482) still applies: a poll that reports
+no reservation at all removes none.
+
+The `IPAddress.static_assignment_id` `varchar` → `uuid` FK retype is still
+deferred: it breaks the #296 rolling-upgrade contract and needs a two-release
+expand/contract.
 
 ---
 

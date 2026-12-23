@@ -42,6 +42,7 @@ from app.core.agent_wake import (
 )
 from app.core.celery_dispatch import dispatch
 from app.core.db_transient import is_transient_db_error
+from app.core.denial_audit import AgentAuthRefused
 from app.core.dns_names import sanitize_hostname
 from app.core.http_etag import etag_matches, format_etag
 from app.core.jwt_compat import JWTError
@@ -577,7 +578,9 @@ def _require_bootstrap_key(
         x_dhcp_agent_key.encode("utf-8", "surrogateescape"),
         expected.encode("utf-8", "surrogateescape"),
     ):
-        raise HTTPException(status_code=401, detail="Invalid bootstrap key")
+        raise AgentAuthRefused(
+            401, "Invalid bootstrap key", agent="dhcp", reason="bad_bootstrap_key"
+        )
     return x_dhcp_agent_key
 
 
@@ -585,20 +588,36 @@ async def _auth_agent(
     db: DB, authorization: str | None = Header(default=None)
 ) -> tuple[DHCPServer, dict[str, Any]]:
     if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
+        raise AgentAuthRefused(401, "Missing Bearer token", agent="dhcp", reason="missing_token")
     token = authorization.split(None, 1)[1].strip()
     try:
         payload = verify_agent_token(token)
     except JWTError as e:
-        raise HTTPException(status_code=401, detail=f"Invalid token: {e}") from e
+        raise AgentAuthRefused(
+            401, f"Invalid token: {e}", agent="dhcp", reason="invalid_token"
+        ) from e
     server_id = payload.get("sub")
     if not server_id:
-        raise HTTPException(status_code=401, detail="Token missing subject")
+        raise AgentAuthRefused(401, "Token missing subject", agent="dhcp", reason="no_subject")
     server = await db.get(DHCPServer, uuid.UUID(server_id))
     if server is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+        raise AgentAuthRefused(
+            404,
+            "Server not found",
+            agent="dhcp",
+            reason="server_gone",
+            subject_id=server_id,
+            proven=True,
+        )
     if server.agent_token_hash and server.agent_token_hash != hash_token(token):
-        raise HTTPException(status_code=401, detail="Stale token")
+        raise AgentAuthRefused(
+            401,
+            "Stale token",
+            agent="dhcp",
+            reason="stale_token",
+            subject_id=server.id,
+            proven=True,
+        )
     return server, payload
 
 

@@ -16,6 +16,7 @@ import {
 } from "react";
 import { useSharedSessionSet } from "./zoneTreeState";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { BlocklistCoverageWarning } from "@/components/dns/BlocklistCoverageWarning";
 import { FormError } from "@/components/ui/form-error";
 import { humanTime } from "../network/_shared";
 import { primaryNsError } from "@/lib/primary-ns";
@@ -2222,6 +2223,9 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             placeholder="Optional notes"
           />
         </Field>
+        {!editing && (
+          <BlocklistCoverageWarning groupId={groupId} driver={driver} />
+        )}
         {editing && (
           <>
             <Field label="Server group">
@@ -2258,6 +2262,13 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                   group&rsquo;s zones are discarded, and the agent picks up the
                   new group&rsquo;s config on its next poll.
                 </p>
+              )}
+              {(targetGroupId !== server!.group_id ||
+                driver !== server!.driver) && (
+                <BlocklistCoverageWarning
+                  groupId={targetGroupId}
+                  driver={driver}
+                />
               )}
             </Field>
             <label className="flex items-start gap-2 text-sm">
@@ -9479,6 +9490,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     data: opts,
     isFetching,
     isError: optsError,
+    error: optsErrorValue,
   } = useQuery({
     queryKey: ["dns-options", groupId],
     queryFn: () => dnsApi.getOptions(groupId),
@@ -9567,6 +9579,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     "localhost, localnets, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7, fe80::/10",
   );
   const [dnssecValidation, setDnssecValidation] = useState("auto");
+  const [trustAnchorTelemetry, setTrustAnchorTelemetry] = useState(false);
   const [notifyEnabled, setNotifyEnabled] = useState("yes");
   const [allowQuery, setAllowQuery] = useState("any");
   const [allowTransfer, setAllowTransfer] = useState("none");
@@ -9643,6 +9656,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setRecursionEnabled(o.recursion_enabled);
     setAllowRecursion(o.allow_recursion.join(", "));
     setDnssecValidation(o.dnssec_validation);
+    setTrustAnchorTelemetry(o.trust_anchor_telemetry ?? false);
     setNotifyEnabled(o.notify_enabled);
     setAllowQuery(o.allow_query.join(", "));
     setAllowTransfer(o.allow_transfer.join(", "));
@@ -9852,6 +9866,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       recursion_enabled: recursionEnabled,
       allow_recursion: list(allowRecursion),
       dnssec_validation: dnssecValidation,
+      trust_anchor_telemetry: trustAnchorTelemetry,
       notify_enabled: notifyEnabled,
       allow_query: list(allowQuery),
       allow_transfer: list(allowTransfer),
@@ -9910,6 +9925,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       recursion_enabled: o.recursion_enabled,
       allow_recursion: o.allow_recursion,
       dnssec_validation: o.dnssec_validation,
+      trust_anchor_telemetry: o.trust_anchor_telemetry ?? false,
       notify_enabled: o.notify_enabled,
       allow_query: o.allow_query,
       allow_transfer: o.allow_transfer,
@@ -10003,7 +10019,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     if (optsError && !isFetching)
       return (
         <p className="text-sm text-destructive">
-          Could not load the group's options.
+          <ListReadError error={optsErrorValue} what="the group's options" />
         </p>
       );
     return <p className="text-sm text-muted-foreground">Loading…</p>;
@@ -10353,6 +10369,26 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             the next root key rollover.
           </p>
         )}
+        {note("trust_anchor_telemetry")}
+        <label className="flex items-center gap-2 cursor-pointer text-sm">
+          <input
+            type="checkbox"
+            checked={trustAnchorTelemetry}
+            disabled={lock("trust_anchor_telemetry")}
+            title={lockTitle("trust_anchor_telemetry")}
+            onChange={(e) => {
+              setTrustAnchorTelemetry(e.target.checked);
+              setDirty(true);
+            }}
+            className="h-4 w-4"
+          />
+          Send trust-anchor telemetry to the root (BIND9, RFC 8145)
+        </label>
+        <p className="text-xs text-muted-foreground">
+          Off by default. When on, a validating resolver asks the root about
+          once a day for _ta-&lt;key tags&gt;, telling the root operators which
+          root keys it trusts, so they can measure readiness for a key rollover.
+        </p>
         <TrustAnchorEditor
           groupId={groupId}
           anchors={opts?.trust_anchors ?? []}
@@ -12793,6 +12829,11 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
     queryKey: ["dns-views", group.id],
     queryFn: () => dnsApi.listViews(group.id),
   });
+  const { data: servers = [] } = useQuery({
+    queryKey: ["dns-servers", group.id],
+    queryFn: () => dnsApi.listServers(group.id),
+  });
+  const nonApplying = servers.filter((s) => s.applies_blocklists === false);
   const viewIds = useMemo(() => new Set(views.map((v) => v.id)), [views]);
   const viewName = useMemo(
     () => new Map(views.map((v) => [v.id, v.name])),
@@ -13170,6 +13211,19 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
       {listError && lists.length === 0 && (
         <p className="text-sm">
           <ListReadError error={listError} what="blocking lists" />
+        </p>
+      )}
+
+      {/* #6052 — a mixed group is allowed, so name who does not apply them. */}
+      {nonApplying.length > 0 && applied.some((l) => l.enabled) && (
+        <p
+          role="note"
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs text-amber-700 dark:border-amber-900 dark:bg-amber-900/20 dark:text-amber-400"
+        >
+          Blocklists are not applied by{" "}
+          {nonApplying.map((s) => `${s.name} (${s.driver})`).join(", ")}. A
+          query to {nonApplying.length === 1 ? "that server" : "those servers"}{" "}
+          for a listed name is answered.
         </p>
       )}
 

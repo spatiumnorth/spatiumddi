@@ -594,7 +594,7 @@ export interface DnsSyncMismatch {
   record_id: string;
   ip_id: string;
   ip_address: string;
-  record_type: "A" | "AAAA" | "PTR";
+  record_type: "A" | "AAAA" | "PTR" | "CNAME";
   zone_id: string;
   zone_name: string;
   current_name: string;
@@ -654,6 +654,9 @@ export interface DnsSyncSummary {
   stale: number;
   total: number;
   has_drift: boolean;
+  /** Why the counts say nothing about some PTRs, as on the preview. */
+  reverse_zone_skipped_reason?: string | null;
+  reverse_view_gap?: string | null;
 }
 
 export interface SubnetVLANRef {
@@ -831,6 +834,8 @@ export interface SubnetReconciliation {
   generated_at: string;
   stale_minutes: number;
   last_discovery_at: string | null;
+  /** Addresses the latest sweep could not ping (#6038). */
+  not_probed: number;
   counts: {
     in_ipam_not_seen: number;
     discovered_not_allocated: number;
@@ -1329,6 +1334,8 @@ export interface BlockMovePreviewResponse {
   descendant_blocks_trashed?: number;
   descendant_subnets_count: number;
   descendant_ip_addresses_total: number;
+  /** Active subnet holds that move with the block. */
+  active_holds_count?: number;
   reparent_chain_block_ids: string[];
   integration_blockers: BlockMoveIntegrationBlocker[];
   warnings: string[];
@@ -1349,6 +1356,7 @@ export interface BlockMoveCommitResponse {
   subnets_moved: number;
   addresses_in_moved_subtree: number;
   reparented_block_ids: string[];
+  holds_moved?: number;
 }
 
 // ── Free-space finder ──────────────────────────────────────────────────────
@@ -6230,6 +6238,8 @@ export interface DNSServer {
   api_port: number | null;
   /** Reported by the server's agent (#5336): read-only unless `is_agentless`. */
   roles: string[];
+  /** The driver renders its group's blocklists (#6052). */
+  applies_blocklists?: boolean;
   status: string;
   /** User-controlled pause. When false, health sweeps, the bi-directional
    * sync job, and record-op writes all skip this server. Separate from
@@ -6301,6 +6311,8 @@ export interface DNSServerOptions {
   recursion_enabled: boolean;
   allow_recursion: string[];
   dnssec_validation: string;
+  // #5976 — BIND9 RFC 8145 telemetry; off unless opted in.
+  trust_anchor_telemetry?: boolean;
   notify_enabled: string;
   also_notify: string[];
   allow_notify: string[];
@@ -7187,6 +7199,13 @@ export const dnsApi = {
   // Servers
   listServers: (groupId: string) =>
     api.get<DNSServer[]>(`/dns/groups/${groupId}/servers`).then((r) => r.data),
+  /** Would a `driver` server in this group leave its blocklists unapplied? */
+  blocklistCoverage: (groupId: string, driver: string) =>
+    api
+      .get<{
+        warning: string | null;
+      }>(`/dns/groups/${groupId}/blocklist-coverage`, { params: { driver } })
+      .then((r) => r.data),
   createServer: (
     groupId: string,
     data: Partial<DNSServer> & {
@@ -8591,6 +8610,10 @@ export interface DHCPImportScopeConflict {
   existing_reservation_count: number;
   soft_deleted: boolean;
   action: DHCPImportConflictAction;
+  /** What Overwrite does to the addresses of the scope's reservations. */
+  overwrite_removes?: string[];
+  overwrite_keeps?: string[];
+  overwrite_frees?: string[];
 }
 
 export interface DHCPImportPreview {
@@ -8618,6 +8641,8 @@ export interface DHCPImportCommitScope {
   pools_created: number;
   reservations_created: number;
   error: string | null;
+  addresses_kept?: string[];
+  addresses_freed?: string[];
 }
 
 export interface DHCPImportCommitResult {
@@ -9854,6 +9879,9 @@ export interface DHCPLeaseSyncResult {
   statics_synced: number;
   pools_removed?: number;
   statics_removed?: number;
+  /** #6025 — addresses of gone or moved reservations kept because a DNS
+   *  alias or a device record hangs off them. */
+  addresses_kept?: string[];
   mac_blocks_added?: number;
   mac_blocks_removed?: number;
   /** #1110 — scopes this server holds whose import belongs to another
@@ -10882,7 +10910,15 @@ export const dhcpApi = {
 // queries on ``useFeatureModules().enabled("security.new_device_watch")``.
 
 export type NewDeviceClassification = "new" | "acknowledged" | "known";
-export type NewDeviceSource = "dhcp_lease" | "snmp" | "sweep" | "l2_sniff";
+export type NewDeviceSource =
+  | "dhcp_lease"
+  | "snmp"
+  | "sweep"
+  | "l2_sniff"
+  | "ipam"
+  | "dhcp_static"
+  | "unifi"
+  | "proxmox";
 
 export interface NewDeviceSummary {
   new_count: number;
@@ -14840,7 +14876,8 @@ export interface ApplianceRow {
     pods_total?: number;
     pods_by_phase?: Record<string, number>;
     // #4707 — present when a trial slot was committed although its control
-    // chart never applied (a revert was unsafe: the migrate Job had run).
+    // chart never applied (a revert was unsafe: the migrate Job had run), or
+    // when that commit could not be stored (#5973).
     control_plane_not_converged?: {
       version?: string;
       at?: string;

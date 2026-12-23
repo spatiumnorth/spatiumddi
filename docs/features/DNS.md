@@ -133,6 +133,26 @@ it under the target group is a 404.
 Re-sending the server's current `group_id` is a no-op, so an idempotent PUT
 that echoes the whole row back is safe.
 
+**A server that applies no blocklists** (PowerDNS, Windows DNS, cloud DNS,
+`technitium_api`) may be moved or added into a group that has lists, and then
+answers for the listed names there
+([#6052](https://github.com/spatiumnorth/spatiumddi/issues/6052)). Such a group
+is one with no server, or whose servers already run that driver: a move or a
+create that would mix drivers is refused, and an agent registering itself (an
+appliance role, a new container) is the way a group still ends up mixed. The
+blocklists alone never refuse the server, but they are said:
+
+* the Edit / Add Server dialog, and the Fleet role form when the save moves an
+  appliance's DNS server, warn before saving. They ask
+  `GET /api/v1/dns/groups/{group_id}/blocklist-coverage?driver=…`;
+* the Operator Copilot's `assign_appliance_role` preview carries the same line;
+* the `PUT` answer lists it in `move_warnings`, and each server row carries
+  `applies_blocklists`;
+* the group's **Blocking Lists** tab names the servers that do not apply them.
+
+The warning counts enabled lists assigned to the group or to one of its views,
+and is empty for a user who may not read blocklists.
+
 The move is not just a column write. It also:
 
 * **Purges the server's `DNSServerZoneState` rows and its pending
@@ -587,6 +607,9 @@ clients a different blocklist, size the DNS pod for one copy of every list
 per view (§8.0); if two views would apply the same lists, consider whether
 they need to be separate views at all.
 
+Geo steering adds views too (§17.2): each geo view and the
+`spatium-geo-default` catch-all loads its own copy of the group's lists.
+
 **The memory warning.** The control plane estimates what named will hold
 for each BIND9 group and compares it with the memory limit the group's
 agents run under. It warns; it never refuses a change.
@@ -705,6 +728,7 @@ DNSTrustAnchor
 - **PowerDNS / Technitium / agentless drivers:** have no equivalent, so adding a trust anchor to a group with such a server is a 422. Values are validated (zone name, algorithm 1-255, key tag, base64 key) because they land verbatim in `named.conf`
 - The root DNSSEC trust anchor (ICANN KSK) is pre-loaded automatically when `dnssec_validation: auto`
 - UI shows DNSSEC chain validation status for each zone
+- **Trust-anchor telemetry (#5976).** `DNSServerOptions.trust_anchor_telemetry: bool`, default `false`. BIND9 renders `trust-anchor-telemetry no;` unless it is on; BIND's own default is `yes`, which sends a `_ta-<key tags>` query toward the root about once a day (RFC 8145) so the root operators can measure readiness for a root key rollover. Toggle: the group's Options tab, *DNSSEC Validation* card. PowerDNS and Technitium send no such query, so turning it on for a group with one of them is a 422. See [PRIVACY.md](../PRIVACY.md) §3.5. `root-key-sentinel` is left at BIND's default: it answers a client's test names and sends nothing
 
 > **Validation vs. signing.** The setting above controls whether the
 > server *validates* answers as a resolver. *Signing* your own zones is a
@@ -748,6 +772,28 @@ so there is no private-key custody.
   (`POST .../dnssec/rollover`) enqueues a `dnssec_rollover` op; the agent
   runs `rndc dnssec -rollover -key <tag>`. Routine rollover is automatic
   per the policy — this is the "roll now" escape hatch.
+- **Moving a signed zone to a single key (#6011).** Deleting a policy,
+  signing a zone again with `policy_id: null`, or editing a policy can move a
+  KSK + ZSK zone to one combined key (CSK). On BIND9 (9.20) doing that in one
+  step can leave the zone with no signatures at all once the old ZSK is
+  withdrawn, about a day later. So the agent first gives the zone a transition
+  policy (`spatium-csk-move--…`) that keeps the old KSK beside the new CSK, has
+  the CSK sign every name (`rndc sign`) while the old signatures are still
+  there, and applies the CSK policy once the old ZSK is gone. The old KSK then
+  retires as in any KSK rollover, waiting for `rndc dnssec -checkds` to see the
+  parent's DS move; until then it keeps signing the DNSKEY set, so the zone
+  stays valid from the old DS however long that is. The agent also asks named,
+  with DO, once a minute for each signed zone's NS set, a name that does not
+  exist and a few of its records (a later change signs the apex again, so the
+  NS set alone does not tell): a zone served without signatures is signed
+  again from its raw copy (taken out of the configuration
+  and put back, as a start of the agent does), and one that stays unsigned is
+  named on the server row. Upgrading restarts the agent, which signs every zone
+  afresh. Do **not** mend such a zone with `rndc sign` or Unsign + Sign: with
+  the old KSK retiring, both leave the DNSKEY set signed by the CSK alone, so
+  the zone is bogus until the parent's DS moves. PowerDNS and Technitium have
+  no such move: their agents sign only a zone that has no keys, always with a
+  KSK + ZSK pair.
 - **Key cleanup (#2309).** When a zone stops being signed on a BIND9
   server — unsigned, deleted, or moved to another group — the agent removes
   its `K<zone>.+…` files from the key directory once the zone has stayed
@@ -1393,7 +1439,8 @@ The guest VLAN is `10.20.0.0/16`; everyone else should be unfiltered.
 4. Threat lists stay on *Whole group*: they apply inside every view. Each
    view's own RPZ zone already carries the group's lists, so the group zone
    is not loaded a second time beside it (#1706); it is rendered only into a
-   view that has no zone of its own.
+   view that has no zone of its own. The geo views of a steering pool and
+   their catch-all never have one (§17.2).
 
 The rendered config puts the RPZ inside the matching view only:
 
@@ -1506,7 +1553,7 @@ still an outage: **size the limit for the lists you subscribe to.**
 Rule of thumb for the limit: 400 MB for named and the agent at idle, plus
 about 3 kB per blocklist entry per RPZ zone while an apply is in flight
 (named and the agent's render each hold a copy). A group with views loads a
-list once per view that carries it (#1706 stopped a view loading the group
+list once per view that carries it, geo views included (§17.2) (#1706 stopped a view loading the group
 list beside its own); BIND cannot share an RPZ zone between views, so that
 factor stays (see §2, "What a view costs in memory"). So 582k entries x 2 zones is about 3.9 GB and
 needs a node with 8 GiB or more; one list on a group with no views is about
@@ -2364,6 +2411,8 @@ The UI surfaces per-server results with zones-imported / zones-pushed / errors, 
 
 **Apex NS (#1857).** An agent-managed BIND9 or Technitium server serves the zone's own apex NS rows as its NS set, so drift reads the apex NS from it and compares the two: an NS set changed on the server, or an NS change the agent has not applied, shows as drift. When the zone has no apex NS rows, the NS set the server answers with (its Primary NS or placeholder, or a provider's name servers) is its own and is not reported. When the read carries no apex NS at all (an operator's own BIND9, Windows over a zone transfer), the stored rows are left out, since they would otherwise read "missing on server" forever. NS records below the apex are always compared. Import and Sync with Servers never read the apex NS. Sync's push set follows the same rule (#1893): a stored apex NS is left out of the push to a server whose read carries no apex NS, instead of being pushed again on every run (on agent-managed BIND9 that push failed for want of a TSIG key each time); a provider read that does carry the apex NS is compared like any record. The apex NS an import brings in is covered in MIGRATION.md (#1892).
 
+**Each copy is compared with what it is meant to hold (#6024).** On a BIND9 group with views (operator views, or the views made for pool members limited to client networks, §17), a transfer returns one view's copy, and that copy leaves some saved records out by design: a record scoped to another view, or a member served only to its client networks. Drift and Sync with Servers compare the copy with the records its view renders, then read, with each view's own transfer key, the other views that hold the remaining records. A record missing from a view that should serve it is still reported, and pushed. A record only one of those other copies serves, and SpatiumDDI does not hold, is listed as extra and the view is named in a warning. A view that cannot be read is named in the report's warnings, its records are not checked, and a server that would otherwise read `ok` reads `error`. That includes the view read first: when the server does not know its transfer key but knows another view's, the copy a fallback key returns is another view's and is not used. Drift compares the other views only, and Sync with Servers fails for that zone, naming the view, with nothing imported or pushed. A server that knows no view key at all (an agent from before them) is read with the group key as before. A member scoped to a Site with no subnets is served to nobody, so it is neither reported missing nor pushed. When the transfer cannot be addressed to a view (an agent without view keys), records that only some views hold are listed with status `drift`, not `behind`, and Sync does not push members limited to client networks.
+
 **What a server's status means (#3198).** The per-server status in the drift report (the zone's **Drift** tab, `GET …/zones/{id}/drift`, the `find_dns_zone_drift` copilot tool) answers two separate questions. `error` / `unsupported`: the transfer failed or the driver cannot do one, and nothing was compared. For a server whose zone was read, the status says whether it is serving the zone as saved. `ok`: no saved record is missing, nothing extra is served, and the server's last reported serial (the zone's server state) is not below the zone's target. A serial *ahead* of the target is not a fault: an inline-signed BIND9 zone serves the signed copy's serial, which signing moves past ours on its own. `syncing`: the zone changed less than two minutes ago and the server has not reached the serial carrying that change yet, so a missing record or a lower serial is a change still on its way. `behind`: a saved record is not being served, or the serial is below the target, and the server has had those two minutes (a server that reports the target serial and still lacks a record is behind at once). `drift`: not behind, but the record sets differ: the host serves records SpatiumDDI does not hold (typically a manual change on the host), or, under DNS views, a difference the transfer cannot attribute to this server's copy. DNSSEC signing records, including BIND9's private `TYPE65534` signing-state record, are never compared. Each entry carries a `reason`, the server's `current_serial` (null when it has not reported) and the `target_serial`. Treat any status other than `ok` as not ok.
 
 Manual drift checks from the subnet / block / space side use **Check DNS Sync** which only covers IPAM-managed records (A/AAAA/PTR). The group-level reconciliation covers everything in a zone.
@@ -2460,7 +2509,7 @@ Two scheduled reconciliation jobs complement the live sync path (`_sync_dns_reco
 
 ### 14.1 IPAM → DNS Reconciliation
 
-Catches drift between IPAM's expected records (every IP with a hostname + DNS zone pinned) and SpatiumDDI's DNS DB. Creates missing A/AAAA/PTR records and (optionally) updates mismatched ones.
+Catches drift between IPAM's expected records (every IP with a hostname + DNS zone pinned) and SpatiumDDI's DNS DB. Creates missing A/AAAA/PTR records and (optionally) updates mismatched ones, among them a CNAME alias of an address still pointing at a name the address no longer has ([IPAM.md](IPAM.md), #6028).
 
 | Setting | Default | Description |
 |---|---|---|
@@ -2792,6 +2841,22 @@ time (`app.services.dns.pool_geo`) the control plane:
    routing as the split-horizon path (`DNSRecord.view_id IS NULL` =
    shared). An all-geo pool's members are additionally rendered into
    the non-geo views as the no-blackhole union fallback (§17.1).
+
+**Blocking lists in geo views (#6081).** A geo view and the catch-all
+apply the **group's** lists, with their exceptions, sinkhole addresses and
+hit logging. They do not apply a list scoped to an operator view, for the
+same reason they serve none of that view's records: they are not that view.
+Because geo views come first, a client that is inside a pool member's client
+range *and* matches an operator view lands in the geo view, so it gets
+neither that view's records nor that view's own lists. Assign a list to the
+whole group if it must reach those clients, or keep the pool's ranges from
+overlapping the view's.
+
+Each geo view and the catch-all loads its own copy of the group's lists
+(BIND cannot share a response-policy zone between views), about 1.1 kB per
+blocked name per view (§8.0). N distinct serving scopes mean N + 1 such
+copies beside the operator views' own. Size the DNS pod for them; the
+group's memory warning counts them.
 
 No `DNSView` / `DNSAcl` rows are persisted — geo views are a pure
 render-time concern, kept out of the operator-managed split-horizon

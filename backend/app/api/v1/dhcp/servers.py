@@ -504,6 +504,9 @@ class SyncLeasesResponse(BaseModel):
     statics_synced: int = 0
     pools_removed: int = 0
     statics_removed: int = 0
+    # #6025 — addresses of gone or moved reservations kept because a DNS alias
+    # or a device record hangs off them.
+    addresses_kept: list[str] = []
     # #1110 — scopes this server holds whose import belongs to another member
     # of its group (one member imports a shared scope; the rest report).
     scopes_deferred: int = 0
@@ -1398,6 +1401,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             "statics_synced": result.statics_synced,
             "pools_removed": result.pools_removed,
             "statics_removed": result.statics_removed,
+            "addresses_kept": result.addresses_kept,
             "scopes_deferred": result.scopes_deferred,
             "mac_blocks_added": mac_added,
             "mac_blocks_removed": mac_removed,
@@ -1423,6 +1427,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
         statics_synced=result.statics_synced,
         pools_removed=result.pools_removed,
         statics_removed=result.statics_removed,
+        addresses_kept=result.addresses_kept,
         scopes_deferred=result.scopes_deferred,
         mac_blocks_added=mac_added,
         mac_blocks_removed=mac_removed,

@@ -468,6 +468,7 @@ jobs:
     # dumps carry `SET transaction_timeout`, which a 16 server refuses on
     # replay. Pinned to 26.04 so every shard runs on one image.
     runs-on: ubuntu-26.04
+    timeout-minutes: 80  # the slowest job takes under an hour
     # #813 — skipped when the PR touches nothing the suite covers. The
     # aggregator below stays green in that case, so no required check
     # notices. ``changes`` failing leaves this skipped too, and the
@@ -602,9 +603,11 @@ jobs:
             pull_request | merge_group) ;;
             *) extra=(--cov=app --cov-context=test --cov-report=) ;;
           esac
+          # A stuck test fails by name after 15 minutes. Without --timeout the
+          # shard hangs in silence and holds the merge queue for 3 hours.
           rc=0
           python -m pytest "$@" -n auto --splits 12 --group ${{ matrix.shard }} \
-            --store-durations --clean-durations "${extra[@]}" || rc=$?
+            --timeout=900 --store-durations --clean-durations "${extra[@]}" || rc=$?
           # A narrowed run can leave this shard's slice empty; pytest reports
           # that as exit 5, which is not a failure of anything.
           if [ "$rc" -eq 5 ]; then echo "no tests in this shard's slice"; exit 0; fi
@@ -831,6 +834,7 @@ jobs:
   frontend-lint:
     name: Frontend — Lint & Type Check
     runs-on: ubuntu-latest
+    timeout-minutes: 80  # the slowest job takes under an hour
     defaults:
       run:
         working-directory: frontend
@@ -919,6 +923,7 @@ jobs:
   agent-test-shard:
     name: Agent — Tests (${{ matrix.agent }})
     runs-on: ubuntu-latest
+    timeout-minutes: 80  # the slowest job takes under an hour
     strategy:
       fail-fast: false
       matrix:
@@ -972,6 +977,7 @@ jobs:
   appliance-test:
     name: Appliance — Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 80  # the slowest job takes under an hour
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
