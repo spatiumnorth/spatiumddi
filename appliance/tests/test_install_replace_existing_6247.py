@@ -73,7 +73,7 @@ def disk(tmp: Path, parts, name="disk.img") -> Path:
 
 
 FNS = ("_spatiumddi_on_disk", "_target_disks_in_use", "_assert_replace_allowed",
-       "_mark_install_complete")
+       "_copy_to_serial_consoles", "_mark_install_complete")
 
 
 def bash(tmp: Path, call: str, *, disk_path="", mirror="", var="", keep="no",
@@ -99,8 +99,14 @@ clear() {{ :; }}
 {extra}
 {call}
 """
-    return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
-                          env={**os.environ, "PATH": PATH})
+    env = {
+        **os.environ,
+        "PATH": PATH,
+        # Never the consoles of the machine running the tests.
+        "SPATIUM_CONSOLE_ACTIVE_FILE": str(tmp / "active"),
+        "SPATIUM_DEV_DIR": str(tmp),
+    }
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
 
 
 # ── Detection ─────────────────────────────────────────────────────────
@@ -196,6 +202,21 @@ def test_a_kept_data_disk_is_not_a_disk_being_written(tmp_path):
     r = bash(tmp_path, "_target_disks_in_use", disk_path=disk(tmp_path, None, "a.img"),
              var=disk(tmp_path, SPLIT_DATA, "b.img"), keep="yes")
     assert r.stdout == ""
+
+
+def test_the_refusal_reaches_the_serial_console(tmp_path):
+    """An unattended machine is often headless; the live medium has ttyS0 too."""
+    (tmp_path / "active").write_text("tty0 ttyS0 ttyS9\n")
+    for name in ("tty0", "ttyS0"):
+        (tmp_path / name).touch()
+    r = install(tmp_path, disk(tmp_path, CURRENT))
+    assert r.returncode == 1
+    serial = (tmp_path / "ttyS0").read_text()
+    assert "nothing written" in serial
+    assert "replace_existing: true" in serial
+    # tty0 is the screen, which has it already; ttyS9 has no node.
+    assert (tmp_path / "tty0").read_text() == ""
+    assert not (tmp_path / "ttyS9").exists()
 
 
 def test_the_refusal_stays_on_screen():

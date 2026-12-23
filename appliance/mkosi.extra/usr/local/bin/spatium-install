@@ -4873,6 +4873,21 @@ _target_disks_in_use() {
     done
 }
 
+# #6247 — the live medium boots with console=ttyS0 as well, and a machine
+# installed unattended often has no screen: copy a halt to the other active
+# consoles. Best-effort; a port with nothing behind it must not hold or fail
+# the installer.
+_copy_to_serial_consoles() {
+    local active="${SPATIUM_CONSOLE_ACTIVE_FILE:-/sys/class/tty/console/active}"
+    local devdir="${SPATIUM_DEV_DIR:-/dev}" names="" c
+    { read -r names < "$active"; } 2>/dev/null || true
+    for c in $names; do
+        case "$c" in tty[0-9]*) continue ;; esac
+        [ -w "$devdir/$c" ] || continue
+        printf '\n%s\n' "$1" | timeout 5 tee "$devdir/$c" >/dev/null 2>&1 || true
+    done
+}
+
 # #6247 — an unattended install does not replace SpatiumDDI unless the answer
 # file says `replace_existing: true`. confirm_wipe stays in the file for as
 # long as the file does, so a machine that boots the DVD or USB stick before
@@ -4890,9 +4905,8 @@ _assert_replace_allowed() {
     set +x
     log "Unattended install refused, nothing written: $found"
     log "  To replace it, set replace_existing: true in the answer file."
-    clear
-    cat <<EOF
-
+    local banner
+    banner=$(cat <<EOF
 ============================================================
   SpatiumDDI unattended install STOPPED - nothing written
 ============================================================
@@ -4908,8 +4922,11 @@ To erase it and install again, add to the answer file:
 Source: ${PRESEED_SOURCE:-<unknown>}
 Log:    $INSTALL_LOG
 ============================================================
-
 EOF
+)
+    clear
+    printf '\n%s\n\n' "$banner"
+    _copy_to_serial_consoles "$banner"
     # Tell on_failure to keep this on screen.
     EXISTING_INSTALL_HALT=1
     exit 1

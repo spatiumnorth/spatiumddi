@@ -3190,8 +3190,8 @@ unattended run checks every disk it is about to write (`target_disk`,
 `mirror_disk`, `var_disk`) and stops, having written nothing, when one of
 them holds an install: a `root_A` / `root_B` partition, the first
 releases' single-slot layout, or the `/var` data disk of a split install.
-A disk that cannot be read also stops it. The console and
-`/var/log/spatium-install.log` say which disk and how to go on.
+A disk that cannot be read also stops it. The console, the serial
+console and `/var/log/spatium-install.log` say which disk and how to go on.
 
 The case this is for is the **boot order**. The answer file stays where
 it was, so a machine that tries the DVD or USB stick before the disk
