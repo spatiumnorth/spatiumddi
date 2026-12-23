@@ -10,6 +10,13 @@
   the save fail. A call that hits a PowerShell confirmation prompt now
   fails at once instead of hanging. A MAC block now turns on the server's Deny filter
   list, and unblocking removes the entry. SpatiumDDI removes only the Deny
-  entries it added: entries added by hand, or written by an earlier release,
-  are kept and listed under **MAC Blocks**. **Note:** turning the Deny list
+  entries it added: entries added by hand are kept and listed under
+  **MAC Blocks**. Entries an earlier release wrote are taken over at the first
+  sync when their text is exactly what that release wrote for a block that
+  still exists at the upgrade; others, such as one for a block edited after it
+  was pushed, stay and are listed too. **Check before upgrading:** an old
+  entry for a block lifted before the upgrade (deleted, disabled or expired)
+  stays, and refuses that device a lease once the Deny list is switched on.
+  Find these with `Get-DhcpServerv4Filter -List Deny` or under **MAC Blocks**,
+  and remove them on the Windows server. **Note:** turning the Deny list
   on also enforces those entries. Test Connection shows the server version.

@@ -289,8 +289,13 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     # #6180 — what the last MAC block sync saw on a Windows server's Deny
     # list: ``{read_at, enabled, entries: [{mac, description}], error}``, with
-    # only the entries SpatiumDDI did not add. NULL = never read.
+    # only the entries that are not SpatiumDDI's. NULL = never read.
     deny_filter_state: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # #6180 — the MAC blocks that existed when this server was upgraded past
+    # the releases that wrote Deny entries without a marker, as
+    # ``[{mac, text, active}]``. Set by the migration only, and cleared by the
+    # first successful sync; NULL = nothing to recognise.
+    deny_legacy_blocks: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
     # Agent bookkeeping (mirrors DNSServer — see docs/deployment/DNS_AGENT.md)
     agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)

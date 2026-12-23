@@ -3,6 +3,7 @@ WinRM call, and the probe must fail fast on a host that answers nothing."""
 
 from __future__ import annotations
 
+import base64
 import uuid
 from typing import Any
 
@@ -154,7 +155,7 @@ async def test_driver_probe_paths_pass_the_connect_timeout(
     def fake_run(server: Any, creds: Any, script: str, **kw: Any) -> str:
         kwargs.append(kw)
         # An empty deny filter list; the health check only needs a success.
-        return '{"enabled": false, "entries": []}'
+        return base64.b64encode(b'{"enabled": false, "entries": []}').decode()
 
     monkeypatch.setattr(dhcp_windows, "_run_ps", fake_run)
     monkeypatch.setattr(dhcp_windows, "_load_credentials", lambda s: {})

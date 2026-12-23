@@ -1390,6 +1390,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             mac_added, mac_removed = outcome.added, outcome.removed
             s.mac_blocks_pushed = bool(desired)
             s.deny_filter_state = deny_state(s.deny_filter_state, outcome, None)
+            s.deny_legacy_blocks = None
             warning = other_entries_warning(s.name, outcome)
             if warning:
                 result.warnings.append(warning)

@@ -354,13 +354,13 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
   );
 }
 
-// A Deny entry somebody added on a Windows server outlives the block (#6180).
+// A Deny entry SpatiumDDI does not recognise as its own outlives the block (#6180).
 function unblockText(mac: string, servers: DHCPServerDenyEntries[]): string {
   const held = servers
     .filter((s) => s.entries.some((e) => e.mac_address === mac.toLowerCase()))
     .map((s) => s.server_name);
   return held.length
-    ? `Remove the block on ${mac}? ${held.join(", ")} also has a Deny entry for it that SpatiumDDI did not add: that entry stays, and the device stays blocked there.`
+    ? `Remove the block on ${mac}? ${held.join(", ")} also has a Deny entry for it that SpatiumDDI does not recognise as its own (added on the server, or left by a release before 1.1.2 and no longer matching this block). That entry stays, and the device stays blocked there until it is removed on Windows.`
     : `Remove the block on ${mac}? The device will immediately be able to request leases again.`;
 }
 

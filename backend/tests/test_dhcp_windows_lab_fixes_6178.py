@@ -13,14 +13,18 @@ including refusing a parameter that does not exist.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import re
 import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dhcp import windows
@@ -274,14 +278,20 @@ class FakeFilterServer:
                     assert "Remove-DhcpServerv4Filter -MacAddress" in script
                     del self.entries[op["mac"]]
                     removed += 1
+                elif op["op"] == "adopt":
+                    assert "-Description $o.desc -Force" in script
+                    self.entries[op["mac"]] = op["desc"][:127]
                 else:
-                    self.entries[op["mac"]] = op["desc"]
+                    self.entries[op["mac"]] = op["desc"][:127]
                     added += 1
             if "Set-DhcpServerv4FilterList -Deny $true" in script:
                 self.enabled = True
             return json.dumps({"added": added, "removed": removed, "errors": errors})
         if "Get-DhcpServerv4FilterList" in script:
-            return json.dumps({"enabled": self.enabled, "entries": rows})
+            state = json.dumps({"enabled": self.enabled, "entries": rows})
+            if "ToBase64String" in script:
+                return base64.b64encode(state.encode("utf-8")).decode("ascii")
+            return state
         # Plain cmdlet lines, one per change, errors swallowed.
         for line in script.splitlines():
             mac = re.search(r"-MacAddress '([^']+)'", line)
@@ -301,6 +311,7 @@ def _counts(result: Any) -> tuple[int, int]:
 
 
 _OURS = windows.MAC_BLOCK_MARKER + "rogue"
+_MIGRATION = "d1a6f4c8b2e9_dhcp_server_deny_filter_state.py"
 
 
 @pytest.mark.asyncio
@@ -340,6 +351,153 @@ async def test_an_unmarked_entry_from_an_earlier_release_is_kept(driver, monkeyp
     monkeypatch.setattr(windows, "_run_ps", server)
     assert _counts(await driver.sync_mac_blocks(_SERVER, desired=[])) == (0, 0)
     assert server.entries == {"02-00-00-00-00-01": "rogue"}
+
+
+def _upgraded(*rows: tuple[int, str, bool]) -> SimpleNamespace:
+    """A server row holding the blocks that existed when it was upgraded."""
+    legacy = [
+        {"mac": f"02:00:00:00:00:{n:02x}", "text": text, "active": active}
+        for n, text, active in rows
+    ]
+    return SimpleNamespace(**vars(_SERVER), deny_legacy_blocks=legacy)
+
+
+def _mac(n: int) -> str:
+    return f"02-00-00-00-00-{n:02X}"
+
+
+@pytest.mark.asyncio
+async def test_an_entry_an_earlier_release_wrote_for_a_block_gets_the_marker(
+    driver, monkeypatch
+) -> None:
+    # 1.1.0 sent the whole text; Windows kept 127 UTF-16 units of it, which
+    # can cut a surrogate pair in two.
+    long_text = "é" * 300
+    split_pair = "\U0001f512" * 100
+    server = FakeFilterServer(
+        {
+            _mac(1): "rogue",
+            _mac(2): long_text[:127],
+            _mac(3): "\U0001f512" * 63 + "\ufffd",
+        }
+    )
+    monkeypatch.setattr(windows, "_run_ps", server)
+    upgraded = _upgraded((1, "rogue", True), (2, long_text, True), (3, split_pair, True))
+    blocks = [_block(1), _block(2), _block(3)]
+
+    result = await driver.sync_mac_blocks(upgraded, desired=blocks)
+    assert _counts(result) == (0, 0) and result.others == ()
+    assert all(d.startswith(windows.MAC_BLOCK_MARKER) for d in server.entries.values())
+    assert server.entries[_mac(1)] == _OURS
+    assert server.entries[_mac(2)] == (windows.MAC_BLOCK_MARKER + long_text)[:127]
+
+    # Once: the marked entries are ordinary ones from here on.
+    writes = len(server.scripts)
+    await driver.sync_mac_blocks(upgraded, desired=blocks)
+    assert len(server.scripts) == writes + 1
+
+    assert _counts(await driver.sync_mac_blocks(_SERVER, desired=[])) == (0, 3)
+    assert server.entries == {}
+
+
+@pytest.mark.asyncio
+async def test_only_the_exact_text_is_adopted(driver, monkeypatch) -> None:
+    entries = {
+        _mac(1): "printer we banned",  # added by hand for a blocked address
+        _mac(2): "",  # added by hand with no text
+        _mac(3): "rogue",  # the block's text was edited before the upgrade
+        _mac(4): "Rogue",  # differs in case only
+        _mac(5): "rogue",  # blocked only since the upgrade
+    }
+    server = FakeFilterServer(entries, enabled=True)
+    monkeypatch.setattr(windows, "_run_ps", server)
+    upgraded = _upgraded(
+        (1, "rogue", True), (2, "rogue", True), (3, "edited", True), (4, "rogue", True)
+    )
+
+    result = await driver.sync_mac_blocks(upgraded, desired=[_block(n) for n in range(1, 6)])
+    assert _counts(result) == (0, 0)
+    assert server.entries == entries
+    assert {e["mac"] for e in result.others} == set(entries)
+
+
+@pytest.mark.asyncio
+async def test_a_block_removed_before_the_first_sync_still_loses_its_old_entry(
+    driver, monkeypatch
+) -> None:
+    server = FakeFilterServer(
+        {_mac(1): "rogue", _mac(2): "rogue", _mac(3): "by hand"}, enabled=False
+    )
+    monkeypatch.setattr(windows, "_run_ps", server)
+    # 1 was in force at the upgrade; 2 was already disabled or expired then.
+    upgraded = _upgraded((1, "rogue", True), (2, "rogue", False), (3, "rogue", True))
+
+    result = await driver.sync_mac_blocks(upgraded, desired=[])
+    assert _counts(result) == (0, 1)
+    assert server.entries == {_mac(2): "rogue", _mac(3): "by hand"}
+    assert server.enabled is False  # nothing is blocked, so it stays off
+
+
+@pytest.mark.asyncio
+async def test_the_upgrade_remembers_the_blocks_and_the_first_sync_forgets_them(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The migration's snapshot holds the text 1.0.0 to 1.1.1 wrote, and the
+    periodic sync reaches a server with a snapshot even with nothing blocked."""
+    from app.drivers.dhcp.base import MACSyncResult
+    from app.tasks import dhcp_mac_blocks
+    from tests.test_dhcp_agentless_intervals_4759 import _use_test_db
+
+    path = Path(__file__).parents[1] / "alembic/versions" / _MIGRATION
+    spec = importlib.util.spec_from_file_location("mig_6180", path)
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    srv, _scope, _subnet = await _fixture(db_session)
+    group_id, srv_id = srv.server_group_id, srv.id
+    past = datetime.now(UTC) - timedelta(days=1)
+    for n, extra in enumerate(
+        (
+            {"reason": "rogue", "description": "lost laptop"},
+            {"reason": "rogue", "description": ""},
+            {"enabled": False},
+            {"expires_at": past},
+        ),
+        start=1,
+    ):
+        db_session.add(DHCPMACBlock(group_id=group_id, mac_address=f"02:00:00:00:00:0{n}", **extra))
+    await db_session.flush()
+    await db_session.execute(text(migration.SNAPSHOT_LEGACY_BLOCKS))
+    await db_session.commit()
+
+    db_session.expire_all()
+    row = await db_session.get(DHCPServer, srv_id)
+    assert row is not None and row.deny_legacy_blocks is not None
+    assert sorted((r["mac"], r["text"], r["active"]) for r in row.deny_legacy_blocks) == [
+        ("02:00:00:00:00:01", "lost laptop", True),
+        ("02:00:00:00:00:02", "rogue", True),
+        ("02:00:00:00:00:03", "other", False),
+        ("02:00:00:00:00:04", "other", False),
+    ]
+
+    for block in (await db_session.execute(select(DHCPMACBlock))).scalars():
+        await db_session.delete(block)
+    await db_session.commit()
+    seen: list[Any] = []
+
+    class _Drv:
+        async def sync_mac_blocks(self, server: Any, *, desired: Any) -> MACSyncResult:
+            seen.append(server.deny_legacy_blocks)
+            return MACSyncResult(removed=1, deny_enabled=False)
+
+    monkeypatch.setattr(dhcp_mac_blocks, "get_driver", lambda _name: _Drv())
+    _use_test_db(monkeypatch, dhcp_mac_blocks)
+    await dhcp_mac_blocks._run_sync(force=True)
+
+    assert len(seen) == 1 and len(seen[0]) == 4
+    db_session.expire_all()
+    row = await db_session.get(DHCPServer, srv_id)
+    assert row is not None and row.deny_legacy_blocks is None
 
 
 @pytest.mark.asyncio

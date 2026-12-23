@@ -14,8 +14,8 @@ function ReadState({ server }: { server: DHCPServerDenyEntries }) {
 }
 
 /**
- * Deny entries on each Windows DHCP server that SpatiumDDI did not add
- * (#6180). Read-only: SpatiumDDI never changes or removes them.
+ * Deny entries on each Windows DHCP server that SpatiumDDI does not treat as
+ * its own (#6180). Read-only: SpatiumDDI never changes or removes them.
  */
 export function ServerDenyEntries({
   servers,
@@ -27,7 +27,7 @@ export function ServerDenyEntries({
   if (error) {
     return (
       <div className="rounded-lg border p-3 text-sm">
-        <ListReadError error={error} what="the entries added on the servers" />
+        <ListReadError error={error} what="the other entries on the servers" />
       </div>
     );
   }
@@ -35,11 +35,13 @@ export function ServerDenyEntries({
   return (
     <section className="space-y-2">
       <div>
-        <h3 className="text-sm font-semibold">Added on the server</h3>
+        <h3 className="text-sm font-semibold">Other entries on the server</h3>
         <p className="text-xs text-muted-foreground">
-          Windows DHCP Deny list entries that SpatiumDDI did not add. It leaves
-          them alone. A block turns the Deny list on, so these are enforced too.
-          Change them on the Windows server.
+          Windows DHCP Deny list entries that SpatiumDDI does not recognise as
+          its own: added on the server, or left by a release before 1.1.2 and no
+          longer matching a block, such as one lifted before the upgrade.
+          SpatiumDDI leaves them alone. A block turns the Deny list on, so these
+          are enforced too. Remove them on the Windows server.
         </p>
       </div>
       {servers.map((server) => (

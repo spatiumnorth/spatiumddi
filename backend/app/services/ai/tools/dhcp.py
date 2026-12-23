@@ -762,7 +762,8 @@ class ListDHCPMACBlocksArgs(BaseModel):
         "blocked?', 'list lost/stolen entries', or 'when does the "
         "quarantine expire?'. With group_id (and no enabled / reason "
         "filter) it also lists, as source 'added_on_server', the Deny "
-        "entries a Windows server holds that SpatiumDDI did not add: "
+        "entries a Windows server holds that SpatiumDDI does not recognise "
+        "as its own (added there, or left by a release before 1.1.2): "
         "read-only, as of the last sync."
     ),
     args_model=ListDHCPMACBlocksArgs,

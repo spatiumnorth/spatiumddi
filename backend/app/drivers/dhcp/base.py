@@ -180,7 +180,7 @@ class MACSyncResult:
     deny_enabled: bool | None = None
     #: True when this sync switched the deny list on.
     enabled_now: bool = False
-    #: Deny entries SpatiumDDI did not add, as ``{"mac", "description"}``.
+    #: Deny entries that are not SpatiumDDI's, as ``{"mac", "description"}``.
     #: They are never removed.
     others: tuple[dict[str, str], ...] = ()
 

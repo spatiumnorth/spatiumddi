@@ -224,7 +224,7 @@ class ServerDenyEntries(BaseModel):
 async def list_server_deny_entries(
     group_id: uuid.UUID, db: DB, _: CurrentUser
 ) -> list[ServerDenyEntries]:
-    """Deny entries on each Windows server that SpatiumDDI did not add.
+    """Deny entries on each Windows server that are not SpatiumDDI's.
 
     Read-only, and from what the last sync saw: no call to the server.
     """

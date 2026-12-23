@@ -11370,7 +11370,7 @@ export interface DHCPMACBlock {
   ipam_matches: DHCPMACBlockIPAMMatch[];
 }
 
-/** What a Windows server's Deny list holds that SpatiumDDI did not add. */
+/** What a Windows server's Deny list holds that is not SpatiumDDI's. */
 export interface DHCPServerDenyEntries {
   server_id: string;
   server_name: string;

@@ -456,29 +456,50 @@ def _ps_failover_op(data: dict[str, Any]) -> str:
 # The deny filter list and whether Windows applies it (#6180).
 # Starts the description of every Deny entry SpatiumDDI adds. Only an entry
 # that still starts with it is ever removed; anything else, including what
-# releases before 1.1.2 wrote, is somebody else's and stays (#6180).
+# releases before 1.1.2 wrote, is somebody else's and stays (#6180). The one
+# exception is ``DHCPServer.deny_legacy_blocks``: see ``sync_mac_blocks``.
 MAC_BLOCK_MARKER = "[SpatiumDDI] "
-_MAC_BLOCK_DESCRIPTION_MAX = 200
+# Windows keeps this many UTF-16 units of a filter's description and silently
+# drops the rest.
+_FILTER_DESCRIPTION_MAX = 127
 
 
 def _deny_description(block: MACBlockDef) -> str:
     text = " ".join((block.description or block.reason or "").split())
-    return (MAC_BLOCK_MARKER + text)[:_MAC_BLOCK_DESCRIPTION_MAX]
+    return _as_windows_keeps(MAC_BLOCK_MARKER + text)
 
 
+def _as_windows_keeps(description: str) -> str:
+    units = description.encode("utf-16-le", "replace")[: _FILTER_DESCRIPTION_MAX * 2]
+    # A cut through a surrogate pair reads back as U+FFFD.
+    return units.decode("utf-16-le", "replace")
+
+
+# Base64 of UTF-8, so a description outside the console code page reads back as
+# written and can be compared.
 _PS_READ_DENY_FILTER = """
 $ErrorActionPreference = 'Stop'
 $entries = @(Get-DhcpServerv4Filter -List Deny |
     ForEach-Object { [PSCustomObject]@{ mac = [string]$_.MacAddress; description = [string]$_.Description } })
-[PSCustomObject]@{ enabled = [bool](Get-DhcpServerv4FilterList).Deny; entries = $entries } |
+$json = [PSCustomObject]@{ enabled = [bool](Get-DhcpServerv4FilterList).Deny; entries = $entries } |
     ConvertTo-Json -Compress -Depth 3
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
 """
+
+
+def _decode_filter_read(output: str) -> str:
+    try:
+        return base64.b64decode((output or "").strip(), validate=True).decode("utf-8")
+    except ValueError as exc:
+        raise RuntimeError("deny filter read returned no usable output") from exc
 
 
 def _ps_apply_deny_filter(ops: Sequence[dict[str, str]], enable: bool) -> str:
     """One script applying ``ops`` to the deny filter, then enabling the list.
 
-    ``Remove-DhcpServerv4Filter`` has no ``-List`` parameter. Each op is tried
+    ``Remove-DhcpServerv4Filter`` has no ``-List`` parameter. ``adopt``
+    rewrites an entry's description with ``Add ... -Force``, which replaces it
+    in place, so the address is never unblocked in between. Each op is tried
     on its own and counted only if Windows accepted it. Values travel as a
     base64 JSON payload, never as script text.
     """
@@ -490,6 +511,7 @@ $added = 0; $removed = 0; $errors = @()
 foreach ($o in $ops) {{
     try {{
         if ($o.op -eq 'remove') {{ Remove-DhcpServerv4Filter -MacAddress $o.mac; $removed++ }}
+        elseif ($o.op -eq 'adopt') {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc -Force }}
         else {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc; $added++ }}
     }} catch {{ $errors += "$($o.op) $($o.mac): $($_.Exception.Message)" }}
 }}
@@ -1162,8 +1184,17 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
         block, turns the Deny list on — Windows ignores the entries of a
         disabled list (#6180). That also enforces entries somebody else
         added; those are never changed or removed, a desired MAC that has one
-        is not added again, and they come back in ``others``. SpatiumDDI never
-        turns the list off. Filters are server-global on Windows, so this
+        is not added again, and they come back in ``others``.
+
+        One kind of unmarked entry is ours: what a release before 1.1.2 wrote
+        for a block that existed at the upgrade (``server.deny_legacy_blocks``,
+        each ``{mac, text, active}``). Its description must be exactly that
+        block's text, as Windows cut it. Such an entry gets the marker if the
+        address is still blocked, and is removed if the block was in force at
+        the upgrade and is gone now. The caller forgets the list after one
+        successful sync.
+
+        SpatiumDDI never turns the list off. Filters are server-global on Windows, so this
         covers every scope.
 
         Counts only what Windows accepted. Raises :class:`MACSyncError` when
@@ -1186,7 +1217,7 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
             _PS_READ_DENY_FILTER,
             connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC,
         )
-        state = _load_json_object(state_raw, "deny filter read")
+        state = _load_json_object(_decode_filter_read(state_raw), "deny filter read")
         existing: dict[str, str] = {}
         for row in _as_list(state.get("entries")):
             mac = str(row.get("mac") or "").upper()
@@ -1195,17 +1226,38 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
 
         to_add = sorted(set(desc_by_dash) - set(existing))
         ours = {m for m, d in existing.items() if d.startswith(MAC_BLOCK_MARKER)}
-        to_remove = sorted(ours - set(desc_by_dash))
+        to_adopt: list[str] = []
+        stale: list[str] = []
+        for row in getattr(server, "deny_legacy_blocks", None) or []:
+            mac = str(row.get("mac") or "").replace(":", "-").upper()
+            text = str(row.get("text") or "")
+            if mac in ours or not text or existing.get(mac) != _as_windows_keeps(text):
+                continue
+            if mac in desc_by_dash:
+                to_adopt.append(mac)
+            elif row.get("active"):
+                stale.append(mac)
+        to_remove = sorted((ours - set(desc_by_dash)) | set(stale))
         others = tuple(
-            {"mac": m, "description": d} for m, d in sorted(existing.items()) if m not in ours
+            {"mac": m, "description": d}
+            for m, d in sorted(existing.items())
+            if m not in ours and m not in to_adopt and m not in stale
         )
         enabled = state.get("enabled") is True
         enable = bool(desc_by_dash) and not enabled
-        if not to_add and not to_remove and not enable:
+        if not to_add and not to_remove and not to_adopt and not enable:
             return MACSyncResult(deny_enabled=enabled, others=others)
 
         ops: list[dict[str, str]] = [{"op": "remove", "mac": mac} for mac in to_remove]
         ops += [{"op": "add", "mac": mac, "desc": desc_by_dash[mac]} for mac in to_add]
+        ops += [
+            {
+                "op": "adopt",
+                "mac": mac,
+                "desc": _as_windows_keeps(MAC_BLOCK_MARKER + existing[mac]),
+            }
+            for mac in sorted(to_adopt)
+        ]
         added = removed = 0
         errors: list[str] = []
         chunks = _pack_filter_chunks(ops, enable)
@@ -1227,6 +1279,8 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
             enabled_deny_list=enable,
             removed_entries=[{"mac": m, "description": existing[m]} for m in to_remove],
             other_entries=len(others),
+            # Written by an earlier release; each shows here once.
+            adopted_entries=sorted(to_adopt),
         )
         outcome = MACSyncResult(
             added=added,

@@ -119,7 +119,7 @@ async def _run_sync(force: bool = False) -> dict[str, Any]:
                     ]
 
                 desired = by_group[gid]
-                if not desired and not server.mac_blocks_pushed:
+                if not desired and not server.mac_blocks_pushed and not server.deny_legacy_blocks:
                     # #4759 — nothing applies and nothing was pushed before:
                     # reading the filter list over WinRM would find nothing.
                     continue
@@ -166,6 +166,7 @@ async def _run_sync(force: bool = False) -> dict[str, Any]:
                 server,
                 mac_blocks_pushed=bool(desired),
                 deny_filter_state=deny_state(server.deny_filter_state, outcome, None),
+                deny_legacy_blocks=None,
             )
             warning = other_entries_warning(server.name, outcome)
             if outcome.enabled_now and warning:

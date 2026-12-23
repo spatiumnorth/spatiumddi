@@ -51,13 +51,13 @@ def other_entries_warning(server_name: str, result: MACSyncResult) -> str | None
     how = "This sync switched the Deny list on. " if result.enabled_now else ""
     return (
         f"{server_name}: {how}The Deny list also holds {len(result.others)} "
-        f"entr{'y' if len(result.others) == 1 else 'ies'} SpatiumDDI did not add ({macs}). "
+        f"entr{'y' if len(result.others) == 1 else 'ies'} SpatiumDDI does not recognise as its own ({macs}). "
         f"Windows enforces them and SpatiumDDI leaves them alone; see MAC Blocks."
     )
 
 
 async def server_deny_entries(db: AsyncSession, group_id: uuid.UUID) -> list[dict[str, Any]]:
-    """Per Windows server of the group, the stored entries SpatiumDDI did not add."""
+    """Per Windows server of the group, the stored entries that are not SpatiumDDI's."""
     servers = (
         await db.execute(
             select(DHCPServer)
