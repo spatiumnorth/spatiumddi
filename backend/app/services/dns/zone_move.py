@@ -1014,6 +1014,17 @@ async def assemble_move_plan(
     plan.warnings.extend(notes)
     plan.warnings.extend(n for n in others.notes if n not in plan.warnings)
 
+    # ── A zone type a Windows target cannot create (#6170, a refusal) ──
+    # Only with WinRM credentials, as at commit: without them nothing is created.
+    from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
+
+    cannot = zone_type_refusal(zone.zone_type)
+    if cannot and any(
+        t.driver == "windows_dns" for t in await _agentless_servers(db, target_group.id)
+    ):
+        cannot = f"Group {target_group.name!r}: {cannot}"
+        plan.record_type_refusal = " ".join(p for p in (plan.record_type_refusal, cannot) if p)
+
     # ── Records on a Windows source that the move would destroy (#6171) ──
     lost = await _unread_source_refusal(db, zone, shared.keep_ids | others.keep_ids)
     if lost:

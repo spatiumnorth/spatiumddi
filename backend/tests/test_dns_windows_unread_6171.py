@@ -309,3 +309,22 @@ async def test_creating_a_forward_zone_on_a_windows_group_is_422(
     assert resp.status_code == 422, resp.text
     assert "only creates primary zones" in resp.json()["detail"]
     assert zone_ops == []
+
+
+async def test_move_preview_says_a_windows_group_cannot_take_a_forward_zone(
+    client: AsyncClient, db_session: AsyncSession, zone_ops: list[str]
+) -> None:
+    token = await _token(db_session)
+    src, dst = await _group(db_session), await _group(db_session)
+    await _windows_server(db_session, dst)
+    zone = DNSZone(group_id=src.id, name="fwd.test.", zone_type="forward", forwarders=["192.0.2.1"])
+    db_session.add(zone)
+    await db_session.commit()
+    resp = await client.post(
+        f"/api/v1/dns/groups/{src.id}/zones/{zone.id}/move/preview",
+        json={"target_group_id": str(dst.id)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert "only creates primary zones" in resp.json()["record_type_refusal"]
+    assert zone_ops == []
