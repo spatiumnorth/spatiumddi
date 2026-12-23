@@ -1338,8 +1338,9 @@ def _maybe_apply_firewall(
                 profile=profile.name,
                 body_hash=body_hash[:12],
             )
-        # #6298 — nothing to write over one an earlier boot left.
-        appliance_state.drop_leftover_trigger(_NFT_TRIGGER_PATH)
+        else:
+            # #6298 — nothing to write over one an earlier boot left.
+            appliance_state.drop_leftover_trigger(_NFT_TRIGGER_PATH)
         return body_hash
 
     try:
@@ -2409,8 +2410,6 @@ def heartbeat_once(
     # .state sidecar that collect() ships on the next heartbeat; the
     # backend then settles cluster_role + clears the desired-state.
     desired_cluster_role = body_out.get("desired_cluster_role")
-    # #6298 — first, so what follows sees only a join or leave of this boot.
-    appliance_state.drop_leftover_cluster_triggers()
     if desired_cluster_role != "member":
         _join_firewall_gate.clear()
     if desired_cluster_role == "member":
@@ -2455,6 +2454,9 @@ def heartbeat_once(
         #      clear the next promote's desired-state before its join fired.
         appliance_state.reset_cluster_join_attempts()
         appliance_state.mark_cluster_join_state_consumed()
+    # #6298 — last: a wanted join or leave was just renamed over an earlier
+    # boot's, so what is still left from one is not wanted, or is held.
+    appliance_state.drop_leftover_cluster_triggers()
 
     # #272 Phase 9b — guided etcd restore. The backend stamps
     # ``desired_restore_snapshot`` only on the seed row (after a superadmin

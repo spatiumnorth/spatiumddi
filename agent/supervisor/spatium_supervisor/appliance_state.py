@@ -2915,8 +2915,8 @@ def maybe_fire_cluster_join(
     Strict appliance-only gate (mirrors ``maybe_fire_reboot``).
     Idempotent via trigger-file presence — once written, we don't
     stack writes until the host runner consumes it (renaming to
-    ``.done`` / ``.failed``). One an earlier boot left is removed by
-    ``drop_leftover_cluster_triggers`` first (#6298). The trigger payload is three lines: the
+    ``.done`` / ``.failed``). One an earlier boot left does not count: the
+    new one is renamed over it (#6298). The trigger payload is three lines: the
     ``_CLUSTER_JOIN_CONFIRM`` guardrail marker, then ``server_url``,
     then ``join_token``. The runner refuses any trigger whose first
     line isn't the marker, so a stray file can't fire a wipe.
@@ -2953,7 +2953,7 @@ def maybe_fire_cluster_join(
     if any(c in server_url or c in join_token for c in ("\n", "\r")):
         log.warning("supervisor.cluster_join.rejected_control_char_in_payload")
         return False
-    if _CLUSTER_JOIN_TRIGGER_FILE.exists():
+    if _trigger_pending(_CLUSTER_JOIN_TRIGGER_FILE):
         return False
     # #590 — don't re-run a join the runner has already finished (or is still
     # running). The trigger file is gone in both cases, so it cannot tell us.
@@ -3017,11 +3017,14 @@ def maybe_fire_cluster_join(
 
 
 def drop_leftover_cluster_triggers() -> None:
-    """#6298 — remove a join or leave trigger an earlier boot left, whatever
-    the control plane wants now. Never kept and never written over: its runner
-    wipes this node's cluster identity, and its token and target are old. When
-    the change is still wanted, ``maybe_fire_cluster_join`` / ``_leave`` write
-    a new one, after their own checks and the heartbeat's gates."""
+    """#6298 — remove a join or leave trigger an earlier boot left and nothing
+    wrote over in this pass, whatever the control plane wants: its runner
+    wipes this node's cluster identity, and its token and target are old.
+
+    Call it AFTER ``maybe_fire_cluster_join`` / ``_leave``, never before. A
+    wanted change is renamed over the leftover, which the path unit sees as
+    one event. Removing first starts the runner (skipped, no file), and a
+    trigger written while that run is still ending is never seen."""
     if detect_deployment_kind() != "appliance":
         return
     drop_leftover_trigger(_CLUSTER_JOIN_TRIGGER_FILE)
@@ -3033,7 +3036,9 @@ def cluster_leave_pending() -> bool:
     started: appliance, no trigger file waiting, host runner not ``leaving`` /
     ``left``. The window in which the node's k3s (and so its apiserver) is
     still up, and the one ``maybe_fire_cluster_leave`` may act in (#1261)."""
-    if detect_deployment_kind() != "appliance" or _CLUSTER_LEAVE_TRIGGER_FILE.exists():
+    if detect_deployment_kind() != "appliance" or _trigger_pending(
+        _CLUSTER_LEAVE_TRIGGER_FILE
+    ):
         return False
     state, _target = read_cluster_join_state()
     return state not in ("leaving", "left")
@@ -3062,7 +3067,7 @@ def maybe_fire_cluster_leave(desired_cluster_role: str | None) -> bool:
         return False
     if desired_cluster_role != "none":
         return False
-    if _CLUSTER_LEAVE_TRIGGER_FILE.exists():
+    if _trigger_pending(_CLUSTER_LEAVE_TRIGGER_FILE):
         return False
     # #590 — same window as the join: do_leave renames its trigger away, but
     # ``desired_cluster_role`` stays "none" until the backend sees a ``left``

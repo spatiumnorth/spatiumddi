@@ -251,6 +251,22 @@ def test_the_in_pod_firewall_removes_a_leftover_once_its_body_is_applied(
     assert not host.firewall.exists()
 
 
+def test_the_in_pod_refire_survives_a_boot_record_that_cannot_be_written(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full disk: the trigger lands, its record does not. It must not be
+    removed in the same pass as a leftover."""
+    monkeypatch.setattr(appliance_state, "read_boot_id", lambda: BOOT)
+    log = structlog.get_logger("t")
+    hb._maybe_apply_firewall({"roles": []}, log, [])
+    host.load_firewall()
+    (host.root / "firewall-applied-status").write_text("error:apply\n")
+    monkeypatch.setattr(appliance_state, "record_trigger_boot", lambda _f: None)
+    (host.root / "firewall-pending.boot").write_text(OLD_BOOT + "\n")
+    hb._maybe_apply_firewall({"roles": []}, log, [])
+    assert host.firewall.exists()
+
+
 # -- cluster join and leave, over whole heartbeats ----------------------------
 
 
@@ -337,6 +353,33 @@ def test_a_wanted_leave_is_written_anew_after_its_gates(
     held[0] = False
     _beat(node, {"desired_cluster_role": "none"})
     assert "2026-01-01" not in leave.read_text()
+
+
+@pytest.mark.parametrize("what", ["join", "leave"])
+def test_a_wanted_change_is_renamed_over_a_leftover_never_removed_first(
+    node: Host, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """An unlink starts the runner, and the path unit does not see a file
+    written while that skipped run is ending."""
+    if what == "join":
+        _old_join(node)
+        trigger, response = node.join, _promote()
+    else:
+        trigger, response = _old_leave(node), {"desired_cluster_role": "none"}
+        monkeypatch.setattr(hb._leave_sync_gate, "hold", lambda *a, **k: False)
+        monkeypatch.setattr(hb._leave_primary_gate, "hold", lambda *a, **k: False)
+    old = trigger.read_text()
+    removed: list[Path] = []
+    real_unlink = Path.unlink
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        removed.append(self)
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    _beat(node, response)
+    assert trigger.read_text() != old
+    assert trigger not in removed
 
 
 def test_a_leave_of_this_boot_is_left_alone(node: Host) -> None:
