@@ -3096,10 +3096,11 @@ export function CreateSubnetModal({
   );
   // DDNS state — a new subnet inherits unless the operator opts out (#2475)
   const [ddnsInherit, setDdnsInherit] = useState(true);
+  const tenantUser = useTenantUser();
   const { data: effectiveDdns, isError: effectiveDdnsError } = useQuery({
     queryKey: ["effective-ddns-block", blockId],
     queryFn: () => ipamApi.getEffectiveBlockDdns(blockId),
-    enabled: !!blockId,
+    enabled: !tenantUser && !!blockId,
     staleTime: 30_000,
   });
   const [ddnsEnabled, setDdnsEnabled] = useState(false);
@@ -3159,6 +3160,7 @@ export function CreateSubnetModal({
   const { data: subnetTemplates, isFetching: templatesFetching } = useQuery({
     queryKey: ["ipam-templates", "subnet"],
     queryFn: () => ipamApi.listTemplates({ applies_to: "subnet" }),
+    enabled: !tenantUser,
     staleTime: 0,
     refetchOnMount: "always",
   });
@@ -3229,6 +3231,7 @@ export function CreateSubnetModal({
   } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
     // Defaults are pre-filled and sent: re-read them on open, so a default
     // another client changed is not sent as it was (#4308).
     staleTime: 0,
@@ -3255,7 +3258,6 @@ export function CreateSubnetModal({
   const cfPending = cfDefsFetching || parentFieldsFetching;
   const cfFailed = cfDefsFailed || parentFieldsFailed;
   // A tenant user's definitions read is refused; the section says so (#6027).
-  const tenantUser = useTenantUser();
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
@@ -3673,7 +3675,7 @@ export function CreateSubnetModal({
         <DdnsSettingsSection
           inherit={ddnsInherit}
           effective={effectiveDdns ?? null}
-          effectiveUnreadable={effectiveDdnsError}
+          effectiveUnreadable={effectiveDdnsError || tenantUser}
           onInheritChange={setDdnsInherit}
           enabled={ddnsEnabled}
           policy={ddnsPolicy}
@@ -4088,10 +4090,11 @@ export function AddAddressModal({
   // reload before the real state is known.
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
   const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
+  const tenantUser = useTenantUser();
   const { data: dhcpScopes = [], error: dhcpScopesError } = useQuery({
     queryKey: ["dhcp-scopes-subnet", subnetId],
     queryFn: () => dhcpApi.listScopesBySubnet(subnetId),
-    enabled: dhcpOn,
+    enabled: dhcpOn && !tenantUser,
   });
   const poolQueries = useQueries({
     queries: dhcpScopes.map((sc) => ({
@@ -4153,6 +4156,7 @@ export function AddAddressModal({
   } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
     queryFn: () => customFieldsApi.list("ip_address"),
+    enabled: !tenantUser,
     // Defaults are pre-filled and sent: re-read them on open, so a default
     // another client changed is not sent as it was (#4308).
     staleTime: 0,
@@ -4176,12 +4180,11 @@ export function AddAddressModal({
     queryKey: ["effective-dns-subnet", subnetId],
     queryFn: () => ipamApi.getEffectiveSubnetDns(subnetId),
     // Refused to every tenant user (#6027).
-    enabled: !useTenantUser(),
+    enabled: !tenantUser,
     staleTime: 0,
     refetchOnMount: "always",
   });
   // The alias routes refuse every tenant user (#5977).
-  const tenantUser = useTenantUser();
   const tenantRefusal = useTenantRefusal();
   // Issue #25 — split-horizon mode flips the modal into multi-zone
   // picker rendering. Read straight off the subnet row.
@@ -4747,6 +4750,13 @@ export function AddAddressModal({
             <div />
           )}
         </div>
+        {dhcpOn && needsDhcpScope && tenantUser && (
+          <p className="text-xs text-muted-foreground">
+            DHCP scopes are not available to tenant users. Whether this subnet
+            has one is not known here; the server says if it cannot make the
+            reservation.
+          </p>
+        )}
         {dhcpOn && needsDhcpScope && dhcpScopesError && (
           <p className="text-xs text-muted-foreground">
             <ListReadError
@@ -4759,6 +4769,7 @@ export function AddAddressModal({
         )}
         {dhcpOn &&
           needsDhcpScope &&
+          !tenantUser &&
           !dhcpScopesError &&
           dhcpScopes.length === 0 && (
             <div className="rounded-md border bg-amber-500/10 border-amber-500/40 px-3 py-2 text-xs">
@@ -5732,6 +5743,7 @@ export function SubnetDetail({
   onSubnetEdited: (updated: Subnet) => void;
   onSubnetDeleted?: () => void;
 }) {
+  const tenantUser = useTenantUser();
   const qc = useQueryClient();
   // #2135 — everything DNS on this panel (zone-name reads, the DNS column,
   // the Sync DNS entries, the Aliases tab) goes with core.dns.
@@ -5752,7 +5764,7 @@ export function SubnetDetail({
       );
       return lists.flat();
     },
-    enabled: dnsOn && subnetDnsGroupIds.length > 0,
+    enabled: dnsOn && !tenantUser && subnetDnsGroupIds.length > 0,
   });
   const zoneNameById = useMemo(() => {
     const m: Record<string, string> = {};
@@ -5806,7 +5818,7 @@ export function SubnetDetail({
     queryKey: ["dns-sync-summary", subnet.id],
     queryFn: () => ipamApi.dnsSyncSummary(subnet.id),
     refetchOnMount: "always",
-    enabled: dnsOn,
+    enabled: dnsOn && !tenantUser,
   });
   // Effective-permission self-introspection (#449). Drives gray-out of
   // edit affordances on addresses the operator can't write — the server
@@ -5824,7 +5836,7 @@ export function SubnetDetail({
   const { data: addressSetsData, error: addressSetsError } = useQuery({
     queryKey: ["address-sets", subnet.id],
     queryFn: () => addressSetsApi.list({ subnet_id: subnet.id }),
-    enabled: addressSetsOn,
+    enabled: addressSetsOn && !tenantUser,
   });
   const addressSets = useMemo(
     () => (addressSetsOn ? (addressSetsData ?? []) : []),
@@ -6032,7 +6044,6 @@ export function SubnetDetail({
   // NAT tab, the per-address NAT badges and the mappings modal all go.
   // The DHCP Pools, Aliases, Address Sets, NAT and BGP tabs show only routes
   // that refuse a tenant user, so they are not offered one (#6027).
-  const tenantUser = useTenantUser();
   const natOn = useModuleOn("ipam.nat") && !tenantUser;
   const [natModalIp, setNatModalIp] = useState<IPAddress | null>(null);
   const [selectedIpIds, setSelectedIpIds] = useState<Set<string>>(new Set());
@@ -6120,6 +6131,7 @@ export function SubnetDetail({
   const { data: subnetNetworkContext } = useQuery({
     queryKey: ["subnet-network-context", subnet.id],
     queryFn: () => networkApi.getSubnetNetworkContext(subnet.id),
+    enabled: !tenantUser,
     staleTime: 30_000,
   });
 
@@ -6157,7 +6169,7 @@ export function SubnetDetail({
   const { data: dhcpScopes = [] } = useQuery({
     queryKey: ["dhcp-scopes-subnet", subnet.id],
     queryFn: () => dhcpApi.listScopesBySubnet(subnet.id),
-    enabled: dhcpOn && canReadScopes,
+    enabled: dhcpOn && !tenantUser && canReadScopes,
   });
   const allPoolQueries = useQueries({
     queries: dhcpScopes.map((sc) => ({
@@ -6217,7 +6229,7 @@ export function SubnetDetail({
     queryKey: ["dns-sync-preview", "subnet", subnet.id],
     queryFn: () => ipamApi.dnsSyncPreview(subnet.id),
     staleTime: 30_000,
-    enabled: dnsOn,
+    enabled: dnsOn && !tenantUser,
   });
   const outOfSyncIpIds = new Set<string>([
     ...(dnsDrift?.missing.map((m) => m.ip_id) ?? []),
@@ -9446,9 +9458,11 @@ function EditSubnetModalForm({
   const [ddnsInherit, setDdnsInherit] = useState(
     subnet.ddns_inherit_settings ?? true,
   );
+  const tenantUser = useTenantUser();
   const { data: effectiveDdns, isError: effectiveDdnsError } = useQuery({
     queryKey: ["effective-ddns-subnet", subnet.id],
     queryFn: () => ipamApi.getEffectiveSubnetDdns(subnet.id),
+    enabled: !tenantUser,
     staleTime: 30_000,
   });
   const [ddnsEnabled, setDdnsEnabled] = useState(subnet.ddns_enabled ?? false);
@@ -9561,6 +9575,7 @@ function EditSubnetModalForm({
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
   });
 
   // Effective (inherited) tags + custom_fields from the Block/Space ancestor
@@ -10103,7 +10118,7 @@ function EditSubnetModalForm({
         <DdnsSettingsSection
           inherit={ddnsInherit}
           effective={effectiveDdns ?? null}
-          effectiveUnreadable={effectiveDdnsError}
+          effectiveUnreadable={effectiveDdnsError || tenantUser}
           onInheritChange={setDdnsInherit}
           enabled={ddnsEnabled}
           policy={ddnsPolicy}
@@ -10809,15 +10824,17 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   // reload before the real state is known.
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
   const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
+  const tenantUser = useTenantUser();
   const { data: dhcpScopes = [], error: dhcpScopesError } = useQuery({
     queryKey: ["dhcp-scopes-subnet", address.subnet_id],
     queryFn: () => dhcpApi.listScopesBySubnet(address.subnet_id),
-    enabled: needsDhcpScope && dhcpOn,
+    enabled: needsDhcpScope && dhcpOn && !tenantUser,
   });
 
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
     queryFn: () => customFieldsApi.list("ip_address"),
+    enabled: !tenantUser,
   });
 
   // Fetch effective DNS for the subnet this IP belongs to
@@ -10838,6 +10855,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
     queryFn: () => ipamApi.listAliases(address.id),
+    enabled: !tenantRefusal,
   });
   const [newAliasName, setNewAliasName] = useState("");
   const [newAliasType, setNewAliasType] = useState<"CNAME" | "A">("CNAME");
@@ -11321,6 +11339,13 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
             Mirrors AddAddressModal, incl. the #472 inline create-scope
             escape hatch. There is no scope picker (#1629): the server
             picks the subnet's sole matching scope itself. */}
+        {dhcpOn && needsDhcpScope && tenantUser && (
+          <p className="text-xs text-muted-foreground">
+            DHCP scopes are not available to tenant users. Whether this subnet
+            has one is not known here; the server says if it cannot make the
+            reservation.
+          </p>
+        )}
         {dhcpOn && needsDhcpScope && dhcpScopesError && (
           <p className="text-xs text-muted-foreground">
             <ListReadError
@@ -11333,6 +11358,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
         )}
         {dhcpOn &&
           needsDhcpScope &&
+          !tenantUser &&
           !dhcpScopesError &&
           dhcpScopes.length === 0 && (
             <div className="rounded-md border bg-amber-500/10 border-amber-500/40 px-3 py-2 text-xs">
@@ -11444,7 +11470,9 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                 while the IP is an orphan and come back when it is restored;
                 they are deleted when the IP is purged.
               </p>
-              {existingAliases.length === 0 ? (
+              {tenantRefusal ? (
+                <TenantRefusedNote what="DNS aliases are" />
+              ) : existingAliases.length === 0 ? (
                 existingAliasesError ? (
                   <p role="alert" className="text-xs">
                     <ListReadError
@@ -12555,9 +12583,11 @@ export function BulkEditAddressesModal({
   const [icon, setIcon] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const tenantUser = useTenantUser();
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
     queryFn: () => customFieldsApi.list("ip_address"),
+    enabled: !tenantUser,
   });
 
   // Same shape the single-address modal uses: load the effective DNS config
@@ -12573,7 +12603,7 @@ export function BulkEditAddressesModal({
   } = useQuery({
     queryKey: ["effective-dns-subnet", subnetId ?? "none"],
     queryFn: () => ipamApi.getEffectiveSubnetDns(subnetId as string),
-    enabled: !!subnetId,
+    enabled: !tenantUser && !!subnetId,
     staleTime: 0,
     refetchOnMount: "always",
   });
@@ -13427,6 +13457,7 @@ function RecordsNote({
   extraZones = 0,
   loading,
   error,
+  withheld = false,
 }: {
   records: string[];
   // Additional zones the host record is also published into; the row
@@ -13434,12 +13465,18 @@ function RecordsNote({
   extraZones?: number;
   loading: boolean;
   error: unknown;
+  /** The aliases were not read because the API refuses a tenant user. */
+  withheld?: boolean;
 }) {
   if (loading) return null;
-  const refused = error ? (
+  const unread = withheld ? (
+    "This address's DNS aliases are not available to tenant users."
+  ) : error ? (
+    <ListReadError error={error} what="this address's DNS aliases" />
+  ) : null;
+  const refused = unread ? (
     <p className="mt-1 text-xs text-muted-foreground">
-      <ListReadError error={error} what="this address's DNS aliases" /> Its
-      records may still be removed with it.
+      {unread} Its records may still be removed with it.
     </p>
   ) : null;
   if (records.length === 0) return refused;
@@ -13497,10 +13534,11 @@ export function DeleteOrOrphanModal({
   // fail or be refused without the dialog losing its choices.
   const host = rowHost(address);
   const hasAliases = address.alias_count !== 0;
+  const tenantUser = useTenantUser();
   const aliasesQ = useQuery({
     queryKey: ["address-aliases", address.id],
     queryFn: () => ipamApi.listAliases(address.id),
-    enabled: hasAliases,
+    enabled: hasAliases && !tenantUser,
     retry: false,
   });
   const records: string[] = [];
@@ -13524,6 +13562,7 @@ export function DeleteOrOrphanModal({
       extraZones={extraZones}
       loading={hasAliases && aliasesQ.isLoading}
       error={hasAliases ? aliasesQ.error : null}
+      withheld={hasAliases && tenantUser}
     />
   );
   return (
@@ -14444,6 +14483,7 @@ export function CreateBlockModal({
     queryFn: () => ipamApi.listBlocks(spaceId),
   });
 
+  const tenantUser = useTenantUser();
   const {
     data: cfDefs = [],
     isFetching: cfDefsFetching,
@@ -14452,6 +14492,7 @@ export function CreateBlockModal({
   } = useQuery({
     queryKey: ["custom-fields", "ip_block"],
     queryFn: () => customFieldsApi.list("ip_block"),
+    enabled: !tenantUser,
     // Defaults are pre-filled and sent: re-read them on open, so a default
     // another client changed is not sent as it was (#4308).
     staleTime: 0,
@@ -14478,7 +14519,6 @@ export function CreateBlockModal({
   const cfPending = cfDefsFetching || parentFieldsFetching;
   const cfFailed = cfDefsFailed || parentFieldsFailed;
   // A tenant user's definitions read is refused; the section says so (#6027).
-  const tenantUser = useTenantUser();
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
@@ -14493,6 +14533,7 @@ export function CreateBlockModal({
     {
       queryKey: ["ipam-templates", "block"],
       queryFn: () => ipamApi.listTemplates({ applies_to: "block" }),
+      enabled: !tenantUser,
       staleTime: 0,
       refetchOnMount: "always",
     },
@@ -14885,9 +14926,11 @@ function EditBlockModalForm({
   >("general");
   const tab = tabChoice === "dns" && !dnsOn ? "general" : tabChoice;
 
+  const tenantUser = useTenantUser();
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "ip_block"],
     queryFn: () => customFieldsApi.list("ip_block"),
+    enabled: !tenantUser,
   });
 
   // Effective (inherited) custom_fields from parent block(s) + space.
@@ -15809,9 +15852,11 @@ export function BlockDetailView({
     if (listedBlock) setBlock(listedBlock);
   }, [listedBlock]);
 
+  const tenantUser = useTenantUser();
   const { data: subnetCfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
   });
 
   const directSubnets = allSubnets.filter((s) => s.block_id === block.id);
@@ -17025,7 +17070,8 @@ function isMulticastCidr(cidr: string): boolean {
 }
 
 function BgpBlockPanel({ block }: { block: IPBlock }) {
-  const canRead = usePermissions().can("read", "bgp_lg_peer");
+  const tenantUser = useTenantUser();
+  const canRead = usePermissions().can("read", "bgp_lg_peer") && !tenantUser;
   const { data, isLoading } = useQuery({
     queryKey: ["bgp-lg-routes-by-block", block.id],
     queryFn: () =>
@@ -17072,7 +17118,8 @@ function MulticastGroupsPanel({
   space: IPSpace;
   block: IPBlock;
 }) {
-  const canRead = usePermissions().can("read", "multicast");
+  const tenantUser = useTenantUser();
+  const canRead = usePermissions().can("read", "multicast") && !tenantUser;
   const { data, isLoading } = useQuery({
     queryKey: ["multicast-groups", "by-space", space.id],
     queryFn: () =>
@@ -17205,9 +17252,11 @@ export function SpaceTableView({
     queryFn: () => ipamApi.listSubnets({ space_id: space.id }),
   });
 
+  const tenantUser = useTenantUser();
   const { data: subnetCfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
   });
 
   // Selection holds either ``subnet:<id>`` or ``block:<id>`` so a single
@@ -18135,9 +18184,11 @@ export function BulkEditSubnetsModal({
   const [editCustomFields, setEditCustomFields] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const tenantUser = useTenantUser();
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
   });
 
   const mut = useMutation({

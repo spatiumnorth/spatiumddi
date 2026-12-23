@@ -36,6 +36,7 @@ import { AgentBootstrapKeysSection } from "@/components/AgentBootstrapKeysSectio
 import { BrandLogo } from "@/components/BrandLogo";
 import { usePublicSettings } from "@/hooks/usePublicSettings";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { PERMISSIONS_UNREADABLE, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 
@@ -1422,7 +1423,10 @@ export function SettingsPage() {
     queryFn: settingsApi.get,
   });
 
+  // Refused to every tenant user, and each refusal is an audit row (#6316).
+  const tenantUser = useTenantUser();
   const { data: defaults } = useQuery({
+    enabled: !tenantUser,
     queryKey: ["settings-defaults"],
     queryFn: settingsApi.getDefaults,
     staleTime: Infinity,
