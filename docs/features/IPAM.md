@@ -2722,6 +2722,7 @@ distinct from DNSZone (records SpatiumDDI serves vs. registry-side metadata).
 
 - Data model: `domain` table tracking registrar / registrant / expiry / DNSSEC status / nameservers
 - **RDAP refresh** — TLD → RDAP-base lookup driven by the IANA bootstrap registry (`data.iana.org/rdap/dns.json`), cached 6 h; routes `.com` → `rdap.verisign.com/com/v1/`, etc.
+- **Never looked up** — until a registry has answered, the list and the domain's page say *Not checked* rather than "Unsigned" (the Domains dashboard card counts such rows apart from the healthy ones). The API's `dnssec_status` is `signed`, `unsigned` or `unknown`; `dnssec_signed` stays a boolean and is `false` both for unsigned and for unknown, so read `dnssec_status`. A lookup that fails later keeps the earlier answer
 - **Nameserver drift** — operator-pinned expected list vs. registry-advertised list, with a side-by-side diff panel
 - **Alert rules** — `domain_expiring` (severity escalation around `threshold_days`), `domain_nameserver_drift`, `domain_registrar_changed`, `domain_dnssec_status_changed`
 - Per-row expiry countdown badges (green > 90 d / amber 30–90 d / red < 30 d / dark-red expired)
