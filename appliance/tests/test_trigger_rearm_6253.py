@@ -1,0 +1,219 @@
+"""#6253 — a trigger the ``.path`` watch missed is noticed and its runner started.
+
+A trigger written during a ``systemctl daemon-reload`` is never seen by a
+``PathChanged=`` unit. ``spatiumddi-trigger-rearm`` runs from a timer and starts
+such a runner. These tests run it against the shipped ``.path`` units and a fake
+``systemctl``.
+
+    python3 -m pytest appliance/tests/test_trigger_rearm_6253.py -v
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from datetime import UTC, datetime
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1] / "mkosi.extra"
+UNIT_DIR = ROOT / "etc/systemd/system"
+SCRIPT = ROOT / "usr/local/bin/spatiumddi-trigger-rearm"
+
+
+def _shipped() -> dict[str, tuple[str, list[tuple[str, str]]]]:
+    """``path unit -> (service, [(watched path, kind)])`` as shipped."""
+    units = {}
+    for unit in sorted(UNIT_DIR.glob("spatium*.path")):
+        service, watches = unit.stem + ".service", []
+        for line in unit.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key == "Unit":
+                service = value
+            elif key.startswith("Path"):
+                watches.append((value, key))
+        units[unit.name] = (service, watches)
+    return units
+
+
+PATH_CHANGED = {
+    name: (service, [p for p, _k in watches])
+    for name, (service, watches) in _shipped().items()
+    if any(kind == "PathChanged" for _p, kind in watches)
+}
+
+
+class Node:
+    def __init__(self, root: Path, module) -> None:
+        self.root = root
+        self.module = module
+        self.state: dict[str, str] = {}
+        self.started_at: dict[str, float] = {}
+        self.started: list[str] = []
+
+    def local(self, path: str) -> Path:
+        return self.root / "fs" / path.lstrip("/")
+
+    def write(self, path: str, age: float) -> Path:
+        target = self.local(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x\n")
+        os.utime(target, (time.time() - age, time.time() - age))
+        return target
+
+    def systemctl(self, verb: str, *args: str) -> str:
+        if verb == "list-units":
+            return "".join(f"{n} loaded active waiting d\n" for n in _shipped())
+        if verb == "start":
+            self.started.append(args[-1])
+            return ""
+        unit = args[0]
+        if unit.endswith(".path"):
+            service, watches = _shipped()[unit]
+            out = f"Unit={service}\n"
+            return out + "".join(f"Paths={self.local(p)} ({k})\n" for p, k in watches)
+        stamp = ""
+        if unit in self.started_at:
+            when = datetime.fromtimestamp(self.started_at[unit], UTC)
+            stamp = when.strftime("%a %Y-%m-%d %H:%M:%S.%f UTC")
+        return (
+            f"ActiveState={self.state.get(unit, 'inactive')}\n" f"InactiveExitTimestamp={stamp}\n"
+        )
+
+    def tick(self) -> list[str]:
+        self.started = []
+        assert self.module.main([]) == 0
+        return self.started
+
+    def boot(self) -> None:
+        assert self.module.main(["--boot"]) == 0
+
+
+@pytest.fixture()
+def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Node:
+    loader = SourceFileLoader("trigger_rearm", str(SCRIPT))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    n = Node(tmp_path, module)
+    monkeypatch.setattr(module, "RUN_DIR", tmp_path / "run")
+    monkeypatch.setattr(module, "systemctl", n.systemctl)
+    monkeypatch.setattr(module, "boot_time", lambda: time.time() - 3600)
+    # At --boot the script reads the shipped unit files; point them at the fake fs.
+    units = tmp_path / "units"
+    units.mkdir()
+    for unit in UNIT_DIR.glob("spatium*.path"):
+        text = unit.read_text(encoding="utf-8").replace("=/var/", f"={n.local('/var')}/")
+        (units / unit.name).write_text(text)
+    monkeypatch.setattr(module, "UNIT_DIR", units)
+    return n
+
+
+JOIN = "/var/lib/spatiumddi/release-state/cluster-join-pending"
+JOIN_UNIT = "spatiumddi-cluster-join.service"
+
+
+def test_the_path_units_under_test_are_all_of_them() -> None:
+    assert len(PATH_CHANGED) >= 24
+    assert "spatiumddi-cluster-join.path" in PATH_CHANGED
+
+
+@pytest.mark.parametrize(
+    ("unit", "path"),
+    [(unit, path) for unit, (_s, paths) in PATH_CHANGED.items() for path in paths],
+)
+def test_a_missed_trigger_starts_the_runner_of_every_unit(node: Node, unit: str, path: str) -> None:
+    node.boot()
+    node.write(path, age=45)
+    assert node.tick() == [PATH_CHANGED[unit][0]]
+
+
+def test_a_fresh_trigger_is_left_to_the_watch(node: Node) -> None:
+    node.boot()
+    node.write(JOIN, age=5)
+    assert node.tick() == []
+
+
+@pytest.mark.parametrize("state", ["activating", "active", "deactivating", "reloading"])
+def test_a_runner_at_work_is_not_started_again(node: Node, state: str) -> None:
+    node.boot()
+    node.write(JOIN, age=600)
+    node.state[JOIN_UNIT] = state
+    assert node.tick() == []
+
+
+def test_a_trigger_its_runner_already_saw_is_not_run_again(node: Node) -> None:
+    """Left in place, stopped by a cancel, or failed: it was picked up."""
+    node.boot()
+    node.write(JOIN, age=600)
+    node.started_at[JOIN_UNIT] = time.time() - 599
+    assert node.tick() == []
+
+
+def test_a_run_older_than_the_trigger_does_not_count(node: Node) -> None:
+    node.boot()
+    node.write(JOIN, age=45)
+    node.started_at[JOIN_UNIT] = time.time() - 300
+    assert node.tick() == [JOIN_UNIT]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/var/lib/spatiumddi/release-state/reboot-pending",
+        "/var/lib/spatiumddi/release-state/reboot-pending-fleet",
+        "/var/lib/spatiumddi/release-state/slot-set-next-boot-pending",
+    ],
+)
+def test_a_trigger_left_by_an_earlier_boot_is_not_started(node: Node, path: str) -> None:
+    left = node.write(path, age=45)  # newer than btime: the record decides
+    node.boot()
+    assert node.tick() == []
+    # Written again in this boot, it is a new request.
+    os.utime(left, (time.time() - 40, time.time() - 40))
+    assert len(node.tick()) == 1
+
+
+def test_the_boot_record_is_taken_once(node: Node) -> None:
+    node.boot()
+    node.write(JOIN, age=45)
+    node.boot()
+    assert node.tick() == [JOIN_UNIT]
+
+
+def test_without_the_boot_record_the_boot_time_decides(node: Node) -> None:
+    node.write(JOIN, age=7200)
+    assert node.tick() == []
+    node.write(JOIN, age=45)
+    assert node.tick() == [JOIN_UNIT]
+
+
+def test_a_runner_that_cannot_start_is_not_retried_for_good(node: Node) -> None:
+    node.boot()
+    node.write(JOIN, age=45)
+    assert [len(node.tick()) for _ in range(5)] == [1, 1, 1, 0, 0]
+
+
+def test_a_symlink_is_not_a_trigger(node: Node) -> None:
+    node.boot()
+    target = node.write("/var/lib/elsewhere", age=45)
+    link = node.local(JOIN)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    assert node.tick() == []
+
+
+def test_one_unreadable_unit_does_not_stop_the_others(
+    node: Node, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def systemctl(verb: str, *args: str) -> str:
+        if verb == "show" and args[0] == "spatiumddi-apt-reload.path":
+            raise OSError("boom")
+        return node.systemctl(verb, *args)
+
+    monkeypatch.setattr(node.module, "systemctl", systemctl)
+    node.boot()
+    node.write(JOIN, age=45)
+    assert node.tick() == [JOIN_UNIT]

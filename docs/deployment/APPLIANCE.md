@@ -892,6 +892,12 @@ never joins over a ruleset that is not loaded: after 5 minutes the row reads
 changed, and the join still starts if the ruleset loads while the control plane
 is retrying.
 
+The host starts each runner from a `.path` unit watching its trigger file. A
+file written while systemd is in a `daemon-reload` is missed by that watch, so
+`spatiumddi-trigger-rearm.timer` looks every 20 s for a trigger at least 30 s old
+whose runner has not been started since it was written, and starts it (#6253). A
+trigger left by an earlier boot is not started.
+
 A demote is refused (409) while any control-plane member is unhealthy — no
 heartbeat for 90 s, or a k8s Node that is NotReady or missing — and the
 error names every unhealthy member. The seed is judged by its k8s Node
