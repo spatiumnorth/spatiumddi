@@ -293,9 +293,7 @@ def _lines_re(pattern: str) -> re.Pattern[str]:
 
 _IDENTITY_DIGITAL = Registry(_parse_icann, _lines_re(r"^Domain not found\."))
 
-_CO = Registry(
-    _parse_icann, _lines_re(r"DOMAIN NOT FOUND\s*$"), unpublished=("registrant_org",)
-)
+_CO = Registry(_parse_icann, _lines_re(r"DOMAIN NOT FOUND\s*$"), unpublished=("registrant_org",))
 
 REGISTRIES: dict[str, Registry] = {
     "edu": Registry(
