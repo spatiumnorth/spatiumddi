@@ -178,6 +178,7 @@ from app.services.ipam.zone_binding import (
     stored_uuid_list,
     stored_zone_uuid,
 )
+from app.services.lock_order import lock_address_rows, lock_zones_for_addresses
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.search.providers import IP_MAC_NORMALIZED_SQL
 from app.services.search.ranking import escape_like, like_pattern
@@ -1847,15 +1848,42 @@ async def _linked_statics_by_ip(
     return out
 
 
+async def _lock_live_addresses(db: AsyncSession, rows: list[IPAddress]) -> list[IPAddress]:
+    """Lock ``rows`` in id order (step 2 of ``app.services.lock_order``) and
+    read them again, keeping their order. A row another request deleted while
+    this one waited for it is left out (#6208)."""
+    ids = await lock_address_rows(db, [ip.id for ip in rows])
+    res = await db.execute(
+        select(IPAddress)
+        .where(IPAddress.id.in_(ids), live_subnet_clause())
+        .execution_options(populate_existing=True)
+    )
+    live = {ip.id: ip for ip in res.scalars().all()}
+    return [live[ip.id] for ip in rows if ip.id in live]
+
+
+async def _lock_live_address(db: AsyncSession, ip: IPAddress) -> IPAddress:
+    """:func:`_lock_live_addresses` for one row: 404 when it is gone."""
+    rows = await _lock_live_addresses(db, [ip])
+    if not rows:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
+    return rows[0]
+
+
+async def _push_statics_removal(db: AsyncSession, statics: list[DHCPStaticAssignment]) -> None:
+    """Push the removal of these reservations to their servers, batched per
+    server; a refusal raises 502 before anything commits."""
+    # A reservation in the Trash (#5651) is not rendered or pushed anywhere:
+    # its scope's delete already retracted it.
+    await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
+
+
 async def _remove_linked_statics(
     db: AsyncSession, user: Any, statics: list[DHCPStaticAssignment]
 ) -> None:
     """Remove reservations an IPAM delete takes with it: push the removal to
-    the servers first (batched per server; a refusal raises 502 before
-    anything commits), then audit and delete the rows."""
-    # A reservation in the Trash (#5651) is not rendered or pushed anywhere:
-    # its scope's delete already retracted it.
-    await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
+    the servers first, then audit and delete the rows."""
+    await _push_statics_removal(db, statics)
     for static in statics:
         audit_static_removed(db, user, static)
         await db.delete(static)
@@ -8613,6 +8641,9 @@ async def deprecate_stale_ips(
         )
 
     batch_id = uuid.uuid4()
+    # #6208 — all of them in id order, before the first audit row. The read
+    # below then sees each row as it is now.
+    await lock_address_rows(db, ids)
     rows = list(
         (await db.execute(select(IPAddress).where(IPAddress.id.in_(ids), live_subnet_clause())))
         .scalars()
@@ -10473,9 +10504,7 @@ async def _lock_dns_sync_rows(
     none): a permanent zone delete takes it exclusive, so it queues ahead of
     the caller's next batch instead of losing to it at the commit boundary."""
     from app.services.lock_order import (  # noqa: PLC0415
-        lock_address_rows,
         lock_zone_gate,
-        lock_zones_for_addresses,
         zone_ids_for_addresses,
     )
 
@@ -11981,6 +12010,9 @@ async def update_address(
     # said about the row, so a caller without access learns nothing of it.
     await _require_ip_writable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    # #6208 — wait here for a delete that holds the row, before this request
+    # holds anything, and read the row as that delete left it.
+    ip = await _lock_live_address(db, ip)
 
     # Dynamic-lease mirrors are owned by the DHCP server, not IPAM. Any edit
     # here would be overwritten on the next pull cycle, so refuse outright —
@@ -12370,6 +12402,9 @@ async def add_alias(
     # An alias is a DNS record on this address: the same per-address write
     # check as editing the address itself (#103).
     await _require_ip_writable(db, current_user, ip)
+    # #6208 — the alias is a record that references the row: not while a
+    # delete holds it.
+    ip = await _lock_live_address(db, ip)
     subnet = await db.get(Subnet, ip.subnet_id)
     if subnet is None:
         raise HTTPException(status_code=404, detail="Subnet not found")
@@ -12676,6 +12711,9 @@ async def delete_address(
     await _require_ip_writable(db, current_user, ip)
     await _require_ip_deletable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    # #6208 — the row before anything that hangs off it (reservation, zones,
+    # audit chain), as every other writer of it takes them.
+    ip = await _lock_live_address(db, ip)
 
     # Dynamic-lease mirrors are owned by the DHCP server. Deleting one here
     # would just get recreated on the next pull cycle — block it so the user
@@ -12712,6 +12750,8 @@ async def delete_address(
     # would already have left the process.
     if permanent:
         await refuse_if_e911_bound(db, f"address {ip.address}", ip_ids=[ip.id])
+    # Zones before the reservation's audit row (``app.services.lock_order``).
+    await lock_zones_for_addresses(db, retracting=[ip])
     await _remove_linked_statics(db, current_user, statics_rows)
 
     if permanent:
@@ -12799,7 +12839,13 @@ async def purge_orphans(
             IPAddress.status == "orphan",
         )
     )
-    rows = list(res.scalars().all())
+    # #6208 — every row before the first audit row; one that stopped being an
+    # orphan or was purged while this request waited is left alone.
+    rows = [
+        ip
+        for ip in await _lock_live_addresses(db, list(res.scalars().all()))
+        if ip.status == "orphan"
+    ]
     await refuse_if_e911_bound(db, "these orphan addresses", ip_ids=[ip.id for ip in rows])  # #3891
     # Gather any lingering DHCP reservations across all orphan IPs in one
     # query, then push-delete them in one batched WinRM round trip per
@@ -12814,6 +12860,7 @@ async def purge_orphans(
         }.values()
     )
     _require_static_delete(current_user, lingering_statics, "This purge")
+    await lock_zones_for_addresses(db, retracting=rows)
     await _remove_linked_statics(db, current_user, lingering_statics)
 
     # The aliases these orphans withdrew go with them (#2604).
@@ -14373,6 +14420,9 @@ async def bulk_delete_addresses(
     # as an unknown id is, rather than skipped with a reason about the row.
     see_cache: dict[tuple[uuid.UUID, str], WritableSetRanges] = {}
     rows = [ip for ip in rows if await _caller_sees_ip(db, current_user, ip, see_cache)]
+    # #6208 — every row before the first audit row, in id order. An edit of
+    # one of them then waits for this delete, and not this delete for it.
+    rows = await _lock_live_addresses(db, rows)
     found_ids = {ip.id for ip in rows}
     not_found = [i for i in body.ip_ids if i not in found_ids]
     deleted = 0
@@ -14480,7 +14530,9 @@ async def bulk_delete_addresses(
         to_delete.append(ip)
 
     # Reservations first, as the single delete does (soft and permanent
-    # alike): one batch per server, then audit + delete.
+    # alike): one batch per server, then audit + delete. Every zone before
+    # that, since the first audit row takes the audit-chain lock.
+    await lock_zones_for_addresses(db, retracting=to_delete)
     await _remove_linked_statics(db, current_user, list(removed_statics.values()))
 
     # Pass 2: tear down DNS and delete / orphan the rows.
@@ -14665,6 +14717,8 @@ async def bulk_edit_addresses(
     # as an unknown id is, rather than skipped with a reason about the row.
     see_cache: dict[tuple[uuid.UUID, str], WritableSetRanges] = {}
     rows = [ip for ip in rows if await _caller_sees_ip(db, current_user, ip, see_cache)]
+    # #6208 — all of them in id order, before the first is written.
+    rows = await _lock_live_addresses(db, rows)
     found_ids = {ip.id for ip in rows}
     not_found = [i for i in body.ip_ids if i not in found_ids]
     updated = 0
