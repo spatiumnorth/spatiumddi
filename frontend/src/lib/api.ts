@@ -13523,6 +13523,8 @@ export interface VersionInfo {
   // identity fields below are then withheld (null / false), and ``version`` is
   // the placeholder "restricted", which parseRelease reads as unknown. The
   // console only asks while signed in, so it always sees ``restricted: false``.
+  // A tenant user gets ``version`` alone: the release-check fields are null /
+  // false and the appliance fields are withheld from them too (#6317).
   restricted: boolean;
   version: string;
   latest_version: string | null;
