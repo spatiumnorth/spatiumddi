@@ -20774,7 +20774,10 @@ export const lookingGlassApi = {
   /** Rich rollup backing the Routes-tab detail modal — every path for the
    *  exact prefix across every peer, enriched with peer/collector names +
    *  a server-computed multi-origin/anycast summary + IPAM context. */
-  getRouteDetail: (prefix: string, params?: { withdrawn?: boolean }) =>
+  getRouteDetail: (
+    prefix: string,
+    params?: { withdrawn?: boolean; pre_policy?: boolean },
+  ) =>
     api
       .get<BGPLGRouteDetail>("/looking-glass/routes/detail", {
         params: { prefix, ...params },

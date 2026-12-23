@@ -557,6 +557,9 @@ export function RoutesTab({
       {viewingPrefix && (
         <RouteDetailModal
           prefix={viewingPrefix}
+          prePolicy={
+            applied.ribView === "pre_policy" || applied.ribView === "all"
+          }
           onClose={() => setViewingPrefix(null)}
         />
       )}
