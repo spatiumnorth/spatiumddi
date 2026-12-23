@@ -197,6 +197,7 @@ from app.services.dns.dnssec_trust import (
     is_root_zone,
     stored_validation,
 )
+from app.services.dns.dnstap import DnstapSettings
 from app.services.dns.drift import zone_state_in_sync
 from app.services.dns.memory_estimate import GroupMemoryEstimate, group_memory_estimate
 from app.services.dns.name_scope import classify_zone_name, zone_kind_for_name
@@ -1411,12 +1412,16 @@ class ServerOptionsUpdate(BaseModel):
     # Issue #914 — BIND9 only, and only alongside query logging (see the
     # 422 in ``update_options``).
     response_log_enabled: bool | None = None
+    # #4730 — 1 keeps every query; N ships one in N and keeps exact counters.
+    query_log_sample_rate: int | None = Field(default=None, ge=1, le=100_000)
     query_log_channel: str | None = None
     query_log_file: str | None = None
     query_log_severity: str | None = None
     query_log_print_category: bool | None = None
     query_log_print_severity: bool | None = None
     query_log_print_time: bool | None = None
+    # dnstap (#5974), BIND9 only; see ``services.dns.dnstap``.
+    dnstap: DnstapSettings | None = None
     # RRL + amplification defenses (issue #146). Ranges per the issue.
     rrl_enabled: bool | None = None
     rrl_responses_per_second: int | None = Field(default=None, ge=1, le=1000)
@@ -1577,8 +1582,10 @@ class ServerOptionsResponse(BaseModel):
     allow_transfer: list[str]
     blackhole: list[str]
     allow_update_forwarding: list[str]
+    dnstap: DnstapSettings | None = None
     query_log_enabled: bool
     response_log_enabled: bool
+    query_log_sample_rate: int = 1
     query_log_channel: str
     query_log_file: str
     query_log_severity: str
@@ -2027,6 +2034,8 @@ class ZoneCreate(BaseModel):
     primary_ns: str = ""
     admin_email: str = ""
     dnssec_enabled: bool = False
+    # #5974 — BIND9 per-zone counters, graphed in the server's Stats tab.
+    statistics_enabled: bool = False
     # TLS cert monitoring (#118) — opt every A/AAAA record in this zone
     # into auto-discovered cert probing.
     auto_tls_probe: bool = False
@@ -2142,6 +2151,7 @@ class ZoneUpdate(BaseModel):
     primary_ns: str | None = None
     admin_email: str | None = None
     dnssec_enabled: bool | None = None
+    statistics_enabled: bool | None = None  # per-zone counters (#5974)
     auto_tls_probe: bool | None = None  # TLS cert monitoring (#118)
     # DNSSEC signing policy (issue #49). null ⇒ BIND built-in "default".
     dnssec_policy_id: uuid.UUID | None = None
@@ -2275,6 +2285,7 @@ class ZoneResponse(BaseModel):
     # (each signs with its own keys; disabled ones too — they still serve the
     # bundle). Derived in ``_zones_out``; never stored.
     dnssec_multi_signer: bool = False
+    statistics_enabled: bool = False
     auto_tls_probe: bool = False
     dnssec_policy_id: uuid.UUID | None = None
     dynamic_update_enabled: bool = False
@@ -5114,6 +5125,27 @@ def _default_options(group_id: uuid.UUID) -> DNSServerOptions:
     return opts
 
 
+async def _dnstap_capability(db: DB, group_id: uuid.UUID) -> tuple[list[str], bool]:
+    """The group's BIND9 servers whose image cannot run dnstap (#5974), and
+    whether that is every BIND9 server it has."""
+    rows = (
+        await db.execute(
+            select(DNSServer.name, DNSServer.agent_lacks_dnstap)
+            .where(DNSServer.group_id == group_id, DNSServer.driver == "bind9")
+            .order_by(DNSServer.name)
+        )
+    ).all()
+    lacking = [name for name, lacks in rows if lacks]
+    return lacking, bool(rows) and len(lacking) == len(rows)
+
+
+def _dnstap_missing_note(lacking: list[str]) -> str:
+    return (
+        f"dnstap does not run on {', '.join(lacking)}: the image's named is built "
+        "without it (the UBI / OpenShift image)"
+    )
+
+
 async def _options_response(
     db: DB, group_id: uuid.UUID, opts: DNSServerOptions
 ) -> ServerOptionsResponse:
@@ -5127,6 +5159,15 @@ async def _options_response(
         for field, entry in option_support.group_support(members, opts).items()
     }
     out.options_unmanaged_note = option_support.unmanaged_note(members)
+    lacking, none_can = await _dnstap_capability(db, group_id)
+    stored_on = bool(opts.dnstap and opts.dnstap.get("enabled"))
+    if lacking and "dnstap" not in out.option_support:
+        out.option_support["dnstap"] = OptionSupportEntry(
+            state=option_support.NOT_APPLIED if none_can else option_support.PARTIAL,
+            drivers=[option_support.label("bind9")],
+            note=_dnstap_missing_note(lacking),
+            locked=none_can and not stored_on,
+        )
     if out.options_unmanaged_note is None:
         out.unapplied_warnings = [
             f"{option_support.label(driver)} does not apply {warning}"
@@ -5134,6 +5175,8 @@ async def _options_response(
             if driver != "technitium"
             for warning in option_support.stored_warnings(driver, opts)
         ]
+    if lacking and stored_on:
+        out.unapplied_warnings.append(_dnstap_missing_note(lacking) + ".")
     drivers = await _group_driver_names(db, group_id)
     if opts.dnssec_validation == "yes" and not opts.trust_anchors and "bind9" in drivers:
         out.dnssec_warnings.append(
@@ -5502,6 +5545,7 @@ ENCRYPTED_LISTENER_OPTION_FIELDS = (
 #: Option fields where an explicit null means "clear back to the default", which
 #: ``update_options`` re-injects past ``exclude_none``.
 NULLABLE_OPTION_FIELDS = (
+    "dnstap",
     "rrl_qps_scale",
     "tcp_clients",
     "clients_per_query",
@@ -5567,6 +5611,11 @@ async def _stage_options_update(
     for field in NULLABLE_OPTION_FIELDS:
         if field in body.model_fields_set and getattr(body, field) is None:
             changes[field] = None
+    # #5974 — "off" on a group that never set dnstap stores nothing, so the
+    # Options page's round trip of an off block is not a change on a driver
+    # that has no dnstap.
+    if changes.get("dnstap") and not changes["dnstap"]["enabled"] and opts.dnstap is None:
+        changes["dnstap"] = None
     if await technitium_api_scope.group_is_technitium_api(db, group_id):
         technitium_api_scope.refuse_unapplied_option_changes(changes, stored_opts)
     changes.update(await _validated_option_changes(group_id, changes, opts, db))
@@ -5594,6 +5643,12 @@ async def _stage_options_update(
             ]
         if refused:
             raise HTTPException(422, option_support.refusal_message(driver, refused))
+    # #5974 — switching dnstap on where no BIND9 server could run it is
+    # refused; with only some of them unable, the options response says which.
+    if (changes.get("dnstap") or {}).get("enabled") and not (opts.dnstap or {}).get("enabled"):
+        lacking, none_can = await _dnstap_capability(db, group_id)
+        if none_can:
+            raise HTTPException(422, _dnstap_missing_note(lacking) + ".")
     resolver_before = alias_resolver(opts.forwarders, opts.forward_transport)
     forwarders_before = list(opts.forwarders or [])
     transport_before = opts.forward_transport
@@ -7171,6 +7226,29 @@ async def _refuse_powerdns_unsupported_zone_type(
         raise HTTPException(status_code=422, detail=refusal)
 
 
+async def _refuse_zone_statistics(db: DB, group_id: uuid.UUID, zone_type: str) -> None:
+    """422 per-zone statistics where nothing would keep them (#5974).
+
+    Only BIND9 has ``zone-statistics``, and only for a zone it holds: a
+    forward or stub zone has no counters. Refused when switching it on; a
+    zone already stored with it stays editable.
+    """
+    if zone_type in {"forward", "stub"}:
+        raise HTTPException(
+            status_code=422, detail=f"a {zone_type} zone keeps no per-zone statistics"
+        )
+    others = sorted(d for d in await _group_driver_names(db, group_id) if d != "bind9")
+    if others:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Per-zone statistics are kept by BIND9 only; this group has a "
+                + ", ".join(others)
+                + " server, which would keep none."
+            ),
+        )
+
+
 async def _check_zone_forward_transport(
     group_id: uuid.UUID,
     changes: dict[str, Any],
@@ -7262,6 +7340,8 @@ async def create_zone(
     _refuse_superadmin_zone_fields(current_user, zone_fields, None)
     await _enforce_technitium_api_zone_scope(db, group_id, zone_fields, None)
     await _refuse_powerdns_unsupported_zone_type(db, group_id, body.zone_type)
+    if body.statistics_enabled:
+        await _refuse_zone_statistics(db, group_id, body.zone_type)
     await _assert_forward_zone_serviceable(
         group_id, body.zone_type, list(body.forwarders or []), db
     )
@@ -8446,6 +8526,7 @@ async def update_zone(
             "primary_ns",
             "admin_email",
             "dnssec_enabled",
+            "statistics_enabled",
             "auto_tls_probe",
             "dynamic_update_enabled",
             "forward_only",
@@ -8460,6 +8541,8 @@ async def update_zone(
     # row — so an operator can't flip a zone to secondary without masters,
     # nor empty the masters on an existing secondary.
     _refuse_superadmin_zone_fields(current_user, changes, zone)
+    if changes.get("statistics_enabled") and not zone.statistics_enabled:
+        await _refuse_zone_statistics(db, zone.group_id, changes.get("zone_type", zone.zone_type))
     # #2075 — a Primary NS that is not a host name makes BIND refuse the zone.
     # Only a changed value is held to it (the #1784 / #1310 rule): the Edit
     # dialog and a GET-then-PUT client re-send the stored value on every save,

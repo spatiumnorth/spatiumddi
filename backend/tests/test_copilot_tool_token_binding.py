@@ -21,6 +21,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -31,6 +32,7 @@ from app.core.security import hash_password
 from app.models.auth import Group, Role, User
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.models.metrics import DNSZoneMetricSample
 from app.services.ai.tools import REGISTRY
 from app.services.ai.tools.base import ToolPermissionDenied
 
@@ -46,6 +48,7 @@ AUDITED_TOKEN_BINDING_TOOLS = frozenset(
         "find_dangling_dns_records",
         "find_zone_dnssec_info",
         "find_dns_zone_drift",
+        "find_dns_zone_statistics",
         "find_dns_secondary_health",
         "find_zone_transfers",
         "find_dns_delegation_health",
@@ -182,6 +185,12 @@ async def _estate(db: AsyncSession) -> _Estate:
         )
         zones.append(zone)
     e.zone_a, e.zone_b = zones
+    # Counters for the zone outside the binding, for find_dns_zone_statistics.
+    db.add(
+        DNSZoneMetricSample(
+            server_id=e.server_b.id, zone_id=e.zone_b.id, bucket_at=datetime.now(UTC), queries=5
+        )
+    )
 
     space = IPSpace(name=f"sp-{tag}")
     db.add(space)

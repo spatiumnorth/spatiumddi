@@ -66,6 +66,7 @@ from app.services.dns.dnssec_trust import (
     effective_dnssec_validation,
     render_as_initial_key,
 )
+from app.services.dns.dnstap import bundle_block as dnstap_block
 from app.services.dns.ingest import EXTERNAL_IMPORT_SOURCE
 from app.services.dns.named_conf_validation import (
     ADDRESS_MATCH_LIST_OPTIONS,
@@ -326,7 +327,9 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
             target = is_name_reference(str(e["value"]))
             if target is not None and target not in known:
                 logger.warning(
-                    "dns_acl_entry_dropped_dangling_reference", acl=a["name"], value=target
+                    "dns_acl_entry_dropped_dangling_reference",
+                    acl=a["name"],
+                    value=target,
                 )
                 continue
             kept.append(e)
@@ -482,7 +485,11 @@ async def _master_granted_keys(db: AsyncSession, group_id: Any) -> list[TsigKey]
     ):
         try:
             keys.append(
-                TsigKey(name=k.name, algorithm=k.algorithm, secret=decrypt_str(k.secret_encrypted))
+                TsigKey(
+                    name=k.name,
+                    algorithm=k.algorithm,
+                    secret=decrypt_str(k.secret_encrypted),
+                )
             )
         except ValueError:
             continue
@@ -1016,10 +1023,18 @@ async def _stream_flat_zone(
             # chunk serialised on its own, minus its brackets, joins the next
             # exactly where the whole list would have.
             write(
-                _join(chunk_first, wire_sep, json.dumps(items, **WIRE_JSON)[1:-1].encode("utf-8"))
+                _join(
+                    chunk_first,
+                    wire_sep,
+                    json.dumps(items, **WIRE_JSON)[1:-1].encode("utf-8"),
+                )
             )
             etag_spool.write(
-                _join(chunk_first, b", ", json.dumps(items, **_ETAG_JSON)[1:-1].encode("utf-8"))
+                _join(
+                    chunk_first,
+                    b", ",
+                    json.dumps(items, **_ETAG_JSON)[1:-1].encode("utf-8"),
+                )
             )
             chunk_first = False
             del items
@@ -1056,7 +1071,15 @@ async def _stream_zones(
             if rows is None:
                 if not plan.has_views:
                     records += await _stream_flat_zone(
-                        db, plan, zone, base, extra, first, write, etag_spool, structural_spool
+                        db,
+                        plan,
+                        zone,
+                        base,
+                        extra,
+                        first,
+                        write,
+                        etag_spool,
+                        structural_spool,
                     )
                     first = False
                     continue
@@ -1141,7 +1164,9 @@ async def encode_bundle_body(db: AsyncSession, server: DNSServer) -> EncodedBody
     body["structural_etag"] = structural_mark
     # The order each placeholder appears in each document (see above).
     wire_parts = _cut(
-        json.dumps(body, **WIRE_JSON), [plan.mark, *bl_marks, structural_mark], WIRE_JSON
+        json.dumps(body, **WIRE_JSON),
+        [plan.mark, *bl_marks, structural_mark],
+        WIRE_JSON,
     )
     etag_parts = _cut(
         json.dumps({**body, "pending_record_ops": [], "pending_ops_remaining": 0}, **_ETAG_JSON),
@@ -1514,6 +1539,10 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             # one SOA per serial (``soa_timers.served_soa_timers``).
             **served_soa_timers(z, serves_soa_timers),
         }
+        # #5974 — per-zone counters, present only when asked for, so every
+        # other zone's copy (and the etag) is unchanged.
+        if server.driver == "bind9" and getattr(z, "statistics_enabled", False):
+            base_zp["statistics"] = True
         # A forward zone's OWN upstream transport (#2121). It used to inherit
         # the group's ``forward_transport``; an agent older than #2121 ignores
         # these keys and keeps inheriting, so the fix needs the agent upgraded
@@ -1777,6 +1806,18 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         # an upgrade reloads nothing. BIND9-only: PowerDNS / Technitium have
         # no such setting and the API refuses a non-default value for them.
         options_block["allow_query_cache"] = list(opts.allow_query_cache or [])
+    # #5974 — dnstap, shipped only while on, so a group without it keeps its
+    # bundle and etag. BIND9-only (the API refuses it elsewhere).
+    if server.driver == "bind9" and opts is not None:
+        if (dnstap := dnstap_block(opts.dnstap)) is not None:
+            options_block["dnstap"] = dnstap
+    # #4730 — the agent samples the query log at 1 in N and reads the rate from
+    # the bundle. Shipped only when sampling is on (N > 1), so a group that
+    # never enabled it keeps its bundle (and etag) byte-identical; the agent
+    # treats a missing key as 1.
+    sample_rate = int(getattr(opts, "query_log_sample_rate", 1) or 1) if opts else 1
+    if sample_rate > 1:
+        options_block["query_log_sample_rate"] = sample_rate
     # #4185 — the group's ``max-cache-size``. Shipped only when set, so a group
     # that has not chosen one keeps the bundle (and etag) it had before; the
     # BIND9 agent applies it to every recursive view's cache.
@@ -1832,7 +1873,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 }
                 for ta in opts.trust_anchors
             ),
-            key=lambda t: (t["zone_name"], t["algorithm"], t["key_tag"], t["public_key"]),
+            key=lambda t: (
+                t["zone_name"],
+                t["algorithm"],
+                t["key_tag"],
+                t["public_key"],
+            ),
         )
     if server.driver == "powerdns":
         # PowerDNS ALIAS expansion (#1353): the group's own plain-DNS
@@ -1937,7 +1983,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 entries.append({**e, "value": value[0]})
         a["entries"] = entries
     for ve in views_block:
-        for f in ("match_clients", "match_destinations", "allow_query", "allow_query_cache"):
+        for f in (
+            "match_clients",
+            "match_destinations",
+            "allow_query",
+            "allow_query_cache",
+        ):
             ve[f] = _drop_undefined_key_refs(
                 ve.get(f),
                 known_key_names,
@@ -1954,7 +2005,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 where=f"options.{f}",
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
-                bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                bind9_refused_prefixes=(refused_notify if f == "also_notify" else refused),
             )
 
     def _drop_zone_refs(zp: dict[str, Any]) -> dict[str, Any]:
@@ -1967,7 +2018,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 where=f"zone:{zp['name']}.{f}",
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
-                bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                bind9_refused_prefixes=(refused_notify if f == "also_notify" else refused),
             )
         return zp
 

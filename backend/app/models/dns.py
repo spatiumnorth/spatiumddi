@@ -394,6 +394,9 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     agent_jwt_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     agent_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Fingerprint of the pre-shared key the agent is configured with, from
+    #: registration and heartbeats (#4738). Never returned by the API.
+    agent_key_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Source IP of the most recent agent heartbeat — visible in the UI
     # so operators can identify which host an agent is actually on
@@ -434,6 +437,11 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # base64 runs of domains: it sent ``packed-blocklists`` in
     # ``X-Spatium-Agent-Features`` on its last register or heartbeat. False for
     # an agent of an older release, which is sent one JSON object per entry.
+    # #5974 — the agent says its ``named`` is built without dnstap (the UBI
+    # image), so the group's dnstap setting does nothing on this server.
+    agent_lacks_dnstap: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     agent_renders_packed_blocklists: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
@@ -1020,6 +1028,11 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     also_notify: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     allow_notify: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
 
+    # #5974 — dnstap for the group's BIND9 servers, or NULL (never set). The
+    # shape is ``services.dns.dnstap.DnstapSettings``; only ``enabled`` rows
+    # reach the bundle.
+    dnstap: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
     # Query / Transfer ACLs
     allow_query: Mapped[list] = mapped_column(JSONB, nullable=False, default=lambda: ["any"])
     allow_query_cache: Mapped[list] = mapped_column(
@@ -1054,6 +1067,12 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # and volume is the reason the query log is capped at a 24 h window
     # in the first place.
     response_log_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Query-log sampling (#4730): the agent ships one query in N. 1 = every
+    # query (the default, and what every group did before). Exact counters
+    # are kept for the queries not shipped.
+    query_log_sample_rate: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=sa_text("1")
+    )
 
     # ── Response Rate Limiting (RRL) + amplification defenses (issue #146) ──
     # All default to a no-op so an existing install renders byte-identical
@@ -1452,6 +1471,11 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     admin_email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
 
     is_auto_generated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # #5974 — keep BIND9 per-zone counters (``zone-statistics full``) and
+    # graph them in the server's Stats tab.
+    statistics_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     linked_subnet_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("subnet.id", ondelete="SET NULL"), nullable=True
     )

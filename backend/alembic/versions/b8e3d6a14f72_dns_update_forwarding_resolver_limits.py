@@ -7,7 +7,7 @@ no-op by default (empty / NULL), so existing groups and zones render a
 byte-identical named.conf until an operator opts in.
 
 Revision ID: b8e3d6a14f72
-Revises: a6d2e8f1b573
+Revises: c4738a1f5e20
 Create Date: 2026-12-10 12:00:00
 """
 
@@ -19,7 +19,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision: str = "b8e3d6a14f72"
-down_revision: str | None = "a6d2e8f1b573"
+down_revision: str | None = "c4738a1f5e20"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
