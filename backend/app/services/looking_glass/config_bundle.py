@@ -65,6 +65,9 @@ class LGBMPRouterDef:
     source_address: str
     views: tuple[str, ...]
     max_routes: int
+    # Sent so that any edit of the entry reaches the collector: it lifts the
+    # router's path-limit hold (#4625).
+    description: str = ""
 
 
 @dataclass
@@ -128,6 +131,7 @@ async def build_lg_config_bundle(
                     source_address=str(router.source_address),
                     views=tuple(sorted(router.views or ())),
                     max_routes=router.max_routes,
+                    description=router.description or "",
                 )
             )
         rows = list(

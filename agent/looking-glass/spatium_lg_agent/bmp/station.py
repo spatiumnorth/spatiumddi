@@ -34,6 +34,7 @@ from .rib import (
     RouterRib,
     Table,
     format_prefix,
+    over_router_limit,
     route_entry,
 )
 
@@ -45,6 +46,7 @@ BODY_TIMEOUT = 60.0
 MAX_PARSE_ERRORS = 100
 # After a router exceeds its path limit, how long it is refused.
 CAP_HOLD_SECONDS = 300.0
+NO_ANSWER = "session closed: the router stopped answering"
 BATCH = 2000
 # Bytes of routes per request. The control plane is often reached through the
 # web UI's nginx, which refuses an ``/api/`` body over 1 MiB, and 2,000 paths
@@ -72,6 +74,8 @@ class RouterConfig:
     source_address: str
     views: frozenset[str]
     max_routes: int
+    # Unused here; carried so that editing it is an edit of the entry too.
+    description: str = ""
 
 
 def normalise_address(value: str) -> str:
@@ -93,6 +97,7 @@ def parse_router_configs(raw: list[dict[str, Any]]) -> dict[str, RouterConfig]:
                 source_address=address,
                 views=frozenset(item.get("views") or ()),
                 max_routes=int(item["max_routes"]),
+                description=str(item.get("description") or ""),
             )
         except (KeyError, TypeError, ValueError):
             log.warning("bmp_router_config_invalid", item=item)
@@ -135,6 +140,11 @@ class Router:
         if self.writer is not None:
             self.writer.close()
         self.disconnected(error)
+
+    def hold(self, error: str) -> None:
+        """Over a path limit: refuse the router for a while."""
+        self.blocked_until = time.monotonic() + CAP_HOLD_SECONDS
+        log.error("bmp_path_limit_exceeded", router=self.config.name, error=error)
 
     def neighbours_complete(self, now: float) -> bool:
         """The router has had time to announce and dump every neighbour."""
@@ -290,20 +300,8 @@ class BMPStation:
                 if new is None or new.router_id != router.config.router_id:
                     router.close("removed from the configuration")
                     del self.routers[address]
-                elif new.views != router.config.views:
-                    # A newly enabled view needs the router's dump again.
-                    if router.writer is not None:
-                        router.close(
-                            "views changed; waiting for the router to reconnect"
-                        )
-                    router.config, router.rib.views = new, new.views
-                    router.rib.max_routes = new.max_routes
                 elif new != router.config:
-                    # Only a change to this router lifts its path-limit hold:
-                    # the bundle also arrives for every unrelated change.
-                    router.config = new
-                    router.rib.max_routes = new.max_routes
-                    router.blocked_until = 0.0
+                    self._edit_router(router, new)
             for address, config in wanted.items():
                 if address not in self.routers:
                     self.routers[address] = Router(config, self.budget)
@@ -311,6 +309,26 @@ class BMPStation:
             await self._open_listener()
         elif not self.routers and self._server is not None:
             await self._close_listener()
+
+    def _edit_router(self, router: Router, new: RouterConfig) -> None:
+        views_changed = new.views != router.config.views
+        router.config, router.rib.views = new, new.views
+        router.rib.max_routes = new.max_routes
+        # Only a change to this router lifts its path-limit hold: the bundle
+        # also arrives for every unrelated change.
+        router.blocked_until = 0.0
+        if router.writer is None:
+            return
+        if views_changed:
+            # A newly enabled view needs the router's dump again. The limit is
+            # left to that dump: it may hold fewer paths than are held now.
+            router.close("views changed; waiting for the router to reconnect")
+        elif router.rib.route_count > new.max_routes:
+            # A quiet router sends nothing that would run into the new limit.
+            error = over_router_limit(new.max_routes)
+            router.close(f"session closed: {error}")
+            router.hold(error)
+            self._poke()
 
     async def _open_listener(self) -> None:
         try:
@@ -402,16 +420,22 @@ class BMPStation:
             error = await self._read_session(router, reader, writer) or error
         except CapExceeded as exc:
             error = f"session closed: {exc}"
-            router.blocked_until = time.monotonic() + CAP_HOLD_SECONDS
-            log.error(
-                "bmp_path_limit_exceeded", router=router.config.name, error=str(exc)
-            )
+            router.hold(str(exc))
         except wire.BMPError as exc:
             error = f"session closed: {exc}"
-        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+        except TimeoutError as exc:
+            # Also an OSError. Only the socket's own (the TCP keepalive gave
+            # up) has an errno; BODY_TIMEOUT's has none.
+            error = (
+                NO_ANSWER
+                if exc.errno
+                else "session closed: a message did not arrive in full"
+            )
+        except (asyncio.IncompleteReadError, ConnectionError):
             pass
-        except TimeoutError:
-            error = "session closed: a message did not arrive in full"
+        except OSError:
+            # An unreachable host or network met while probing, not a close.
+            error = NO_ANSWER
         except Exception:
             log.exception("bmp_session_failed", router=router.config.name)
             error = "session closed: internal error"

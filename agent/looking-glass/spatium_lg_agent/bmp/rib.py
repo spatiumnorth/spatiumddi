@@ -29,6 +29,10 @@ class CapExceeded(Exception):
     pass
 
 
+def over_router_limit(max_routes: int) -> str:
+    return f"more than {max_routes} paths (the router's limit)"
+
+
 def format_prefix(key: Nlri) -> str:
     afi, length, _path_id, address = key
     cls = ipaddress.IPv4Address if afi == wire.AFI_IPV4 else ipaddress.IPv6Address
@@ -224,9 +228,7 @@ class RouterRib:
             previous = table.routes.get(key)
             if previous is None:
                 if self.route_count >= self.max_routes:
-                    raise CapExceeded(
-                        f"more than {self.max_routes} paths (the router's limit)"
-                    )
+                    raise CapExceeded(over_router_limit(self.max_routes))
                 if self.budget.used >= self.budget.limit:
                     raise CapExceeded(f"the collector holds {self.budget.limit} paths")
                 self.route_count += 1

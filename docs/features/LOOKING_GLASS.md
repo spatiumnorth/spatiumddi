@@ -301,7 +301,7 @@ cannot advertise anything.
 |---|---|
 | Source address | The address the router connects **from**. A connection from any other address is closed at once. One router per address on a collector, so two routers behind one NAT address cannot both report to it: each new connection replaces the other. |
 | Tables to keep | `post_policy` and `loc_rib` by default. `pre_policy` adds everything received, rejected routes included, and about doubles the stored rows. |
-| Path limit | Default 500,000, at most 2,000,000, counted over every neighbour and table of the router. A router that reports more is disconnected and refused for five minutes, or until you change its entry. A full Internet table is about a million paths per neighbour per table, so raise it before you point an Internet edge router here. |
+| Path limit | Default 500,000, at most 2,000,000, counted over every neighbour and table of the router. A router that reports more is disconnected and refused for five minutes, or until you change its entry. Lowering the limit below what the router already holds closes its session at once. A full Internet table is about a million paths per neighbour per table, so raise it before you point an Internet edge router here. |
 
 **BMP has no authentication and no encryption.** The source address allow
 list is the only admission check, so keep the path between router and collector

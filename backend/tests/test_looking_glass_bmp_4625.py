@@ -245,6 +245,13 @@ async def test_bundle_names_bmp_routers_and_shifts_the_etag(
     # A BMP neighbour is never a peer gobgpd dials.
     assert not one.peers
 
+    # Any edit of the entry reaches the collector: it lifts the path-limit hold.
+    url = f"{BASE}/bmp-routers/{router['id']}"
+    resp = await client.patch(url, headers=auth, json={"description": "rack 4"})
+    assert resp.status_code == 200, resp.text
+    noted = await build_lg_config_bundle(db_session, collector)
+    assert noted.etag != one.etag
+
     await client.patch(f"{BASE}/bmp-routers/{router['id']}", headers=auth, json={"enabled": False})
     off = await build_lg_config_bundle(db_session, collector)
     assert not off.bmp_routers and off.etag == empty.etag
