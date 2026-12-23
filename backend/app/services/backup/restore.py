@@ -1104,6 +1104,31 @@ async def _end_restored_sessions(db_url: str) -> int:
         await engine.dispose()
 
 
+async def _close_restored_key_overlaps(db_url: str) -> None:
+    """Delete every ``agent_psk_overlap`` row after a replay (#4738).
+
+    An open overlap makes a previous agent pre-shared key acceptable. The
+    archive's rows may be from an overlap that was ended since, and a restore
+    must not bring an old key back; an operator who still needs one opens it
+    again. An archive older than the table leaves nothing to delete.
+    """
+    from sqlalchemy import text  # noqa: PLC0415
+    from sqlalchemy.exc import ProgrammingError  # noqa: PLC0415
+    from sqlalchemy.ext.asyncio import create_async_engine  # noqa: PLC0415
+    from sqlalchemy.pool import NullPool  # noqa: PLC0415
+
+    from app.db import task_connect_args  # noqa: PLC0415
+
+    engine = create_async_engine(db_url, poolclass=NullPool, connect_args=task_connect_args())
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM agent_psk_overlap"))
+    except ProgrammingError:
+        pass  # no such table
+    finally:
+        await engine.dispose()
+
+
 async def restore_lock_held(db) -> bool:
     """True while a restore holds the install-wide restore lock (#2097).
 
@@ -1470,6 +1495,12 @@ async def _apply_backup_restore_inner(
                 f"({exc}). Sign-ins from before the restore may still be accepted; "
                 "end them from Administration, Sessions."
             )
+
+    if restored_tables is None or "agent_psk_overlap" in restored_tables:
+        try:
+            await _close_restored_key_overlaps(db_url)
+        except Exception as exc:  # noqa: BLE001 — the data is in; say so in the log
+            logger.error("backup_restore_close_key_overlaps_failed", error=str(exc))
 
     # Phase 6: alembic upgrade-on-restore. The destination DB is now
     # at the source's schema head; if local code expects a newer

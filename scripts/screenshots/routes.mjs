@@ -279,4 +279,29 @@ export const routes = [
     cropTo: { text: "Answered by", up: 2 },
     cropPad: 6,
   },
+  {
+    // The report over the demo seed: corp.example.com's A records, against IPAM.
+    name: "dns-dangling-records",
+    path: "/dns/dangling",
+    waitFor: "h1, h2",
+    steps: [{ waitFor: { css: "table tbody tr" } }],
+  },
+  {
+    // Query-log sampling (#4730). The field shows only with query logging on,
+    // so the step ticks Enable (nothing is saved) and crops the card.
+    name: "dns-group-options-query-sampling",
+    path: "/dns",
+    waitFor: "h1, h2",
+    steps: [
+      ...dnsGroupTab("Options"),
+      { scroll: { role: "heading", name: "Query Logging" } },
+      {
+        click: {
+          css: "div:has(> div > h4:has-text('Query Logging')) > div:first-child input[type=checkbox]",
+        },
+      },
+      { waitFor: { label: "Query log sample rate" } },
+    ],
+    crop: { role: "heading", name: "Query Logging", up: 2 },
+  },
 ];

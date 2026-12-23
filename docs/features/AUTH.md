@@ -943,13 +943,58 @@ as the system actor) with prefixes, ids and dates only, never a secret value.
 The Copilot's `find_rotation_policies` tool lists the policies, with no
 secret material.
 
-**Agent pre-shared keys are not rotated yet.** An agent learns a PSK out of
-band (an env var or the appliance's key flow) and uses it only to bootstrap a
-JWT. There is no authenticated channel today through which the control plane
-could give a running agent a new PSK, so a rotation could only strand agents
-that restart before an operator redeploys the new key. Until that channel
-exists, rotate a PSK by hand: set the new key on the control plane and
-redeploy the agents.
+### Changing an agent pre-shared key (issue #4738)
+
+`DNS_AGENT_KEY`, `DHCP_AGENT_KEY` and `LG_AGENT_KEY` are **never rotated on
+a schedule**: they are environment variables of the control plane and of each
+agent, which SpatiumDDI cannot change. What it offers is an overlap, so that
+changing one by hand does not strand agents. **Settings → Agent bootstrap
+keys → Changing a key** (superadmin, password or authenticator code, not an
+API token):
+
+1. **Start key change** for DNS, DHCP or Looking Glass. Do this *before*
+   touching the variable: the control plane stores a sha256 of the key it has
+   now (never the key).
+2. **Change the key on the control plane** and restart the api:
+   docker-compose `.env`; Helm `dnsAgents.agentKey.value` /
+   `dhcpAgents.agentKey.value` / `lookingGlass.agentKey.value` (or the Secret
+   named by `existingSecret`), then `kubectl rollout restart` the api; appliance `/etc/spatiumddi/.env` on the control
+   plane, then reboot. Both the new and the previous key now register agents.
+3. **Give the agents the new key.** Appliance nodes get it from the control
+   plane and roll their pods by themselves. Compose, Kubernetes and other
+   remote agents need their own variable changed (`DNS_AGENT_KEY`,
+   `SPATIUM_AGENT_KEY`, `LG_AGENT_KEY`) and a restart.
+4. **Watch them move.** Each agent sends a short fingerprint of its configured
+   key on every heartbeat, so it shows as *Current key* without registering
+   again. An agent on an older release sends none: it shows what it presented
+   the last time it registered, or *Not reported*. To make one register again,
+   delete the `agent_token.jwt` file in its state directory and restart it.
+   Do that only when its key is accepted now: without the file, a DNS agent
+   answers no queries until it has registered.
+5. **End key change.** The previous key stops registering. This is refused
+   while any agent is not on the current key, unless you tick **End anyway**.
+   Nothing ends an overlap by itself.
+
+Without step 1, a changed key stops the old one at once. That is the way to
+replace a key that has been disclosed. Only one previous key is held, so end
+a change before starting another. A registered agent keeps its own token
+either way, so an agent left behind keeps working until it has to register
+again (its server row deleted, its state lost, or its token expired after a
+long outage).
+
+**An agent that was offline for the whole overlap** keeps serving its cached
+configuration. Set the current key in its environment (**Reveal keys** shows
+it) and restart it. An appliance node needs nothing.
+
+The api can be restarted one replica at a time: once any replica has started
+with the new key, the others judge the change by it too. So after a change is
+reverted to the previous key, ending it asks for **End anyway**.
+
+A restore closes every open overlap, so that an archive cannot bring a
+previous key back. The API is `GET /api/v1/admin/agent-keys/rotation`,
+`POST /api/v1/admin/agent-keys/rotation/{dns|dhcp|lg}` and `.../end`
+(`{"force": true}`); the Copilot's `find_agent_key_rotation` tool reads the
+same status.
 
 ### Device enrolment QR code (issue #906)
 

@@ -74,6 +74,9 @@ const view: DNSView = {
   forward_policy: null,
   forward_transport: "do53",
   forward_tls_hostname: null,
+  deny_answer_private: false,
+  deny_answer_ranges: null,
+  deny_answer_except_from: null,
   created_at: "2026-01-01T00:00:00Z",
   modified_at: "2026-01-01T00:00:00Z",
 };

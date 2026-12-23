@@ -154,6 +154,53 @@ async def propose_grant_temporary_access(
     return await _propose_via(db=db, user=user, operation_name="grant_temporary_access", args=args)
 
 
+# ── find_agent_key_rotation ────────────────────────────────────────────
+
+
+class FindAgentKeyRotationArgs(BaseModel):
+    kind: str = Field(default="all", description="'dns', 'dhcp', 'lg' or 'all'.")
+
+
+@register_tool(
+    name="find_agent_key_rotation",
+    permission="superadmin",
+    description=(
+        "Show, per agent kind (DNS, DHCP, Looking Glass), whether an overlap "
+        "for a pre-shared key change is open (#4738), whether the key has been "
+        "changed since, and which agents report the current key, the previous "
+        "one or none. Returns NO key material. Superadmin only."
+    ),
+    args_model=FindAgentKeyRotationArgs,
+    category="admin",
+)
+async def find_agent_key_rotation(
+    db: AsyncSession, user: User, args: FindAgentKeyRotationArgs
+) -> list[dict[str, Any]]:
+    from app.services import agent_psk  # noqa: PLC0415
+
+    if not is_effective_superadmin(user):
+        return [{"error": "Only a superadmin can see the agent key status."}]
+    if args.kind != "all" and args.kind not in agent_psk.KINDS:
+        return [{"error": f"Invalid kind: {args.kind!r}"}]
+    out: list[dict[str, Any]] = []
+    for kind in agent_psk.KINDS:
+        if args.kind not in ("all", kind):
+            continue
+        s = await agent_psk.kind_status(db, kind)
+        out.append(
+            {
+                "kind": kind,
+                "env_var": agent_psk.ENV_VARS[kind],
+                "configured": s.configured,
+                "overlap_open": s.overlap_open,
+                "key_changed": s.key_changed,
+                "opened_at": s.opened_at.isoformat() if s.opened_at else None,
+                "agents": [{"name": a.name, "key_state": a.key_state} for a in s.agents],
+            }
+        )
+    return out
+
+
 # ── find_rotation_policies ─────────────────────────────────────────────
 
 
