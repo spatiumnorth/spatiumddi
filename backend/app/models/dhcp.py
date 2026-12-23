@@ -383,6 +383,9 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     discover_watch_state: Mapped[str | None] = mapped_column(String(20), nullable=True)
     agent_approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     agent_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Fingerprint of the pre-shared key the agent is configured with, from
+    #: registration and heartbeats (#4738). Never returned by the API.
+    agent_key_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     # ── #3143 which agent PROCESS owns this server identity ──
     #

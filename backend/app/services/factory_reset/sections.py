@@ -75,6 +75,7 @@ class FactorySection:
 AUTH_RBAC_TABLES: tuple[str, ...] = (
     "user_session",
     "api_token",
+    "agent_psk_overlap",
     "auth_group_mapping",
     "auth_provider",
     "group_role",

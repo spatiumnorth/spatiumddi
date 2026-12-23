@@ -84,6 +84,7 @@ SECTIONS: tuple[Section, ...] = (
             "group_role",
             "user_session",
             "api_token",
+            "agent_psk_overlap",
             "auth_provider",
             "auth_group_mapping",
         ),
