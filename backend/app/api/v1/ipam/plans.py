@@ -39,6 +39,7 @@ from app.services.ipam.gateway_rules import gateway_problem
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.subnet_placeholders import create_placeholder_rows, has_boundary_rows
 from app.services.ipam.zone_binding import stored_zone_uuid
+from app.services.lock_order import lock_ipam_spaces
 
 _V4_MULTICAST = ipaddress.ip_network("224.0.0.0/4")
 _V6_MULTICAST = ipaddress.ip_network("ff00::/8")
@@ -832,6 +833,14 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
             from app.api.v1.ipam.router import require_target_block_write  # noqa: PLC0415
 
             require_target_block_write(current_user, anchor)
+    # #6273 — validation and the inserts below are one step for other writers.
+    await lock_ipam_spaces(db, [plan.space_id])
+    await db.refresh(plan)
+    if plan.applied_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Plan has already been applied",
+        )
     conflicts = await _validate_tree(db, plan.space_id, tree)
     if conflicts:
         raise HTTPException(

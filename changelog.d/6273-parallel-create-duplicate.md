@@ -1,0 +1,3 @@
+### Fixed
+
+- Requests that arrived together could each create the same subnet or block, because the overlap check and the insert were not serialised. Writes that add or widen a range in one IP space now take turns: one request wins and the others answer 409. A create that finds the space held by a long import for more than 20 seconds answers 423 and can be retried, and an integration mirror leaves a new subnet to its next pass instead of waiting. On an install that already holds two copies, restoring a third from Trash answers 409 instead of 500 ([#6273](https://github.com/spatiumnorth/spatiumddi/issues/6273)).
