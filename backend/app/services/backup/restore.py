@@ -59,7 +59,7 @@ import asyncpg
 import structlog
 
 from app.core.restore_gate import RESTORE_LOCK_HOLDERS_SQL, RESTORE_LOCK_KEY
-from app.services.backup import appliance_identity
+from app.services.backup import appliance_identity, host_intents
 from app.services.backup.archive import (
     BackupArchiveError,
     _pg_env_from_url,
@@ -582,7 +582,7 @@ async def _replay_clean(
 
 async def _run_psql(script: bytes | Path, db_url: str) -> None:
     """Replay a plain-format (Phase 1) dump over a cleared schema (#1363)."""
-    await _replay_clean(_script_chunks(script), db_url)
+    await _replay_clean(_script_chunks(script), db_url, postlude=host_intents.replay_postlude())
 
 
 async def _run_pg_restore(dump_path: Path, db_url: str) -> None:
@@ -593,7 +593,8 @@ async def _run_pg_restore(dump_path: Path, db_url: str) -> None:
     transaction (#1363). ``--clean`` is gone: everything it would drop is
     already gone, and it never dropped what mattered — the tables the archive
     does not contain. ``--no-owner`` + ``--no-acl`` strip role/grant clauses
-    (matched to pg_dump's flags).
+    (matched to pg_dump's flags). The same transaction ends by dropping the
+    archive's one-time host requests (:mod:`.host_intents`, #6151).
     """
     producer = await asyncio.create_subprocess_exec(
         "pg_restore",
@@ -614,7 +615,9 @@ async def _run_pg_restore(dump_path: Path, db_url: str) -> None:
             yield chunk
 
     try:
-        await _replay_clean(script(), db_url, producer=producer)
+        await _replay_clean(
+            script(), db_url, producer=producer, postlude=host_intents.replay_postlude()
+        )
     finally:
         # _replay_clean reaps the producer on every path it owns; this covers
         # a failure before it gets that far (terminating connections, starting
@@ -874,7 +877,7 @@ async def _run_selective_restore(dump_path: Path, db_url: str, tables: list[str]
             db_url,
             producer=producer,
             prelude=_selective_prelude(tables),
-            postlude=_selective_postlude(tables),
+            postlude=_selective_postlude(tables) + host_intents.replay_postlude(tables),
         )
     finally:
         # As in _run_pg_restore: reap the producer on a failure before the
@@ -1665,6 +1668,11 @@ async def _apply_backup_restore_inner(
     if fold_warning:
         post_warnings.append(fold_warning)
     post_warnings.extend(adoption.warnings)
+    # #6151 — the replay dropped them; say so where an appliance is affected.
+    if identity_snapshot is not None and (
+        restored_tables is None or "appliance" in restored_tables
+    ):
+        post_warnings.append(host_intents.DROPPED_WARNING)
 
     # Say plainly that the restore reached past the ticked sections.
     # An operator who picked "DNS" and finds their IPAM rows reverted
