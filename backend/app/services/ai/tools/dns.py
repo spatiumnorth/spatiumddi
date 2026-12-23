@@ -1938,7 +1938,8 @@ class FindDnsGroupOptionsArgs(BaseModel):
     description=(
         "Return a DNS server group's options (#4429), the same answer as the "
         "REST ``GET /dns/groups/{id}/options``: forwarders and forward policy, "
-        "recursion, DNSSEC validation mode, the query / transfer / notify ACLs "
+        "recursion, DNSSEC validation mode, trust-anchor telemetry, the query / "
+        "transfer / notify ACLs "
         "(allow-query, allow-query-cache, allow-transfer, allow-notify, "
         "also-notify, blackhole), query logging, RRL, encrypted transports, "
         "and its trust anchors, plus warnings for stored values a server in "

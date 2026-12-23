@@ -7,7 +7,14 @@ probe killed it, and the warm shutdown blocked on the dead socket.
 
 from __future__ import annotations
 
+import contextlib
 import socket
+import threading
+import uuid
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import pytest
 
 from app.celery_app import (
     DNS_LOOKUP_STALL_S,
@@ -23,6 +30,7 @@ from app.celery_app import (
     build_redis_transport_options,
     celery_app,
 )
+from app.config import settings
 from app.services.upgrades.per_node import DEFAULT_DRAIN_TIMEOUT_S
 
 # kombu 5.6.2 Transport.brpop_timeout: Channel.close() reads an outstanding
@@ -175,39 +183,150 @@ def test_worst_case_result_write_fits_a_warm_shutdown():
     assert WORKER_TERMINATION_GRACE_S + 20 <= DEFAULT_DRAIN_TIMEOUT_S
 
 
-def test_worker_uses_the_capped_reconnect_consumer(monkeypatch):
-    from celery.utils.imports import symbol_by_name
-    from celery.worker.consumer import Consumer
-    from kombu.utils.functional import fxrange
+def test_worker_retries_a_lost_broker_every_2s_and_never_gives_up(monkeypatch):
+    """#6068: kombu does the waiting here, only the clock is patched.
 
-    from app.celery_app import CONSUMER_RECONNECT_INTERVAL_MAX_S, SpatiumConsumer
+    The waits used to be worked out in this test, so kombu 5.7.0 capping every
+    wait at ``interval_max`` (1 s instead of 2 s) went unnoticed."""
+    from celery.utils.imports import symbol_by_name
+    from kombu import Connection
+    from kombu.utils import functional
 
     assert symbol_by_name(celery_app.conf.worker_consumer) is SpatiumConsumer
 
-    seen: dict = {}
+    class Enough(BaseException):
+        pass
 
-    class FakeConn:
-        def ensure_connection(self, *args, **kwargs):
-            seen["args"], seen["kwargs"] = args, kwargs
-            return self
+    clock = [0.0]
+    attempts: list[float] = []
 
-    monkeypatch.setattr(Consumer, "ensure_connected", lambda self, conn: conn)
+    def refuse():
+        attempts.append(clock[0])
+        if len(attempts) > 200:  # well past celery's default of 100
+            raise Enough
+        raise ConnectionRefusedError("broker is away")
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(functional, "sleep", sleep)
     consumer = object.__new__(SpatiumConsumer)
-    conn = consumer.ensure_connected(FakeConn())
-    # celery calls it as ensure_connection(errback, max_retries, callback=...)
-    conn.ensure_connection("errback", 100, callback="cb")
-    kw = seen["kwargs"]
-    assert seen["args"] == ("errback", 100) and kw["callback"] == "cb"
-    # kombu's retry_over_time sleeps through exactly this range
-    waits = fxrange(
-        kw["interval_start"],
-        kw["interval_max"] + kw["interval_start"],
-        kw["interval_step"],
-        repeatlast=True,
-    )
-    first = [next(waits) for _ in range(6)]
-    assert max(first) == CONSUMER_RECONNECT_INTERVAL_MAX_S
-    assert first[0] <= first[1] and first[-1] == CONSUMER_RECONNECT_INTERVAL_MAX_S
+    consumer.app = celery_app
+    consumer.first_connection_attempt = False
+    consumer.broker_connection_retry_attempt = 0
+    conn = Connection("redis://broker.invalid:6379/0")
+    monkeypatch.setattr(conn, "_connection_factory", refuse)
+
+    with pytest.raises(Enough):
+        consumer.ensure_connected(conn)
+
+    waits = [later - earlier for earlier, later in zip(attempts, attempts[1:], strict=False)]
+    assert waits[:4] == [1, 2, 2, 2]
+    assert set(waits[1:]) == {2}
+
+
+class _Proxy:
+    """A TCP forwarder to the test Redis that can take the broker away."""
+
+    def __init__(self, host: str, port: int):
+        self.target = (host, port)
+        self.socks: list[socket.socket] = []
+        self.port = 0
+        self.up()
+
+    def up(self) -> None:
+        self.listener = socket.create_server(("127.0.0.1", self.port))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._accept, args=(self.listener,), daemon=True).start()
+
+    def down(self) -> None:
+        for s in [self.listener, *self.socks]:
+            # shutdown first: close alone does not stop a blocked accept/recv.
+            with contextlib.suppress(OSError):
+                s.shutdown(socket.SHUT_RDWR)
+            s.close()
+        self.socks.clear()
+
+    def _accept(self, listener: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                client, _ = listener.accept()
+                server = socket.create_connection(self.target)
+                self.socks += [client, server]
+                for src, dst in ((client, server), (server, client)):
+                    threading.Thread(target=self._pipe, args=(src, dst), daemon=True).start()
+
+    @staticmethod
+    def _pipe(src: socket.socket, dst: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while data := src.recv(65536):
+                dst.sendall(data)
+
+
+@pytest.mark.parametrize("settle", ["ack", "drop", "requeue"])
+def test_task_that_outlives_a_broker_outage_is_settled_afterwards(settle):
+    """#6068: a delivery from the lost connection is acknowledged (or rejected)
+    when its task ends. kombu raised AttributeError there, out of the worker's
+    event loop, and left the message to run again."""
+    import structlog
+    from kombu import Connection, Queue
+    from redis import Redis
+
+    url = urlsplit(settings.celery_broker_url)
+    if url.scheme != "redis":
+        pytest.skip("needs a plain Redis broker")
+    name = f"test-6068-{uuid.uuid4().hex}"
+    queue = Queue(name, routing_key=name)
+    store = Redis.from_url(settings.celery_broker_url)
+    proxy = _Proxy(url.hostname, url.port or 6379)
+    broker = f"redis://127.0.0.1:{proxy.port}{url.path}"
+    connection = Connection(broker)
+    delivered: list = []
+    try:
+        consumer_of_queue = connection.Consumer(queue, callbacks=[lambda b, m: delivered.append(m)])
+        consumer_of_queue.consume()
+        with connection.Producer() as producer:
+            producer.publish({"n": 1}, routing_key=name, declare=[queue])
+        while not delivered:
+            connection.drain_events(timeout=5)
+        message = delivered[0]
+        assert store.hexists("unacked", message.delivery_tag)
+
+        consumer = object.__new__(SpatiumConsumer)
+        consumer.app = SimpleNamespace(
+            conf=SimpleNamespace(
+                worker_enable_prefetch_count_reduction=False,
+                worker_cancel_long_running_tasks_on_connection_loss=False,
+            ),
+            connection_for_write=lambda: Connection(broker),
+        )
+        consumer.connection = connection
+
+        # In a worker, ``collect()`` leaves the delivery's channel open with
+        # ``transport.client`` already dropped (the #4159 traceback); that
+        # takes a second channel's failing socket to happen by itself.
+        def collect(socket_timeout=None):
+            connection.transport.client = None
+
+        connection.collect = collect
+        proxy.down()
+        consumer.on_connection_error_after_connected(ConnectionError("refused"))
+        proxy.up()
+        assert store.hexists("unacked", message.delivery_tag)  # the task still runs
+
+        logger = structlog.get_logger()
+        if settle == "ack":
+            message.ack_log_error(logger, (ConnectionError,))
+        else:
+            message.reject_log_error(logger, (ConnectionError,), requeue=settle == "requeue")
+
+        assert not store.hexists("unacked", message.delivery_tag)
+        assert store.zscore("unacked_index", message.delivery_tag) is None
+        assert store.llen(name) == (1 if settle == "requeue" else 0)
+    finally:
+        proxy.down()
+        store.delete(name, f"_kombu.binding.{name}")
+        store.close()
 
 
 def _raise_from(filename: str) -> AttributeError:

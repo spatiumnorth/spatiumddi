@@ -35,6 +35,7 @@ from app.services.dhcp_import import (
     KeaImportError,
     WindowsDHCPImportError,
     commit_import,
+    describe_overwrites,
     detect_conflicts,
     drop_invalid_options,
     drop_invalid_pools,
@@ -121,6 +122,9 @@ class ScopeConflictOut(BaseModel):
     existing_reservation_count: int = 0
     soft_deleted: bool = False
     action: Literal["skip", "overwrite"] = "skip"
+    overwrite_removes: list[str] = Field(default_factory=list)
+    overwrite_keeps: list[str] = Field(default_factory=list)
+    overwrite_frees: list[str] = Field(default_factory=list)
 
 
 class PreviewOut(BaseModel):
@@ -179,6 +183,8 @@ class CommitScopeOut(BaseModel):
     pools_created: int = 0
     reservations_created: int = 0
     error: str | None = None
+    addresses_kept: list[str] = Field(default_factory=list)
+    addresses_freed: list[str] = Field(default_factory=list)
 
 
 class CommitOut(BaseModel):
@@ -291,6 +297,8 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
                 pools_created=s.pools_created,
                 reservations_created=s.reservations_created,
                 error=s.error,
+                addresses_kept=list(s.addresses_kept),
+                addresses_freed=list(s.addresses_freed),
             )
             for s in r.scopes
         ],
@@ -386,6 +394,8 @@ async def _attach_conflicts(
     preview.warnings.extend(drop_invalid_pools(preview.scopes))
     # #3730 — an option the scope API refuses is never stored; say so here.
     preview.warnings.extend(drop_invalid_options(preview.scopes, preview.client_classes))
+    # #6000 — what Overwrite would delete and keep, after the drops above.
+    await describe_overwrites(db, preview)
     preview.total_pools = sum(len(s.pools) for s in preview.scopes)
     preview.total_reservations = sum(len(s.reservations) for s in preview.scopes)
 
