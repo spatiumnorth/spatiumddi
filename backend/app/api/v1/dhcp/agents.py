@@ -104,11 +104,19 @@ from app.services.dhcp.agent_token import (
 )
 from app.services.dhcp.ha_members import kea_ha_members
 from app.services.dhcp.ipam_mirror import (
+    DECLINED_NOTE,
     insert_ipam_mirror_row,
     lease_hostname_suppressed_subnets,
 )
 from app.services.dhcp.lease_cleanup import address_still_held
-from app.services.dhcp.normalize import canonical_duid, norm_duid, norm_ip, norm_mac
+from app.services.dhcp.lease_history import RecordedLeaseEnds
+from app.services.dhcp.normalize import (
+    canonical_duid,
+    is_unidentified,
+    norm_duid,
+    norm_ip,
+    norm_mac,
+)
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import keep_row_if_bound
 from app.services.ipam.utilization import recount_subnets_and_blocks
@@ -1552,6 +1560,60 @@ async def agent_lease_events(
                 return True
         return False
 
+    def _declining_lease(ev: Any) -> DHCPLease | None:
+        """The lease a report that names no client is about (#6096).
+
+        Kea clears the identity of a declined lease, so the report has only
+        the address and the decline's time: it is the latest grant of that
+        address made before then. A deletion record (probation over) only
+        ever retires a lease already marked declined.
+        """
+        declined_at = _utc(ev.starts_at) if ev.starts_at is not None else None
+        in_probation = ev.ends_at is not None and _utc(ev.ends_at) > now
+        epoch = datetime.min.replace(tzinfo=UTC)
+        found = [
+            row
+            for row in lease_by_key.values()
+            if norm_ip(str(row.ip_address)) == norm_ip(ev.ip_address)
+            and not is_unidentified(row.mac_address, row.duid)
+            and (declined_at is None or row.starts_at is None or _utc(row.starts_at) <= declined_at)
+            and (
+                row.state == "declined"
+                or (not ev.deleted and (row.state == "active" or in_probation))
+            )
+        ]
+        return max(
+            found,
+            key=lambda row: (
+                _utc(row.starts_at) if row.starts_at is not None else epoch,
+                row.state != "expired",
+            ),
+            default=None,
+        )
+
+    # #6051 — the ends this batch reports that history already holds: read
+    # once for the batch, after the lease rows are locked, so an expiry sweep
+    # that recorded one has committed.
+    # An end is of the start its event reports, or, for a deletion record, of
+    # the start the row holds (from storage, or from an earlier event here).
+    ended_ips = {norm_ip(ev.ip_address) for ev in events if ev.deleted or ev.state != "active"}
+    recorded_ends = await RecordedLeaseEnds.load(
+        db,
+        server_ids=[server.id],
+        leases=[
+            (ip, started_at)
+            for ip, started_at in (
+                *(
+                    (norm_ip(ev.ip_address), ev.starts_at or ev.ends_at)
+                    for ev in events
+                    if not ev.deleted
+                ),
+                *((norm_ip(str(row.ip_address)), row.starts_at) for row in existing_leases),
+            )
+            if ip in ended_ips
+        ],
+    )
+
     # Upsert every DHCPLease first, then a single flush so new rows get
     # their ids before we wire dhcp_lease_id on the IPAM mirror.
     upserted = 0
@@ -1560,6 +1622,14 @@ async def agent_lease_events(
         if ev.ip_address in in_trash:
             stale.add(idx)  # #3733: its scope is in the Trash
             continue
+        if is_unidentified(ev.mac_address, ev.duid):
+            holder = _declining_lease(ev)
+            if holder is None:
+                stale.add(idx)
+                continue
+            # From here on the event is about that lease.
+            ev.mac_address = str(holder.mac_address) if holder.mac_address else None
+            ev.duid, ev.iaid = holder.duid, holder.iaid
         key = _lease_identity(ev.ip_address, ev.mac_address, ev.duid, ev.iaid)
         if _superseded(ev, key):
             stale.add(idx)
@@ -1570,6 +1640,14 @@ async def agent_lease_events(
         # — which filters `expires_at IS NOT NULL` — can never reap the row.
         expires_at = ev.expires_at or ev.ends_at
         lease = lease_by_key.get(key)
+        cut_short = False
+        # #6051: Kea's lease table gives a released lease a lifetime of 0, so
+        # the snapshot reports it with no start time, and ``ends_at`` is the
+        # time it was granted. Keep the start the row has, or take that one:
+        # without it each later snapshot would record the same end again.
+        starts_at = ev.starts_at
+        if starts_at is None and ev.state != "active" and not ev.deleted:
+            starts_at = (lease.starts_at if lease is not None else None) or ev.ends_at
         if ev.deleted:
             # #1287 — a deletion record never creates a lease (re-provision
             # had just removed it) and never rewrites a listed one's start.
@@ -1581,8 +1659,16 @@ async def agent_lease_events(
             lease.state = "expired"
             if lease.ends_at is None or _utc(lease.ends_at) > now:
                 lease.ends_at = now
+                cut_short = True
             if lease.expires_at is None or _utc(lease.expires_at) > now:
                 lease.expires_at = now
+            lease.last_seen_at = now
+        elif lease is not None and ev.state == "declined":
+            # #6096: the row keeps who was granted the address and when. It
+            # now runs to the end of Kea's probation period.
+            lease.state = "declined"
+            lease.ends_at = ev.ends_at
+            lease.expires_at = expires_at
             lease.last_seen_at = now
         elif lease is None:
             lease = DHCPLease(
@@ -1595,7 +1681,7 @@ async def agent_lease_events(
                 client_id=ev.client_id,
                 user_class=ev.user_class,
                 state=ev.state,
-                starts_at=ev.starts_at,
+                starts_at=starts_at,
                 ends_at=ev.ends_at,
                 expires_at=expires_at,
                 last_seen_at=now,
@@ -1619,7 +1705,7 @@ async def agent_lease_events(
             lease.client_id = ev.client_id
             lease.user_class = ev.user_class
             lease.state = ev.state
-            lease.starts_at = ev.starts_at
+            lease.starts_at = starts_at
             lease.ends_at = ev.ends_at
             lease.expires_at = expires_at
             lease.last_seen_at = now
@@ -1629,6 +1715,29 @@ async def agent_lease_events(
                 # the live scope its address resolves to now (a new scope on
                 # the same subnet), which keeps the old scope's teardown off it.
                 lease.scope_id = _scope_for_ip(ev.ip_address)
+        if ev.deleted or ev.state != "active":
+            # #6051 — the lease ended: record who held the address, here, as
+            # a later grant in this batch rewrites the row. A deletion record
+            # that cut the lease short was not an expiry (``lease4-del``, or a
+            # release, which the agent marks ``released``). Kea's end time can lie ahead of a release or a
+            # decline, which is over by the time it is reported.
+            ends_at = lease.ends_at or lease.expires_at
+            if lease.state == "declined":
+                ends_at = ev.starts_at  # the decline, not the probation's end
+            recorded_ends.record(
+                db,
+                lease,
+                lease_state=(
+                    "released"
+                    if ev.state == "released"
+                    else "removed" if cut_short else lease.state
+                ),
+                expired_at=(
+                    min(_utc(ends_at), now)
+                    if ends_at is not None and lease.starts_at is not None
+                    else now
+                ),
+            )
         upserted += 1
     try:
         await db.flush()
@@ -1848,12 +1957,23 @@ async def agent_lease_events(
         row.mac_address = ev.mac_address or row.mac_address
         row.status = "dhcp"
         row.auto_from_lease = True
+        if row.description == DECLINED_NOTE:
+            row.description = ""
         row.dhcp_lease_id = str(lease.id) if lease.id else None
         # The lease IS the sighting. The pull path always stamped this
         # (``pull_leases._refresh_lease_owned_row``); the agent path never
         # did, so every Kea-sourced row read "Seen: Never" (#1141).
         row.last_seen_at = now
         row.last_seen_method = "dhcp"
+
+    def _hold_declined_row(row: IPAddress, lease: Any) -> None:
+        """Keep a mirror for a declined address (#6096): taken, nobody's."""
+        row.hostname = ""
+        row.mac_address = None
+        row.status = "dhcp"
+        row.auto_from_lease = True
+        row.dhcp_lease_id = str(lease.id) if lease.id else None
+        row.description = row.description or DECLINED_NOTE
 
     # Subnets whose mirror rows were created / taken over / deleted in this
     # batch; recounted ONCE after the pass (#3345), never per lease.
@@ -2075,6 +2195,21 @@ async def agent_lease_events(
                         error=str(exc),
                     )
         else:  # expired / released / declined
+            # #6096 — a declined address is in use by something else: its
+            # mirror stays, holding it in IPAM with no name, until Kea's
+            # probation is over.
+            declined = lease.state == "declined"
+            if declined and ipam_row is None:
+                if await address_still_held(db, lease, now=now):
+                    continue
+                ipam_row, created = await insert_ipam_mirror_row(
+                    db, _new_mirror_row(subnet, ev, lease)
+                )
+                ipam_by_key[(subnet.id, norm_ip(ev.ip_address))] = ipam_row
+                if created:
+                    recount_ids.add(subnet.id)
+                    _hold_declined_row(ipam_row, lease)
+                    continue
             # #1110 — under Kea HA both peers report every lease, so a
             # release reaches us once per peer. The first to arrive must not
             # take the shared mirror + DDNS away while the other peer still
@@ -2109,6 +2244,9 @@ async def agent_lease_events(
                         error=str(exc),
                     )
                 await purge_trashed_address_records(db, [ipam_row.id])  # #3186
+                if declined:
+                    _hold_declined_row(ipam_row, lease)
+                    continue
                 # An address an E911 binding names stays (#3899), as a free row.
                 if not await keep_row_if_bound(db, ipam_row):
                     await db.delete(ipam_row)

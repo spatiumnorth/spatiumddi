@@ -10,7 +10,7 @@ import re
 import secrets
 import string
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal, NamedTuple, cast
 
@@ -18,7 +18,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
-from sqlalchemy import String, asc, desc, func, or_, select, text
+from sqlalchemy import String, asc, desc, func, or_, select, text, tuple_
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.api.tenant_binding import TENANT_REFUSED_DETAIL
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
@@ -89,6 +90,12 @@ from app.services.dhcp.static_ipam import audit_static_removed, sync_static_for_
 from app.services.dhcp.windows_writethrough import (
     push_statics_bulk_delete,
 )
+from app.services.dns.alias_targets import (
+    cname_alias_target,
+    fqdn_key,
+    hand_edited_values,
+    host_names,
+)
 from app.services.dns.ddns import (
     EffectiveDDNS,
     resolve_effective_ddns,
@@ -99,6 +106,7 @@ from app.services.dns.sync_check import (
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
     ipam_authors_zone,
+    is_released_address,
     resolve_reverse_zone,
 )
 from app.services.e911.delete_guard import (
@@ -108,12 +116,14 @@ from app.services.e911.delete_guard import (
 )
 from app.services.feature_modules import is_module_enabled, require_module
 from app.services.icons import resolve_ip_icon, validate_icon
+from app.services.integration_ownership import defer_audit
 from app.services.ipam.address_create_rules import (
     assert_address_unallocated,
     assert_not_boundary_address,
     assert_static_dhcp_has_mac,
     assert_subnet_takes_addresses,
     holds_address,
+    reserved_addresses,
     take_address_row,
 )
 from app.services.ipam.address_set_gate import (
@@ -145,11 +155,13 @@ from app.services.ipam.probe_policy import resolve_probe_policy
 from app.services.ipam.subnet_boundary import boundary_addresses
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
+    address_delete_audit,
     create_placeholder_rows,
     find_untouched_gateway_row,
     gateway_target_problem,
     has_boundary_rows,
     holds_placeholder_rows,
+    lock_if_still_there,
 )
 from app.services.ipam.utilization import (
     block_allocated,
@@ -1643,6 +1655,41 @@ async def _assert_scoped_zones(
             )
 
 
+def _refuse_tenant_probing(db: AsyncSession, detail: str = TENANT_REFUSED_DETAIL) -> None:
+    """Scheduled discovery and device profiling probe the customer's network,
+    so a tenant user may not turn them on, or up: the rule Discover now and
+    Profile follow (#6027)."""
+    if session_scope(db) is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+_TENANT_PROBE_TUNING_DETAIL = (
+    "A tenant user cannot make discovery or profiling run more often or change the scan preset"
+)
+
+
+def _guard_tenant_probe_update(db: AsyncSession, subnet: Subnet, body: "SubnetUpdate") -> None:
+    """Re-sending a stored setting, turning a probe off and running it less
+    often are not turning it on or up. The settings of a probe that is off
+    send nothing, so they are not held."""
+    for flag in ("discovery_enabled", "auto_profile_on_dhcp_lease"):
+        if getattr(body, flag) and not getattr(subnet, flag):
+            _refuse_tenant_probing(db)
+    interval = body.discovery_interval_minutes
+    refresh = body.auto_profile_refresh_days
+    preset = body.auto_profile_preset
+    discovering = subnet.discovery_enabled and body.discovery_enabled is not False
+    profiling = subnet.auto_profile_on_dhcp_lease and body.auto_profile_on_dhcp_lease is not False
+    if (discovering and interval is not None and interval < subnet.discovery_interval_minutes) or (
+        profiling
+        and (
+            (refresh is not None and refresh < subnet.auto_profile_refresh_days)
+            or (preset is not None and preset != subnet.auto_profile_preset)
+        )
+    ):
+        _refuse_tenant_probing(db, _TENANT_PROBE_TUNING_DETAIL)
+
+
 async def _assert_scoped_subnet_changes(
     db: AsyncSession, user: Any, subnet: Subnet, changes: Mapping[str, Any]
 ) -> None:
@@ -2128,6 +2175,8 @@ async def _pick_next_available_ip(
         )
     )
     used: set[str] = {str(row[0]) for row in used_result}
+    # A live reservation holds its address with no IPAM row too (#6078).
+    used.update(str(ip) for ip in await db.scalars(reserved_addresses(subnet.id)))
 
     dynamic_ranges = await _load_dynamic_pool_ranges(db, subnet.id)
 
@@ -2769,35 +2818,42 @@ async def _create_alias_records(
         await _enqueue_dns_op(db, zone, "create", name, rtype, value, None)
 
 
-async def _withdraw_aliases_for_orphan(db: AsyncSession, user: Any, ip: IPAddress) -> int:
+async def _withdraw_aliases(
+    db: AsyncSession,
+    user: Any,
+    ip: IPAddress,
+    *,
+    only: Collection[uuid.UUID] | None = None,
+    batch_id: uuid.UUID | None = None,
+    detach: bool = False,
+) -> int:
     """Take the address's aliases out of DNS without losing them (#2604).
 
-    Mark as Orphan is reversible, so the aliases are soft-deleted under the
-    address's orphan batch (:func:`orphan_alias_batch_id`) instead of being
-    deleted with its host record: the served zone loses them now, and the
-    row's Restore brings them back (:func:`_aliases_to_restore`).
+    Mark as Orphan is reversible, and so is clearing a hostname (#6028), so
+    the aliases are soft-deleted under the address's orphan batch
+    (:func:`orphan_alias_batch_id`) instead of being deleted with its host
+    record: the served zone loses them now, and naming or restoring the row
+    brings them back (:func:`_aliases_to_restore`).
     Must run BEFORE ``_sync_dns_record(action="delete")``, which would
-    otherwise delete them for good. Returns how many were withdrawn.
+    otherwise delete them for good. ``only`` limits it to those record IDs.
+    ``user`` is None for a background sync. Returns how many were withdrawn.
+
+    A deleted DHCP reservation (#6135) passes its own ``batch_id``, which no
+    restore of the address brings back, and ``detach``, which unlinks the
+    trashed records from the row (``orphan_aliases.freed_alias_batch_id``).
     """
-    rows = (
-        (
-            await db.execute(
-                select(DNSRecord)
-                .where(
-                    DNSRecord.ip_address_id == ip.id,
-                    DNSRecord.auto_generated.is_(True),
-                    DNSRecord.ip_alias.is_(True),
-                )
-                .options(selectinload(DNSRecord.zone))
-            )
-        )
-        .scalars()
-        .all()
+    query = select(DNSRecord).where(
+        DNSRecord.ip_address_id == ip.id,
+        DNSRecord.auto_generated.is_(True),
+        DNSRecord.ip_alias.is_(True),
     )
+    if only is not None:
+        query = query.where(DNSRecord.id.in_(only))
+    rows = (await db.execute(query.options(selectinload(DNSRecord.zone)))).scalars().all()
     if not rows:
         return 0
     now = datetime.now(UTC)
-    batch_id = orphan_alias_batch_id(ip.id)
+    batch_id = batch_id or orphan_alias_batch_id(ip.id)
     for rec in rows:
         zone = rec.zone
         if zone is not None and ipam_authors_zone(zone):
@@ -2812,26 +2868,65 @@ async def _withdraw_aliases_for_orphan(db: AsyncSession, user: Any, ip: IPAddres
                 record_id=rec.id,
             )
         rec.deleted_at = now
-        rec.deleted_by_user_id = user.id
+        rec.deleted_by_user_id = user.id if user else None
         rec.deletion_batch_id = batch_id
-        db.add(
-            _audit(
-                user,
-                "soft_delete",
-                "dns_record",
-                str(rec.id),
-                rec.fqdn,
+        if detach:
+            rec.ip_address_id = None
+        # Held to commit: this runs between DNS writes, and an audit row flushed
+        # here would take the audit-chain lock ahead of them (#3503).
+        defer_audit(
+            db,
+            AuditLog(
+                user_id=user.id if user else None,
+                user_display_name=user.display_name if user else "system",
+                auth_source=user.auth_source if user else "system",
+                action="soft_delete",
+                resource_type="dns_record",
+                resource_id=str(rec.id),
+                resource_display=rec.fqdn,
                 old_value={"deletion_batch_id": str(batch_id), "alias_of": str(ip.id)},
-            )
+                result="success",
+            ),
         )
     await db.flush()
+    if detach:
+        # The same host reserved, deleted and reserved again shares one batch.
+        # Keep the latest copy of each name, or one Restore brings back two.
+        await db.execute(
+            sa_delete(DNSRecord)
+            .where(
+                DNSRecord.deletion_batch_id == batch_id,
+                DNSRecord.deleted_at.is_not(None),
+                DNSRecord.id.not_in([rec.id for rec in rows]),
+                tuple_(DNSRecord.zone_id, func.lower(DNSRecord.name)).in_(
+                    {(rec.zone_id, rec.name.lower()) for rec in rows}
+                ),
+            )
+            .execution_options(include_deleted=True, synchronize_session=False)
+        )
     return len(rows)
+
+
+async def _has_host_records(db: AsyncSession, ip: IPAddress) -> bool:
+    """Does the address have a generated A / AAAA / PTR of its own published?"""
+    res = await db.execute(
+        select(DNSRecord.id)
+        .where(
+            DNSRecord.ip_address_id == ip.id,
+            DNSRecord.auto_generated.is_(True),
+            DNSRecord.ip_alias.is_(False),
+            DNSRecord.record_type.in_(("A", "AAAA", "PTR")),
+        )
+        .limit(1)
+    )
+    return res.first() is not None
 
 
 async def _aliases_to_restore(
     db: AsyncSession, ip: IPAddress, subnet: Subnet
 ) -> list[tuple[DNSZone, list[DNSRecord]]]:
-    """The aliases Mark as Orphan withdrew that a restore brings back (#2604).
+    """The aliases withdrawn with the address (Mark as Orphan, or a cleared
+    hostname) that naming or restoring it brings back (#2604, #6028).
 
     Checked here, before anything is written, as a new alias would be
     (``_assert_alias_cname_rules``): a record that took an alias's name
@@ -2889,15 +2984,19 @@ async def _restore_aliases_after_orphan(
     """Publish again the aliases :func:`_aliases_to_restore` cleared (#2604).
 
     A CNAME is re-pointed at the address's current name, so a restore that
-    also renames the address does not publish a CNAME to the old one.
+    also renames the address does not publish a CNAME to the old one. One an
+    operator pointed elsewhere keeps their value.
     """
+    edited = await hand_edited_values(db, [rec.id for _, recs in restore for rec in recs])
+    host_zones = await _address_host_zone_names(db, ip)
+    owner = (ip.hostname or "").strip().lower()
     for zone, recs in restore:
         zone_domain = zone.name.rstrip(".")
         for rec in recs:
-            if rec.record_type == "CNAME":
-                rec.value = f"{(ip.hostname or '').strip().lower()}.{zone_domain}."
-            else:
+            if rec.record_type != "CNAME":
                 rec.value = str(ip.address)
+            elif rec.id not in edited:
+                rec.value = cname_alias_target(owner, zone_domain, host_zones)
             rec.deleted_at = None
             rec.deleted_by_user_id = None
             rec.deletion_batch_id = None
@@ -2913,6 +3012,92 @@ async def _restore_aliases_after_orphan(
                     new_value={"value": rec.value, "alias_of": str(ip.id)},
                 )
             )
+
+
+async def _address_host_zone_names(db: AsyncSession, ip: IPAddress) -> list[str]:
+    """The names of the zones the address is in, its primary first."""
+    primary = await address_own_forward_zone_id(db, ip)
+    if primary is None:
+        subnet = await db.get(Subnet, ip.subnet_id)
+        primary = await _resolve_effective_zone(db, subnet) if subnet else None
+    names: list[str] = []
+    for zone_id in forward_zone_ids_in_order(primary, ip.extra_zone_ids):
+        zone = await db.get(DNSZone, zone_id)
+        if zone is not None and zone.deleted_at is None:
+            names.append(zone.name.rstrip("."))
+    return names
+
+
+async def _following_cname_aliases(
+    db: AsyncSession,
+    ip: IPAddress,
+    former_names: set[str],
+    *,
+    current_names: set[str] | None = None,
+    skip_existing: Collection[uuid.UUID] = (),
+) -> list[DNSRecord]:
+    """The address's CNAME aliases that follow its name (#6028): every one not
+    already at a current name, except one an operator pointed elsewhere.
+
+    ``former_names`` are the names the address is leaving: an alias at one of
+    them follows even if an operator once typed that value.
+    """
+    rows = (
+        (
+            await db.execute(
+                select(DNSRecord).where(
+                    DNSRecord.ip_address_id == ip.id,
+                    DNSRecord.auto_generated.is_(True),
+                    DNSRecord.ip_alias.is_(True),
+                    DNSRecord.record_type == "CNAME",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    rows = [
+        r
+        for r in rows
+        if r.id not in skip_existing and fqdn_key(r.value) not in (current_names or set())
+    ]
+    edited = await hand_edited_values(
+        db, [r.id for r in rows if fqdn_key(r.value) not in former_names]
+    )
+    return [r for r in rows if r.id not in edited]
+
+
+async def _repoint_cname_aliases(
+    db: AsyncSession,
+    ip: IPAddress,
+    host_zones: list[str],
+    former_names: set[str],
+    *,
+    skip_existing: Collection[uuid.UUID] = (),
+) -> None:
+    """Point the address's CNAME aliases at its name as it is now (#6028), in
+    whatever zone each lives, and queue the record updates."""
+    owner = (ip.hostname or "").strip().lower()
+    for rec in await _following_cname_aliases(
+        db,
+        ip,
+        former_names,
+        current_names=host_names(owner, host_zones),
+        skip_existing=skip_existing,
+    ):
+        zone = await db.get(DNSZone, rec.zone_id)
+        if zone is None or zone.deleted_at is not None or not ipam_authors_zone(zone):
+            continue
+        zone_domain = zone.name.rstrip(".")
+        target = cname_alias_target(owner, zone_domain, host_zones)
+        if target == fqdn_key(f"{rec.name}.{zone_domain}"):
+            # The address took the alias's own name: never a CNAME to itself.
+            continue
+        rec.value = target
+        await db.flush()
+        await _enqueue_dns_op(
+            db, zone, "update", rec.name, "CNAME", target, rec.ttl, record_id=rec.id
+        )
 
 
 async def _purge_withdrawn_aliases(db: AsyncSession, ip_ids: list[uuid.UUID]) -> None:
@@ -3208,6 +3393,8 @@ async def _own_alias_clashes(
     ip: IPAddress,
     zone_ids: list[uuid.UUID],
     forward_rtype: str,
+    *,
+    hostname: str | None = None,
 ) -> dict[uuid.UUID, DNSRecord]:
     """The address's own aliases that sit where its host record would go (#2106).
 
@@ -3219,10 +3406,13 @@ async def _own_alias_clashes(
     host's address record. Keyed by zone; a zone whose host record already
     carries this name is left to the existing row (a duplicate that predates
     this check is not a reason to retract the host).
+
+    ``hostname`` asks about a name the row does not carry yet.
     """
-    if not zone_ids or not ip.hostname or ip.id is None:
+    hostname = ip.hostname if hostname is None else hostname
+    if not zone_ids or not hostname or ip.id is None:
         return {}
-    name = ip.hostname.strip().rstrip(".").lower()
+    name = hostname.strip().rstrip(".").lower()
     res = await db.execute(
         select(DNSRecord).where(
             DNSRecord.ip_address_id == ip.id,
@@ -3253,9 +3443,11 @@ async def _own_alias_clashes(
     return clashes
 
 
-def _own_alias_clash_detail(ip: IPAddress, zone: DNSZone, alias: DNSRecord) -> str:
+def _own_alias_clash_detail(
+    ip: IPAddress, zone: DNSZone, alias: DNSRecord, *, hostname: str | None = None
+) -> str:
     """The 409 for naming an address after its own alias, in the #2080 voice."""
-    fqdn = f"{ip.hostname}.{zone.name.rstrip('.')}"
+    fqdn = f"{ip.hostname if hostname is None else hostname}.{zone.name.rstrip('.')}"
     host_rtype = "AAAA" if ":" in str(ip.address) else "A"
     if alias.record_type == "CNAME":
         what = (
@@ -3273,6 +3465,44 @@ def _own_alias_clash_detail(ip: IPAddress, zone: DNSZone, alias: DNSRecord) -> s
         f"{what}. Delete the alias first, or pick another hostname. A CNAME must be "
         "the only record at its name (RFC 1034 section 3.6.2, RFC 2181 section 10.1)."
     )
+
+
+async def own_alias_rename_refusal(
+    db: AsyncSession, ip: IPAddress, subnet: Subnet, hostname: str, *, user: User
+) -> str | None:
+    """Why naming the address ``hostname`` would be refused for one of its own
+    aliases (#6028), or None.
+
+    For a door that must answer before it writes anything and whose own sync is
+    best-effort (a DHCP reservation): the same clash, in the same zones and the
+    same words, as the strict sync behind Edit IP raises. A ``user`` who cannot
+    read the zone is told the rule, not the zone or the alias.
+    """
+    if not hostname.strip() or hostname == "gateway":
+        return None
+    primary = (
+        await address_own_forward_zone_id(db, ip)
+        or await _resolve_effective_zone(db, subnet)
+        or ip.forward_zone_id
+    )
+    zones: dict[uuid.UUID, DNSZone] = {}
+    for zone_id in forward_zone_ids_in_order(primary, ip.extra_zone_ids):
+        zone = await db.get(DNSZone, zone_id)
+        if zone is not None and zone.deleted_at is None and ipam_authors_zone(zone):
+            zones[zone_id] = zone
+    forward_rtype = "AAAA" if ":" in str(ip.address) else "A"
+    clashes = await _own_alias_clashes(db, ip, list(zones), forward_rtype, hostname=hostname)
+    for zone_id in zones:
+        alias = clashes.get(zone_id)
+        if alias is None:
+            continue
+        if not user_has_permission(user, "read", "dns_zone", str(zone_id)):
+            return (
+                f"{hostname} is already an alias of the address {ip.address}. Delete the "
+                "alias first, or pick another hostname."
+            )
+        return _own_alias_clash_detail(ip, zones[zone_id], alias, hostname=hostname)
+    return None
 
 
 async def _retract_host_records(db: AsyncSession, ip: IPAddress) -> bool:
@@ -3485,6 +3715,12 @@ async def _sync_dns_record(
         # path that stored it (a reservation whose name was cleared, a lease,
         # an importer, a row from before the validator), and leaving its old
         # A / PTR served would answer for a name the row no longer carries.
+        # A CNAME to the name being given up would later answer with whatever
+        # takes that name (#6028): it goes to the Trash, not left served.
+        former = {fqdn_key(ip.fqdn)} if ip.fqdn else set()
+        following = await _following_cname_aliases(db, ip, former)
+        if following:
+            await _withdraw_aliases(db, None, ip, only=[r.id for r in following])
         await _retract_host_records(db, ip)
         return False
     if effective_zone_id is None and not ip.extra_zone_ids:
@@ -3544,6 +3780,10 @@ async def _sync_dns_record(
         if zone_domain and not primary_too_long and not primary_unpublishable
         else None
     )
+    # #6028 — the names the address is leaving, read before anything moves.
+    old_fqdn = ip.fqdn
+    former_names = {fqdn_key(old_fqdn)} if old_fqdn else set()
+    own_cname: DNSRecord | None = None
     if fqdn:
         ip.fqdn = fqdn
     elif primary_too_long or primary_unpublishable:
@@ -3604,9 +3844,11 @@ async def _sync_dns_record(
     desired_zone_ids = authored_zone_ids
 
     # #2106 — a hostname that lands on one of the address's own aliases.
-    # Strict paths refuse it (409, before anything is written); a background
-    # path skips that zone and logs, so no duplicate row is written and no
-    # lease or batch fails over it.
+    # Strict paths refuse it (409, before anything is written). A background
+    # path cannot ask: it skips the zone of an A / AAAA alias, so no duplicate
+    # row is written and no lease or batch fails over it, and withdraws a
+    # CNAME alias that followed this address, so the host record can be
+    # written at its name (#6028).
     if ip.hostname != "gateway":
         alias_clashes = await _own_alias_clashes(db, ip, desired_zone_ids, forward_rtype)
         if alias_clashes:
@@ -3629,11 +3871,19 @@ async def _sync_dns_record(
                         status.HTTP_409_CONFLICT,
                         _own_alias_clash_detail(ip, clash_zone, first_alias),
                     )
-            # A CNAME alias is left to the #1441 skip in Phase 2, which also
-            # retracts the PTR (#1493: no PTR may name a CNAME) and reports
-            # the skip to the DDNS path. An A / AAAA alias already answers
-            # ``<hostname> -> address``, so dropping the zone retracts only
-            # the old name: DNS ends up as a correct rename would leave it.
+            # #6028 — the address's own CNAME alias, still following it, at the
+            # name a sync that cannot refuse is renaming it to (held below).
+            # One an operator pointed elsewhere is theirs, and is treated as
+            # anyone else's CNAME is: the #1441 skip in Phase 2, which also
+            # retracts the PTR (#1493: no PTR may name a CNAME) and reports the
+            # skip to the DDNS path.
+            clash = alias_clashes.get(effective_zone_id) if effective_zone_id else None
+            if clash is not None and clash.record_type == "CNAME":
+                following = {r.id for r in await _following_cname_aliases(db, ip, former_names)}
+                own_cname = clash if clash.id in following else None
+            # An A / AAAA alias already answers ``<hostname> -> address``, so
+            # dropping the zone retracts only the old name: DNS ends up as a
+            # correct rename would leave it.
             dup_zones = {z for z, a in alias_clashes.items() if a.record_type != "CNAME"}
             if dup_zones:
                 logger.warning(
@@ -3659,6 +3909,34 @@ async def _sync_dns_record(
         )
     )
     existing_records = list(result.scalars().all())
+    former_names |= {fqdn_key(rec.fqdn) for rec in existing_records}
+
+    # #6028 — publishing is impossible and retracting the old name would leave
+    # the machine with none, its own alias pointing at nothing: keep the records,
+    # the PTR and the aliases as they are until that alias is gone.
+    if (
+        own_cname is not None
+        and existing_records
+        and not any(
+            r.zone_id == effective_zone_id and r.name.lower() == owner for r in existing_records
+        )
+    ):
+        ip.fqdn = old_fqdn
+        note = (
+            f"{own_cname.fqdn} is a CNAME alias of this address, so it can hold no address "
+            f"record: DNS was left as it was, at {(old_fqdn or '').rstrip('.')}. Delete the "
+            "alias, or pick another name"
+        )
+        # Not mapped columns, live for this request.
+        ip._dns_alias_note = note  # type: ignore[attr-defined]
+        ip._dns_skipped_cname = True  # type: ignore[attr-defined]
+        logger.warning(
+            "ipam_dns_name_held_by_own_alias",
+            address=str(ip.address),
+            hostname=owner,
+            alias=own_cname.fqdn,
+        )
+        return False
 
     if is_default_gateway_name:
         # Tear down any A/AAAA record that may have been published before the
@@ -3977,6 +4255,20 @@ async def _sync_dns_record(
                         existing.ttl,
                     )
             forward_published = True
+
+    # #6028 — the CNAME aliases follow the name. Not when it is published
+    # nowhere (unpublishable, too long, or a CNAME already holds it).
+    if owner_err is None and not primary_too_long and (forward_published or not primary_cname_skip):
+        host_zones = [zone_domain] if zone else []
+        for zone_id_ in desired_zone_ids:
+            if zone_id_ != effective_zone_id:
+                extra = await db.get(DNSZone, zone_id_)
+                if extra is not None:
+                    host_zones.append(extra.name.rstrip("."))
+        if host_zones:
+            await _repoint_cname_aliases(
+                db, ip, host_zones, former_names, skip_existing=skip_existing
+            )
 
     # Backfill the reverse zone if missing. Subnets created before DNS was
     # assigned won't have had `ensure_reverse_zones_for_subnet` run at create
@@ -7274,6 +7566,8 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             detail="API token is bound to a specific subnet and cannot create new subnets",
         )
     _require_type_write(current_user, "subnet")
+    if body.discovery_enabled or body.auto_profile_on_dhcp_lease:
+        _refuse_tenant_probing(db)
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     if await db.get(IPSpace, body.space_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
@@ -7856,6 +8150,9 @@ class ReconciliationReport(BaseModel):
     #: ``None`` when discovery has never run for this subnet — which is why
     #: an empty report must not read as "everything is reconciled".
     last_discovery_at: datetime | None = None
+    #: Addresses the latest sweep could not ping. Rows among them are left out
+    #: of ``in_ipam_not_seen``, so an empty bucket says nothing about them.
+    not_probed: int = 0
     counts: ReconciliationCounts
     in_ipam_not_seen: list[ReconciliationEntry]
     discovered_not_allocated: list[ReconciliationEntry]
@@ -8601,6 +8898,7 @@ async def update_subnet(
     # (block, customer, site, VLAN, DHCP / DNS servers) nor at a DNS zone it
     # does not already publish into: the grant names this subnet only.
     _require_type_write(current_user, "subnet", resource_id=subnet_id)
+    _guard_tenant_probe_update(db, subnet, body)
     await _assert_scoped_subnet_changes(db, current_user, subnet, _sent_fields(body))
     await _assert_dns_groups_exist(db, body.dns_group_ids, already=subnet.dns_group_ids)
 
@@ -8801,14 +9099,15 @@ async def update_subnet(
     # path after Resize #2413 and the import #2979). The old default "Gateway"
     # row is retired with its PTR; a renamed / DNS-bearing / owned one is the
     # operator's and is kept, as is a reserved row already at the new address.
+    # #6149 — every address this edit removes gets its own delete row, added
+    # with the subnet's below, after the last zone write (#3503).
+    removed_address_audits: list[AuditLog] = []
     if manages_gateway_row:
-        if old_gateway_row is not None:
-            # The row before the zones the sync locks (``lock_order``, #3723):
-            # a permanent zone delete takes them in that order (#3691).
-            await db.execute(
-                select(IPAddress.id).where(IPAddress.id == old_gateway_row.id).with_for_update()
-            )
+        # The row before the zones the sync locks (``lock_order``, #3723):
+        # deleting it last took them the other way round from a zone delete.
+        if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
             await _sync_dns_record(db, old_gateway_row, subnet, action="delete")
+            removed_address_audits.append(address_delete_audit(current_user, old_gateway_row))
             await db.delete(old_gateway_row)
             await db.flush()
         if subnet.gateway:
@@ -8838,11 +9137,15 @@ async def update_subnet(
         is_v6 = isinstance(net, ipaddress.IPv6Network)
         if net.prefixlen < (127 if is_v6 else 31):
             auto_statuses = {"network", "broadcast"}
+            # Locked, so of two concurrent removals only one sees each row.
             existing_result = await db.execute(
-                select(IPAddress).where(
+                select(IPAddress)
+                .where(
                     IPAddress.subnet_id == subnet.id,
                     IPAddress.status.in_(auto_statuses),
                 )
+                .order_by(IPAddress.id)
+                .with_for_update()
             )
             existing_auto = existing_result.scalars().all()
 
@@ -8880,10 +9183,12 @@ async def update_subnet(
             else:
                 # Remove: permanently delete network/broadcast records
                 for addr in existing_auto:
+                    removed_address_audits.append(address_delete_audit(current_user, addr))
                     await db.delete(addr)
                 await db.flush()
                 await _update_utilization(db, subnet.id)
 
+    db.add_all(removed_address_audits)
     db.add(
         _audit(
             current_user,
@@ -9957,6 +10262,14 @@ class _DnsSyncStaleResp(BaseModel):
     ip_id: uuid.UUID | None = None
 
 
+class _DnsSyncHeldBackResp(BaseModel):
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    # The address's host records exist and keep answering; False: they are not there.
+    published: bool
+
+
 class DnsSyncPreviewResponse(BaseModel):
     subnet_id: uuid.UUID
     forward_zone_id: uuid.UUID | None
@@ -9976,6 +10289,9 @@ class DnsSyncPreviewResponse(BaseModel):
     missing: list[_DnsSyncMissingResp]
     mismatched: list[_DnsSyncMismatchResp]
     stale: list[_DnsSyncStaleResp]
+    # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+    # the sync writes and deletes nothing for them.
+    held_back: list[_DnsSyncHeldBackResp] = []
 
 
 class DnsSyncRecordKey(BaseModel):
@@ -10022,6 +10338,8 @@ class DnsSyncSummaryResponse(BaseModel):
     stale: int
     total: int
     has_drift: bool
+    # #6134 — not part of ``total``: see ``DnsSyncPreviewResponse.held_back``.
+    held_back: int = 0
     # As on the preview: why no drift does not mean the PTRs are all there.
     reverse_zone_skipped_reason: str | None = None
     reverse_view_gap: str | None = None
@@ -10052,6 +10370,7 @@ async def dns_sync_summary(
         stale=stale,
         total=total,
         has_drift=total > 0,
+        held_back=len(report.held_back),
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
     )
@@ -10083,6 +10402,7 @@ async def dns_sync_preview(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -10583,6 +10903,7 @@ async def dns_sync_preview_block(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -10665,6 +10986,7 @@ async def dns_sync_preview_space(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -11278,7 +11600,9 @@ async def create_address(
 
     # Check address not already in use
     assert_not_boundary_address(subnet, body.address)
-    await assert_address_unallocated(db, subnet_id, body.address)
+    await assert_address_unallocated(
+        db, subnet_id, body.address, mac_address=body.mac_address, duid=body.duid
+    )
 
     # GHSA-875w — a zone named in the body must be one the token may write.
     await _enforce_zone_token_scope(
@@ -11571,12 +11895,13 @@ class MacHistoryEntry(BaseModel):
 async def list_mac_history(
     address_id: uuid.UUID, current_user: CurrentUser, db: DB
 ) -> list[MacHistoryEntry]:
-    """List every distinct MAC ever observed on this IP, newest first.
+    """List every distinct MAC seen on or written to this IP, newest first.
 
     The history is appended on every IP create/update where a MAC is
     present — see ``_record_mac_history``. Each entry carries the
-    ``first_seen`` (initial insert) and ``last_seen`` (most recent
-    bump) timestamps; the spread tells operators how long the MAC
+    ``first_seen`` (initial insert, or the first sighting of a MAC
+    that was only typed) and ``last_seen`` (the latest sighting, or
+    the latest write when there was none) timestamps; the spread tells operators how long the MAC
     has been associated with the IP. Permission gate is the same
     ``read:ip_address`` the parent endpoint uses (router-level).
     """
@@ -11822,10 +12147,10 @@ async def update_address(
     # ``reserved_until`` can't accidentally trip the sweeper later.
     if "status" in changes and ip.status != "reserved":
         ip.reserved_until = None
-    # On every successful update, if the row carries a MAC, bump
-    # the history. Touching the MAC triggers a new (or refreshed)
-    # row; leaving it alone refreshes ``last_seen`` for the
-    # existing observation.
+    # On every successful update, if the row carries a MAC, record it.
+    # Touching the MAC adds (or refreshes) a row; leaving it alone
+    # refreshes ``last_seen`` unless the MAC has been seen on the
+    # network, whose time a save does not move (#6037).
     if ip.mac_address:
         await _record_mac_history(db, ip.id, str(ip.mac_address))
     if soft_field_actually_changed:
@@ -11850,7 +12175,10 @@ async def update_address(
     # Checked before any record is written, so a name taken meanwhile is a
     # 409 and nothing is half-restored.
     aliases_back: list[tuple[DNSZone, list[DNSRecord]]] = []
-    if subnet and old_status == "orphan" and ip.status != "orphan":
+    # #6028 — naming an address again brings back what clearing its name
+    # withdrew.
+    named_again = "hostname" in changes and not old["hostname"] and bool(ip.hostname)
+    if subnet and ip.status != "orphan" and (old_status == "orphan" or named_again):
         aliases_back = await _aliases_to_restore(db, ip, subnet)
     # Issue #25 — re-sync when ``extra_zone_ids`` changes too. The
     # sync helper handles fanout + cleanup-on-shrink in one call so a
@@ -11884,7 +12212,21 @@ async def update_address(
                 changes_for_audit["extra_zone_ids"] = []
             await _clear_ip_dns_zone(db, ip, subnet)
         else:
+            # #6028 — the aliases go to the Trash, not away for good: naming
+            # the address again brings them back under the new name.
+            await _withdraw_aliases(db, current_user, ip)
             await _sync_dns_record(db, ip, subnet, action="delete")
+    elif (
+        subnet
+        and old_status == "available"
+        and is_released_address(ip)
+        and not (hostname_changed or zone_changed or extra_zones_touched)
+        and not await _has_host_records(db, ip)
+    ):
+        # #6134 — a free address a released client's MAC or DUID is still on,
+        # with nothing published. Edit IP sends the old name back on every Save,
+        # so editing a description would publish the deleted host again.
+        pass
     elif (
         subnet
         and not dns_zone_explicit
@@ -12399,7 +12741,7 @@ async def delete_address(
         # Soft-delete: mark as orphan; remove DNS record since the name is being
         # released. The aliases are withdrawn, not deleted, so the row's
         # Restore brings them back (#2604).
-        await _withdraw_aliases_for_orphan(db, current_user, ip)
+        await _withdraw_aliases(db, current_user, ip)
         if subnet:
             await _sync_dns_record(db, ip, subnet, action="delete", marking_orphan=True)
         old_status = ip.status
@@ -12800,6 +13142,7 @@ async def _build_bulk_allocate_candidates(
         select(IPAddress.address).where(IPAddress.subnet_id == subnet.id, holds_address())
     )
     existing_ips = {str(addr) for (addr,) in existing_rows.all()}
+    reserved_ips = {str(ip) for ip in await db.scalars(reserved_addresses(subnet.id))}
     if isinstance(net, ipaddress.IPv4Network):
         # A subnet made with skip_auto_addresses holds no network / broadcast
         # rows, but its total leaves both out (#3321): refuse them, as a single
@@ -12829,7 +13172,8 @@ async def _build_bulk_allocate_candidates(
                 address=ip_str,
                 hostname=hostname,
                 fqdn=None,
-                in_use=ip_str in existing_ips,
+                # A reservation with no IPAM row holds its address (#6078).
+                in_use=ip_str in existing_ips or ip_str in reserved_ips,
                 in_dynamic_pool=_ip_int_in_dynamic_pool(ip_int, dynamic_ranges),
                 fqdn_collision=False,
             )
@@ -14147,7 +14491,7 @@ async def bulk_delete_addresses(
     for ip in to_delete:
         if not body.permanent:
             # Withdrawn, not deleted, so the row's Restore brings them back (#2604).
-            await _withdraw_aliases_for_orphan(db, current_user, ip)
+            await _withdraw_aliases(db, current_user, ip)
         subnet = await db.get(Subnet, ip.subnet_id)
         if subnet is not None:
             try:

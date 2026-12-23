@@ -511,14 +511,15 @@ function StatusDot({ status }: { status: string }) {
 // ── Zones tab ─────────────────────────────────────────────────────────────
 
 function ZonesTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-zone-state", serverId],
     queryFn: () => dnsApi.getServerZoneState(serverId),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's zone state" />;
 
   return (
     <div className="space-y-3">
@@ -662,14 +663,15 @@ function ZoneRow({ z }: { z: DNSPerServerZoneStateEntry }) {
 // ── Sync tab ──────────────────────────────────────────────────────────────
 
 function SyncTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-pending-ops", serverId],
     queryFn: () => dnsApi.getServerPendingOps(serverId),
-    refetchInterval: 15_000,
+    refetchInterval: pollUnlessRefused(15_000),
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's pending changes" />;
 
   const states: Array<[string, "warning" | "good" | "bad" | undefined]> = [
     ["pending", "warning"],
@@ -767,14 +769,15 @@ function OpRow({ op }: { op: DNSPendingOpEntry }) {
 // ── Events tab ────────────────────────────────────────────────────────────
 
 function EventsTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-recent-events", serverId],
     queryFn: () => dnsApi.getServerRecentEvents(serverId),
     refetchInterval: 60_000,
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's events" />;
 
   if (data.items.length === 0) {
     return (
@@ -1232,7 +1235,8 @@ function ConfigTab({ serverId }: { serverId: string }) {
       </p>
     );
   }
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="the rendered configuration" />;
 
   if (data.files.length === 0) {
     return (
@@ -1369,9 +1373,9 @@ function LoadingBlock() {
   );
 }
 
-function ErrorBlock({ error, what }: { error?: unknown; what?: string }) {
+function ErrorBlock({ error, what }: { error: unknown; what: string }) {
   // A refusal is the reader's permissions, not a fault (#2700).
-  if (error && what && isRefused(error)) {
+  if (isRefused(error)) {
     return (
       <p
         role="alert"
@@ -1387,7 +1391,11 @@ function ErrorBlock({ error, what }: { error?: unknown; what?: string }) {
       className="flex items-center justify-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 py-8 text-sm text-destructive"
     >
       <Activity className="h-4 w-4" />
-      Failed to load — try again
+      {error ? (
+        <ListReadError error={error} what={what} />
+      ) : (
+        "Failed to load — try again"
+      )}
     </div>
   );
 }

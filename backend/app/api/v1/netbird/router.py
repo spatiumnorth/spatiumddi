@@ -430,7 +430,11 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="NetBird instance not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_url": body.api_url, "api_key": body.api_key},
+            {
+                "api_url": body.api_url,
+                "api_key": body.api_key,
+                "verify_tls": None if body.api_url is None else body.verify_tls,
+            },
             destination=("api_url",),
             secrets={"api_key": stored.api_key_encrypted},
         )

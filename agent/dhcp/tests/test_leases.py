@@ -9,6 +9,9 @@ each event carries ``ip_address`` / ``mac_address`` / ``expires_at``.
 
 from __future__ import annotations
 
+import csv
+
+from spatium_dhcp_agent.lease_snapshot import kea_lease_to_event
 from spatium_dhcp_agent.leases import _parse_row
 
 
@@ -130,3 +133,46 @@ def test_deletion_row_is_flagged_and_carries_no_times() -> None:
     assert ev["starts_at"] is None and ev["ends_at"] is None and ev["expires_at"] is None
     live = _parse_row(_row())
     assert live is not None and live["deleted"] is False
+
+
+def test_release_row_is_a_deletion_that_says_released() -> None:
+    """#6051: a client's release, as Kea 3.2.1 with lease affinity writes it."""
+    line = "172.31.51.100,02:00:00:00:51:01,,0,1797927544,1,0,0,rel,3,,0"
+    ev = _parse_row(next(csv.reader([line])))
+    assert ev is not None
+    assert (ev["state"], ev["deleted"]) == ("released", True)
+
+
+def test_a_declined_row_is_sent_without_a_client() -> None:
+    """#6096: kea-dhcp4 3.2.1 clears the hardware address on a decline."""
+    line = "10.51.0.100,,,30,1797931081,1,0,0,,1,,0"
+    ev = _parse_row(next(csv.reader([line])))
+    assert ev is not None
+    assert (ev["mac_address"], ev["state"], ev["deleted"]) == (
+        "00:00:00:00:00:00",
+        "declined",
+        False,
+    )
+    assert ev["starts_at"] and ev["ends_at"]
+
+
+def test_the_end_of_probation_is_a_declined_deletion() -> None:
+    line = "10.51.0.100,,,0,1797931051,1,0,0,,1,,0"
+    ev = _parse_row(next(csv.reader([line])))
+    assert ev is not None
+    assert (ev["state"], ev["deleted"], ev["starts_at"]) == ("declined", True, None)
+
+
+def test_the_snapshot_sends_a_declined_lease() -> None:
+    """The ``lease4-get-page`` entry: an empty hardware address, state 1."""
+    entry = {
+        "ip-address": "10.51.0.100",
+        "hw-address": "",
+        "cltt": 1797927546,
+        "valid-lft": 86400,
+        "state": 1,
+    }
+    ev = kea_lease_to_event(entry)
+    assert ev is not None
+    assert (ev["mac_address"], ev["state"]) == ("00:00:00:00:00:00", "declined")
+    assert kea_lease_to_event({**entry, "state": 0}) is None

@@ -6,11 +6,15 @@ Drift buckets:
 - **missing**:    IPAM expects an A or PTR record (allocated IP with hostname
                   + an effective forward/reverse zone), but no record exists
                   (either ``ip.dns_record_id`` is NULL, or it points to a row
-                  that was deleted out-of-band).
+                  that was deleted out-of-band). Not an ``available`` address
+                  still carrying a released client's MAC or DUID, which is
+                  listed in ``held_back`` instead (#6134).
 - **mismatched**: A record exists for the IP but its name/value differs from
                   what IPAM would create today (e.g. hostname was renamed but
                   the record didn't update, or someone edited the record
-                  manually in BIND).
+                  manually in BIND). Also a CNAME alias whose target is a
+                  name the address no longer has (#6028), unless an operator
+                  pointed it elsewhere.
 - **stale**:      A DNSRecord exists with ``auto_generated=True`` and an
                   ``ip_address_id`` that no longer points at a live address in
                   this subnet. Most commonly: the IPAddress was deleted but
@@ -38,6 +42,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dns_names import host_in_zone_error, publishable_host_owner_error
 from app.models.dns import DNSRecord, DNSServerGroup, DNSView, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.dns.alias_targets import (
+    cname_alias_target,
+    fqdn_key,
+    hand_edited_values,
+    host_names,
+)
 from app.services.dns.record_identity import (
     address_value_key,
     ptr_target_key,
@@ -68,7 +78,7 @@ class MismatchItem:
     record_id: uuid.UUID
     ip_id: uuid.UUID
     ip_address: str
-    record_type: Literal["A", "AAAA", "PTR"]
+    record_type: Literal["A", "AAAA", "PTR", "CNAME"]
     zone_id: uuid.UUID
     zone_name: str
     current_name: str
@@ -98,6 +108,17 @@ class StaleItem:
 
 
 @dataclass
+class HeldBackItem:
+    """A released address whose name is not published automatically (#6134)."""
+
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    # Its host records exist and keep answering; False means they are not there.
+    published: bool
+
+
+@dataclass
 class DriftReport:
     subnet_id: uuid.UUID
     forward_zone_id: uuid.UUID | None
@@ -119,6 +140,9 @@ class DriftReport:
     # while their reverse zone is pinned to one view: the PTR answers there
     # only, and the other views get none. None otherwise.
     reverse_view_gap: str | None = None
+    # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+    # nothing is created or deleted for them, and the operator is told.
+    held_back: list[HeldBackItem] = field(default_factory=list)
 
 
 # ── Effective DNS resolution (duplicated minimally to avoid a router import) ─
@@ -808,6 +832,7 @@ async def _aggregate(db: AsyncSession, subnet_ids: Sequence[uuid.UUID]) -> Drift
         agg.missing.extend(sub_report.missing)
         agg.mismatched.extend(sub_report.mismatched)
         agg.stale.extend(sub_report.stale)
+        agg.held_back.extend(sub_report.held_back)
     return agg
 
 
@@ -1114,6 +1139,13 @@ async def compute_subnet_dns_drift(
         for ip_row in ips
         for z in forward_zone_ids_in_order(ip_row.forward_zone_id, ip_row.extra_zone_ids)
     }
+    # A CNAME alias may live in a zone the address has since left (#6028).
+    wanted_zone_ids |= {
+        r.zone_id
+        for rs in recs_by_ip.values()
+        for r in rs
+        if r.ip_alias and r.record_type == "CNAME"
+    }
     zones_by_id: dict[uuid.UUID, DNSZone] = {}
     if wanted_zone_ids:
         zones_by_id = {
@@ -1123,6 +1155,9 @@ async def compute_subnet_dns_drift(
             .all()
         }
     extra_zones_by_id = {zid: z for zid, z in zones_by_id.items() if ipam_authors_zone(z)}
+    # CNAME aliases not at a current name of their address, judged together
+    # after the walk so their edit history is one query (#6028).
+    stray_aliases: list[tuple[IPAddress, DNSRecord, DNSZone, str]] = []
     if forward_zone is not None:
         zones_by_id.setdefault(forward_zone.id, forward_zone)
 
@@ -1388,6 +1423,20 @@ async def compute_subnet_dns_drift(
                             )
                         )
 
+        # ── CNAME aliases (#6028) ────────────────────────────────────────────
+        if ip_zone and not unpublishable:
+            host_zones = [ip_zone.name, *(z.name for z in extra_zones)]
+            current = host_names(ip.hostname.lower(), host_zones)
+            for r in recs_by_ip.get(ip.id, []):
+                if not (r.ip_alias and r.record_type == "CNAME") or fqdn_key(r.value) in current:
+                    continue
+                alias_zone = zones_by_id.get(r.zone_id)
+                if alias_zone is None or not ipam_authors_zone(alias_zone):
+                    continue
+                target = cname_alias_target(ip.hostname.lower(), alias_zone.name, host_zones)
+                if target != fqdn_key(f"{r.name}.{alias_zone.name}"):
+                    stray_aliases.append((ip, r, alias_zone, target))
+
         # ── Reverse PTR ──────────────────────────────────────────────────────
         # Require BOTH zones: a PTR value has to be an FQDN, which means we
         # need a forward zone to supply the domain. Without a forward zone,
@@ -1503,8 +1552,70 @@ async def compute_subnet_dns_drift(
             "Set the reverse zone's view to none (Edit Zone) to serve it in every view."
         )
 
+    edited = await hand_edited_values(db, [r.id for _, r, _, _ in stray_aliases])
+    for ip, r, alias_zone, target in stray_aliases:
+        if r.id in edited:
+            continue
+        report.mismatched.append(
+            MismatchItem(
+                record_id=r.id,
+                ip_id=ip.id,
+                ip_address=str(ip.address),
+                record_type="CNAME",
+                zone_id=alias_zone.id,
+                zone_name=alias_zone.name,
+                current_name=r.name,
+                current_value=r.value,
+                expected_name=r.name,
+                expected_value=target,
+            )
+        )
+
     report.missing = await _drop_operator_held(db, report.missing)
+    _hold_back_released(report, ips, recs_by_ip)
     return report
+
+
+def is_released_address(ip: IPAddress) -> bool:
+    """A free address that still carries a client's MAC or DUID (#6134).
+
+    Its holder released it (before #6134, a deleted DHCP reservation left the
+    name too), so publishing its name would answer for a host that is gone. An
+    ``available`` address with a name alone, one an operator typed, is not one.
+    """
+    return bool(ip.status == "available" and (ip.mac_address or ip.duid) and not ip.auto_from_lease)
+
+
+def _hold_back_released(
+    report: DriftReport,
+    ips: Sequence[IPAddress],
+    recs_by_ip: dict[uuid.UUID, list[DNSRecord]],
+) -> None:
+    """Move released addresses out of ``missing`` and into ``held_back`` (#6134).
+
+    Said rather than silently skipped. An address whose name is still published
+    (an earlier sync republished it, or an operator typed the MAC and the name)
+    is listed too: the two cannot be told apart, so it is not called stale.
+    """
+    released = {ip.id: ip for ip in ips if is_released_address(ip) and (ip.hostname or "").strip()}
+    if not released:
+        return
+    unpublished = {m.ip_id for m in report.missing if m.ip_id in released}
+    report.missing = [m for m in report.missing if m.ip_id not in released]
+    for ip_id, ip in released.items():
+        published = any(
+            not r.ip_alias and r.record_type in ("A", "AAAA", "PTR")
+            for r in recs_by_ip.get(ip_id, [])
+        )
+        if published or ip_id in unpublished:
+            report.held_back.append(
+                HeldBackItem(
+                    ip_id=ip_id,
+                    ip_address=str(ip.address),
+                    hostname=ip.hostname or "",
+                    published=published,
+                )
+            )
 
 
 def _rr_identity(

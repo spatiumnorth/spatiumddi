@@ -38,6 +38,9 @@ from sqlalchemy.exc import IntegrityError
 
 from app.models.ipam import IPAddress
 
+# What a mirror row says while its address is held for a declined lease (#6096).
+DECLINED_NOTE = "Declined by a DHCP client: something else on the network uses this address."
+
 
 async def insert_ipam_mirror_row(db: Any, row: IPAddress) -> tuple[IPAddress, bool]:
     """INSERT ``row`` idempotently under concurrency.

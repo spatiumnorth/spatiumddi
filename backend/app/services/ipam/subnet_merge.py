@@ -88,6 +88,7 @@ from app.services.ipam.subnet_dependents import (
     merge_warnings,
 )
 from app.services.ipam.subnet_placeholders import (
+    address_delete_audit,
     registry_referenced_ip_ids,
     untouched_gateway_row,
 )
@@ -717,6 +718,7 @@ async def commit_subnet_merge(
     moved = 0
     deleted_default = 0
     retired_gateway_rows = 0
+    removed_address_audits: list[Any] = []  # #6149, added after the sources go
     for s in sources:
         rows = (
             (await db.execute(select(IPAddress).where(IPAddress.subnet_id == s.id))).scalars().all()
@@ -738,6 +740,7 @@ async def commit_subnet_merge(
                 and row.id not in registry_kept
                 and _is_default_placeholder(row)
             ):
+                removed_address_audits.append(address_delete_audit(current_user, row))
                 await db.delete(row)
                 deleted_default += 1
                 continue
@@ -746,6 +749,7 @@ async def commit_subnet_merge(
                 and row.id not in registry_kept
                 and row.id in untouched_gateways
             ):
+                removed_address_audits.append(address_delete_audit(current_user, row))
                 await db.delete(row)
                 retired_gateway_rows += 1
                 continue
@@ -835,6 +839,7 @@ async def commit_subnet_merge(
         deleted_ids.append(s.id)
         await db.delete(s)
     await db.flush()
+    db.add_all(removed_address_audits)
 
     # Recompute on merged subnet + parent block.
     from app.api.v1.ipam.router import _update_block_utilization, _update_utilization

@@ -46,6 +46,7 @@ import {
   secondsFieldError,
 } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 /**
  * Pools view — manages health-checked A / AAAA pools for one zone.
@@ -86,7 +87,7 @@ export function PoolsView({
   } = useQuery({
     queryKey: ["dns-pools", group.id, zone.id],
     queryFn: () => dnsApi.listPools(group.id, zone.id),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
   const pools = poolsData ?? [];
 

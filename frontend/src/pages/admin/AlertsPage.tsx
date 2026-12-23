@@ -28,7 +28,7 @@ import {
 } from "@/lib/api";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { errMsg } from "@/pages/dhcp/_shared";
 import { AskAIButton } from "@/components/copilot/AskAIButton";
 import {
@@ -37,6 +37,7 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -267,8 +268,8 @@ export function RuleEditorModal({
         )}
         {catalogue.isError && (
           <FormError>
-            Could not load the rule types
-            {existing ? "; its parameters cannot be edited here." : "."}
+            <ListReadError error={catalogue.error} what="the rule types" />
+            {existing ? " Its parameters cannot be edited here." : ""}
           </FormError>
         )}
         {existing && types && !spec && (
@@ -514,7 +515,7 @@ export function AlertsPage() {
       const loaded = all.reduce((n, p) => n + p.items.length, 0);
       return last.items.length > 0 && loaded < last.total ? loaded : undefined;
     },
-    refetchInterval: 15_000,
+    refetchInterval: pollUnlessRefused(15_000),
   });
   const events = (eventsQuery.data?.pages ?? []).flatMap((p) => p.items);
   const eventsTotal =

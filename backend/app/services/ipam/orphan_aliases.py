@@ -19,10 +19,11 @@ the retention sweep.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from typing import Any
 
-from sqlalchemy import false, select
+from sqlalchemy import false, func, select
 from sqlalchemy.orm import aliased
 
 from app.models.dns import DNSRecord, DNSZone
@@ -38,6 +39,71 @@ _ORPHAN_ALIAS_BATCH_NS = uuid.UUID("5b0f3c2e-8a41-4d6e-9f27-2604a11a5e00")
 def orphan_alias_batch_id(ip_id: uuid.UUID) -> uuid.UUID:
     """The ``deletion_batch_id`` Mark as Orphan stamps on the address's aliases."""
     return uuid.uuid5(_ORPHAN_ALIAS_BATCH_NS, str(ip_id))
+
+
+# The namespace of the batch a deleted DHCP reservation's aliases go to the
+# Trash under (#6135).
+_FREED_ALIAS_BATCH_NS = uuid.UUID("9d1f7a52-3c0e-4b8a-a6d4-6135c2f0e9b7")
+
+
+def freed_alias_batch_id(subnet_id: uuid.UUID, address: object, hostname: str | None) -> uuid.UUID:
+    """The ``deletion_batch_id`` of the aliases a deleted reservation sent to the Trash.
+
+    Derived from the subnet, the address and the name it had, not from the
+    address row's id, and the trashed records carry no ``ip_address_id``: a
+    later lease expiry or purge of the row then leaves them in the Trash, and a
+    reservation or allocation made again under the same name finds them.
+    """
+    name = (hostname or "").strip().lower()
+    key = f"{subnet_id}|{address}|{name}".encode()
+    digest = bytearray(hashlib.sha256(_FREED_ALIAS_BATCH_NS.bytes + key).digest()[:16])
+    # A version 8 (RFC 9562, custom) UUID: see ``was_withdrawn_alias``.
+    digest[6] = (digest[6] & 0x0F) | 0x80
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return uuid.UUID(bytes=bytes(digest))
+
+
+def was_withdrawn_alias(rec: DNSRecord) -> bool:
+    """An alias a deleted reservation sent to the Trash.
+
+    Told apart by the batch id's version. Random batches are version 4, and an
+    orphan's (:func:`orphan_alias_batch_id`) is version 5: one of those whose
+    address row is gone has no ``ip_address_id`` either, and restores as before.
+    """
+    return (
+        rec.ip_alias
+        and rec.ip_address_id is None
+        and rec.deletion_batch_id is not None
+        and rec.deletion_batch_id.version == 8
+    )
+
+
+async def freed_alias_owner(db: Any, batch_id: uuid.UUID | None) -> uuid.UUID | None:
+    """The address row the aliases of ``batch_id`` may be restored to, or None.
+
+    One in the same subnet, at the same address, under the same name, and in
+    use: not an orphan, and not ``available`` with no name. None while the
+    address is free, after another host took it, and once it is gone.
+    """
+    rows = await db.execute(
+        select(IPAddress.id, IPAddress.subnet_id, IPAddress.address, IPAddress.hostname).where(
+            IPAddress.status != "orphan",
+            (IPAddress.status != "available")
+            | (func.trim(func.coalesce(IPAddress.hostname, "")) != ""),
+        )
+    )
+    for ip_id, subnet_id, address, hostname in rows.all():
+        if freed_alias_batch_id(subnet_id, address, hostname) == batch_id:
+            return ip_id
+    return None
+
+
+def freed_alias_reason(value: str) -> str:
+    return (
+        f"it is a DNS alias ({value}) that went to the Trash with a DHCP reservation, and "
+        "its address is free, under another name, or gone. Reserve or allocate the address "
+        "under its former name again and restore this, or add the alias anew"
+    )
 
 
 async def withdrawn_alias_owners(
@@ -109,6 +175,30 @@ async def orphan_record_owners(
         rid: (fqdn, rtype, str(address))
         for rid, fqdn, rtype, address in (await db.execute(stmt)).all()
     }
+
+
+async def unnamed_alias_address(db: Any, batch_id: uuid.UUID) -> tuple[str, str] | None:
+    """``(fqdn, address)`` of a trashed CNAME alias in ``batch_id`` whose address
+    has no name (#6028), else None.
+
+    A CNAME names its host. Restored while the address is unnamed it would carry
+    the name the address gave up, and answer for whatever takes that name next.
+    """
+    stmt: Any = (
+        select(DNSRecord.fqdn, IPAddress.address)
+        .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
+        .where(
+            DNSRecord.deletion_batch_id == batch_id,
+            DNSRecord.ip_alias.is_(True),
+            DNSRecord.record_type == "CNAME",
+            DNSRecord.deleted_at.is_not(None),
+            func.trim(func.coalesce(IPAddress.hostname, "")) == "",
+        )
+        .limit(1)
+        .execution_options(include_deleted=True)
+    )
+    row = (await db.execute(stmt)).first()
+    return (row[0], str(row[1])) if row else None
 
 
 def orphan_record_reason(address: str) -> str:

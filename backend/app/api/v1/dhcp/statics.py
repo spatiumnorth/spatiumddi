@@ -17,7 +17,11 @@ from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.dns_names import validate_optional_hostname
 from app.core.json_equality import json_equal
-from app.core.permissions import require_resource_permission
+from app.core.permissions import (
+    require_resource_permission,
+    type_level_allows,
+    user_has_permission,
+)
 from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
@@ -29,6 +33,8 @@ from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dhcp.static_ipam import (
     detach_ipam_for_static,
     publish_handover_ddns,
+    static_aliases,
+    static_hostname_alias_error,
     static_hostname_zone_error,
     upsert_ipam_for_static,
 )
@@ -278,6 +284,11 @@ async def create_static(
     )
     if name_err is not None:
         raise HTTPException(status_code=422, detail=name_err)
+    alias_err = await static_hostname_alias_error(
+        db, scope, body.hostname, body.ip_address, user=user
+    )
+    if alias_err is not None:
+        raise HTTPException(status_code=409, detail=alias_err)
     st = DHCPStaticAssignment(
         scope_id=scope_id,
         created_by_user_id=user.id,
@@ -361,6 +372,12 @@ async def update_static(
         )
         if name_err is not None:
             raise HTTPException(status_code=422, detail=name_err)
+    if {"hostname", "ip_address"} & changes.keys():
+        alias_err = await static_hostname_alias_error(
+            db, scope, changes.get("hostname", st.hostname), new_ip, user=user
+        )
+        if alias_err is not None:
+            raise HTTPException(status_code=409, detail=alias_err)
     before = snapshot(st, changes)
     for k, v in changes.items():
         setattr(st, k, v)
@@ -386,6 +403,40 @@ async def update_static(
     await db.commit()
     await db.refresh(st)
     return st
+
+
+class StaticAlias(BaseModel):
+    fqdn: str
+    record_type: str
+    value: str
+
+
+class StaticDeletePreview(BaseModel):
+    # Every DNS alias of the reserved address: deleting the reservation moves
+    # them to the Trash (#6135). ``aliases`` names those the caller may read.
+    alias_count: int
+    aliases: list[StaticAlias]
+
+
+@router.get("/statics/{static_id}/delete-preview", response_model=StaticDeletePreview)
+async def preview_delete_static(
+    static_id: uuid.UUID, db: DB, user: CurrentUser
+) -> StaticDeletePreview:
+    st = await db.get(DHCPStaticAssignment, static_id)
+    if st is None:
+        raise HTTPException(status_code=404, detail="Static assignment not found")
+    records = await static_aliases(db, st)
+    records_read = type_level_allows(user, "read", "dns_record")
+    named = [
+        StaticAlias(fqdn=r.fqdn, record_type=r.record_type, value=r.value)
+        for r in records
+        if records_read
+        and (
+            user_has_permission(user, "read", "dns_record")
+            or user_has_permission(user, "read", "dns_zone", str(r.zone_id))
+        )
+    ]
+    return StaticDeletePreview(alias_count=len(records), aliases=named)
 
 
 @router.delete("/statics/{static_id}", status_code=status.HTTP_204_NO_CONTENT)

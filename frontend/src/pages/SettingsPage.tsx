@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { useInRouterContext, useLocation } from "react-router-dom";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { UpdateCheckError } from "@/components/UpdateCheckError";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -1379,6 +1380,18 @@ const SECTIONS: SectionDef[] = [
   // ``integration_*_enabled`` from it, and the reconcilers gate on it.
 ];
 
+/** Opens the section a link names (``/settings?section=audit-forward``).
+ *  Keyed on the navigation, so the same link works a second time. */
+function SectionFromUrl({ onSection }: { onSection: (id: SectionId) => void }) {
+  const { key, search } = useLocation();
+  useEffect(() => {
+    const wanted = new URLSearchParams(search).get("section");
+    const section = SECTIONS.find((s) => s.id === wanted);
+    if (section) onSection(section.id);
+  }, [key, search, onSection]);
+  return null;
+}
+
 export function SettingsPage() {
   const qc = useQueryClient();
   const { data: me } = useQuery({
@@ -1413,6 +1426,7 @@ export function SettingsPage() {
   const [form, setForm] = useState<Partial<PlatformSettings>>({});
   const [saved, setSaved] = useState(false);
   const [activeId, setActiveId] = useState<SectionId>("branding");
+  const inRouter = useInRouterContext();
   // Shares the sidebar's ["version"] query so the Updates section shows the
   // stored result of the last release check without a second request.
   const { data: versionInfo } = useQuery({
@@ -1621,6 +1635,7 @@ export function SettingsPage() {
 
   return (
     <div className="flex h-full overflow-hidden">
+      {inRouter && <SectionFromUrl onSection={setActiveId} />}
       {/* ── Sidebar ── */}
       <ResizablePane
         storageKey="settings"
