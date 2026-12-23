@@ -255,7 +255,7 @@ def _idp_certs(value: str) -> dict[str, Any]:
     return {"x509cert": blocks[0], "x509certMulti": {"signing": blocks}}
 
 
-def _settings_dict(cfg: SAMLConfig) -> dict[str, Any]:
+def _settings_dict(cfg: SAMLConfig, *, require_password: bool = False) -> dict[str, Any]:
     return {
         "strict": True,
         "debug": False,
@@ -291,12 +291,13 @@ def _settings_dict(cfg: SAMLConfig) -> dict[str, Any]:
             "wantMessagesSigned": False,
             "wantNameId": True,
             "wantAttributeStatement": False,
-            # Ask for no authentication context. python3-saml's default
-            # demands PasswordProtectedTransport exactly, which an IdP that
-            # signs the user in with MFA, Kerberos or a certificate refuses.
-            # Nothing here reads the context a Response names; the MFA
-            # step-up relies on ForceAuthn and AuthnInstant.
-            "requestedAuthnContext": False,
+            # A sign-in asks for no authentication context. python3-saml's
+            # default demands PasswordProtectedTransport exactly, which an IdP
+            # that signs the user in with MFA, Kerberos or a certificate
+            # refuses. The MFA-enrolment step-up (#1354) still demands it, so
+            # that the IdP asks the person for their password again instead of
+            # answering from the machine's own sign-in.
+            "requestedAuthnContext": require_password,
         },
     }
 
@@ -329,8 +330,11 @@ def build_authorize_url(
     parameter, and that AuthnRequest's ID. ``relay_state`` is the CSRF-like
     token we round-trip; the ID is what the Response must answer (#1335).
     ``force_authn`` sets ``ForceAuthn="true"`` for the MFA-enrolment step-up
-    (#1354): the IdP must authenticate the user again, not reuse its session."""
-    settings = OneLogin_Saml2_Settings(_settings_dict(cfg), sp_validation_only=False)
+    (#1354): the IdP must authenticate the user again, not reuse its session,
+    and is asked to do so with a password."""
+    settings = OneLogin_Saml2_Settings(
+        _settings_dict(cfg, require_password=force_authn), sp_validation_only=False
+    )
     saml_auth = OneLogin_Saml2_Auth(
         _request_data(base_url, "/api/v1/auth/authorize"), old_settings=settings
     )
@@ -362,6 +366,15 @@ class SAMLConsumeResult:
 #: How far before a step-up flow started an ``AuthnInstant`` may fall, for
 #: clock skew between this server and the IdP.
 AUTHN_INSTANT_LEEWAY_SECONDS = 30
+
+
+_STATUS_NO_AUTHN_CONTEXT = "urn:oasis:names:tc:SAML:2.0:status:NoAuthnContext"
+
+
+def is_no_authn_context(exc: SAMLServiceError) -> bool:
+    """True when the IdP answered that it cannot authenticate the user the way
+    the request asked (``NoAuthnContext``, at either status level)."""
+    return _STATUS_NO_AUTHN_CONTEXT in exc.idp_status
 
 
 def _authn_instant(saml_auth: OneLogin_Saml2_Auth) -> int | None:

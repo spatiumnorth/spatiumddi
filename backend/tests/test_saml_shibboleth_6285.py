@@ -34,8 +34,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import saml as saml_module
 from app.core.crypto import encrypt_dict
 from app.core.security import create_access_token, hash_password
+from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.auth_provider import AuthProvider
+from tests.test_mfa_enrol_reauth_1354 import _account, _flow_cookie
 from tests.test_saml_acs import (
     _ASSERTION,
     _RESPONSE,
@@ -604,3 +606,104 @@ async def test_a_certificate_of_an_unknown_version_is_refused_at_save(
         json={"config": {**provider.config, field: _with_x509_version_8(SP_CERT)}},
     )
     assert resp.status_code == 422, resp.text
+
+
+# ── The MFA-enrolment step-up still asks for a password (#1354) ────────────
+
+_PPT = "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"
+
+
+async def _start_step_up(
+    client: AsyncClient, db: AsyncSession
+) -> tuple[AuthProvider, User, dict[str, str], etree._Element, dict[str, str]]:
+    """A SAML account's re-authentication before MFA enrolment: the request it
+    sends the IdP, and what ``_deliver`` needs to answer it."""
+    provider, _ = await _saml_provider(db)
+    user, headers = await _account(db, provider, external_id=NAME_ID)
+    resp = await client.post("/api/v1/auth/mfa/enroll/reauth", headers=headers)
+    assert resp.status_code == 200, resp.text
+    query = parse_qs(urlsplit(resp.json()["authorize_url"]).query)
+    request = OneLogin_Saml2_XML.to_etree(
+        OneLogin_Saml2_Utils.decode_base64_and_inflate(query["SAMLRequest"][0])
+    )
+    flow = {
+        "request_acs": request.get("AssertionConsumerServiceURL"),
+        "request_id": request.get("ID"),
+        "sp_entity_id": f"https://ddi.example.com/saml/{provider.id}",
+        "relay_state": query["RelayState"][0],
+        "cookie": _flow_cookie(resp, "saml_flow"),
+    }
+    return provider, user, headers, request, flow
+
+
+async def _step_up_audit(db: AsyncSession) -> AuditLog:
+    return (
+        await db.execute(select(AuditLog).where(AuditLog.action == "mfa.enrol_reauth"))
+    ).scalar_one()
+
+
+def _requested_contexts(request: etree._Element) -> list[tuple[str, str]]:
+    found = OneLogin_Saml2_XML.query(request, "/samlp:AuthnRequest/samlp:RequestedAuthnContext")
+    return [
+        (element.get("Comparison"), ref.text)
+        for element in found
+        for ref in OneLogin_Saml2_XML.query(element, "./saml:AuthnContextClassRef")
+    ]
+
+
+async def test_only_the_mfa_step_up_asks_for_a_password(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    provider, _, _, step_up, _ = await _start_step_up(client, db_session)
+
+    assert step_up.get("ForceAuthn") == "true"
+    assert _requested_contexts(step_up) == [("exact", _PPT)]
+    assert _requested_contexts(await _authn_request(client, provider)) == []
+
+
+@pytest.mark.parametrize("top", ["Requester", "Responder"])
+async def test_an_idp_that_cannot_ask_for_a_password_is_said_so(
+    client: AsyncClient, db_session: AsyncSession, top: str
+) -> None:
+    provider, _, headers, _, flow = await _start_step_up(client, db_session)
+
+    resp = await _deliver(client, provider, flow, _response(flow, status=(top, "NoAuthnContext")))
+
+    assert resp.status_code == 302, resp.text
+    assert resp.headers["location"] == "/account?mfa_reauth=no_password"
+    row = await _step_up_audit(db_session)
+    assert (row.result, row.error_detail) == ("denied", "password_sign_in_unavailable")
+    begin = await client.post("/api/v1/auth/mfa/enroll/begin", headers=headers, json={})
+    assert begin.status_code == 403, begin.text
+    # Signing in does not ask for a password, so it still works.
+    _assert_signed_in(await _sign_in(client, provider))
+
+
+async def test_another_refusal_of_the_step_up_keeps_the_general_text(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    provider, _, _, _, flow = await _start_step_up(client, db_session)
+
+    resp = await _deliver(
+        client, provider, flow, _response(flow, status=("Responder", "AuthnFailed"))
+    )
+
+    assert resp.headers["location"] == "/account?mfa_reauth=failed"
+    assert (await _step_up_audit(db_session)).error_detail == "idp_rejected"
+
+
+async def test_a_response_to_a_sign_in_request_cannot_answer_the_step_up(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A sign-in asks for no password, so its Response must not pass for one
+    that did."""
+    provider, _, headers, _, step_up = await _start_step_up(client, db_session)
+    sign_in = await _start_sign_in(client, provider)
+
+    resp = await _deliver(client, provider, step_up, _response(sign_in))
+
+    assert resp.headers["location"] == "/account?mfa_reauth=failed"
+    # Nor does delivering it through its own sign-in flow leave a proof.
+    _assert_signed_in(await _deliver(client, provider, sign_in, _response(sign_in)))
+    begin = await client.post("/api/v1/auth/mfa/enroll/begin", headers=headers, json={})
+    assert begin.status_code == 403, begin.text

@@ -29,6 +29,7 @@ from app.core.auth.radius import RADIUSServiceError, authenticate_radius
 from app.core.auth.saml import (
     SAMLConfig,
     SAMLServiceError,
+    is_no_authn_context,
     sp_metadata_xml,
 )
 from app.core.auth.saml import (
@@ -1907,11 +1908,22 @@ _ENROL_FLOW_PURPOSE = "mfa_enrol"
 _ACCOUNT_PATH = "/account"
 
 
-def _enrol_reauth_redirect(ok: bool) -> RedirectResponse:
-    """Back to the Account page. Both targets are literals: no IdP- or
-    exception-supplied string reaches the URL (CWE-601, as ``_login_error_redirect``)."""
-    target = f"{_ACCOUNT_PATH}?mfa_reauth={'ok' if ok else 'failed'}"
-    return RedirectResponse(target, status_code=302)
+# The IdP cannot sign the user in again with a password, which the SAML step-up
+# demands: its own audit reason and Account page text.
+_ENROL_NO_PASSWORD_REASON = "password_sign_in_unavailable"
+
+
+def _enrol_reauth_redirect(reason: str | None) -> RedirectResponse:
+    """Back to the Account page; ``reason`` is why the step-up failed, or None.
+    Every target is a literal: no IdP- or exception-supplied string reaches the
+    URL (CWE-601, as ``_login_error_redirect``)."""
+    if reason is None:
+        outcome = "ok"
+    elif reason == _ENROL_NO_PASSWORD_REASON:
+        outcome = "no_password"
+    else:
+        outcome = "failed"
+    return RedirectResponse(f"{_ACCOUNT_PATH}?mfa_reauth={outcome}", status_code=302)
 
 
 class MfaEnrolReauthResponse(BaseModel):
@@ -2043,7 +2055,7 @@ async def _complete_enrol_reauth(
     await db.commit()
     if reason is not None:
         logger.warning("mfa_enrol_reauth_refused", provider=provider.name, reason=reason)
-    return _enrol_reauth_redirect(reason is None)
+    return _enrol_reauth_redirect(reason)
 
 
 @router.get("/{provider_id}/authorize")
@@ -2345,7 +2357,7 @@ async def _saml_enrol_callback(
                 error=str(exc),
                 idp_status=list(exc.idp_status),
             )
-            failure = "idp_rejected"
+            failure = _ENROL_NO_PASSWORD_REASON if is_no_authn_context(exc) else "idp_rejected"
     return await _complete_enrol_reauth(
         db, request, provider, flow, identity=result, failure=failure
     )

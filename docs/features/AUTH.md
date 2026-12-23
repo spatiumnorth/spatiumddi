@@ -218,7 +218,7 @@ session alone doesn't prove and an SSO account has no local password.
   |---|---|
   | Local | The local password |
   | LDAP / RADIUS / TACACS+ | The password, re-verified against **that account's own provider** (`user.auth_provider_id`). The provider's own authenticate function runs, so its backup servers and fail-over apply; the answer must resolve to the same external id the account is linked on, so the same password for a different directory account proves nothing. A wrong password spends the step-up budget below. A directory that does not answer is `503` and spends nothing |
-  | OIDC / SAML | A **forced re-authentication at its own IdP**: `POST /auth/mfa/enroll/reauth` returns the IdP URL (`prompt=login` + `max_age=0` for OIDC, `ForceAuthn="true"` for SAML) and the Account page navigates there. The callback is the provider's ordinary callback URL, so nothing changes at the IdP, and tells itself apart by a `purpose` in the signed flow token. The OIDC ID token must carry an `auth_time` no earlier than the flow's start (30 s of skew allowed) and not in the future, and a token with no `auth_time` is refused; the SAML Assertion's `AuthnInstant` gets the same test and is spent once like a login's. The IdP's subject must be the account's own. The result is a **single-use proof** in Redis (5 minutes, `GETDEL`) bound to the user and the sign-in, and `enroll/begin` takes it. A callback signs nobody in |
+  | OIDC / SAML | A **forced re-authentication at its own IdP**: `POST /auth/mfa/enroll/reauth` returns the IdP URL (`prompt=login` + `max_age=0` for OIDC, `ForceAuthn="true"` for SAML, which also asks for password authentication) and the Account page navigates there. The callback is the provider's ordinary callback URL, so nothing changes at the IdP, and tells itself apart by a `purpose` in the signed flow token. The OIDC ID token must carry an `auth_time` no earlier than the flow's start (30 s of skew allowed) and not in the future, and a token with no `auth_time` is refused; the SAML Assertion's `AuthnInstant` gets the same test and is spent once like a login's. The IdP's subject must be the account's own. The result is a **single-use proof** in Redis (5 minutes, `GETDEL`) bound to the user and the sign-in, and `enroll/begin` takes it. A callback signs nobody in |
   | An external account whose provider is deleted, disabled, or of a type that can do neither | A sign-in within the last 10 minutes (`MFA_ENROL_SIGN_IN_WINDOW`): the session's `created_at`, which a token refresh carries forward rather than restamps, so a stolen session cannot refresh its way into looking recent; a request with no session (an API token) fails closed. This is the only place the window survives, because such an account cannot sign in again either |
 
   The proof is bound to the sign-in (its `created_at`), not to the
@@ -520,21 +520,27 @@ Flow:
    above (HTTP-POST), and carries no `validUntil`, so a saved copy does not
    expire.
 
-The `AuthnRequest` asks for no authentication context: how the user proves
-who they are (password, MFA, Kerberos, a certificate) is the IdP's policy.
-SpatiumDDI does not read the context a Response names.
+A sign-in's `AuthnRequest` asks for no authentication context: how the user
+proves who they are (password, MFA, Kerberos, a certificate) is the IdP's
+policy. SpatiumDDI does not read the context a Response names.
+
+**The one exception is the re-authentication before MFA enrolment** (see the
+step-up table above). Its request asks for password authentication
+(`RequestedAuthnContext` `PasswordProtectedTransport`, exact) along with
+`ForceAuthn`, as earlier releases did for every request. An IdP that cannot do
+that for the user answers `NoAuthnContext`: the Account page says so, the audit
+log has `mfa.enrol_reauth` / `denied` with `password_sign_in_unavailable`, and
+signing in is not affected. Allow password authentication for this application
+at the IdP to let such a user enrol.
 
 **Providers configured before this.** Earlier releases asked for password
-authentication (`PasswordProtectedTransport`, exact). The IdP now chooses the
-method, so one such as AD FS or Entra ID may use Windows integrated
-authentication, a certificate or a passwordless method where it showed a
-password form before. That includes the re-authentication before MFA
-enrolment: `ForceAuthn` and a fresh `AuthnInstant` are still required, but an
-IdP can satisfy both without the user typing anything. If users must type a
-password or pass MFA, set that in the IdP's policy for this application. A
-provider that already had an SP certificate and matching key now also
-advertises an encryption key, so an IdP that reloads the metadata may start
-encrypting assertions.
+authentication at every sign-in. The IdP now chooses the method, so one such as
+AD FS or Entra ID may use Windows integrated authentication, a certificate or a
+passwordless method where it showed a password form before. If users must type
+a password or pass MFA to sign in, set that in the IdP's policy for this
+application. A provider that already had an SP certificate and matching key now
+also advertises an encryption key, so an IdP that reloads the metadata may
+start encrypting assertions.
 
 **No single logout.** SpatiumDDI does not take part in SAML single logout
 (SLO): its metadata advertises no `SingleLogoutService`, it sends no
@@ -725,7 +731,9 @@ ignores case; there are no wildcards. A user with no mapped value is refused.
 
 Reload the services (or restart the IdP), then use "Sign in with <name>" on the
 login page. No relying-party override is needed: assertion encryption, signing
-and the authentication method can stay at the IdP's defaults.
+and the authentication method can stay at the IdP's defaults. Setting up
+two-factor authentication on the Account page asks for password authentication,
+which the IdP's `Password` flow offers by default.
 
 #### When it does not work
 
@@ -739,6 +747,7 @@ Read the audit log in SpatiumDDI, then `logs/idp-process.log` on the IdP.
 | `saml_response_unreadable`, "failed to decrypt" | the IdP encrypts to an older SP certificate: save the metadata again |
 | `Signature validation failed` | wrong IdP certificate (often the back-channel one) |
 | `The Assertion of the Response is not signed` | the IdP's copy of our metadata lost `WantAssertionsSigned="true"` |
+| `password_sign_in_unavailable` (two-factor setup only) | the IdP's login method does not claim `PasswordProtectedTransport` (`idp.authn.Password.supportedPrincipals`) |
 | `no_group_mapping_match` | group attribute name, filter policy, or mapping value |
 
 ### RADIUS
