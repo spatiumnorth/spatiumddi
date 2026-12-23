@@ -2965,17 +2965,32 @@ is still refused outright: wiping one member of it degrades it
 silently, which is what #995 filed the refusal for. Every array on a
 disk has to be the installer's own, not only one of them.
 
-**An install that stopped after creating the arrays and before
-formatting them can be run again (#6284).** Those arrays carry no
-filesystem label, so they are recognised by what the installer wrote
-before them, and all of it has to hold: a raid1 named `any:state`,
-`any:root_a`, `any:root_b` or `any:var`, on the partition number that
-name belongs to, with partition 2 of every member's disk still named
-`spatium-incomplete`. Anything else is refused, and the message names the
-array and the `mdadm --stop` / `mdadm --zero-superblock` commands that
-remove it. Disks left that way by an installer from before 1.1.2 have no
+**What counts as the installer's own array.** Every member is a
+partition holding a raid1 named `any:state`, `any:root_a`, `any:root_b`
+or `any:var`, and one of these is true:
+
+* the array carries one of those names as its filesystem label. A label
+  alone is not enough: a `var` volume on somebody's raid0 or raid5 is
+  refused;
+* an install stopped after creating the arrays and before formatting
+  them (#6284): each member is on the partition number its name belongs
+  to, and partition 2 of its disk is still named `spatium-incomplete`;
+* the array is not started, as with one disk of a mirror whose other
+  disk failed or was replaced (#6284): no label can be read, so each
+  member has to be on its own partition number of a disk whose partition
+  table is the mirror layout, name for name. Such a disk still counts as
+  an existing install, so an unattended run needs `replace_existing: true`.
+
+Anything else is refused, and the message names the array and the
+`mdadm --stop` / `mdadm --zero-superblock` commands that remove it. Disks
+left unformatted by an installer from before 1.1.2 have no
 `spatium-incomplete` mark, so those commands are the way through for
 them too.
+
+**Reinstalling over a mirror (#6335).** The new partition table puts the
+partitions where the old one had them, so each new partition is cleared
+of its old RAID superblock before the arrays are created. An array that
+cannot be stopped ends the install before that disk is wiped.
 
 **The survivor has to boot, which takes three things beyond the array
 itself**, each of which fails differently and quietly:
