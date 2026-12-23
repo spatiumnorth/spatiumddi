@@ -160,6 +160,9 @@ MOUNT=/mnt/target
 # install, where both resolve to the real /proc paths.
 PROC_CMDLINE="${SPATIUM_CMDLINE_FILE:-/proc/cmdline}"
 PROC_MOUNTS="${SPATIUM_MOUNTS_FILE:-/proc/mounts}"
+# #6247 — the GPT name of partition 2 (and of a data disk's partition) from
+# the moment a table is written until the install on it has finished.
+INSTALL_INCOMPLETE_NAME="spatium-incomplete"
 
 mkdir -p /var/log 2>/dev/null || true
 if ! : 2>/dev/null > "$INSTALL_LOG"; then
@@ -2626,7 +2629,8 @@ _warn_control_plane_disk_size() {
 confirm_partition_layout() {
     log "Step: confirm_partition_layout"
     if [ -n "${PRESEED_HAS_DISK:-}" ]; then
-        # confirm_wipe: true in the preseed IS the wipe authorisation —
+        # confirm_wipe: true in the preseed IS the wipe authorisation (over
+        # SpatiumDDI an unattended run also needs replace_existing, #6247) —
         # don't re-prompt the layout checkbox on an unattended run.
         log "Preseed: partition-layout confirm skipped (confirm_wipe authorised $TARGET_DISK)"
         return 2
@@ -4243,6 +4247,13 @@ confirm() {
     else
         s+="\nWARNING: $TARGET_DISK will be ERASED. There is no undo.\n\n"
     fi
+    # #6247 — a preseeded disk skips the picker, which is where an install
+    # already on the disk is pointed out.
+    if [ -n "${PRESEED_HAS_DISK:-}" ]; then
+        local held
+        held=$(_target_disks_in_use)
+        [ -n "$held" ] && s+="NOTE: $held\n\n"
+    fi
     s+="Proceed with installation?"
     # Sized to the body, not hardcoded: items 2 + 6 added the firmware row
     # and a role continuation row, taking an Additional node with
@@ -4763,6 +4774,164 @@ _assert_admin_user_available() {
         --msgbox "$why"$'\n\n'"Nothing has been written." 12 72 \
         || true
     on_cancel "admin-user pre-flight ($ADMIN_USER)"
+}
+
+# #6247 — does this disk already hold SpatiumDDI?
+#
+# Reads the partition table and filesystem signatures from the disk itself
+# (partx / blkid -p): nothing is mounted or written, the udev cache is not
+# trusted, and it works on a multipath map and on a mirror member, whose
+# partitions carry our GPT names whether or not the array is assembled.
+#
+# What counts, on any release's layout:
+#   * a root_A / root_B partition, by GPT name or filesystem label;
+#   * the first releases' single-slot layout: GPT names bios_boot, ESP, root;
+#   * the data disk of a split install (#3311): one partition, `var` by GPT
+#     name and by filesystem label.
+# A table still carrying $INSTALL_INCOMPLETE_NAME was written by an install
+# that never finished, and does not count: retrying after a failed install
+# must not need replace_existing. Only a fresh partitioning sets it, so a
+# failed "keep /var" reinstall still counts.
+#
+# Returns 0 (holds it, prints what), 1 (does not), 2 (could not tell, prints
+# why). A disk that cannot be read is never reported as empty.
+_spatiumddi_on_disk() {
+    local disk="$1" table nr start sectors name label
+    local parts=0 slot=0 incomplete=0 data=0 names=" "
+    if ! command -v partx >/dev/null 2>&1 || ! command -v blkid >/dev/null 2>&1; then
+        echo "partx / blkid are missing"
+        return 2
+    fi
+    if ! dd if="$disk" of=/dev/null bs=1M count=1 2>>"$INSTALL_LOG"; then
+        echo "reading it failed"
+        return 2
+    fi
+    # partx also fails on a disk with no table at all, which is a new disk.
+    if ! table=$(partx -g -r -o NR,START,SECTORS,NAME "$disk" 2>>"$INSTALL_LOG"); then
+        if [ "$(blkid -p -s PTTYPE -o value "$disk" 2>>"$INSTALL_LOG")" = "gpt" ]; then
+            echo "its partition table could not be read"
+            return 2
+        fi
+        return 1
+    fi
+    while read -r nr start sectors name; do
+        [ -n "$nr" ] || continue
+        parts=$((parts + 1))
+        name=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+        if ! dd if="$disk" of=/dev/null bs=4096 count=1 skip=$((start * 512)) \
+                iflag=skip_bytes 2>>"$INSTALL_LOG"; then
+            echo "reading partition $nr failed"
+            return 2
+        fi
+        # START and SECTORS are in 512-byte units whatever the disk's own are.
+        label=$(blkid -p -O $((start * 512)) -S $((sectors * 512)) \
+                    -s LABEL -o value "$disk" 2>>"$INSTALL_LOG")
+        [ "$name" = "$INSTALL_INCOMPLETE_NAME" ] && incomplete=1
+        case "$name" in root_a|root_b) slot=1 ;; esac
+        case "$label" in root_a|root_b) slot=1 ;; esac
+        [ "$name" = "var" ] && [ "$label" = "var" ] && data=1
+        names+="$name "
+    done <<<"$table"
+    if [ "$incomplete" = 1 ]; then
+        log "$disk carries the unfinished-install marker; not counted as an install"
+        return 1
+    fi
+    if [ "$slot" = 1 ]; then
+        echo "a SpatiumDDI install (OS slots root_A / root_B)"
+        return 0
+    fi
+    case "$names" in
+        *" bios_boot "*)
+            case "$names" in
+                *" esp "*)
+                    case "$names" in
+                        *" root "*) echo "a SpatiumDDI install (first-release layout)"; return 0 ;;
+                    esac ;;
+            esac ;;
+    esac
+    if [ "$data" = 1 ] && [ "$parts" = 1 ]; then
+        echo "the /var data disk of a SpatiumDDI install"
+        return 0
+    fi
+    return 1
+}
+
+# #6247 — one line per disk this install would write to that holds
+# SpatiumDDI or could not be read. A kept data disk is not written to.
+_target_disks_in_use() {
+    local d out rc mirror="" var=""
+    [ "$MIRROR_MODE" = "yes" ] && mirror="$TARGET_DISK2"
+    [ "$KEEP_VAR" != "yes" ] && var="$VAR_DISK"
+    for d in "$TARGET_DISK" "$mirror" "$var"; do
+        [ -n "$d" ] || continue
+        rc=0
+        out=$(_spatiumddi_on_disk "$d") || rc=$?
+        case "$rc" in
+            0) printf '%s holds %s\n' "$d" "$out" ;;
+            2) printf '%s could not be checked: %s\n' "$d" "$out" ;;
+        esac
+    done
+}
+
+# #6247 — an unattended install does not replace SpatiumDDI unless the answer
+# file says `replace_existing: true`. confirm_wipe stays in the file for as
+# long as the file does, so a machine that boots the DVD or USB stick before
+# the disk found it again after every restart and wiped the appliance it had
+# just installed. An attended install has its own confirmation.
+_assert_replace_allowed() {
+    [ "$FULLY_UNATTENDED" = "1" ] || return 0
+    local found
+    found=$(_target_disks_in_use)
+    [ -n "$found" ] || return 0
+    if [ "${PRESEED_REPLACE_EXISTING:-}" = "1" ]; then
+        log "replace_existing: true in the answer file; installing over: $found"
+        return 0
+    fi
+    set +x
+    log "Unattended install refused, nothing written: $found"
+    log "  To replace it, set replace_existing: true in the answer file."
+    clear
+    cat <<EOF
+
+============================================================
+  SpatiumDDI unattended install STOPPED - nothing written
+============================================================
+$found
+
+If this machine was just installed, it has started from the
+DVD / USB stick again: detach the ISO (or put the disk first
+in the boot order) and restart.
+
+To erase it and install again, add to the answer file:
+  replace_existing: true
+
+Source: ${PRESEED_SOURCE:-<unknown>}
+Log:    $INSTALL_LOG
+============================================================
+
+EOF
+    # Tell on_failure to keep this on screen.
+    EXISTING_INSTALL_HALT=1
+    exit 1
+}
+
+# #6247 — give a partition back its real GPT name once the install is done.
+# Fails the install if that cannot be shown to have worked: a finished
+# appliance still carrying the marker would be wiped by the next unattended
+# boot of the installer.
+_mark_install_complete() {
+    local disk="$1" num="$2" name="$3" now
+    # The failures are tolerated here so that set -e cannot end the install
+    # before the FATAL line below is logged.
+    now=$(partx -g -r -o NR,NAME "$disk" 2>>"$INSTALL_LOG" | awk -v n="$num" '$1 == n {print $2}') || now=""
+    if [ "$now" = "$INSTALL_INCOMPLETE_NAME" ]; then
+        sgdisk "-c$num:$name" "$disk" >> "$INSTALL_LOG" 2>&1 || true
+        now=$(partx -g -r -o NR,NAME "$disk" 2>>"$INSTALL_LOG" | awk -v n="$num" '$1 == n {print $2}') || now=""
+    fi
+    if [ -z "$now" ] || [ "$now" = "$INSTALL_INCOMPLETE_NAME" ]; then
+        log "FATAL: could not mark the install on $disk as complete (partition $num)."
+        return 1
+    fi
 }
 
 # Last-line defence immediately before the irreversible wipe (issue
@@ -5331,6 +5500,8 @@ do_install() {
             _assert_safe_wipe_target "$VAR_DISK" "Data disk" "$VAR_DISK_MIN_GIB" "a separate /var disk"
         fi
     fi
+    # #6247 — before the label check below, which can write to another disk.
+    _assert_replace_allowed
     # #4547 — no OTHER disk may answer to the labels the installed system
     # mounts by.
     _assert_no_foreign_labels "$TARGET_DISK" "${TARGET_DISK2:-}" "${VAR_DISK:-}"
@@ -5607,10 +5778,12 @@ EOF
         # their own. sgdisk is happy to create p2..p6 with no p1.
         # #3311 — with a separate /var disk the OS disk stops at p5 and
         # the remainder is left unallocated; the data disk gets p1.
+        # #6247 — p2 is named $INSTALL_INCOMPLETE_NAME here, not ESP, until
+        # the install has finished (_mark_install_complete).
         local _VAR_ARGS=(-n6:0:0 -t6:8310 -c6:var)
         [ -n "$VAR_DISK" ] && _VAR_ARGS=()
         sgdisk "${_BIOS_BOOT_ARGS[@]}" \
-               -n2:0:+512M  -t2:ef00 -c2:ESP \
+               -n2:0:+512M  -t2:ef00 "-c2:$INSTALL_INCOMPLETE_NAME" \
                -n3:0:+256M  -t3:8300 -c3:state \
                -n4:0:+8G    "-t4:$_ROOT_TYPE" -c4:root_A \
                -n5:0:+8G    "-t5:$_ROOT_TYPE" -c5:root_B \
@@ -5625,15 +5798,16 @@ EOF
         # them as /dev/mapper/<name>-partN, which is what partition_node
         # returns for this target.
         _kpartx_add "$TARGET_DISK"
-        # #3311 — the data disk: one whole-disk partition, GPT name `var`,
-        # type 8310 (Linux /var). Wiped the same way as the OS disk.
+        # #3311 — the data disk: one whole-disk partition, type 8310 (Linux
+        # /var), GPT name `var` once the install has finished (#6247). Wiped
+        # the same way as the OS disk.
         if [ -n "$VAR_DISK" ]; then
             echo "XXX"; echo "6"; echo "Partitioning data disk $VAR_DISK (/var)..."; echo "XXX"
             _stop_arrays_on "$VAR_DISK"
             wipefs -af "$VAR_DISK"          >> "$INSTALL_LOG" 2>&1
             sgdisk -Z "$VAR_DISK"           >> "$INSTALL_LOG" 2>&1
             blockdev --rereadpt "$VAR_DISK" >> "$INSTALL_LOG" 2>&1 || true
-            sgdisk -n1:0:0 -t1:8310 -c1:var "$VAR_DISK" >> "$INSTALL_LOG" 2>&1
+            sgdisk -n1:0:0 -t1:8310 "-c1:$INSTALL_INCOMPLETE_NAME" "$VAR_DISK" >> "$INSTALL_LOG" 2>&1
             partprobe "$VAR_DISK"           >> "$INSTALL_LOG" 2>&1 || true
             udevadm settle                  >> "$INSTALL_LOG" 2>&1 || true
             sleep 1
@@ -5659,7 +5833,7 @@ EOF
             # else (a future installer, a rescue distro's autodetect)
             # mistakes a member for a plain ext4 partition.
             sgdisk "${_BIOS_BOOT_ARGS[@]}" \
-                   -n2:0:+512M  -t2:ef00 -c2:ESP \
+                   -n2:0:+512M  -t2:ef00 "-c2:$INSTALL_INCOMPLETE_NAME" \
                    -n3:0:+256M  -t3:fd00 -c3:state \
                    -n4:0:+8G    -t4:fd00 -c4:root_A \
                    -n5:0:+8G    -t5:fd00 -c5:root_B \
@@ -5998,6 +6172,9 @@ EOF
 # required, and role: appliance additionally needs pairing_code. Both are
 # omitted on purpose, as is web_admin_password_hash (#4548). Add them, then lint with:
 #     spatium-install --check-preseed spatium-preseed.yaml
+# Reinstalling unattended over this install also needs
+# replace_existing: true (#6247), left out so that a clone's file cannot
+# wipe an appliance by being booted twice.
 spatium_preseed:
   role: "$ROLE"
   confirm_wipe: true
@@ -7057,6 +7234,13 @@ PY
         done
         sync
 
+        # #6247 — the last thing that can fail: from here the disk counts as
+        # an install. No-op where the table was reused (keep /var).
+        _mark_install_complete "$TARGET_DISK" 2 ESP
+        [ "$MIRROR_MODE" = "yes" ] && _mark_install_complete "$TARGET_DISK2" 2 ESP
+        [ -n "$VAR_DISK" ] && _mark_install_complete "$VAR_DISK" 1 var
+        sync
+
         echo "XXX"; echo "100"; echo "Done."; echo "XXX"
         sleep 1
     } | whiptail --backtitle "$BACKTITLE" --title "Installing SpatiumDDI" \
@@ -7073,16 +7257,15 @@ PY
     #   * Width 76 (was 70) for the same wrap-headroom reason.
 
     # Best-effort eject of the install media BEFORE the operator
-    # confirms reboot. Real CD-ROM drives obviously unmount and pop
-    # the tray; QEMU/Proxmox virtual CD-ROMs honor the guest's ATA
-    # EJECT — the device stays present in the VM but the ISO is
-    # unmapped, so even if BIOS boot order still prefers CD it gets
-    # "no media" and falls through to the disk. Errors are
-    # ignored: ejecting a USB stick from inside the running guest
-    # can't actually disconnect it electrically; the message below
-    # tells the operator to pull it manually. The running medium's tray
-    # can stay locked here; live-tools ejects it again as the machine
-    # goes down, without a prompt (/etc/live/tools.conf).
+    # confirms reboot. Real CD-ROM drives pop the tray. QEMU / Proxmox
+    # virtual drives open it too, but the ISO stays in it and the reset
+    # closes it, so firmware that tries the DVD first boots the installer
+    # again; an unattended run then stops at _assert_replace_allowed
+    # (#6247). Errors are ignored: ejecting a USB stick from inside the
+    # running guest can't disconnect it, and the message below tells the
+    # operator to pull it. The running medium's tray can stay locked here;
+    # live-tools ejects it again as the machine goes down, without a prompt
+    # (/etc/live/tools.conf).
     for dev in /dev/sr0 /dev/sr1 /dev/cdrom; do
         [ -b "$dev" ] || continue
         eject "$dev" >> "$INSTALL_LOG" 2>&1 || true
@@ -7118,10 +7301,10 @@ PY
     # `eject /dev/sr0` above fails and a "tray-open" completion signal can
     # never fire; and whiptail on tty1 ignores an injected Enter/ACPI on a
     # headless guest.) The msgbox's "remove the install media" advice is
-    # moot when unattended (the eject is sent here and again as the machine
-    # goes down) and there is no human to read it. Interactive + partial-
-    # preseed installs still show it (an operator was prompted for
-    # something, so give them the review + media reminder).
+    # moot when unattended: there is no human to read it, and a machine
+    # that boots the media again stops without writing (#6247).
+    # Interactive + partial-preseed installs still show it (an operator was
+    # prompted for something, so give them the review + media reminder).
     # #995 item 5 — the Done screen was wrong three ways, and each one
     # sent the operator somewhere useless:
     #
@@ -7953,7 +8136,8 @@ main() {
                 ;;
             confirm)
                 # confirm_wipe:true in the answer file already authorised
-                # the destructive install.
+                # the destructive install; do_install still refuses to
+                # replace SpatiumDDI without replace_existing (#6247).
                 if [ "$FULLY_UNATTENDED" = "1" ]; then
                     rc=2
                 else
@@ -8045,6 +8229,16 @@ on_failure() {
     local exit_code=$?
     [ "$exit_code" -eq 0 ] && exit 0
     set +x
+    # #6247 — refused before anything was written: no target to save logs to,
+    # and nothing may scroll the banner off.
+    if [ -n "${EXISTING_INSTALL_HALT:-}" ]; then
+        if [ -r /var/log/spatium-live-ssh-password ]; then
+            echo "Live-mode SSH: root / $(cat /var/log/spatium-live-ssh-password)"
+        fi
+        echo "Enter opens a root shell ('reboot' restarts the machine)."
+        read -r _ || true
+        exec /bin/bash --login
+    fi
     # #995 item 1 — save on the way out too. The success-path call sits at
     # 94%, downstream of every fatal abort this change introduced (useradd
     # at ~63%, the two grub-installs at ~90%, the device-mapper gate at
