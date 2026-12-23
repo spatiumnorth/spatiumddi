@@ -163,7 +163,7 @@ async def test_a_full_20_is_reported_whole(db_session: AsyncSession, nmap: _Nmap
     assert "4096 IP addresses (4096 hosts up)" in finished.get("summary", "")
     assert ET.fromstring(scan.raw_xml).get("args", "").endswith(" 10.61.16.0/20")
     assert "Scanned all 4096 addresses; 4096 hosts up" in scan.raw_stdout
-    assert "--min-rate 500 10.61.16.0/20" in scan.command_line
+    assert "--min-rate 100 10.61.16.0/20" in scan.command_line
 
 
 @pytest.mark.asyncio

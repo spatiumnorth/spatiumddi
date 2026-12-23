@@ -20,11 +20,13 @@ from app.services.ipam import sweep_budget
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
-# Where nothing answers, nmap has no round-trip time to go by and slows to
-# about 2.5 addresses a second: 100 s for an empty /24. Given a whole subnet it
-# learns from whoever does answer, which a part with nobody in it cannot. So a
-# scan in several parts gets a floor, in packets a second.
-_PART_MIN_RATE = 500
+# Where nothing answers, nmap has no round-trip time to go by and slows down:
+# up to 100 s for an empty /24. Given a whole subnet it learns from whoever does
+# answer, which a part with nobody in it cannot. So a scan in several parts gets
+# a floor, in packets a second. It is low on purpose: nmap sends at the floor
+# whether or not the link keeps up, and at 500 a 128 kbit/s link lost hosts and
+# open ports that a scan without it found. At 100 it found them all.
+_PART_MIN_RATE = 100
 # An operator who set the pace keeps it.
 _PACE_OPTIONS = ("--min-rate", "--max-rate", "--scan-delay", "--max-scan-delay")
 _PACE_OPTIONS += ("--max-parallelism",)

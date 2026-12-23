@@ -122,9 +122,9 @@ _QUEUE_NAME = "nmap-subnet-scan"
 QUEUE_RETRY_SECONDS = 10
 _QUEUED_NOTICE = "# Waiting for another subnet scan to finish\n"
 _CANCEL_CHECK_SECONDS = 1.0
-# Past this a subnet is unlikely to fit: an empty part of 256 addresses takes
-# about 5 s of nmap, so 16,384 addresses already take 5 of the 8 minutes.
-_LARGE_SUBNET_ADDRESSES = 1 << 14
+# Past this a subnet may not fit: an empty part of 256 addresses takes 5 to 20 s
+# of nmap, so 8,192 addresses already take up to 11 of the 8 minutes.
+_LARGE_SUBNET_ADDRESSES = 1 << 13
 _RENEW_SECONDS = 5.0
 _WAITING_NOTICE_SECONDS = 15.0
 

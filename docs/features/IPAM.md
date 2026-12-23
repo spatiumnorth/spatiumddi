@@ -1090,19 +1090,20 @@ budget of 512 (measured on Linux 6.12, the subnet on the node's own network):
 
 | Subnet | Nothing answers | Few answer | Every address answers |
 |---|---|---|---|
-| /24 | 100 s | 4 s | 1 s |
-| /22 | 20 s | 16 s | about 55 s |
-| /20 | 76 s | 76 s | about 6.5 minutes |
+| /24 | up to 100 s | 4 s | 1 s |
+| /22 | about 45 s | about 40 s | about 55 s |
+| /20 | about 3 minutes | about 3 minutes | about 6.5 minutes |
 
 A /24 is one part, and nmap runs as it always did.
 
 - A scan an operator started goes ahead of the scheduled sweeps, as **Discover
   now** does.
-- A scan in several parts adds `--min-rate 500` unless the extra arguments set a
+- A scan in several parts adds `--min-rate 100` unless the extra arguments set a
   pace (`--min-rate`, `--max-rate`, `--scan-delay`, `--max-scan-delay`,
   `--max-parallelism`, or `-T0` to `-T2`). A part in which nothing answers gives
-  nmap no round-trip time to go by, and it would take about 100 s for each empty
-  /24.
+  nmap no round-trip time to go by, and it can take 100 s for each empty /24.
+  Nothing was lost to the floor on links down to 64 kbit/s; on a slower one,
+  add `--max-rate`.
 - One subnet scan that needs several parts runs at a time. It holds a worker
   slot while it waits for room, so the others stay queued, and take their turn
   in no fixed order. Single addresses, and subnets that fit one part, do not
@@ -1111,9 +1112,9 @@ A /24 is one part, and nmap runs as it always did.
   whole scan ends after 30 minutes. A scan that runs out of time is marked
   failed, lists the hosts from the parts it finished and names the addresses it
   did not cover.
-- A /16 rarely fits: at about 5 s for an empty /24 it needs some 20 minutes of
-  nmap at a budget of 512. Scan a subnet of more than about 16,000 addresses in
-  smaller blocks; the live output says so when such a scan starts.
+- A /16 rarely fits: at 5 to 20 s for an empty /24 it needs 20 minutes of nmap
+  or more. Scan a subnet of more than about 8,000 addresses in smaller blocks;
+  the live output says so when such a scan starts.
 - A subnet behind a router takes no entry per address, but the worker cannot
   tell, so it is paced the same way: a /20 where every address answers takes
   minutes rather than seconds. Raise the budget (below) if every subnet you scan

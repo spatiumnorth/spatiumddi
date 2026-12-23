@@ -145,7 +145,7 @@ export function NmapScanForm({
         <p className="mt-1 text-[11px] text-muted-foreground/70">
           Hostnames are resolved by nmap at scan time. CIDRs expand to a list of
           alive hosts with the chosen preset (capped at /16 worth of addresses).
-          One with more than about 16,000 addresses may not finish within the
+          One with more than about 8,000 addresses may not finish within the
           scan&apos;s time limit; scan it in smaller blocks.
         </p>
       </div>
