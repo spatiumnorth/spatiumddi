@@ -39,7 +39,7 @@ export function ServerDenyEntries({
         <p className="text-xs text-muted-foreground">
           Windows DHCP Deny list entries that SpatiumDDI does not recognise as
           its own: added on the server, or left by a release before 1.1.2 and no
-          longer matching a block, such as one lifted before the upgrade.
+          longer matching a block, such as one deleted before the upgrade.
           SpatiumDDI leaves them alone. A block turns the Deny list on, so these
           are enforced too. Remove them on the Windows server.
         </p>

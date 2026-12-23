@@ -9,6 +9,8 @@ never been read.
 blocks of its group: releases before 1.1.2 wrote their Deny entries without a
 marker, with the block's description, or its reason when that was empty. The
 first sync after the upgrade recognises those entries by that exact text.
+Disabled and expired blocks count too: they have a row, and their entry was
+never removed.
 
 Revision ID: d1a6f4c8b2e9
 Revises: c4f8a1d96b37
@@ -31,8 +33,7 @@ UPDATE dhcp_server AS s SET deny_legacy_blocks = b.blocks
 FROM (
     SELECT group_id, jsonb_agg(jsonb_build_object(
         'mac', mac_address::text,
-        'text', coalesce(nullif(description, ''), nullif(reason, ''), 'other'),
-        'active', enabled AND (expires_at IS NULL OR expires_at > now())
+        'text', coalesce(nullif(description, ''), nullif(reason, ''), 'other')
     )) AS blocks
     FROM dhcp_mac_block
     GROUP BY group_id

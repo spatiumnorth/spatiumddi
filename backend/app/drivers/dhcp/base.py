@@ -183,6 +183,9 @@ class MACSyncResult:
     #: Deny entries that are not SpatiumDDI's, as ``{"mac", "description"}``.
     #: They are never removed.
     others: tuple[dict[str, str], ...] = ()
+    #: Rows of ``DHCPServer.deny_legacy_blocks`` whose entry the server still
+    #: has to accept a change for; the caller keeps only these.
+    legacy_pending: tuple[dict[str, str], ...] = ()
 
 
 class MACSyncError(RuntimeError):

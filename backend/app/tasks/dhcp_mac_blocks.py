@@ -148,11 +148,13 @@ async def _run_sync(force: bool = False) -> dict[str, Any]:
             except Exception as exc:  # noqa: BLE001 — one server shouldn't poison the run
                 errors.append(f"{server.name}: {exc}")
                 seen = exc.result if isinstance(exc, MACSyncError) else None
-                await _record(
-                    session_factory,
-                    server,
-                    deny_filter_state=deny_state(server.deny_filter_state, seen, str(exc)),
-                )
+                changes: dict[str, Any] = {
+                    "deny_filter_state": deny_state(server.deny_filter_state, seen, str(exc))
+                }
+                if seen is not None:
+                    # The list was read: only what was refused is still open.
+                    changes["deny_legacy_blocks"] = list(seen.legacy_pending) or None
+                await _record(session_factory, server, **changes)
                 logger.warning(
                     "dhcp_mac_blocks_sync_failed",
                     server=str(server.id),
@@ -166,7 +168,7 @@ async def _run_sync(force: bool = False) -> dict[str, Any]:
                 server,
                 mac_blocks_pushed=bool(desired),
                 deny_filter_state=deny_state(server.deny_filter_state, outcome, None),
-                deny_legacy_blocks=None,
+                deny_legacy_blocks=list(outcome.legacy_pending) or None,
             )
             warning = other_entries_warning(server.name, outcome)
             if outcome.enabled_now and warning:

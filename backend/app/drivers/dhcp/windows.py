@@ -1188,11 +1188,11 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
 
         One kind of unmarked entry is ours: what a release before 1.1.2 wrote
         for a block that existed at the upgrade (``server.deny_legacy_blocks``,
-        each ``{mac, text, active}``). Its description must be exactly that
-        block's text, as Windows cut it. Such an entry gets the marker if the
-        address is still blocked, and is removed if the block was in force at
-        the upgrade and is gone now. The caller forgets the list after one
-        successful sync.
+        each ``{mac, text}``, disabled and expired blocks included). Its
+        description must be exactly that block's text, as Windows cut it. Such
+        an entry gets the marker if the address is blocked now, and is removed
+        if it is not. Once the list has been read, only the rows whose change
+        was refused stay (``legacy_pending``): the others are settled.
 
         SpatiumDDI never turns the list off. Filters are server-global on Windows, so this
         covers every scope.
@@ -1228,15 +1228,14 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
         ours = {m for m, d in existing.items() if d.startswith(MAC_BLOCK_MARKER)}
         to_adopt: list[str] = []
         stale: list[str] = []
+        matched: dict[str, dict[str, str]] = {}
         for row in getattr(server, "deny_legacy_blocks", None) or []:
             mac = str(row.get("mac") or "").replace(":", "-").upper()
             text = str(row.get("text") or "")
             if mac in ours or not text or existing.get(mac) != _as_windows_keeps(text):
                 continue
-            if mac in desc_by_dash:
-                to_adopt.append(mac)
-            elif row.get("active"):
-                stale.append(mac)
+            matched[mac] = row
+            (to_adopt if mac in desc_by_dash else stale).append(mac)
         to_remove = sorted((ours - set(desc_by_dash)) | set(stale))
         others = tuple(
             {"mac": m, "description": d}
@@ -1288,6 +1287,11 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
             deny_enabled=enabled or enable,
             enabled_now=enable,
             others=others,
+            legacy_pending=tuple(
+                row
+                for mac, row in matched.items()
+                if any(e.startswith((f"adopt {mac}:", f"remove {mac}:")) for e in errors)
+            ),
         )
         if errors:
             more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""

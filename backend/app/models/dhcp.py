@@ -293,8 +293,8 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     deny_filter_state: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # #6180 — the MAC blocks that existed when this server was upgraded past
     # the releases that wrote Deny entries without a marker, as
-    # ``[{mac, text, active}]``. Set by the migration only, and cleared by the
-    # first successful sync; NULL = nothing to recognise.
+    # ``[{mac, text}]``. Set by the migration only, and cleared once a sync has
+    # read the list (rows the server refused to change stay); NULL = none left.
     deny_legacy_blocks: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
     # Agent bookkeeping (mirrors DNSServer — see docs/deployment/DNS_AGENT.md)

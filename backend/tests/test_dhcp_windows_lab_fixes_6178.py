@@ -28,7 +28,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dhcp import windows
-from app.drivers.dhcp.base import MACBlockDef, ReservationItem
+from app.drivers.dhcp.base import MACBlockDef, MACSyncError, ReservationItem
 from app.models.dhcp import DHCPMACBlock, DHCPPool, DHCPScope, DHCPServer
 from app.services.dhcp import pull_leases as pl
 from app.services.dhcp import windows_writethrough as wt
@@ -353,12 +353,9 @@ async def test_an_unmarked_entry_from_an_earlier_release_is_kept(driver, monkeyp
     assert server.entries == {"02-00-00-00-00-01": "rogue"}
 
 
-def _upgraded(*rows: tuple[int, str, bool]) -> SimpleNamespace:
+def _upgraded(*rows: tuple[int, str]) -> SimpleNamespace:
     """A server row holding the blocks that existed when it was upgraded."""
-    legacy = [
-        {"mac": f"02:00:00:00:00:{n:02x}", "text": text, "active": active}
-        for n, text, active in rows
-    ]
+    legacy = [{"mac": f"02:00:00:00:00:{n:02x}", "text": text} for n, text in rows]
     return SimpleNamespace(**vars(_SERVER), deny_legacy_blocks=legacy)
 
 
@@ -382,7 +379,7 @@ async def test_an_entry_an_earlier_release_wrote_for_a_block_gets_the_marker(
         }
     )
     monkeypatch.setattr(windows, "_run_ps", server)
-    upgraded = _upgraded((1, "rogue", True), (2, long_text, True), (3, split_pair, True))
+    upgraded = _upgraded((1, "rogue"), (2, long_text), (3, split_pair))
     blocks = [_block(1), _block(2), _block(3)]
 
     result = await driver.sync_mac_blocks(upgraded, desired=blocks)
@@ -411,9 +408,7 @@ async def test_only_the_exact_text_is_adopted(driver, monkeypatch) -> None:
     }
     server = FakeFilterServer(entries, enabled=True)
     monkeypatch.setattr(windows, "_run_ps", server)
-    upgraded = _upgraded(
-        (1, "rogue", True), (2, "rogue", True), (3, "edited", True), (4, "rogue", True)
-    )
+    upgraded = _upgraded((1, "rogue"), (2, "rogue"), (3, "edited"), (4, "rogue"))
 
     result = await driver.sync_mac_blocks(upgraded, desired=[_block(n) for n in range(1, 6)])
     assert _counts(result) == (0, 0)
@@ -426,16 +421,31 @@ async def test_a_block_removed_before_the_first_sync_still_loses_its_old_entry(
     driver, monkeypatch
 ) -> None:
     server = FakeFilterServer(
-        {_mac(1): "rogue", _mac(2): "rogue", _mac(3): "by hand"}, enabled=False
+        {_mac(1): "rogue", _mac(2): "other", _mac(3): "by hand"}, enabled=False
     )
     monkeypatch.setattr(windows, "_run_ps", server)
-    # 1 was in force at the upgrade; 2 was already disabled or expired then.
-    upgraded = _upgraded((1, "rogue", True), (2, "rogue", False), (3, "rogue", True))
+    # 1 was lifted since the upgrade; 2 was already disabled or expired then.
+    upgraded = _upgraded((1, "rogue"), (2, "other"), (3, "rogue"))
 
     result = await driver.sync_mac_blocks(upgraded, desired=[])
-    assert _counts(result) == (0, 1)
-    assert server.entries == {_mac(2): "rogue", _mac(3): "by hand"}
+    assert _counts(result) == (0, 2)
+    assert server.entries == {_mac(3): "by hand"}
     assert server.enabled is False  # nothing is blocked, so it stays off
+    assert result.legacy_pending == ()
+
+
+@pytest.mark.asyncio
+async def test_only_a_refused_take_over_stays_pending(driver, monkeypatch) -> None:
+    """A block Windows always refuses (an Allow-listed MAC) must not keep the
+    whole snapshot, and with it the licence to remove unmarked entries, alive."""
+    server = FakeFilterServer({_mac(1): "rogue", _mac(2): "rogue"}, enabled=True)
+    server.refuse = {_mac(2), _mac(9)}
+    monkeypatch.setattr(windows, "_run_ps", server)
+    upgraded = _upgraded((1, "rogue"), (2, "rogue"), (3, "rogue"))
+
+    with pytest.raises(MACSyncError) as exc:
+        await driver.sync_mac_blocks(upgraded, desired=[_block(9)])
+    assert [r["mac"] for r in exc.value.result.legacy_pending] == ["02:00:00:00:00:02"]
 
 
 @pytest.mark.asyncio
@@ -473,11 +483,11 @@ async def test_the_upgrade_remembers_the_blocks_and_the_first_sync_forgets_them(
     db_session.expire_all()
     row = await db_session.get(DHCPServer, srv_id)
     assert row is not None and row.deny_legacy_blocks is not None
-    assert sorted((r["mac"], r["text"], r["active"]) for r in row.deny_legacy_blocks) == [
-        ("02:00:00:00:00:01", "lost laptop", True),
-        ("02:00:00:00:00:02", "rogue", True),
-        ("02:00:00:00:00:03", "other", False),
-        ("02:00:00:00:00:04", "other", False),
+    assert sorted((r["mac"], r["text"]) for r in row.deny_legacy_blocks) == [
+        ("02:00:00:00:00:01", "lost laptop"),
+        ("02:00:00:00:00:02", "rogue"),
+        ("02:00:00:00:00:03", "other"),
+        ("02:00:00:00:00:04", "other"),
     ]
 
     for block in (await db_session.execute(select(DHCPMACBlock))).scalars():

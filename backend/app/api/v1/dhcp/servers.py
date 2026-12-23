@@ -1386,11 +1386,13 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             result.errors.append(f"sync_mac_blocks failed: {exc}")
             seen = exc.result if isinstance(exc, MACSyncError) else None
             s.deny_filter_state = deny_state(s.deny_filter_state, seen, str(exc))
+            if seen is not None:
+                s.deny_legacy_blocks = list(seen.legacy_pending) or None
         else:
             mac_added, mac_removed = outcome.added, outcome.removed
             s.mac_blocks_pushed = bool(desired)
             s.deny_filter_state = deny_state(s.deny_filter_state, outcome, None)
-            s.deny_legacy_blocks = None
+            s.deny_legacy_blocks = list(outcome.legacy_pending) or None
             warning = other_entries_warning(s.name, outcome)
             if warning:
                 result.warnings.append(warning)
