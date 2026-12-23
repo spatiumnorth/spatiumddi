@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.api.tenant_binding import TENANT_REFUSED_DETAIL
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
@@ -1651,6 +1652,41 @@ async def _assert_scoped_zones(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Permission denied: need 'write' on 'dns_zone' {zid}",
             )
+
+
+def _refuse_tenant_probing(db: AsyncSession, detail: str = TENANT_REFUSED_DETAIL) -> None:
+    """Scheduled discovery and device profiling probe the customer's network,
+    so a tenant user may not turn them on, or up: the rule Discover now and
+    Profile follow (#6027)."""
+    if session_scope(db) is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+_TENANT_PROBE_TUNING_DETAIL = (
+    "A tenant user cannot make discovery or profiling run more often or change the scan preset"
+)
+
+
+def _guard_tenant_probe_update(db: AsyncSession, subnet: Subnet, body: "SubnetUpdate") -> None:
+    """Re-sending a stored setting, turning a probe off and running it less
+    often are not turning it on or up. The settings of a probe that is off
+    send nothing, so they are not held."""
+    for flag in ("discovery_enabled", "auto_profile_on_dhcp_lease"):
+        if getattr(body, flag) and not getattr(subnet, flag):
+            _refuse_tenant_probing(db)
+    interval = body.discovery_interval_minutes
+    refresh = body.auto_profile_refresh_days
+    preset = body.auto_profile_preset
+    discovering = subnet.discovery_enabled and body.discovery_enabled is not False
+    profiling = subnet.auto_profile_on_dhcp_lease and body.auto_profile_on_dhcp_lease is not False
+    if (discovering and interval is not None and interval < subnet.discovery_interval_minutes) or (
+        profiling
+        and (
+            (refresh is not None and refresh < subnet.auto_profile_refresh_days)
+            or (preset is not None and preset != subnet.auto_profile_preset)
+        )
+    ):
+        _refuse_tenant_probing(db, _TENANT_PROBE_TUNING_DETAIL)
 
 
 async def _assert_scoped_subnet_changes(
@@ -7491,6 +7527,8 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             detail="API token is bound to a specific subnet and cannot create new subnets",
         )
     _require_type_write(current_user, "subnet")
+    if body.discovery_enabled or body.auto_profile_on_dhcp_lease:
+        _refuse_tenant_probing(db)
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     if await db.get(IPSpace, body.space_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
@@ -8821,6 +8859,7 @@ async def update_subnet(
     # (block, customer, site, VLAN, DHCP / DNS servers) nor at a DNS zone it
     # does not already publish into: the grant names this subnet only.
     _require_type_write(current_user, "subnet", resource_id=subnet_id)
+    _guard_tenant_probe_update(db, subnet, body)
     await _assert_scoped_subnet_changes(db, current_user, subnet, _sent_fields(body))
     await _assert_dns_groups_exist(db, body.dns_group_ids, already=subnet.dns_group_ids)
 
