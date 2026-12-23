@@ -38,7 +38,7 @@ router = APIRouter(
 #: Terminal lease states a history row can carry. Exported because the
 #: fleet-wide route in ``leases.py`` validates against the same set — two
 #: copies would let one route accept a state the other rejects (#917).
-VALID_LEASE_HISTORY_STATES = frozenset({"expired", "released", "removed", "superseded"})
+VALID_LEASE_HISTORY_STATES = frozenset({"expired", "released", "declined", "removed", "superseded"})
 
 
 class LeaseHistoryRow(BaseModel):

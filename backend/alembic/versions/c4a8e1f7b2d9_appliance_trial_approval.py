@@ -7,7 +7,7 @@ approved trial (the slot's version and the boot it ran in). NULL = the pending
 default, if any, is not a trial approval.
 
 Revision ID: c4a8e1f7b2d9
-Revises: c4f8a1d96b37
+Revises: e3a7c5d91f24
 Create Date: 2026-12-22
 """
 
@@ -19,7 +19,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "c4a8e1f7b2d9"
-down_revision = "c4f8a1d96b37"
+down_revision = "e3a7c5d91f24"
 branch_labels = None
 depends_on = None
 

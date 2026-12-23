@@ -58,6 +58,7 @@ import {
   hostUpgradeActivity,
   upgradeAlreadyStartedRefusal,
 } from "@/lib/upgrade-cancel";
+import { BlocklistCoverageWarning } from "@/components/dns/BlocklistCoverageWarning";
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -5469,6 +5470,10 @@ export function ApplianceRoleAssignmentSection({
 
   const dnsRoleActive = Array.from(roles).some((r) => DNS_ROLES.has(r));
   const dhcpRoleActive = roles.has("dhcp");
+  // Each DNS role is named after the driver it runs ("dns-powerdns").
+  const dnsDriver = Array.from(roles)
+    .find((r) => DNS_ROLES.has(r))
+    ?.slice("dns-".length);
   // ``dirty`` compares the live form state against the latest
   // server-side row (the row prop refreshes after save), not the
   // snapshot taken at first mount — otherwise the Save button would
@@ -5589,6 +5594,16 @@ export function ApplianceRoleAssignmentSection({
               </option>
             ))}
           </select>
+          {/* #6052 — the save moves this appliance's DNS server with it. */}
+          {dnsGroupId &&
+            dnsDriver &&
+            (dnsGroupId !== (row.assigned_dns_group_id ?? null) ||
+              !(row.assigned_roles ?? []).includes(`dns-${dnsDriver}`)) && (
+              <BlocklistCoverageWarning
+                groupId={dnsGroupId}
+                driver={dnsDriver}
+              />
+            )}
         </div>
       )}
       {dhcpRoleActive && !dhcpOn && (

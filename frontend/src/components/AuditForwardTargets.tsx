@@ -25,6 +25,7 @@ import { Check, Pencil, Play, Plus, Send, Trash2, X } from "lucide-react";
 import { Modal } from "@/components/ui/modal";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
+import { FAILING_FORWARDS_KEY } from "@/lib/forwarding";
 import { ListReadError } from "@/components/ui/list-read-error";
 import {
   dhcpApi,
@@ -155,6 +156,8 @@ export function AuditForwardTargets({
   } = useQuery({
     queryKey: ["audit-forward-targets"],
     queryFn: settingsApi.listAuditTargets,
+    // Each target's delivery result changes without anyone editing it.
+    refetchInterval: 30_000,
   });
 
   const [editing, setEditing] = useState<
@@ -173,6 +176,7 @@ export function AuditForwardTargets({
     onSuccess: () => {
       setDeleteError(null);
       qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+      qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
       setConfirmDelete(null);
     },
     // A refused delete (403 / 404 / 409) says why and re-reads the list, so
@@ -202,6 +206,9 @@ export function AuditForwardTargets({
       const msg = formatApiError(e, "delivery failed");
       setTestState((s) => ({ ...s, [id]: { status: "error", msg } }));
     }
+    // The server stored the result on the target (#6036).
+    qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+    qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
     // A success clears itself; a failure stays until the next Test, so it is
     // still there for a screen-reader user who looks away (#4966).
     window.setTimeout(() => {
@@ -313,8 +320,11 @@ export function AuditForwardTargets({
                 const ts = testState[t.id];
                 return (
                   <tr key={t.id}>
+                    {/* The result sits under the name: the table scrolls
+                        sideways, and the later columns are off screen. */}
                     <td className="whitespace-nowrap px-3 py-2 font-medium">
                       {t.name}
+                      <DeliveryResult target={t} />
                     </td>
                     <td className="whitespace-nowrap px-3 py-2">{t.kind}</td>
                     <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px]">
@@ -482,6 +492,41 @@ export function AuditForwardTargets({
   );
 }
 
+function when(iso: string): string {
+  return new Date(iso).toLocaleString();
+}
+
+// The stored delivery result (#6036). Disabled targets keep theirs, so the
+// words say "last" rather than claiming anything about now.
+function DeliveryResult({ target: t }: { target: AuditForwardTarget }) {
+  const failing = t.delivery_state === "failing";
+  return (
+    <div
+      className={`mt-1 w-56 whitespace-normal break-words text-[11px] font-normal ${
+        failing ? "text-red-700 dark:text-red-400" : "text-muted-foreground"
+      }`}
+    >
+      {failing && t.failing_since ? (
+        <>
+          <div className="font-medium">
+            Failing since {when(t.failing_since)}
+          </div>
+          {t.last_error && <div>{t.last_error}</div>}
+          {t.last_success_at && (
+            <div>Last delivered {when(t.last_success_at)}</div>
+          )}
+        </>
+      ) : t.delivery_state === "ok" && t.last_success_at ? (
+        `Last delivered ${when(t.last_success_at)}`
+      ) : t.delivery_state === "unconfirmed" ? (
+        "Cannot tell: UDP does not confirm delivery"
+      ) : (
+        "Nothing sent since it was added or changed"
+      )}
+    </div>
+  );
+}
+
 // Edit reads the target when it opens (#3926) and the Save sends only what
 // the operator changed against what was read.
 function EditAuditTarget({
@@ -541,20 +586,29 @@ function TargetModal({
   const [clearSmtpPassword, setClearSmtpPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // #4135 — a new webhook URL (write-only, so any value typed is a move) or
-  // a moved SMTP host / port needs the stored credential entered again.
+  // #4135 — a new webhook URL (write-only, so any value typed is a move), a
+  // moved SMTP host / port or a changed SMTP CA certificate needs the stored
+  // credential entered again.
   const reaskWebhook = form.kind === "webhook";
   const reaskSmtp = form.kind === "smtp";
   const reask = useCredentialReask(
     reaskWebhook
       ? { url: form.url ?? "" }
-      : { smtp_host: form.smtp_host, smtp_port: form.smtp_port },
+      : {
+          smtp_host: form.smtp_host,
+          smtp_port: form.smtp_port,
+          ca_cert_pem: form.ca_cert_pem,
+        },
     !existingId
       ? null
       : reaskWebhook
         ? { url: "" }
         : reaskSmtp
-          ? { smtp_host: initial.smtp_host, smtp_port: initial.smtp_port }
+          ? {
+              smtp_host: initial.smtp_host,
+              smtp_port: initial.smtp_port,
+              ca_cert_pem: initial.ca_cert_pem,
+            }
           : null,
     () => {
       setForm((f) => ({ ...f, auth_header: null, smtp_password: null }));
@@ -573,6 +627,12 @@ function TargetModal({
     reask.asks(smtpPasswordSet) &&
     !clearSmtpPassword &&
     !form.smtp_password;
+
+  // Only the CA changed: the shared "new address" wording would be wrong.
+  const caChangedOnly =
+    reaskSmtp &&
+    form.smtp_host === initial.smtp_host &&
+    form.smtp_port === initial.smtp_port;
 
   const saveMut = useMutation({
     mutationFn: async () => {
@@ -609,12 +669,40 @@ function TargetModal({
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+      // Disabling or re-pointing a failing target takes it off the notice.
+      qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
       onClose();
     },
     onError: (e: unknown) => {
       setError(formatApiError(e, "Save failed"));
     },
   });
+
+  // Shared by TLS syslog and email over STARTTLS / SSL.
+  const caField = () => (
+    <label className="block">
+      <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+        CA Certificate (PEM, optional)
+      </div>
+      <textarea
+        className={inputCls}
+        rows={4}
+        value={form.ca_cert_pem ?? ""}
+        onChange={(e) =>
+          setForm({
+            ...form,
+            ca_cert_pem: e.target.value || null,
+          })
+        }
+        placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----"
+      />
+      <div className="mt-1 text-[11px] text-muted-foreground">
+        Leave blank to use the system CA bundle.
+        {form.kind === "smtp" &&
+          " The server's certificate is always checked, and must name the SMTP host. For a private CA or a self-signed certificate, paste it here."}
+      </div>
+    </label>
+  );
 
   const isSyslog = form.kind === "syslog";
   const isWebhook = form.kind === "webhook";
@@ -780,28 +868,7 @@ function TargetModal({
               </label>
             </div>
 
-            {form.protocol === "tls" && (
-              <label className="block">
-                <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                  CA Certificate (PEM, optional)
-                </div>
-                <textarea
-                  className={inputCls}
-                  rows={4}
-                  value={form.ca_cert_pem ?? ""}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      ca_cert_pem: e.target.value || null,
-                    })
-                  }
-                  placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----"
-                />
-                <div className="mt-1 text-[11px] text-muted-foreground">
-                  Leave blank to use the system CA bundle.
-                </div>
-              </label>
-            )}
+            {form.protocol === "tls" && caField()}
           </>
         ) : isWebhook ? (
           <>
@@ -965,6 +1032,7 @@ function TargetModal({
                 <option value="none">None (plain)</option>
               </select>
             </label>
+            {form.smtp_security !== "none" && caField()}
             <div className="grid grid-cols-2 gap-3">
               <label className="block">
                 <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -995,7 +1063,9 @@ function TargetModal({
                   required={mustEnterSmtpPassword}
                   placeholder={
                     reask.asks(smtpPasswordSet)
-                      ? reask.placeholder
+                      ? caChangedOnly
+                        ? "re-enter after the CA change"
+                        : reask.placeholder
                       : smtpPasswordSet
                         ? "(stored — leave blank to keep unchanged)"
                         : ""
@@ -1003,7 +1073,10 @@ function TargetModal({
                 />
                 {reask.asks(smtpPasswordSet) && (
                   <div className="mt-1 text-[11px] text-muted-foreground">
-                    {reask.hint} Or remove it below.
+                    {caChangedOnly
+                      ? "Re-enter the password after changing the CA certificate."
+                      : reask.hint}{" "}
+                    Or remove it below.
                   </div>
                 )}
               </label>

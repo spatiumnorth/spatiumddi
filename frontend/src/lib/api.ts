@@ -594,7 +594,7 @@ export interface DnsSyncMismatch {
   record_id: string;
   ip_id: string;
   ip_address: string;
-  record_type: "A" | "AAAA" | "PTR";
+  record_type: "A" | "AAAA" | "PTR" | "CNAME";
   zone_id: string;
   zone_name: string;
   current_name: string;
@@ -834,6 +834,8 @@ export interface SubnetReconciliation {
   generated_at: string;
   stale_minutes: number;
   last_discovery_at: string | null;
+  /** Addresses the latest sweep could not ping (#6038). */
+  not_probed: number;
   counts: {
     in_ipam_not_seen: number;
     discovered_not_allocated: number;
@@ -1332,6 +1334,8 @@ export interface BlockMovePreviewResponse {
   descendant_blocks_trashed?: number;
   descendant_subnets_count: number;
   descendant_ip_addresses_total: number;
+  /** Active subnet holds that move with the block. */
+  active_holds_count?: number;
   reparent_chain_block_ids: string[];
   integration_blockers: BlockMoveIntegrationBlocker[];
   warnings: string[];
@@ -1352,6 +1356,7 @@ export interface BlockMoveCommitResponse {
   subnets_moved: number;
   addresses_in_moved_subtree: number;
   reparented_block_ids: string[];
+  holds_moved?: number;
 }
 
 // ── Free-space finder ──────────────────────────────────────────────────────
@@ -4674,8 +4679,30 @@ export interface AuditForwardTarget {
   dns_query_sample_percent: number;
   log_stream_dropped_total: number;
   log_stream_last_drop_at: string | null;
+  // #6036 — the stored delivery result. ``unconfirmed`` is UDP syslog,
+  // where arrival cannot be known.
+  delivery_state: AuditForwardDeliveryState;
+  last_success_at: string | null;
+  last_failure_at: string | null;
+  failing_since: string | null;
+  last_error: string | null;
   created_at: string;
   modified_at: string;
+}
+
+export type AuditForwardDeliveryState =
+  | "not_tried"
+  | "ok"
+  | "failing"
+  | "unconfirmed";
+
+/** An enabled target that has been failing for a minute or more. */
+export interface AuditForwardFailingTarget {
+  id: string;
+  name: string;
+  kind: AuditForwardKind;
+  failing_since: string;
+  last_error: string | null;
 }
 
 export type AuditForwardLogFilterKey =
@@ -4821,6 +4848,12 @@ export const settingsApi = {
       .then((r) => r.data),
   deleteAuditTarget: (id: string) =>
     api.delete(`/settings/audit-forward-targets/${id}`),
+  listFailingAuditTargets: () =>
+    api
+      .get<
+        AuditForwardFailingTarget[]
+      >("/settings/audit-forward-targets/failing")
+      .then((r) => r.data),
   testAuditTarget: (id: string) =>
     api
       .post<{
@@ -6233,6 +6266,8 @@ export interface DNSServer {
   api_port: number | null;
   /** Reported by the server's agent (#5336): read-only unless `is_agentless`. */
   roles: string[];
+  /** The driver renders its group's blocklists (#6052). */
+  applies_blocklists?: boolean;
   status: string;
   /** User-controlled pause. When false, health sweeps, the bi-directional
    * sync job, and record-op writes all skip this server. Separate from
@@ -7192,6 +7227,13 @@ export const dnsApi = {
   // Servers
   listServers: (groupId: string) =>
     api.get<DNSServer[]>(`/dns/groups/${groupId}/servers`).then((r) => r.data),
+  /** Would a `driver` server in this group leave its blocklists unapplied? */
+  blocklistCoverage: (groupId: string, driver: string) =>
+    api
+      .get<{
+        warning: string | null;
+      }>(`/dns/groups/${groupId}/blocklist-coverage`, { params: { driver } })
+      .then((r) => r.data),
   createServer: (
     groupId: string,
     data: Partial<DNSServer> & {
@@ -9865,6 +9907,9 @@ export interface DHCPLeaseSyncResult {
   statics_synced: number;
   pools_removed?: number;
   statics_removed?: number;
+  /** #6025 — addresses of gone or moved reservations kept because a DNS
+   *  alias or a device record hangs off them. */
+  addresses_kept?: string[];
   mac_blocks_added?: number;
   mac_blocks_removed?: number;
   /** #1110 — scopes this server holds whose import belongs to another
@@ -18131,7 +18176,7 @@ export interface DHCPLeaseHistoryRow {
   client_id: string | null;
   started_at: string | null;
   expired_at: string;
-  // "expired" | "released" | "removed" | "superseded"
+  // "expired" | "released" | "declined" | "removed" | "superseded"
   lease_state: string;
   created_at: string;
 }
