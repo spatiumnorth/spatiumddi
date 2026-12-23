@@ -792,6 +792,18 @@ so there is no private-key custody.
   serial may be lower than a secondary's until the primary's passes it; the log
   says so. A secondary in that state can be brought up to date with
   `rndc retransfer <zone>` on it.
+- **Views and unsigning do not take the serial back (#6215).** A signed zone
+  is served ahead of the serial SpatiumDDI holds, by each re-signing. When a
+  zone moves to other views (its first view, its last, a view added, removed or
+  renamed) BIND loads it from another file, and when it is unsigned or signed
+  again BIND loads it anew. Before the swap the agent asks BIND what it serves
+  (or reads the zone's files where BIND does not answer, and at a start), and
+  renders the zone one past it unless the render's serial is already later. A
+  zone in several views goes past the latest of them. While the zone is still
+  signed, or in a group with views, SpatiumDDI's own serial can stay behind the
+  served one: each later change is served past what BIND held, and the drift
+  report does not count a serial ahead as a fault. After unsigning in a group
+  without views, SpatiumDDI takes the served serial as its own (#5297).
 - **Key cleanup (#2309).** When a zone stops being signed on a BIND9
   server — unsigned, deleted, or moved to another group — the agent removes
   its `K<zone>.+…` files from the key directory once the zone has stayed

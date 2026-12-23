@@ -23,7 +23,14 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -2609,6 +2616,9 @@ _SIGNED_COPY_SUFFIXES = (".signed", _NAMED_SIGNED_JOURNAL_SUFFIX)
 # Zones the signature watch found served without signatures (#6011): their
 # copy is not carried into a start.
 _UNSIGNED_ZONES_FILE = "dnssec-unsigned.json"
+#: #6215 — zone name → the serial it was served at, for a zone that changed
+#: views while no new file of it could be served.
+_SERIAL_FLOORS_FILE = "serial-floors.json"
 
 
 def _named_files_fit(path: Path, signed: bool) -> bool:
@@ -5626,6 +5636,12 @@ class Bind9Driver(DriverBase):
             }
         frozen: dict[tuple[str, str | None], int | None] = {}
         running = bool(rndc and current.exists() and self.daemon_running())
+        # #6215 — zones that change file (other views) or stop or start being
+        # signed. One that keeps its file is frozen, reloaded and verified like
+        # any changed zone, since its serial may be raised below.
+        moved = self._moved_zones(new_dir, prev_tree)
+        if changed is not None:
+            changed |= {zv for zv in moved if (prev_tree / _zone_rel(*zv)).is_file()}
         # RPZ zones whose small change named takes as RFC 2136 updates (#4191)
         # leave ``changed``: no freeze, no reload, no second copy in memory.
         rpz_updated: set[tuple[str, str | None]] = set()
@@ -5673,6 +5689,8 @@ class Bind9Driver(DriverBase):
                 self._settle_unfrozen_serials(new_dir, prev_tree, None)
             elif unfrozen:
                 self._settle_unfrozen_serials(new_dir, prev_tree, unfrozen - set(hold))
+            # After every other decision on a serial: this one only raises.
+            self._keep_moved_serials(base if running else None, new_dir, prev_tree, moved)
             # The serial each changed zone has to be served under: the
             # render's, read before the swap, so nothing written to the live
             # file afterwards can stand in for it.
@@ -5916,6 +5934,177 @@ class Bind9Driver(DriverBase):
                 ok=rc == 0,
                 detail=_first_line(err, out)[:200] if rc else "",
             )
+
+    def _moved_zones(
+        self, new_dir: Path, prev: Path
+    ) -> dict[tuple[str, str | None], list[tuple[str, str | None]]]:
+        """Each primary zone file of the render that named will not carry on
+        under the serial it serves, mapped to the files in ``prev`` it has to
+        stay ahead of (#6215).
+
+        The files are matched by zone name, since views change their path. A
+        file new to its view, or one kept while another view's copy goes, has
+        to stay ahead of every old copy: a secondary may have transferred from
+        any of them. A file that starts or stops being signed is loaded anew,
+        from the unsigned zone's serial, and has to stay ahead of itself."""
+        primary: set[str] = getattr(self, "_primary_rels", set())
+        old: dict[str, list[tuple[str, str | None]]] = {}
+        for zname, view in _zone_views_under(prev):
+            old.setdefault(zname, []).append((zname, view))
+        new: dict[str, list[tuple[str, str | None]]] = {}
+        for zname, view in _zone_views_under(new_dir):
+            if _zone_rel(zname, view) in primary:
+                new.setdefault(zname, []).append((zname, view))
+        was_signed = _signed_rels(prev)
+        out: dict[tuple[str, str | None], list[tuple[str, str | None]]] = {}
+        for zname, copies in new.items():
+            before = old.get(zname, [])
+            gone = set(before) - set(copies)
+            for zv in copies:
+                rel = _zone_rel(*zv)
+                if zv not in before or gone:
+                    # With no old copy, one noted earlier may still apply.
+                    out[zv] = before
+                elif (rel in was_signed) != (rel in self._signed_rels):
+                    out[zv] = [zv]
+        return out
+
+    def _keep_moved_serials(
+        self,
+        base: list[str] | None,
+        new_dir: Path,
+        prev: Path,
+        moved: Mapping[tuple[str, str | None], Sequence[tuple[str, str | None]]],
+    ) -> None:
+        """Raise the staged serial of each of ``moved`` past the one its zone
+        is served at, so that it never goes back (#6215, RFC 1982).
+
+        A signed zone's served serial runs ahead of the one rendered, by each
+        re-signing. Loaded from another file, or unsigned, it starts from the
+        rendered one, and a secondary holding the later serial transfers
+        nothing until the primary passes it.
+
+        ``base``: the rndc command of a running named, asked for what it
+        serves; None at a start, when the files of ``prev`` are read instead,
+        as they are for a zone it does not answer for. Must run before the
+        swap, while named still has the old zones.
+
+        A zone that left its views while its data was refused has no file to
+        put the serial in: it is noted on disk until one is served."""
+        path = self.state_dir / _SERIAL_FLOORS_FILE
+        try:
+            noted = json.loads(path.read_text())
+            floors = {str(k): int(v) for k, v in noted.items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            floors = {}
+        unserved = {h.zone.rstrip(".") for h in self.held_back if not h.served}
+        was_signed = _signed_rels(prev)
+        # The old copies to read: those of the moved zones, and those of a zone
+        # about to have no file at all.
+        sources = {src for copies in moved.values() for src in copies}
+        sources |= {zv for zv in _zone_views_under(prev) if zv[0] in unserved}
+
+        def served(zv: tuple[str, str | None]) -> int | None:
+            zname, view = zv
+            if base is not None:
+                rc, out, _err = _rndc_run(
+                    base, "zonestatus", zname, *(["in", view] if view else [])
+                )
+                if rc == 0:
+                    answer = _later_serial(
+                        _zonestatus_serial(out), _zonestatus_signed_serial(out)
+                    )
+                    if answer is not None:
+                        return answer
+            rel = _zone_rel(zname, view)
+            found = _later_serial(
+                _soa_serial(prev / rel),
+                _journal_end_serial(prev / (rel + _NAMED_JOURNAL_SUFFIX)),
+            )
+            if rel in was_signed:
+                journal = prev / (rel + _NAMED_SIGNED_JOURNAL_SUFFIX)
+                signed = _journal_end_serial(journal)
+                if signed is None and (prev / (rel + ".signed")).is_file():
+                    signed = _signed_serial(zname, prev / (rel + ".signed"), new_dir)
+                found = _later_serial(found, signed)
+            if found is None:
+                log.warning(
+                    "bind9_served_serial_unknown",
+                    zone=zname,
+                    view=view,
+                    detail="the serial served before could not be read, so it "
+                    "may go back",
+                )
+            return found
+
+        ordered = sorted(sources, key=lambda zv: (zv[0], zv[1] or ""))
+        serials = dict(zip(ordered, _parallel_map(served, ordered)))
+
+        def latest(copies: Iterable[tuple[str, str | None]], name: str) -> int | None:
+            found = floors.get(name)
+            for zv in copies:
+                found = _later_serial(found, serials.get(zv))
+            return found
+
+        held = {(h.zone, h.view) for h in self.held_back if h.served}
+        for zv, copies in moved.items():
+            zname, view = zv
+            rel = _zone_rel(zname, view)
+            staged = new_dir / rel
+            if zv in held and (prev / rel).is_file():
+                # A held zone's copy (#6147) was staged before named was
+                # frozen, and the freeze set its journal aside: read the copy
+                # again, file and journal in one.
+                state = _named_zone_state(zname, prev / rel, new_dir)
+                if isinstance(state, _NamedZoneState):
+                    journal = staged.with_name(staged.name + _NAMED_JOURNAL_SUFFIX)
+                    journal.unlink(missing_ok=True)
+                    _write_new_inode(staged, state.text.encode())
+            floor = latest(copies, zname)
+            if floor is None:
+                continue
+            # The same file, signed as before and already the latest: named
+            # carries it on under the serial it has.
+            if serials.get(zv) == floor and (rel in was_signed) == (
+                rel in self._signed_rels
+            ):
+                continue
+            rendered = _soa_serial(staged)
+            if rendered is None or _serial_later(rendered, floor):
+                continue
+            target = (floor + 1) % 2**32 or 1
+            # A journal staged beside a file takes its serial from the journal.
+            journal = staged.with_name(staged.name + _NAMED_JOURNAL_SUFFIX)
+            if not journal.exists() and _set_rendered_serial(staged, target):
+                log.info(
+                    "bind9_moved_zone_serial_kept_from_going_back",
+                    zone=zname,
+                    view=view,
+                    rendered=rendered,
+                    served=floor,
+                    serial=target,
+                )
+            else:
+                log.warning(
+                    "bind9_moved_zone_serial_not_kept",
+                    zone=zname,
+                    view=view,
+                    served=floor,
+                    detail="the staged zone file's serial could not be raised",
+                )
+
+        keep: dict[str, int] = {}
+        for name in {zv[0] for zv in serials} | set(floors):
+            floor = latest([zv for zv in serials if zv[0] == name], name)
+            if name in unserved and floor is not None:
+                keep[name] = floor
+        try:
+            if keep:
+                _write_durable(path, json.dumps(keep, sort_keys=True).encode())
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("bind9_serial_floors_not_saved", error=str(exc))
 
     def _unsigned_rels(self) -> set[str]:
         try:
