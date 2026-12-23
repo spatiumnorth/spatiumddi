@@ -153,11 +153,13 @@ from app.services.ipam.probe_policy import resolve_probe_policy
 from app.services.ipam.subnet_boundary import boundary_addresses
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
+    address_delete_audit,
     create_placeholder_rows,
     find_untouched_gateway_row,
     gateway_target_problem,
     has_boundary_rows,
     holds_placeholder_rows,
+    lock_if_still_there,
 )
 from app.services.ipam.utilization import (
     block_allocated,
@@ -9019,14 +9021,15 @@ async def update_subnet(
     # path after Resize #2413 and the import #2979). The old default "Gateway"
     # row is retired with its PTR; a renamed / DNS-bearing / owned one is the
     # operator's and is kept, as is a reserved row already at the new address.
+    # #6149 — every address this edit removes gets its own delete row, added
+    # with the subnet's below, after the last zone write (#3503).
+    removed_address_audits: list[AuditLog] = []
     if manages_gateway_row:
-        if old_gateway_row is not None:
-            # The row before the zones the sync locks (``lock_order``, #3723):
-            # a permanent zone delete takes them in that order (#3691).
-            await db.execute(
-                select(IPAddress.id).where(IPAddress.id == old_gateway_row.id).with_for_update()
-            )
+        # The row before the zones the sync locks (``lock_order``, #3723):
+        # deleting it last took them the other way round from a zone delete.
+        if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
             await _sync_dns_record(db, old_gateway_row, subnet, action="delete")
+            removed_address_audits.append(address_delete_audit(current_user, old_gateway_row))
             await db.delete(old_gateway_row)
             await db.flush()
         if subnet.gateway:
@@ -9056,11 +9059,15 @@ async def update_subnet(
         is_v6 = isinstance(net, ipaddress.IPv6Network)
         if net.prefixlen < (127 if is_v6 else 31):
             auto_statuses = {"network", "broadcast"}
+            # Locked, so of two concurrent removals only one sees each row.
             existing_result = await db.execute(
-                select(IPAddress).where(
+                select(IPAddress)
+                .where(
                     IPAddress.subnet_id == subnet.id,
                     IPAddress.status.in_(auto_statuses),
                 )
+                .order_by(IPAddress.id)
+                .with_for_update()
             )
             existing_auto = existing_result.scalars().all()
 
@@ -9098,10 +9105,12 @@ async def update_subnet(
             else:
                 # Remove: permanently delete network/broadcast records
                 for addr in existing_auto:
+                    removed_address_audits.append(address_delete_audit(current_user, addr))
                     await db.delete(addr)
                 await db.flush()
                 await _update_utilization(db, subnet.id)
 
+    db.add_all(removed_address_audits)
     db.add(
         _audit(
             current_user,
