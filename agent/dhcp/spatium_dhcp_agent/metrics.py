@@ -34,7 +34,8 @@ Two *loss* signals ride alongside those, added for issue #980, and they
 name different failures:
 
 * ``receive_drop`` — packets Kea read off the socket and then discarded
-  (unparseable, matched the ``DROP`` class, no subnet selected).
+  (unparseable, matched the ``DROP`` class, no subnet selected). A queue
+  eviction is not part of it (see below).
 * ``socket_drop`` — packets the kernel dropped because Kea's receive
   buffer was full, so Kea never saw them at all. Read by
   :mod:`.socket_drops`, not from Kea: the DHCP-port UDP sockets from
@@ -55,11 +56,21 @@ UNKNOWN rather than as a server with no loss.
 
 A third, ``queue_evicted`` (#2889), covers the loss neither of those sees:
 requests Kea read and then evicted from its multi-threading packet queue
-when a burst outran its worker. Kea keeps no statistic for that, so it is
-derived — DHCPv4 arrivals at Kea's intake (counted in the kernel by
+when a burst outran its worker. Where Kea publishes ``pkt4-queue-full``
+(3.2.1 does) that statistic is the number. Such a Kea also counts each of
+those packets in ``pkt4-receive-drop``, so it is taken out of
+``receive_drop`` here, before the bucket is stored (#6297).
+
+A Kea without the statistic (3.0.x) keeps none, so it is derived — DHCPv4
+arrivals at Kea's intake (counted in the kernel by
 :class:`.intake.ArrivalCounter`), less the DHCPv4 share of ``socket_drop``,
-less ``pkt4-received`` — by :class:`.intake.QueueEvictionEstimator`. It is
+less ``pkt4-received`` — by :class:`.intake.QueueEvictionEstimator`, and is
 ``None`` whenever any of the three was not measured over the interval.
+Which of the two applies is decided by whether the statistic is there, not
+by Kea's version.
+
+kea-dhcp6 is not polled, so none of its counters, ``pkt6-queue-full``
+included, are reported.
 
 Delivery (#1077): a bucket the control plane does not accept is kept in the
 ``metrics`` stream of the durable spool and replayed, oldest first, when it
@@ -135,6 +146,10 @@ _METRIC_COLUMNS = sorted(set(_STAT_MAP.values()))
 # the snapshot under a key ``_compute_delta`` does not ship.
 _RECEIVED4_STAT = "pkt4-received"
 _RECEIVED4_KEY = "_received4"
+# #6297 — Kea's own count of queue evictions, where it has one. Also not a
+# column: it ships as ``queue_evicted`` and comes out of ``receive_drop``.
+_QUEUE_FULL4_STAT = "pkt4-queue-full"
+_QUEUE_FULL4_KEY = "_queue_full4"
 
 METRICS_PATH = "/api/v1/dhcp/agents/metrics"
 # #1077 — how long one poll tick may spend replaying a backlog. A day-long
@@ -184,6 +199,10 @@ def _parse_snapshot(resp: dict[str, Any]) -> dict[str, int]:
         received = _extract_counter(args.get(_RECEIVED4_STAT))
         if received is not None:
             out[_RECEIVED4_KEY] = received
+    if _QUEUE_FULL4_STAT in args:
+        evicted = _extract_counter(args.get(_QUEUE_FULL4_STAT))
+        if evicted is not None:
+            out[_QUEUE_FULL4_KEY] = evicted
     return out
 
 
@@ -213,6 +232,10 @@ class MetricsPoller:
         # same ticks as everything above, for the same reason.
         self._arrivals = ArrivalCounter(lambda: kea_intake_config(cfg.kea_config_path))
         self._evictions = QueueEvictionEstimator()
+        # #6297 — Kea's last snapshot had ``pkt4-queue-full``, so the two
+        # above have nothing to derive and are left idle. False until a
+        # snapshot says so.
+        self._kea_counts_evictions = False
         # Arrivals read before Kea's counters but not yet handed to the
         # estimator: carried over a tick whose Kea poll failed, because the
         # next successful one diffs Kea's counters across both. ``None``
@@ -259,6 +282,23 @@ class MetricsPoller:
                 reset = True
                 break
             delta[col] = d
+        # #6297 — compared with the rest, so a Kea restart or a
+        # ``statistic-reset-all`` that shows only here still drops the bucket.
+        # Kea coming to publish the statistic (or ceasing to) is a restart too.
+        now_full = current.get(_QUEUE_FULL4_KEY)
+        was_full = prev.get(_QUEUE_FULL4_KEY)
+        if (now_full is None) != (was_full is None):
+            reset = True
+        elif not reset and now_full is not None and was_full is not None:
+            evicted = now_full - was_full
+            if evicted < 0:
+                reset = True
+            else:
+                delta["queue_evicted"] = evicted
+                # Kea counts an evicted packet as a receive drop too. The two
+                # are bumped one after the other, so a snapshot can fall
+                # between them: never below zero.
+                delta["receive_drop"] = max(0, delta["receive_drop"] - evicted)
         if reset:
             log.info("metrics_counter_reset")
             return None
@@ -305,13 +345,18 @@ class MetricsPoller:
         while not self._stop.is_set():
             self._shipper.last_send_outcome = None
             aged = 0.0
+            # #6297 — with Kea's own count there are no arrivals to read and
+            # nothing to wait for.
+            derive = not self._kea_counts_evictions
             # #2889 — arrivals are read on both sides of Kea's snapshot, so
             # the estimator can bracket the remainder at the instant Kea took
             # it. A single read on one side turns read-ordering skew into
             # spurious "evictions" on any server with steady traffic.
-            before = self._arrivals.sample()
+            before = self._arrivals.sample() if derive else None
             pending = self._arrivals_pending
-            self._arrivals_pending = None if pending is None or before is None else pending + before
+            self._arrivals_pending = (
+                None if pending is None or before is None else pending + before
+            )
             # ... and the first read is AGED before Kea is asked: long enough
             # that anything in a queue below its depth has been taken by the
             # worker. Otherwise a packet still waiting at two consecutive
@@ -324,6 +369,7 @@ class MetricsPoller:
             current = self._poll_kea()
             if current is not None:
                 delta = self._compute_delta(current)
+                self._kea_counts_evictions = _QUEUE_FULL4_KEY in current
                 # Sampled unconditionally so its baseline advances in step
                 # with the Kea one: a bucket that is dropped (agent start,
                 # Kea restart) drops BOTH deltas, and the pair that is
@@ -332,16 +378,26 @@ class MetricsPoller:
                 # into a bucket whose Kea counters exclude them, and the
                 # first comparison anyone makes is drops against DISCOVERs.
                 socket_drop = self._socket.sample()
-                # #2889 — the second arrivals read, after Kea's snapshot and
-                # the socket drops. What arrived between the two reads
-                # belongs to the next interval.
-                during = self._arrivals.sample()
-                queue_evicted = self._evictions.update(
-                    self._arrivals_pending,
-                    self._socket.last_v4 if socket_drop is not None else None,
-                    self._received_delta(current, delta is not None),
-                    during,
-                )
+                received = self._received_delta(current, delta is not None)
+                if self._kea_counts_evictions:
+                    # Close the counting socket, and drop the baseline in case
+                    # a later Kea has to be derived for again.
+                    self._arrivals.close()
+                    self._evictions.update(None, None, None, None)
+                    queue_evicted = (
+                        None if delta is None else delta.pop("queue_evicted", None)
+                    )
+                else:
+                    # #2889 — the second arrivals read, after Kea's snapshot
+                    # and the socket drops. What arrived between the two reads
+                    # belongs to the next interval.
+                    during = self._arrivals.sample() if derive else None
+                    queue_evicted = self._evictions.update(
+                        self._arrivals_pending,
+                        self._socket.last_v4 if socket_drop is not None else None,
+                        received,
+                        during,
+                    )
                 self._arrivals_pending = 0
                 if delta is not None:
                     # Bucket timestamp is "now, rounded to the poll

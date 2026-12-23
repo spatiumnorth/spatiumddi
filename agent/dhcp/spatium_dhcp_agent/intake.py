@@ -1,5 +1,11 @@
 """DHCPv4 arrivals at Kea's intake, and the requests its queue evicted (#2889).
 
+**For a Kea without ``pkt4-queue-full`` only** (3.0.x). Kea 3.2.1 counts its
+own evictions in that statistic, and the metrics poller reads it instead of
+anything here (#6297); it counts an evicted packet in ``pkt4-received`` and
+``pkt4-receive-drop`` as well, so the subtraction below would come to 0 on
+it. What follows describes the Kea that has no statistic.
+
 kea-dhcp4 3.0 with multi-threading reads packets off its socket into a
 bounded queue (``packet-queue-size``, 1,024 as rendered) and a worker takes
 them from there. When a burst outruns the worker the queue fills, and Kea

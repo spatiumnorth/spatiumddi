@@ -171,7 +171,8 @@ not the operator's:
   MAC, an HA standby declining an out-of-scope query) and is not a fault
   signal. A burst deeper than Kea's 1,024-packet queue loses requests one
   stage later, after Kea has read them; that is the `queue_evicted` metric
-  (#2889), which the same alert also fires on. See
+  (#2889, read from Kea's `pkt4-queue-full` since #6297), which the same
+  alert also fires on. See
   [`DHCP.md` §4c](../features/DHCP.md).
 
 Beyond that: **500k records in one group** is not a supported single-node

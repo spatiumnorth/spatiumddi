@@ -1073,22 +1073,29 @@ and `d` the cumulative drops, so `r` close to `rb` during a burst is a buffer
 about to overflow.
 
 `queue_evicted` (#2889) is loss as well: DHCPv4 requests Kea read and then
-evicted from its full multi-threading packet queue during a burst. Kea keeps
-no statistic for it, so the agent derives it from DHCPv4 arrivals at Kea's
-intake (counted by a BPF-filtered `AF_PACKET` socket of its own), less the
-DHCPv4 share of `socket_drop`, less `pkt4-received`. The alert and the
-dashboard add it to `socket_drop`. See
+evicted from its full multi-threading packet queue during a burst. Where Kea
+publishes `pkt4-queue-full` (3.2.1, which the images ship) the agent reports
+that, and takes it out of `receive_drop`, where Kea counts it too (#6297). A
+Kea without the statistic (3.0.x) keeps no count, so the agent derives one from
+DHCPv4 arrivals at Kea's intake (counted by a BPF-filtered `AF_PACKET` socket
+of its own), less the DHCPv4 share of `socket_drop`, less `pkt4-received`. The
+alert and the dashboard add it to `socket_drop`. Buckets stored by an agent
+older than #6297 on Kea 3.2.1 keep the evictions in `receive_drop`, with
+`queue_evicted` 0. DHCPv6 evictions (`pkt6-queue-full`) are not reported:
+kea-dhcp6's statistics are not polled. See
 [`DHCP.md` §4c](features/DHCP.md#counting-what-the-queue-evicts-2889).
 
 `receive_drop` is Kea's own `pkt4/6-receive-drop` — packets it read and then
-discarded — and is **context, not a fault**: it counts deliberate drops too.
+discarded — less any queue eviction, and is **context, not a fault**: it counts
+deliberate drops too.
 Verified against kea-dhcp4 3.0.3, a client matching a `DROP` client-class
 increments it once per packet, and a `DROP` class is exactly what the shipped
 DHCP MAC blocklist renders. See [`DHCP.md` §4c](features/DHCP.md).
 
 **All three are nullable, and NULL means UNMEASURED.** `queue_evicted` is
-also NULL when the agent cannot open a raw socket, on a DHCPv6-only server,
-and for the bucket in which its counting socket reopened. (The minute in
+also NULL on a DHCPv6-only server and, where it is derived, when the agent
+cannot open a raw socket and for the bucket in which its counting socket
+reopened. (The minute in
 which the agent starts or Kea restarts has no bucket at all, for any counter.) An agent older than #980,
 or one whose runtime cannot read `/proc/net/udp` (or, in raw mode, Kea's
 AF_PACKET sockets), reports no `socket_drop`.

@@ -1293,10 +1293,11 @@ _TEE_TIMES_V6: dict[str, Any] = {
 # #1283 — Kea's multi-threading packet queue, between the thread that reads
 # the sockets and the worker pool. Left unset it holds 64 packets, and when a
 # burst outruns the workers Kea evicts the OLDEST queued packet to make room
-# for the newest. Nothing counts that: ``pkt4-received`` is incremented by the
-# worker that processes a packet, so an evicted packet reaches no statistic,
-# and the only trace is a debug-level log line. The server reports answering
-# everything it received while clients wait out a retransmit (4 s) each.
+# for the newest. On Kea 3.0.x nothing counts that: ``pkt4-received`` is
+# incremented by the worker that processes a packet, so an evicted packet
+# reaches no statistic, and the only trace is a debug-level log line. The
+# server reports answering everything it received while clients wait out a
+# retransmit (4 s) each. Kea 3.2.1 counts it as ``pkt4-queue-full`` (#6297).
 #
 # The size bounds how long a request can sit in the queue: size divided by the
 # rate the pool serves at. It must hold an arrival burst, and a full queue must

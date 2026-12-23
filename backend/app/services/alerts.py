@@ -580,9 +580,9 @@ RULE_TYPE_DNS_RATE_LIMIT_DROPPING = "dns_rate_limit_dropping"
 # #2889 — it also fires on ``queue_evicted``: DHCPv4 requests Kea read and
 # then evicted from its full multi-threading packet queue during a burst.
 # That is the same failure one stage later (a worker that cannot keep up
-# instead of a receive thread), it is never deliberate either, and no other
-# counter records it — ``socket_drop`` is before Kea reads, and
-# ``receive_drop`` is counted by the worker, after the queue.
+# instead of a receive thread), and it is never deliberate either. Kea 3.2.1
+# counts it in ``pkt4-receive-drop`` too, which the agent takes out of
+# ``receive_drop`` before shipping (#6297), so it is counted once.
 RULE_TYPE_DHCP_PACKETS_DROPPED = "dhcp_packets_dropped"
 
 # Issue #4737 — one client MAC sending DHCPDISCOVERs at a rate no real client
@@ -2458,10 +2458,11 @@ async def _matching_dhcp_packets_dropped_subjects(
     Kea's receive buffer was full, so Kea never read them, and requests Kea
     read and then evicted from its full packet queue before its worker got
     to them. Both are loss nobody asked for, which is why a floor of one
-    packet is reasonable. ``queue_evicted`` is derived by the agent from
-    three counters (see ``spatium_dhcp_agent.intake``), reporting only an
-    eviction a second sample has confirmed, so a backlog merely in flight
-    at one read does not fire it.
+    packet is reasonable. ``queue_evicted`` is Kea's ``pkt4-queue-full``
+    where it has one. On a Kea without it, the agent derives it from three
+    counters (see ``spatium_dhcp_agent.intake``), reporting only an eviction
+    a second sample has confirmed, so a backlog merely in flight at one read
+    does not fire it.
 
     **``receive_drop`` is deliberately not part of the test**, though the
     message reports it when present. Kea's ``pkt4-receive-drop`` counts
@@ -2563,9 +2564,8 @@ async def _matching_dhcp_packets_dropped_subjects(
                 f"DHCP server {name} lost {sock + evicted} packet(s) in the last "
                 f"{win_min} min: {'; '.join(parts)}. Usually means the node is short "
                 f"of CPU for the load's bursts. It answered {disc} DISCOVER(s) over "
-                "the same window, so every server-side counter reads healthy — the "
-                "loss is upstream of them and costs each affected client a full "
-                "retransmit round."
+                "the same window, so the server looks healthy by its other checks, "
+                "while each affected client pays a full retransmit round."
             )
         if recv:
             # Reported, never alerted on: this number legitimately includes
@@ -7669,12 +7669,12 @@ async def seed_dhcp_packets_dropped_alert_rule() -> None:
     non-zero ``socket_drop`` is not an inference from a threshold, it is the
     kernel saying it threw a packet away.
 
-    #2889 added ``queue_evicted``, which IS an inference: arrivals less
-    the two counters that account for them. It joins the test anyway because
-    it is the same loss one stage later and nothing else reports it, and the
-    agent reports only an eviction a second sample has confirmed, so a backlog
-    in flight at one read does not reach this rule. Its residual false
-    positives are documented in ``docs/features/DHCP.md``.
+    #2889 added ``queue_evicted``, the same loss one stage later. Kea 3.2.1
+    counts it itself (#6297). On a Kea that does not, it IS an inference:
+    arrivals less the two counters that account for them, reported only once
+    a second sample has confirmed it, so a backlog in flight at one read does
+    not reach this rule. Its residual false positives are documented in
+    ``docs/features/DHCP.md``.
 
     "Cannot false-fire" is only true because the evaluator never reads
     ``receive_drop``. Counting ``receive_drop`` as well would make a
