@@ -55,6 +55,7 @@ class Node:
         self.started: list[str] = []
         self.calls: list[tuple[str, ...]] = []
         self.path_state = "active"
+        self.queued: set[str] = set()
 
     def local(self, path: str) -> Path:
         return self.root / "fs" / path.lstrip("/")
@@ -79,7 +80,9 @@ class Node:
             when = datetime.fromtimestamp(self.started_at[unit], UTC)
             stamp = when.strftime("%a %Y-%m-%d %H:%M:%S.%f UTC")
         return (
-            f"ActiveState={self.state.get(unit, 'inactive')}\n" f"InactiveExitTimestamp={stamp}\n"
+            f"ActiveState={self.state.get(unit, 'inactive')}\n"
+            f"InactiveExitTimestamp={stamp}\n"
+            f"Job={'1234' if unit in self.queued else ''}\n"
         )
 
     def tick(self) -> list[str]:
@@ -141,6 +144,16 @@ def test_a_runner_at_work_is_not_started_again(node: Node, state: str) -> None:
     node.write(JOIN, age=600)
     node.state[JOIN_UNIT] = state
     assert node.tick() == []
+
+
+def test_a_runner_waiting_to_start_is_not_started_again(node: Node) -> None:
+    """The k3s token publisher waits on k3s.service: the watch did its job."""
+    node.boot()
+    node.write(JOIN, age=600)
+    node.queued.add(JOIN_UNIT)
+    assert node.tick() == []
+    node.queued.clear()
+    assert node.tick() == [JOIN_UNIT]
 
 
 def test_a_trigger_its_runner_already_saw_is_not_run_again(node: Node) -> None:

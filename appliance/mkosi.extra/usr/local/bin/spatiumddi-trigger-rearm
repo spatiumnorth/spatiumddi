@@ -14,7 +14,7 @@ and whose path unit is active, starts the runner when all of these hold:
 
 * the file is at least ``GRACE_S`` old (the watch starts a runner within
   milliseconds);
-* the runner is not running;
+* the runner is not running or waiting to;
 * the runner has not been started since the file was written. One that ran and
   left its trigger, was stopped by a cancel, or failed, is not run again;
 * the file was not left by an earlier boot (#3283). ``--boot`` records those
@@ -121,7 +121,9 @@ def record_boot_leftovers() -> None:
 
 
 def runner(service: str) -> tuple[str, float | None]:
-    """``(ActiveState, when the runner was last started)``."""
+    """``(ActiveState, when the runner was last started)``; "queued" for a
+    runner whose start is waiting, e.g. on the ``After=`` of a unit that is
+    still starting."""
     out = systemctl(
         "show",
         service,
@@ -130,6 +132,8 @@ def runner(service: str) -> tuple[str, float | None]:
         "ActiveState",
         "-p",
         "InactiveExitTimestamp",
+        "-p",
+        "Job",
     )
     values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     stamp = values.get("InactiveExitTimestamp", "")
@@ -141,7 +145,8 @@ def runner(service: str) -> tuple[str, float | None]:
             .replace(tzinfo=UTC)
             .timestamp()
         )
-    return values.get("ActiveState", ""), started
+    state = "queued" if values.get("Job") else values.get("ActiveState", "")
+    return state, started
 
 
 def active(unit: str) -> bool:
