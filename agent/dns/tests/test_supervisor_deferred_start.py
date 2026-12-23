@@ -113,6 +113,8 @@ def test_bind9_spawn_arms_the_liveness_check(tmp_path: Path, monkeypatch) -> Non
     conf.write_text("options {};\n")
     monkeypatch.setattr(bind9, "find_running_daemon", lambda comm: None)
     monkeypatch.setattr(bind9, "wait_for_daemon", lambda comm, pid, timeout_s=5.0: True)
+    # The argv depends on the runner's own CPU quota (#5975); pin "no quota".
+    monkeypatch.setattr(bind9, "_cgroup_cpu_quota", lambda: None)
     spy = _LogSpy()
     monkeypatch.setattr(bind9, "log", spy)
     spawned: list[list[str]] = []

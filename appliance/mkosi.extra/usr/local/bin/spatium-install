@@ -6538,6 +6538,14 @@ EOF
                 echo "# script assembles these arrays before / is mounted."
                 echo "HOMEHOST <ignore>"
                 echo "DEVICE partitions"
+                # #6049 — ``mdadm --monitor`` exits 1 ("not monitoring")
+                # without a MAILADDR or PROGRAM, and this file is read by
+                # it twice over: mdmonitor.service starts before etc.mount,
+                # where root_B's clone holds this file, and the daily
+                # mdmonitor-oneshot reads it through the overlay on both
+                # slots. No mail leaves the appliance (it has no sendmail);
+                # the monitor writes each event to the journal anyway.
+                echo "MAILADDR root"
                 mdadm --detail --scan 2>/dev/null
             } > "$MOUNT/etc/mdadm/mdadm.conf"
             log "mdadm.conf written:"

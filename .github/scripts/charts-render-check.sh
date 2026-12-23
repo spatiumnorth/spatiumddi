@@ -1766,6 +1766,37 @@ render appliance-bind9-override "$APPLIANCE" \
     --set dnsBind9.resources.limits.memory=6Gi
 bind9_mem "$OUT/appliance-bind9-override.yaml" 6Gi 1024Mi || failures=$((failures + 1))
 
+# #5968 — a probe value of 0 is rendered as 0, not replaced by the chart's
+# default (``| default`` treats 0 as unset), so the delay can be turned off.
+# Not through render(): a period of 0 is no budget to the startup-probe check.
+echo "── DNS probe values of 0 are kept (appliance, #5968)"
+probe_zero_args=(--set dnsBind9.enabled=true)
+for probe in startupProbe readinessProbe; do
+    for field in initialDelaySeconds periodSeconds failureThreshold timeoutSeconds; do
+        probe_zero_args+=(--set "dns.$probe.$field=0")
+    done
+done
+helm template appliance-probe-zero "$APPLIANCE" --kube-version "$K8S_VERSION" \
+    "${probe_zero_args[@]}" > "$OUT/appliance-probe-zero.yaml" || failures=$((failures + 1))
+python3 - "$OUT/appliance-probe-zero.yaml" <<'PYEOF' || failures=$((failures + 1))
+import sys, yaml
+fields = ("initialDelaySeconds", "periodSeconds", "failureThreshold", "timeoutSeconds")
+seen = 0
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d and d.get("kind") == "DaemonSet":
+        for c in d["spec"]["template"]["spec"]["containers"]:
+            if c["name"] != "dns-bind9":
+                continue
+            for probe in ("startupProbe", "readinessProbe"):
+                got = {f: c[probe].get(f) for f in fields}
+                if got != dict.fromkeys(fields, 0):
+                    sys.exit(f"   FAIL: dns-bind9 {probe} set to 0 rendered as {got}")
+            seen += 1
+if not seen:
+    sys.exit("   FAIL: no dns-bind9 container rendered")
+print("   ok: startup and readiness probe values of 0 rendered as 0")
+PYEOF
+
 # #992 — the two release shapes this chart is ACTUALLY installed as, on every
 # appliance. Rendering the chart once (as everything above does) can never see
 # the bug that shipped in #988: a cluster-scoped object rendered by both
