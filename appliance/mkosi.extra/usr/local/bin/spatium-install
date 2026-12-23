@@ -7080,7 +7080,9 @@ PY
     # "no media" and falls through to the disk. Errors are
     # ignored: ejecting a USB stick from inside the running guest
     # can't actually disconnect it electrically; the message below
-    # tells the operator to pull it manually.
+    # tells the operator to pull it manually. The running medium's tray
+    # can stay locked here; live-tools ejects it again as the machine
+    # goes down, without a prompt (/etc/live/tools.conf).
     for dev in /dev/sr0 /dev/sr1 /dev/cdrom; do
         [ -b "$dev" ] || continue
         eject "$dev" >> "$INSTALL_LOG" 2>&1 || true
@@ -7116,8 +7118,8 @@ PY
     # `eject /dev/sr0` above fails and a "tray-open" completion signal can
     # never fire; and whiptail on tty1 ignores an injected Enter/ACPI on a
     # headless guest.) The msgbox's "remove the install media" advice is
-    # moot when unattended (the eject already fired; hypervisors honor the
-    # ATA EJECT) and there is no human to read it. Interactive + partial-
+    # moot when unattended (the eject is sent here and again as the machine
+    # goes down) and there is no human to read it. Interactive + partial-
     # preseed installs still show it (an operator was prompted for
     # something, so give them the review + media reminder).
     # #995 item 5 — the Done screen was wrong three ways, and each one
@@ -7187,10 +7189,10 @@ PY
     local done_body
     done_body="SpatiumDDI is installed on $TARGET_DISK.
 
-  *** REMOVE THE INSTALL MEDIA before the reboot ***
-  An ATA EJECT already fired, but detach the ISO in the VM config
-  (Proxmox: Hardware -> CD/DVD -> Do not use) or unplug the USB
-  stick, or the firmware boots straight back into this installer.
+  *** REMOVE THE INSTALL MEDIA - OK restarts the machine at once ***
+  Unplug a USB stick as the screen goes blank. A DVD drive is told to
+  eject; in a VM also detach the ISO (Proxmox: Hardware -> CD/DVD ->
+  Do not use), or the firmware boots straight back into this installer.
 
 First boot takes 2-5 min while k3s starts and imports the container
 images baked into this build. Nothing is downloaded.

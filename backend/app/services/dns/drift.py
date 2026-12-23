@@ -41,15 +41,24 @@ from app.services.dns.pull_from_server import (
 )
 from app.services.dns.tsig import (
     is_view_transfer_key,
-    pull_zone_records_signed,
     resolve_group_transfer_key,
     resolve_transfer_vip,
     resolve_view_transfer_key,
     transfer_fallback_kwargs,
     transfer_needs_tsig,
 )
+from app.services.dns.view_expectation import (
+    read_first_view,
+    read_other_views,
+    view_expectation,
+)
 
 logger = structlog.get_logger(__name__)
+
+_FIRST_VIEW_UNREAD = (
+    "the server does not know this view's transfer key, though it knows another "
+    "view's (check that its agent has applied its current configuration)"
+)
 
 # #3198 — how long after a change to the zone a server may sit below its
 # serial, or lack a record that change saved, before the report calls it
@@ -156,9 +165,10 @@ class ServerDrift:
     in_sync: int = 0
     extra_on_server: list[DriftRecord] = field(default_factory=list)
     missing_on_server: list[DriftRecord] = field(default_factory=list)
-    # How many of ``missing_on_server`` are view-scoped records of an
-    # unviewed zone, which a transfer may legitimately not return. Internal:
-    # read by the classifier, not part of the API.
+    # How many of ``missing_on_server`` are view-specific records (view-scoped,
+    # or a pool member limited to client networks) that a transfer not
+    # addressed to a view may legitimately not return. Internal: read by the
+    # classifier, not part of the API.
     missing_view_scoped: int = 0
 
     @property
@@ -409,6 +419,12 @@ async def compute_zone_drift(
     view_addressed: dict[str, bool] = {}
 
     is_secondary = (zone.zone_type or "primary") == "secondary"
+    # #6024 — one view's copy does not hold every saved record.
+    expect = await view_expectation(db, zone, db_rows, view_name)
+    # server_id -> {view name: why it could not be read}.
+    unread_views: dict[str, dict[str, str]] = {}
+    # server_id -> the views whose copy alone holds some of its extra records.
+    extra_views: dict[str, set[str]] = {}
 
     async def _drift_for_server(srv: DNSServer) -> ServerDrift:
         entry = ServerDrift(
@@ -462,8 +478,8 @@ async def compute_zone_drift(
         )
         pull_kwargs.update(transfer_fallback_kwargs(srv, transfer_vip))
         try:
-            on_wire, used = await pull_zone_records_signed(
-                driver, srv, zone.name, keys, view_name=view_name, **pull_kwargs
+            wire, used = await read_first_view(
+                expect, driver, srv, zone.name, keys, view_name, **pull_kwargs
             )
         except Exception as exc:  # noqa: BLE001 — per-server, never fail the whole report
             entry.status = "error"
@@ -477,7 +493,13 @@ async def compute_zone_drift(
             )
             return entry
 
-        view_addressed[entry.server_id] = is_view_transfer_key(used)
+        # #6024 — no copy at all when the zone's own view cannot be read; the
+        # other views are then all that is compared.
+        first_unread = wire is None
+        on_wire = wire or []
+        if first_unread and view_name is not None:
+            unread_views[entry.server_id] = {view_name: _FIRST_VIEW_UNREAD}
+        view_addressed[entry.server_id] = first_unread or is_view_transfer_key(used)
         # #4057 — a secondary's records come from its primary by transfer;
         # SpatiumDDI holds none of them, so a diff against the zone's own rows
         # would list every transferred record as "extra on the server". The
@@ -492,21 +514,50 @@ async def compute_zone_drift(
         # #1857 — a stored apex NS row (an importer's copy of the source's, or
         # one an operator wrote) read "missing on server" forever, because the
         # transfer dropped the apex NS. See ``_compare_apex_ns``.
-        db_rows_cmp, on_wire = _compare_apex_ns(db_rows, on_wire, zone.name)
-        db_by_key = {_key(r, zone.name, relative_targets=rel): r for r in db_rows_cmp}
-        on_wire = without_agent_ns_glue(on_wire, srv, zone.name, set(db_by_key))
-        on_wire = without_server_apex_ns(on_wire, srv, zone.name, set(db_by_key))
+        db_rows_cmp = db_rows
+        if not first_unread:
+            db_rows_cmp, on_wire = _compare_apex_ns(db_rows, on_wire, zone.name)
+        db_keys = {_key(r, zone.name, relative_targets=rel) for r in db_rows_cmp}
+        on_wire = without_agent_ns_glue(on_wire, srv, zone.name, db_keys)
+        on_wire = without_server_apex_ns(on_wire, srv, zone.name, db_keys)
         wire_by_key = {_key(r, zone.name, relative_targets=rel): r for r in on_wire}
-        entry.extra_on_server = [
-            _to_drift_record(r) for k, r in wire_by_key.items() if k not in db_by_key
-        ]
-        entry.missing_on_server = [
-            _to_drift_record(r) for k, r in db_by_key.items() if k not in wire_by_key
-        ]
-        entry.missing_view_scoped = sum(
-            1 for k, r in db_by_key.items() if k not in wire_by_key and r.view_id is not None
-        )
-        entry.in_sync = len(set(db_by_key) & set(wire_by_key))
+        extra = {k: r for k, r in wire_by_key.items() if k not in db_keys}
+        # What this copy is meant to hold (#6024): the answering view's records
+        # when that view is known, else every record the server serves at all.
+        live = expect.served_somewhere(db_rows_cmp)
+        read_view = expect.addressed_view(srv, view_name) if is_view_transfer_key(used) else None
+        expected = live if read_view is None else expect.held_by(live, read_view)
+        others = expect.other_views
+        if first_unread:
+            expected, others = [], expect.views_without_first
+        expected_by_key = {_key(r, zone.name, relative_targets=rel): r for r in expected}
+        missing = {k: r for k, r in expected_by_key.items() if k not in wire_by_key}
+        if read_view is None:
+            entry.missing_view_scoped = sum(1 for r in missing.values() if expect.view_specific(r))
+        checked = set(expected_by_key)
+        if (read_view is not None or first_unread) and others:
+            wires, errors = await read_other_views(
+                expect, driver, srv, zone.name, views=others, **pull_kwargs
+            )
+            unread_views.setdefault(entry.server_id, {}).update(errors)
+            for name, records in wires.items():
+                rows_cmp, records = _compare_apex_ns(db_rows, records, zone.name)
+                records = without_agent_ns_glue(records, srv, zone.name, db_keys)
+                records = without_server_apex_ns(records, srv, zone.name, db_keys)
+                have = {_key(r, zone.name, relative_targets=rel): r for r in records}
+                # This copy is in hand, so a record only it serves shows too.
+                for k, wired in have.items():
+                    if k not in db_keys and k not in extra:
+                        extra[k] = wired
+                        extra_views.setdefault(entry.server_id, set()).add(name)
+                for r in expect.held_by(expect.served_somewhere(rows_cmp), name):
+                    k = _key(r, zone.name, relative_targets=rel)
+                    checked.add(k)
+                    if k not in have:
+                        missing[k] = r
+        entry.extra_on_server = [_to_drift_record(r) for r in extra.values()]
+        entry.missing_on_server = [_to_drift_record(r) for r in missing.values()]
+        entry.in_sync = len(checked - set(missing))
         return entry
 
     # Pull every server concurrently — a slow/unreachable host shouldn't add
@@ -546,11 +597,36 @@ async def compute_zone_drift(
                 f"{'that server' if len(unaddressed) == 1 else 'those servers'} may "
                 "reflect a different view rather than real drift."
             )
-    elif any(r.view_id is not None for r in db_rows):
+    elif any(
+        expect.view_specific(r) and s.status in TRANSFERRED
+        for r in db_rows
+        for s in report.servers
+        if not view_addressed.get(s.server_id, False)
+    ):
         report.warnings.append(
-            "Some records in this zone are scoped to a specific DNS view and are "
-            "only served to clients matching it. They may appear as missing here "
-            "even when the server is correct."
+            "Some records in this zone are scoped to a specific DNS view, or are pool "
+            "members limited to client networks, and are only served to some clients. "
+            "A transfer that could not be addressed to a view may not return them, so "
+            "they may appear as missing here even when the server is correct."
         )
+    for s in report.servers:
+        if names := extra_views.get(s.server_id):
+            report.warnings.append(
+                f"{s.server_name}: some of the records listed as extra were read from the "
+                f"copy in {', '.join(sorted(names))}."
+            )
+        if unread := unread_views.get(s.server_id):
+            message = (
+                f"the copy of this zone in {', '.join(sorted(unread))} could not be read, "
+                "so the records served only there were not checked."
+            )
+            report.warnings.append(f"{s.server_name}: {message}")
+            # "ok" reads as "every saved record is being served", which was
+            # not established.
+            if s.status == "ok":
+                s.status = "error"
+                s.error = f"Nothing differs in what was read, but {message} " + "; ".join(
+                    f"{name}: {why}" for name, why in sorted(unread.items())
+                )
 
     return report

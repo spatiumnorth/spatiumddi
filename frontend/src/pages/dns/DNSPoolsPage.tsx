@@ -30,6 +30,7 @@ import {
 } from "@/hooks/usePermissions";
 import { useStickyLocation } from "@/lib/stickyLocation";
 import { PoolModal } from "./PoolsView";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 /**
  * Top-level DNS Pools admin page (sidebar entry under DNS).
@@ -71,7 +72,7 @@ export function DNSPoolsPage() {
   } = useQuery({
     queryKey: ["dns-pools-all"],
     queryFn: () => dnsApi.listAllPools(),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
   const pools = poolsData ?? [];
 

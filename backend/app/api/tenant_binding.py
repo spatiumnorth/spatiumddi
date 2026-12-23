@@ -31,6 +31,9 @@ from starlette.requests import Request
 
 _MARK = "_spatium_tenant_aware"
 
+#: The detail of the 403 a tenant user gets for what their tenancy refuses.
+TENANT_REFUSED_DETAIL = "This endpoint is not available to tenant users"
+
 
 def tenant_aware[F: Callable[..., Any]](endpoint: F) -> F:
     """Declare that ``endpoint`` may serve a tenant user: every row it reads or

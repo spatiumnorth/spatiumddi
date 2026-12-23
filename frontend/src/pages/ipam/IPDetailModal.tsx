@@ -56,6 +56,7 @@ import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { useTenantRefusal } from "@/hooks/useTenantUser";
+import { TenantRefusedNote } from "@/components/tenant-refused";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { RpkiPill } from "@/components/network/bgp-route-table";
 import { FormError } from "@/components/ui/form-error";
@@ -178,7 +179,9 @@ export function IPDetailModal({
     useModalDialog(onClose);
   const dhcpOn = useModuleOn("core.dhcp");
   // #2100 — the NAT badge goes with the ``ipam.nat`` module.
-  const natOn = useModuleOn("ipam.nat");
+  // The NAT routes refuse every tenant user (#6027).
+  const natTenantRefusal = useTenantRefusal();
+  const natOn = useModuleOn("ipam.nat") && !natTenantRefusal;
   // #2135 — zones, the DNS linkage and the alias count are DNS state: hidden
   // while core.dns is off (the stored values are untouched).
   const dnsOn = useModuleOn("core.dns");
@@ -723,7 +726,7 @@ export function ReputationSection({ address }: { address: string }) {
   const q = useQuery({
     queryKey: ["dnsbl", "by-ip", bareIp],
     queryFn: () => dnsblApi.byIp(bareIp),
-    enabled: dnsblEnabled && isIPv4 && canReadDnsbl,
+    enabled: dnsblEnabled && isIPv4 && canReadDnsbl && !tenantRefusal,
     staleTime: 30_000,
   });
 
@@ -773,7 +776,9 @@ export function ReputationSection({ address }: { address: string }) {
         </p>
       )}
 
-      {q.error || !canReadDnsbl ? (
+      {tenantRefusal ? (
+        <TenantRefusedNote what="Blocklist status is" />
+      ) : q.error || !canReadDnsbl ? (
         <div className="rounded border border-dashed px-2 py-1.5 text-[11px] text-muted-foreground">
           {q.error ? (
             <ListReadError error={q.error} what="this IP's blocklist status" />
@@ -853,7 +858,10 @@ function CertsSection({ addressId }: { addressId: string }) {
   const { enabled } = useFeatureModules();
   // Read on 'tls_cert' (#2704): a user without it is not asked.
   const canRead = usePermissions().can("read", "tls_cert");
-  const certsEnabled = enabled("security.tls_certs") && canRead;
+  // /tls-certs refuses every tenant user: not "no certificates" (#6027).
+  const tenantRefusal = useTenantRefusal();
+  const certsEnabled =
+    enabled("security.tls_certs") && canRead && !tenantRefusal;
 
   const q = useQuery({
     queryKey: ["tls-certs", "by-ip", addressId],
@@ -862,6 +870,8 @@ function CertsSection({ addressId }: { addressId: string }) {
     staleTime: 30_000,
   });
 
+  if (tenantRefusal && enabled("security.tls_certs"))
+    return <TenantRefusedNote what="TLS certificates are" />;
   if (!certsEnabled) return null;
   const targets = q.data?.items ?? [];
   // Most IPs serve no monitored cert — hide the section entirely then.
@@ -1359,7 +1369,7 @@ export function DeviceProfileSection({
   // nothing to read, so neither the query nor the panel is shown.
   const dhcpOn = useModuleOn("core.dhcp");
   const fingerprintQuery = useQuery({
-    enabled: !!addr.mac_address && dhcpOn,
+    enabled: !!addr.mac_address && dhcpOn && !tenantRefusal,
     queryKey: ["dhcp-fingerprint", addr.id],
     queryFn: async () => {
       try {
@@ -1456,6 +1466,10 @@ export function DeviceProfileSection({
         <FormError className="mb-2 rounded-md border border-destructive/40 bg-destructive/5 px-2 py-1 text-[11px] text-destructive">
           {error}
         </FormError>
+      )}
+
+      {tenantRefusal && !!addr.mac_address && dhcpOn && (
+        <TenantRefusedNote what="The DHCP fingerprint is" />
       )}
 
       {/* Passive layer — DHCP fingerprint via fingerbank. */}

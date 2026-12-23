@@ -23,8 +23,10 @@ import {
 import { Check, Pencil, Play, Plus, Send, Trash2, X } from "lucide-react";
 
 import { Modal } from "@/components/ui/modal";
+import { countNoun } from "@/lib/count-noun";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
+import { FAILING_FORWARDS_KEY } from "@/lib/forwarding";
 import { ListReadError } from "@/components/ui/list-read-error";
 import {
   dhcpApi,
@@ -69,6 +71,29 @@ const PROTOCOL_LABELS: Record<AuditForwardProtocol, string> = {
   tcp: "TCP",
   tls: "TLS",
 };
+
+/** Where a target sends, for its row. Never the webhook URL itself (#1502). */
+function destinationOf(t: AuditForwardTarget): string {
+  if (t.kind === "syslog")
+    return `${t.host || "?"}:${t.port} ${t.protocol.toUpperCase()}`;
+  if (t.kind === "smtp") {
+    const [first, ...others] = t.smtp_to_addresses ?? [];
+    const server = `${t.smtp_host || "?"}:${t.smtp_port}`;
+    if (!first) return server;
+    const rest = others.length
+      ? ` and ${countNoun(others.length, "other")}`
+      : "";
+    return `${server} to ${first}${rest}`;
+  }
+  return t.url_display || "—";
+}
+
+/** The Format cell. The stored ``format`` is a syslog setting only. */
+function formatOf(t: AuditForwardTarget): { short: string; full: string } {
+  if (t.kind === "webhook") return { short: "JSON (body)", full: "JSON body" };
+  if (t.kind === "smtp") return { short: "Email", full: "Email message" };
+  return { short: FORMAT_SHORT[t.format], full: FORMAT_LABELS[t.format] };
+}
 
 const SEVERITY_LABELS: Record<AuditForwardSeverity, string> = {
   info: "info (forward everything)",
@@ -155,6 +180,8 @@ export function AuditForwardTargets({
   } = useQuery({
     queryKey: ["audit-forward-targets"],
     queryFn: settingsApi.listAuditTargets,
+    // Each target's delivery result changes without anyone editing it.
+    refetchInterval: 30_000,
   });
 
   const [editing, setEditing] = useState<
@@ -173,6 +200,7 @@ export function AuditForwardTargets({
     onSuccess: () => {
       setDeleteError(null);
       qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+      qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
       setConfirmDelete(null);
     },
     // A refused delete (403 / 404 / 409) says why and re-reads the list, so
@@ -202,6 +230,9 @@ export function AuditForwardTargets({
       const msg = formatApiError(e, "delivery failed");
       setTestState((s) => ({ ...s, [id]: { status: "error", msg } }));
     }
+    // The server stored the result on the target (#6036).
+    qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+    qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
     // A success clears itself; a failure stays until the next Test, so it is
     // still there for a screen-reader user who looks away (#4966).
     window.setTimeout(() => {
@@ -294,10 +325,8 @@ export function AuditForwardTargets({
               </tr>
             ) : (
               targets.map((t) => {
-                const dest =
-                  t.kind === "syslog"
-                    ? `${t.host || "?"}:${t.port} ${t.protocol.toUpperCase()}`
-                    : t.url_display || "—";
+                const dest = destinationOf(t);
+                const format = formatOf(t);
                 const filter =
                   t.min_severity ||
                   (t.resource_types && t.resource_types.length > 0)
@@ -313,8 +342,11 @@ export function AuditForwardTargets({
                 const ts = testState[t.id];
                 return (
                   <tr key={t.id}>
+                    {/* The result sits under the name: the table scrolls
+                        sideways, and the later columns are off screen. */}
                     <td className="whitespace-nowrap px-3 py-2 font-medium">
                       {t.name}
+                      <DeliveryResult target={t} />
                     </td>
                     <td className="whitespace-nowrap px-3 py-2">{t.kind}</td>
                     <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px]">
@@ -322,15 +354,9 @@ export function AuditForwardTargets({
                     </td>
                     <td
                       className="whitespace-nowrap px-3 py-2"
-                      title={
-                        t.kind === "webhook"
-                          ? "JSON body"
-                          : FORMAT_LABELS[t.format]
-                      }
+                      title={format.full}
                     >
-                      {t.kind === "webhook"
-                        ? "JSON (body)"
-                        : FORMAT_SHORT[t.format]}
+                      {format.short}
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">
                       {filter}
@@ -482,6 +508,41 @@ export function AuditForwardTargets({
   );
 }
 
+function when(iso: string): string {
+  return new Date(iso).toLocaleString();
+}
+
+// The stored delivery result (#6036). Disabled targets keep theirs, so the
+// words say "last" rather than claiming anything about now.
+function DeliveryResult({ target: t }: { target: AuditForwardTarget }) {
+  const failing = t.delivery_state === "failing";
+  return (
+    <div
+      className={`mt-1 w-56 whitespace-normal break-words text-[11px] font-normal ${
+        failing ? "text-red-700 dark:text-red-400" : "text-muted-foreground"
+      }`}
+    >
+      {failing && t.failing_since ? (
+        <>
+          <div className="font-medium">
+            Failing since {when(t.failing_since)}
+          </div>
+          {t.last_error && <div>{t.last_error}</div>}
+          {t.last_success_at && (
+            <div>Last delivered {when(t.last_success_at)}</div>
+          )}
+        </>
+      ) : t.delivery_state === "ok" && t.last_success_at ? (
+        `Last delivered ${when(t.last_success_at)}`
+      ) : t.delivery_state === "unconfirmed" ? (
+        "Cannot tell: UDP does not confirm delivery"
+      ) : (
+        "Nothing sent since it was added or changed"
+      )}
+    </div>
+  );
+}
+
 // Edit reads the target when it opens (#3926) and the Save sends only what
 // the operator changed against what was read.
 function EditAuditTarget({
@@ -624,6 +685,8 @@ function TargetModal({
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["audit-forward-targets"] });
+      // Disabling or re-pointing a failing target takes it off the notice.
+      qc.invalidateQueries({ queryKey: FAILING_FORWARDS_KEY });
       onClose();
     },
     onError: (e: unknown) => {

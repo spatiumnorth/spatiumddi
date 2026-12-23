@@ -1,0 +1,18 @@
+[Unit]
+Description=Follow cluster membership for spatium-cluster-scope
+Documentation=https://github.com/spatiumnorth/spatiumddi/blob/main/docs/deployment/APPLIANCE.md
+# Flannel's routes name the other nodes; this re-applies on every change.
+After=spatium-cluster-scope.service
+Wants=spatium-cluster-scope.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# k3s kubectl keeps its discovery cache under HOME.
+Environment=HOME=/root
+ExecStart=/usr/local/bin/spatium-cluster-scope watch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

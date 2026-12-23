@@ -149,7 +149,8 @@ class ScopeConflict:
     soft_deleted: bool = False
     action: ConflictAction = "skip"
     # What ``overwrite`` would do to the addresses of the existing scope's
-    # reservations (#6000): delete them, keep them (something hangs off them),
+    # reservations (#6000): delete them, keep them (something hangs off them,
+    # or the file reserves the address again for the same MAC, #6078),
     # or free them and deactivate their E911 binding (#3964).
     overwrite_removes: list[str] = field(default_factory=list)
     overwrite_keeps: list[str] = field(default_factory=list)
