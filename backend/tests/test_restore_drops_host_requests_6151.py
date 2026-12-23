@@ -214,6 +214,7 @@ async def test_an_archive_without_the_newer_columns_still_restores(
     said = await restore._run_pg_restore(dump, _url_for(scratch))
 
     assert [w for w in said if "OS upgrade on node1; reboot on node1" in w]
+    assert [w for w in said if "check the next boot slot before you reboot" in w]
     conn = await asyncpg.connect(_dsn(_url_for(scratch)))
     try:
         row = dict(await conn.fetchrow("SELECT * FROM appliance"))
@@ -312,3 +313,12 @@ def test_every_listed_column_is_on_the_model() -> None:
     listed ahead of the model so that either merge order drops it."""
     assert set(host_intents.APPLIANCE_REQUEST_COLUMNS) - _MODEL_COLUMNS <= {"trial_approval"}
     assert set(host_intents._REQUEST_LABELS) <= set(host_intents.APPLIANCE_REQUEST_COLUMNS)
+
+
+def test_the_armed_slot_is_only_named_for_an_upgrade() -> None:
+    marker = host_intents._MARKER
+    upgrade = host_intents.restore_warnings(f"NOTICE:  {marker}-dropped: OS upgrade on node1\n")
+    reboot = host_intents.restore_warnings(f"NOTICE:  {marker}-dropped: reboot on node1\n")
+    assert len(upgrade) == len(reboot) == 1
+    assert "next boot slot" in upgrade[0]
+    assert "next boot slot" not in reboot[0]

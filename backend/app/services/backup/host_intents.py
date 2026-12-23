@@ -365,6 +365,12 @@ def restore_warnings(replay_stderr: str) -> list[str]:
             f"{'; '.join(found['dropped'])}. Schedule them again from Fleet if you still "
             "want them."
         )
+        if any("OS upgrade on" in item for item in found["dropped"]):
+            # The slot is armed on the node's own disk, which a restore cannot reach.
+            warnings[-1] += (
+                " A node that had already written the new slot still boots it at its next "
+                "reboot: check the next boot slot before you reboot."
+            )
     if found.get("run"):
         warnings.append(
             f"The rolling upgrade to {', '.join(found['run'])} that the archive held as "
