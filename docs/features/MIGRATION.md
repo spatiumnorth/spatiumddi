@@ -6,8 +6,8 @@
 > reservation, prefix, and address. Once imported, **SpatiumDDI is the
 > source of truth** for the imported objects. There is no
 > conflict-resolution loop and no scheduled re-pull. Operators who want
-> a running read-only mirror are served by the Windows DNS / Windows
-> DHCP Path A drivers and the integration shelf instead.
+> to keep the existing servers running are served by the Windows DNS /
+> Windows DHCP drivers and the integration shelf instead.
 
 Three sibling importers (plus the phpIPAM sibling of the NetBox one, below) share one design — a per-source parser feeding
 a shared canonical intermediate representation (IR), then a

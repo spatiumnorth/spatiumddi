@@ -43,8 +43,8 @@ Side-effects committed atomically with the CIDR change:
   coverage is backfilled — this is idempotent if the zone already exists.
 * Wake every agent-based DHCP server that serves a scope on this subnet so
   its long-poll picks up the shifted bundle ETag (no ``apply_config`` op:
-  #5627). Agentless (Windows DHCP read-only) drivers are skipped — they have
-  no write path.
+  #5627). Agentless (Windows DHCP) drivers are skipped — they poll for no
+  bundle.
 * Update block utilization rollups.
 
 Concurrency:
@@ -1155,7 +1155,7 @@ async def commit_subnet_resize(
     5. Re-create default-named placeholder rows at the new boundaries.
     6. ``ensure_reverse_zones_for_subnet`` — idempotent backfill.
     7. Bump DHCP config bundles on any agent-based server serving a scope
-       on this subnet. Skip agentless (Windows DHCP read-only) drivers.
+       on this subnet. Skip agentless (Windows DHCP) drivers.
     8. Update block utilization rollup.
     """
     # Lazy import to avoid the router → service → router cycle.
