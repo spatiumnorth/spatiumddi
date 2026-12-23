@@ -400,8 +400,9 @@ def restore_warnings(replay_stderr: str) -> list[str]:
         warnings.append(
             f"The archive lists {', '.join(found['unproven'])} as control-plane members, and "
             "this install had no cluster to check that against. They count towards the "
-            "control-plane size and quorum. If one no longer exists, use Replace on its row "
-            "in Fleet."
+            "control-plane size and quorum. Replace on a row in Fleet takes a node that no "
+            "longer exists out of the count, but the database keeps asking for its copy "
+            "until another appliance is promoted in its place."
         )
     if found.get("seed"):
         warnings.append(

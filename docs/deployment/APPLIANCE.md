@@ -3978,10 +3978,15 @@ replacement told the seed to evict it.
   heartbeat.
 - With no cluster to compare with (a fresh appliance, or a lost database) the
   archive's members stay members, so the database is not sized down on a guess.
-  They count towards the control-plane size and quorum. The warnings name them:
-  if one no longer exists, use **Replace** on its row in Fleet. The archive's
-  seed is named too: it stays recorded as the seed, and Fleet can neither
-  replace nor revoke it.
+  They count towards the control-plane size and quorum, and the database is
+  asked for a copy on each, so on a rebuilt single node the extra pods stay
+  pending. The warnings name them. **Replace** on a row in Fleet takes a node
+  that no longer exists out of the count, but the database keeps asking for its
+  copy until another appliance is promoted in its place. If the archive has
+  synchronous replication turned on, the database stops accepting writes until
+  a standby exists, and nothing in the web UI can undo it. The archive's seed,
+  under a hostname this install does not use, is named too: it stays recorded as
+  the seed, and Fleet can neither replace nor revoke it.
 - While a restore runs, supervisor heartbeats are answered 503 and retried, so
   no node is told a control-plane size worked out from a half-restored table.
 

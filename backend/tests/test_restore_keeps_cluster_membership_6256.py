@@ -632,3 +632,5 @@ async def test_the_archives_seed_is_named_on_a_fresh_appliance(
     assert (await cluster.row("node1")).cluster_role == "primary"
     assert "The archive lists node2, node3 as control-plane members" in said
     assert "node1 as the control-plane seed" in said
+    # Replace alone does not size the database down, so the warning says so.
+    assert "keeps asking for its copy until another appliance is promoted" in said
