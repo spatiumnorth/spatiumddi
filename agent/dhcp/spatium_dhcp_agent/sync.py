@@ -130,8 +130,8 @@ _OFFLINE_RETRY_SECONDS = 60.0
 # in the background just before the agent, so the control socket may not
 # exist for up to a second or two. Retry reload until the socket answers
 # or we give up. After ``_BOOTSTRAP_RELOAD_TIMEOUT`` we let Kea keep
-# running on its pre-boot config, which answers nobody (#6308), and rely on the next real config change
-# (or an operator restart) to pick up the new render.
+# running on its pre-boot config, which answers nobody (#6308); the run loop
+# asks again until the daemon answers (``_retry_unreached``).
 _BOOTSTRAP_RELOAD_TIMEOUT = 15.0
 _BOOTSTRAP_RELOAD_INTERVAL = 1.0
 
@@ -238,12 +238,11 @@ class SyncLoop:
         # Preload cached bundle — offline-operation guarantee.
         #
         # Kea was just launched by the entrypoint with the Dockerfile-baked
-        # config, which listens on no interface (#6308), and will not pick up the rendered bundle unless we issue a
-        # config-reload. Retry the reload for a few seconds to cover Kea's
-        # own startup (socket may not exist yet). Without this retry, if
-        # the control plane later returns 304 on /config, Kea would stay
-        # on its baked config forever — in particular losing HA state on
-        # any agent restart.
+        # config, which listens on no interface (#6308), and will not pick up
+        # the rendered bundle unless we issue a config-reload. Retry the
+        # reload for a few seconds to cover Kea's own startup (socket may not
+        # exist yet). A daemon still not answering is asked again by the run
+        # loop: with a 304 on /config nothing else would.
         bundle, etag = load_config(self.cfg.state_dir)
         # #882 — a restart must not re-break Kea with the bundle that broke
         # it. ``current.json`` is what the control plane last SENT, which is
@@ -1299,14 +1298,17 @@ class SyncLoop:
         exit until the container gives up. What was there before is a document
         it ran, or the image's idle one, which answers nobody. No reload: the
         refusing daemon never left its old document, and one that accepted keeps
-        both the new document and its file.
+        both the new document and its file. So does one whose control socket did
+        not answer: its document passed ``-t``, and the file is how that daemon
+        gets it when it starts.
         """
         for daemon, path in (
             ("dhcp4", self.cfg.kea_config_path),
             ("dhcp6", self.cfg.kea_config_path_v6),
         ):
             text = snapshot["files"][path]
-            if text is None or self._last_reload_results.get(daemon) == RELOAD_OK:
+            result = self._last_reload_results.get(daemon)
+            if text is None or result in (RELOAD_OK, RELOAD_UNREACHABLE):
                 continue
             tmp = path.with_suffix(path.suffix + ".tmp")
             tmp.write_text(text)
@@ -1373,10 +1375,32 @@ class SyncLoop:
         result = self.reapply_current_bundle("dhcp6_unicast_addresses_changed")
         self._v6_refused = key if result is False else None
 
+    def _retry_unreached(self) -> None:
+        """Ask again for a daemon whose control socket did not answer (#6308).
+
+        It still runs what it started on, which for the image's config is
+        nothing, and no one else would ask: the bundle's ETag has not moved,
+        so every poll is a 304. A daemon that did take the bundle is skipped
+        as unchanged by the re-apply.
+        """
+        if RELOAD_UNREACHABLE not in self._last_reload_results.values():
+            return
+        before = self.apply_status
+        if not self.reapply_current_bundle("kea_unreachable"):
+            return
+        if before.status == STATUS_REVERTED:
+            # Still not what the control plane saved.
+            self._set_status(before)
+        if self._reload_confirmed and self._live is not None:
+            # Accepted now, so it is what a later bad bundle falls back to.
+            # ``commit_config`` skips a live bundle that is not ``current``.
+            commit_config(self.cfg.state_dir, self._live[1])
+
     def run(self) -> None:
         while not self._stop.is_set():
             self._poll_once()
             self._recheck_v6_unicast()
+            self._retry_unreached()
             # Safety net: cap poll rate even if the server returns 200s
             # back-to-back (bad bundle state, clock skew, etc.). The long-poll
             # blocks ~30s when etag matches, so this doesn't add latency in

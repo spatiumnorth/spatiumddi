@@ -325,3 +325,84 @@ def test_a_daemon_that_accepted_the_refused_bundle_keeps_its_file(
 
     assert agent_cfg.kea_config_path.read_text() == _IDLE
     assert "kea6" in agent_cfg.kea_config_path_v6.read_text()
+
+
+def test_a_daemon_that_could_not_be_asked_keeps_its_file_when_the_other_refuses(
+    loop: SyncLoop, agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its document passed ``-t``, and the file is how it gets it when it
+    starts: putting the idle one back would leave it silent."""
+    _idle_files(agent_cfg)
+
+    def check(daemon, path):  # type: ignore[no-untyped-def]
+        if daemon == "dhcp6":
+            raise KeaConfigRejected("no such prefix")
+
+    def reload(socket_path):  # type: ignore[no-untyped-def]
+        raise OSError("not listening yet")
+
+    monkeypatch.setattr(sync_mod, "config_check", check)
+    monkeypatch.setattr(sync_mod, "config_reload", reload)
+
+    assert _apply(loop, "bad-v6") is False
+
+    assert "192.0.2.0/24" in agent_cfg.kea_config_path.read_text()
+    assert agent_cfg.kea_config_path_v6.read_text() == _IDLE.replace("Dhcp4", "Dhcp6")
+
+
+# ── the control socket did not answer (#6308) ──────────────────────────────
+
+
+def _unreachable(monkeypatch: pytest.MonkeyPatch) -> tuple[list[bool], list[str]]:
+    """``config-reload`` fails until ``up[0]`` is set; returns (up, reloaded)."""
+    up = [False]
+    reloaded: list[str] = []
+
+    def reload(socket_path):  # type: ignore[no-untyped-def]
+        if not up[0]:
+            raise OSError("not listening yet")
+        reloaded.append(str(socket_path))
+        return {"result": 0}
+
+    monkeypatch.setattr(sync_mod, "config_reload", reload)
+    return up, reloaded
+
+
+def test_a_daemon_that_did_not_answer_is_asked_again(
+    loop: SyncLoop, agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing else would: the bundle's ETag has not moved, so every poll is a
+    304 and Kea stays on the image's config, which answers nobody."""
+    up, reloaded = _unreachable(monkeypatch)
+    assert _apply(loop, "first") is True
+    assert load_previous_config(agent_cfg.state_dir) == (None, None)
+
+    loop._retry_unreached()
+    assert reloaded == []
+
+    up[0] = True
+    loop._retry_unreached()
+    assert len(reloaded) == 2
+    assert loop.heartbeat.daemon_status == {"status": "ok"}
+    # Accepted now, so a later bad bundle has something to fall back to.
+    assert load_previous_config(agent_cfg.state_dir)[1] == "first"
+
+    loop._retry_unreached()
+    assert len(reloaded) == 2
+
+
+def test_a_cache_boot_that_did_not_reach_kea_is_asked_again(
+    agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_layout(agent_cfg.state_dir)
+    save_config(agent_cfg.state_dir, _bundle("cached"), "cached")
+    monkeypatch.setattr(sync_mod, "config_check", lambda daemon, path: None)
+    monkeypatch.setattr(sync_mod, "_BOOTSTRAP_RELOAD_TIMEOUT", 0.0)
+    up, reloaded = _unreachable(monkeypatch)
+
+    loop = SyncLoop(agent_cfg, token_ref=[""], heartbeat=_FakeHeartbeat())
+    up[0] = True
+    loop._retry_unreached()
+
+    assert len(reloaded) == 2
+    assert load_previous_config(agent_cfg.state_dir)[1] == "cached"
