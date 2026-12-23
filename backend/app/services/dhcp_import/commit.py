@@ -95,6 +95,8 @@ _FORECAST_PREFIX = "On commit: "
 _MAX_NAMED = 50
 # Row statuses a reservation may take over, once its name and MAC agree.
 _TAKEABLE_STATUSES = frozenset({"allocated", "static_dhcp", "dhcp", "discovered"})
+# What recording a reservation may change on its address row (#6120).
+_MIRRORED_FIELDS = frozenset({"status", "MAC", "DUID", "host name"})
 
 
 @dataclass
@@ -794,6 +796,9 @@ async def _mirror_statics(
                     action="create" if row is None else "update",
                     user=user,
                     warnings=warnings,
+                    # The summary below counts these; a note per address would be
+                    # thousands of lines on a large import.
+                    asked=_MIRRORED_FIELDS,
                     audits=audits,
                     guard=_guard,
                 )

@@ -102,7 +102,9 @@ async def test_restore_of_a_doubled_identity_is_a_409_naming_both(
             f"/api/v1/ipam/addresses/{row_id}", headers=h, json={"mac_address": MAC}
         )
         assert r.status_code == 200, r.text
-        assert r.json()["dhcp_static_warning"] is None
+        # The save names the trashed reservation it changed (#6120).
+        note = r.json()["dhcp_static_warning"]
+        assert "in the Trash" in note and MAC2 in note and MAC in note
         r = await client.post(url, headers=h)
         assert r.status_code == 200, r.text
 

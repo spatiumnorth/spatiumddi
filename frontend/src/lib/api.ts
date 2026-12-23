@@ -1003,6 +1003,9 @@ export interface IPAddress {
   // ``static_dhcp`` row could not be mirrored into a DHCP reservation
   // server-side (no scope, several scopes, or a conflict).
   dhcp_static_warning?: string | null;
+  // #6120 — true when ``dhcp_static_warning`` says what the save also changed
+  // on the reservation, rather than why none was written.
+  dhcp_static_changed?: boolean;
   // True when this row is a dynamic-lease mirror created by the DHCP
   // lease-pull task. Such rows are read-only in the UI — the DHCP server
   // owns their state and any edit would get overwritten on the next pull.
@@ -2228,6 +2231,8 @@ export const ipamApi = {
         dns_cleared: string[];
         /** Why each skipped row was skipped, keyed by id (#3905). */
         skipped_reasons?: Record<string, string>;
+        /** What the edit changed on DHCP reservations unasked (#6120). */
+        warnings?: string[];
       }>(`/ipam/addresses/bulk-edit`, data)
       .then((r) => r.data),
   backfillReverseZonesSpace: (spaceId: string) =>
@@ -2471,6 +2476,8 @@ export interface AddressImportCommitResponse {
   skipped: number;
   dns_synced: number;
   errors: string[];
+  /** Reservation sync refusals, and what it changed unasked (#6120). */
+  dhcp_warnings?: string[];
 }
 
 export type ImportStrategy = "skip" | "overwrite" | "fail";
@@ -11219,6 +11226,9 @@ export interface DHCPStaticAssignment {
   ip_address_id: string | null;
   created_at: string;
   modified_at: string;
+  // #6120 — on a create / update: what the save changed on the reservation's
+  // IPAM address beyond what was asked for.
+  warnings?: string[];
 }
 
 /** A DHCP server observed answering on a managed segment (#370). */
