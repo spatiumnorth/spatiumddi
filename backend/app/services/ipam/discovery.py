@@ -561,6 +561,7 @@ async def record_mac_observation(
     mac_address: str | None,
     *,
     source: str = "sweep",
+    seen_at: datetime | None = None,
 ) -> MacObservationResult | None:
     """Upsert an observed ``(ip_id, mac)`` into ``ip_mac_history`` (issue #369).
 
@@ -582,6 +583,13 @@ async def record_mac_observation(
     sighting (#6037). Returns a :class:`MacObservationResult` describing the
     outcome (so the caller can fire a ``device.first_seen`` event), or ``None``
     on a missing MAC.
+
+    ``seen_at`` is when the MAC was seen, for a caller reporting something older
+    than now: a DHCP agent re-sends leases nobody has renewed (#6144).
+    ``last_seen`` never moves back, and an older sighting leaves the ``source``
+    of the newer one. A new row's ``first_seen`` is that time too, so it is
+    never later than ``last_seen``. A row that was only typed takes all three
+    from its first sighting, however old: the time it was typed is not one.
 
     ``source`` is one of ``sweep`` / ``snmp`` / ``dhcp_lease`` / ``l2_sniff``.
     :func:`~app.services.ipam.mac_history.record_mac_history` writes the same
@@ -605,13 +613,22 @@ async def record_mac_observation(
                 INSERT INTO ip_mac_history
                     (id, ip_address_id, mac_address, first_seen, last_seen,
                      classification, source, is_randomized)
-                VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr), now(), now(),
+                VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr),
+                        LEAST(now(), CAST(:seen_at AS timestamptz)),
+                        COALESCE(CAST(:seen_at AS timestamptz), now()),
                         :classification, :source, :is_randomized)
                 ON CONFLICT (ip_address_id, mac_address)
-                DO UPDATE SET last_seen = now(), source = :source,
+                DO UPDATE SET last_seen = CASE
+                                  WHEN ip_mac_history.source = ANY(:typed)
+                                  THEN EXCLUDED.last_seen
+                                  ELSE GREATEST(ip_mac_history.last_seen, EXCLUDED.last_seen) END,
+                              source = CASE
+                                  WHEN ip_mac_history.source = ANY(:typed)
+                                      OR EXCLUDED.last_seen >= ip_mac_history.last_seen
+                                  THEN EXCLUDED.source ELSE ip_mac_history.source END,
                               first_seen = CASE
                                   WHEN ip_mac_history.source = ANY(:typed)
-                                  THEN now() ELSE ip_mac_history.first_seen END,
+                                  THEN EXCLUDED.first_seen ELSE ip_mac_history.first_seen END,
                               is_randomized = EXCLUDED.is_randomized
                 RETURNING
                     (xmax = 0) OR EXISTS (SELECT 1 FROM prior WHERE source = ANY(:typed))
@@ -625,6 +642,7 @@ async def record_mac_observation(
                 "source": source,
                 "typed": sorted(TYPED_SOURCES),
                 "is_randomized": is_randomized,
+                "seen_at": seen_at,
             },
         )
     ).one()

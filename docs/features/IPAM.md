@@ -1456,7 +1456,7 @@ subnet) and `freshness_s`.
 
 - **A lease alone is not presence.** `present` needs an active, unexpired lease
   **and** the freshest activity signal within `window_seconds`. Signals, freshest
-  wins: the lease's own last report (`dhcp`), an address's discovery stamp
+  wins: the lease's last grant or renewal (`dhcp`), an address's discovery stamp
   (`arp` / `ping` / `snmp`) and `ip_mac_history` sightings. A MAC with no lease is
   not present, whatever else saw it.
 - **Randomized MACs** (locally-administered bit set) carry `randomized: true`:
@@ -1464,6 +1464,10 @@ subnet) and `freshness_s`.
 - **Polled DHCP.** Leases from a Windows DHCP server arrive by polling, so their
   state can lag; `freshness_s` is then the lease-pull interval, and null for
   agent-reported leases.
+- **Grant or renewal (Kea).** A DHCP agent re-sends every lease after a
+  restart or a control-plane outage; an unchanged lease is not a new sighting.
+  A device that renews less often than the window needs another signal (ARP,
+  ping, L2 sniffing) to read present in between.
 - **Permissions.** Needs `read` on `subnet`; a caller whose grant is scoped to
   particular subnets is admitted and only ever sees leases and activity in
   subnets they may read. A MAC seen only elsewhere reads exactly like an
