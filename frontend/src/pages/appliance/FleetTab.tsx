@@ -6088,15 +6088,7 @@ function UpgradeStatusPanel({
     );
   }
 
-  const staged = progress?.step === "reboot-pending" || state === "done";
-  // #6225 — the host keeps both until the new slot is committed. A node that
-  // already runs that slot on an uncommitted trial has nothing left to reboot
-  // into: a reboot would undo the upgrade.
-  const onTrial =
-    staged &&
-    row.is_trial_boot &&
-    (!progress?.staged_slot || progress.staged_slot === row.current_slot);
-  const rebootPending = staged && !onTrial;
+  const rebootPending = progress?.step === "reboot-pending" || state === "done";
   // #2021 — the host does not stop a running apply and a clear does not
   // disarm a staged slot, so once the runner has claimed the trigger there
   // is nothing for Cancel to do; offering it reported a cancel that never
@@ -6146,7 +6138,7 @@ function UpgradeStatusPanel({
     state === "in-flight" && row.last_upgrade_state_at
       ? Date.now() - new Date(row.last_upgrade_state_at).getTime()
       : 0;
-  const looksStuck = !staged && inFlightMs > 6 * 60_000;
+  const looksStuck = !rebootPending && inFlightMs > 6 * 60_000;
 
   return (
     <div
@@ -6158,21 +6150,17 @@ function UpgradeStatusPanel({
       )}
     >
       <div className="flex items-center gap-2">
-        {onTrial ? (
-          <AlertCircle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-        ) : rebootPending ? (
+        {rebootPending ? (
           <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
         ) : (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600 dark:text-amber-400" />
         )}
         <span className="font-medium">
-          {onTrial
-            ? "New slot booted, not committed yet"
-            : rebootPending
-              ? "Upgrade staged — reboot to finish"
-              : stepIndex === -1
-                ? "Upgrade pending"
-                : "Upgrade in progress"}
+          {rebootPending
+            ? "Upgrade staged — reboot to finish"
+            : stepIndex === -1
+              ? "Upgrade pending"
+              : "Upgrade in progress"}
         </span>
         {target && (
           <code className="ml-auto rounded bg-muted px-1.5 py-0.5 text-[10px]">
@@ -6215,21 +6203,11 @@ function UpgradeStatusPanel({
           </p>
         ))}
 
-      {onTrial && (
-        <p className="mt-2 text-[11px] text-muted-foreground">
-          This node is running the new slot on a trial boot. It is kept once the
-          node commits it; until then a reboot goes back to slot{" "}
-          {slotLabel(row.durable_default)} and undoes the upgrade.
-        </p>
-      )}
-
       <ol className="mt-2 space-y-1">
         {UPGRADE_STEPS.map((s, i) => {
           const done =
-            onTrial ||
-            i < stepIndex ||
-            (rebootPending && s.key !== "reboot-pending");
-          const active = !staged && i === stepIndex;
+            i < stepIndex || (rebootPending && s.key !== "reboot-pending");
+          const active = !rebootPending && i === stepIndex;
           const rebootCta = rebootPending && s.key === "reboot-pending";
           return (
             <li key={s.key} className="flex items-center gap-2">
@@ -6251,9 +6229,7 @@ function UpgradeStatusPanel({
                       : "text-muted-foreground",
                 )}
               >
-                {onTrial && s.key === "reboot-pending"
-                  ? "Booted the new slot"
-                  : s.label}
+                {s.label}
               </span>
               {active && progress?.pct != null && (
                 <span className="ml-auto tabular-nums text-muted-foreground">
@@ -6265,7 +6241,7 @@ function UpgradeStatusPanel({
         })}
       </ol>
 
-      {progress?.detail && !staged && (
+      {progress?.detail && !rebootPending && (
         <p
           className="mt-2 truncate text-muted-foreground"
           title={progress.detail}
@@ -6308,14 +6284,14 @@ function UpgradeStatusPanel({
             <Power className="h-3 w-3" /> Reboot to boot new slot
           </button>
         )}
-        {target && started && !onTrial && (
+        {target && started && (
           <p className="text-[11px] text-muted-foreground">
             {activity === "staged"
               ? "The new slot is already written and armed for the next boot, so this upgrade can no longer be cancelled — clearing it would not disarm the slot."
               : "The host has already started this upgrade, so it can no longer be cancelled — the host never stops a running slot apply. It will finish (or fail) on its own."}
           </p>
         )}
-        {target && !started && !onTrial && (
+        {target && !started && (
           <button
             type="button"
             onClick={onCancel}
@@ -6796,12 +6772,6 @@ function ApplianceOsUpgradeSection({
                 this up on its next heartbeat (≤ 30 s) and the host will drop
                 offline for ~30–60 s while it restarts.
               </p>
-              {row.is_trial_boot && (
-                <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
-                  This is a trial boot that is not committed. Rebooting now
-                  brings the node back on slot {slotLabel(row.durable_default)}.
-                </p>
-              )}
               {row.last_upgrade_state === "in-flight" && (
                 <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
                   An OS upgrade is running on this node. Rebooting now stops it,

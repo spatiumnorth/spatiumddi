@@ -207,7 +207,7 @@ def test_reboot_and_power_off_warn_while_an_upgrade_runs(node, action, running) 
     assert ("upgrade is running" in asked[0]) is running
 
 
-# #6225 — the runner's "done" outlives the reboot until the trial is committed.
+# #6220 — the runner's "done" outlives the reboot until the trial is committed.
 @pytest.mark.parametrize("current", ["slot_a", "slot_b"], ids=["staged", "on-trial"])
 def test_a_trial_boot_is_not_told_to_reboot_to_activate(tmp_path, current) -> None:
     node = _Node(tmp_path)
