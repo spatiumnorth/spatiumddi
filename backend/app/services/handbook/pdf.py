@@ -203,9 +203,20 @@ def _cell(text: _Text, value: str, width: float, mono: bool) -> Any:
     return Paragraph(text.markup(value), style)
 
 
+def _fit_header(header: list[str], widths: list[float]) -> list[float]:
+    """Widen a column its header does not fit, out of the others' spare room.
+    A header is a plain string, so reportlab cuts it off rather than wrap it."""
+    need = [pdfmetrics.stringWidth(h, "Helvetica-Bold", 8) + 12 for h in header]
+    short = sum(max(n - w, 0) for n, w in zip(need, widths, strict=True))
+    spare = sum(max(w - n, 0) for n, w in zip(need, widths, strict=True))
+    if not short or short > spare:
+        return widths
+    return [n if w < n else w - (w - n) * short / spare for n, w in zip(need, widths, strict=True)]
+
+
 def _data_table(text: _Text, table: b.Table, width: float) -> Table:
     weights = table.weights or [1.0] * len(table.header)
-    widths = [width * w / sum(weights) for w in weights]
+    widths = _fit_header(table.header, [width * w / sum(weights) for w in weights])
     rows = [
         [_cell(text, value, widths[i], i in table.mono) for i, value in enumerate(row)]
         for row in table.rows

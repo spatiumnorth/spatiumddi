@@ -11,13 +11,15 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSZone
 from app.models.feature_module import FeatureModule
 from app.services.ai.tools import REGISTRY
 from app.services.feature_modules import invalidate_cache
-from app.services.handbook import collect, pdf
+from app.services.handbook import chapters_sites, collect, pdf
+from app.services.handbook.blocks import Table
 from app.services.handbook.build import Options, build
 from app.services.handbook.markdown import render_markdown, render_zip
 from app.services.handbook.redact import scrub
@@ -476,3 +478,31 @@ async def test_empty_install_points_at_sites_only_when_the_page_exists(
     off = await text()
     assert "No subnets recorded. Add them under IPAM." in off
     assert "Network, Sites" not in off
+
+
+def test_a_table_header_is_never_cut_off() -> None:
+    """A header is a plain string in the PDF, so its column must hold it."""
+    weights = [2.5, 1.2, 1.3, 2.0, 0.9, 1.1]
+    header = ["Site", "Code", "Region", "Part of", "Subnets", "Addresses in use"]
+    table = Table(header=header, rows=[["a", "b", "c", "d", "1", "2"]], weights=weights)
+
+    widths = pdf._data_table(pdf._Text(), table, 450.0)._colWidths
+
+    for name, width in zip(header, widths, strict=True):
+        assert stringWidth(name, "Helvetica-Bold", 8) + 12 <= width + 0.01, name
+    assert sum(widths) == pytest.approx(450.0)
+
+
+async def test_a_one_table_site_list_does_not_promise_subnets(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await seed(db_session)
+    user, _ = await make_user(db_session, superadmin=True)
+    monkeypatch.setattr(chapters_sites, "AUTO_MAX_SUBNETS", 0)
+    monkeypatch.setattr(chapters_sites, "SECTION_MAX_SITES", 0)
+
+    document, _ = await build(db_session, user, Options(), generated=_WHEN)
+
+    text = render_markdown(document)
+    assert "listed in one table" in text
+    assert "fullest subnets" not in text

@@ -388,14 +388,15 @@ def sites_chapter(data: Data, access: Access, detail: str) -> Chapter:
             chapter.sections.append(Section(_slugs(used, label, space_id), blocks))
         return chapter
 
-    if limit is not None:
+    table_only = not full and len(sites) > SECTION_MAX_SITES
+    if limit is not None and not table_only:
         chapter.blocks.append(Paragraph(strings.SITES_SUMMARISED, muted=True))
     by_site: dict[uuid.UUID | None, list[Any]] = {}
     for s in subnets:
         by_site.setdefault(s.site_id if s.site_id in sites else None, []).append(s)
     tree = site_tree(sites)
     used = {"unassigned"}
-    if not full and len(sites) > SECTION_MAX_SITES:
+    if table_only:
         chapter.blocks.append(
             Paragraph(strings.SITES_TABLE_ONLY.format(count=f"{len(sites):,}"), muted=True)
         )
