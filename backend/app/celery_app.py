@@ -21,6 +21,7 @@ from celery.signals import (
     worker_ready,
     worker_shutdown,
 )
+from celery.worker import state as worker_state
 from celery.worker.consumer import Consumer
 from celery.worker.consumer.connection import Connection as ConnectionStep
 from kombu.transport.redis import QoS as RedisQoS
@@ -76,6 +77,34 @@ def _install_pool_acquire_timeout() -> None:
 
 
 _install_pool_acquire_timeout()
+
+
+# ── A lost broker connection does not restore running tasks (#6150) ─────
+
+
+def _keep_running_messages_unacked() -> None:
+    """Leave the messages of running tasks out of the restore that closing a
+    lost connection does (#6150).
+
+    That restore puts every unacked message of the channel back on its queue.
+    celery does not stop the tasks that are running
+    (``worker_cancel_long_running_tasks_on_connection_loss`` is off), so when
+    Redis was reachable at that moment (a dropped connection, a Sentinel
+    switch) the same task started again beside itself: measured, one 30 s task
+    ran three times at once. Their messages stay in the unacked set, and the
+    task's own ack removes them. If the worker dies first, the visibility
+    timeout redelivers them, as for any lost worker. A message whose task no
+    child has accepted is still restored: celery discards that job from the
+    pool (``pool.flush``).
+    """
+    for request in tuple(worker_state.active_requests):
+        # ``getattr`` throughout: this runs where an AttributeError would end
+        # the worker, and only kombu's virtual transports keep ``_delivered``.
+        message = getattr(request, "message", None)
+        qos = getattr(getattr(message, "channel", None), "qos", None)
+        delivered = getattr(qos, "_delivered", None)
+        if delivered is not None:
+            delivered.pop(getattr(message, "delivery_tag", None), None)
 
 
 # ── A retry the broker refused is requeued, not dropped (#1669) ─────────
@@ -267,6 +296,11 @@ celery_app.conf.update(
     task_ignore_result=True,
     task_acks_late=True,  # Required for idempotency — task not acked until complete
     task_reject_on_worker_lost=True,
+    # A lost broker connection does not stop the running tasks: cutting a long
+    # sweep or the upgrade drive costs more than a late ack (#6150). Celery
+    # says this default will change, so it is pinned; the consumer below
+    # relies on it.
+    worker_cancel_long_running_tasks_on_connection_loss=False,
     worker_prefetch_multiplier=1,
     # #4306 — replace a prefork child after N tasks / once it passes the
     # memory cap (KiB). 0 means off, which Celery spells None.
@@ -1260,8 +1294,8 @@ class SpatiumConsumer(Consumer):
 
         celery's cleanup after a lost broker calls ``connection.collect()``,
         which drops the transport's ``client`` back-reference, and then
-        ``connection.close()``. With a delivered-but-unacked message (every
-        running ``acks_late`` task) the channel's close restores it, which on
+        ``connection.close()``. With a delivered-but-unacked message the
+        channel's close restores it, which on
         a Sentinel broker whose old master now refuses needs a *new* pool, and
         kombu 5.7.0 builds that from ``self.connection.client.hostname``:
         ``AttributeError: 'NoneType' object has no attribute 'hostname'``.
@@ -1279,7 +1313,11 @@ class SpatiumConsumer(Consumer):
         AttributeError, out of the event loop this time, stopped the worker
         with exit code 1 (#6068). So the old channels' acknowledgements are
         sent over a new connection instead.
+
+        The messages of those tasks are left out of the restore, so what it
+        restores is what no child has accepted (#6150).
         """
+        _keep_running_messages_unacked()
         connection = self.connection
         if connection is not None:
             self._settle_over_a_new_connection(connection)
