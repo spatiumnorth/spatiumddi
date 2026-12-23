@@ -5950,9 +5950,10 @@ export function SubnetDetail({
   // grant itself opens the control and the server refuses an IP outside it.
   // Nothing readable maps the grant's set to its subnet, so this opens the
   // control in every subnet; the dialog then says which addresses it may take.
+  // A tenant user is refused the list too and is not asked for it (#6316).
   const setDelegateUnlisted =
     addressSetsOn &&
-    isRefused(addressSetsError) &&
+    (tenantUser || isRefused(addressSetsError)) &&
     perms.hasAnyGrantFor("write", "address_set");
   const canAllocate =
     subnetWritable || writableSets.length > 0 || setDelegateUnlisted;
