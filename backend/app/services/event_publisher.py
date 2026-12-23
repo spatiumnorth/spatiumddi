@@ -363,6 +363,9 @@ def _serialize_audit(row: AuditLog, event_type: str) -> dict[str, Any]:
         },
         "action": row.action,
         "result": row.result,
+        # The address the request came from (#6076); ``None`` for a change no
+        # request made (worker, scheduler).
+        "source_ip": row.source_ip,
         # Redacted as the audit API redacts them (#2009 / #2015): this
         # body is persisted in ``event_outbox`` and POSTed to a receiver
         # outside the box. The stored audit row itself is not modified.
