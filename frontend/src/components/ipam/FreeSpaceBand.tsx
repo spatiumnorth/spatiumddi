@@ -10,11 +10,12 @@ import {
 } from "@/lib/api";
 import { bigFraction, cidrSpan } from "@/lib/cidr";
 import { cn } from "@/lib/utils";
+import { heldWithin, useSpaceHolds } from "./useSpaceHolds";
 
 interface Segment {
   start: number; // fraction 0..1 relative to block
   width: number; // fraction width
-  kind: "block" | "subnet" | "free";
+  kind: "block" | "subnet" | "free" | "held";
   label: string;
   size: bigint;
   network?: string;
@@ -27,6 +28,7 @@ interface Segment {
  * - Violet segments: direct child blocks
  * - Blue segments: direct child subnets
  * - Zinc hashed segments: free (unallocated) ranges
+ * - Amber hashed segments: ranges under an active subnet hold (#4492)
  *
  * Clicking a free segment invokes `onSelectFree(range)` which typically opens
  * CreateSubnetModal prefilled with that CIDR.
@@ -59,6 +61,9 @@ export function FreeSpaceBand({
     ],
     queryFn: () => ipamApi.blockFreeSpace(block.id),
   });
+  // Held space is in neither list, so it drew as a gap (#5927). A refused
+  // read of the holds leaves it blank.
+  const { data: holds } = useSpaceHolds(block.space_id);
 
   const segments = useMemo<Segment[]>(() => {
     // Exact BigInt spans, so an IPv6 block draws like an IPv4 one (#3707).
@@ -128,9 +133,24 @@ export function FreeSpaceBand({
         });
       }
     }
-    out.sort((a, b) => a.start - b.start);
+    for (const h of heldWithin(
+      holds ?? [],
+      block.network,
+      childBlocks.map((b) => b.network),
+    )) {
+      const s = mapRange(
+        h.network,
+        "held",
+        `Held ${h.network}${h.reason ? ` (${h.reason})` : ""}`,
+      );
+      if (s) out.push(s);
+    }
+    // Later is drawn on top: a hold over the capped answer's free remainder,
+    // a child block over the hold it sits in.
+    const layer = { free: 0, held: 1, block: 2, subnet: 2 };
+    out.sort((a, b) => layer[a.kind] - layer[b.kind] || a.start - b.start);
     return out;
-  }, [block.network, childBlocks, directSubnets, freeRanges]);
+  }, [block.network, childBlocks, directSubnets, freeRanges, holds]);
   const omitted = freeRanges[freeRanges.length - 1]?.more_after ?? 0;
 
   const [hovered, setHovered] = useState<Segment | null>(null);
@@ -139,7 +159,7 @@ export function FreeSpaceBand({
     return <div className="h-5 w-full animate-pulse rounded-sm bg-muted/40" />;
   }
 
-  // A refused or failed read says so, not "No allocation data" (#3337): the
+  // A refused or failed read says so, not an empty map (#3337): the
   // block's own grant may not reach the subnets the free-space walk needs.
   if (error != null) {
     return (
@@ -152,7 +172,7 @@ export function FreeSpaceBand({
   if (segments.length === 0) {
     return (
       <div className="flex h-5 w-full items-center justify-center rounded-sm border border-dashed border-border/60 text-[10px] text-muted-foreground">
-        No allocation data
+        No free space
       </div>
     );
   }
@@ -187,6 +207,8 @@ export function FreeSpaceBand({
               // (below) shows how much of it is allocated.
               seg.kind === "block" && "bg-violet-600/40 hover:bg-violet-600/55",
               seg.kind === "subnet" && "bg-blue-600/40 hover:bg-blue-600/55",
+              seg.kind === "held" &&
+                "bg-amber-100 bg-[repeating-linear-gradient(45deg,theme(colors.amber.500/.8)_0_4px,transparent_4px_8px)] dark:bg-amber-950",
               seg.kind === "free" &&
                 "cursor-pointer bg-[repeating-linear-gradient(45deg,theme(colors.zinc.400/.5)_0_4px,transparent_4px_8px)] dark:bg-[repeating-linear-gradient(45deg,theme(colors.zinc.500/.6)_0_4px,transparent_4px_8px)] hover:bg-[repeating-linear-gradient(45deg,theme(colors.emerald.500/.6)_0_4px,transparent_4px_8px)] dark:hover:bg-[repeating-linear-gradient(45deg,theme(colors.emerald.400/.5)_0_4px,transparent_4px_8px)]",
             )}
@@ -216,6 +238,9 @@ export function FreeSpaceBand({
           color="bg-[repeating-linear-gradient(45deg,theme(colors.zinc.400/.6)_0_4px,transparent_4px_8px)] dark:bg-[repeating-linear-gradient(45deg,theme(colors.zinc.500/.7)_0_4px,transparent_4px_8px)]"
           label="Free"
         />
+        {segments.some((s) => s.kind === "held") && (
+          <Legend color="bg-amber-500" label="Held" />
+        )}
         <span className="text-muted-foreground/70">
           (saturated portion = % allocated)
         </span>

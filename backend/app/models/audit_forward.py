@@ -43,8 +43,9 @@ class AuditForwardTarget(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # protocol: udp | tcp | tls
     protocol: Mapped[str] = mapped_column(String(10), nullable=False, default="udp")
     facility: Mapped[int] = mapped_column(Integer, nullable=False, default=16)
-    # Optional PEM-encoded CA certificate for TLS verification. When NULL
-    # on a TLS target, the system CA bundle is used.
+    # Optional PEM-encoded CA certificate for TLS verification, on a TLS
+    # syslog target and on a ``starttls`` / ``ssl`` email target. When NULL,
+    # the system CA bundle is used.
     ca_cert_pem: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # ── webhook fields ─────────────────────────────────────────────

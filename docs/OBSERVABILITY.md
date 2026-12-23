@@ -465,6 +465,32 @@ the one function every target kind sends through, and on a copy: the
 stored audit row is unchanged. Typed-event webhook deliveries are
 redacted the same way.
 
+**Fields.** An audit event carries `id`, `timestamp`, `action`,
+`resource_type`, `resource_id`, `resource_display`, `result`,
+`user_id`, `user_display_name`, `auth_source`, `source_ip`,
+`changed_fields`, `old_value` and `new_value`. The JSON formats and a
+generic webhook send these names as they are.
+
+`source_ip` is the address the audit row holds: the client of the
+request, which behind a trusted reverse proxy is the proxy's
+`X-Real-IP`. It is `null` when the row has none. Not every row records
+an address: sign-in and account security events, refused requests and
+appliance registration do, while most ordinary create / update / delete
+rows do not, and neither does a change made by a worker or the
+scheduler. **Test** sends your own address.
+
+| Output | Where the source address goes |
+|---|---|
+| `rfc5424_json`, `rfc3164`, `json_lines`, generic webhook | `source_ip` |
+| `rfc5424_cef` | `src` for IPv4; `c6a2` with `c6a2Label=Source IPv6 Address` for IPv6 |
+| `rfc5424_leef` | `src` (IPv4 or IPv6) |
+| Slack, Teams, Discord | `… by <user> from <address>` |
+| Email | a `Source IP:` line, and the summary line above |
+
+CEF, LEEF, chat and email leave it out when there is none. CEF and LEEF
+also leave out a value that is not an IP address. Alert and digest
+events have no source address.
+
 **Transports.**
 - **Syslog UDP** — `socket.sendto`, fire-and-forget, one syscall.
 - **Syslog TCP** — `asyncio.open_connection`, 5 s connect timeout.
@@ -504,7 +530,31 @@ redacted the same way.
 - **SMTP email** — stdlib `smtplib` driven through
   `asyncio.to_thread` (no extra dep). Supports `starttls` / `ssl` /
   plaintext, optional auth (Fernet-encrypted password at rest).
-  Subject + body rendered from the audit row.
+  Subject + body rendered from the audit row. Alerts, forwarded audit
+  rows, the daily digest and **Test** all send through this one path.
+- **Mail server certificate** — with `starttls` or `ssl`, the server's
+  certificate is checked every time: it must chain to a trusted CA, be
+  in date, and name the **SMTP Host** (Subject Alternative Name; an IP
+  address as host needs that IP in the certificate). TLS 1.2 is the
+  minimum. For a private CA or a self-signed certificate, paste the CA
+  (or the certificate itself) in the target's **CA Certificate** field
+  (`ca_cert_pem`). The field replaces the system CA store for that
+  target, as it does for TLS syslog. There is no option to skip the
+  check. Changing or clearing the field on a target with a stored
+  password needs the password in the same save. `none` sends
+  unencrypted, with no certificate to check.
+- **When the check fails**, the mail is not sent. **Test** says that the
+  certificate could not be verified, why (unknown CA, name mismatch,
+  expired) and what to do, and the API and worker logs carry the same
+  sentence in `audit_forward_target_failed`. Nothing else reports it:
+  a target has no stored delivery status, and an alert event only
+  records `delivered_smtp: false`. Run **Test** on every email target
+  after an upgrade or a certificate change.
+- **Upgrade note:** earlier releases did not check the certificate.
+  A relay with a self-signed or private-CA certificate, or one reached
+  by a name or IP address its certificate does not list, stops
+  receiving mail after the upgrade until the target has the CA, or the
+  matching host name.
 
 **Syslog output formats** (per-target). Webhook targets always
 deliver JSON and ignore this setting.
@@ -1172,6 +1222,9 @@ All services expose:
 - Returns `200 {"status": "ok", "checks": {...}}` if ready to serve traffic
 - Returns `503` with failed check details if the database or the schema
   check fails
+- A failed check names the exception's class only (`error: ConnectionError`).
+  The message is in the api log (`readiness_check_failed`, or
+  `schema_check_failed` for a schema read).
 - **Redis is reported, not gated (#5634).** An unreachable Redis answers
   `200 {"status": "degraded", "checks": {"redis": "error: …", …}}`: the api
   serves without it (agent long-poll falls back to its 2 s database poll,

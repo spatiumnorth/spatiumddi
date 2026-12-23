@@ -52,6 +52,7 @@ from app.services.ipam.orphan_aliases import (
     refusal_reason,
     superseded_record_owners,
     superseded_record_reason,
+    unnamed_alias_address,
     withdrawn_alias_owners,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
@@ -746,6 +747,19 @@ async def restore_row(
                 ),
             )
 
+    if isinstance(target, DNSRecord) and target.deletion_batch_id is not None:
+        # #6028 — a CNAME alias of an address that has no name any more.
+        unnamed = await unnamed_alias_address(db, target.deletion_batch_id)
+        if unnamed is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot restore {_row_label(target)}: {unnamed[0]} is a CNAME alias of "
+                    f"IP address {unnamed[1]}, which has no name to point it at. Name the "
+                    "address in Edit IP and the alias comes back."
+                ),
+            )
+
     batch_id = target.deletion_batch_id
     if batch_id is None:
         # Defensive: stamp a fresh batch and restore just this row.
@@ -791,6 +805,11 @@ async def restore_row(
                 "skip_conflicts_allowed": not cascade_types,
             },
         )
+
+    # Write the un-stamped rows now (#6029): left to the first query of a
+    # best-effort push below, a constraint violation was swallowed there and
+    # the request went on in a failed transaction.
+    await db.flush()
 
     # Soft-delete pushed a remove-scope to every agentless (Windows) member
     # (#616); the restore owes them the inverse or the scope comes back in

@@ -3019,6 +3019,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
           <option value="">All states</option>
           <option value="expired">Expired</option>
           <option value="released">Released</option>
+          <option value="declined">Declined</option>
           <option value="removed">Removed</option>
           <option value="superseded">Superseded</option>
         </select>
@@ -3161,7 +3162,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
   );
 }
 
-function ServerDetailView({
+export function ServerDetailView({
   server,
   group,
   onEdit,
@@ -3268,6 +3269,10 @@ function ServerDetailView({
         if (result.statics_removed)
           scopeBits.push(
             `${countNoun(result.statics_removed, "reservation")} removed`,
+          );
+        if (result.addresses_kept?.length)
+          scopeBits.push(
+            `kept ${result.addresses_kept.join(", ")} (records attached)`,
           );
         // #1110 — shared with another Windows member that imports them.
         if (result.scopes_deferred)
@@ -3558,7 +3563,13 @@ function ServerDetailView({
         {tab === "options" && (
           <div className="rounded-lg border p-6 text-sm text-muted-foreground">
             Server-level default options (global pool, renew times, reservation
-            defaults) are managed via the driver. Push changes with Force Sync.
+            defaults) are managed via the driver.
+            {/* A read-only server has no Force Sync, and it takes a
+                superadmin (#5928). */}
+            {!server.is_read_only &&
+              (superadminGate.disabled
+                ? " A superadmin pushes changes with Force Sync."
+                : " Push changes with Force Sync.")}
           </div>
         )}
       </div>
