@@ -383,6 +383,21 @@ def test_the_probe_answers_by_its_own_deadline(
     assert time.monotonic() - started < 5
 
 
+def test_a_probe_that_raises_fails_and_is_not_reported_as_a_deadline(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An import error in the probe's thread is not a slow node: say what it was."""
+
+    def broken(_node: str, _stage: list[str]) -> tuple[bool, bool]:
+        raise ImportError("no module named kombu")
+
+    monkeypatch.setattr(worker_liveness, "_probe", broken)
+    assert worker_liveness._probe_within("celery@w", 5) == (False, True)
+    err = capsys.readouterr().err
+    assert "no module named kombu" in err
+    assert "deadline" not in err
+
+
 def test_a_connect_that_hangs_is_covered_by_the_grace(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

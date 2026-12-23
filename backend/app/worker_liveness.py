@@ -53,6 +53,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 DEFAULT_GRACE_S = 300.0
@@ -158,7 +159,15 @@ def _probe_within(node_name: str, budget_s: float) -> tuple[bool, bool]:
     that nothing excuses."""
     stage: list[str] = []
     result: list[tuple[bool, bool]] = []
-    thread = threading.Thread(target=lambda: result.append(_probe(node_name, stage)), daemon=True)
+
+    def run() -> None:
+        try:
+            result.append(_probe(node_name, stage))
+        except Exception:  # noqa: BLE001 — a broken probe fails, and says why
+            traceback.print_exc()
+            result.append((False, True))
+
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
     thread.join(max(0.0, budget_s))
     if result:
