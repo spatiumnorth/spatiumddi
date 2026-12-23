@@ -118,7 +118,10 @@ def _ipv4_addresses() -> dict[str, tuple[str, ...]]:
 def interface_snapshot(config_path: Path) -> Snapshot | None:
     """``{(ifname, ifindex, IPv4 address)}``, one entry per address, for the
     interfaces the kea-dhcp4 config at ``config_path`` serves; ``None`` when
-    there is no such config (a v6-only server) so there is nothing to watch.
+    there is no such config (a v6-only server), or it lists no interface (the
+    image's config before the first apply, #6308), so there is nothing to
+    watch. ``None`` also drops the watcher's baseline, so the first real
+    config is not read as an address change and reloaded a second time.
 
     An interface with no IPv4 address contributes nothing: Kea opens no socket
     on it, so a pod veth appearing or disappearing under ``"*"`` must not look
@@ -126,7 +129,7 @@ def interface_snapshot(config_path: Path) -> Snapshot | None:
     and recreated with the same name and address (its socket is bound to the
     old ifindex) still does."""
     cfg = kea_intake_config(config_path)
-    if cfg is None:
+    if cfg is None or not cfg.interfaces:
         return None
     listed = [(idx, n) for idx, n in socket.if_nameindex() if n != "lo"]
     if "*" not in cfg.interfaces:

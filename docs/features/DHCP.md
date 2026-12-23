@@ -1757,6 +1757,18 @@ Each DHCP server is managed by an **SpatiumDDI Agent** — a lightweight sidecar
 3. Agent reports lease events back to SpatiumDDI API in real time
 4. Agent writes a "last successful sync" timestamp to local disk
 
+**When the container starts
+([#6308](https://github.com/spatiumnorth/spatiumddi/issues/6308)):**
+Kea comes up on the image's idle configuration, which listens on no
+interface, and answers nobody until the agent has applied the cached bundle
+(or, on a server with no cache, the first one from the control plane). A
+client that renews in that moment hears nothing and asks again; in an HA
+pair the partner answers it. Before #6308 the idle DHCPv4 configuration
+listened on every interface with no subnet, so such a client was refused
+with a DHCPNAK and dropped its address. A server with no usable
+configuration (never configured, cache lost or refused with no previous
+good one) stays silent, and on the appliance its Kea pod stays not Ready.
+
 **When control plane is unreachable:**
 1. Agent detects connectivity failure after 3 consecutive failed polls
 2. Agent logs: `"Control plane unreachable — operating from cached config"`

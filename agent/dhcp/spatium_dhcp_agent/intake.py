@@ -154,14 +154,15 @@ def kea_intake_config(path: str | os.PathLike[str]) -> IntakeConfig | None:
     config), unparseable, or a mode kea does not have. Interface entries
     may be ``"<iface>/<address>"`` (kea's per-address form): the name goes in
     ``interfaces``, the pair in ``pinned``. An absent list is ``*``, kea's
-    default.
+    default. An empty list is kea listening nowhere (the image's config
+    before the first apply, #6308): no interfaces, so nothing is counted.
     """
     try:
         with open(path, encoding="utf-8") as fh:
             doc = json.load(fh)
         iface = doc["Dhcp4"].get("interfaces-config") or {}
         mode = iface.get("dhcp-socket-type", "raw")
-        raw_names = iface.get("interfaces") or ["*"]
+        raw_names = iface.get("interfaces", ["*"])
         entries = [str(n).split("/", 1) for n in raw_names]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None

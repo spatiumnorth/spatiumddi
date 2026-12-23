@@ -130,7 +130,7 @@ _OFFLINE_RETRY_SECONDS = 60.0
 # in the background just before the agent, so the control socket may not
 # exist for up to a second or two. Retry reload until the socket answers
 # or we give up. After ``_BOOTSTRAP_RELOAD_TIMEOUT`` we let Kea keep
-# running on its pre-boot config and rely on the next real config change
+# running on its pre-boot config, which answers nobody (#6308), and rely on the next real config change
 # (or an operator restart) to pick up the new render.
 _BOOTSTRAP_RELOAD_TIMEOUT = 15.0
 _BOOTSTRAP_RELOAD_INTERVAL = 1.0
@@ -238,7 +238,7 @@ class SyncLoop:
         # Preload cached bundle — offline-operation guarantee.
         #
         # Kea was just launched by the entrypoint with the Dockerfile-baked
-        # config and will not pick up the rendered bundle unless we issue a
+        # config, which listens on no interface (#6308), and will not pick up the rendered bundle unless we issue a
         # config-reload. Retry the reload for a few seconds to cover Kea's
         # own startup (socket may not exist yet). Without this retry, if
         # the control plane later returns 304 on /config, Kea would stay
