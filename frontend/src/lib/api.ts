@@ -6691,6 +6691,16 @@ export interface ZoneServerStateEntry {
   // our serial, a secondary / stub zone holds a copy of its primary's zone
   // (its serial is not ours to compare) and no op is pending.
   in_sync?: boolean;
+  // #6242 — the last apply held the zone back (BIND9).
+  held?: "last_good" | "not_served" | null;
+  // #6242 — record changes the server answered with an error.
+  refused_changes?: {
+    name: string;
+    record_type: string;
+    op: string;
+    error: string;
+    state: string;
+  }[];
 }
 
 export interface ZoneServerState {
@@ -6866,6 +6876,7 @@ export interface ApplyTemplateResult {
   present: number;
   skipped: ApplyTemplateItem[];
   target_serial: number | null;
+  zone_warning?: string | null;
 }
 
 export interface ZoneTemplateCatalog {
@@ -7065,6 +7076,9 @@ export interface DNSRecord {
     | "none";
   created_at: string;
   modified_at: string;
+  // #6242 — on a create / update answer: an apex NS record of a BIND9 zone
+  // has no address inside the zone, so it is not served yet.
+  zone_warning?: string | null;
 }
 
 // #3518 — the SOA and apex NS a primary zone serves from its settings. Not
@@ -7846,6 +7860,7 @@ export const dnsApi = {
         skipped: { record_id: string; reason: string }[];
         deletion_batch_id: string | null;
         provider_warning?: string | null;
+        zone_warning?: string | null;
       }>(
         `/dns/groups/${groupId}/zones/${zoneId}/records/bulk-delete`,
         { record_ids: recordIds },
@@ -8101,6 +8116,7 @@ export interface DNSSheetImportCommit {
   skipped: DNSSheetRowIssue[];
   target_serial: number | null;
   provider_warning: string | null;
+  zone_warning?: string | null;
 }
 
 export interface DNSImportCommit {
@@ -8113,6 +8129,7 @@ export interface DNSImportCommit {
   conflict_strategy: string;
   provider_warning: string | null;
   skipped: string[];
+  zone_warning?: string | null;
 }
 
 // ── DNS Blocking Lists ─────────────────────────────────────────────────────

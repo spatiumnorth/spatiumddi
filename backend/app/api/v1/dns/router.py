@@ -145,6 +145,7 @@ from app.models.dns import (
     dnssec_algorithm_name,
 )
 from app.models.metrics import DNSMetricSample
+from app.services.agents.config_apply import held_zone_state
 from app.services.agents.container_oom import daemon_reported_by
 from app.services.agents.daemon_state import is_not_serving
 from app.services.agents.memory_status import (
@@ -230,6 +231,7 @@ from app.services.dns.new_object_defaults import (
     default_zone_ttl,
     load_dns_defaults,
 )
+from app.services.dns.ns_address import apex_ns_warning
 from app.services.dns.powerdns_alias import (
     ALIAS_NO_FORWARDER_MESSAGE,
     alias_resolver,
@@ -244,6 +246,7 @@ from app.services.dns.record_ops import (
     enqueue_record_ops_bulk,
     queued_op_counts,
     record_op_payload,
+    refused_zone_changes,
 )
 from app.services.dns.resolver_presets import (
     all_presets,
@@ -2456,6 +2459,10 @@ class RecordResponse(BaseModel):
     # Always None for agent-based groups (their ops apply asynchronously
     # by design) and on a clean agentless apply.
     provider_warning: str | None = None
+    # #6242 — set on a create / update that leaves an apex NS record of a
+    # BIND9 zone with no address inside the zone. The record is saved, but
+    # BIND does not serve it until the address exists.
+    zone_warning: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -7326,6 +7333,17 @@ async def get_zone(
     return await _zone_out(db, await _require_zone(group_id, zone_id, db, current_user))
 
 
+class RefusedChange(BaseModel):
+    """A record change a server has not taken: it answered with an error and
+    the change is retried, or (the apex NS only) gave up (#6242)."""
+
+    name: str
+    record_type: str
+    op: str
+    error: str
+    state: str
+
+
 class ServerZoneStateEntry(BaseModel):
     server_id: uuid.UUID
     server_name: str
@@ -7349,6 +7367,10 @@ class ServerZoneStateEntry(BaseModel):
     # secondary / stub zone holds a copy (its serial is its primary's, not
     # ours) and no op is pending. False when it has not reported.
     in_sync: bool = False
+    # #6242 — ``last_good`` / ``not_served`` when the server's last apply held
+    # this zone back (BIND9), else null.
+    held: Literal["last_good", "not_served"] | None = None
+    refused_changes: list[RefusedChange] = []
 
 
 class ServerZoneStateResponse(BaseModel):
@@ -7397,6 +7419,7 @@ async def get_zone_server_state(
     }
 
     queued = await queued_op_counts(db, server_ids=[s.id for s in servers], zone_names=[zone.name])
+    refused = await refused_zone_changes(db, [s.id for s in servers], zone.name)
 
     entries: list[ServerZoneStateEntry] = []
     all_in_sync = True
@@ -7434,6 +7457,17 @@ async def get_zone_server_state(
                 freshness=freshness,
                 counted=freshness == "ok",
                 in_sync=entry_in_sync,
+                held=held_zone_state(srv.config_apply_status, srv.config_apply_error, zone.name),
+                refused_changes=[
+                    RefusedChange(
+                        name=(op.record or {}).get("name") or "@",
+                        record_type=(op.record or {}).get("type") or "",
+                        op=op.op,
+                        error=op.last_error or "",
+                        state=op.state,
+                    )
+                    for op in refused.get(srv.id, [])
+                ],
             )
         )
         if freshness in ("paused", "disabled"):
@@ -10397,6 +10431,8 @@ class ApplyTemplateResult(BaseModel):
     present: int
     skipped: list[ApplyTemplateItem]
     target_serial: int | None
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 async def _classify_template_for_zone(
@@ -10645,6 +10681,7 @@ async def apply_template(
         present=present,
         skipped=skipped,
         target_serial=result.target_serial,
+        zone_warning=result.zone_warning,
     )
 
 
@@ -11891,6 +11928,7 @@ async def create_record(
     # itself is rescheduled with backoff; see record_ops).
     provider_warning = _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    zone_warning = await apex_ns_warning(db, zone, [(record.name, record.record_type)])
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -11910,6 +11948,7 @@ async def create_record(
     # outcome is only known now.
     provider_warning = provider_warning or _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    record.zone_warning = zone_warning  # type: ignore[attr-defined]
     await attach_record_icons(db, [record])
     return record
 
@@ -12121,6 +12160,13 @@ async def update_record(
     # silently audited as success.
     provider_warning = _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    zone_warning = (
+        await apex_ns_warning(
+            db, zone, [(before_name, record.record_type), (record.name, record.record_type)]
+        )
+        if zone is not None
+        else None
+    )
 
     db.add(
         AuditLog(
@@ -12145,6 +12191,7 @@ async def update_record(
         next((o for o in rename_ops if o.last_error), None) or op
     )
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    record.zone_warning = zone_warning  # type: ignore[attr-defined]
     await attach_record_icons(db, [record])
     return record
 
@@ -12734,6 +12781,9 @@ class BulkDeleteRecordsResponse(BaseModel):
     # its op row with backoff; until it lands the provider keeps serving
     # them. Always None for agent-based groups.
     provider_warning: str | None = None
+    # #6242 — see ``RecordResponse.zone_warning``: the delete took the last
+    # address an apex NS record needs.
+    zone_warning: str | None = None
 
 
 @router.post(
@@ -12907,10 +12957,15 @@ async def bulk_delete_records(
             await db.delete(rec)
         if render_guard is not None:
             await render_guard.check(db, f"delete these view-scoped records in {zone.name!r}")
+        await db.flush()
+        zone_warning = await apex_ns_warning(
+            db, zone, [(r.name, r.record_type) for r in dispatched]
+        )
         await db.commit()
         return BulkDeleteRecordsResponse(
             deleted=len(dispatched),
             skipped=skipped,
+            zone_warning=zone_warning,
             provider_warning=_agentless_batch_warning([o for o in op_rows if o is not None]),
         )
 
@@ -12937,10 +12992,13 @@ async def bulk_delete_records(
         )
     if render_guard is not None:
         await render_guard.check(db, f"delete these view-scoped records in {zone.name!r}")
+    await db.flush()
+    zone_warning = await apex_ns_warning(db, zone, [(r.name, r.record_type) for r in dispatched])
     await db.commit()
     return BulkDeleteRecordsResponse(
         deleted=len(dispatched),
         skipped=skipped,
+        zone_warning=zone_warning,
         deletion_batch_id=batch.batch_id if dispatched else None,
         provider_warning=_agentless_batch_warning([o for o in op_rows if o is not None]),
     )
@@ -12991,6 +13049,8 @@ class BulkCreateRecordsResponse(BaseModel):
     created: int
     skipped: list[dict[str, str]]  # each: {name, record_type, value, reason}
     target_serial: int | None
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 @router.post(
@@ -13174,6 +13234,7 @@ async def _bulk_create_records(
         for rec in records
     ]
     await enqueue_record_ops_bulk(db, zone, ops)
+    zone_warning = await apex_ns_warning(db, zone, [(r.name, r.record_type) for r in records])
 
     db.add(
         AuditLog(
@@ -13198,7 +13259,10 @@ async def _bulk_create_records(
     )
     await db.commit()
     return BulkCreateRecordsResponse(
-        created=len(records), skipped=skipped, target_serial=target_serial
+        created=len(records),
+        skipped=skipped,
+        target_serial=target_serial,
+        zone_warning=zone_warning,
     )
 
 
@@ -13280,6 +13344,8 @@ class ImportCommitResponse(BaseModel):
     # ops apply asynchronously by design.
     provider_warning: str | None = None
     skipped: list[str] = Field(default_factory=list)
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 def _resolve_zone_name(body: ImportPreviewRequest, existing_zone: DNSZone | None) -> str:
@@ -13671,6 +13737,8 @@ async def import_zone_commit(
     target_serial, op_rows, provider_warning = await _queue_import_ops(
         db, zone, deletes=delete_payloads, updates=update_rows, creates=create_rows
     )
+    await db.flush()
+    zone_warning = await apex_ns_warning(db, zone)
 
     db.add(
         AuditLog(
@@ -13745,6 +13813,7 @@ async def import_zone_commit(
         conflict_strategy=body.conflict_strategy,
         provider_warning=provider_warning,
         skipped=diff.skipped,
+        zone_warning=zone_warning,
     )
 
 
@@ -13999,6 +14068,8 @@ class SheetImportCommitResponse(BaseModel):
     skipped: list[SheetRowIssue] = Field(default_factory=list)
     target_serial: int | None = None
     provider_warning: str | None = None
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 def _validation_message(exc: ValidationError) -> str:
@@ -14427,6 +14498,8 @@ async def import_zone_spreadsheet_commit(
     target_serial, op_rows, provider_warning = await _queue_import_ops(
         db, zone, deletes=delete_payloads, updates=update_rows, creates=create_rows
     )
+    await db.flush()
+    zone_warning = await apex_ns_warning(db, zone)
 
     db.add(
         AuditLog(
@@ -14480,6 +14553,7 @@ async def import_zone_spreadsheet_commit(
         skipped=[_sheet_issue(i) for i in plan.skipped],
         target_serial=target_serial,
         provider_warning=provider_warning,
+        zone_warning=zone_warning,
     )
 
 
