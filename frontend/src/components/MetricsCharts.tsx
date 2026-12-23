@@ -15,7 +15,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { formatApiError } from "@/lib/api";
-import { isRefused } from "@/lib/refusal";
+import { isRefused, pollUnlessRefused } from "@/lib/refusal";
 import {
   Area,
   AreaChart,
@@ -141,7 +141,7 @@ export function DNSQueryRateCard({
     queryKey: ["metrics", "dns", win, scopedId ?? ""],
     queryFn: () =>
       metricsApi.dnsTimeseries({ window: win, server_id: scopedId }),
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessRefused(60_000),
   });
 
   const points = (data?.points ?? []).map((p) => ({
@@ -299,7 +299,7 @@ export function DHCPTrafficCard({
     queryKey: ["metrics", "dhcp", win, scopedId ?? ""],
     queryFn: () =>
       metricsApi.dhcpTimeseries({ window: win, server_id: scopedId }),
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessRefused(60_000),
   });
 
   const points = (data?.points ?? []).map((p) => ({

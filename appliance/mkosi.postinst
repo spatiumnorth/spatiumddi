@@ -76,6 +76,8 @@ for unit in chrony.service ssh.service \
             spatiumddi-netif-tick.timer \
             spatiumddi-optin-services-boot.service \
             spatium-firewall-reload.path \
+            spatium-cluster-scope.service \
+            spatium-cluster-scope-watch.service \
             spatiumddi-firewall-revert.timer \
             spatiumddi-image-prune.timer \
             spatiumddi-image-unpack.service \
@@ -325,6 +327,8 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatium-live-bootstrap"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-slot-upgrade"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-console"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-etc-reconcile"
+# ExecStart of spatium-cluster-scope.service and its -watch unit.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatium-cluster-scope"
 # #1016 — nmtui drift report + adopt-back. Invoked by the console
 # around F4; without the exec bit the console's --check silently
 # reports "no managed profile" and the warning never appears.

@@ -55,6 +55,7 @@ import { cn } from "@/lib/utils";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { isValidTimeZone, timeZoneSuggestions } from "@/lib/timezones";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 // ─────────────────────────────────────────────────────────────────────
 // Scheduled Wake-on-LAN (#586 Phase 1) — Tools page.
@@ -3344,7 +3345,7 @@ function SendStep({
   const appliancesQ = useQuery({
     queryKey: ["appliance-approval-list"],
     queryFn: () => applianceApprovalApi.list(),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
     staleTime: 15_000,
   });
   const onlineAppliances = useMemo(

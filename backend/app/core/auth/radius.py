@@ -23,6 +23,7 @@ from pyrad.client import Timeout as PyradTimeout
 from pyrad.dictionary import Dictionary
 from pyrad.packet import AccessAccept, AccessReject, AccessRequest
 
+from app.core.auth.backup_list import split_backup_list
 from app.core.auth.user_sync import ExternalAuthResult
 from app.core.crypto import decrypt_dict
 from app.models.auth_provider import AuthProvider
@@ -75,15 +76,6 @@ def _parse_host_port(entry: str, default_port: int) -> tuple[str, int]:
     return s, default_port
 
 
-def _split_backup_list(raw: Any) -> list[str]:
-    """Accept either a list of strings or a comma/newline-separated string."""
-    if isinstance(raw, list):
-        return [str(h).strip() for h in raw if str(h).strip()]
-    if isinstance(raw, str):
-        return [tok.strip() for tok in raw.replace("\n", ",").split(",") if tok.strip()]
-    return []
-
-
 @dataclass
 class RADIUSConfig:
     server: str
@@ -124,7 +116,7 @@ class RADIUSConfig:
         return cls(
             server=server,
             port=port,
-            backup_servers=_split_backup_list(cfg.get("backup_servers")),
+            backup_servers=split_backup_list(cfg.get("backup_servers")),
             secret=secret_s.encode(),
             timeout=timeout,
             retries=retries,

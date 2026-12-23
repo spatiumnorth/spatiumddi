@@ -63,7 +63,7 @@ from app.db import task_connect_args
 from app.models.audit import AuditLog
 from app.models.audit_forward import AuditForwardTarget
 from app.models.settings import PlatformSettings
-from app.services import dispatch_db
+from app.services import dispatch_db, forward_status
 from app.services.after_commit_dispatch import dispatch
 from app.services.audit_redact import redact_audit_payload, redact_audit_value
 from app.services.forward_secrets import redact, reveal, secret_url_in_flight, url_display
@@ -129,7 +129,7 @@ def _serialize(row: AuditLog) -> dict[str, Any]:
         "auth_source": row.auth_source,
         # The address the request came from, as the row holds it (#6069).
         # ``None`` when the row records none: worker and beat changes, and
-        # the many handlers that do not set it.
+        # rows written before #6076.
         "source_ip": str(row.source_ip) if row.source_ip else None,
         "changed_fields": row.changed_fields or [],
         "old_value": row.old_value,
@@ -1115,7 +1115,9 @@ async def _deliver_to_target(
     FAILED. Never raises — a transport failure is a FAILED outcome,
     logged here exactly as it was when the exception was swallowed. When
     ``reasons`` is given, the failure's redacted reason is appended to it
-    (the "Test target" probe shows it, #3931).
+    (the "Test target" probe shows it, #3931). The outcome of a target that
+    has a row is stored on it through ``forward_status`` (#6036), with that
+    same reason.
 
     This is the ONE function every forwarded event reaches a transport
     through — audit rows, alert events, the AI digest and the "Test
@@ -1128,6 +1130,13 @@ async def _deliver_to_target(
     if not _target_accepts(target, payload):
         return FILTERED
     kind = target.get("kind")
+
+    def _failed(reason: str) -> str:
+        if reasons is not None:
+            reasons.append(reason)
+        forward_status.report(target, ok=False, error=reason)
+        return FAILED
+
     try:
         if kind == "syslog":
             message = render_for_target(
@@ -1159,9 +1168,7 @@ async def _deliver_to_target(
                     "audit_forward_smtp_missing_config",
                     target=target.get("name"),
                 )
-                if reasons is not None:
-                    reasons.append("SMTP host, sender address and recipients must all be set")
-                return FAILED
+                return _failed("SMTP host, sender address and recipients must all be set")
             subject, email_body = _smtp_subject_body(payload)
             await _send_smtp(
                 target["smtp_host"],
@@ -1182,19 +1189,14 @@ async def _deliver_to_target(
                 target=target.get("name"),
                 kind=kind,
             )
-            if reasons is not None:
-                reasons.append(f"unknown target kind {kind!r}")
-            return FAILED
+            return _failed(f"unknown target kind {kind!r}")
     except Exception as exc:  # noqa: BLE001
-        if reasons is not None:
-            reasons.append(
-                _failure_reason(
-                    exc,
-                    target.get("url") or "",
-                    target.get("auth_header") or "",
-                    target.get("smtp_password") or "",
-                )
-            )
+        reason = _failure_reason(
+            exc,
+            target.get("url") or "",
+            target.get("auth_header") or "",
+            target.get("smtp_password") or "",
+        )
         logger.warning(
             "audit_forward_target_failed",
             target=target.get("name"),
@@ -1203,7 +1205,8 @@ async def _deliver_to_target(
             # the credential (#1502).
             error=redact(str(exc), target.get("url") or "", target.get("auth_header") or ""),
         )
-        return FAILED
+        return _failed(reason)
+    forward_status.report(target, ok=True)
     return DELIVERED
 
 
@@ -1366,6 +1369,16 @@ async def _forward_config_from(
     return syslog_cfg, webhook_cfg
 
 
+def _report_unreadable(t: AuditForwardTarget, what: str) -> None:
+    """A target skipped because its stored secret will not decrypt delivers
+    nothing, so it is failing (#6036)."""
+    forward_status.report(
+        {"id": str(t.id), "rev": t.modified_at, "kind": t.kind},
+        ok=False,
+        error=f"The stored {what} cannot be decrypted. Enter it again and save.",
+    )
+
+
 async def _load_targets() -> list[dict[str, Any]]:
     """Return every enabled target as a dict. Includes a fallback from
     the legacy flat settings when the targets table is empty, so existing
@@ -1389,6 +1402,8 @@ async def _load_targets_held() -> list[dict[str, Any]]:
         if t.kind == "syslog" and t.host:
             out.append(
                 {
+                    "id": str(t.id),
+                    "rev": t.modified_at,
                     "name": t.name,
                     "kind": "syslog",
                     "format": t.format,
@@ -1406,9 +1421,12 @@ async def _load_targets_held() -> list[dict[str, Any]]:
             # like an SMTP password below.
             url = reveal(t.url_encrypted, field="url", target=t.name)
             if not url:
+                _report_unreadable(t, "webhook URL")
                 continue
             out.append(
                 {
+                    "id": str(t.id),
+                    "rev": t.modified_at,
                     "name": t.name,
                     "kind": "webhook",
                     "webhook_flavor": t.webhook_flavor or "generic",
@@ -1436,9 +1454,12 @@ async def _load_targets_held() -> list[dict[str, Any]]:
                         target=t.name,
                         error=str(exc),
                     )
+                    _report_unreadable(t, "SMTP password")
                     continue
             out.append(
                 {
+                    "id": str(t.id),
+                    "rev": t.modified_at,
                     "name": t.name,
                     "kind": "smtp",
                     "smtp_host": t.smtp_host,

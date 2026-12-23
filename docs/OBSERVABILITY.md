@@ -423,6 +423,27 @@ AuditLog
   error_detail: str (nullable)
 ```
 
+**Where a change came from (#6076).** Every row written while the API
+serves a request carries that request's `source_ip` and `user_agent`:
+
+- `source_ip` is the client of the request. Behind a trusted reverse
+  proxy it is the proxy's `X-Real-IP`; over the api pod's TLS listener it
+  is the address the listener accepted the connection from. A header from
+  any other peer is ignored, and a value that is not an IP address is not
+  recorded.
+- A request made with an API token, by an agent or a supervisor, over the
+  MCP endpoint, or by clicking **Apply** in the Operator Copilot records
+  the address of whoever made that call.
+- An **approved change request** is executed by the approver's request, so
+  the rows of the change carry the approver's address. The requester's
+  address is on the earlier `change_request` row.
+- A change made by a worker or the scheduler (including a scheduled change
+  applied later, and the expiry of a change request) has neither: both
+  are `null`. So do rows written before this was recorded; they are not
+  backfilled.
+
+Both columns are part of the row's hash, set before it is computed.
+
 ### Audit Log UI
 
 Available at `/admin/audit`:
@@ -472,12 +493,9 @@ redacted the same way.
 generic webhook send these names as they are.
 
 `source_ip` is the address the audit row holds: the client of the
-request, which behind a trusted reverse proxy is the proxy's
-`X-Real-IP`. It is `null` when the row has none. Not every row records
-an address: sign-in and account security events, refused requests and
-appliance registration do, while most ordinary create / update / delete
-rows do not, and neither does a change made by a worker or the
-scheduler. **Test** sends your own address.
+request (see *Where a change came from* above). It is `null` when the
+row has none: a change made by a worker or the scheduler, or a row
+written before addresses were recorded. **Test** sends your own address.
 
 | Output | Where the source address goes |
 |---|---|
@@ -596,6 +614,43 @@ CEF and LEEF carry the same severity on their own **numeric** scales
 about how severe the same event was. LEEF's `sev` is new — LEEF 2.0
 defines it as an integer 1–10, and a word there is not something QRadar
 can map, so it would have left every alert at default severity.
+
+**Delivery status (#6036).** Each target keeps its last delivery result:
+`last_success_at`, `last_failure_at`, `failing_since` and `last_error` (the
+sentence **Test** shows, with secrets removed). The API returns them with a
+`delivery_state`, the Settings list shows them, and so does the copilot tool
+`find_audit_forward_targets`.
+
+| `delivery_state` | Meaning |
+|---|---|
+| `ok` | The latest known result is a delivery. |
+| `failing` | The latest known result is a failure; `failing_since` is when the run of failures began. |
+| `not_tried` | Nothing has been sent since the target was added or its connection settings changed. |
+| `unconfirmed` | UDP syslog. UDP cannot confirm arrival, so it is never reported as working. A send that fails locally (the name does not resolve, no route) still shows `failing`. |
+
+- **Console notice.** A superadmin (the only user who can read the targets)
+  sees a notice on every page while an **enabled** target has been failing for
+  a minute or more with no success, so one lost delivery that another makes
+  good within that minute is not announced. A target that succeeds again
+  within a minute of each failure is never announced; the list shows its
+  latest result. It can take about two minutes to appear or clear. It goes away after a successful delivery or **Test**, or when the
+  target is disabled or deleted. A target that fails and then has nothing more
+  to send stays failing until it next sends; use **Test**.
+- **Reset.** Changing how a target connects (kind, format, host, port,
+  protocol, TLS or SMTP settings, URL or a secret), or enabling it again,
+  clears the stored result. Renaming it or changing its filters does not.
+  Restoring a backup clears every stored result.
+- **Saving a target is itself an audit event**, sent to that target unless its
+  filters drop it, so a new result often appears right after a save.
+- **After an upgrade**, press **Test** on each email target (and any other you
+  rely on): a target that has sent nothing yet cannot be reported as failing.
+- **Limits.** Writes are merged and rate limited: a change of state is stored
+  within about five seconds, a time is refreshed at most once a minute, and a
+  process that stops in between can lose its last result. An event a target's
+  filters drop is not a delivery and changes nothing. The pre-multi-target
+  flat settings, used only when no target exists, keep no result. Events still
+  record `delivered_smtp: false` and the like, and the log line
+  `audit_forward_target_failed` is unchanged.
 
 **Per-target filters.**
 - `min_severity` — drop events below this bucket (info / warn /
@@ -743,7 +798,11 @@ delivers. Failures retry with exponential backoff
 operator review.
 
 **Wire format.**
-- Body: full audit-row JSON snapshot.
+- Body: full audit-row JSON snapshot: `event_id`, `event_type`,
+  `occurred_at`, `actor` (`user_id`, `display_name`, `auth_source`),
+  `resource` (`type`, `id`, `display`), `action`, `result`, `source_ip`
+  (the address the request came from, `null` when the row has none),
+  `old_value`, `new_value` and `changed_fields`.
 - Headers: `Content-Type: application/json`,
   `User-Agent: SpatiumDDI/<ver>`,
   `X-SpatiumDDI-Event: <event_type>`,
@@ -1340,6 +1399,16 @@ rule and subject); events resolve automatically when the subject
 clears. Delivery reuses the **Audit Event Forwarding** syslog +
 webhook targets — one SIEM destination for both audit and alerts.
 
+While an event stays open its `message` is kept current, without
+notifying again (delivery happens on open and on a severity raise).
+For a rule that judges a magnitude against a threshold or a score (subnet
+and pool occupancy, packet and query rates, node pressure, the DNS threat
+rules, the appliance disk and storage rules and the like) the message stays
+as it was when the event opened or last escalated, and ends in
+`[now: ...]` with what has changed since (#2839). For every other rule the
+message is the latest one in full, so a time such as "answered on the wire
+at ..." is the latest answer (#4720, #4934, #6124).
+
 A pass is built to fail safely (#2261). Each rule runs in its own
 savepoint, so a rule whose query errors or times out is logged as
 `alert_rule_eval_failed` and skipped while the rest of the pass
@@ -1597,6 +1666,7 @@ multi-target delivery with pluggable wire formats.
 - Multi-target syslog (UDP / TCP / TLS), HTTP webhook, SMTP email, Slack / Teams / Discord chat
 - Wire formats: RFC 5424 JSON, CEF, LEEF, RFC 3164, JSON lines
 - Per-target filters
+- Per-target delivery status, with a console notice while a target is failing
 
 ### Typed-event webhooks
 

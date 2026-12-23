@@ -532,7 +532,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Fortinet firewall not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "api_token": body.api_token},
+            {
+                "host": body.host,
+                "port": body.port,
+                "api_token": body.api_token,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"api_token": stored.api_token_encrypted},
         )

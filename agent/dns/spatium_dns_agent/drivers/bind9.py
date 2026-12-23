@@ -1291,6 +1291,15 @@ def _zone_line_refusal(name: Any, value: Any) -> str | None:
     return None
 
 
+def _wildcard_ns_refusal(name: str, rtype: str) -> str | None:
+    """#6098 — BIND refuses a whole zone that holds an NS record at a wildcard
+    owner (``*`` / ``*.x``). The control plane refuses it now; a row stored
+    before it did is left out, so the rest of the zone loads."""
+    if rtype == "NS" and str(name).split(".", 1)[0] == "*":
+        return "BIND does not allow an NS record at a wildcard name (RFC 4592)"
+    return None
+
+
 def _wire_value(rtype: str, value: str, fields: dict[str, Any]) -> str:
     """Compose one RR's presentation form from a record-op payload.
 
@@ -4894,7 +4903,9 @@ class Bind9Driver(DriverBase):
             # character in either field starts a second record of the value's
             # choosing. No legal owner or rdata carries one, so the row is
             # left out and reported, as an unparseable one is below.
-            line_refusal = _zone_line_refusal(name_field, value)
+            line_refusal = _zone_line_refusal(name_field, value) or _wildcard_ns_refusal(
+                name_field, rtype
+            )
             if line_refusal is not None:
                 zname = (zone.get("name") or "").rstrip(".")
                 log.warning(

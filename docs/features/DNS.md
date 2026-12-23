@@ -2433,6 +2433,8 @@ The UI surfaces per-server results with zones-imported / zones-pushed / errors, 
 
 **Apex NS (#1857).** An agent-managed BIND9 or Technitium server serves the zone's own apex NS rows as its NS set, so drift reads the apex NS from it and compares the two: an NS set changed on the server, or an NS change the agent has not applied, shows as drift. When the zone has no apex NS rows, the NS set the server answers with (its Primary NS or placeholder, or a provider's name servers) is its own and is not reported. When the read carries no apex NS at all (an operator's own BIND9, Windows over a zone transfer), the stored rows are left out, since they would otherwise read "missing on server" forever. NS records below the apex are always compared. Import and Sync with Servers never read the apex NS. Sync's push set follows the same rule (#1893): a stored apex NS is left out of the push to a server whose read carries no apex NS, instead of being pushed again on every run (on agent-managed BIND9 that push failed for want of a TSIG key each time); a provider read that does carry the apex NS is compared like any record. The apex NS an import brings in is covered in MIGRATION.md (#1892).
 
+**Each copy is compared with what it is meant to hold (#6024).** On a BIND9 group with views (operator views, or the views made for pool members limited to client networks, §17), a transfer returns one view's copy, and that copy leaves some saved records out by design: a record scoped to another view, or a member served only to its client networks. Drift and Sync with Servers compare the copy with the records its view renders, then read, with each view's own transfer key, the other views that hold the remaining records. A record missing from a view that should serve it is still reported, and pushed. A record only one of those other copies serves, and SpatiumDDI does not hold, is listed as extra and the view is named in a warning. A view that cannot be read is named in the report's warnings, its records are not checked, and a server that would otherwise read `ok` reads `error`. That includes the view read first: when the server does not know its transfer key but knows another view's, the copy a fallback key returns is another view's and is not used. Drift compares the other views only, and Sync with Servers fails for that zone, naming the view, with nothing imported or pushed. A server that knows no view key at all (an agent from before them) is read with the group key as before. A member scoped to a Site with no subnets is served to nobody, so it is neither reported missing nor pushed. When the transfer cannot be addressed to a view (an agent without view keys), records that only some views hold are listed with status `drift`, not `behind`, and Sync does not push members limited to client networks.
+
 **What a server's status means (#3198).** The per-server status in the drift report (the zone's **Drift** tab, `GET …/zones/{id}/drift`, the `find_dns_zone_drift` copilot tool) answers two separate questions. `error` / `unsupported`: the transfer failed or the driver cannot do one, and nothing was compared. For a server whose zone was read, the status says whether it is serving the zone as saved. `ok`: no saved record is missing, nothing extra is served, and the server's last reported serial (the zone's server state) is not below the zone's target. A serial *ahead* of the target is not a fault: an inline-signed BIND9 zone serves the signed copy's serial, which signing moves past ours on its own. `syncing`: the zone changed less than two minutes ago and the server has not reached the serial carrying that change yet, so a missing record or a lower serial is a change still on its way. `behind`: a saved record is not being served, or the serial is below the target, and the server has had those two minutes (a server that reports the target serial and still lacks a record is behind at once). `drift`: not behind, but the record sets differ: the host serves records SpatiumDDI does not hold (typically a manual change on the host), or, under DNS views, a difference the transfer cannot attribute to this server's copy. DNSSEC signing records, including BIND9's private `TYPE65534` signing-state record, are never compared. Each entry carries a `reason`, the server's `current_serial` (null when it has not reported) and the `target_serial`. Treat any status other than `ok` as not ok.
 
 Manual drift checks from the subnet / block / space side use **Check DNS Sync** which only covers IPAM-managed records (A/AAAA/PTR). The group-level reconciliation covers everything in a zone.
@@ -2624,6 +2626,14 @@ most of these feed the IPAM / DNS / DHCP UI error banners directly.
   `backend/app/api/v1/dns/router.py:944` (create) / `:963` (update) — and
   the same validator on GSLB pool members at
   `backend/app/api/v1/dns/pool_router.py:140`. See §18.
+- **No NS record at a wildcard name**
+  ([#6098](https://github.com/spatiumnorth/spatiumddi/issues/6098)). `*` and
+  `*.x` are refused for NS (422 on every record write path; an import skips the
+  row and says so): a delegation cannot be a wildcard (RFC 4592), and BIND
+  refuses the whole zone that holds one. A pull from a server leaves it out
+  too. Every other record type is allowed at
+  a wildcard. A row stored earlier is left out of the zone by the BIND9 agent
+  and reported on the server (§18.2); it can be renamed or deleted.
 - **Bare-name rdata targets.** The target of a CNAME / MX / NS / SRV / PTR /
   DNAME record is validated as an FQDN. `422` at
   `backend/app/api/v1/dns/router.py:1133`.
@@ -2979,7 +2989,8 @@ server actually loads is written by the **agent**
 does not strip: a record whose owner is blank or contains whitespace or a
 control character, or whose value contains a newline or other control
 character, is **left out** and reported through the partial-apply channel,
-like a record whose rdata does not parse (#2510). Stripping would publish a
+like a record whose rdata does not parse (#2510). So is an NS record at a
+wildcard name (#6098), which BIND would refuse the whole zone over. Stripping would publish a
 different record than the one stored; a blank owner in particular renders a
 line that starts with whitespace, which BIND reads as another record at the
 previous owner.
