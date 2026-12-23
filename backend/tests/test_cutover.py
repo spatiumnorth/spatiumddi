@@ -545,7 +545,7 @@ async def test_dns_parity_pull_failure_is_reported_not_raised(
 async def test_dns_parity_skips_types_the_read_path_cannot_see(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Path-B pull cannot emit CAA, so a CAA row in the DB must not be
+    """A Path-B pull cannot emit LOC, so a LOC row in the DB must not be
     reported as a difference — that would send the operator to "fix" a record
     that is already correct on both sides."""
     _g, source, _m, zone = await _dns_side(db_session, import_source="windows_dns")
@@ -553,7 +553,7 @@ async def test_dns_parity_skips_types_the_read_path_cannot_see(
     source.credentials_encrypted = b"not-really-encrypted-but-truthy"
     db_session.add_all(
         [
-            DNSRecord(zone_id=zone.id, name="@", record_type="CAA", value='0 issue "le.org"'),
+            DNSRecord(zone_id=zone.id, name="@", record_type="LOC", value="51 30 N 0 7 W 0m"),
             DNSRecord(zone_id=zone.id, name="www", record_type="A", value="10.0.0.1"),
         ]
     )

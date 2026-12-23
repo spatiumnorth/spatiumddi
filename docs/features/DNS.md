@@ -2429,7 +2429,7 @@ The UI surfaces per-server results with zones-imported / zones-pushed / errors, 
 
 **Technitium's own apex NS is not imported (#1696, #1809).** The agentless `technitium_api` pull returns the NS Technitium writes at the apex of every primary zone it creates; Sync leaves it out and drift does not list it as extra. An apex NS the zone really holds in SpatiumDDI is still compared like any other record, and an NS below the apex (a delegation) is always handled normally.
 
-**Name targets are read the way the driver reads them (#1794).** A CNAME / DNAME / NS / PTR / MX / SRV / NAPTR / SVCB / HTTPS target with no trailing dot is relative to the zone on BIND9, Technitium (both drivers) and Windows without WinRM credentials, so `a.b` means `a.b.<zone>.`; on the cloud drivers and Windows over WinRM the name is taken as given, so `a.b` is already absolute. Drift and sync compare on that reading, so neither reports a false difference nor imports a duplicate.
+**Name targets are read the way the driver reads them (#1794).** A CNAME / DNAME / NS / PTR / MX / SRV / NAPTR / SVCB / HTTPS target with no trailing dot is relative to the zone on BIND9, Technitium (both drivers) and Windows without WinRM credentials, so `a.b` means `a.b.<zone>.`; on the cloud drivers and Windows over WinRM the name is taken as given, so `a.b` is already absolute. A single label (`host1`) means a name in the zone on every driver; over WinRM the Windows driver writes it out in full ([#6162](https://github.com/spatiumnorth/spatiumddi/issues/6162)). Drift and sync compare on that reading, so neither reports a false difference nor imports a duplicate. An earlier version published a single label at the root (`host1.`): the drift report shows it, and **Sync with Servers** replaces it with the name in the zone instead of importing it as a second value.
 
 **Apex NS (#1857).** An agent-managed BIND9 or Technitium server serves the zone's own apex NS rows as its NS set, so drift reads the apex NS from it and compares the two: an NS set changed on the server, or an NS change the agent has not applied, shows as drift. When the zone has no apex NS rows, the NS set the server answers with (its Primary NS or placeholder, or a provider's name servers) is its own and is not reported. When the read carries no apex NS at all (an operator's own BIND9, Windows over a zone transfer), the stored rows are left out, since they would otherwise read "missing on server" forever. NS records below the apex are always compared. Import and Sync with Servers never read the apex NS. Sync's push set follows the same rule (#1893): a stored apex NS is left out of the push to a server whose read carries no apex NS, instead of being pushed again on every run (on agent-managed BIND9 that push failed for want of a TSIG key each time); a provider read that does carry the apex NS is compared like any record. The apex NS an import brings in is covered in MIGRATION.md (#1892).
 
@@ -2450,7 +2450,7 @@ SpatiumDDI supports Windows Server DNS as an **agentless** backend in two tiers 
 | **Path A** | Always available | Record CRUD, AXFR pull | RFC 2136 + dnspython over UDP/TCP 53 |
 | **Path B** | `DNSServer.credentials_encrypted` set | Zone create / delete, `Get-DnsServerResourceRecord`-based pull (AXFR-free), server-level probes | WinRM + `DnsServer` PowerShell module over 5985/5986 |
 
-Record writes always ride RFC 2136 — Path B is not used for per-record writes (to avoid paying the PowerShell-per-record cost on hot writes). Zone topology writes use Path B when credentials are present, otherwise SpatiumDDI can't create zones on Windows (create them manually in DNS Manager, then click **Sync with Servers**).
+With credentials, record writes go over WinRM too (batched per zone); without them they ride RFC 2136. Zone topology writes need Path B, otherwise SpatiumDDI can't create zones on Windows (create them manually in DNS Manager, then click **Sync with Servers**).
 
 ### 13.1 When to choose which
 
@@ -2493,6 +2493,13 @@ Both are idempotent — the driver guards with `Get-DnsServerZone -ErrorAction S
 
 When AD-integrated zones refuse AXFR (the default ACL), Path B pulls records via `Get-DnsServerResourceRecord -ZoneName "…"`. The driver normalises the output (`HostName`, `Type`, `TTL`, `Value`, optional `Priority` / `Weight` / `Port`) into the neutral `RecordData` shape. SOA and apex NS are filtered out.
 
+**Record writes:** A, AAAA, CNAME, MX, SRV, PTR, NS, TXT, CAA, SSHFP, NAPTR and TLSA ([#6167](https://github.com/spatiumnorth/spatiumddi/issues/6167)).
+
+- A write replaces the records at one name and type. If Windows refuses any of them, the previous records are put back and the op fails with Windows' message ([#6163](https://github.com/spatiumnorth/spatiumddi/issues/6163)).
+- The zone's own (apex) NS records are never replaced as a set: SpatiumDDI adds the name servers it holds and removes one only when you delete it, so the NS records Windows created stay. It never removes the last one ([#6156](https://github.com/spatiumnorth/spatiumddi/issues/6156)).
+- A TXT value over 254 bytes is published as several strings and read back as one value ([#6166](https://github.com/spatiumnorth/spatiumddi/issues/6166)). An explicit split (`"one" "two"`) keeps its strings; each may be at most 254 bytes. Longer and NAPTR records are added with `dnscmd.exe`, which ships with the DNS role.
+- A TXT set whose strings cannot all be read from the server is not overwritten.
+
 **Zone list:**
 
 `Get-DnsServerZone | Where { -not $_.IsAutoCreated }` returns every non-system zone. Feeds the group-level "Sync with Servers" step 1.
@@ -2501,7 +2508,6 @@ When AD-integrated zones refuse AXFR (the default ACL), Path B pulls records via
 
 | Not yet | Reason |
 |---|---|
-| Per-record writes via WinRM | Paying a PowerShell round-trip per record is too slow for hot writes. RFC 2136 stays the write path. |
 | GSS-TSIG (Kerberos-signed RFC 2136) | Lets Path A work against "Secure only" zones without changing them. On the roadmap. |
 | SIG(0) authentication | Niche; not prioritised. |
 | Server-level options (forwarders, recursion, allow-query) | Out of scope for agentless Windows — Windows manages these via Registry + DNS MMC. |

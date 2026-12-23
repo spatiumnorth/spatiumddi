@@ -12083,7 +12083,12 @@ async def update_record(
             "weight": record.weight,
             "port": record.port,
         }
-        if name_changed:
+        # #6156 — Windows never replaces its apex NS set, so an edited apex NS
+        # value has to be retracted by name, like a renamed record.
+        apex_ns_repoint = (
+            record.record_type == "NS" and record.name == "@" and record.value != before_value
+        )
+        if name_changed or apex_ns_repoint:
             # #1773 — a rename is delete-at-old-name + create-at-new-name: an
             # "update" replaces the RRset AT the new name and never touches
             # the old one, so the old name stayed served (#492 fixed only the

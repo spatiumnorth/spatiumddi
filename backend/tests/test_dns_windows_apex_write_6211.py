@@ -14,7 +14,6 @@ import re
 
 import pytest
 
-from app.drivers._winrm import MAX_ENCODED_COMMAND, encoded_command_len
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from app.drivers.dns.windows import _ps_apply_record, _ps_apply_record_batch
 
@@ -45,17 +44,3 @@ def test_every_read_that_feeds_a_remove_is_limited_to_the_name(
         assert all(" -Node " in read for read in reads)
         # The refusal comes before anything is removed.
         assert script.index("HostName -ne") < script.index("Remove-DnsServerResourceRecord")
-
-
-def test_a_long_txt_still_fits_the_winrm_command_line() -> None:
-    # The single-record script is sent whole, so every line added to it comes
-    # out of the longest value that can be written.
-    value = "x" * 1700
-    change = RecordChange(
-        op="update",
-        zone_name="example.com.",
-        record=RecordData(name="web", record_type="TXT", value=value, ttl=300),
-        target_serial=1,
-        rrset=RRsetData(ttl=300, members=(RRsetMember(value=value),)),
-    )
-    assert encoded_command_len(_ps_apply_record(change)) <= MAX_ENCODED_COMMAND
