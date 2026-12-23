@@ -1,0 +1,3 @@
+### Fixed
+
+- SAML sign-in works with a Shibboleth IdP at its default settings. The SP metadata offers an encryption key when an SP certificate and key are set, and no longer expires after two days; the sign-in request no longer demands password authentication; several IdP signing certificates can be trusted during a key rollover; "Test" on a federation aggregate reports the configured entity ID; and a reply that cannot be read lands on the login page instead of an error 500, with the identity provider's status code in the log. Each SAML provider can now ask for a persistent NameID, and the SP certificate has a field in the provider form (#6285).

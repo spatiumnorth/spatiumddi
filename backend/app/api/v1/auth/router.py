@@ -1867,6 +1867,8 @@ _LOGIN_ERROR_REASONS = frozenset(
         "saml_state_mismatch",
         "saml_assertion_rejected",
         "saml_rejected",
+        "saml_idp_refused",
+        "saml_response_unreadable",
         # Either redirect flow, for an account an admin disabled (#1242)
         "account_disabled",
         # Fallback
@@ -2337,7 +2339,12 @@ async def _saml_enrol_callback(
                 raise SAMLServiceError("assertion has already been used")
             result = consumed.result
         except SAMLServiceError as exc:
-            logger.warning("saml_enrol_reauth_failed", provider=provider.name, error=str(exc))
+            logger.warning(
+                "saml_enrol_reauth_failed",
+                provider=provider.name,
+                error=str(exc),
+                idp_status=list(exc.idp_status),
+            )
             failure = "idp_rejected"
     return await _complete_enrol_reauth(
         db, request, provider, flow, identity=result, failure=failure
@@ -2412,7 +2419,12 @@ async def saml_callback(
                 "already been used to sign in"
             )
     except SAMLServiceError as exc:
-        logger.warning("saml_assertion_rejected", provider=provider.name, error=str(exc))
+        logger.warning(
+            "saml_assertion_rejected",
+            provider=provider.name,
+            error=str(exc),
+            idp_status=list(exc.idp_status),
+        )
         db.add(
             AuditLog(
                 user_display_name="<unknown>",
@@ -2424,11 +2436,15 @@ async def saml_callback(
                 resource_id=str(provider.id),
                 resource_display=provider.name,
                 result="error",
-                new_value={"reason": "saml_rejected", "detail": str(exc)[:500]},
+                new_value={
+                    "reason": "saml_rejected",
+                    "detail": str(exc)[:500],
+                    **({"idp_status": list(exc.idp_status)} if exc.idp_status else {}),
+                },
             )
         )
         await db.commit()
-        return _login_error_redirect("saml_assertion_rejected")
+        return _login_error_redirect(exc.login_error)
 
     try:
         user = await sync_external_user(db, provider, consumed.result)
