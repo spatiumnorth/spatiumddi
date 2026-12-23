@@ -119,12 +119,13 @@ def refuse_api_token_auth(request: Request) -> None:
     """403 when the caller authenticated with an API token (#4738).
 
     Collecting a rotated successor secret must need an interactive session:
-    otherwise a leaked token could renew itself forever.
+    otherwise a leaked token could renew itself forever. The agent-key
+    overlap routes use it for the same reason.
     """
     if getattr(request.state, "api_token_id", None) is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Collecting a rotated secret needs an interactive session, not an API token.",
+            detail="This needs an interactive session, not an API token.",
         )
 
 

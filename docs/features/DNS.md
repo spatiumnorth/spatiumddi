@@ -924,6 +924,29 @@ DNSServerOptions.dnsdist_dynblock_seconds: int           -- dynamic block durati
 - **Deploy the front:** compose `--profile dns-powerdns-with-dnsdist` (alongside `--profile dns-powerdns`); point DNS clients at the front (host `:5455` in the dev compose). **docker-compose only for now** — the k8s/appliance front (a dnsdist Deployment fronting the hostNetwork pdns DaemonSet) is a follow-up.
 - UI: **DNS → a server group → Options → "dnsdist front (PowerDNS)"** card. MCP `find_dns_rate_limit_settings` reports the dnsdist posture alongside RRL.
 
+### 3.9a dnstap and per-zone statistics (BIND9, issue #5974)
+
+Two kinds of query telemetry, both off by default.
+
+**dnstap** (group **Options** → *dnstap*, `PUT /dns/groups/{id}/options` `dnstap`) is a binary feed of queries and responses, cheaper per query than query logging. `named` writes it to a fixed unix socket, and the DNS agent reads it, keeps what the group asked for and writes it to one target:
+
+| Target | Where | Notes |
+|---|---|---|
+| `file` (default) | `/var/log/named/dnstap.log` in the DNS server's container | JSON lines, or raw dnstap frames (`format: dnstap`, read with `dnstap-read`). Rotated at `file_max_mb` (10) keeping `file_keep` (5) files, so at most `file_max_mb × file_keep` on disk. The files live in the container, not on a volume: they are **lost when the container is recreated** (an upgrade does that) |
+| `tcp` | your collector | JSON lines, unencrypted; reconnects after 5 s while the collector is away |
+| `syslog` | your collector | one RFC 5424 datagram per record, UDP |
+
+- **Message types**: `auth`, `client`, `resolver`, `forwarder`, `update`, each optionally `-query` or `-response` (the API takes the suffixed forms). BIND classifies a message by its recursion-desired bit, so an authoritative server answers most queries as `client-response` and `auth` alone misses them. The default is `auth` + `client`.
+- **Zones** keeps only names at or under the listed zones; **sample rate** keeps one query (and its response) in N.
+- Changing the types, the target or switching dnstap off takes a reconfigure, not a restart. The socket path never changes.
+- A config apply that reloads `named` makes it reopen dnstap, and it reconnects only when the next records are due: expect the first second or two of traffic after such a change to be missing. dnstap is telemetry, not an audit trail.
+- **Nothing blocks a query.** `named` queues frames in a fixed buffer and drops them when a reader is slow; the agent keeps at most 5,000 records (8 MiB) in memory and drops beyond that, counting them (`dnstap_dropping` in the agent log). A full or read-only filesystem, or a collector that is away, drops records too.
+- **Cost.** In a load test, switching dnstap on cost about 15–30% of peak queries a second (test machine busy, `named` and the agent sharing its cores). The agent decodes every message in Python (about 60,000 a second on one free core; raw `dnstap` frames with no filter or sampling are not decoded). When it falls behind, `named` drops records without the agent seeing them, so a busy server's feed is incomplete.
+- **Not on the UBI (OpenShift) image**: its `named` is built without dnstap. The agent leaves the statements out, logs `dnstap_not_in_this_build` and says so to the control plane: the group's Options tab names the server, and switching dnstap on is refused when no BIND9 server of the group can run it.
+- PowerDNS and Technitium groups refuse it. An agent older than this release ignores it.
+
+**Per-zone statistics** (a zone's *Per-zone query statistics* box, `statistics_enabled` on the zone) graph one zone's queries in each server's **Stats** tab, and are served by `GET /metrics/dns/zones` and the `find_dns_zone_statistics` copilot tool. While any zone of a group has it, `named.conf` carries `zone-statistics none;` in `options` and `zone-statistics full;` on those zones, so the statistics channel lists only them, however many zones the server holds. Counts are kept per minute for the metric retention period (7 days by default), one row per server and zone for each minute the zone was queried: up to 10,000 rows per server and zone over 7 days, so thousands of busy zones make a table of tens of millions of rows. Select the zones you want to watch rather than every zone. Forward and stub zones keep no counters and are refused; blocklist (RPZ) zones only count rewrites.
+
 ### 3.9 Options Precedence
 
 Settings can be defined at three levels and are evaluated from most-specific to least-specific:
@@ -3880,6 +3903,18 @@ whose `new_value` holds the filter, format and row count. The filename is
 activity tab has no export yet.
 
 ---
+
+## 21a. Query-log sampling — 1 in N with exact counters (issue #4730)
+
+At high query rates the query log is either cut off or becomes the largest table in the install. **Options → Query logging → Sample 1 in N queries** (`query_log_sample_rate`, per server group, default `1` = every query) makes the agent ship one query line in N. The agent sees every line, so the choice is made where the volume is paid: the control plane and the outage spool carry roughly 1/N of the lines.
+
+The counts stay exact. For every query the agent counts total, qtype, rcode (when response logging is on), client and name over the interval and ships those counters in the same batch as the sampled lines. Because they share one `batch_id` they replay idempotently after an outage exactly as the rows do (#1077). The control plane adds them to per-minute buckets in `dns_query_log_counter` (pruned with the query log).
+
+The sampler is a deterministic every-Nth counter over query lines. Always kept, whatever N is: response-policy (RPZ) hits and any line that is not a plain query or response, and every SERVFAIL / REFUSED query with its response (needs response logging; a sampled-out query is held briefly so an error response can bring it back). Each stored row carries `sample_rate` and `sample_weight` (how many queries it stands for: N for a sampled row, 1 for an always-kept one).
+
+The Logs page marks a sampled log: a "sampled 1 in N" chip on the analytics strip, a notice above the list and `×weight` on each row. When a window holds sampled data, **total, qtype, rcode, top names and top clients** are the exact counters (names and clients are each batch's heaviest keys, the tail is not listed); the per-view split is a sample-weighted estimate. Names and clients are approximate by construction: a name that is never among an agent batch's 100 heaviest keys is summed into an unlisted remainder, so a long tail of rare names is missing from the top-N (the total is not). With **Analytics follow filters** on and a filter set, every figure is instead a sample-weighted estimate over the matching logged rows, because the counters hold one dimension each and cannot be filtered. Unsampled groups read exactly as before. Applies to BIND9 and PowerDNS agents. The SERVFAIL / REFUSED carve-out needs response logging: BIND9's query line carries no RCODE, so with response logging off nothing can be recognised as an error and every query is sampled alike (the rcode counter is then empty and analytics show those queries as `UNKNOWN`); PowerDNS logs no response line at all. Changing the rate ships the lines already buffered at the old rate before the new one applies.
+
+Consumers of stored rows: the top-DNS-clients report, the MCP `query_logs` count and the analytics sum `sample_weight`; the syslog / SIEM stream (#4545) forwards the stored rows, so its events carry `sample_rate` and `sample_weight` for the collector to scale by. DNS threat analytics scores the **sampled** rows: its 25-query floor, fan-out counts and beaconing timing see roughly 1/N of the traffic, so keep sampling off (or low) on groups where threat scoring matters. Not yet done: a keep-list of names or clients that bypass sampling, an adaptive rate above a lines-per-second threshold, and tying the syslog / SIEM stream (#4545) to the full stream.
 
 ## 22. Zone name scope — public, private, undelegated (issue #986)
 

@@ -526,6 +526,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.services.appliance.agent_key_gap import log_agent_key_gaps  # noqa: PLC0415
 
     await log_agent_key_gaps()
+    # #4738 — record on an open key change that this process has the new key.
+    from app.services.agent_psk import note_configured_keys_at_startup  # noqa: PLC0415
+
+    await note_configured_keys_at_startup()
     # Standard / well-known BGP communities (RFC 1997 / 7611 / 7999).
     # Idempotent; failure-tolerant.
     try:

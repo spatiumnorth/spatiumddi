@@ -24,9 +24,15 @@ report already carries real served serials, and its 0 means "not reported").
 packed runs (``blocklist_entries``) as well as one object per entry. The
 control plane sends the packed shape only to a server whose agent said so, and
 the per-entry shape to every other.
+
+``no-dnstap`` (#5974) — this image's ``named`` is built without dnstap (the
+UBI image), so the driver leaves it out. The control plane says so on the
+group's Options tab and refuses to switch it on where no server could run it.
 """
 
 from __future__ import annotations
+
+from .telemetry import named_supports_dnstap
 
 FEATURES_HEADER = "X-Spatium-Agent-Features"
 FEATURES: tuple[str, ...] = ("soa-timers", "served-serials", "packed-blocklists")
@@ -34,4 +40,5 @@ FEATURES: tuple[str, ...] = ("soa-timers", "served-serials", "packed-blocklists"
 
 def headers() -> dict[str, str]:
     """The header every client of this agent sends."""
-    return {FEATURES_HEADER: ",".join(FEATURES)}
+    features = FEATURES if named_supports_dnstap() else (*FEATURES, "no-dnstap")
+    return {FEATURES_HEADER: ",".join(features)}
