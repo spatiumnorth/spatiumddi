@@ -50,13 +50,14 @@ def is_partial_apply(status: str | None, error: str | None) -> bool:
 
 def held_zone_state(
     status: str | None, error: str | None, zone_name: str
-) -> Literal["last_good", "not_served"] | None:
+) -> Literal["last_good", "not_served", "unknown"] | None:
     """What a BIND9 server's partial apply says of ``zone_name``: held on its
     last good copy, or not served at all, else None (#6242).
 
     Reads the DNS agent's ``sync._partial_apply_error``, which names each held
     zone with its reason and one of the two outcomes. An error cut at its
-    length limit names fewer zones, and then this answers None.
+    length limit (it ends with "…") names fewer zones, so one it does not
+    name is ``unknown``, not "not held".
     """
     if not is_partial_apply(status, error):
         return None
@@ -68,7 +69,7 @@ def held_zone_state(
         re.IGNORECASE,
     )
     if found is None:
-        return None
+        return "unknown" if (error or "").endswith("…") else None
     return "not_served" if found.group(1) == "not served" else "last_good"
 
 

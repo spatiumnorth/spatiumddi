@@ -7368,8 +7368,9 @@ class ServerZoneStateEntry(BaseModel):
     # ours) and no op is pending. False when it has not reported.
     in_sync: bool = False
     # #6242 — ``last_good`` / ``not_served`` when the server's last apply held
-    # this zone back (BIND9), else null.
-    held: Literal["last_good", "not_served"] | None = None
+    # this zone back (BIND9), ``unknown`` when its report was cut short before
+    # it could say, else null.
+    held: Literal["last_good", "not_served", "unknown"] | None = None
     refused_changes: list[RefusedChange] = []
 
 
@@ -7419,7 +7420,13 @@ async def get_zone_server_state(
     }
 
     queued = await queued_op_counts(db, server_ids=[s.id for s in servers], zone_names=[zone.name])
-    refused = await refused_zone_changes(db, [s.id for s in servers], zone.name)
+    # These name records, so they also need ``read`` on ``dns_record``, which
+    # the route's own types (zone, group) do not ask for.
+    refused = (
+        await refused_zone_changes(db, [s.id for s in servers], zone.name)
+        if type_level_allows(current_user, "read", "dns_record")
+        else {}
+    )
 
     entries: list[ServerZoneStateEntry] = []
     all_in_sync = True

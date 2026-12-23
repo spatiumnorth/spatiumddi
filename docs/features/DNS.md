@@ -3264,9 +3264,14 @@ and on a Copilot apply. A single record delete answers 204 with no body, so it
 is reported on the zone page. The zone page says whether the zone is served from
 its last good copy, was never loaded, or is served as before the refused
 change, and lists the changes each server has not taken (the zone's
-`server-state`, `refused_changes` and `held`). Adding the address queues the
-apex NS again, so it is published without another edit. Only BIND9 groups:
-other engines accept the zone.
+`server-state`, `refused_changes` and `held`). `refused_changes` names records,
+so it is empty for a caller without `read` on `dns_record`, and `held` is
+`unknown` where a server's report was cut short before naming the zone. Adding
+the address queues an apex NS that was answered with an error again, so it is
+published without another edit. A refused removal of an address is not queued
+again if the NS record is removed instead, and once it has failed for good the
+zone page does not list it: the server answers the old address until its next
+full render. Only BIND9 groups: other engines accept the zone.
 
 **A mirror the third party deleted stays deleted.** The reverse also happens
 inside that window: a third party deletes a record the ingest has already

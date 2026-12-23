@@ -2310,7 +2310,9 @@ async def _republish_refused_apex_ns(
     named refuses an update that leaves an apex NS with no address in the zone,
     so the NS op failed; the address alone does not bring the record back until
     the next full render, and a ``failed`` op is never sent again. Queued after
-    the address op, only when the latest NS op of some server is not applied.
+    the address op, and only when the latest NS op of some server was answered
+    with an error: one that is merely not acknowledged yet (the NS and its
+    address saved together, say) is on its way already.
     """
     origin = zone.name.lower() if zone.name.endswith(".") else zone.name.lower() + "."
 
@@ -2350,7 +2352,7 @@ async def _republish_refused_apex_ns(
     ):
         return
     latest = await db.execute(
-        select(DNSRecordOp.state)
+        select(DNSRecordOp.state, DNSRecordOp.last_error)
         .where(
             DNSRecordOp.server_id.in_(
                 select(DNSServer.id).where(DNSServer.group_id == zone.group_id)
@@ -2362,7 +2364,10 @@ async def _republish_refused_apex_ns(
         .distinct(DNSRecordOp.server_id)
         .order_by(DNSRecordOp.server_id, DNSRecordOp.created_at.desc(), DNSRecordOp.seq.desc())
     )
-    if not {"pending", "in_flight", "failed"} & set(latest.scalars().all()):
+    if not any(
+        error is not None and state in ("failed", *QUEUED_OP_STATES)
+        for state, error in latest.all()
+    ):
         return
     await enqueue_record_op(
         db, zone, "update", record_op_payload(apex_ns[0]), target_serial=bump_zone_serial(zone)

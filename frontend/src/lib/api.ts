@@ -6692,7 +6692,7 @@ export interface ZoneServerStateEntry {
   // (its serial is not ours to compare) and no op is pending.
   in_sync?: boolean;
   // #6242 — the last apply held the zone back (BIND9).
-  held?: "last_good" | "not_served" | null;
+  held?: "last_good" | "not_served" | "unknown" | null;
   // #6242 — record changes the server answered with an error.
   refused_changes?: {
     name: string;

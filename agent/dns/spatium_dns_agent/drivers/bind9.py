@@ -1511,10 +1511,10 @@ def _ns_target_has_address(target: str, origin: str, owners: dict[str, set[str]]
     ancestors = [".".join([*labels[i:], origin]) for i in range(len(labels), 0, -1)]
     for name in ancestors:
         types = owners.get(name, set())
-        if "DNAME" in types:
-            return False
         if "NS" in types and name != origin:
             return True
+        if "DNAME" in types:
+            return False
     types = owners.get(target, set())
     if target != origin and "NS" in types:
         return True
@@ -1573,11 +1573,9 @@ def _zone_apex(zone: dict[str, Any]) -> ZoneApex:
 
     addressed: set[str] = set()
     declared_ns: list[str] = []
-    owners: dict[str, set[str]] = {}
     for rec in zone.get("records") or []:
         rtype = str(rec.get("type") or "").upper()
         owner = _zone_file_name(str(rec.get("name") or ""), origin)
-        owners.setdefault(owner.lower(), set()).add(rtype)
         if rtype in ("A", "AAAA"):
             addressed.add(owner.lower())
         elif rtype == "NS" and owner.lower() == origin.lower():
@@ -1624,13 +1622,21 @@ def _zone_apex(zone: dict[str, Any]) -> ZoneApex:
     )
     if placeholder_glue:
         notes.append(("placeholder", placeholder))
-    for n in declared_ns:
-        if (
-            _inside(n, origin)
-            and n.lower() != placeholder.lower()
-            and not _ns_target_has_address(n, origin, owners)
-        ):
-            notes.append(("unaddressed_ns", n))
+    # An address of its own settles it. Only for the rest is every name of the
+    # zone indexed: this runs on every render, and a zone can be very large.
+    bare = [
+        n
+        for n in declared_ns
+        if _inside(n, origin) and n.lower() != placeholder.lower() and n.lower() not in addressed
+    ]
+    if bare:
+        owners: dict[str, set[str]] = {}
+        for rec in zone.get("records") or []:
+            owner = _zone_file_name(str(rec.get("name") or ""), origin).lower()
+            owners.setdefault(owner, set()).add(str(rec.get("type") or "").upper())
+        notes.extend(
+            ("unaddressed_ns", n) for n in bare if not _ns_target_has_address(n, origin, owners)
+        )
 
     mname = primary_ns or (declared_ns[0] if declared_ns else placeholder)
     rname = admin or rname_fallback

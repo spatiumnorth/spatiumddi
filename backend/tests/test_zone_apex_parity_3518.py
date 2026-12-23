@@ -35,6 +35,7 @@ ZONES: list[tuple[str, str, Any, Any, list[R]]] = [
                 ("ns2", [("*", "A", "10.0.0.1"), ("ns2", "TXT", "x")]),
                 ("ns.child", [("child", "NS", "ns.example.org.")]),
                 ("a.d", [("d", "DNAME", "example.org.")]),
+                ("a.d", [("d", "DNAME", "example.org."), ("d", "NS", "ns.example.org.")]),
                 ("ns2.sub", [("*", "A", "10.0.0.1"), ("x.sub", "A", "10.0.0.1")]),
             ]
         )

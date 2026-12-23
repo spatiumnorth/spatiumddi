@@ -265,3 +265,66 @@ def test_held_zone_state_reads_only_the_named_zone() -> None:
     assert held_zone_state("reverted", error, "b.a.test.") == "not_served"
     assert held_zone_state("reverted", error, "test.") is None
     assert held_zone_state("ok", error, "a.test.") is None
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [("@", "NS", "ns2.e.test."), ("ns2", "A", "10.0.0.2")],
+        [("ns2", "A", "10.0.0.2"), ("@", "NS", "ns2.e.test.")],
+    ],
+)
+async def test_an_ns_saved_with_its_address_is_queued_once(
+    client: AsyncClient, db_session: AsyncSession, records: list[tuple[str, str, str]]
+) -> None:
+    h, _, base = await _setup(client, db_session)
+    res = await client.post(
+        f"{base}/records/bulk-create",
+        headers=h,
+        json={"records": [{"name": n, "record_type": t, "value": v} for n, t, v in records]},
+    )
+    assert res.json()["created"] == 2, res.text
+    assert len(await _ops(db_session, "NS")) == 1
+
+
+async def test_an_ns_still_on_its_way_is_not_queued_again(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h, _, base = await _setup(client, db_session)
+    await _post(client, base, h, "@", "NS", "ns2.e.test.")
+    await _post(client, base, h, "ns2", "A", "10.0.0.2")
+    await _post(client, base, h, "ns2", "A", "10.0.0.3")
+    assert len(await _ops(db_session, "NS")) == 1
+
+
+@pytest.mark.parametrize("may_read_records", [False, True])
+async def test_refused_changes_need_read_on_records(
+    client: AsyncClient, db_session: AsyncSession, may_read_records: bool
+) -> None:
+    h, zone, base = await _setup(client, db_session)
+    await _post(client, base, h, "@", "NS", "ns2.e.test.")
+    (refused,) = await _ops(db_session, "NS")
+    refused.state = "failed"
+    refused.last_error = "nsupdate returned rcode=5"
+    types = ["dns_group", "dns_zone"] + (["dns_record"] if may_read_records else [])
+    reader = await _user(db_session, [{"action": "read", "resource_type": t} for t in types])
+    await db_session.commit()
+
+    res = await client.get(f"{base}/server-state", headers=_h(reader))
+    assert res.status_code == 200, res.text
+    assert len(res.json()["servers"][0]["refused_changes"]) == int(may_read_records)
+
+
+def test_a_cut_report_does_not_say_the_zone_is_not_held() -> None:
+    error = (
+        "partial apply: named-checkzone refused 40 zone files, held back until the data loads; "
+        "every other change in this config is live: a.test: bad (not served); b.te…"
+    )
+    assert held_zone_state("reverted", error, "a.test.") == "not_served"
+    assert held_zone_state("reverted", error, "z.test.") == "unknown"
+
+
+def test_a_delegation_outranks_a_dname_at_the_same_name() -> None:
+    # named loads this and takes the name server: the name is delegated.
+    owners = {"sub.e.test.": {"NS", "DNAME"}}
+    assert ns_target_has_address("a.sub.e.test.", _ORIGIN, owners)

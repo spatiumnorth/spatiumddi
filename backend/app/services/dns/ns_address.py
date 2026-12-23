@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dns import DNSZone
-from app.services.dns.zone_apex import served_apex_for_zones
+from app.models.dns import DNSRecord, DNSZone
+from app.services.dns.zone_apex import served_apex_for_zones, stored_spellings
 
 
 def _absolute(name: str, origin: str) -> str:
@@ -63,15 +64,35 @@ async def apex_ns_warning(
     None for a zone no BIND9 server serves. ``touched`` are the ``(name,
     type)`` of the records just written or removed: with it, a write that has
     nothing to do with a name server says nothing."""
+    raw = str(zone.name or "").lower()
+    origin = raw if raw.endswith(".") else raw + "."
+    written = None if touched is None else list(touched)
+    if written is not None:
+        # Almost every write ends here, after one indexed read: the served
+        # apex below reads the zone's rows, too much for every record saved
+        # to a large zone.
+        values = await db.execute(
+            select(DNSRecord.value).where(
+                DNSRecord.zone_id == zone.id,
+                func.lower(DNSRecord.name).in_(stored_spellings(origin, origin)),
+                func.upper(DNSRecord.record_type) == "NS",
+                DNSRecord.deleted_at.is_(None),
+            )
+        )
+        targets = [_absolute(v, origin) for v in values.scalars()]
+        if not any(
+            _bears_on(t, name, rtype, origin)
+            for t in targets
+            if t.endswith("." + origin) or t == origin
+            for name, rtype in written
+        ):
+            return None
     view = (await served_apex_for_zones(db, [zone])).get(zone.id)
     if view is None or not view.driver_applies:
         return None
     apexes = [a for _, a in view.by_view] or [view.apex]
     names = list(dict.fromkeys(n for a in apexes for n in a.unaddressed_ns))
-    if touched is not None:
-        raw = str(zone.name or "").lower()
-        origin = raw if raw.endswith(".") else raw + "."
-        written = list(touched)
+    if written is not None:
         names = [
             n
             for n in names

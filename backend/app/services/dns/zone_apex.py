@@ -135,10 +135,10 @@ def ns_target_has_address(target: str, origin: str, owners: dict[str, set[str]])
     ancestors = [".".join([*labels[i:], origin]) for i in range(len(labels), 0, -1)]
     for name in ancestors:
         types = owners.get(name, set())
-        if "DNAME" in types:
-            return False
         if "NS" in types and name != origin:
             return True
+        if "DNAME" in types:
+            return False
     types = owners.get(target, set())
     if target != origin and "NS" in types:
         return True
@@ -325,35 +325,35 @@ def stored_spellings(name: str, origin: str) -> set[str]:
     return {name, name[: -(len(origin) + 1)]}
 
 
-def _ns_target_clause(zone: DNSZone, ns_values: Iterable[str]) -> list[Any]:
-    """SQL conditions for the rows of ``zone`` that
-    :func:`ns_target_has_address` reads for its apex NS values: the name
-    server's own rows, the names below it (it then exists with no address), its
-    ancestors (delegation, DNAME) and their wildcards."""
-    raw = str(zone.name or "")
-    origin = (raw if raw.endswith(".") else raw + ".").lower()
+def _ns_target_names(origin: str, target: str) -> tuple[set[str], set[str]]:
+    """What :func:`ns_target_has_address` reads for ``target``, as stored owner
+    names: the rows to match exactly (the name itself, its ancestors for a
+    delegation or a DNAME, their wildcards), and the names whose subdomains
+    matter (one of them makes a name exist that holds nothing itself)."""
     exact: set[str] = set()
     below: set[str] = set()
-    for value in ns_values:
-        target = _zone_file_name(value, origin).lower()
-        if not _inside(target, origin):
-            continue
-        name = target
-        while True:
-            exact |= stored_spellings(name, origin)
-            if _inside(f"*.{name}", origin):
-                exact |= stored_spellings(f"*.{name}", origin)
-            if name == origin:
-                break
-            below.add(name)
-            below.add(name[: -(len(origin) + 1)])
-            name = name.split(".", 1)[1]
-    if not exact:
-        return []
-    lowered = func.lower(DNSRecord.name)
-    clauses: list[Any] = [lowered.in_(exact)]
-    clauses += [lowered.endswith("." + n, autoescape=True) for n in sorted(below)]
-    return [and_(DNSRecord.zone_id == zone.id, or_(*clauses))]
+    name = target
+    while True:
+        exact |= stored_spellings(name, origin)
+        if _inside(f"*.{name}", origin):
+            exact |= stored_spellings(f"*.{name}", origin)
+        if name == origin:
+            return exact, below
+        below.add(name)
+        below.add(name[: -(len(origin) + 1)])
+        name = name.split(".", 1)[1]
+
+
+def _ns_targets(zone: DNSZone, rows: list[Any]) -> list[str]:
+    """The declared apex NS of ``zone`` that lie inside it, lowercase absolute."""
+    origin = _fqdn(zone).lower()
+    apex = stored_spellings(origin, origin)
+    targets = (
+        _zone_file_name(r.value, origin).lower()
+        for r in rows
+        if r.record_type.upper() == "NS" and r.name.lower() in apex
+    )
+    return list(dict.fromkeys(t for t in targets if _inside(t, origin)))
 
 
 def _fqdn(zone: DNSZone) -> str:
@@ -417,29 +417,57 @@ async def served_apex_for_zones(
     )
     for row in rows.all():
         by_zone[row.zone_id].append(row)
-    # What decides whether BIND takes the declared apex NS (#6242): read once
-    # their values are known, and only for the zones that have one inside.
-    wanted: list[Any] = []
-    for z in primaries:
-        apex_values = [
-            r.value
-            for r in by_zone[z.id]
-            if r.record_type.upper() == "NS"
-            and r.name.lower() in stored_spellings(_fqdn(z), _fqdn(z))
-        ]
-        wanted += _ns_target_clause(z, apex_values)
-    if wanted:
+    # What decides whether BIND takes the declared apex NS (#6242), read once
+    # their values are known. First by exact name, through the index; the names
+    # below, which take a scan of the zone, only for a name server that shows
+    # no address of its own.
+    targets = {z.id: _ns_targets(z, by_zone[z.id]) for z in primaries}
+    seen = {
+        (r.zone_id, r.name, r.record_type, r.value, r.view_id)
+        for recs in by_zone.values()
+        for r in recs
+    }
+
+    async def _read_more(wanted: list[Any]) -> None:
+        if not wanted:
+            return
         extra = await db.execute(
             select(*columns).where(DNSRecord.deleted_at.is_(None), rtype != "NS", or_(*wanted))
         )
-        seen = {
-            (r.zone_id, r.name, r.record_type, r.value, r.view_id)
-            for z in by_zone.values()
-            for r in z
-        }
         for row in extra.all():
-            if (row.zone_id, row.name, row.record_type, row.value, row.view_id) not in seen:
+            key = (row.zone_id, row.name, row.record_type, row.value, row.view_id)
+            if key not in seen:
+                seen.add(key)
                 by_zone[row.zone_id].append(row)
+
+    lowered = func.lower(DNSRecord.name)
+    wanted: list[Any] = []
+    for z in primaries:
+        exact: set[str] = set()
+        for target in targets[z.id]:
+            exact |= _ns_target_names(_fqdn(z).lower(), target)[0]
+        if exact:
+            wanted.append(and_(DNSRecord.zone_id == z.id, lowered.in_(exact)))
+    await _read_more(wanted)
+    wanted = []
+    for z in primaries:
+        origin = _fqdn(z).lower()
+        # A view may leave a row out, so only a shared row settles it.
+        addressed = {
+            _zone_file_name(r.name, origin).lower()
+            for r in by_zone[z.id]
+            if r.record_type.upper() in ("A", "AAAA")
+            and r.view_id is None
+            and r.pool_member_id is None
+        }
+        below: set[str] = set()
+        for target in targets[z.id]:
+            if target not in addressed:
+                below |= _ns_target_names(origin, target)[1]
+        if below:
+            ends = [lowered.endswith("." + n, autoescape=True) for n in sorted(below)]
+            wanted.append(and_(DNSRecord.zone_id == z.id, or_(*ends)))
+    await _read_more(wanted)
 
     group_ids = {z.group_id for z in primaries}
     drivers: dict[uuid.UUID, set[str]] = {g: set() for g in group_ids}
