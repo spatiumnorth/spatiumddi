@@ -31,10 +31,13 @@ from app.core.ssrf import assert_safe_target
 from app.core.stored_secret_guard import (
     VERIFY_TLS_DEFAULTS,
     WINRM_TLS_DEFAULTS,
+    checked_credential_block,
     require_secret_for_changed_connection,
+    require_secret_for_new_winrm_port,
     require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
+    winrm_port,
 )
 from app.core.update_nulls import changed_keys, snapshot
 from app.drivers._winrm import validate_transport, winrm_settings_diff
@@ -192,6 +195,11 @@ class ServerUpdate(BaseModel):
     # leave, ``{}`` = clear, dict = decrypt-merge-reencrypt (so vdom /
     # verify_tls can change without re-typing the token).
     cloud_credentials: dict[str, Any] | None = None
+
+    @field_validator("windows_credentials")
+    @classmethod
+    def _well_formed_block(cls, v: Any) -> Any:
+        return checked_credential_block(WindowsCredentialsInput, v)
 
     @field_validator("driver")
     @classmethod
@@ -729,9 +737,9 @@ def _queue_first_health_check(server_id: uuid.UUID) -> None:
         logger.warning("dhcp_first_health_check_not_queued", server_id=str(server_id))
 
 
-def _require_secret_for_weaker_server_tls(server: DHCPServer, body: Any) -> None:
+def _require_secret_for_blob_change(server: DHCPServer, body: Any) -> None:
     """422 when an edit keeps the stored WinRM password or FortiGate token but
-    checks the connection less strictly."""
+    moves the WinRM port or checks the connection less strictly."""
     from app.core.crypto import decrypt_dict  # noqa: PLC0415
 
     windows = body.windows_credentials
@@ -752,6 +760,7 @@ def _require_secret_for_weaker_server_tls(server: DHCPServer, body: Any) -> None
             secret="password",
             defaults=WINRM_TLS_DEFAULTS,
         )
+        require_secret_for_new_winrm_port(stored, windows.model_dump(exclude_none=True))
     if body.cloud_credentials:
         require_secret_for_weaker_tls(
             stored,
@@ -812,6 +821,15 @@ async def update_server(
     # chosen driver's fields, so a driver switch drops it instead of asking for
     # it on a move (#5136, #5137); the new driver's are entered as on create.
     driver_switched = target_driver != s.driver
+    # A credential block of a driver the server does not have is ignored: it
+    # must neither count as sending the stored credential again nor change the
+    # stored blob's settings. ``{}`` (clear) is honoured for any driver.
+    if target_driver != "windows_dhcp" and isinstance(
+        body.windows_credentials, WindowsCredentialsInput
+    ):
+        body = body.model_copy(update={"windows_credentials": None})
+    if target_driver not in CLOUD_DHCP_DRIVERS and body.cloud_credentials:
+        body = body.model_copy(update={"cloud_credentials": None})
     require_secret_with_destination_change(
         s,
         {
@@ -822,7 +840,7 @@ async def update_server(
         secrets={"credentials": None if driver_switched else s.credentials_encrypted},
     )
     if not driver_switched:
-        _require_secret_for_weaker_server_tls(s, body)
+        _require_secret_for_blob_change(s, body)
     before = snapshot(s, changes)
     for k, v in changes.items():
         setattr(s, k, v)
@@ -1147,9 +1165,16 @@ async def test_windows_credentials_endpoint(
                 )
             existing = decrypt_dict(s.credentials_encrypted)
             require_secret_for_changed_connection(
-                SimpleNamespace(**{**WINRM_TLS_DEFAULTS, **existing, "host": s.host}),
-                {**creds, "host": body.host},
-                destination=("host",),
+                SimpleNamespace(
+                    **{
+                        **WINRM_TLS_DEFAULTS,
+                        **existing,
+                        "host": s.host,
+                        "winrm_port": winrm_port(existing),
+                    }
+                ),
+                {**creds, "host": body.host, "winrm_port": winrm_port({**existing, **creds})},
+                destination=("host", "winrm_port"),
                 secrets={"password": existing.get("password")},
             )
             existing.update(creds)
