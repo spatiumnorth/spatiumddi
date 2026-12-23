@@ -203,6 +203,20 @@ def test_the_disabled_file_takes_the_table_out(scope, monkeypatch: pytest.Monkey
     ]
 
 
+def test_a_boot_with_the_disabled_file_says_the_table_is_off(
+    scope, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Nothing to remove at boot: the journal is all that says why a node is open."""
+    loaded: list[str] = []
+    monkeypatch.setattr(scope, "apply", lambda text: loaded.append(text) or True)
+    monkeypatch.setattr(scope, "_loaded", lambda: False)
+    scope.STATE_FILE.parent.mkdir()
+    (scope.STATE_FILE.parent / "disabled").touch()
+    assert scope.main(["apply"]) == 0
+    assert loaded == []
+    assert "disabled: the table is not loaded" in caplog.text
+
+
 def test_the_ruleset_replaces_only_its_own_table_before_dnat(scope) -> None:
     text = scope.render(["10.62.0.0/16", "10.63.0.0/16"], [], [], [])
     assert "flush ruleset" not in text

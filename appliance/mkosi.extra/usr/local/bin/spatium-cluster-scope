@@ -346,8 +346,8 @@ def render(cidrs: list[str], subnets: list[str], gateways: list[str], macs: list
     out += [f'    iifname "{name}" accept\n' for name in LOCAL_IFACES if name != "lo"]
     out += [
         # The way back, and its ICMP errors. Not every established flow: one
-        # opened while the table was missing (a restart of nftables.service
-        # flushes it) is judged again on its way out, like a new one.
+        # opened while the table was missing (after ``nft flush ruleset``, say)
+        # is judged again on its way out, like a new one.
         "    ct direction reply accept\n",
         "    ct state related accept\n",
         # Published ports and addresses, including one whose backend is on
@@ -469,6 +469,12 @@ def main(argv: list[str]) -> int:
         return 0
     if command == "apply":
         if disabled():
+            if not _loaded():
+                # At boot there is nothing to remove, and an open node should
+                # say why it is open.
+                logging.warning(
+                    "turned off by %s: the table is not loaded", STATE_FILE.parent / "disabled"
+                )
             return 0 if remove() else 1
         # At boot this runs before k3s: there is no cluster to ask.
         return 0 if apply(ruleset(ask_cluster=False)) else 1
