@@ -166,9 +166,7 @@ def _who_serves_what(data: Data) -> list[list[str]]:
         serves = "" if data.scopes is None else plural(count, "scope")
         if serves and roles.get(s.id) in ("standby", "backup"):
             serves += " when the primary is down"
-        rows.append(
-            [one_line(s.name), server_address(s), index.label(server_ip(s)), role, serves]
-        )
+        rows.append([one_line(s.name), server_address(s), index.label(server_ip(s)), role, serves])
     return rows
 
 

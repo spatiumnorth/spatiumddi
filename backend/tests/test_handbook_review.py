@@ -404,7 +404,9 @@ async def test_site_lists_its_reverse_zones(db_session: AsyncSession) -> None:
 
     async def zones_line() -> str:
         document, _ = await build(db_session, user, Options(), generated=_WHEN)
-        return render_markdown(document).split("### HQ-01")[1].split("**Zones:** ")[1].split("\n")[0]
+        return (
+            render_markdown(document).split("### HQ-01")[1].split("**Zones:** ")[1].split("\n")[0]
+        )
 
     assert (await zones_line()).rstrip() == (
         "corp.example.com, 0.20.10.in-addr.arpa, 1.20.10.in-addr.arpa"
