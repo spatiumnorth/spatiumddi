@@ -244,6 +244,16 @@ def test_a_firewall_that_never_loads_is_reported_and_never_joined_over(host: Hos
     assert _beat(host, _promote()).get("cluster_join_state") is None
 
 
+def test_an_earlier_rulesets_ok_is_not_reported_as_this_ones(host: Host) -> None:
+    (host.root / "firewall-applied-hash").write_text("cd" * 32 + "\n")
+    (host.root / "firewall-applied-status").write_text("ok\n")
+    _beat(host, _promote())
+    host.now += 600
+    _beat(host, _promote())
+    sent = _beat(host, _promote())
+    assert "status: ok, for an earlier ruleset" in sent["cluster_join_reason"]
+
+
 def test_a_withdrawn_promote_drops_the_wait_and_its_report(host: Host) -> None:
     _beat(host, _promote())
     host.now += 600

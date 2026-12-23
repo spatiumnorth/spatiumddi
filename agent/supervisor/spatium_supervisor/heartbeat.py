@@ -1006,10 +1006,12 @@ class _JoinFirewallGate:
         status = appliance_state.read_firewall_applied_status()
         overdue = waited >= FIREWALL_JOIN_REPORT_AFTER_S
         if overdue:
+            # An "ok" here is the verdict on an earlier ruleset, not this one.
+            last = "ok, for an earlier ruleset" if status == "ok" else status or "none"
             self.reason = (
                 "the join has not started: the firewall ruleset that opens the etcd "
                 f"ports to the cluster is not applied after {int(waited // 60)} minutes "
-                f"(last firewall status: {status or 'none'}); see "
+                f"(last firewall status: {last}); see "
                 "journalctl -u spatium-firewall-reload on this node"
             )
         (log.error if overdue else log.warning)(
