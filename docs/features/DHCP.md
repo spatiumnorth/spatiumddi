@@ -1526,6 +1526,17 @@ How the kill is seen depends on the deployment:
 > two halves read as one time-ordered stream. See
 > [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
 
+### Interfaces that come and go (#6154)
+
+Kea opens its own sockets only when it loads a configuration, and skips an
+interface that is down or has no carrier at that moment. Once the interface
+has been usable for 10 seconds, the agent has Kea retry its skipped sockets
+(`interface-add`, sent Kea's own interface list, so the configuration does not
+change), without a reload, so the other sockets, the leases and the HA state are
+untouched. A socket that does not open (UDP 67 held by another process) is
+logged as `dhcp_interface_socket_not_added` and tried again, ever more slowly,
+at most five minutes apart. A changed address set still draws a reload (#4428).
+
 ## 4e. DISCOVER-flood detection (#4737)
 
 One misbehaving device, or a client rotating its MAC, can drain a pool in
