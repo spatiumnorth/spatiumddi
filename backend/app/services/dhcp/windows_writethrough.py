@@ -479,33 +479,32 @@ async def _all_or_nothing(
     servers: Sequence[DHCPServer],
     write: Callable[[DHCPServer], Awaitable[None]],
     *,
-    read: _StateRead | None = None,
-    restore: _StateRestore | None = None,
+    read: _StateRead,
+    restore: _StateRestore,
     log_event: str,
     log_fields: dict[str, Any],
 ) -> None:
     """Run ``write`` on every server; if one fails, put all of them back (#6182).
 
-    With ``read``, every server is read BEFORE any is written, so one that
-    cannot answer (down, DHCP service stopped) stops the change while nothing
-    has happened yet. After a failed write each server written so far, the
-    failed one included, is read again and restored where it differs. The
-    error says what, if anything, was left behind: the caller rolls back, so
-    there is no audit row and this answer is the record.
+    Every server is read BEFORE any is written, so one that cannot answer
+    (down, DHCP service stopped) stops the change while nothing has happened
+    yet. After a failed write each server written so far, the failed one
+    included, is read again and restored where it differs. The error says what,
+    if anything, was left behind: the caller rolls back, so there is no audit
+    row and this answer is the record.
 
-    ``read`` is left out only for a single cmdlet on a single server, which
-    Windows applies whole or not at all.
+    A single cmdlet on a single server is read too: a call that times out may
+    or may not have applied, and only reading the server again can say.
     """
     before: dict[Any, Any] = {}
-    if read is not None:
-        for server in servers:
-            try:
-                before[server.id] = await read(server)
-            except Exception as exc:  # noqa: BLE001 — surface the error
-                logger.warning(log_event, server=str(server.id), error=str(exc), **log_fields)
-                raise WindowsPushError(
-                    f"{server.name}: {exc}. Nothing was written to any Windows DHCP server."
-                ) from exc
+    for server in servers:
+        try:
+            before[server.id] = await read(server)
+        except Exception as exc:  # noqa: BLE001 — surface the error
+            logger.warning(log_event, server=str(server.id), error=str(exc), **log_fields)
+            raise WindowsPushError(
+                f"{server.name}: {exc}. Nothing was written to any Windows DHCP server."
+            ) from exc
 
     written: list[DHCPServer] = []
     for server in servers:
@@ -514,9 +513,7 @@ async def _all_or_nothing(
             await write(server)
         except Exception as exc:  # noqa: BLE001 — undo, then surface
             logger.warning(log_event, server=str(server.id), error=str(exc), **log_fields)
-            note = ""
-            if read is not None and restore is not None:
-                note = await _undo(written, before, read, restore, log_event, log_fields)
+            note = await _undo(written, before, read, restore, log_event, log_fields)
             if isinstance(exc, WindowsServingRefused):
                 raise WindowsServingRefused(
                     f"{exc.detail}{note}", status_code=exc.status_code
@@ -539,6 +536,9 @@ async def _undo(
             if await read(server) == before[server.id]:
                 continue
             await restore(server, before[server.id])
+            # A restore that did not take must not be reported as one that did.
+            if await read(server) != before[server.id]:
+                raise RuntimeError("it still differs after being put back")
             undone.append(server.name)
         except Exception as exc:  # noqa: BLE001 — report, keep undoing the rest
             logger.error(f"{log_event}_undo", server=str(server.id), error=str(exc), **log_fields)
@@ -558,8 +558,8 @@ async def _apply_to_members(
     what: str,
     write: Callable[[DHCPServer], Awaitable[bool | None]],
     *,
-    read: _StateRead | None = None,
-    restore: _StateRestore | None = None,
+    read: _StateRead,
+    restore: _StateRestore,
     log_event: str,
     log_fields: dict[str, Any],
 ) -> None:
@@ -711,11 +711,16 @@ async def push_scope_upsert(
             )
 
     async def _read(server: DHCPServer) -> Any:
-        return await get_driver(server.driver).read_scope_state(server, scope_id)  # type: ignore[attr-defined]
+        state = await get_driver(server.driver).read_scope_state(server, scope_id)  # type: ignore[attr-defined]
+        # A scope with no lease time (#6178) cannot be put back that way: it
+        # gets the stored one, so that is what "as before" means here.
+        if state.get("present") and not state.get("lease"):
+            state["lease"] = lease_seconds
+        return state
 
     async def _restore(server: DHCPServer, state: Any) -> None:
         await get_driver(server.driver).restore_scope_state(  # type: ignore[attr-defined]
-            server, scope_id=scope_id, state=state, lease_seconds=lease_seconds
+            server, scope_id=scope_id, state=state
         )
 
     await _all_or_nothing(
@@ -1059,8 +1064,6 @@ async def push_pool_change(
             server, scope_id=scope_id, state=state
         )
 
-    # One cmdlet on one server needs no undo; a move is a remove and an add.
-    undoable = moved or len(win_servers) > 1
     log_fields = {"pool": str(pool.id), "scope": str(scope.id), "action": action}
 
     if action == "delete":
@@ -1075,7 +1078,7 @@ async def push_pool_change(
         await _all_or_nothing(
             win_servers,
             _remove,
-            read=_read if undoable else None,
+            read=_read,
             restore=_restore,
             log_event="windows_dhcp_push_pool_failed",
             log_fields=log_fields,
@@ -1104,7 +1107,7 @@ async def push_pool_change(
         net,
         "exclusion range",
         _write,
-        read=_read if undoable else None,
+        read=_read,
         restore=_restore,
         log_event="windows_dhcp_push_pool_failed",
         log_fields=log_fields,
@@ -1175,7 +1178,7 @@ async def push_static_change(
         await _all_or_nothing(
             win_servers,
             _remove,
-            read=_read if len(win_servers) > 1 else None,
+            read=_read,
             restore=_restore,
             log_event="windows_dhcp_push_static_failed",
             log_fields=log_fields,
@@ -1222,9 +1225,7 @@ async def push_static_change(
         net,
         "reservation",
         _write,
-        # An update can be a remove followed by an add, so it is undoable on
-        # one server too.
-        read=_read if action == "update" or len(win_servers) > 1 else None,
+        read=_read,
         restore=_restore,
         log_event="windows_dhcp_push_static_failed",
         log_fields=log_fields,
@@ -1318,7 +1319,7 @@ async def push_statics_bulk_delete(
     await _all_or_nothing(
         servers,
         _remove,
-        read=_read if len(servers) > 1 else None,
+        read=_read,
         restore=_restore,
         log_event="windows_dhcp_bulk_delete_batch_failed",
         log_fields={"count": sum(len(items) for _, _, items in batches)},

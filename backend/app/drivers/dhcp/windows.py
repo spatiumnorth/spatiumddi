@@ -601,6 +601,8 @@ _LEASE_TIME_OPTION_ID = 51
 _DNS_SETTINGS_OPTION_ID = 81
 # Longest lease a scope row can hold. Windows' "Unlimited" reads far above it.
 _MAX_LEASE_SECONDS = 2**31 - 1
+# Option 51's value for "Unlimited".
+_UNLIMITED_LEASE_OPTION_VALUE = 2**32 - 1
 
 
 class WindowsDHCPReadOnlyDriver(DHCPDriver):
@@ -1064,10 +1066,17 @@ if ($existing -and [string]$existing.IPAddress -eq $ip) {{
     async def remove_reservation(self, server: Any, *, scope_id: str, mac_address: str) -> None:
         """Delete a reservation by MAC (ClientId)."""
         client_id = mac_address.lower().replace(":", "-")
+        # Absent is checked for, not swallowed: under SilentlyContinue a
+        # stopped service or a refused account read as a removal that happened.
         script = f"""
 $ErrorActionPreference = 'Stop'
-Remove-DhcpServerv4Reservation -ScopeId {_ps_literal(scope_id)} `
-    -ClientId {_ps_literal(client_id)} -ErrorAction SilentlyContinue
+$scopeId = {_ps_literal(scope_id)}
+$clientId = {_ps_literal(client_id)}
+{_PS_SCOPE_PRESENT}
+if ($present -and @(Get-DhcpServerv4Reservation -ScopeId $scopeId |
+        Where-Object {{ $_.ClientId -eq $clientId }}).Count) {{
+    Remove-DhcpServerv4Reservation -ScopeId $scopeId -ClientId $clientId
+}}
 "OK"
 """
         creds = _load_credentials(server)
@@ -1114,8 +1123,14 @@ if (-not $exists) {{
         """Remove an exclusion range by its (start, end) pair."""
         script = f"""
 $ErrorActionPreference = 'Stop'
-Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
-    -StartRange {_ps_literal(start_ip)} -EndRange {_ps_literal(end_ip)} -ErrorAction SilentlyContinue
+$scopeId = {_ps_literal(scope_id)}
+$start = {_ps_literal(start_ip)}
+$end = {_ps_literal(end_ip)}
+{_PS_SCOPE_PRESENT}
+if ($present -and @(Get-DhcpServerv4ExclusionRange -ScopeId $scopeId |
+        Where-Object {{ [string]$_.StartRange -eq $start -and [string]$_.EndRange -eq $end }}).Count) {{
+    Remove-DhcpServerv4ExclusionRange -ScopeId $scopeId -StartRange $start -EndRange $end
+}}
 "OK"
 """
         creds = _load_credentials(server)
@@ -1153,21 +1168,24 @@ if ($o.present) {{
     }}
     $o.mask = [string]$s.SubnetMask; $o.start = [string]$s.StartRange; $o.end = [string]$s.EndRange
     $o.name = [string]$s.Name; $o.description = [string]$s.Description
-    $o.lease = [int]$s.LeaseDuration.TotalSeconds; $o.state = [string]$s.State
+    $o.lease = [long]$s.LeaseDuration.TotalSeconds; $o.state = [string]$s.State
     $o.options = $opts
 }}
 {_PS_EMIT}"""
         return await self._read_json(server, script)
 
     async def restore_scope_state(
-        self, server: Any, *, scope_id: str, state: dict[str, Any], lease_seconds: int
+        self, server: Any, *, scope_id: str, state: dict[str, Any]
     ) -> None:
         """Put the scope back as :meth:`read_scope_state` reported it; a scope
-        that did not exist then is removed. ``lease_seconds`` stands in for a
-        stored lease time of 0, which cannot be written."""
+        that did not exist then is removed."""
         if not state.get("present"):
             await self.remove_scope(server, scope_id)
             return
+        lease = int(state["lease"])
+        # "Unlimited" is past what ``New-TimeSpan -Seconds`` takes: write the
+        # scope, then set the lease option to the value Windows stores for it.
+        unlimited = lease > _MAX_LEASE_SECONDS
         await self.apply_scope(
             server,
             scope_id=scope_id,
@@ -1176,11 +1194,21 @@ if ($o.present) {{
             end_range=state["end"],
             name=state["name"],
             description=state["description"],
-            lease_seconds=int(state.get("lease") or lease_seconds),
+            lease_seconds=86400 if unlimited else lease,
             is_active=str(state["state"]).lower() == "active",
             options={f"opt-{k}": v for k, v in (state.get("options") or {}).items()},
             create_if_missing=False,
         )
+        if unlimited:
+            creds = _load_credentials(server)
+            await asyncio.to_thread(
+                _run_ps,
+                server,
+                creds,
+                f"$ErrorActionPreference = 'Stop'\nSet-DhcpServerv4OptionValue "
+                f"-ScopeId {_ps_literal(scope_id)} -OptionId {_LEASE_TIME_OPTION_ID} "
+                f"-Value {_UNLIMITED_LEASE_OPTION_VALUE} -Force",
+            )
 
     async def read_reservations(
         self, server: Any, *, scope_id: str, mac_addresses: Sequence[str]
@@ -2119,8 +2147,12 @@ if ($existing -and [string]$existing.IPAddress -eq $op.ip) {
 """.strip()
 
 _PS_BODY_REMOVE_RESERVATION = """
-Remove-DhcpServerv4Reservation -ScopeId $op.scopeId -ClientId $op.clientId `
-    -ErrorAction SilentlyContinue
+if (@(Get-DhcpServerv4Scope -ErrorAction Stop |
+        Where-Object { $_.ScopeId.ToString() -eq $op.scopeId }).Count -and
+    @(Get-DhcpServerv4Reservation -ScopeId $op.scopeId -ErrorAction Stop |
+        Where-Object { $_.ClientId -eq $op.clientId }).Count) {
+    Remove-DhcpServerv4Reservation -ScopeId $op.scopeId -ClientId $op.clientId -ErrorAction Stop
+}
 """.strip()
 
 # apply_exclusion — #426: check-then-act on the (start, end) pair so a

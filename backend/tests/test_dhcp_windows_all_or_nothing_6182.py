@@ -4,6 +4,7 @@ address import is not stored as Static DHCP (#6177)."""
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from types import SimpleNamespace
@@ -125,6 +126,102 @@ async def test_a_refused_reservation_move_on_one_server_is_restored(
         await wt.push_static_change(db_session, st, action="update", prev_ip="10.20.0.9")
     assert drv.restored == [srv.name]
     assert drv.state == 0
+
+
+# ── one server, one cmdlet: still read, so the answer is true ────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["create", "delete"])
+async def test_one_server_is_put_back_after_a_failed_create_or_delete(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """A create removes the MAC's reservation at another address first, and a
+    call that times out may have applied: both are only undone if read."""
+    srv, scope, _subnet = await _fixture(db_session)
+    st = DHCPStaticAssignment(scope_id=scope.id, ip_address="10.20.0.10", mac_address=MAC)
+    db_session.add(st)
+    await db_session.flush()
+    drv = _Refusing()
+
+    async def _remove(server: Any, **kw: Any) -> None:
+        drv.state = 1
+        raise RuntimeError("Read timed out.")
+
+    drv.remove_reservation = _remove  # type: ignore[method-assign]
+    monkeypatch.setattr(wt, "get_driver", lambda _name: drv)
+    with pytest.raises(wt.WindowsPushError) as err:
+        await wt.push_static_change(db_session, st, action=action)
+    assert drv.restored == [srv.name]
+    assert drv.state == 0
+    assert f"undone on {srv.name}" in err.value.detail
+
+
+@pytest.mark.asyncio
+async def test_a_restore_that_did_not_take_is_not_reported_as_undone(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pair = FakePair()
+    pair.refuse = {"dhcp2"}
+
+    async def _restore(server: Any, **kw: Any) -> None:
+        return None  # "succeeds" and changes nothing
+
+    pair.restore_reservations = _restore  # type: ignore[method-assign]
+    with pytest.raises(wt.WindowsPushError) as err:
+        await _create_on_a_pair(db_session, monkeypatch, pair)
+    assert "could NOT be undone or checked on dhcp1" in err.value.detail
+    assert "undone on" not in err.value.detail.replace("NOT be undone", "")
+
+
+# ── an unlimited lease, and removals that must not be silent ─────
+
+
+def _scripts(monkeypatch: pytest.MonkeyPatch, answer: str = "OK") -> list[str]:
+    scripts: list[str] = []
+
+    def _ps(server: Any, creds: Any, script: str, **kw: Any) -> str:
+        scripts.append(script)
+        return answer
+
+    monkeypatch.setattr(windows, "_run_ps", _ps)
+    monkeypatch.setattr(windows, "_load_credentials", lambda s: {})
+    return scripts
+
+
+@pytest.mark.asyncio
+async def test_an_unlimited_lease_is_read_and_restored(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = {
+        "present": True,
+        "mask": "255.255.255.0",
+        "start": "10.1.2.10",
+        "end": "10.1.2.200",
+        "name": "office",
+        "description": "",
+        "lease": 922337203685,
+        "state": "Active",
+        "options": {},
+    }
+    scripts = _scripts(monkeypatch, base64.b64encode(json.dumps(state).encode()).decode())
+    drv = windows.WindowsDHCPReadOnlyDriver()
+    server = SimpleNamespace(id="s", name="dhcp1")
+    assert await drv.read_scope_state(server, "10.1.2.0") == state
+    # An [int] cast of TimeSpan.MaxValue failed every save of such a scope.
+    assert "[long]$s.LeaseDuration.TotalSeconds" in scripts[0]
+    await drv.restore_scope_state(server, scope_id="10.1.2.0", state=state)
+    assert "New-TimeSpan -Seconds 86400" in scripts[1]
+    assert "-OptionId 51 -Value 4294967295" in scripts[2]
+
+
+@pytest.mark.asyncio
+async def test_a_removal_is_not_silent_about_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts = _scripts(monkeypatch)
+    drv = windows.WindowsDHCPReadOnlyDriver()
+    server = SimpleNamespace(id="s", name="dhcp1")
+    await drv.remove_reservation(server, scope_id="10.1.2.0", mac_address=MAC)
+    await drv.remove_exclusion(server, scope_id="10.1.2.0", start_ip="a", end_ip="b")
+    for script in [*scripts, windows._PS_BODY_REMOVE_RESERVATION]:
+        assert "SilentlyContinue" not in script
 
 
 # ── #6177 the address import ─────────────────────────────────────
