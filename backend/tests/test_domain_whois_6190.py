@@ -40,7 +40,7 @@ _QUERIES = {
     "google.co": "co",
     "about.us": "us",
     "nic.me": "me",
-    "-T dn,ace denic.de": "de",
+    "-T dn denic.de": "de",
 }
 
 
@@ -463,7 +463,7 @@ async def test_de_says_what_is_not_published(
     assert "expires_at" in body["unpublished_fields"]
     assert "registrar" in body["unpublished_fields"]
     assert body["dnssec_signed"] is True
-    assert server.domain_queries == [b"-T dn,ace denic.de\r\n"]
+    assert server.domain_queries == [b"-T dn denic.de\r\n"]
 
 
 @pytest.mark.parametrize(
@@ -774,9 +774,9 @@ def test_de_idn_record(shown: str) -> None:
 
 def test_de_idn_is_asked_for_in_ace_form() -> None:
     """DENIC answers ``Status: invalid`` to an A-label without ``ace``."""
-    assert whois.REGISTRIES["de"].query.format("xn--mnchen-3ya.de") == (
-        "-T dn,ace xn--mnchen-3ya.de"
-    )
+    line = whois.REGISTRIES["de"].query_line
+    assert line("xn--mnchen-3ya.de") == "-T dn,ace xn--mnchen-3ya.de"
+    assert line("denic.de") == "-T dn denic.de"
 
 
 @pytest.mark.parametrize("address", ["64:ff9b::a00:1", "64:ff9b::7f00:1"])

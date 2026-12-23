@@ -279,6 +279,12 @@ class Registry:
     # Domain fields this registry's answers never carry.
     unpublished: tuple[str, ...] = ()
     query: str = "{}"
+    # Used instead for a name with an ``xn--`` label, where it differs.
+    idn_query: str | None = None
+
+    def query_line(self, domain: str) -> str:
+        idn = any(label.startswith("xn--") for label in domain.split("."))
+        return ((self.idn_query if idn else None) or self.query).format(domain)
 
 
 def _lines_re(pattern: str) -> re.Pattern[str]:
@@ -305,8 +311,9 @@ REGISTRIES: dict[str, Registry] = {
         _parse_de,
         _lines_re(r"^Status:\s*free\s*$"),
         unpublished=("registrar", "registrant_org", "registered_at", "expires_at"),
+        query="-T dn {}",
         # Without ``ace`` DENIC answers "invalid" to an IDN's A-label.
-        query="-T dn,ace {}",
+        idn_query="-T dn,ace {}",
     ),
 }
 
@@ -634,7 +641,7 @@ async def lookup_domain(name: str, server: str) -> dict[str, Any]:
     if MIN_REPEAT_SECONDS and not await _claim(f"spatium:whois:name:{domain}", MIN_REPEAT_SECONDS):
         raise WhoisError("too_soon", server)
     await _take_turn(server)
-    text = await _exchange(server, REGISTRIES[tld].query.format(domain))
+    text = await _exchange(server, REGISTRIES[tld].query_line(domain))
     try:
         result = parse_answer(tld, domain, text)
     except WhoisError as exc:
