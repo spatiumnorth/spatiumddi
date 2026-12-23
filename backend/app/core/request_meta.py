@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 import structlog
@@ -179,6 +181,101 @@ def get_trusted_client_ip(request: Request) -> str | None:
     reach the api directly can send one, which is exactly #1221.
     """
     return request.client.host if request.client else None
+
+
+_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
+
+#: ``audit_log.source_ip`` and the other source-address columns (String(45)).
+_MAX_SOURCE_IP_LEN = 45
+
+
+def sidecar_client_ip(request: Request) -> str | None:
+    """``request.client.host``, seeing through the api pod's TLS sidecar.
+
+    The sidecar (#4430, ``api.tlsListener``) reaches the app over the pod's
+    loopback, so the TCP peer is 127.0.0.1 for a caller that came in over TLS.
+    Only a process in the pod's own network namespace can be that peer, and the
+    sidecar OVERWRITES ``X-Forwarded-For`` with the address it accepted the
+    connection from, so that header is believed from a loopback peer and from
+    nobody else (uvicorn runs with ``--no-proxy-headers``). The peer is the real
+    TCP one :class:`TrustedProxyMiddleware` kept, so a loopback address relayed
+    by a proxy does not open the header.
+    """
+    if request.client is None:
+        return None
+    host = request.client.host
+    peer = request.scope.get("state", {}).get("tcp_peer", host)
+    if host in _LOOPBACK_PEERS and peer in _LOOPBACK_PEERS:
+        forwarded = _valid_ip(request.headers.get("x-forwarded-for", "").split(",")[0])
+        if forwarded:
+            return forwarded
+    return host
+
+
+def fit_source_ip(value: str | None) -> str | None:
+    """``value`` as a source-address column can store it: unchanged when it
+    fits, without its IPv6 zone id when only that makes it too long, else
+    ``None``. An INSERT that overflows would fail the audited change with it."""
+    if value is None or len(value) <= _MAX_SOURCE_IP_LEN:
+        return value
+    address = _valid_ip(value.split("%", 1)[0])
+    return address if address and len(address) <= _MAX_SOURCE_IP_LEN else None
+
+
+@dataclass
+class RequestOrigin:
+    """Where the request being served came from, for the audit rows it writes."""
+
+    source_ip: str | None
+    user_agent: str | None
+    #: Cleared when the request ends. A task the request started keeps a copy
+    #: of its context and may outlive it; what that task writes later is not
+    #: the request's.
+    active: bool = True
+
+
+_request_origin: ContextVar[RequestOrigin | None] = ContextVar("request_origin", default=None)
+
+
+def current_request_origin() -> RequestOrigin | None:
+    """The origin of the request this code is serving, else ``None`` (worker,
+    beat, startup, a task that outlived its request, a plain thread)."""
+    origin = _request_origin.get()
+    return origin if origin is not None and origin.active else None
+
+
+class RequestOriginMiddleware:
+    """Hold each request's :class:`RequestOrigin` in a ``ContextVar`` (#6076).
+
+    Read in one place, ``services.audit_chain.compute_audit_hashes``, which
+    fills ``source_ip`` / ``user_agent`` on any audit row that did not set them.
+    A plain ASGI middleware, added inside :class:`TrustedProxyMiddleware` so
+    the address is the one that middleware resolved.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        # ``Request`` only takes an http scope; only headers and client are read.
+        request = Request({**scope, "type": "http"})
+        address = sidecar_client_ip(request)
+        # Anything that is not an IP address is not recorded; a zone id
+        # (``fe80::1%eth0``, any length) is dropped.
+        address = _valid_ip(address.split("%", 1)[0]) if address else None
+        origin = RequestOrigin(
+            source_ip=fit_source_ip(address),
+            user_agent=clean_user_agent(request.headers.get("user-agent")),
+        )
+        token = _request_origin.set(origin)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            origin.active = False
+            _request_origin.reset(token)
 
 
 class LoggingTrustedHostMiddleware(TrustedHostMiddleware):
