@@ -120,8 +120,7 @@ def interface_snapshot(config_path: Path) -> Snapshot | None:
     interfaces the kea-dhcp4 config at ``config_path`` serves; ``None`` when
     there is no such config (a v6-only server), or it lists no interface (the
     image's config before the first apply, #6308), so there is nothing to
-    watch. ``None`` also drops the watcher's baseline, so the first real
-    config is not read as an address change and reloaded a second time.
+    watch.
 
     An interface with no IPv4 address contributes nothing: Kea opens no socket
     on it, so a pod veth appearing or disappearing under ``"*"`` must not look
@@ -131,9 +130,23 @@ def interface_snapshot(config_path: Path) -> Snapshot | None:
     cfg = kea_intake_config(config_path)
     if cfg is None or not cfg.interfaces:
         return None
+    return _addressed(None if "*" in cfg.interfaces else set(cfg.interfaces))
+
+
+def idle_snapshot(config_path: Path) -> Snapshot | None:
+    """Every interface address, while the config at ``config_path`` lists no
+    interface (#6308); ``None`` otherwise. What was there before Kea was told
+    to listen, so the first real config can be judged against it."""
+    cfg = kea_intake_config(config_path)
+    if cfg is None or cfg.interfaces:
+        return None
+    return _addressed(None)
+
+
+def _addressed(wanted: set[str] | None) -> Snapshot:
+    """The entries of the ``wanted`` interfaces (``None``: all but loopback)."""
     listed = [(idx, n) for idx, n in socket.if_nameindex() if n != "lo"]
-    if "*" not in cfg.interfaces:
-        wanted = set(cfg.interfaces)
+    if wanted is not None:
         listed = [(idx, n) for idx, n in listed if n in wanted]
     addrs = _ipv4_addresses()
     return frozenset((n, idx, a) for idx, n in listed for a in addrs.get(n, ()))
@@ -150,11 +163,15 @@ class InterfaceAddressWatcher:
         reopen: Callable[[str], bool | None],
         *,
         snapshot: Callable[[], Snapshot | None] | None = None,
+        idle: Callable[[], Snapshot | None] | None = None,
         poll_interval: float = POLL_INTERVAL_SECONDS,
         debounce: float = DEBOUNCE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._snapshot = snapshot or (lambda: interface_snapshot(config_path))
+        self._idle = idle or (lambda: idle_snapshot(config_path))
+        #: The addresses last seen while Kea listened nowhere.
+        self._while_idle: Snapshot | None = None
         self._reopen = reopen
         self._poll = poll_interval
         self._debounce = debounce
@@ -170,13 +187,20 @@ class InterfaceAddressWatcher:
 
     def check(self) -> bool:
         """One poll. True when it asked Kea to reload and Kea took it."""
+        idle = self._idle()
+        if idle is not None:
+            self._while_idle = idle
         snap = self._snapshot()
         if snap is None:
             self._baseline = self._candidate = None
             return False
         if self._baseline is None:
-            self._baseline = snap
-            return False
+            # #6308 — after the image's config, only what was already there
+            # then is known to have a socket: an address that arrived since
+            # may be newer than the load, so it counts as a change. One that
+            # was there all along does not, and draws no second reload.
+            before, self._while_idle = self._while_idle, None
+            self._baseline = snap if before is None else snap & before
         if snap == self._baseline:
             self._candidate = None
             return False
