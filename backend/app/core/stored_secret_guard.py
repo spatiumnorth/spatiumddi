@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from fastapi import HTTPException
+from pydantic import BaseModel, ValidationError
 
 
 def _present(value: Any) -> bool:
@@ -274,6 +275,29 @@ def require_secret_with_destination_change(
                     "(stored credentials are not re-sent to a different destination)"
                 ),
             )
+
+
+def checked_credential_block(model: type[BaseModel], value: Any) -> Any:
+    """A server edit's credential block, or a ``ValueError`` saying what is
+    wrong with it.
+
+    The field is typed ``model | dict`` so that ``{}`` can mean "clear", and
+    the union keeps a block that fails ``model`` as a plain dict: its password
+    would count as sent again (:func:`sent_server_credential`) while nothing
+    in the block is stored.
+    """
+    if not isinstance(value, dict) or not value:
+        return value
+    try:
+        return model.model_validate(value)
+    except ValidationError as exc:
+        # Field and reason only: the submitted values hold the password.
+        raise ValueError(
+            "; ".join(
+                f"{'.'.join(map(str, e['loc']))}: {e['msg'].removeprefix('Value error, ')}"
+                for e in exc.errors()
+            )
+        ) from None
 
 
 def sent_server_credential(windows_credentials: Any, cloud_credentials: Any) -> str | None:

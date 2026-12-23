@@ -176,6 +176,32 @@ async def test_a_dns_driver_switch_drops_the_stored_credential(
     }
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [{"winrm_port": 70000}, {"winrm_port": "abc"}, {"transport": "kerberos"}],
+    ids=["port_range", "port_text", "transport"],
+)
+@pytest.mark.parametrize("kind", sorted(SERVERS))
+async def test_a_malformed_block_is_refused_not_counted_as_the_password(
+    client: AsyncClient, db_session: AsyncSession, kind: str, bad: dict[str, Any]
+) -> None:
+    driver, _ = SERVERS[kind]
+    stored = _blob(False, 5985)
+    h, server = await _server(db_session, kind, driver, stored)
+    old_host = server.host
+    r = await client.put(
+        _server_url(kind, server),
+        headers=h,
+        json={"host": NEW_HOST, "windows_credentials": {"password": "pw-typed", **bad}},
+    )
+    assert r.status_code == 422, r.text
+    assert next(iter(bad)) in r.text
+    assert "pw-typed" not in r.text
+    await db_session.refresh(server)
+    assert server.host == old_host
+    assert decrypt_dict(server.credentials_encrypted) == stored
+
+
 # type, config, stored secrets, the default port
 PROVIDERS = {
     "ldaps": ("ldap", {"host": "dc.example.test"}, {"bind_password": "p"}, 636),

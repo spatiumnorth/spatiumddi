@@ -31,6 +31,7 @@ from app.core.ssrf import assert_safe_target
 from app.core.stored_secret_guard import (
     VERIFY_TLS_DEFAULTS,
     WINRM_TLS_DEFAULTS,
+    checked_credential_block,
     require_secret_for_changed_connection,
     require_secret_for_new_winrm_port,
     require_secret_for_weaker_tls,
@@ -192,6 +193,11 @@ class ServerUpdate(BaseModel):
     # leave, ``{}`` = clear, dict = decrypt-merge-reencrypt (so vdom /
     # verify_tls can change without re-typing the token).
     cloud_credentials: dict[str, Any] | None = None
+
+    @field_validator("windows_credentials")
+    @classmethod
+    def _well_formed_block(cls, v: Any) -> Any:
+        return checked_credential_block(WindowsCredentialsInput, v)
 
     @field_validator("driver")
     @classmethod

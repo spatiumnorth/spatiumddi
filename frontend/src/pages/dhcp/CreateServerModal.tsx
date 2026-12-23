@@ -99,7 +99,9 @@ function ServerModalForm({
     message: string;
   } | null>(null);
 
-  const hasExistingCreds = !!server?.has_credentials;
+  // A driver switch drops the stored credential, so the new driver has none.
+  const hasExistingCreds =
+    !!server?.has_credentials && server.driver === driver;
 
   // The port WinRM will use: the typed one, else the default for TLS.
   const winEffectivePort = (port: string, useTls: boolean) =>

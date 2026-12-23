@@ -90,6 +90,7 @@ from app.core.responses import CsvResponse, DnsZoneResponse, ZipResponse
 from app.core.stored_secret_guard import (
     VERIFY_TLS_DEFAULTS,
     WINRM_TLS_DEFAULTS,
+    checked_credential_block,
     require_secret_for_changed_connection,
     require_secret_for_new_winrm_port,
     require_secret_for_weaker_tls,
@@ -1104,6 +1105,11 @@ class ServerUpdate(BaseModel):
     # Cloud DNS driver credentials (issue #37). Same contract as the
     # windows block: None = leave alone, {} = clear, dict = replace.
     cloud_credentials: dict[str, Any] | None = None
+
+    @field_validator("windows_credentials")
+    @classmethod
+    def _well_formed_block(cls, v: Any) -> Any:
+        return checked_credential_block(WindowsCredentialsInput, v)
 
     @field_validator("driver")
     @classmethod

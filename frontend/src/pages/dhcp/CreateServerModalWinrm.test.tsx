@@ -155,3 +155,19 @@ describe("a changed WinRM port asks for the stored password", () => {
     expect(password().required).toBe(false);
   });
 });
+
+describe("a driver switch has no stored credential", () => {
+  it("the new driver's token reads as required, not as stored", async () => {
+    ui(STORED);
+    await ready();
+    fireEvent.change(control<HTMLSelectElement>("Driver"), {
+      target: { value: "fortigate" },
+    });
+    expect(screen.queryByText("API token set.")).toBeNull();
+    expect(control<HTMLInputElement>("API Token").placeholder).toBe("required");
+    fireEvent.change(control<HTMLSelectElement>("Driver"), {
+      target: { value: "windows_dhcp" },
+    });
+    expect(screen.getByText("Credentials set.")).toBeTruthy();
+  });
+});
