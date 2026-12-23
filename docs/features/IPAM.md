@@ -2573,7 +2573,13 @@ spaces, blocks, subnets, addresses in a visual tree.
 - **Bulk allocate** a contiguous range with a name template
   (`dhcp-{n}` / `host-{oct3}-{oct4}` / `web-{n:03d}`) — preview
   → commit, capped at 1024 IPs, skips dynamic DHCP pools, detects
-  FQDN collisions, optionally creates A + PTR records
+  FQDN collisions, optionally creates A + PTR records. The commit is all
+  or nothing, one audit entry per address, written at the end so other
+  writes and sign-ins do not wait for it (#6334); the bulk delete and the
+  orphan purge work the same way. A second bulk allocate in the same
+  subnet waits for the first. If the web server answers 504 before a bulk
+  write finishes, the work goes on: the dialog says so and reads the list
+  again
 - **IP table polish** — sticky column headers, shift-click range
   select, "Seen" recency dot per row (alive / stale / cold /
   never), subtle gap markers between non-contiguous IPs so a

@@ -1,0 +1,317 @@
+"""#6334: a bulk allocate and a bulk delete that marks orphans work in
+statements over the whole selection and write their audit rows last, so the
+audit-chain lock (which every other write and sign-in needs) is held only
+briefly. The races run two real sessions (``Race`` of #6208)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from fastapi import HTTPException
+from httpx import AsyncClient
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from app.api.v1.ipam import router
+from app.models.audit import AuditLog
+from app.models.auth import User
+from app.models.dns import DNSRecord, DNSRecordOp
+from app.models.ipam import IPAddress, Subnet
+from tests.test_ipam_bulk_delete_set_based_6259 import _call, _first, _seed, _statements
+from tests.test_ipam_delete_beside_edit_6208 import (  # noqa: F401 — fixtures
+    Net,
+    Race,
+    add_address,
+    delete,
+    engine,
+    make_net,
+    race,
+    succeeded,
+)
+
+pytestmark = pytest.mark.asyncio
+
+
+def _range(first: int, n: int) -> dict[str, Any]:
+    return {
+        "range_start": f"10.62.1.{first}",
+        "range_end": f"10.62.1.{first + n - 1}",
+        "hostname_template": "h{n}",
+        "template_start": first,
+    }
+
+
+def _last(seen: list[str], prefix: str) -> int:
+    return max(i for i, s in enumerate(seen) if s.startswith(prefix))
+
+
+async def _ids(db: AsyncSession, first: int, n: int) -> list[str]:
+    wanted = [f"10.62.1.{first + i}" for i in range(n)]
+    res = await db.execute(select(IPAddress.id).where(IPAddress.address.in_(wanted)))
+    return [str(i) for i in res.scalars().all()]
+
+
+@pytest.mark.parametrize("kind", ["allocate", "orphan"])
+async def test_statements_do_not_grow_and_audit_comes_last(
+    client: AsyncClient, db_session: AsyncSession, kind: str
+) -> None:
+    h, subnet, _zone = await _seed(client, db_session)
+    creates = select(func.count()).select_from(DNSRecordOp).where(DNSRecordOp.op == "create")
+    before = await db_session.scalar(creates) or 0  # the gateway's PTR
+    counts = []
+    for first, n in ((10, 4), (100, 40)):
+        path = f"/ipam/subnets/{subnet}/bulk-allocate"
+        body: dict[str, Any] = _range(first, n)
+        if kind == "orphan":
+            await _call(client, h, path, body)
+            ids = await _ids(db_session, first, n)
+            path, body = "/ipam/addresses/bulk-delete", {"ip_ids": ids}
+        seen = await _statements(client, h, path, body)
+        counts.append(len(seen))
+
+        written = "INSERT INTO dns_record_op"
+        assert _last(seen, written) < _first(seen, "INSERT INTO audit_log")
+
+        db_session.expire_all()
+        ids = await _ids(db_session, first, n)
+        assert len(ids) == n
+        audit = (
+            await db_session.execute(
+                select(AuditLog.action, AuditLog.old_value, AuditLog.new_value).where(
+                    AuditLog.resource_type == "ip_address",
+                    AuditLog.resource_id.in_(ids),
+                    AuditLog.action == ("create" if kind == "allocate" else "soft_delete"),
+                )
+            )
+        ).all()
+        assert len(audit) == n
+        if kind == "allocate":
+            assert {(a.new_value["status"], a.new_value["reason"]) for a in audit} == {
+                ("allocated", "bulk_allocate")
+            }
+        else:
+            assert {(a.old_value["status"], a.new_value["status"]) for a in audit} == {
+                ("allocated", "orphan")
+            }
+
+    assert counts[1] <= counts[0] + 3, counts
+
+    records = select(func.count()).select_from(DNSRecord).where(DNSRecord.name.like("h%"))
+    ops = select(func.count()).select_from(DNSRecordOp)
+    assert await db_session.scalar(creates) == before + 2 * 44  # an A and a PTR each
+    counted = await db_session.scalar(
+        select(Subnet.allocated_ips).where(Subnet.id == uuid.UUID(subnet))
+    )
+    assert counted == 45  # with the gateway; an orphan still counts
+    if kind == "allocate":
+        assert await db_session.scalar(records) == 44
+    else:
+        assert await db_session.scalar(records) == 0
+        assert await db_session.scalar(ops.where(DNSRecordOp.op == "delete")) == 2 * 44
+
+
+async def test_records_match_what_one_create_writes(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The set-based path, and the rows it hands to the per-row sync: a name an
+    operator already wrote, a name holding a CNAME, a reclaimed free row."""
+    h, subnet, zone_id = await _seed(client, db_session)
+    group = await _call_group(client, h)
+    records = f"/dns/groups/{group}/zones/{zone_id}/records"
+    await _call(client, h, records, {"name": "h21", "record_type": "A", "value": "10.62.1.21"})
+    await _call(
+        client, h, records, {"name": "h22", "record_type": "CNAME", "value": "x.set.example."}
+    )
+    db_session.add(
+        IPAddress(
+            subnet_id=uuid.UUID(subnet),
+            address="10.62.1.23",
+            status="available",
+            hostname="old",
+        )
+    )
+    await db_session.commit()
+    await _call(
+        client,
+        h,
+        f"/ipam/subnets/{subnet}/addresses",
+        {"address": "10.62.1.10", "hostname": "one"},
+    )
+    out = await _call(client, h, f"/ipam/subnets/{subnet}/bulk-allocate", _range(20, 5))
+    assert out["created"] == 5, out
+
+    db_session.expire_all()
+
+    async def _shape(address: str) -> tuple[Any, ...]:
+        ip = (
+            await db_session.execute(select(IPAddress).where(IPAddress.address == address))
+        ).scalar_one()
+        recs = (
+            (
+                await db_session.execute(
+                    select(DNSRecord)
+                    .where(DNSRecord.ip_address_id == ip.id)
+                    .order_by(DNSRecord.record_type)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        name = str(ip.hostname)
+        host = address.rsplit(".", 1)[1]
+
+        def _n(text: str) -> str:
+            return text.replace(name, "NAME").replace(address, "ADDR")
+
+        return (
+            _n(str(ip.fqdn)),
+            ip.forward_zone_id,
+            ip.reverse_zone_id,
+            ip.dns_record_id is not None,
+            [
+                (
+                    r.record_type,
+                    _n(r.name) if r.record_type != "PTR" else r.name == host,
+                    _n(r.fqdn) if r.record_type != "PTR" else r.fqdn.startswith(host + "."),
+                    _n(r.value),
+                    r.zone_id,
+                    r.ttl,
+                    r.auto_generated,
+                    r.created_by_user_id,
+                )
+                for r in recs
+            ],
+        )
+
+    one = await _shape("10.62.1.10")
+    assert [r[0] for r in one[4]] == ["A", "PTR"]
+    for plain in ("10.62.1.20", "10.62.1.23", "10.62.1.24"):
+        assert await _shape(plain) == one, plain
+    # h21 adopts the operator's A: a PTR of its own, no second A.
+    adopted = await _shape("10.62.1.21")
+    assert [r[0] for r in adopted[4]] == ["PTR"] and adopted[3] is True
+    # h22 holds a CNAME: nothing forward, and no PTR naming it.
+    cname = await _shape("10.62.1.22")
+    assert cname[4] == [] and cname[3] is False
+
+
+async def _call_group(client: AsyncClient, h: dict[str, str]) -> str:
+    r = await client.get("/api/v1/dns/groups", headers=h)
+    return str(r.json()[0]["id"])
+
+
+def _allocate(net: Net, first: int, n: int) -> Any:
+    async def _write(db: AsyncSession, user: User) -> Any:
+        return await router.bulk_allocate_commit(
+            net.subnet_id,
+            router.BulkAllocateRequest(
+                range_start=net.address(first),
+                range_end=net.address(first + n - 1),
+                hostname_template="b{n}",
+                template_start=first,
+            ),
+            user,
+            db,
+        )
+
+    return _write
+
+
+@pytest.mark.parametrize("kind", ["allocate", "orphan"])
+async def test_a_write_elsewhere_does_not_wait_for_the_bulk_work(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,  # noqa: F811
+    race: Race,  # noqa: F811
+    kind: str,
+) -> None:
+    net = await make_net(client, db_session, 150 if kind == "allocate" else 151)
+    other = await make_net(client, db_session, 152 if kind == "allocate" else 153)
+    if kind == "allocate":
+        work = _allocate(net, 20, 3)
+    else:
+        ids = [await add_address(engine, net, host) for host in (20, 21, 22)]
+
+        async def work(db: AsyncSession, user: User) -> Any:
+            return await router.bulk_delete_addresses(
+                router.IPAddressBulkDeleteRequest(ip_ids=ids), user, db
+            )
+
+    race.hold(router, "_enqueue_dns_op", nth=3)
+
+    async def _create(db: AsyncSession, user: User) -> Any:
+        return await add_address(engine, other, 20)
+
+    done, created = await race.run(net.user_id, work, _create)
+    succeeded(done, created)
+    assert race.parked is False, "the other write waited for the bulk request"
+
+
+async def test_delete_in_the_subnet_during_a_bulk_allocate(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,  # noqa: F811
+    race: Race,  # noqa: F811
+) -> None:
+    """The delete takes the audit-chain lock and then recounts the subnet the
+    allocate holds: with a stronger subnet lock the two deadlock."""
+    net = await make_net(client, db_session, 154)
+    row = IPAddress(subnet_id=net.subnet_id, address=net.address(5), status="allocated")
+    db_session.add(row)
+    # Counted, so the delete's recount has a figure to write.
+    await db_session.execute(
+        update(Subnet).where(Subnet.id == net.subnet_id).values(allocated_ips=2)
+    )
+    await db_session.commit()
+    race.hold(router, "_enqueue_dns_op", nth=3)
+    allocated, deleted = await race.run(net.user_id, _allocate(net, 20, 3), delete(row.id))
+    succeeded(allocated, deleted)
+    assert allocated.created == 3
+    db_session.expire_all()
+    counted = await db_session.scalar(
+        select(Subnet.allocated_ips).where(Subnet.id == net.subnet_id)
+    )
+    assert counted == 4  # three and the gateway
+
+
+async def test_a_second_bulk_allocate_waits_for_the_first(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,  # noqa: F811
+    race: Race,  # noqa: F811
+) -> None:
+    net = await make_net(client, db_session, 155)
+    race.hold(router, "_enqueue_dns_op", nth=3)
+    one, two = await race.run(net.user_id, _allocate(net, 20, 3), _allocate(net, 20, 4))
+    succeeded(one, two)
+    assert race.parked is True
+    assert (one.created, two.created, two.skipped_in_use) == (3, 1, 3)
+
+
+async def test_subnet_trashed_during_a_bulk_allocate(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,  # noqa: F811
+    race: Race,  # noqa: F811
+) -> None:
+    net = await make_net(client, db_session, 156)
+    race.hold(router, "_enqueue_dns_op", nth=3)
+
+    async def _trash(db: AsyncSession, user: User) -> Any:
+        await db.execute(
+            update(Subnet).where(Subnet.id == net.subnet_id).values(deleted_at=datetime.now(UTC))
+        )
+        await db.commit()
+
+    allocated, trashed = await race.run(net.user_id, _allocate(net, 20, 3), _trash)
+    succeeded(trashed)
+    assert isinstance(allocated, HTTPException) and allocated.status_code == 409, repr(allocated)
+    assert (
+        await db_session.scalar(
+            select(func.count()).select_from(IPAddress).where(IPAddress.hostname.like("b%"))
+        )
+        == 0
+    )

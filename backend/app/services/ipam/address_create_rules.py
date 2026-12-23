@@ -203,7 +203,7 @@ def _fresh_value(column: Any) -> Any:
 
 
 async def reclaim_available_row(
-    db: AsyncSession, subnet: Subnet, address: str, user: Any
+    db: AsyncSession, subnet: Subnet, address: str, user: Any, *, defer_audits: bool = False
 ) -> IPAddress | None:
     """Take over the ``available`` row at ``address`` for a create (#2980).
 
@@ -220,6 +220,9 @@ async def reclaim_available_row(
     new row's value, and the reclaim is audited with what it replaced. The
     caller then writes the new allocation's fields onto the returned row.
 
+    ``defer_audits`` holds the audit row to the commit, for a caller taking
+    many rows that must not hold the audit-chain lock meanwhile (#6334).
+
     A row still linked to a DHCP reservation is not a free slot whatever its
     status says (409). Returns ``None`` when the address has no
     ``available`` row. ``user`` may be ``None`` for a system caller (an
@@ -231,6 +234,7 @@ async def reclaim_available_row(
         _sync_dns_record,
     )
     from app.models.audit import AuditLog  # noqa: PLC0415
+    from app.services.integration_ownership import defer_audit  # noqa: PLC0415
 
     row = (
         await db.execute(
@@ -280,20 +284,22 @@ async def reclaim_available_row(
             continue
         setattr(row, attr.key, _fresh_value(column))
 
-    db.add(
-        AuditLog(
-            user_id=getattr(user, "id", None),
-            user_display_name=getattr(user, "display_name", None) or "system",
-            auth_source=getattr(user, "auth_source", None) or "system",
-            action="update",
-            resource_type="ip_address",
-            resource_id=str(row.id),
-            resource_display=str(address),
-            old_value=old_value,
-            new_value={"status": "reclaimed", "reason": "reclaimed_available_row"},
-            result="success",
-        )
+    audit = AuditLog(
+        user_id=getattr(user, "id", None),
+        user_display_name=getattr(user, "display_name", None) or "system",
+        auth_source=getattr(user, "auth_source", None) or "system",
+        action="update",
+        resource_type="ip_address",
+        resource_id=str(row.id),
+        resource_display=str(address),
+        old_value=old_value,
+        new_value={"status": "reclaimed", "reason": "reclaimed_available_row"},
+        result="success",
     )
+    if defer_audits:
+        defer_audit(db, audit)
+    else:
+        db.add(audit)
     await db.flush()
     return row
 

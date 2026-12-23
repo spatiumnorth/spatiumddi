@@ -309,8 +309,10 @@ async def create_static(
         resource_display=f"{body.mac_address or body.duid}->{body.ip_address}",
         new_value=body.model_dump(mode="json"),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(st)
+    await db.commit()
     return st
 
 
@@ -395,7 +397,6 @@ async def update_static(
     await db.flush()
     if not changes:
         # Nothing differs from what is stored: no push, no IPAM / DNS write.
-        await db.refresh(st)
         return st
     await push_static_change(db, st, action="update", prev_mac=prev_mac, prev_ip=prev_ip)
     collect_wake(dhcp_group_channel(scope.group_id))
@@ -411,8 +412,10 @@ async def update_static(
         changed_fields=changed_keys(before, changes),
         new_value=body.model_dump(mode="json", exclude_unset=True),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(st)
+    await db.commit()
     return st
 
 

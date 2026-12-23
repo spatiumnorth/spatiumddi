@@ -369,6 +369,7 @@ async def ensure_reverse_zones_for_subnet(
     dns_zone_id: uuid.UUID | None = None,
     honour_opt_out: bool = True,
     view_zone_id: uuid.UUID | None = None,
+    defer_audits: bool = False,
 ) -> list[DNSZone]:
     """Create the matching reverse zones for ``subnet`` where they do not exist:
     one per /24 it spans (``compute_reverse_zone_names``, spatiumddi#1840).
@@ -404,7 +405,9 @@ async def ensure_reverse_zones_for_subnet(
     own forward zone's, so an address put in an additional zone of another
     view gets a reverse zone served where its PTR goes.
 
-    Writes an ``audit_log`` entry on newly-created zones.
+    Writes an ``audit_log`` entry on newly-created zones; ``defer_audits``
+    holds it to the commit, for a caller that works on long after this and must
+    not hold the audit-chain lock meanwhile (#6334).
     """
     if honour_opt_out and getattr(subnet, "skip_reverse_zone", False):
         return []
@@ -486,7 +489,14 @@ async def ensure_reverse_zones_for_subnet(
         if optout_driver is not None and name not in by_name:
             continue
         zone = await _ensure_zone_named(
-            db, subnet, group, name, by_name.get(name), current_user, view_id
+            db,
+            subnet,
+            group,
+            name,
+            by_name.get(name),
+            current_user,
+            view_id,
+            defer_audits=defer_audits,
         )
         if zone is not None:
             out.append(zone)
@@ -559,6 +569,8 @@ async def _ensure_zone_named(
     existing: DNSZone | None,
     current_user: User | None,
     view_id: uuid.UUID | None = None,
+    *,
+    defer_audits: bool = False,
 ) -> DNSZone | None:
     """Idempotently ensure ONE reverse zone of ``subnet``'s set exists.
     ``existing`` is the zone of that name already in the group, if any."""
@@ -658,24 +670,28 @@ async def _ensure_zone_named(
 
     await provision_zone_at_agentless_servers(db, zone)
 
-    db.add(
-        AuditLog(
-            user_id=current_user.id if current_user else None,
-            user_display_name=(current_user.display_name if current_user else "system"),
-            auth_source=current_user.auth_source if current_user else "system",
-            action="create",
-            resource_type="dns_zone",
-            resource_id=str(zone.id),
-            resource_display=f"{reverse_name} (auto-reverse for {subnet.network})",
-            result="success",
-            new_value={
-                "auto_generated": True,
-                "linked_subnet_id": str(subnet.id),
-                "kind": "reverse",
-                "group_id": str(group.id),
-            },
-        )
+    audit = AuditLog(
+        user_id=current_user.id if current_user else None,
+        user_display_name=(current_user.display_name if current_user else "system"),
+        auth_source=current_user.auth_source if current_user else "system",
+        action="create",
+        resource_type="dns_zone",
+        resource_id=str(zone.id),
+        resource_display=f"{reverse_name} (auto-reverse for {subnet.network})",
+        result="success",
+        new_value={
+            "auto_generated": True,
+            "linked_subnet_id": str(subnet.id),
+            "kind": "reverse",
+            "group_id": str(group.id),
+        },
     )
+    if defer_audits:
+        from app.services.integration_ownership import defer_audit  # noqa: PLC0415
+
+        defer_audit(db, audit)
+    else:
+        db.add(audit)
     logger.info(
         "reverse_zone_auto_created",
         subnet_id=str(subnet.id),

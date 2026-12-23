@@ -32,6 +32,12 @@ Any new taker must take the gate before its first row lock, or it creates a
 cycle; so a writer that deletes several zones one after another in one
 transaction (the trash sweep, a subnet purge's reverse zones) takes none.
 
+A bulk allocate also holds a per-subnet **allocation gate** (#6334,
+:func:`lock_bulk_allocate`), taken before its first row lock: two of them in one
+subnet run one after the other, while its lock on the subnet row is only
+``FOR KEY SHARE``, so a delete that recounts the subnet under the audit-chain
+lock does not wait for it.
+
 Why this order: it is the one the hottest writer already had. A lease-events
 batch upserts its lease rows first (one flush, which writes the rows of one
 mapper in primary-key order), then locks the mirror rows ``FOR UPDATE`` by id
@@ -219,6 +225,21 @@ async def lock_zone_gate(db: AsyncSession, zone_ids: Iterable[Any], *, exclusive
     fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
     for key in sorted({_zone_gate_key(z) for z in zone_ids if z is not None}):
         await db.execute(text(f"SELECT {fn}(:ns, :key)"), {"ns": ZONE_SYNC_GATE_NS, "key": key})
+
+
+#: Advisory-lock namespace of the per-subnet bulk-allocate gate (#6334), "BALC".
+BULK_ALLOCATE_NS = 0x42414C43
+
+
+async def lock_bulk_allocate(db: AsyncSession, subnet_id: Any) -> None:
+    """One bulk allocate at a time per subnet, to the end of the transaction
+    (#6334). Its subnet row lock is ``FOR KEY SHARE``, which two of them would
+    both hold. Call it before any row lock."""
+    key = zlib.crc32(str(subnet_id).encode("utf-8"))
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, :key)"),
+        {"ns": BULK_ALLOCATE_NS, "key": key - 2**32 if key >= 2**31 else key},
+    )
 
 
 #: Advisory-lock namespace of the provider zone-name gate (#3888), "DPZN".
