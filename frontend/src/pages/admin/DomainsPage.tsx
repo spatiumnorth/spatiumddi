@@ -667,8 +667,9 @@ export function DomainsPage() {
             : ""}
         </p>
 
-        {/* Table */}
-        <div className="rounded-lg border bg-card">
+        {/* Table. On a narrow screen it scrolls in its own box, not the
+            page; wider, the box stays unclipped so the header can stick. */}
+        <div className="rounded-lg border bg-card max-lg:overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="sticky top-0 z-10 bg-card text-xs uppercase tracking-wider text-muted-foreground">
               <tr className="border-b">

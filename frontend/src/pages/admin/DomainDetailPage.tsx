@@ -649,9 +649,13 @@ export function DomainDetailPage() {
                   </span>
                 ) : (
                   <span className="text-muted-foreground">
+                    {/* Before any registry has answered, "Unsigned" would
+                        be a claim nobody has checked (#6190). */}
                     {notPublished(domain, "dnssec_signed")
                       ? NOT_PUBLISHED
-                      : "Unsigned"}
+                      : domain.data_source
+                        ? "Unsigned"
+                        : "—"}
                   </span>
                 )
               }
@@ -698,7 +702,9 @@ export function DomainDetailPage() {
               value={
                 domain.manual_refresh_only
                   ? "Only when you press Refresh WHOIS"
-                  : domain.next_check_at
+                  : domain.next_check_at &&
+                      // The sweep revisits a .co row but never looks it up.
+                      domain.whois_na_reason !== "whois_terms_forbid"
                     ? new Date(domain.next_check_at).toLocaleString()
                     : "—"
               }

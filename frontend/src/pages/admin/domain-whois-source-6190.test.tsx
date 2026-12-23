@@ -348,4 +348,34 @@ describe("a registry that forbids automated lookups (#6190)", () => {
     );
     expect(lookupErrorText(row)).toBeNull();
   });
+
+  it("claims nothing about DNSSEC before a registry has answered", async () => {
+    current = {
+      ...DE,
+      name: "second.edu",
+      dnssec_signed: false,
+      data_source: null,
+      data_fetched_at: null,
+      unpublished_fields: [],
+      manual_refresh_only: true,
+    };
+    mount("/admin/domains/dom-1");
+    await screen.findByText("Data Source");
+    expect(value("DNSSEC")).toBe("—");
+  });
+
+  it("announces no next check for a domain that is never looked up", async () => {
+    current = {
+      ...DE,
+      name: "example.co",
+      whois_state: "n/a",
+      whois_na_reason: "whois_terms_forbid",
+      data_source: null,
+      unpublished_fields: [],
+      next_check_at: "2026-12-24T08:00:00Z",
+    };
+    mount("/admin/domains/dom-1");
+    await screen.findByText("Data Source");
+    expect(value("Next Check")).toBe("—");
+  });
 });
