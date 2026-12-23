@@ -326,6 +326,26 @@ async def compute_dns_parity(
     not_compared = 0
     uncomparable_types: set[str] = set()
 
+    # #6160 — records Windows serves that the read cannot carry. One with
+    # nothing under that name and type here stops answering at cutover.
+    for name, rtype in getattr(on_wire, "unread", []):
+        if any(n.lower() == name.lower() and t == rtype for n, t in db_buckets):
+            continue  # counted with the database row below
+        report.differences.append(
+            ParityDifference(
+                classification=windows_only_class,  # type: ignore[arg-type]
+                name=_display_name(name),
+                record_type=rtype,
+                detail=(
+                    f"{_display_name(name)} {rtype} is served by Windows and SpatiumDDI "
+                    "cannot read it, so it was never brought across. Recreate it here "
+                    "or it stops answering at cutover."
+                ),
+                source_value=None,
+                target_value=None,
+            )
+        )
+
     for bucket in sorted(set(wire_buckets) | set(db_buckets)):
         name, rtype = bucket
         label = _display_name(name)
