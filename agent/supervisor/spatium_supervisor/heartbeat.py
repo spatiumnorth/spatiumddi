@@ -936,6 +936,96 @@ class _LeavePrimaryGate:
 _leave_primary_gate = _LeavePrimaryGate()
 
 
+#: #6252 — how long the pass that is handed a promote waits for the host to
+#: load the firewall before it leaves the join to a later heartbeat. The runner
+#: takes a few seconds on a busy host, and the next heartbeat can be 30 s away.
+FIREWALL_JOIN_PASS_WAIT_S = 15.0
+_FIREWALL_JOIN_POLL_S = 0.5
+#: #6252 — after this long without that ruleset the node reports why it has not
+#: joined. The join stays held.
+FIREWALL_JOIN_REPORT_AFTER_S = 300.0
+
+
+def _firewall_in_force(body_hash: str) -> bool:
+    """Whether the host runner's last load was this drop-in, and it went well."""
+    return appliance_state.read_firewall_applied_hash() == body_hash and (
+        appliance_state.read_firewall_applied_status() in (None, "ok")
+    )
+
+
+class _JoinFirewallGate:
+    """#6252 — keeps a promoted node's join until the host has loaded the
+    firewall that opens 2379/2380 to its peers.
+
+    The join stops k3s, and with it this pod. A ruleset not loaded by then is
+    never loaded: the seed adds the node to etcd, cannot reach it, the join
+    times out after 15 minutes and leaves the learner behind. So the wait has
+    no limit that fires the join anyway: joining over a closed firewall cannot
+    succeed. Past ``FIREWALL_JOIN_REPORT_AFTER_S`` ``reason`` is set, and the
+    heartbeat reports it as a failed join; nothing on the node has changed.
+    """
+
+    def __init__(self) -> None:
+        self.clear()
+
+    def clear(self) -> None:
+        self.since: float | None = None
+        self.transition_id: str | None = None
+        self.reason: str | None = None
+
+    def hold(self, body_hash: str | None, transition_id: str | None, log: Any) -> bool:
+        """True while the join must not start. ``body_hash`` is the drop-in
+        this heartbeat wants in force; None when there is no peer to open the
+        ports to (no peers sent, or an old control plane), which holds nothing.
+        "" when there are peers but no body this node will load (the renderer
+        refused it), which no applied hash ever matches."""
+        if body_hash is None:
+            self.clear()
+            return False
+        if transition_id != self.transition_id:
+            self.clear()
+            self.transition_id = transition_id
+        started = time.monotonic()
+        # Only the first pass waits; later ones look once.
+        deadline = started + (FIREWALL_JOIN_PASS_WAIT_S if self.since is None else 0.0)
+        while not _firewall_in_force(body_hash):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(_FIREWALL_JOIN_POLL_S)
+        else:
+            if self.since is not None:
+                log.info(
+                    "supervisor.cluster_join.firewall_in_force",
+                    waited_seconds=int(time.monotonic() - self.since),
+                )
+            self.clear()
+            return False
+        if self.since is None:
+            self.since = started
+        waited = time.monotonic() - self.since
+        status = appliance_state.read_firewall_applied_status()
+        overdue = waited >= FIREWALL_JOIN_REPORT_AFTER_S
+        if overdue:
+            # An "ok" here is the verdict on an earlier ruleset, not this one.
+            last = "ok, for an earlier ruleset" if status == "ok" else status or "none"
+            self.reason = (
+                "the join has not started: the firewall ruleset that opens the etcd "
+                f"ports to the cluster is not applied after {int(waited // 60)} minutes "
+                f"(last firewall status: {last}); see "
+                "journalctl -u spatium-firewall-reload on this node"
+            )
+        (log.error if overdue else log.warning)(
+            "supervisor.cluster_join.held_for_firewall",
+            waited_seconds=int(waited),
+            firewall_status=status,
+            body_hash=body_hash[:12],
+        )
+        return True
+
+
+_join_firewall_gate = _JoinFirewallGate()
+
+
 def _release_size(cp_size: int, hold: str, cnpg_instances: int) -> int:
     """#1313 — the control-plane size the spatium-control release renders.
 
@@ -1094,9 +1184,12 @@ def _maybe_apply_firewall(
     vip_configured: bool = False,
     web_ui_allowed_cidrs: list[Any] | None = None,
     ssh_scope_cidrs: list[Any] | None = None,
-) -> None:
+) -> str | None:
     """Render the firewall drop-in + write a trigger file the host
     runner picks up.
+
+    Returns the sha256 of the body this node should be running, or None when
+    there is none (off-appliance, or the body was refused).
 
     Phase 9 rewrite (#183): the pre-Phase-9 path tried to write
     /etc/nftables.d/spatium-role.nft directly and call ``nft -f
@@ -1121,7 +1214,7 @@ def _maybe_apply_firewall(
     canonical state restored.
     """
     if appliance_state.detect_deployment_kind() != "appliance":
-        return
+        return None
 
     # #285 Phase 5 — warn-only etcd/peer-drift cross-check. Throttled +
     # best-effort + run BEFORE the unchanged-body short-circuit, so a
@@ -1220,7 +1313,7 @@ def _maybe_apply_firewall(
                 reason=reason,
             )
             appliance_state.record_firewall_refusal("in-pod", reason)
-            return
+            return None
 
     body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
 
@@ -1245,7 +1338,7 @@ def _maybe_apply_firewall(
                 profile=profile.name,
                 body_hash=body_hash[:12],
             )
-        return
+        return body_hash
 
     try:
         _NFT_TRIGGER_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1268,6 +1361,7 @@ def _maybe_apply_firewall(
         )
     except OSError as exc:
         log.warning("supervisor.firewall.trigger_write_failed", error=str(exc))
+    return body_hash
 
 
 def _dispatch_firewall(
@@ -1282,8 +1376,11 @@ def _dispatch_firewall(
     vip_configured: bool = False,
     web_ui_allowed_cidrs: list[Any] | None = None,
     ssh_scope_cidrs: list[Any] | None = None,
-) -> None:
+) -> str | None:
     """#285 Phase 2a bundle-first / renderer-fallback dispatch, one tick.
+
+    Returns the sha256 of the drop-in this node should be running, or None
+    when there is none; the join waits for it (#6252).
 
     Extracted from ``heartbeat_once`` (#2774) so the guard and its fallback are
     tested as the single decision they are: a refused server body must still
@@ -1296,6 +1393,7 @@ def _dispatch_firewall(
             log.info(
                 "supervisor.heartbeat.firewall_trigger_fired", source="control-plane"
             )
+        return str(fw_settings["config_hash"])  # type: ignore[index]
     else:
         # #5 fallback — control plane too old to render, firewall_enabled
         # still off, or its body refused by the #593 guard; render in-pod from
@@ -1316,7 +1414,7 @@ def _dispatch_firewall(
         # 00-spatium-ssh.nft (#1009 — it used to be in the base conf), which is
         # a separate file the glob pulls in, so even a total drop-in failure
         # still leaves the node SSH-recoverable.
-        _maybe_apply_firewall(
+        return _maybe_apply_firewall(
             role_assignment,
             log,
             cluster_peer_cidrs,
@@ -1702,6 +1800,16 @@ def heartbeat_once(
         "evicted_node_names": evicted_report,
         "evict_pending": evict_pending_report,
     }
+    # #6252 — a join held for the firewall past its limit reads as a failed
+    # join with its reason. The control plane keeps the promote for its retry
+    # window, so a ruleset applied later still joins.
+    if _join_firewall_gate.reason:
+        body["cluster_join_state"] = "failed"
+        body["cluster_join_reason"] = _join_firewall_gate.reason
+        body["cluster_transition_id"] = _join_firewall_gate.transition_id or ""
+        # No age: it would prove this verdict for a promote made since (#1903),
+        # which only the transition id may do.
+        body["cluster_join_state_age_s"] = None
     # #170 Wave D follow-up — surface the outcome of the previous
     # heartbeat's compose-lifecycle apply. Empty / None on the first
     # heartbeat or before any role assignment has been issued.
@@ -2231,18 +2339,88 @@ def heartbeat_once(
     ):
         log.info("supervisor.heartbeat.netif_confirmed")
 
+    role_assignment = body_out.get("role_assignment") or {}
+
+    # #170 Wave C3 — render + apply the nftables drop-in. Phase 9
+    # (#183) gates this behind cfg.in_pod_firewall_enabled (default
+    # off): the supervisor runs in a k3s pod where the host's
+    # /etc/nftables.conf isn't visible, so `nft -f` fails on every
+    # heartbeat. The host's static /etc/nftables.conf already opens
+    # SSH/53/67/80/443 and the role pods use hostNetwork=true, so
+    # the in-pod drop-in is duplicative — kept here only for the
+    # operator-CIDR-allowlist (Phase 6 kubeapi_expose_cidrs) case,
+    # which needs a host-side trigger-file path before it works
+    # in-pod (Phase 9 follow-up).
+    # #272 Phase 7b — control-plane peer firewall openings. The base
+    # appliance /etc/nftables.conf only accepts :6443 from the pod CIDR,
+    # so a multi-node join + etcd quorum is dropped without opening the
+    # k3s server ports to the peer node IPs. Unlike the role-driven
+    # rules (which the host static config already covers, hence the
+    # default-off in_pod_firewall_enabled gate), the peer openings are
+    # ESSENTIAL — apply them whenever the control plane hands us a peer
+    # set, regardless of that gate.
+    cluster_peer_cidrs = body_out.get("cluster_peer_cidrs") or []
+    # #285 Phase 1 — derived firewall inputs the control plane now ships:
+    # pod/service CIDR widen the 6443 accept (in-cluster apiserver access).
+    # cp_member_count + the VIP gate whether MetalLB memberlist (7946) is
+    # opened, and cp_member_count >= 2 drives the bootstrap-sentinel retire
+    # directive the renderer emits.
+    fw_pod_cidrs = body_out.get("firewall_pod_cidrs") or []
+    fw_service_cidrs = body_out.get("firewall_service_cidrs") or []
+    fw_cp_member_count = int(body_out.get("control_plane_size") or 1)
+    fw_vip_configured = bool(body_out.get("desired_control_plane_vip") or "")
+    # #285 Phase 6 — operator Web-UI source restriction (empty = open).
+    fw_web_ui_cidrs = body_out.get("web_ui_allowed_cidrs") or []
+    # #1009 — the EFFECTIVE ssh scope (empty unless the operator turned
+    # lockdown on). Non-empty retires the baked port-22 floor and scopes
+    # the management line; absent from an older control plane, which
+    # keeps the floor — the safe direction.
+    fw_ssh_scope_cidrs = body_out.get("ssh_scope_cidrs") or []
+    # #285 Phase 2a — bundle-first / renderer-fallback dispatch. When the
+    # control plane has firewall authority (firewall_enabled on → a non-empty
+    # ``firewall_settings.config_hash``), pipe its server-rendered body to the
+    # host runner. Otherwise (master switch off, or an OLD control plane that
+    # doesn't ship the block) fall back to the in-pod renderer. Both render
+    # the BYTE-IDENTICAL body, so applied state is the same whichever ran —
+    # this is what makes the rolling upgrade (supervisor/control-plane skew in
+    # either direction) safe.
+    #
+    # #6252 — before the promote/demote block below: the join stops k3s and
+    # this pod with it, so the ruleset has to be on its way first, and the join
+    # waits for it.
+    firewall_hash = _dispatch_firewall(
+        body_out.get("firewall_settings"),
+        role_assignment,
+        log,
+        cluster_peer_cidrs,
+        pod_cidrs=fw_pod_cidrs,
+        service_cidrs=fw_service_cidrs,
+        cp_member_count=fw_cp_member_count,
+        vip_configured=fw_vip_configured,
+        web_ui_allowed_cidrs=fw_web_ui_cidrs,
+        ssh_scope_cidrs=fw_ssh_scope_cidrs,
+    )
+
     # #272 Phase 7b — control-plane promote/demote. The host-side runner
     # (spatium-cluster-join) reconfigures k3s + reports back via the
     # .state sidecar that collect() ships on the next heartbeat; the
     # backend then settles cluster_role + clears the desired-state.
     desired_cluster_role = body_out.get("desired_cluster_role")
+    if desired_cluster_role != "member":
+        _join_firewall_gate.clear()
     if desired_cluster_role == "member":
+        # #6252 — with peers to reach, the join waits until the ruleset naming
+        # them is loaded. A refused body (None) holds too: nothing says the
+        # ruleset in force opens the ports.
+        wanted_hash = (firewall_hash or "") if cluster_peer_cidrs else None
+        transition_id = body_out.get("desired_cluster_transition_id")
         if appliance_state.maybe_fire_cluster_join(
             desired_cluster_role,
             body_out.get("desired_k3s_server_url"),  # type: ignore[arg-type]
             _join_token(body_out, appliance_id, log),
-            body_out.get("desired_cluster_transition_id"),  # type: ignore[arg-type]
+            transition_id,  # type: ignore[arg-type]
             body_out.get("desired_cluster_transition_age_s"),  # type: ignore[arg-type]
+            hold=lambda: _join_firewall_gate.hold(wanted_hash, transition_id, log),
         ):
             log.info(
                 "supervisor.heartbeat.cluster_join_trigger_fired",
@@ -2305,8 +2483,8 @@ def heartbeat_once(
         # the role lifecycle at the end of this function (``_Housekeeper``), not
         # inline here: through a node loss its calls that reach the lost node
         # time out at 10 s each, and the next heartbeat waited for every one.
-        # It reads only this heartbeat's answer, so the firewall dispatch and the
-        # role env render below no longer wait for it either.
+        # It reads only this heartbeat's answer, so the role env render below no
+        # longer waits for it either.
         from . import k8s_api  # noqa: PLC0415
 
         # #272 — write the supervisor-owned overrides to HelmChartConfigs
@@ -2697,64 +2875,6 @@ def heartbeat_once(
     # consume this via ``docker compose --env-file`` to actually
     # bring services up/down; for now we just write the file so the
     # operator can inspect what the supervisor would do next.
-    role_assignment = body_out.get("role_assignment") or {}
-
-    # #170 Wave C3 — render + apply the nftables drop-in. Phase 9
-    # (#183) gates this behind cfg.in_pod_firewall_enabled (default
-    # off): the supervisor runs in a k3s pod where the host's
-    # /etc/nftables.conf isn't visible, so `nft -f` fails on every
-    # heartbeat. The host's static /etc/nftables.conf already opens
-    # SSH/53/67/80/443 and the role pods use hostNetwork=true, so
-    # the in-pod drop-in is duplicative — kept here only for the
-    # operator-CIDR-allowlist (Phase 6 kubeapi_expose_cidrs) case,
-    # which needs a host-side trigger-file path before it works
-    # in-pod (Phase 9 follow-up).
-    # #272 Phase 7b — control-plane peer firewall openings. The base
-    # appliance /etc/nftables.conf only accepts :6443 from the pod CIDR,
-    # so a multi-node join + etcd quorum is dropped without opening the
-    # k3s server ports to the peer node IPs. Unlike the role-driven
-    # rules (which the host static config already covers, hence the
-    # default-off in_pod_firewall_enabled gate), the peer openings are
-    # ESSENTIAL — apply them whenever the control plane hands us a peer
-    # set, regardless of that gate.
-    cluster_peer_cidrs = body_out.get("cluster_peer_cidrs") or []
-    # #285 Phase 1 — derived firewall inputs the control plane now ships:
-    # pod/service CIDR widen the 6443 accept (in-cluster apiserver access).
-    # cp_member_count + the VIP gate whether MetalLB memberlist (7946) is
-    # opened, and cp_member_count >= 2 drives the bootstrap-sentinel retire
-    # directive the renderer emits.
-    fw_pod_cidrs = body_out.get("firewall_pod_cidrs") or []
-    fw_service_cidrs = body_out.get("firewall_service_cidrs") or []
-    fw_cp_member_count = int(body_out.get("control_plane_size") or 1)
-    fw_vip_configured = bool(body_out.get("desired_control_plane_vip") or "")
-    # #285 Phase 6 — operator Web-UI source restriction (empty = open).
-    fw_web_ui_cidrs = body_out.get("web_ui_allowed_cidrs") or []
-    # #1009 — the EFFECTIVE ssh scope (empty unless the operator turned
-    # lockdown on). Non-empty retires the baked port-22 floor and scopes
-    # the management line; absent from an older control plane, which
-    # keeps the floor — the safe direction.
-    fw_ssh_scope_cidrs = body_out.get("ssh_scope_cidrs") or []
-    # #285 Phase 2a — bundle-first / renderer-fallback dispatch. When the
-    # control plane has firewall authority (firewall_enabled on → a non-empty
-    # ``firewall_settings.config_hash``), pipe its server-rendered body to the
-    # host runner. Otherwise (master switch off, or an OLD control plane that
-    # doesn't ship the block) fall back to the in-pod renderer. Both render
-    # the BYTE-IDENTICAL body, so applied state is the same whichever ran —
-    # this is what makes the rolling upgrade (supervisor/control-plane skew in
-    # either direction) safe.
-    _dispatch_firewall(
-        body_out.get("firewall_settings"),
-        role_assignment,
-        log,
-        cluster_peer_cidrs,
-        pod_cidrs=fw_pod_cidrs,
-        service_cidrs=fw_service_cidrs,
-        cp_member_count=fw_cp_member_count,
-        vip_configured=fw_vip_configured,
-        web_ui_allowed_cidrs=fw_web_ui_cidrs,
-        ssh_scope_cidrs=fw_ssh_scope_cidrs,
-    )
-
     target = compute_target_env(role_assignment)
     # #170 Wave D follow-up — the role env file carries ONLY role-
     # scoped vars (``COMPOSE_PROFILES``, ``AGENT_GROUP``,
