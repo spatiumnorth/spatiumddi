@@ -117,12 +117,15 @@ class _Node:
         if word == "in-flight":
             (self.release / "slot-upgrade-pending").write_text("https://cp/image\n")
 
-    def box(self, *, b: str, role: str = "control-plane") -> tuple[list[str], str]:
+    def box(
+        self, *, b: str, role: str = "control-plane", current: str = "slot_a"
+    ) -> tuple[list[str], str]:
         state = type("S", (), {
             "slot_a_version": "1.1.1", "slot_b_version": b, "role": role,
             "slot_next_entry": None, "nodes": [],
         })()
-        return _console(self.release, self.uptime)["render_kpi_slot"](state)
+        booted = {"slot_info": lambda: (current, "slot_a")}
+        return _console(self.release, self.uptime, **booted)["render_kpi_slot"](state)
 
 
 @pytest.fixture()
@@ -202,3 +205,15 @@ def test_reboot_and_power_off_warn_while_an_upgrade_runs(node, action, running) 
     ns[action](None, None)
     assert len(asked) == 1
     assert ("upgrade is running" in asked[0]) is running
+
+
+# #6225 — the runner's "done" outlives the reboot until the trial is committed.
+@pytest.mark.parametrize("current", ["slot_a", "slot_b"], ids=["staged", "on-trial"])
+def test_a_trial_boot_is_not_told_to_reboot_to_activate(tmp_path, current) -> None:
+    node = _Node(tmp_path)
+    node.state_is("done")
+    rows, _border = node.box(b="2026.1", role="appliance", current=current)
+    if current == "slot_b":
+        assert rows[-1] == "TRIAL — reboot→A"
+    else:
+        assert rows[-1] == "Upgrade ready · reboot to activate"

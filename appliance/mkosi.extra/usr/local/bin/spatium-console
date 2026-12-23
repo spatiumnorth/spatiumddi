@@ -4793,6 +4793,10 @@ def render_kpi_slot(state: "DashboardState") -> Panel:
     border = "green"
     ustatus = upgrade_status() if state.role in ("appliance", "application") else None
     nxt = state.slot_next_entry
+    # #6225 — the runner's "done" stays until the trial is committed, and its
+    # "reboot to activate" would revert the slot that is already running.
+    if ustatus and durable and durable != current and ustatus[0].startswith("Upgrade ready"):
+        ustatus = None
     if prog is not None:
         # P1.6 — a slot apply is running. Show which slot (the inactive
         # one), the step ordinal, and a live % bar (dropped when pct is
