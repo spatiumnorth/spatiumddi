@@ -521,6 +521,7 @@ async def test_a_sync_that_cannot_ask_keeps_the_old_name(
 ) -> None:
     """A DHCP import, pull or cutover writes the reservation and mirrors it."""
     from app.services.dhcp.static_ipam import upsert_ipam_for_static
+    from app.services.dhcp_import.commit import _MIRRORED_FIELDS
 
     _headers, _sid, zone, ip_id, scope = await _cam(client, db_session)
     before, ops = await _served(db_session, ip_id), await _op_count(db_session)
@@ -534,7 +535,9 @@ async def test_a_sync_that_cannot_ask_keeps_the_old_name(
     await db_session.flush()
     warnings: list[str] = []
 
-    await upsert_ipam_for_static(db_session, scope, static, warnings=warnings)
+    await upsert_ipam_for_static(
+        db_session, scope, static, warnings=warnings, asked=_MIRRORED_FIELDS
+    )
     await db_session.commit()
 
     assert await _served(db_session, ip_id) == before

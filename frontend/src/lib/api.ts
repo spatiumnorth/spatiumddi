@@ -1017,6 +1017,9 @@ export interface IPAddress {
   // ``static_dhcp`` row could not be mirrored into a DHCP reservation
   // server-side (no scope, several scopes, or a conflict).
   dhcp_static_warning?: string | null;
+  // #6120 — true when ``dhcp_static_warning`` says what the save also changed
+  // on the reservation, rather than why none was written.
+  dhcp_static_changed?: boolean;
   // True when this row is a dynamic-lease mirror created by the DHCP
   // lease-pull task. Such rows are read-only in the UI — the DHCP server
   // owns their state and any edit would get overwritten on the next pull.
@@ -2242,7 +2245,8 @@ export const ipamApi = {
         dns_cleared: string[];
         /** Why each skipped row was skipped, keyed by id (#3905). */
         skipped_reasons?: Record<string, string>;
-        /** Updated rows whose DNS could not follow (#6090). */
+        /** What the operator should read: updated rows whose DNS could not follow
+         *  (#6090), and what changed on DHCP reservations unasked (#6120). */
         warnings?: string[];
       }>(`/ipam/addresses/bulk-edit`, data)
       .then((r) => r.data),
@@ -2487,6 +2491,8 @@ export interface AddressImportCommitResponse {
   skipped: number;
   dns_synced: number;
   errors: string[];
+  /** Reservation sync refusals, and what it changed unasked (#6120). */
+  dhcp_warnings?: string[];
 }
 
 export type ImportStrategy = "skip" | "overwrite" | "fail";
@@ -11235,6 +11241,9 @@ export interface DHCPStaticAssignment {
   ip_address_id: string | null;
   created_at: string;
   modified_at: string;
+  // #6120 — on a create / update: what the save changed on the reservation's
+  // IPAM address beyond what was asked for.
+  warnings?: string[];
 }
 
 /** A DHCP server observed answering on a managed segment (#370). */
@@ -12954,10 +12963,17 @@ export const reportsApi = {
 
 // ── Domain registration (RDAP / WHOIS tracking) ─────────────────────────────
 
+/** #6189 — why a domain's state is "n/a". */
+export type DomainWhoisNaReason =
+  | "reserved"
+  | "reverse"
+  | "undelegated"
+  | "no_rdap_service";
+
 export type DomainWhoisState =
-  // "n/a" (#986) — the name is not under a delegated TLD, so there is no
-  // registry to query and the refresh skips it rather than reporting the
-  // registry as unreachable.
+  // "n/a" (#986, #6189) — there is no server to ask (no registry, or a
+  // registry without RDAP), so the refresh skips it rather than reporting
+  // the registry as unreachable.
   "n/a" | "ok" | "drift" | "expiring" | "expired" | "unreachable" | "unknown";
 
 export interface Domain {
@@ -12982,6 +12998,7 @@ export interface Domain {
   registrar_provider_id: string | null;
   /** #986 — TLD scope of the name; non-public means RDAP is skipped. */
   name_scope?: ZoneNameScope;
+  whois_na_reason?: DomainWhoisNaReason | null;
   created_at: string;
   modified_at: string;
 }

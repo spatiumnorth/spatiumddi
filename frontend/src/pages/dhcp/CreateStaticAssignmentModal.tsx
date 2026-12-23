@@ -1,3 +1,4 @@
+import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -66,6 +67,8 @@ function StaticModalForm({
   const isV6 = scope.address_family === "ipv6";
   const [duid, setDuid] = useState(staticAssignment?.duid ?? "");
   const [error, setError] = useState("");
+  // #6120 — what the save also changed on the reservation's address.
+  const [notes, setNotes] = useState<string[]>([]);
   // Hostname is optional here — only validate (and block submit) when non-empty.
   const hostnameErr = hostname.trim() ? hostnameError(hostname) : null;
 
@@ -109,7 +112,7 @@ function StaticModalForm({
       if (Object.keys(diff).length === 0) return Promise.resolve(st);
       return dhcpApi.updateStatic(scope.id, st.id, diff);
     },
-    onSuccess: () => {
+    onSuccess: (saved) => {
       qc.invalidateQueries({ queryKey: ["dhcp-statics", scope.id] });
       // Static upserts an IPAM row (status=static_dhcp) — refresh IPAM views.
       qc.invalidateQueries({ queryKey: ["addresses", scope.subnet_id] });
@@ -117,10 +120,23 @@ function StaticModalForm({
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
       qc.invalidateQueries({ queryKey: ["subnet-dns-sync", scope.subnet_id] });
+      if (saved?.warnings?.length) {
+        setNotes(saved.warnings);
+        return;
+      }
       onClose();
     },
     onError: (e) => setError(errMsg(e, "Conflict or validation error")),
   });
+
+  if (notes.length > 0)
+    return (
+      <SavedNoticeModal
+        title="Reservation saved"
+        notes={notes}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal

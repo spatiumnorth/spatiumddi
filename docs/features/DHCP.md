@@ -616,6 +616,30 @@ changing its MAC / hostname updates the reservation in place, and flipping
 it away (or clearing the reservation state) removes the reservation. A save
 never overwrites a reservation's description with the IPAM row's empty one.
 
+**A save says what it changed on the other side (#6120).** An address and its
+reservation can be out of step: an edit the acting user had no `dhcp_static`
+grant to carry over, a MAC clash, or a Restore from the Trash that kept an
+edited address. The next save of either one settles that, even a save of only a
+description, and may remove the reservation or put its values back on the
+address. When it changes something the caller did not ask for, the answer says
+what, in one sentence with the old and new values:
+
+| Save | Where the sentence is |
+|---|---|
+| Address create / edit | `dhcp_static_warning`, with `dhcp_static_changed: true` |
+| Address bulk edit | `warnings` |
+| Address import | `dhcp_warnings` |
+| Reservation create / edit (REST) | `warnings` |
+| Copilot / request portal apply | `dhcp_static_warning` (address), `warnings` (reservation) |
+| Restore from the Trash | `warnings` |
+
+The console shows it before the dialog closes, and the audit log has a row for
+the other object. Nothing is said when the other side did not change, or
+changed only as asked (for example, moving a reserved address off
+`static_dhcp` removes its reservation). Values are named only to a caller who
+may read that object; anyone else is told which fields changed. The result of
+an approved request names no values at all, because the requester reads it too.
+
 Either way, the Kea agent picks up the new `ConfigBundle` (a group wake fires +
 the ETag shifts) and renders the host reservation within seconds. The **Static
 Assignments** tab lists every reservation across the group's scopes.
@@ -1684,7 +1708,14 @@ DHCPLease (not persisted long-term — cached in Redis, written to DB for histor
 
 - **Kea (agent)**: the agent tails Kea's lease CSV and posts each lease change
   to `POST /api/v1/dhcp/agents/lease-events` in batches, spooling them on disk
-  while the control plane is unreachable
+  while the control plane is unreachable.
+  `last_seen_at` on the lease, and on its IPAM address, is the client's last
+  grant or renewal (Kea's `starts_at`), not the last report: the agent re-sends
+  its whole lease table after a start and after an outage (#6144). The agent
+  stamps each request with its host's clock (`X-Agent-Time`), so a Kea host
+  whose clock is off, or a renewal replayed after an outage, is dated in the
+  control plane's time. Without the header (an older agent) a renewal is dated
+  at the report
 - **Agentless (Windows DHCP, FortiGate)**: the `auto_pull_dhcp_leases` Celery
   task pulls leases through the driver API on the interval set in
   `dhcp_pull_leases_interval_seconds` (see §15)

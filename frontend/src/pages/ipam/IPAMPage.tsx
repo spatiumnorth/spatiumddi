@@ -175,6 +175,7 @@ import {
 } from "@/hooks/useUtilizationThresholds";
 import { FreshRowError } from "@/components/FreshRowError";
 import { useRowHighlight } from "@/lib/useRowHighlight";
+import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
@@ -4063,6 +4064,8 @@ export function AddAddressModal({
     { name: string; record_type: "CNAME" | "A" }[]
   >([]);
   const [error, setError] = useState<string | null>(null);
+  // #6120 — what the save also changed on a DHCP reservation.
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const [pendingWarnings, setPendingWarnings] = useState<
     CollisionWarning[] | null
   >(null);
@@ -4341,10 +4344,17 @@ export function AddAddressModal({
       // unmirrored reservation must NOT surface as "Failed to allocate
       // address" (the row exists, so re-submitting collides). Report it
       // as a partial success instead.
-      const staticError = created.dhcp_static_warning ?? null;
-      return { created, staticError };
+      // #6120 — the same field also says what the save changed on a
+      // reservation that was there already; that is not a failure.
+      const changed = created.dhcp_static_changed
+        ? (created.dhcp_static_warning ?? null)
+        : null;
+      const staticError = changed
+        ? null
+        : (created.dhcp_static_warning ?? null);
+      return { created, staticError, changed };
     },
-    onSuccess: ({ staticError }) => {
+    onSuccess: ({ staticError, changed }) => {
       qc.invalidateQueries({ queryKey: ["addresses", subnetId] });
       qc.invalidateQueries({ queryKey: ["dns-records"] });
       qc.invalidateQueries({ queryKey: ["dns-group-records"] });
@@ -4363,6 +4373,10 @@ export function AddAddressModal({
           `Address allocated, but the DHCP reservation was not created: ${staticError.replace(/\.\s*$/, "")}. ` +
             "The address row was created — close this and edit the row once the cause is fixed.",
         );
+        return;
+      }
+      if (changed) {
+        setSavedNote(changed);
         return;
       }
       onClose();
@@ -4409,6 +4423,15 @@ export function AddAddressModal({
     hostname && selectedZone
       ? `${hostname}.${selectedZone.name.replace(/\.$/, "")}`
       : null;
+
+  if (savedNote)
+    return (
+      <SavedNoticeModal
+        title="Address saved"
+        notes={[savedNote]}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal title="Allocate IP Address" onClose={onClose}>
@@ -5146,7 +5169,7 @@ function ReconciliationModal({
     onSuccess: (r) =>
       setNote(
         r.status === "queued"
-          ? "Sweep queued — it runs in the background. Refresh in a few seconds to see results."
+          ? "Sweep queued — it runs in the background. Refresh to see results; a large subnet, or one queued behind others, takes a few minutes."
           : "Couldn't queue the sweep (task broker unreachable).",
       ),
     onError: (e) => setNote(formatApiError(e, "Failed to queue the sweep")),
@@ -6006,12 +6029,19 @@ export function SubnetDetail({
   // needs-MAC 422 / DHCP-lease 409 / RBAC 403) — without it the cell silently
   // reverts on refetch and the operator thinks the edit saved.
   const [inlineEditError, setInlineEditError] = useState<string | null>(null);
+  // #6120 — what an inline edit or a restore changed on the reservation.
+  const [reservationNote, setReservationNote] = useState<string | null>(null);
+  const noteReservationChange = (row: IPAddress) => {
+    if (row.dhcp_static_changed && row.dhcp_static_warning)
+      setReservationNote(row.dhcp_static_warning);
+  };
   // Inline (double-click) edits of hostname / description / status on the IP
   // table.
   const inlineEditMut = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Partial<IPAddress> }) =>
       ipamApi.updateAddress(id, data),
-    onSuccess: () => {
+    onSuccess: (row) => {
+      noteReservationChange(row);
       setInlineEditError(null);
       qc.invalidateQueries({ queryKey: ["addresses"] });
       // A status edit moves the subnet's and its blocks' counts (#3325).
@@ -6593,7 +6623,8 @@ export function SubnetDetail({
   const restoreAddr = useMutation({
     mutationFn: (id: string) =>
       ipamApi.updateAddress(id, { status: "allocated" }),
-    onSuccess: () => {
+    onSuccess: (row) => {
+      noteReservationChange(row);
       qc.invalidateQueries({ queryKey: ["addresses", subnet.id] });
       qc.invalidateQueries({ queryKey: ["dns-records"] });
       qc.invalidateQueries({ queryKey: ["dns-group-records"] });
@@ -8347,6 +8378,13 @@ export function SubnetDetail({
           subnetId={subnet.id}
           subnetLabel={subnet.network}
           onClose={() => setShowOrphans(false)}
+        />
+      )}
+      {reservationNote && (
+        <SavedNoticeModal
+          title="Address saved"
+          notes={[reservationNote]}
+          onClose={() => setReservationNote(null)}
         />
       )}
       {editingAddress && (
@@ -10806,6 +10844,8 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const [dnsZoneTouched, setDnsZoneTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showMacHistory, setShowMacHistory] = useState(false);
+  // #6120 — what the save also changed on a DHCP reservation.
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const [pendingWarnings, setPendingWarnings] = useState<
     CollisionWarning[] | null
   >(null);
@@ -11080,7 +11120,11 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       )
         diff.status = status;
       if (Object.keys(diff).length === 0) {
-        return { updated: address, staticError: null as string | null };
+        return {
+          updated: address,
+          staticError: null as string | null,
+          changed: null as string | null,
+        };
       }
       const updated = await ipamApi.updateAddress(address.id, {
         ...(diff as Partial<IPAddress>),
@@ -11093,10 +11137,16 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       // #867 — same partial-failure contract as AddAddressModal (#516):
       // the row update is idempotent, so an unmirrored reservation is
       // retried by simply saving again once the cause is fixed.
-      const staticError = updated.dhcp_static_warning ?? null;
-      return { updated, staticError };
+      // #6120 — or what the save changed on the reservation unasked.
+      const changed = updated.dhcp_static_changed
+        ? (updated.dhcp_static_warning ?? null)
+        : null;
+      const staticError = changed
+        ? null
+        : (updated.dhcp_static_warning ?? null);
+      return { updated, staticError, changed };
     },
-    onSuccess: ({ staticError }) => {
+    onSuccess: ({ staticError, changed }) => {
       qc.invalidateQueries({ queryKey: ["addresses", address.subnet_id] });
       // A status edit moves the subnet's and its blocks' counts (#3325).
       qc.invalidateQueries({ queryKey: ["subnets"] });
@@ -11117,6 +11167,10 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
           `Address saved, but the DHCP reservation was not created: ${staticError.replace(/\.\s*$/, "")}. ` +
             "Fix the cause and press Save again to retry the reservation.",
         );
+        return;
+      }
+      if (changed) {
+        setSavedNote(changed);
         return;
       }
       onClose();
@@ -11161,6 +11215,15 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const canNmap =
     nmapPerms.can("write", "manage_nmap_scans") &&
     nmapPerms.can("read", "manage_nmap_scans");
+
+  if (savedNote)
+    return (
+      <SavedNoticeModal
+        title="Address saved"
+        notes={[savedNote]}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal title={`Edit ${address.address}`} onClose={onClose}>
@@ -12572,9 +12635,9 @@ export function BulkEditAddressesModal({
   const [editIcon, setEditIcon] = useState(false);
   const [icon, setIcon] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // #6090 — applied, with warnings still being read: closing finishes it.
-  const [applied, setApplied] = useState(false);
-  const close = applied ? onDone : onClose;
+  // What the edit changed on DHCP reservations unasked (#6120), and the rows
+  // whose DNS could not follow it (#6090).
+  const [notes, setNotes] = useState<string[]>([]);
 
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
@@ -12737,33 +12800,33 @@ export function BulkEditAddressesModal({
       qc.invalidateQueries({ queryKey: ["blocks"] });
       if (subnetId)
         qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
-      const warnings = res.warnings ?? [];
-      if (res.skipped.length > 0 || warnings.length > 0) {
+      const skippedReasons = [
+        ...new Set(Object.values(res.skipped_reasons ?? {})),
+      ];
+      if (res.warnings?.length) {
+        // Stays open until read; the skipped rows are reported with it.
+        const skippedNote = res.skipped.length
+          ? [
+              [
+                `${res.updated_count} updated; ${res.skipped.length} skipped.`,
+                ...skippedReasons,
+              ].join(" "),
+            ]
+          : [];
+        setNotes([...res.warnings, ...skippedNote]);
+        return;
+      }
+      if (res.skipped.length > 0) {
         // Say why (#3905): a delegate's rows outside its address set are not
-        // "system/orphan rows". Older servers send no reasons. A row whose DNS
-        // could not follow the edit is said too (#6090).
-        const reasons = [...new Set(Object.values(res.skipped_reasons ?? {}))];
-        const skipped =
-          res.skipped.length > 0
-            ? `; ${res.skipped.length} skipped` +
-              (reasons.length > 0 ? `. ${reasons.join(" ")}` : ".")
-            : ".";
-        const shown = warnings.slice(0, 5);
-        if (warnings.length > shown.length)
-          shown.push(
-            `And ${countNoun(warnings.length - shown.length, "more address", "more addresses")}; Sync DNS lists them all.`,
-          );
+        // "system/orphan rows". Older servers send no reasons.
+        const reasons = skippedReasons;
         setError(
-          [`${res.updated_count} updated${skipped}`, ...shown].join(" "),
+          `${res.updated_count} updated; ${res.skipped.length} skipped` +
+            (reasons.length > 0 ? `. ${reasons.join(" ")}` : "."),
         );
-        if (warnings.length > 0) {
-          // The only place these are said: stays until the operator closes it.
-          setApplied(true);
-        } else {
-          // #516 — 1.2 s was too short to read the skipped-rows report (the
-          // only place it surfaces). Give the operator time to see it.
-          setTimeout(onDone, 4500);
-        }
+        // #516 — 1.2 s was too short to read the skipped-rows report (the
+        // only place it surfaces). Give the operator time to see it.
+        setTimeout(onDone, 4500);
       } else {
         onDone();
       }
@@ -12788,10 +12851,19 @@ export function BulkEditAddressesModal({
     editIcon ||
     editReservedUntil;
 
+  if (notes.length > 0)
+    return (
+      <SavedNoticeModal
+        title="Addresses saved"
+        notes={notes}
+        onClose={onDone}
+      />
+    );
+
   return (
     <Modal
       title={`Bulk edit ${countNoun(ipIds.length, "IP address", "IP addresses")}`}
-      onClose={close}
+      onClose={onClose}
     >
       <div className="space-y-3">
         <p className="text-xs text-muted-foreground">
@@ -13038,19 +13110,17 @@ export function BulkEditAddressesModal({
         )}
         <div className="flex justify-end gap-2 pt-2">
           <button
-            onClick={close}
+            onClick={onClose}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
           >
-            {applied ? "Close" : "Cancel"}
+            Cancel
           </button>
           <button
             onClick={() => {
               setError(null);
               mutation.mutate();
             }}
-            disabled={
-              applied || !hasChanges || zonesPending || mutation.isPending
-            }
+            disabled={!hasChanges || zonesPending || mutation.isPending}
             title={
               zonesPending
                 ? "Waiting for the subnet's DNS zones to load"

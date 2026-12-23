@@ -215,3 +215,28 @@ async def test_every_spelling_of_a_typed_mac_is_the_same_row(
     await db_session.commit()
     assert result is not None and result.is_first_seen_new
     assert len(await _matching_new_mac_seen_subjects(db_session, NEW_MAC)) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_older_sighting_of_a_typed_mac_sets_its_times(db_session: AsyncSession) -> None:
+    """A replayed lease older than the typing (#6144) is still the first time
+    the MAC was seen; one older than a real sighting then changes nothing."""
+    row = await _ip(db_session)
+    await record_mac_history(db_session, row.id, GLOBAL_MAC, source="ipam")
+    await db_session.commit()
+    seen = datetime.now(UTC) - timedelta(hours=3)
+
+    res = await record_mac_observation(
+        db_session, row.id, GLOBAL_MAC, source="dhcp_lease", seen_at=seen
+    )
+    assert res is not None and res.is_new_row
+    hist = await _hist(db_session, row)
+    await db_session.refresh(hist)
+    assert (hist.source, hist.first_seen, hist.last_seen) == ("dhcp_lease", seen, seen)
+
+    res = await record_mac_observation(
+        db_session, row.id, GLOBAL_MAC, source="sweep", seen_at=seen - timedelta(hours=1)
+    )
+    assert res is not None and not res.is_new_row
+    await db_session.refresh(hist)
+    assert (hist.source, hist.first_seen, hist.last_seen) == ("dhcp_lease", seen, seen)
