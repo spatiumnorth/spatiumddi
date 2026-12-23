@@ -58,9 +58,10 @@ class FakeListenSocket:
 
     closed = False
 
-    def __init__(self, iface: str, bpf_filter: str) -> None:
+    def __init__(self, iface: str, bpf_filter: str, inbound_only: bool = False) -> None:
         self.wanted = iface
         self.filter = bpf_filter
+        self.inbound_only = inbound_only
 
     def close(self) -> None:
         self.closed = True

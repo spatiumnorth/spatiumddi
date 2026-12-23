@@ -139,6 +139,7 @@ def test_sniffer_loads_the_layers_before_it_opens_its_socket(monkeypatch) -> Non
     assert order == ["layers", "sniffer"]
     assert seen["opened_socket"].wanted == "any"
     assert seen["opened_socket"].filter == "udp and dst port 67"
+    assert seen["opened_socket"].inbound_only is True
     release.set()
 
 

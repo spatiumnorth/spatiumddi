@@ -64,6 +64,7 @@ from .instance import (
 from . import incremental
 from .kea_ctrl import (
     KeaCheckUnavailable,
+    KeaCommandUnsupported,
     KeaConfigRejected,
     KeaCtrlError,
     config_check,
@@ -1262,25 +1263,22 @@ class SyncLoop:
         with self._apply_lock:
             if self._live is None:
                 return None
-            # A reload from the file drops the names ``interface-add`` put
-            # in the running config, so its hash moves (#6154).
-            ours = self._runs_recorded("dhcp4", self.cfg.kea_control_socket)
             result = self._reload_socket(
                 self.cfg.kea_control_socket, self.cfg.kea_config_path, "dhcp4", 0.0
             )
-            if ours and result == RELOAD_OK:
-                self._record_hash("dhcp4", self.cfg.kea_control_socket)
             log.info("kea_sockets_reopened", reason=reason, result=result)
             return result == RELOAD_OK
 
     def add_interface(self, daemon: str, name: str) -> bool | None:
-        """Have the running ``daemon`` open a socket on ``name`` (#6154),
-        without a reload. Under the apply lock, so it cannot interleave with
-        one. None when nothing is live yet.
+        """Have the running ``daemon`` open the socket it skipped on ``name``
+        (#6154), without a reload. Under the apply lock, so it cannot
+        interleave with one. None when nothing is live yet.
 
-        ``interface-add`` also writes the name into the running config, which
-        changes its hash; the recorded hash follows, or the next apply would
-        read the daemon as restarted and reload it (``_reload_if_changed``).
+        ``interface-add`` retries every listed interface that has no socket,
+        and ignores an entry it already has. It is sent the daemon's own list,
+        never ``name``: that keeps the running config and its hash unchanged,
+        and cannot widen an ``eth0/192.0.2.1`` entry to all of ``eth0`` (Kea
+        refuses that outright, so the socket would never open).
         """
         socket_path = (
             self.cfg.kea_control_socket
@@ -1290,10 +1288,14 @@ class SyncLoop:
         with self._apply_lock:
             if self._live is None:
                 return None
-            ours = self._runs_recorded(daemon, socket_path)
             try:
-                send_command(socket_path, "interface-add", {"interfaces": [name]})
-            except (KeaCtrlError, OSError) as e:
+                running = send_command(socket_path, "config-get")["arguments"]
+                section = running["Dhcp4" if daemon == "dhcp4" else "Dhcp6"]
+                listed = section["interfaces-config"]["interfaces"]
+                send_command(socket_path, "interface-add", {"interfaces": listed})
+            except KeaCommandUnsupported:
+                raise
+            except (KeaCtrlError, OSError, KeyError, TypeError) as e:
                 log.warning(
                     "kea_interface_add_failed",
                     daemon=daemon,
@@ -1301,20 +1303,7 @@ class SyncLoop:
                     error=str(e),
                 )
                 return False
-            if ours:
-                self._record_hash(daemon, socket_path)
             return True
-
-    def _runs_recorded(self, daemon: str, socket_path: Path) -> bool:
-        """Does the daemon still run the config this agent last gave it?"""
-        base = self._applied.get(daemon)
-        return base is not None and config_hash_get(socket_path) == base[1]
-
-    def _record_hash(self, daemon: str, socket_path: Path) -> None:
-        """Follow a hash the agent itself changed (#6154)."""
-        live = config_hash_get(socket_path)
-        if live is not None:
-            self._applied[daemon] = (self._applied[daemon][0], live)
 
     def _snapshot_kea_documents(self) -> dict[str, Any]:
         """The Kea documents on disk now, so a refused re-render can put them

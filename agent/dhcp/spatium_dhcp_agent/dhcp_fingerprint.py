@@ -294,6 +294,8 @@ class DhcpFingerprintShipper:
                 self.iface,
                 "udp and (port 67 or port 68)",
                 self._on_packet,
+                # Clients arrive; a frame going out is a bridge repeating it.
+                inbound_only=True,
             )
             self._sniffer.start()
         except Exception as exc:  # noqa: BLE001

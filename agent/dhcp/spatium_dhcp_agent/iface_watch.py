@@ -51,7 +51,7 @@ from pathlib import Path
 import structlog
 
 from .intake import kea_intake_config
-from .kea_ctrl import KeaCtrlError, send_command
+from .kea_ctrl import KeaCommandUnsupported, KeaCtrlError, send_command
 from .scapy_sniff import interface_is_usable, interface_names
 
 log = structlog.get_logger(__name__)
@@ -291,6 +291,8 @@ class SkippedSocketWatcher:
         self._clock = clock
         self._seen: dict[str, frozenset[tuple[str, int]]] = {}
         self._asked: dict[str, float] = {}
+        #: Daemons with no ``interface-add``.
+        self._unsupported: set[str] = set()
         #: ``(daemon, name)`` waiting: since when, and how often it was tried.
         self._waiting: dict[tuple[str, str], tuple[float, int]] = {}
         self._stop = threading.Event()
@@ -301,7 +303,7 @@ class SkippedSocketWatcher:
     def check(self) -> None:
         """One poll."""
         for daemon, (socket_path, config_path) in self._daemons.items():
-            if serves_interfaces(config_path):
+            if daemon not in self._unsupported and serves_interfaces(config_path):
                 self._check(daemon, socket_path)
 
     def _check(self, daemon: str, socket_path: Path) -> None:
@@ -330,7 +332,18 @@ class SkippedSocketWatcher:
             wait = min(self._debounce * 2 ** max(tries - 1, 0), MAX_RETRY_SECONDS)
             if now - since < wait:
                 continue
-            ok = self._add(daemon, name)
+            try:
+                ok = self._add(daemon, name)
+            except KeaCommandUnsupported as exc:
+                # A Kea before 3.2: asking again cannot help.
+                log.warning(
+                    "kea_interface_add_unsupported", daemon=daemon, error=str(exc)
+                )
+                self._unsupported.add(daemon)
+                self._waiting = {
+                    k: v for k, v in self._waiting.items() if k[0] != daemon
+                }
+                return
             log.info("dhcp_interface_socket_added", daemon=daemon, iface=name, ok=ok)
             self._waiting[key] = (now, tries + 1)
 

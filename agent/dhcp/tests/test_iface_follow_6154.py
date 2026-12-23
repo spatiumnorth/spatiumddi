@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 from pathlib import Path
@@ -17,6 +18,7 @@ from structlog.testing import capture_logs
 from spatium_dhcp_agent import iface_watch as iw
 from spatium_dhcp_agent import scapy_sniff as ss
 from spatium_dhcp_agent import sync as sync_mod
+from spatium_dhcp_agent.kea_ctrl import KeaCommandUnsupported, send_command
 
 # Taken before the autouse fixture in conftest replaces it.
 _open_listen_socket = ss.open_listen_socket
@@ -53,7 +55,7 @@ def _pair(n: int) -> None:
     _ip("link", "set", f"t6154b{n}", "up")
 
 
-def _hears(sock: Any, n: int) -> bool:
+def _hears(sock: Any, n: int, end: str = "b") -> bool:
     """Send a DISCOVER into the pair and see whether the socket reads it."""
     from scapy.all import BOOTP, DHCP, IP, UDP, Ether
 
@@ -67,7 +69,7 @@ def _hears(sock: Any, n: int) -> bool:
     )
     # Not scapy's ``sendp``: it remembers ifindexes across a recreate.
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as out:
-        out.bind((f"t6154b{n}", 0))
+        out.bind((f"t6154{end}{n}", 0))
         out.send(bytes(frame))
     while sock.select([sock], 1.0):
         packet = sock.recv()
@@ -105,6 +107,58 @@ def test_the_socket_keeps_hearing_interfaces_that_bounce_and_appear() -> None:
             subprocess.run(
                 ["ip", "link", "del", f"t6154a{n}"], capture_output=True, check=False
             )
+
+
+def _queued(sock: Any) -> int:
+    """Frames the kernel let through the filter since the last call."""
+    return struct.unpack("II", sock.ins.getsockopt(263, 6, 8))[0]
+
+
+@pytest.mark.skipif(not _can_make_links(), reason="needs CAP_NET_ADMIN and ip(8)")
+def test_a_named_interface_is_held_by_the_kernel_filter() -> None:
+    """A flood on another interface must not reach this socket's queue, and the
+    filter follows the name to a new index."""
+    ss.load_layers()
+    _pair(1)
+    _pair(2)
+    sock = _open_listen_socket("t6154a1", "udp and dst port 67")
+    try:
+        _queued(sock)
+        assert not _hears(sock, 2)
+        assert _queued(sock) == 0, "another interface's frame was queued"
+        assert _hears(sock, 1)
+        _ip("link", "del", "t6154a1")
+        _pair(1)
+        sock.follow(ss.interface_names())
+        assert _hears(sock, 1), "removed and recreated"
+        _queued(sock)
+        assert not _hears(sock, 2)
+        assert _queued(sock) == 0
+    finally:
+        sock.close()
+        for n in (1, 2):
+            subprocess.run(
+                ["ip", "link", "del", f"t6154a{n}"], capture_output=True, check=False
+            )
+
+
+@pytest.mark.skipif(not _can_make_links(), reason="needs CAP_NET_ADMIN and ip(8)")
+def test_inbound_only_leaves_out_frames_going_out() -> None:
+    ss.load_layers()
+    _pair(1)
+    both = _open_listen_socket("t6154a1", "udp and dst port 67")
+    inbound = _open_listen_socket("t6154a1", "udp and dst port 67", True)
+    try:
+        # Sent out of a1 itself, as a bridge floods a broadcast.
+        assert _hears(both, 1, end="a")
+        assert not _hears(inbound, 1, end="a")
+        assert _hears(inbound, 1)
+    finally:
+        both.close()
+        inbound.close()
+        subprocess.run(
+            ["ip", "link", "del", "t6154a1"], capture_output=True, check=False
+        )
 
 
 def test_hears_one_name_or_every_interface_but_loopback() -> None:
@@ -272,49 +326,84 @@ def test_skipped_interfaces_reads_kea_status(monkeypatch) -> None:
     assert iw.skipped_interfaces(Path("/x")) == {"eth1", "eth2"}
 
 
-def test_add_interface_keeps_the_recorded_config_hash(monkeypatch, agent_cfg) -> None:
-    """``interface-add`` changes the running config's hash; the next apply of
-    the same bundle must not take that for a restarted daemon and reload."""
-    hashes = ["one"]
+def _loop(agent_cfg) -> Any:
+    loop = sync_mod.SyncLoop.__new__(sync_mod.SyncLoop)
+    loop.cfg = agent_cfg
+    loop._apply_lock = threading.RLock()
+    loop._live = object()
+    return loop
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [["*"], ["eth0", "eth1"], ["eth0/192.0.2.1", "eth1/198.51.100.1"]],
+    ids=["wildcard", "names", "addresses"],
+)
+def test_add_interface_sends_the_daemon_its_own_list(
+    monkeypatch, agent_cfg, listed
+) -> None:
+    """Never the interface's name: under ``"*"`` it would change the running
+    config, and beside an ``eth1/address`` entry Kea refuses it."""
     sent: list[tuple[str, Any]] = []
 
     def send(_socket: Path, command: str, arguments: Any = None, **_k: Any) -> dict:
         sent.append((command, arguments))
-        hashes[0] = "two"
-        return {"result": 0}
+        config = {"Dhcp4": {"interfaces-config": {"interfaces": listed}}}
+        return {"result": 0, "arguments": config}
 
     monkeypatch.setattr(sync_mod, "send_command", send)
-    monkeypatch.setattr(sync_mod, "config_hash_get", lambda _s: hashes[0])
-    loop = sync_mod.SyncLoop.__new__(sync_mod.SyncLoop)
-    loop.cfg = agent_cfg
-    loop._apply_lock = threading.RLock()
+    loop = _loop(agent_cfg)
     loop._live = None
-    loop._applied = {"dhcp4": ("doc", "one")}
     assert loop.add_interface("dhcp4", "eth1") is None
     assert sent == []
     loop._live = object()
     assert loop.add_interface("dhcp4", "eth1") is True
-    assert sent == [("interface-add", {"interfaces": ["eth1"]})]
-    assert loop._applied["dhcp4"] == ("doc", "two")
+    assert sent == [("config-get", None), ("interface-add", {"interfaces": listed})]
 
 
-def test_a_reopen_reload_after_an_add_keeps_the_recorded_hash(
-    monkeypatch, agent_cfg
-) -> None:
-    """The reload drops the added name from the running config, which moves
-    the hash back; the record follows it."""
-    hashes = ["with-added-name"]
+def test_a_kea_without_interface_add_is_asked_once(tmp_path) -> None:
+    kea = _Kea(tmp_path)
+    kea.skipped = {"eth1", "eth2"}
+    kea.usable |= {("eth1", 3), ("eth2", 4)}
 
-    def reload(*_a: Any) -> str:
-        hashes[0] = "from-file"
-        return sync_mod.RELOAD_OK
+    def add(_daemon: str, name: str) -> bool:
+        kea.added.append(name)
+        raise KeaCommandUnsupported("result=2 'interface-add' command not supported")
 
-    monkeypatch.setattr(sync_mod, "config_hash_get", lambda _s: hashes[0])
-    loop = sync_mod.SyncLoop.__new__(sync_mod.SyncLoop)
-    loop.cfg = agent_cfg
-    loop._apply_lock = threading.RLock()
-    loop._live = object()
-    loop._applied = {"dhcp4": ("doc", "with-added-name")}
-    loop._reload_socket = reload  # type: ignore[method-assign]
-    assert loop.reopen_sockets("interface_addresses_changed") is True
-    assert loop._applied["dhcp4"] == ("doc", "from-file")
+    kea.watcher._add = add
+    with capture_logs() as logs:
+        kea.run(3600)
+    assert kea.added == ["eth1"]
+    assert [e["event"] for e in logs] == ["kea_interface_add_unsupported"]
+
+
+def test_kea_answering_not_supported_is_told_apart(tmp_path) -> None:
+    path = tmp_path / "ctrl"
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(path))
+        server.listen()
+
+        def answer() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(65536)
+                conn.sendall(b'{"result": 2, "text": "command not supported."}')
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        with pytest.raises(KeaCommandUnsupported):
+            send_command(path, "interface-add", {"interfaces": ["*"]})
+        thread.join(5)
+
+
+def test_a_removed_interface_is_forgotten_after_an_hour(monkeypatch) -> None:
+    follower, up, clock, _socks = _follower(monkeypatch)
+    _run(follower, clock, 10)
+    for n in range(20):
+        up[f"br-{n}"] = True
+        _run(follower, clock, 10)
+        del up[f"br-{n}"]
+        _run(follower, clock, 10)
+    assert len(follower._known) == 22
+    _run(follower, clock, ss.FORGET_AFTER_SECONDS + 10)
+    assert follower._known == {"eth0", "eth1"} and not follower._lost

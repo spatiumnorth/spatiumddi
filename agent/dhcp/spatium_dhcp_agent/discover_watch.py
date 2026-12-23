@@ -250,6 +250,8 @@ class DiscoverWatchShipper:
                 self.iface,
                 "udp and dst port 67",
                 self._on_packet,
+                # Clients arrive; a frame going out is a bridge repeating it.
+                inbound_only=True,
             )
             self._sniffer.start()
         except Exception as exc:  # noqa: BLE001
