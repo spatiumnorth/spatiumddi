@@ -82,6 +82,9 @@ class ControlPlane:
         self.ops: list[dict[str, Any]] = []
         self.acks: dict[str, str] = {}
         self.away = False
+        # Raised when an agent is killed: a long-poll it left behind must not
+        # take a record op meant for the next one.
+        self.generation = 0
 
     def bundle(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -181,9 +184,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(503)
         if not self.path.startswith("/api/v1/dns/agents/config"):
             return self._reply(200, {})
+        generation = CP.generation
         deadline = time.time() + 1
         while True:
             with CP.lock:
+                if generation != CP.generation:
+                    return self._reply(304)
                 if self.headers.get("If-None-Match") != f"e{CP.version}" or CP.ops:
                     bundle = CP.bundle()
                     CP.ops = []
@@ -257,6 +263,8 @@ class Agent:
             pass  # already gone
         self.proc.wait()
         self.proc = None
+        with CP.lock:
+            CP.generation += 1
         deadline = time.time() + 10
         while time.time() < deadline and _ask("health.invalid.", "TXT") is not None:
             time.sleep(0.2)

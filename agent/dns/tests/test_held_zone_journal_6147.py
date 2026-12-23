@@ -10,6 +10,7 @@ the files is checked against a real one in ``live_refused_zone_restart_check.py`
 
 from __future__ import annotations
 
+import errno
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -214,3 +215,60 @@ def test_an_empty_tree_does_not_replace_the_held_one(tmp_path: Path) -> None:
     loop._set_aside_live_tree()
 
     assert held.read_text() == "the zone's only copy"
+
+
+def test_a_tree_left_by_an_old_hold_is_not_taken_over_a_newer_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: Named
+) -> None:
+    """A start that died during a startup hold leaves ``rendered.held``. After
+    later applies, a swap cut short between its renames leaves the newest zone
+    in ``rendered.prev``, and the old held tree must not be served for it."""
+    live = _served(tmp_path, monkeypatch)
+    stale = tmp_path / "rendered.held" / FILE
+    stale.parent.mkdir(parents=True)
+    stale.write_text(
+        f"{ZONE}. 3600 IN SOA ns1.{ZONE}. admin.{ZONE}. 2 3600 600 86400 300\n"
+        f"www.{ZONE}. 300 IN A 192.0.2.1\n"
+    )
+    rename = Path.rename
+
+    def cut(self: Path, target: Path) -> Path:
+        if self.name == "rendered.new":
+            raise KeyboardInterrupt  # the agent stops between the two renames
+        return rename(self, target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "rename", cut)
+        with pytest.raises(KeyboardInterrupt):
+            _driver(tmp_path, monkeypatch).apply_config(_bundle(other=1))
+
+    _driver(tmp_path, monkeypatch).apply_config(_bundle(bad=True, other=1))
+
+    assert "192.0.2.1\n" not in live.read_text()
+    assert "192.0.2.13" in live.read_text()
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_full_disk_never_lets_the_refused_file_replace_the_last_good_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: Named, links: bool
+) -> None:
+    """No room to stage the last good copy: it goes in by hard link, and where
+    that fails too the apply fails with the live tree untouched."""
+    live = _served(tmp_path, monkeypatch)
+    before, journal = live.read_bytes(), _journal_of(live).read_bytes()
+
+    def full(*a: Any, **kw: Any) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    drv = _driver(tmp_path, monkeypatch, running=True)
+    monkeypatch.setattr(bind9, "_copy_new_inode", full)
+    if links:
+        drv.apply_config(_bundle(bad=True))
+        assert [(h.zone, h.served) for h in drv.held_back] == [(ZONE, True)]
+    else:
+        monkeypatch.setattr(bind9.os, "link", full)
+        with pytest.raises(Exception, match="No space left"):
+            drv.apply_config(_bundle(bad=True))
+
+    assert live.read_bytes() == before
+    assert _journal_of(live).read_bytes() == journal

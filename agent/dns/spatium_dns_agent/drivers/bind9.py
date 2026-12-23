@@ -2698,6 +2698,20 @@ def _link_or_copy(src: Path, dst: Path) -> str:
     return how
 
 
+def _link_last_good(last_good: Path, staged: Path) -> None:
+    """A refused zone's last good file and journal in the new tree by name
+    alone, which takes no space (#6147): what staging does where it cannot
+    write (a full disk). No temp name, which may not fit (#3672)."""
+    for suffix in ("", _NAMED_JOURNAL_SUFFIX):
+        src = last_good.with_name(last_good.name + suffix)
+        dst = staged.with_name(staged.name + suffix)
+        for left in (dst, dst.with_name(dst.name + ".tmp")):
+            with contextlib.suppress(OSError):
+                left.unlink()
+        if src.is_file():
+            os.link(src, dst)
+
+
 # ── Incremental RPZ apply (#4191) ───────────────────────────────────────────
 #
 # A blocklist refresh used to re-render the whole RPZ zone and ``rndc reload``
@@ -4382,9 +4396,7 @@ class Bind9Driver(DriverBase):
             # The tree this render replaces: what named serves now. A pair of
             # copies whose live data differs beyond the render does not start
             # sharing (``_share_would_merge``).
-            live_tree = self.state_dir / self.rendered_dir_name
-            if not live_tree.exists():
-                live_tree = self.state_dir / "rendered.prev"
+            live_tree = self._last_tree()
             live_in_view = _in_view_map(live_tree)
             for view in views:
                 vname = view.get("name") or ""
@@ -5317,9 +5329,19 @@ class Bind9Driver(DriverBase):
             # here escaped the driver and rejected the whole config, which is
             # the #1403 failure this hold-back exists to prevent. A sidecar
             # name past the file system's limit was the case met live.
+            rewritten = False
+            if served:
+                # Not inside the clean-up below: a staged file left as the
+                # refused render goes live, and the next swap deletes the last
+                # good copy. Where not even a link can be made (#6147), the
+                # apply fails and nothing is swapped.
+                try:
+                    rewritten = self._stage_last_good(zname, last_good, new_dir, rel)
+                except OSError as exc:
+                    log.warning("bind9_last_good_copy_linked", zone=label, error=str(exc))
+                    _link_last_good(last_good, new_dir / rel)
             try:
                 if served:
-                    rewritten = self._stage_last_good(zname, last_good, new_dir, rel)
                     # The staged sidecar described the refused render; the
                     # file is now the live one, so it gets the live one's (or
                     # none, as for a file written out anew).
@@ -5698,6 +5720,12 @@ class Bind9Driver(DriverBase):
         # An empty ``current`` is replaced by the rename, and the backup, which
         # may hold the only copy of a zone, is left alone (#6147).
         if holds_render(current):
+            # A tree a startup hold set aside (#2019) is older than this one.
+            # Left by a start that died during the hold, it was taken over the
+            # newer backup when the two renames below were cut short (#6147).
+            held = self.state_dir / "rendered.held"
+            if held.exists():
+                shutil.rmtree(held)
             if backup.exists():
                 shutil.rmtree(backup)
             current.rename(backup)
@@ -7073,8 +7101,6 @@ class Bind9Driver(DriverBase):
             of=len(all_zones),
             selective=only is not None,
         )
-
-    # ── Incremental RPZ apply (#4191) ───────────────────────────────────────
 
     #: ``zone file rel -> (key name, secret, algorithm)`` for every RPZ zone
     #: the last render made dynamic: the key named is told may update it, and
