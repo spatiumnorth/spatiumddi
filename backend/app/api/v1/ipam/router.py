@@ -1884,6 +1884,12 @@ async def _remove_linked_statics(
     """Remove reservations an IPAM delete takes with it: push the removal to
     the servers first, then audit and delete the rows."""
     await _push_statics_removal(db, statics)
+    await _audit_and_delete_statics(db, user, statics)
+
+
+async def _audit_and_delete_statics(
+    db: AsyncSession, user: Any, statics: list[DHCPStaticAssignment]
+) -> None:
     for static in statics:
         audit_static_removed(db, user, static)
         await db.delete(static)
@@ -3148,6 +3154,51 @@ async def _purge_withdrawn_aliases(db: AsyncSession, ip_ids: list[uuid.UUID]) ->
         )
         .execution_options(include_deleted=True, synchronize_session=False)
     )
+
+
+async def _delete_address_rows(db: AsyncSession, rows: list[IPAddress]) -> None:
+    """Delete locked address rows for good, with the DNS teardown
+    ``_sync_dns_record(action="delete")`` does for one, in statements over the
+    whole set (#6259): one read of their records and one batch of record ops
+    per zone, then one flush of the deletes. Writes no audit row."""
+    ids = [ip.id for ip in rows]
+    # Aliases an orphan among them withdrew go with it (#2604).
+    await _purge_withdrawn_aliases(db, ids)
+    await purge_trashed_address_records(db, ids)
+    records: list[DNSRecord] = []
+    for i in range(0, len(ids), 5000):
+        res = await db.execute(
+            select(DNSRecord)
+            .where(
+                DNSRecord.ip_address_id.in_(ids[i : i + 5000]),
+                DNSRecord.auto_generated.is_(True),
+            )
+            .options(selectinload(DNSRecord.zone))
+        )
+        records.extend(res.scalars().all())
+    records.sort(key=lambda r: r.record_type != "PTR")  # #1800 — PTRs first
+    # Queued while the records are still rows: each op's RRset is read from them.
+    async with _batched_dns_ops(db):
+        for record in records:
+            zone = record.zone
+            # #1419 — a zone IPAM does not author never took the record.
+            if zone is not None and ipam_authors_zone(zone):
+                await _enqueue_dns_op(
+                    db,
+                    zone,
+                    "delete",
+                    record.name,
+                    record.record_type,
+                    record.value,
+                    record.ttl,
+                    record_id=record.id,
+                )
+    for record in records:
+        await db.delete(record)
+    await db.flush()
+    for ip in rows:
+        await db.delete(ip)
+    await db.flush()
 
 
 def _invalidate_ip_dns_cache(rec: DNSRecord, ip: IPAddress | None) -> None:
@@ -12860,19 +12911,15 @@ async def purge_orphans(
         }.values()
     )
     _require_static_delete(current_user, lingering_statics, "This purge")
-    await lock_zones_for_addresses(db, retracting=rows)
-    await _remove_linked_statics(db, current_user, lingering_statics)
+    await _push_statics_removal(db, lingering_statics)
 
-    # The aliases these orphans withdrew go with them (#2604).
-    await _purge_withdrawn_aliases(db, [ip.id for ip in rows])
-    await purge_trashed_address_records(db, [ip.id for ip in rows])
-    for ip in rows:
-        # Best-effort DNS teardown (the FK would null it, but be explicit).
-        try:
-            await _sync_dns_record(db, ip, subnet, action="delete")
-        except Exception:  # noqa: BLE001
-            pass
-        db.add(
+    await lock_zones_for_addresses(db, retracting=rows)
+    await _delete_address_rows(db, rows)
+    # Audit rows last: the first takes the audit-chain lock, which every other
+    # write needs, so it is held only from here to the commit (#6259).
+    await _audit_and_delete_statics(db, current_user, lingering_statics)
+    db.add_all(
+        [
             _audit(
                 current_user,
                 "delete",
@@ -12881,8 +12928,9 @@ async def purge_orphans(
                 str(ip.address),
                 old_value={"address": str(ip.address), "status": "orphan"},
             )
-        )
-        await db.delete(ip)
+            for ip in rows
+        ]
+    )
     await db.flush()
     await _update_utilization(db, subnet_id)
     await _update_block_utilization(db, subnet.block_id)
@@ -14468,7 +14516,8 @@ async def bulk_delete_addresses(
     # A permanent delete takes an address's E911 binding with it (#3891): skip
     # those rows, with the reason, the way the other refusals here do.
     e911_bound: dict[uuid.UUID, list[str]] = {}
-    if body.permanent:
+    # One query for the whole set; row by row only when some row is bound.
+    if body.permanent and await e911_bindings_blocking(db, ip_ids=[ip.id for ip in rows]):
         for ip in rows:
             lines = await e911_bindings_blocking(db, ip_ids=[ip.id])
             if lines:
@@ -14529,31 +14578,17 @@ async def bulk_delete_addresses(
             removed_statics[st.id] = st
         to_delete.append(ip)
 
-    # Reservations first, as the single delete does (soft and permanent
-    # alike): one batch per server, then audit + delete. Every zone before
-    # that, since the first audit row takes the audit-chain lock.
-    await lock_zones_for_addresses(db, retracting=to_delete)
-    await _remove_linked_statics(db, current_user, list(removed_statics.values()))
-
-    # Pass 2: tear down DNS and delete / orphan the rows.
+    statics = list(removed_statics.values())
     if body.permanent:
-        # Aliases an orphan among them withdrew go with it (#2604).
-        await _purge_withdrawn_aliases(db, [ip.id for ip in to_delete])
-        await purge_trashed_address_records(db, [ip.id for ip in to_delete])
-    for ip in to_delete:
-        if not body.permanent:
-            # Withdrawn, not deleted, so the row's Restore brings them back (#2604).
-            await _withdraw_aliases(db, current_user, ip)
-        subnet = await db.get(Subnet, ip.subnet_id)
-        if subnet is not None:
-            try:
-                await _sync_dns_record(
-                    db, ip, subnet, action="delete", marking_orphan=not body.permanent
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        if body.permanent:
-            db.add(
+        # #6259 — in statements over the whole selection, and the audit rows
+        # last: the first takes the audit-chain lock, which every other write
+        # needs, so it is held only from there to the commit.
+        await _push_statics_removal(db, statics)
+        await lock_zones_for_addresses(db, retracting=to_delete)
+        await _delete_address_rows(db, to_delete)
+        await _audit_and_delete_statics(db, current_user, statics)
+        db.add_all(
+            [
                 _audit(
                     current_user,
                     "delete",
@@ -14563,9 +14598,25 @@ async def bulk_delete_addresses(
                     old_value={"address": str(ip.address), "status": ip.status},
                     new_value={"batch_id": str(batch_id)},
                 )
-            )
-            await db.delete(ip)
-        else:
+                for ip in to_delete
+            ]
+        )
+        subnets_touched.update(ip.subnet_id for ip in to_delete)
+        deleted = len(to_delete)
+    else:
+        # Reservations first, as the single delete does. Every zone before
+        # that, since the first audit row takes the audit-chain lock.
+        await lock_zones_for_addresses(db, retracting=to_delete)
+        await _remove_linked_statics(db, current_user, statics)
+        for ip in to_delete:
+            # Withdrawn, not deleted, so the row's Restore brings them back (#2604).
+            await _withdraw_aliases(db, current_user, ip)
+            subnet = await db.get(Subnet, ip.subnet_id)
+            if subnet is not None:
+                try:
+                    await _sync_dns_record(db, ip, subnet, action="delete", marking_orphan=True)
+                except Exception:  # noqa: BLE001
+                    pass
             old_status = ip.status
             ip.status = "orphan"
             db.add(
@@ -14579,8 +14630,8 @@ async def bulk_delete_addresses(
                     new_value={"status": "orphan", "batch_id": str(batch_id)},
                 )
             )
-        subnets_touched.add(ip.subnet_id)
-        deleted += 1
+            subnets_touched.add(ip.subnet_id)
+            deleted += 1
 
     await db.flush()
     for sid in subnets_touched:
