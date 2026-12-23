@@ -16580,6 +16580,54 @@ export const agentBootstrapKeysApi = {
       .then((r) => r.data),
 };
 
+// #4738 — changing an agent pre-shared key: the overlap during which the
+// previous key can still register. The key itself is changed in the
+// deployment's environment, never through the API.
+export type AgentKeyKind = "dns" | "dhcp" | "lg";
+
+export interface AgentKeyRotationKind {
+  kind: AgentKeyKind;
+  env_var: string;
+  configured: boolean;
+  overlap_open: boolean;
+  key_changed: boolean;
+  opened_at: string | null;
+  opened_by: string | null;
+  agents: {
+    id: string;
+    name: string;
+    key_state: "current" | "previous" | "other" | "unknown";
+    last_seen_at: string | null;
+  }[];
+}
+
+export const agentKeyRotationApi = {
+  status: () =>
+    api
+      .get<{ kinds: AgentKeyRotationKind[] }>("/admin/agent-keys/rotation")
+      .then((r) => r.data.kinds),
+  open: (kind: AgentKeyKind, password?: string, totpCode?: string) =>
+    api
+      .post<AgentKeyRotationKind>(`/admin/agent-keys/rotation/${kind}`, {
+        password,
+        totp_code: totpCode,
+      })
+      .then((r) => r.data),
+  end: (
+    kind: AgentKeyKind,
+    force: boolean,
+    password?: string,
+    totpCode?: string,
+  ) =>
+    api
+      .post<AgentKeyRotationKind>(`/admin/agent-keys/rotation/${kind}/end`, {
+        force,
+        password,
+        totp_code: totpCode,
+      })
+      .then((r) => r.data),
+};
+
 // ── Appliance: system info + lifecycle (Phase 4f) ──────────────────
 export interface ApplianceSystemInfo {
   hostname: string;

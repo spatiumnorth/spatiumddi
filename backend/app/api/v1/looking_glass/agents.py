@@ -11,14 +11,13 @@ fleet/host-config plumbing — those ride the supervisor, not the LG agent).
 from __future__ import annotations
 
 import asyncio
-import hmac
 import os
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
@@ -33,6 +32,12 @@ from app.core.agent_wake import (
 from app.core.http_etag import etag_matches, format_etag
 from app.core.jwt_compat import JWTError
 from app.models.bgp_looking_glass import BGPLGPeer, LookingGlassCollector
+from app.services.agent_psk import (
+    AGENT_KEY_ID_HEADER,
+    key_id,
+    reported_key_id,
+    require_bootstrap_key,
+)
 from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.server_gone import refresh_agent_server
 from app.services.looking_glass.agent_token import (
@@ -158,24 +163,12 @@ class RoutesPushRequest(BaseModel):
 # ── Auth ────────────────────────────────────────────────────────────────────
 
 
-def _require_bootstrap_key(
+async def _require_bootstrap_key(
+    db: DB,
     x_lg_agent_key: str | None = Header(default=None, alias="X-LG-Agent-Key"),
 ) -> str:
-    expected = os.environ.get("LG_AGENT_KEY", "")
-    if not expected:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="LG_AGENT_KEY is not configured on the control plane",
-        )
-    # Compare BYTES: hmac.compare_digest raises TypeError on a str with
-    # non-ASCII characters, so any client that sent one (fuzz: '\x80')
-    # got a 500 out of the auth gate instead of the 401 a wrong key is.
-    if not x_lg_agent_key or not hmac.compare_digest(
-        x_lg_agent_key.encode("utf-8", "surrogateescape"),
-        expected.encode("utf-8", "surrogateescape"),
-    ):
-        raise HTTPException(status_code=401, detail="Invalid bootstrap key")
-    return x_lg_agent_key
+    # #4738 — the configured key, or the previous one while an overlap is open.
+    return await require_bootstrap_key(db, "lg", x_lg_agent_key)
 
 
 async def _auth_agent(
@@ -252,6 +245,7 @@ async def agent_register(
         if request.client is not None:
             collector.last_seen_ip = request.client.host
 
+    collector.agent_key_id = key_id(_psk)
     token, exp = mint_agent_token(
         collector_id=str(collector.id),
         agent_id=str(collector.agent_id),
@@ -373,6 +367,7 @@ async def agent_heartbeat(
     body: AgentHeartbeatRequest,
     db: DB,
     auth: tuple[LookingGlassCollector, dict[str, Any]] = Depends(_auth_agent),
+    agent_key_header: str | None = Header(default=None, alias=AGENT_KEY_ID_HEADER),
 ) -> AgentHeartbeatResponse:
     collector, payload = auth
     now = datetime.now(UTC)
@@ -383,6 +378,10 @@ async def agent_heartbeat(
         collector.last_seen_ip = request.client.host
     if body.agent_version:
         collector.agent_version = body.agent_version
+    # #4738 — which pre-shared key this agent has. An older agent sends
+    # none, and what its registration recorded stays.
+    if key_fp := reported_key_id(agent_key_header):
+        collector.agent_key_id = key_fp
 
     # #882 — the config-apply verdict. The collector's own SyncLoop has set a
     # ``daemon_status`` since it was written and the heartbeat never carried
