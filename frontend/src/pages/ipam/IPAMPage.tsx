@@ -5116,6 +5116,46 @@ function SyncMenu({
 // "Discover now" trigger that queues an on-demand sweep. The sweep is
 // async (Celery), so after triggering we tell the operator to Refresh
 // in a moment rather than blocking on it.
+const SWEEP_STOPPED_BECAUSE: Record<string, string> = {
+  interrupted: "the worker stopped or the sweep failed",
+  do_not_probe: "the subnet is marked Do not probe",
+  discovery_disabled: "IP discovery was turned off",
+  subnet_missing: "the subnet was deleted",
+  subnet_resized: "the subnet was resized",
+};
+
+// #6268 — the latest sweep did not finish. It wrote nothing, so the buckets
+// below rest on what was seen before it.
+function UnfinishedSweepNotice({
+  sweep,
+  everSwept,
+}: {
+  sweep: NonNullable<SubnetReconciliation["unfinished_sweep"]>;
+  everSwept: boolean;
+}) {
+  const at = new Date(sweep.at).toLocaleString();
+  if (sweep.reason === "running") {
+    return (
+      <p className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
+        A sweep has been running since {at}. Its results show here when it
+        finishes.
+      </p>
+    );
+  }
+  const why = SWEEP_STOPPED_BECAUSE[sweep.reason] ?? sweep.reason;
+  return (
+    <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+      {sweep.reason === "interrupted"
+        ? `The sweep started at ${at} did not finish: ${why}.`
+        : `The last sweep was stopped at ${at}: ${why}.`}{" "}
+      Nothing from it was recorded.{" "}
+      {everSwept
+        ? "Allocated but not seen cannot be relied on: it may list addresses that nothing has looked at since the last complete sweep."
+        : "Allocated but not seen cannot be relied on: no sweep has finished, so it may list addresses that nothing has looked at."}
+    </p>
+  );
+}
+
 function ReconciliationModal({
   subnet,
   canDiscover,
@@ -5192,8 +5232,8 @@ function ReconciliationModal({
         <div className="flex items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground">
             {report?.last_discovery_at
-              ? `Last sweep: ${new Date(report.last_discovery_at).toLocaleString()}`
-              : "No sweep has run yet for this subnet."}
+              ? `Last complete sweep: ${new Date(report.last_discovery_at).toLocaleString()}`
+              : "No sweep has finished yet for this subnet."}
           </p>
           <div className="flex items-center gap-2">
             <HeaderButton
@@ -5224,6 +5264,12 @@ function ReconciliationModal({
         )}
         {isLoading && (
           <p className="text-sm text-muted-foreground">Loading report…</p>
+        )}
+        {report?.unfinished_sweep && (
+          <UnfinishedSweepNotice
+            sweep={report.unfinished_sweep}
+            everSwept={!!report.last_discovery_at}
+          />
         )}
         {!!report?.not_probed && (
           <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">

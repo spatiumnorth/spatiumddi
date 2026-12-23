@@ -118,7 +118,6 @@ STREAM_CAP_SECONDS = _SCAN_WALL_SECONDS + 60
 # budget for minutes while holding its worker slot, and several would take every
 # slot from the other tasks; side by side they would only share the same budget.
 # The others stay queued and ask again this often.
-_QUEUE_NAME = "nmap-subnet-scan"
 QUEUE_RETRY_SECONDS = 10
 _QUEUED_NOTICE = "# Waiting for another subnet scan to finish\n"
 _CANCEL_CHECK_SECONDS = 1.0
@@ -1077,7 +1076,7 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
                 return None
 
             if net is not None and net.num_addresses > pacing.part_size():
-                queue = sweep_queue.SweepQueue(_QUEUE_NAME, places=1)
+                queue = sweep_queue.SweepQueue(sweep_queue.SCANS, places=1)
                 if not queue.take(str(scan_id), sweep_queue.RUNNING_TTL_S):
                     if not scan.raw_stdout:
                         await _flush_stdout(db, scan_id, [_QUEUED_NOTICE])

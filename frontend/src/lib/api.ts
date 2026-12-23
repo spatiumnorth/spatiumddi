@@ -846,7 +846,19 @@ export interface SubnetReconciliation {
   network: string;
   generated_at: string;
   stale_minutes: number;
+  /** When a sweep last finished. */
   last_discovery_at: string | null;
+  /** The latest sweep, when it did not finish (#6268). */
+  unfinished_sweep?: {
+    at: string;
+    reason:
+      | "running"
+      | "interrupted"
+      | "do_not_probe"
+      | "discovery_disabled"
+      | "subnet_missing"
+      | "subnet_resized";
+  } | null;
   /** Addresses the latest sweep could not ping (#6038). */
   not_probed: number;
   counts: {

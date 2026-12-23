@@ -8142,14 +8142,26 @@ class ReconciliationCounts(BaseModel):
     status_mismatch: int
 
 
+class UnfinishedSweep(BaseModel):
+    #: When it was stopped; while ``running`` or ``interrupted``, when it began.
+    at: datetime
+    #: ``running``, ``interrupted`` (worker stopped or the sweep failed),
+    #: ``do_not_probe``, ``discovery_disabled``, ``subnet_missing`` or
+    #: ``subnet_resized``.
+    reason: str
+
+
 class ReconciliationReport(BaseModel):
     subnet_id: uuid.UUID
     network: str
     generated_at: datetime
     stale_minutes: int
-    #: ``None`` when discovery has never run for this subnet — which is why
+    #: When a sweep last finished. ``None`` when none has — which is why
     #: an empty report must not read as "everything is reconciled".
     last_discovery_at: datetime | None = None
+    #: The latest sweep, when it did not finish. It wrote nothing, so a row in
+    #: ``in_ipam_not_seen`` may not have been looked at.
+    unfinished_sweep: UnfinishedSweep | None = None
     #: Addresses the latest sweep could not ping. Rows among them are left out
     #: of ``in_ipam_not_seen``, so an empty bucket says nothing about them.
     not_probed: int = 0

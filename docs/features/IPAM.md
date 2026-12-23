@@ -1062,10 +1062,33 @@ answering /20 takes under half a minute.
 
 **Many subnets.** The dispatcher keeps at most two scheduled sweeps queued or
 running, longest-unswept first, so a backlog never fills the queue or the
-worker. When there are more subnets than the budget can cover in the interval,
-each is simply swept less often. A killed worker's places are free again within
-about two minutes, and one held for a lost queue message within five. **Discover now** is not counted in the two and
-gets the next free part of the budget, so it does not wait behind the schedule.
+worker. When there are more subnets than can be covered in the interval, each is
+simply swept less often; every one still gets its turn. A killed worker's places
+are free again within about two minutes, and one held for a lost queue message
+within five. **Discover now** is not counted and gets the next free part of the
+budget, so it does not wait behind the schedule.
+
+**Small workers (#6268).** Scheduled sweeps and nmap scans of a subnet in several
+parts together leave one worker process free, so that **Discover now** starts at
+once:
+
+| Worker processes (`--concurrency`) | Scheduled sweeps at a time | A subnet scan in parts beside them |
+|---|---|---|
+| 1 | 1 | no |
+| 2 (appliance nodes up to 12 GB RAM) | 1 | no |
+| 3 | 2 | only beside one sweep |
+| 4 (default) or more | 2 | yes |
+
+- On a worker of two processes a subnet scan waits, `queued`, for the running
+  sweep to end, and no scheduled sweep starts while it waits or runs (at most 30
+  minutes).
+- The number is the pool size of the worker that dispatches. It is not
+  multiplied by the number of workers: three api/worker replicas of two
+  processes each still run one scheduled sweep at a time between them.
+- With **one** process there is none to leave free: **Discover now** waits for
+  whatever sweep or scan is running (with a full /20 at a budget of 512, about 6
+  minutes). Run at least two.
+
 The budget cannot tell a subnet behind a router (which takes no entries) from
 one on the node's own network, so it limits both. As a guide, with 40 % of each
 /24 answering:
@@ -1075,8 +1098,26 @@ one on the node's own network, so it limits both. As a guide, with 40 % of each
 | 300 | about 1 hour | about 7 minutes |
 | 1000 | about 3 hours | about 25 minutes |
 
-A sweep stops before its next step when the subnet is marked do-not-probe or
-deleted, or, for a scheduled one, when its discovery is switched off.
+A sweep stops before its next step when the subnet is marked do-not-probe,
+deleted or resized, or, for a scheduled one, when its discovery is switched off.
+
+**A sweep that does not finish (#6268)** records nothing it saw. The
+reconciliation report gives it as `unfinished_sweep` (`at`, `reason`), and the
+panel says it; `last_discovery_at` stays the time of the last sweep that did
+finish.
+
+| `reason` | Meaning |
+|---|---|
+| `running` | A sweep is under way |
+| `interrupted` | The worker stopped, or the sweep failed, before the end |
+| `do_not_probe` | The subnet is marked do-not-probe: stopped, or not started |
+| `discovery_disabled` | Discovery was turned off under a scheduled sweep |
+| `subnet_missing` | The subnet was deleted (shown once it is restored) |
+| `subnet_resized` | The subnet was resized under the sweep |
+
+While it is set to anything but `running`, **Allocated but not seen** cannot be
+relied on: it may list addresses that nothing has looked at since the last
+complete sweep. The next sweep that finishes clears it.
 
 **Nmap subnet scans** (#6130) draw on the same budget, whatever the preset. A
 CIDR target is handed to nmap in parts of up to 256 addresses (a quarter of the
