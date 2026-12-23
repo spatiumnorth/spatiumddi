@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   dhcpApi,
@@ -8,6 +8,11 @@ import {
 } from "@/lib/api";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
+import {
+  CollisionWarningBanner,
+  parseCollisionWarnings,
+  type CollisionWarning,
+} from "@/components/CollisionWarnings";
 import { hostnameError } from "@/lib/dnsNames";
 import {
   staticDuidField,
@@ -66,6 +71,10 @@ function StaticModalForm({
   const isV6 = scope.address_family === "ipv6";
   const [duid, setDuid] = useState(staticAssignment?.duid ?? "");
   const [error, setError] = useState("");
+  // #6229 — the name is taken; the next Save reserves it anyway.
+  const [warnings, setWarnings] = useState<CollisionWarning[] | null>(null);
+  // A warning belongs to the name and address it was given for.
+  useEffect(() => setWarnings(null), [hostname, ip]);
   // Hostname is optional here — only validate (and block submit) when non-empty.
   const hostnameErr = hostname.trim() ? hostnameError(hostname) : null;
 
@@ -90,7 +99,9 @@ function StaticModalForm({
         client_id: clientId || null,
         ...staticDuidField({ isV6, duid }, editing),
       };
-      if (!editing) return dhcpApi.createStatic(scope.id, data);
+      const force = warnings ? { force: true } : {};
+      if (!editing)
+        return dhcpApi.createStatic(scope.id, { ...data, ...force });
       // Send only what changed (#3076): an untouched Save writes nothing to
       // the reservation, its IPAM address or DNS.
       const st = staticAssignment!;
@@ -107,7 +118,7 @@ function StaticModalForm({
         duid: isV6 ? data.duid : undefined,
       });
       if (Object.keys(diff).length === 0) return Promise.resolve(st);
-      return dhcpApi.updateStatic(scope.id, st.id, diff);
+      return dhcpApi.updateStatic(scope.id, st.id, { ...diff, ...force });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["dhcp-statics", scope.id] });
@@ -119,7 +130,11 @@ function StaticModalForm({
       qc.invalidateQueries({ queryKey: ["subnet-dns-sync", scope.subnet_id] });
       onClose();
     },
-    onError: (e) => setError(errMsg(e, "Conflict or validation error")),
+    onError: (e) => {
+      const found = parseCollisionWarnings(e);
+      setWarnings(found);
+      setError(found ? "" : errMsg(e, "Conflict or validation error"));
+    },
   });
 
   return (
@@ -223,8 +238,10 @@ function StaticModalForm({
             {error}
           </FormError>
         )}
+        {warnings && <CollisionWarningBanner warnings={warnings} />}
         <Btns
           onClose={onClose}
+          label={warnings ? "Save anyway" : undefined}
           pending={mut.isPending}
           disabled={!!hostnameErr || staticIdentityMissing({ isV6, mac, duid })}
         />

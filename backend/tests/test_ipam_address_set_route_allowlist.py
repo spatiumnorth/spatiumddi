@@ -42,6 +42,7 @@ _MUTATING = ("POST", "PUT", "PATCH", "DELETE")
 _PER_ROW_CHECKS = ("_user_can_write_ip", "user_can_write_ip")
 _PER_ROW_HELPERS = {
     "_require_ip_writable": ipam_router._require_ip_writable,
+    "_bulk_edit_refusal": ipam_router._bulk_edit_refusal,
     "_address_import_write_gate": ipam_io_router._address_import_write_gate,
 }
 

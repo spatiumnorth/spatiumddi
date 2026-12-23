@@ -18,6 +18,7 @@ import {
   type Subnet,
   formatApiError,
 } from "@/lib/api";
+import { NameWarningList } from "@/components/NameWarningList";
 import { cn } from "@/lib/utils";
 import { permissionGate } from "@/hooks/usePermissions";
 import { HeaderMenu, type HeaderMenuItem } from "@/components/ui/header-menu";
@@ -572,6 +573,11 @@ export function AddressImportModal({
                   </li>
                 )}
               </ul>
+              {!!committed.name_warnings?.length && (
+                <div className="mt-2">
+                  <NameWarningList lines={committed.name_warnings} />
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -638,6 +644,9 @@ export function AddressImportModal({
                 </FormError>
               )}
 
+              {!!preview?.name_warnings?.length && (
+                <NameWarningList lines={preview.name_warnings} />
+              )}
               {preview && <PreviewTable preview={preview} />}
             </>
           )}

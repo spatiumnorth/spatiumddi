@@ -2026,7 +2026,7 @@ hard rejections. The user's options either way are "fix the input" or
 
 | Collision | Trigger |
 |---|---|
-| **FQDN** | Same ``(lower(hostname), forward_zone_id)`` on another IP anywhere in SpatiumDDI. Common accident: two people naming a host ``web``. Occasionally deliberate: round-robin A records. |
+| **FQDN** | Same ``(lower(hostname), forward_zone_id)`` on another IP anywhere in SpatiumDDI, or a record IPAM still has published for one under that name. Common accident: two people naming a host ``web``. Occasionally deliberate: round-robin A records. |
 | **MAC** | Same normalised MAC anywhere in IPAM. Usually means the MAC was cloned / moved and the old row should be decommissioned before re-use. |
 
 **Server side.** ``_normalize_mac`` canonicalises colons / dashes /
@@ -2055,6 +2055,26 @@ existing IP + subnet, or MAC + existing IP + hostname + subnet), and
 flip the submit button to "Allocate anyway" / "Save anyway". Editing
 any collision-relevant field clears the pending warning so the next
 submit re-checks fresh.
+
+**The other paths that name an address** ([#6229](https://github.com/spatiumnorth/spatiumddi/issues/6229)).
+A second address under one name is allowed on every one of them; what differs
+is whether the path can ask first.
+
+| Path | What happens with a taken name |
+|---|---|
+| Address create / edit, Next available | 409, `force` (above) |
+| DHCP reservation create, and an edit that changes its name or address | 409 with the same body, `force` to reserve it anyway. An edit that leaves both alone is not asked |
+| Copilot `propose_create_dhcp_static` | refused unless `force: true` |
+| Request portal (a DHCP reservation) | refused at submit; `force` is not available on a request |
+| IPAM address import | `name_warnings` in the preview and in the result; the import writes |
+| Bulk edit, DNS zone | `POST /ipam/addresses/bulk-edit/preview` lists them and writes nothing; the edit returns `name_warnings` |
+| Sync DNS | the preview marks a missing A / AAAA record `name_taken` |
+| Restore a subnet or DHCP scope from Trash | listed in the restore's `warnings` |
+
+The paths in the table other than the address form compare within one address
+family: a dual-stack host's IPv4 and IPv6 address share a name on purpose.
+A reservation for an address that already has the name is not a collision, and
+a user who may not read the other address is told the name is taken, not where.
 
 **What's intentionally not a collision.**
 

@@ -69,6 +69,9 @@ class MissingItem:
     expected_value: str
     zone_id: uuid.UUID
     zone_name: str
+    # #6229 — another address has this name too. Set for the preview only
+    # (``name_collisions.taken_record_keys``); applying is still allowed.
+    name_taken: bool = False
 
 
 @dataclass

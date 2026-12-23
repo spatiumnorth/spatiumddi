@@ -17,7 +17,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import String, cast, func, literal, select, union_all
+from sqlalchemy import String, cast, func, literal, or_, select, union_all
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,7 +28,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSZone
-from app.models.ipam import IPBlock, IPSpace, Subnet
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.ownership import Customer
@@ -45,6 +45,7 @@ from app.services.dns.record_ops import push_records_restore, retract_address_re
 from app.services.dns.view_collisions import RenderGuard, collision_detail
 from app.services.e911.address_bindings import bound_static_mirror_ids
 from app.services.e911.delete_guard import refuse_if_e911_bound
+from app.services.ipam.name_collisions import PlannedName, planned_name_warnings
 from app.services.ipam.orphan_aliases import (
     is_withdrawn_alias,
     orphan_record_owners,
@@ -687,6 +688,49 @@ async def _restored_pool_warnings(db: AsyncSession, scope: DHCPScope) -> list[st
     return out
 
 
+async def _restored_name_warnings(db: Any, restored: list[Any]) -> list[str]:
+    """One warning per restored address whose DNS name another address now has.
+
+    A trashed subnet's addresses, and a trashed scope's reservations, do not
+    count as holding their names, so somebody else can have taken one since.
+    Names the restored addresses shared among themselves are not reported.
+    """
+    subnet_ids = [o.id for o in restored if isinstance(o, Subnet)]
+    scope_ids = [o.id for o in restored if isinstance(o, DHCPScope)]
+    if not subnet_ids and not scope_ids:
+        return []
+    wanted: list[Any] = []
+    if subnet_ids:
+        wanted.append(IPAddress.subnet_id.in_(subnet_ids))
+    if scope_ids:
+        static_ids = (
+            await db.execute(
+                select(DHCPStaticAssignment.id).where(DHCPStaticAssignment.scope_id.in_(scope_ids))
+            )
+        ).scalars()
+        wanted.append(IPAddress.static_assignment_id.in_([str(i) for i in static_ids]))
+    rows = (
+        await db.execute(
+            select(IPAddress)
+            .where(or_(*wanted))
+            .where(
+                IPAddress.hostname.is_not(None),
+                IPAddress.forward_zone_id.is_not(None),
+                IPAddress.status != "orphan",
+            )
+            .order_by(IPAddress.address)
+        )
+    ).scalars()
+    return await planned_name_warnings(
+        db,
+        [
+            PlannedName(str(ip.address), ip.forward_zone_id, ip.hostname, ip.id)
+            for ip in rows
+            if ip.hostname.strip() and ip.hostname != "gateway"
+        ],
+    )
+
+
 @router.post("/trash/{type}/{row_id}/restore", response_model=RestoreResponse)
 async def restore_row(
     type: str,
@@ -874,6 +918,9 @@ async def restore_row(
         zone_row = await db.get(DNSZone, zone_id)
         if zone_row is not None:
             restore_wake_groups.add(zone_row.group_id)
+
+    # #6229 — a name can have been given away while its address was in the Trash.
+    restore_warnings.extend(await _restored_name_warnings(db, restored))
 
     # A restored subnet / block is back in its parent chain's rollup (#2412).
     from app.api.v1.ipam.router import (  # noqa: PLC0415
