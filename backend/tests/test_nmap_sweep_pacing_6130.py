@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.models.nmap import NmapScan
 from app.services.ipam import sweep_budget
-from app.services.nmap import runner
+from app.services.nmap import pacing, runner
 
 LIMIT = 1024
 SCALE = 25
@@ -103,6 +103,7 @@ def nmap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Nmap:
     # Longer than the table holds an entry, as in the real constants.
     monkeypatch.setattr(sweep_budget, "SILENT_HOLD_S", 6.0 / SCALE)
     monkeypatch.setattr(sweep_budget, "ANSWERED_HOLD_S", 50.0 / SCALE)
+    monkeypatch.setattr(pacing, "_PART_EXTRA_HOLD_S", 5.0 / SCALE)
     return fake
 
 
@@ -116,9 +117,7 @@ async def _queue(db: AsyncSession, target: str) -> uuid.UUID:
 async def _scan(db: AsyncSession, scan_id: uuid.UUID) -> NmapScan:
     return (
         await db.execute(
-            select(NmapScan)
-            .where(NmapScan.id == scan_id)
-            .execution_options(populate_existing=True)
+            select(NmapScan).where(NmapScan.id == scan_id).execution_options(populate_existing=True)
         )
     ).scalar_one()
 
@@ -155,9 +154,7 @@ async def test_a_full_20_is_reported_whole(db_session: AsyncSession, nmap: _Nmap
 
 
 @pytest.mark.asyncio
-async def test_a_24_is_one_nmap_run_with_its_own_xml(
-    db_session: AsyncSession, nmap: _Nmap
-) -> None:
+async def test_a_24_is_one_nmap_run_with_its_own_xml(db_session: AsyncSession, nmap: _Nmap) -> None:
     nmap.set(up=["192.0.2.7"])
     scan_id = await _queue(db_session, "192.0.2.0/24")
 
@@ -315,8 +312,6 @@ async def test_a_flag_set_before_the_scan_was_overridden_and_is_not_asked_again(
 
 
 def test_an_ipv6_subnet_is_scanned_in_parts_too() -> None:
-    from app.services.nmap import pacing
-
     net = pacing.paced_network(["nmap", "-6", "-sn", "fd00::/116"])
     assert net is not None
     assert pacing.part_targets(net, 256, 256) == ["fd00::100/120"]
@@ -328,8 +323,6 @@ def test_an_ipv6_subnet_is_scanned_in_parts_too() -> None:
     "extra", ["-T2", "-T polite", "--max-rate 50", "--scan-delay=1s", "--min-rate 20"]
 )
 def test_an_operators_own_pace_is_kept(extra: str) -> None:
-    from app.services.nmap import pacing
-
     argv = runner.build_argv("10.0.0.0/20", "subnet_sweep", None, extra)
     net = pacing.paced_network(argv)
     assert net is not None
@@ -337,8 +330,6 @@ def test_an_operators_own_pace_is_kept(extra: str) -> None:
 
 
 def test_pn_does_not_count_a_silent_address_as_answering() -> None:
-    from app.services.nmap import pacing
-
     def host(extra: str) -> str:
         return f'<host><status state="up" reason="user-set"/>{extra}</host>'
 

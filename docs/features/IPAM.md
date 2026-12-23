@@ -1045,7 +1045,8 @@ as `not_probed`. The sweep therefore never asks faster than the table can take:
   on the appliance, which raises its nodes' limits. A sweep books up to 256 at a
   time. With Redis unreachable each worker process keeps a quarter of it.
 - A silent address is charged for 3.5 s, one that answered for 50 s, which is
-  as long as Linux keeps its entry.
+  as long as Linux keeps its entry. An nmap scan charges 55 s, because it frees
+  a whole part at once and some entries are not reclaimable at 50 s.
 
 Time for one sweep with no other running, at a budget of 512:
 
@@ -1077,8 +1078,38 @@ one on the node's own network, so it limits both. As a guide, with 40 % of each
 A sweep stops before its next step when the subnet is marked do-not-probe or
 deleted, or, for a scheduled one, when its discovery is switched off.
 
-The nmap `subnet_sweep` preset paces itself and does not draw on this budget:
-on a flat /20 on the node's own network it can miss hosts.
+**Nmap subnet scans** (#6130) draw on the same budget, whatever the preset. A
+CIDR target is handed to nmap in parts of up to 256 addresses (a quarter of the
+budget where that is larger, so 1024 on the appliance), one part after another,
+and the results are merged into one scan. The live output says which addresses
+each part covers, and says when it is waiting for room. A scan of one address is
+not booked.
+
+Time for one scan with the `subnet_sweep` preset and nothing else running, at a
+budget of 512 (measured on Linux 6.12, the subnet on the node's own network):
+
+| Subnet | Nothing answers | Few answer | Every address answers |
+|---|---|---|---|
+| /24 | 100 s | 4 s | 1 s |
+| /22 | 20 s | 16 s | about 55 s |
+| /20 | 76 s | 76 s | about 6.5 minutes |
+
+A /24 is one part, and nmap runs as it always did.
+
+- A scan an operator started goes ahead of the scheduled sweeps, as **Discover
+  now** does.
+- A scan in several parts adds `--min-rate 500` unless the extra arguments set a
+  pace (`--min-rate`, `--max-rate`, `--scan-delay`, `--max-scan-delay`,
+  `--max-parallelism`, or `-T0` to `-T2`). A part in which nothing answers gives
+  nmap no round-trip time to go by, and it would take about 100 s for each empty
+  /24.
+- nmap may run for 8 minutes in all; waiting for room is not counted, and the
+  whole scan ends after 30 minutes. A scan that runs out of time is marked
+  failed, lists the hosts from the parts it finished and names the addresses it
+  did not cover.
+- Cancelling a scan stops it within seconds. A subnet marked do-not-probe while
+  the scan runs is not probed by the parts that follow.
+- A killed worker's share of the budget is free again within a minute.
 
 **Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
 Compose, `worker.env` in the Helm chart) replaces the automatic value. Raise it
@@ -2779,6 +2810,8 @@ on-demand scans from the browser.
   in the IPAM Tools dropdown (pre-fills CIDR target +
   `subnet_sweep` preset) · standalone `/tools/nmap` page for
   ad-hoc targets
+- A subnet is scanned in parts, within the neighbour-table budget discovery
+  uses (see *Pacing: the neighbour table* above)
 - Presets: quick, service+version, **service+OS**, OS,
   default-scripts, **subnet_sweep** (-sn ping sweep capped at
   /16 worth of hosts), UDP top-100, aggressive, custom

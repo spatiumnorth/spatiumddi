@@ -1538,7 +1538,8 @@ A node has one neighbour table, shared with every pod, and the Linux default
 limit of 1024 entries (`gc_thresh3`) is reached on a flat /22. A full table
 drops packets to new neighbours without an error to the sender and logs
 `neighbor table overflow`. The image raises the three limits to 1024 / 4096 /
-8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep counts on it:
+8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep and nmap subnet
+scans count on it:
 on the appliance its budget is 4096 entries, elsewhere 512
 ([IPAM.md](../features/IPAM.md#ip-discovery)). If you lower the limits on a node,
 set `IPAM_SWEEP_NEIGHBOUR_BUDGET` to half of the new `gc_thresh3` or less.

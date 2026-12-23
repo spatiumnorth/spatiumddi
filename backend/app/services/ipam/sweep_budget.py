@@ -174,9 +174,16 @@ class LocalBudget:
             self._first_until = now + wait + _PRIORITY_GRACE_MS / 1000
         return None, wait
 
-    def settle(self, booking: Booking, answered: int, silent_hold: float | None = None) -> None:
+    def settle(
+        self,
+        booking: Booking,
+        answered: int,
+        silent_hold: float | None = None,
+        answered_hold: float | None = None,
+    ) -> None:
         """``silent_hold`` restarts the silent part's hold from now; without it
-        that part keeps the release time it was booked with."""
+        that part keeps the release time it was booked with. ``answered_hold``
+        replaces ``ANSWERED_HOLD_S``."""
         if not answered and silent_hold is None:
             return
         held = self._held.pop(booking.ident, None)
@@ -187,7 +194,8 @@ class LocalBudget:
             elif held is not None:
                 self._held[booking.ident] = (held[0], silent)
         if answered:
-            self._held[booking.ident + "a"] = (time.monotonic() + ANSWERED_HOLD_S, answered)
+            release = time.monotonic() + (answered_hold or ANSWERED_HOLD_S)
+            self._held[booking.ident + "a"] = (release, answered)
 
     def renew(self, booking: Booking, hold: float) -> None:
         if booking.ident in self._held:
@@ -244,7 +252,13 @@ class RedisBudget:
                 return None, int(wait_ms) / 1000
         return _local.take(want, hold, first, share=table_share() // _FALLBACK_DIVISOR)
 
-    def settle(self, booking: Booking, answered: int, silent_hold: float | None = None) -> None:
+    def settle(
+        self,
+        booking: Booking,
+        answered: int,
+        silent_hold: float | None = None,
+        answered_hold: float | None = None,
+    ) -> None:
         if not answered and silent_hold is None:
             return
         if not self._broken:
@@ -255,14 +269,14 @@ class RedisBudget:
                     booking.ident,
                     booking.count,
                     answered,
-                    int(ANSWERED_HOLD_S * 1000),
-                    int(2 * ANSWERED_HOLD_S * 1000),
+                    int((answered_hold or ANSWERED_HOLD_S) * 1000),
+                    int(2 * (answered_hold or ANSWERED_HOLD_S) * 1000),
                     -1 if silent_hold is None else int(silent_hold * 1000),
                 )
                 return
             except Exception as exc:  # noqa: BLE001 — any Redis failure
                 self._fail(exc)
-        _local.settle(booking, answered, silent_hold)
+        _local.settle(booking, answered, silent_hold, answered_hold)
 
     def renew(self, booking: Booking, hold: float) -> None:
         if not self._broken:

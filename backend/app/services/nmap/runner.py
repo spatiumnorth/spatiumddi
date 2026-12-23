@@ -870,7 +870,9 @@ class _ScanRun:
         xml: str | None = None
         try:
             while offset < total:
-                booking = await self._book(budget, min(pacing.part_size(), total - offset), deadline)
+                booking = await self._book(
+                    budget, min(pacing.part_size(), total - offset), deadline
+                )
                 if booking is None:
                     break
                 # None until nmap has said who answered: then all of them may have.
@@ -916,6 +918,7 @@ class _ScanRun:
                         booking,
                         booking.count if answered is None else min(answered, booking.count),
                         silent_hold=sweep_budget.SILENT_HOLD_S,
+                        answered_hold=pacing.answered_hold(),
                     )
         finally:
             budget.close()
@@ -933,7 +936,10 @@ class _ScanRun:
         return merged.text()
 
     async def _book(
-        self, budget: sweep_budget.LocalBudget | sweep_budget.RedisBudget, want: int, deadline: float
+        self,
+        budget: sweep_budget.LocalBudget | sweep_budget.RedisBudget,
+        want: int,
+        deadline: float,
     ) -> sweep_budget.Booking | None:
         """Wait for room for ``want`` addresses. None when the scan was
         cancelled or ran out of time first."""
@@ -944,7 +950,7 @@ class _ScanRun:
                 return None
             # An operator asked for this scan, so it is booked before the
             # scheduled sweeps.
-            booking, wait = budget.take(want, sweep_budget.ANSWERED_HOLD_S, True)
+            booking, wait = budget.take(want, pacing.answered_hold(), True)
             if booking is not None:
                 return booking
             if time.monotonic() - told >= _WAITING_NOTICE_SECONDS:
@@ -970,7 +976,7 @@ class _Renewal:
     def __call__(self) -> None:
         if time.monotonic() - self._last >= _RENEW_SECONDS:
             self._last = time.monotonic()
-            self._budget.renew(self._booking, sweep_budget.ANSWERED_HOLD_S)
+            self._budget.renew(self._booking, pacing.answered_hold())
 
 
 async def run_scan(scan_id: uuid.UUID) -> None:

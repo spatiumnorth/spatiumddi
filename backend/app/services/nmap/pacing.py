@@ -30,6 +30,14 @@ _PACE_OPTIONS = ("--min-rate", "--max-rate", "--scan-delay", "--max-scan-delay")
 _PACE_OPTIONS += ("--max-parallelism",)
 _SLOW_TIMING = frozenset({"0", "1", "2", "paranoid", "sneaky", "polite"})
 
+# How much longer than a ping sweep's an answering address of a part is charged.
+# nmap frees a whole part's addresses at once, and at ``ANSWERED_HOLD_S`` some
+# of their entries are not reclaimable yet: the kernel marks an entry stale up
+# to 45 s after its reply, its timer can run 2 s late, and only an entry
+# unchanged for 5 s is given up. Measured at the slow end of that: a full /22
+# lost 3 addresses at 50 s and none at 55 s.
+_PART_EXTRA_HOLD_S = 5.0
+
 # Port states that only a reply from the host can produce.
 _REPLY_PORT_STATES = frozenset({"open", "closed", "unfiltered"})
 
@@ -41,6 +49,10 @@ def paced_network(argv: Sequence[str]) -> Network | None:
         return None
     net = ipaddress.ip_network(argv[-1], strict=False)
     return net if net.num_addresses > 1 else None
+
+
+def answered_hold() -> float:
+    return sweep_budget.ANSWERED_HOLD_S + _PART_EXTRA_HOLD_S
 
 
 def part_size() -> int:
@@ -142,6 +154,7 @@ class MergedXml:
 __all__ = [
     "MergedXml",
     "answered_count",
+    "answered_hold",
     "describe",
     "paced_network",
     "part_size",
