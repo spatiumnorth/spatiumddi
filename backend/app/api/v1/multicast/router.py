@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1._common import BulkDeleteResponse
 from app.api.v1.ownership._audit import write_audit
 from app.core.permissions import require_permission, require_resource_permission
@@ -930,7 +931,9 @@ async def add_membership(
     user: CurrentUser,
 ) -> MulticastMembershipRead:
     group = await _get_group(db, group_id)
-    if (await get_live_address(db, body.ip_address_id)) is None:
+    ip = await get_live_address(db, body.ip_address_id)
+    # An address the caller cannot read answers as an unknown id.
+    if ip is None or not owner_may_know_address(user, ip):
         raise HTTPException(status_code=422, detail="ip_address_id not found")
 
     # Catch the unique-triplet violation with a clean 409 instead of

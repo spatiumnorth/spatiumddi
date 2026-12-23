@@ -55,8 +55,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ownership._audit import write_audit
-from app.core.permissions import require_permission, require_resource_permission
+from app.core.permissions import (
+    require_permission,
+    require_resource_permission,
+    user_has_permission,
+)
 from app.models.auth import User
 from app.models.dicom import (
     DICOM_AE_ROLES,
@@ -518,7 +523,8 @@ def _title_conflict(exc: AETitleConflict) -> HTTPException:
 
 
 async def _load_ip(db: AsyncSession, ip_address_id: uuid.UUID, user: User) -> IPAddress:
-    """Fetch the anchoring IPAM address, 422 when it doesn't exist.
+    """Fetch the anchoring IPAM address, 422 when it doesn't exist or the
+    caller cannot read it.
 
     Also applies the resource-scoped API-token gate (#374): a token bound
     to one subnet must not attach AEs to addresses in another just
@@ -529,7 +535,8 @@ async def _load_ip(db: AsyncSession, ip_address_id: uuid.UUID, user: User) -> IP
     from app.api.v1.ipam.router import _enforce_subnet_token_scope  # noqa: PLC0415
 
     ip = await get_live_address(db, ip_address_id)
-    if ip is None:
+    # An address the caller cannot read answers as an unknown id.
+    if ip is None or not owner_may_know_address(user, ip):
         raise HTTPException(status_code=422, detail="ip_address_id not found")
     _enforce_subnet_token_scope(user, ip.subnet_id)
     return ip
@@ -1114,6 +1121,8 @@ async def _build_plan(db: AsyncSession, user: Any, body: DICOMAEImportRequest) -
     return await plan_import(
         db,
         parsed,
+        may_see=lambda row: owner_may_know_address(user, row),
+        keep_linked=user_has_permission(user, "read", "dicom_ae"),
         overwrite_existing=body.overwrite_existing,
         space_id=body.space_id,
     )
