@@ -301,11 +301,12 @@ happen to each, and the commit decides again on the state it finds:
 - So is an address with a DNS alias, OT device, BACnet/IP device, multicast
   membership, DICOM AE or E911 location binding. If the file reserves it for
   another MAC, the new reservation takes it over, and its host name and MAC
-  come from the file (the DNS records follow the host name; an alias keeps the
-  target it was written with, so a file that renames the host, or gives it no
-  name, leaves a CNAME alias pointing at a name that no longer resolves). If
-  only another scope reserves it, that reservation takes it. Otherwise it
-  stays as an `allocated` address with no reservation.
+  come from the file. If only another scope reserves it, that reservation
+  takes it. Otherwise it stays as an `allocated` address with no reservation.
+- A kept address that takes a new host name from the file takes its DNS
+  records and CNAME aliases with it (#6028). A file that gives it no name
+  sends its CNAME aliases to the Trash. A file that names it after one of its
+  own aliases leaves its DNS as it was, and the result says so.
 - The exception: an address only an **E911 binding** names, which nothing
   reserves any more, is **freed** and the binding deactivated (#3964).
 - Any other address is **deleted**, with the DNS records published for it,
