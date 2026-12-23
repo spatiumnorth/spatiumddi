@@ -1762,8 +1762,7 @@ Each DHCP server is managed by an **SpatiumDDI Agent** — a lightweight sidecar
 Kea comes up on the image's idle configuration, which listens on no
 interface, and answers nobody until the agent has applied the cached bundle
 (or, on a server with no cache, the first one from the control plane). A
-client that renews in that moment hears nothing and asks again; in an HA
-pair the partner answers it. Before #6308 the idle DHCPv4 configuration
+client that renews in that moment hears nothing and asks again. Before #6308 the idle DHCPv4 configuration
 listened on every interface with no subnet, so such a client was refused
 with a DHCPNAK and dropped its address. A server with no usable
 configuration (never configured, cache lost or refused with no previous
