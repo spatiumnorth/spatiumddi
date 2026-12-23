@@ -12,6 +12,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import time
 import uuid
 from collections import Counter
@@ -352,18 +353,42 @@ class LeaseEvent(BaseModel):
 
     @model_validator(mode="after")
     def _has_identity(self) -> LeaseEvent:
-        # An unparseable address keeps the pre-#1141 rule (a MAC is
-        # required) rather than being guessed at.
+        # An unparseable address has no family to hold it to, and refusing it
+        # here would refuse the whole batch; the handler skips it (#6280).
         try:
             family = ipaddress.ip_address(self.ip_address.strip()).version
         except ValueError:
-            family = 4
+            return self
         if family == 6:
             if not self.duid:
                 raise ValueError("a DHCPv6 lease needs a duid")
         elif not self.mac_address:
             raise ValueError("a DHCPv4 lease needs a mac_address")
         return self
+
+
+def _unstorable_field(ev: LeaseEvent) -> str | None:
+    """The field of one event the database would refuse, if any (#6280).
+
+    A power cut leaves zero bytes in Kea's lease file, and an agent without
+    the fix sends them on as part of an address. The database refuses the
+    statement that carries one, which cost the batch's other leases too.
+    """
+    try:
+        ipaddress.ip_address(ev.ip_address)
+    except ValueError:
+        return "ip_address"
+    # A zone id (``fe80::1%eth0``) parses in Python and not in ``inet``.
+    if "%" in ev.ip_address:
+        return "ip_address"
+    if ev.mac_address and not re.fullmatch(
+        r"[0-9a-fA-F]{12}", re.sub(r"[:.-]", "", ev.mac_address)
+    ):
+        return "mac_address"
+    for name in ("duid", "client_id", "user_class", "state"):
+        if "\0" in (getattr(ev, name) or ""):
+            return name
+    return None
 
 
 def _utc(value: datetime) -> datetime:
@@ -515,6 +540,8 @@ class DiscoverRateBatch(BaseModel):
 
 class LeaseEventsAck(IngestAck):
     upserted: int = 0
+    # Entries the database could not store, left out of the batch (#6280).
+    skipped: int = 0
 
 
 class MacSightingsAck(IngestAck):
@@ -1351,6 +1378,30 @@ async def agent_lease_events(
 
     server, _ = auth
     server_id = str(server.id)
+    # #6280 — one entry the database cannot store is skipped, not the batch.
+    events: list[LeaseEvent] = []
+    skipped_fields: list[str] = []
+    for event in body.leases:
+        bad_field = _unstorable_field(event)
+        if bad_field is None:
+            events.append(event)
+        else:
+            skipped_fields.append(bad_field)
+    unreadable = len(skipped_fields)
+    if unreadable:
+        # Field names only: the values are client-supplied bytes.
+        logger.warning(
+            "dhcp_lease_events_unreadable_skipped",
+            server=server_id,
+            skipped=unreadable,
+            fields=sorted(set(skipped_fields)),
+        )
+        if not events:
+            # Nothing usable: not a success. The agent counts it as rejected.
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="No lease in the batch has a readable address and identity.",
+            )
     # #1077 — a replay of a batch already committed writes nothing. Claimed
     # before any write so the receipt and the rows share one transaction.
     if not await claim_batch(
@@ -1360,12 +1411,11 @@ async def agent_lease_events(
         # that lost the database in it answered 503 with the receipt already
         # committed: this replay finishes the publishes. Idempotent: a name
         # already published is a no-op, and a row since released is gone.
-        await _replay_deferred_ddns(db, body.leases, server)
-        return duplicate_response(upserted=0)
+        await _replay_deferred_ddns(db, events, server)
+        return duplicate_response(upserted=0, skipped=unreadable)
     now = datetime.now(UTC)
-    events = body.leases
     if not events:
-        return {"upserted": 0}
+        return {"upserted": 0, "skipped": unreadable}
 
     # New-device watch (issue #459) — only log MAC sightings to ip_mac_history
     # when the operator has opted in; keeps this hot ingestion path (up to 100
@@ -2321,7 +2371,7 @@ async def agent_lease_events(
     await recount_subnets_and_blocks(db, recount_ids, audit_lock=False)
     await db.commit()
     await _publish_deferred_ddns(db, deferred_ddns, server_id=server_id, grants=deferred_grants)
-    return {"upserted": upserted}
+    return {"upserted": upserted, "skipped": unreadable}
 
 
 #: A deferred DDNS transaction (#3816) holds its zone rows for at most
