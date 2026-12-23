@@ -53,7 +53,9 @@ def test_records_of_a_type_that_cannot_be_read_are_counted_not_dropped() -> None
 )
 def test_only_a_primary_zone_is_adoptable(zone_type: str, manageable: bool) -> None:
     (zone,) = windows._parse_zones(
-        json.dumps({"ZoneName": "z.test", "ZoneType": zone_type, "MasterServers": "192.0.2.1 192.0.2.3"})
+        json.dumps(
+            {"ZoneName": "z.test", "ZoneType": zone_type, "MasterServers": "192.0.2.1 192.0.2.3"}
+        )
     )
     assert zone["manageable"] is manageable
     assert zone["masters"] == ["192.0.2.1", "192.0.2.3"]
@@ -273,3 +275,37 @@ def test_a_refused_zone_read_fails_the_script() -> None:
     head = script.split("$out = @()", 1)[0]
     assert head.lstrip().startswith("try{")
     assert "{throw}" in head
+
+
+# ── #6170: only primary zones are created on Windows ─────────────────
+
+
+@pytest.mark.parametrize("zone_type", ["forward", "stub", "secondary"])
+def test_a_zone_type_the_driver_cannot_create_is_refused(zone_type: str) -> None:
+    with pytest.raises(ValueError, match="only creates primary zones"):
+        windows._ps_apply_zone(DNSZone(name="z.test.", zone_type=zone_type), "create")
+    # Deleting one is still possible to ask; the script leaves it on the server.
+    assert windows._ps_apply_zone(DNSZone(name="z.test.", zone_type=zone_type), "delete")
+
+
+def test_create_falls_back_to_a_file_zone_off_a_domain_controller() -> None:
+    script = windows._ps_apply_zone(DNSZone(name="z.test.", zone_type="primary"), "create")
+    domain = script.index("-ReplicationScope Domain")
+    assert domain < script.index("WIN32 9901") < script.index("-ZoneFile 'z.test.dns'")
+
+
+async def test_creating_a_forward_zone_on_a_windows_group_is_422(
+    client: AsyncClient, db_session: AsyncSession, zone_ops: list[str]
+) -> None:
+    token = await _token(db_session)
+    group = await _group(db_session)
+    await _windows_server(db_session, group)
+    await db_session.commit()
+    resp = await client.post(
+        f"/api/v1/dns/groups/{group.id}/zones",
+        json={"name": "fwd.test", "zone_type": "forward", "forwarders": ["192.0.2.1"]},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 422, resp.text
+    assert "only creates primary zones" in resp.json()["detail"]
+    assert zone_ops == []

@@ -10893,6 +10893,7 @@ async def _push_zone_to_agentless_servers(
         CloudDNSDriverBase,
     )
     from app.drivers.dns.base import RecordData  # noqa: PLC0415
+    from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
 
     # ``group_id`` overrides the zone's own when the caller needs to drive
     # a group the zone is not (yet / no longer) in — the #935 move pushes a
@@ -10927,6 +10928,12 @@ async def _push_zone_to_agentless_servers(
     targets = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
     if not targets:
         return []
+    # #6170 — refused here with a 422; the driver refuses it again for the
+    # paths that do not come through this function.
+    if op == "create" and any(s.driver == "windows_dns" for s in targets):
+        refusal = zone_type_refusal(zone.zone_type)
+        if refusal:
+            raise HTTPException(status_code=422, detail=refusal)
 
     # On delete, cloud providers that must empty a zone before deleting
     # it scope that emptying to the records SpatiumDDI manages — the

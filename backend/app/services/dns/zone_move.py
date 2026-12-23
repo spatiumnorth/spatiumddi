@@ -402,9 +402,7 @@ async def _unread_source_refusal(
         )
         parts = []
         if missing:
-            parts.append(
-                f"{_named(missing)} (not in SpatiumDDI yet: run Sync with Servers first)"
-            )
+            parts.append(f"{_named(missing)} (not in SpatiumDDI yet: run Sync with Servers first)")
         if unread:
             parts.append(
                 f"{_named(unread)} (types SpatiumDDI cannot read: recreate them elsewhere "

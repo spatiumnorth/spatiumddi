@@ -1249,13 +1249,28 @@ _ZONE_NOOP_MARKERS = (
 )
 
 
+def zone_type_refusal(zone_type: str | None) -> str | None:
+    """Why this driver cannot create a zone of ``zone_type`` (#6170).
+
+    It only creates primary zones. Anything else used to be created as an
+    empty primary, which answers "no such name" for the names it was meant to
+    forward or transfer.
+    """
+    if zone_type in (None, "", "primary"):
+        return None
+    return (
+        f"a {zone_type} zone cannot be created on a Windows DNS server through "
+        "SpatiumDDI, which only creates primary zones there. Create it in DNS "
+        "Manager on the server, or use a BIND9 group."
+    )
+
+
 def _ps_apply_zone(zone: Any, op: str) -> str:
     """PowerShell script for ``apply_zone_change(op=create|delete)``.
 
-    Create uses ``Add-DnsServerPrimaryZone -ReplicationScope Domain`` —
-    AD-integrated is the sane default for a DC. If the Windows host isn't
-    a DC the operator will see the PS error (``Active Directory not
-    available``) and can flip to a file-backed zone from DNS Manager.
+    Create makes a primary zone, the only type this driver creates
+    (``zone_type_refusal``): AD-integrated on a domain controller, file-backed
+    on a server that is not one.
 
     Delete uses ``Remove-DnsServerZone -Force`` so we don't stall on the
     interactive confirmation prompt.
@@ -1279,6 +1294,11 @@ try {{
     }}
 }}"""
     if op == "create":
+        refusal = zone_type_refusal(getattr(zone, "zone_type", None))
+        if refusal:
+            raise ValueError(refusal)
+        bare = (getattr(zone, "name", "") or "").rstrip(".")
+        zone_file = _ps_escape_single_quoted(bare.replace("/", "_") + ".dns")
         # Existing zone → no-op with a reassuring log line rather than a
         # hard error. The common case is: operator seeded the zone in
         # DNS Manager, imported it via sync, then edited it in SpatiumDDI
@@ -1291,7 +1311,13 @@ if ($zone) {{
     Write-Output 'zone ''{name}'' already exists on server'
 }} else {{
     try {{
-        Add-DnsServerPrimaryZone -Name '{name}' -ReplicationScope Domain -DynamicUpdate Secure -ErrorAction Stop
+        try {{
+            Add-DnsServerPrimaryZone -Name '{name}' -ReplicationScope Domain -DynamicUpdate Secure -ErrorAction Stop
+        }} catch {{
+            # 9901: no Active Directory partition, so not a domain controller.
+            if ($_.FullyQualifiedErrorId -notmatch 'WIN32 9901') {{ throw }}
+            Add-DnsServerPrimaryZone -Name '{name}' -ZoneFile '{zone_file}' -ErrorAction Stop
+        }}
         Write-Output 'zone ''{name}'' created'
     }} catch {{
         if ($_.FullyQualifiedErrorId -match 'WIN32 9609') {{

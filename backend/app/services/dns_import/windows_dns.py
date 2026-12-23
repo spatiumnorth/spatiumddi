@@ -212,8 +212,7 @@ async def parse_windows_dns_server(server: Any) -> ImportPreview:
                 names = sorted({f"{n} {t}" for n, t in unread})
                 text = (
                     f"Zone {fqdn!r}: {len(unread)} record(s) SpatiumDDI cannot read were "
-                    f"not imported: {', '.join(names[:10])}"
-                    + (" …" if len(names) > 10 else "")
+                    f"not imported: {', '.join(names[:10])}" + (" …" if len(names) > 10 else "")
                 )
                 per_zone_warnings.append(text)
                 overall_warnings.append(text)
