@@ -44,13 +44,14 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import structlog
-from sqlalchemy import select, text
+from sqlalchemy import exists, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.pool import NullPool
 
 from app.config import settings
@@ -171,6 +172,146 @@ def drill_mutex_is_stale(target: BackupTarget, now: datetime) -> bool:
         age_seconds=int(age),
     )
     return True
+
+
+def _drill_row_lock_key(drill_id: uuid.UUID) -> int:
+    """Advisory-lock key for "the process running this drill is alive"."""
+    return _scratch_lock_key(f"restore_drill:{drill_id}")
+
+
+async def _hold_drill_row_lock(drill_id: uuid.UUID, *, live_db_url: str) -> tuple[Any, Any]:
+    """Hold the drill row's session advisory lock for as long as the drill runs.
+
+    A killed process loses the connection, and the lock with it, which is how
+    :func:`reap_dead_drill_rows` tells a dead drill from a slow one. Returns
+    ``(None, None)`` when the lock cannot be taken: that drill still runs, and
+    its age alone then decides.
+    """
+    engine = conn = None
+    try:
+        engine, conn = await _connect_maintenance(live_db_url)
+        await conn.execute(
+            text("SELECT pg_advisory_lock(CAST(:k AS bigint))"),
+            {"k": _drill_row_lock_key(drill_id)},
+        )
+    except Exception as exc:  # noqa: BLE001 — never fail a drill over its marker
+        logger.warning("restore_drill_row_lock_failed", drill_id=str(drill_id), error=str(exc))
+        await _close_maintenance(engine, conn)
+        return None, None
+    return engine, conn
+
+
+async def reap_dead_drill_rows(
+    db: AsyncSession,
+    *,
+    target_id: uuid.UUID | None = None,
+    actor_display: str = "system (stale-drill reaper)",
+) -> int:
+    """Stamp ``error`` on drill rows whose process died while they were
+    ``running`` (#6039), and release a claim such a drill left behind.
+    Returns how many rows it closed. Commits.
+
+    A row is dead only when BOTH hold: it is older than the longest a drill is
+    believed to run (:data:`STALE_IN_PROGRESS_SECONDS`, measured on the
+    database's clock, which also stamped ``started_at``), and nobody holds its
+    advisory lock. The lock keeps a slow drill safe however old it is; the age
+    keeps safe a drill started by a process that predates the lock.
+
+    Works on the rows, not the target's claim: a later drill of the same
+    destination overwrites the claim, and a disabled or unscheduled
+    destination is never picked up by the sweep again.
+    """
+    cutoff = func.now() - timedelta(seconds=STALE_IN_PROGRESS_SECONDS)
+    stmt = select(RestoreDrill).where(
+        RestoreDrill.state == "running", RestoreDrill.started_at < cutoff
+    )
+    if target_id is not None:
+        stmt = stmt.where(RestoreDrill.target_id == target_id)
+    # SKIP LOCKED: the sweep and a Run button may get here together, and each
+    # dead row gets one stamp and one audit entry.
+    rows = (
+        (
+            await db.execute(
+                stmt.with_for_update(skip_locked=True).execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    reaped: list[RestoreDrill] = []
+    if rows:
+        engine = conn = None
+        try:
+            engine, conn = await _connect_maintenance(str(settings.database_url))
+            for row in rows:
+                got = (
+                    await conn.execute(
+                        text("SELECT pg_try_advisory_lock(CAST(:k AS bigint))"),
+                        {"k": _drill_row_lock_key(row.id)},
+                    )
+                ).scalar()
+                if got:
+                    reaped.append(row)
+        except Exception as exc:  # noqa: BLE001 — cannot tell, so stamp nothing
+            logger.warning("restore_drill_row_reap_failed", error=str(exc))
+            reaped = []
+        finally:
+            await _close_maintenance(engine, conn)
+
+    finished = datetime.now(UTC)
+    for row in reaped:
+        target = await db.get(BackupTarget, row.target_id)
+        error = (
+            f"drill started {row.started_at.isoformat()} never finished — the process "
+            "running it most likely died (OOM kill, pod restart, node drain). It "
+            "reached no verdict about the archive."
+        )
+        row.state = "error"
+        row.error = error
+        row.finished_at = finished
+        row.duration_ms = None
+        db.add(
+            AuditLog(
+                action="backup_restore_drill",
+                resource_type="backup_target",
+                resource_id=str(row.target_id),
+                resource_display=target.name if target else str(row.target_id),
+                user_id=None,
+                user_display_name=actor_display,
+                result="failure",
+                error_detail=error,
+                new_value={
+                    "drill_id": str(row.id),
+                    "state": "error",
+                    "triggered_by": "stale_reaper",
+                    "failure_category": "run_died",
+                },
+            )
+        )
+        logger.warning("restore_drill_row_reaped", drill_id=str(row.id))
+    await db.flush()
+
+    # The claim, when no drill row of the destination is running any more. One
+    # UPDATE, so a drill claiming at the same moment (row and claim in one
+    # commit) cannot be overwritten.
+    release = (
+        update(BackupTarget)
+        .where(
+            BackupTarget.drill_last_status == "in_progress",
+            BackupTarget.drill_last_at
+            < datetime.now(UTC) - timedelta(seconds=STALE_IN_PROGRESS_SECONDS),
+            ~exists().where(
+                RestoreDrill.target_id == BackupTarget.id, RestoreDrill.state == "running"
+            ),
+        )
+        .values(drill_last_status="error")
+        .execution_options(synchronize_session=False)
+    )
+    if target_id is not None:
+        release = release.where(BackupTarget.id == target_id)
+    await db.execute(release)
+    await db.commit()
+    return len(reaped)
 
 
 def _max_scratch_db_bytes() -> int:
@@ -433,12 +574,29 @@ async def _connect_maintenance(live_db_url: str) -> tuple[Any, Any]:
     reaper must both use it. It is a direct connection (``NullPool``), never
     a transaction-pooled one: a session lock belongs to the backend, and a
     pooler that hands the backend to another client would lose it.
+
+    The connection sits unused for as long as the lock is held, a whole drill,
+    so no server timeout may end it: it is in autocommit (never idle inside a
+    transaction, ``idle_in_transaction_session_timeout``) and turns off
+    ``idle_session_timeout`` for itself (#5926).
     """
-    engine = create_async_engine(_scratch_url(live_db_url, "postgres"), poolclass=NullPool)
+    engine = create_async_engine(
+        _scratch_url(live_db_url, "postgres"), poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    conn = None
     try:
-        return engine, await engine.connect()
+        conn = await engine.connect()
+        # Read from ``pg_settings`` so a server without the setting (before
+        # PostgreSQL 14) is left alone rather than refused.
+        await conn.execute(
+            text(
+                "SELECT set_config(name, '0', false) FROM pg_settings "
+                "WHERE name = 'idle_session_timeout'"
+            )
+        )
+        return engine, conn
     except Exception as exc:
-        await engine.dispose()
+        await _close_maintenance(engine, conn)
         raise DrillError(f"could not connect to the maintenance database: {exc}") from exc
 
 
@@ -989,8 +1147,9 @@ async def run_drill_for_target(
     """Run one restore-verification drill against ``target``.
 
     Persists a ``running`` row up front so a long drill is visible
-    in the UI while it works, then stamps the terminal state. The
-    caller commits; the row is returned attached to ``db``.
+    in the UI while it works, then stamps the terminal state and commits
+    it, while still holding the row's liveness lock (#6039). The row is
+    returned attached to ``db``.
 
     The audit row is written *here* rather than in the API handler so
     scheduled drills are audited too — this function mutates
@@ -1010,10 +1169,43 @@ async def run_drill_for_target(
     target.drill_last_at = started
     await db.commit()
     await db.refresh(row)
+    # The refresh opened a transaction, and nothing uses this session until
+    # the drill is over: left open, ``idle_in_transaction_session_timeout``
+    # would end the connection and the verdict could not be saved (#5926).
+    await db.commit()
 
     live_db_url = str(settings.database_url)
-    outcome = await _execute(target, live_db_url=live_db_url)
+    lock_engine, lock_conn = await _hold_drill_row_lock(row.id, live_db_url=live_db_url)
+    try:
+        outcome = await _execute(target, live_db_url=live_db_url)
+        await _record_outcome(
+            db,
+            target=target,
+            row=row,
+            outcome=outcome,
+            started=started,
+            triggered_by=triggered_by,
+            actor_id=actor_id,
+            actor_display=actor_display,
+        )
+        await db.commit()
+    finally:
+        await _close_maintenance(lock_engine, lock_conn)
+    return row
 
+
+async def _record_outcome(
+    db: AsyncSession,
+    *,
+    target: BackupTarget,
+    row: RestoreDrill,
+    outcome: DrillOutcome,
+    started: datetime,
+    triggered_by: str,
+    actor_id: uuid.UUID | None,
+    actor_display: str,
+) -> None:
+    """Stamp the verdict on the row and the destination, and audit it."""
     finished = datetime.now(UTC)
     row.state = outcome.state
     row.assertions = [a.as_dict() for a in outcome.assertions]
@@ -1022,6 +1214,11 @@ async def run_drill_for_target(
     row.manifest = outcome.manifest
     row.scratch_db = outcome.scratch_db
     row.error = outcome.error
+    # Written even when None. A reaper in another process may have stamped its
+    # reason on this row (this drill's lock was lost, or never taken), and this
+    # session still holds the value it inserted, so it would see no change and
+    # leave "never finished" on a finished drill (#6039).
+    flag_modified(row, "error")
     row.finished_at = finished
     row.duration_ms = int((finished - started).total_seconds() * 1000)
 
@@ -1070,7 +1267,6 @@ async def run_drill_for_target(
         filename=outcome.filename,
         duration_ms=row.duration_ms,
     )
-    return row
 
 
 async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:

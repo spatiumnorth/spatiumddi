@@ -77,6 +77,18 @@ async def test_split_carries_sets_zone_links(db_session: AsyncSession) -> None:
 
 
 @pytest.mark.asyncio
+async def test_link_counts_are_plural(db_session: AsyncSession) -> None:
+    (p,) = await _subnets(db_session, "10.0.0.0/24")
+    db_session.add_all(
+        [NATMapping(kind="static_1to1", name=f"n{i}", internal_subnet_id=p.id) for i in range(2)]
+    )
+    await db_session.flush()
+
+    preview = await preview_subnet_split(db_session, p, 25)
+    assert "(2 NAT mappings)" in " ".join(preview.warnings)
+
+
+@pytest.mark.asyncio
 async def test_merge_carries_sets_zone_links(db_session: AsyncSession) -> None:
     a, b = await _subnets(db_session, "10.0.0.0/25", "10.0.0.128/25")
     s1 = _set(a, "one", "10.0.0.10", "10.0.0.20")

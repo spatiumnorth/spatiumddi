@@ -22,7 +22,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import false, select
+from sqlalchemy import false, func, select
 from sqlalchemy.orm import aliased
 
 from app.models.dns import DNSRecord, DNSZone
@@ -109,6 +109,30 @@ async def orphan_record_owners(
         rid: (fqdn, rtype, str(address))
         for rid, fqdn, rtype, address in (await db.execute(stmt)).all()
     }
+
+
+async def unnamed_alias_address(db: Any, batch_id: uuid.UUID) -> tuple[str, str] | None:
+    """``(fqdn, address)`` of a trashed CNAME alias in ``batch_id`` whose address
+    has no name (#6028), else None.
+
+    A CNAME names its host. Restored while the address is unnamed it would carry
+    the name the address gave up, and answer for whatever takes that name next.
+    """
+    stmt: Any = (
+        select(DNSRecord.fqdn, IPAddress.address)
+        .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
+        .where(
+            DNSRecord.deletion_batch_id == batch_id,
+            DNSRecord.ip_alias.is_(True),
+            DNSRecord.record_type == "CNAME",
+            DNSRecord.deleted_at.is_not(None),
+            func.trim(func.coalesce(IPAddress.hostname, "")) == "",
+        )
+        .limit(1)
+        .execution_options(include_deleted=True)
+    )
+    row = (await db.execute(stmt)).first()
+    return (row[0], str(row[1])) if row else None
 
 
 def orphan_record_reason(address: str) -> str:

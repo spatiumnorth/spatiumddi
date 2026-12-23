@@ -3813,6 +3813,11 @@ class TechnitiumDriver(DriverBase):
             return
 
         unchanged: list[str] = []
+        # What the daemon did not take, per kind: names not added, names not
+        # removed, and sets that could not be read back first (#5924).
+        not_added: dict[str, int] = {}
+        not_removed: dict[str, int] = {}
+        unread: list[str] = []
         for kind in ("blocked", "allowed"):
             desired = sorted(
                 {_ascii_domain(d) for d in blocking.get(kind) or [] if str(d).strip()}
@@ -3825,6 +3830,15 @@ class TechnitiumDriver(DriverBase):
             # so a name that stays blocked is blocked throughout (#5597).
             # An unreadable live set (None) is treated as empty for the
             # diff: import is idempotent, and nothing is deleted blind.
+            if live is None:
+                # Nothing can be removed from a set that cannot be read, so
+                # the server row must not read as applied either (#5924).
+                unread.append(kind)
+                if self._export_refusal is not None:
+                    self._note_apply_failure(
+                        f"blocking {kind} export (no name was removed): "
+                        f"{self._export_refusal}"
+                    )
             live_set = live or set()
             to_add = [d for d in desired if d not in live_set]
             to_remove = sorted(live_set - set(desired))
@@ -3836,6 +3850,7 @@ class TechnitiumDriver(DriverBase):
                 ).json()
                 if imported.get("status") != "ok":
                     import_failed = True
+                    not_added[kind] = not_added.get(kind, 0) + len(chunk)
                     log.error(
                         f"technitium_{kind}_import_failed",
                         first=chunk[0],
@@ -3848,6 +3863,8 @@ class TechnitiumDriver(DriverBase):
                     )
             if import_failed:
                 # Leave the stale names in place; the next apply re-diffs.
+                if to_remove:
+                    not_removed[kind] = len(to_remove)
                 continue
             failed_deletes: list[str] = []
             first_delete_error = ""
@@ -3862,18 +3879,37 @@ class TechnitiumDriver(DriverBase):
                         first_delete_error = str(deleted.get("errorMessage"))
                     failed_deletes.append(name)
             if failed_deletes:
+                not_removed[kind] = len(failed_deletes)
                 # One entry however many names failed: a daemon refusing every
                 # delete of a 16k feed must not put 16k strings in the report.
                 self._note_apply_failure(
                     f"blocking {kind} delete ({len(failed_deletes)} of "
                     f"{len(to_remove)}, first {failed_deletes[0]}): {first_delete_error}"
                 )
+        enabled = bool(blocking.get("enabled"))
+        blocked = len(blocking.get("blocked") or [])
+        allowed = len(blocking.get("allowed") or [])
+        if not_added or not_removed or unread:
+            # The bundle's counts are what was wanted, not what the daemon
+            # holds, so they are never reported as applied (#5924).
+            log.warning(
+                "technitium_blocking_partly_applied",
+                enabled=enabled,
+                blocking_type=settings["blockingType"],
+                wanted_blocked=blocked,
+                wanted_allowed=allowed,
+                not_added=not_added,
+                not_removed=not_removed,
+                unread=unread,
+                unchanged=unchanged,
+            )
+            return
         log.info(
             "technitium_blocking_applied",
-            enabled=bool(blocking.get("enabled")),
+            enabled=enabled,
             blocking_type=settings["blockingType"],
-            blocked=len(blocking.get("blocked") or []),
-            allowed=len(blocking.get("allowed") or []),
+            blocked=blocked,
+            allowed=allowed,
             unchanged=unchanged,
         )
 
@@ -3911,6 +3947,9 @@ class TechnitiumDriver(DriverBase):
             finally:
                 self._shared_client = None
 
+    #: Why the daemon refused the last ``{kind}/export``, if it did (#5924).
+    _export_refusal: str | None = None
+
     def _export_domains(self, token: str, kind: str) -> set[str] | None:
         """The live blocked / allowed set as a flat set, or None if unreadable.
 
@@ -3918,14 +3957,19 @@ class TechnitiumDriver(DriverBase):
         JSON answer is an error (an invalid token, a permission refusal),
         so None: the caller then rewrites rather than trusts it.
         """
+        self._export_refusal = None
         resp = self._call(token, "GET", f"{kind}/export", {})
         try:
-            resp.json()
+            body = resp.json()
         except ValueError:
             pass
         else:
+            if isinstance(body, dict) and body.get("status") != "ok":
+                self._export_refusal = str(body.get("errorMessage"))
             return None
-        if getattr(resp, "status_code", 200) != 200:
+        status = getattr(resp, "status_code", 200)
+        if status != 200:
+            self._export_refusal = f"HTTP {status}"
             return None
         return {
             line.strip().rstrip(".").lower()

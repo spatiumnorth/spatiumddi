@@ -216,6 +216,7 @@ class ServerOptions:
         "fe80::/10",
     )
     dnssec_validation: str = "auto"
+    trust_anchor_telemetry: bool = False
     notify_enabled: str = "yes"
     also_notify: tuple[str, ...] = ()
     allow_notify: tuple[str, ...] = ()

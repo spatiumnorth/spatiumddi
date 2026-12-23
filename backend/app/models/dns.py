@@ -972,6 +972,12 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     # DNSSEC — auto | yes | no
     dnssec_validation: Mapped[str] = mapped_column(String(10), nullable=False, default="auto")
+    # RFC 8145 trust-anchor telemetry (#5976): a validating BIND9 resolver
+    # sends ``_ta-<key tags>`` queries toward the root about once a day.
+    # BIND's own default is on; ours is off, opt-in per group.
+    trust_anchor_telemetry: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
     # No ``gss_tsig_*`` columns: they were stored and never rendered, unmapped
     # in #3561 and dropped in #3592 (migration ``d4a7c18e6b92``).
