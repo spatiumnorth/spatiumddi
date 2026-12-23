@@ -583,6 +583,11 @@ async def push_scope_upsert(
     if not win_servers:
         return
 
+    if "opt-51" in (scope.options or {}):
+        # #6178 — stored by earlier imports. Option 51 is the lease time, which
+        # its own field sets, so the row goes with this save.
+        scope.options = {k: v for k, v in scope.options.items() if k != "opt-51"}
+
     net = await _scope_cidr(db, scope)
     start, end = await _scope_range(db, scope, net)
     plan = await _plan_scope_upsert(

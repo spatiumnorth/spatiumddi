@@ -21,8 +21,8 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
-# pywinrm dispatches PowerShell as ``powershell.exe -EncodedCommand <b64>``
-# wrapped by CMD.EXE (``skip_cmd_shell=False``), so the whole command line
+# PowerShell is dispatched as ``powershell -NonInteractive -encodedcommand
+# <b64>`` wrapped by CMD.EXE (``skip_cmd_shell=False``), so the whole command line
 # is bound by CMD's ~8191-char limit. The encoded command is
 # ``base64(utf-16-le(script))`` ≈ 2.67× the script's character count. We
 # budget conservatively, leaving headroom for the ``powershell.exe
@@ -208,6 +208,22 @@ def _warn_insecure_transport(host: str, transport: str, use_tls: bool, verify_tl
         )
 
 
+def _run_non_interactive(session: Any, script: str) -> Any:
+    """``winrm.Session.run_ps`` with ``-NonInteractive``.
+
+    Without it a cmdlet that asks for confirmation waits for an answer that
+    never comes, and pywinrm keeps reading for as long as the command runs, so
+    the call never returns and the PowerShell process stays on the host
+    (#6175). pywinrm's ``run_ps`` takes no switches, so this repeats it,
+    including the error cleaning that turns CLIXML on stderr into text.
+    """
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = session.run_cmd(f"powershell -NonInteractive -encodedcommand {encoded}")
+    if result.std_err:
+        result.std_err = session._clean_error_msg(result.std_err)
+    return result
+
+
 def run_ps(
     host: str,
     creds: dict[str, Any],
@@ -284,7 +300,7 @@ def run_ps(
     if over_budget:
         result = _run_ps_over_stdin(session, _PS_UTF8_OUTPUT + script)
     else:
-        result = session.run_ps(_PS_UTF8_OUTPUT + script)
+        result = _run_non_interactive(session, _PS_UTF8_OUTPUT + script)
     stdout = (result.std_out or b"").decode("utf-8-sig", errors="replace")
     stderr = (result.std_err or b"").decode("utf-8", errors="replace")
     if result.status_code != 0:

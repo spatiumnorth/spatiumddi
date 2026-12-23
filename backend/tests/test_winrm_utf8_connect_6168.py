@@ -31,7 +31,8 @@ def _fake_windows(monkeypatch: pytest.MonkeyPatch, text: str) -> list[str]:
         def __init__(self, *a: Any, **kw: Any) -> None:
             pass
 
-        def run_ps(self, script: str) -> _Result:
+        def run_cmd(self, command: str) -> _Result:
+            script = base64.b64decode(command.rsplit(" ", 1)[1]).decode("utf-16-le")
             sent.append(script)
             utf8 = "[Console]::OutputEncoding" in script and "UTF8Encoding" in script
             return _Result(text.encode("utf-8" if utf8 else "cp850", errors="replace"))
