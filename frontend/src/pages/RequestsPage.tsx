@@ -162,15 +162,19 @@ function errMessage(e: unknown, fallback: string): string {
 }
 
 /**
- * What provisioning changed beyond what was asked, one sentence each (#6214).
- * The server writes them on ``result.warnings`` and leaves out what the
- * requester may not read.
+ * What provisioning changed beyond what was asked (#6214), or could not do as
+ * asked (#6243), one sentence each. The server writes them on
+ * ``result.warnings`` and ``result.dhcp_static_warning``.
  */
 function resultWarnings(request: ProvisioningRequest): string[] {
-  const raw = request.result?.warnings;
-  return Array.isArray(raw)
-    ? raw.filter((w): w is string => typeof w === "string" && w.trim() !== "")
-    : [];
+  const listed = request.result?.warnings;
+  const raw = [
+    ...(Array.isArray(listed) ? listed : []),
+    request.result?.dhcp_static_warning,
+  ];
+  return raw.filter(
+    (w): w is string => typeof w === "string" && w.trim() !== "",
+  );
 }
 
 function ResultWarnings({ warnings }: { warnings: string[] }) {
