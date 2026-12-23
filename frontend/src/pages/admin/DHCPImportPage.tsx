@@ -859,7 +859,7 @@ function overwriteEffect(conflict?: DHCPImportScopeConflict): string[] {
   }
   if (keeps.length > 0) {
     lines.push(
-      `Overwrite keeps ${keeps.length} IP ${pluralize(keeps.length, "address", "addresses")} with DNS aliases, OT devices, BACnet/IP devices, multicast memberships, DICOM AEs or E911 location bindings: ${someAddresses(keeps)}. One the file reserves takes the file's reservation and hostname; any other stays in IPAM.`,
+      `Overwrite keeps ${keeps.length} IP ${pluralize(keeps.length, "address", "addresses")} with DNS aliases, OT devices, BACnet/IP devices, multicast memberships, DICOM AEs or E911 location bindings, or that the file reserves again for the same MAC: ${someAddresses(keeps)}. One the file reserves takes the file's reservation and hostname; any other stays in IPAM.`,
     );
   }
   if (frees.length > 0) {
