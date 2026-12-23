@@ -167,6 +167,35 @@ async def test_the_aliases_restore_only_onto_the_same_host(
 
 
 @pytest.mark.asyncio
+async def test_a_host_deleted_twice_gets_each_alias_back_once(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone, scope, static_id = await _reserved_with_aliases(client, db_session)
+    await _delete(client, headers, static_id)
+    # The aliases are added anew, www as an address this time.
+    again = await _reserve(client, headers, scope)
+    ip_id = (await _row(db_session, sid)).id
+    r = await client.post(
+        f"/api/v1/ipam/addresses/{ip_id}/aliases",
+        headers=headers,
+        json={"name": "WWW", "record_type": "A"},
+    )
+    assert r.status_code == 201, r.text
+    await _delete(client, headers, again)
+
+    trashed = await _records(db_session, zone, trashed=True)
+    assert sorted((rec.name.lower(), rec.record_type) for rec in trashed) == [
+        ("ftp", "A"),
+        ("www", "A"),
+    ]
+    await _reserve(client, headers, scope)
+    r = await _restore(client, headers, trashed[0].id)
+    assert r.status_code == 200, r.text
+    live = [rec.name.lower() for rec in await _records(db_session, zone)]
+    assert sorted(live) == ["ftp", "prn", "www"]
+
+
+@pytest.mark.asyncio
 async def test_a_permanently_deleted_address_leaves_the_aliases_refused(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
