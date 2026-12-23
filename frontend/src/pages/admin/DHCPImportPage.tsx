@@ -1,7 +1,7 @@
 import { pluralize } from "@/lib/count-noun";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { Fragment, useMemo, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -22,6 +22,7 @@ import {
   type DHCPImportCommitResult,
   type DHCPImportConflictDecision,
   type DHCPImportPreview,
+  type DHCPImportRun,
   type DHCPImportScopeConflict,
   type DHCPImportSource,
   type WindowsDHCPServerOption,
@@ -78,7 +79,13 @@ const TABS: TabDef[] = [
   },
 ];
 
-type Phase = "select" | "previewing" | "ready" | "committing" | "result";
+type Phase =
+  | "select"
+  | "previewing"
+  | "ready"
+  | "committing"
+  | "running"
+  | "result";
 
 interface ImportState {
   file: File | null;
@@ -89,6 +96,8 @@ interface ImportState {
   preview: DHCPImportPreview | null;
   decisions: Record<string, DHCPImportConflictDecision>;
   result: DHCPImportCommitResult | null;
+  /** The background run being followed (#6152). */
+  runId: string | null;
   phase: Phase;
   error: string | null;
 }
@@ -103,6 +112,7 @@ function emptyState(): ImportState {
     preview: null,
     decisions: {},
     result: null,
+    runId: null,
     phase: "select",
     error: null,
   };
@@ -161,6 +171,8 @@ export function DHCPImportPage() {
           {active.description}
         </div>
 
+        <RecentImports />
+
         {tab === "kea" && <ImportTab key="kea" source="kea" />}
         {tab === "windows_dhcp" && (
           <ImportTab key="windows_dhcp" source="windows_dhcp" />
@@ -175,6 +187,7 @@ export function DHCPImportPage() {
 
 function ImportTab({ source }: { source: DHCPImportSource }) {
   const [state, setState] = useState<ImportState>(emptyState());
+  const queryClient = useQueryClient();
   const isFileSource = source === "kea" || source === "isc_dhcp";
 
   const groupsQ = useQuery({
@@ -237,25 +250,24 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
   const commitMut = useMutation({
     mutationFn: () => {
       if (!state.preview) throw new Error("Preview first");
-      const body = {
+      return dhcpImportApi.commit(source, {
         target_group_id: state.groupId,
         ipam_space_id: state.spaceId || null,
         ipam_block_id: state.blockId || null,
         plan: state.preview,
         conflict_actions: state.decisions,
-      };
-      const fn =
-        source === "kea"
-          ? dhcpImportApi.keaCommit
-          : source === "isc_dhcp"
-            ? dhcpImportApi.iscCommit
-            : dhcpImportApi.windowsCommit;
-      return fn(body);
+      });
     },
-    onSuccess: (result) =>
-      setState((s) => ({ ...s, result, phase: "result", error: null })),
+    onSuccess: (answer) =>
+      setState((s) =>
+        "run_id" in answer
+          ? { ...s, runId: answer.run_id, phase: "running", error: null }
+          : { ...s, result: answer, phase: "result", error: null },
+      ),
     onError: (err: unknown) =>
       setState((s) => ({ ...s, phase: "ready", error: extractError(err) })),
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: ["dhcp-import-runs"] }),
   });
 
   const conflictByCidr = useMemo(() => {
@@ -280,6 +292,8 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
 
       {state.phase === "result" && state.result ? (
         <CommitResultPanel result={state.result} onReset={reset} />
+      ) : state.phase === "running" && state.runId ? (
+        <RunPanel runId={state.runId} onReset={reset} />
       ) : (
         <>
           <ConfigureForm
@@ -324,6 +338,164 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
 
 function extractError(err: unknown): string {
   return formatApiError(err);
+}
+
+// ── a running or ended import (#6152) ────────────────────────────────
+
+const RUN_POLL_MS = 2000;
+
+/** Follows one commit to its end. The import runs in the api, so leaving the
+ *  page does not stop it. */
+export function RunPanel({
+  runId,
+  onReset,
+}: {
+  runId: string;
+  onReset: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const runQ = useQuery({
+    queryKey: ["dhcp-import-run", runId],
+    queryFn: async () => {
+      const run = await dhcpImportApi.run(runId);
+      if (run.status !== "running")
+        queryClient.invalidateQueries({ queryKey: ["dhcp-import-runs"] });
+      return run;
+    },
+    refetchInterval: (q) =>
+      q.state.data && q.state.data.status !== "running" ? false : RUN_POLL_MS,
+  });
+  const run = runQ.data;
+
+  if (run && run.status !== "running") {
+    if (run.result)
+      return <CommitResultPanel result={run.result} onReset={onReset} />;
+    return (
+      <div className="space-y-3">
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+          <div>The import failed: {run.error}</div>
+        </div>
+        <div className="flex justify-end">
+          <HeaderButton icon={RotateCcw} onClick={onReset}>
+            Start over
+          </HeaderButton>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="status"
+      className="space-y-2 rounded-md border bg-muted/20 p-4 text-xs"
+    >
+      <div className="flex items-center gap-2 text-sm font-medium">
+        <Loader2 className="h-4 w-4 animate-spin" /> Import running
+      </div>
+      {run && (
+        <>
+          <progress
+            aria-label="Import progress"
+            className="h-2 w-full"
+            value={run.reservations_total ? run.reservations_done : undefined}
+            max={run.reservations_total || undefined}
+          />
+          <div className="text-muted-foreground">{runProgress(run)}</div>
+        </>
+      )}
+      <p className="text-muted-foreground">
+        Do not commit it again. It goes on if you leave this page; how it ends
+        is listed under Recent imports. Until a scope is written, changes in its
+        subnet and DNS zone wait and may be refused.
+      </p>
+      {runQ.isError && (
+        <>
+          <p className="text-destructive">
+            Cannot read the progress right now, retrying:{" "}
+            {extractError(runQ.error)} If it stays this way, check the audit log
+            or preview the file again to see what was written.
+          </p>
+          <HeaderButton icon={RotateCcw} onClick={onReset}>
+            Stop following
+          </HeaderButton>
+        </>
+      )}
+    </div>
+  );
+}
+
+function runProgress(run: DHCPImportRun): string {
+  const scope = Math.min(run.scopes_done + 1, run.scopes_total);
+  return [
+    `Scope ${scope} of ${run.scopes_total}`,
+    run.current_scope,
+    `${run.reservations_done} of ${run.reservations_total} ${pluralize(run.reservations_total, "reservation")}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+const RUN_STATUS_LABELS: Record<DHCPImportRun["status"], string> = {
+  running: "running",
+  succeeded: "done",
+  completed_with_errors: "done, with failures",
+  failed: "failed",
+};
+
+/** The last commits by anyone, so a page that was reloaded, closed or never
+ *  started one can still see how it went. */
+export function RecentImports() {
+  const [shown, setShown] = useState<string | null>(null);
+  const isSuperadmin = usePermissions().isSuperadmin;
+  const runsQ = useQuery({
+    queryKey: ["dhcp-import-runs"],
+    queryFn: () => dhcpImportApi.runs(),
+    enabled: isSuperadmin,
+    refetchInterval: (q) =>
+      q.state.data?.some((r) => r.status === "running") ? RUN_POLL_MS : false,
+  });
+  const runs = (runsQ.data ?? []).slice(0, 5);
+  if (runsQ.isError)
+    return (
+      <p className="mb-4 text-xs">
+        <ListReadError error={runsQ.error} what="the recent imports" />
+      </p>
+    );
+  if (runs.length === 0) return null;
+  return (
+    <div className="mb-4 space-y-2 rounded-md border bg-muted/20 p-3 text-xs">
+      <div className="font-semibold uppercase tracking-wider text-muted-foreground">
+        Recent imports
+      </div>
+      <ul className="space-y-1">
+        {runs.map((r) => (
+          <li key={r.run_id} className="flex flex-wrap items-center gap-2">
+            <span className="font-medium">{RUN_STATUS_LABELS[r.status]}</span>
+            <span className="text-muted-foreground">
+              {TABS.find((t) => t.id === r.source)?.label} ·{" "}
+              {new Date(r.created_at).toLocaleString()} · {r.requested_by}
+              {r.status === "running" && ` · ${runProgress(r)}`}
+            </span>
+            <button
+              type="button"
+              className="underline underline-offset-2"
+              aria-expanded={shown === r.run_id}
+              onClick={() => setShown(shown === r.run_id ? null : r.run_id)}
+            >
+              {shown === r.run_id ? "Hide" : "Show"}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {shown && (
+        <RunPanel key={shown} runId={shown} onReset={() => setShown(null)} />
+      )}
+    </div>
+  );
 }
 
 // ── configure source + target ────────────────────────────────────────
@@ -846,6 +1018,15 @@ function someAddresses(addresses: string[]): string {
   return more > 0 ? `${shown} and ${more} more` : shown;
 }
 
+/** What an Overwrite of this scope deleted. */
+function overwriteDeleted(s: DHCPImportCommitResult["scopes"][number]) {
+  const pools = s.pools_removed ?? 0;
+  const reservations = s.reservations_removed ?? 0;
+  const addresses = s.addresses_removed ?? [];
+  const head = `Deleted ${pools} ${pluralize(pools, "pool")}, ${reservations} ${pluralize(reservations, "reservation")} and ${addresses.length} IP ${pluralize(addresses.length, "address", "addresses")}`;
+  return addresses.length > 0 ? `${head}: ${someAddresses(addresses)}` : head;
+}
+
 /** What Overwrite does to the addresses of the old scope's reservations. */
 function overwriteEffect(conflict?: DHCPImportScopeConflict): string[] {
   const removes = conflict?.overwrite_removes ?? [];
@@ -974,6 +1155,11 @@ export function CommitResultPanel({
                           "addresses",
                         )}
                         : {someAddresses(s.addresses_kept!)}
+                      </div>
+                    )}
+                    {s.action_taken === "overwrote" && (
+                      <div className="mt-1 max-w-md font-sans text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400">
+                        {overwriteDeleted(s)}
                       </div>
                     )}
                     {(s.addresses_freed?.length ?? 0) > 0 && (

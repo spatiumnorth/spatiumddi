@@ -13,7 +13,8 @@ take over an address IPAM already records as something else: that row is
 left as it is and named in the warnings (``_row_refusal``).
 
 Per the issue spec, each scope commits independently — a failure on
-scope N doesn't roll back scopes 1..N-1. The commit ledger we return
+scope N doesn't roll back scopes 1..N-1. A caller that follows a long commit
+passes ``progress`` (#6152). The commit ledger we return
 carries one row per attempted scope so the operator sees the
 partial-success state cleanly.
 
@@ -32,14 +33,15 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
 import structlog
 from sqlalchemy import func, select
-from sqlalchemy.exc import StatementError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import validate_optional_hostname
+from app.core.integrity_errors import unique_violation_constraint
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import (
@@ -95,6 +97,21 @@ _FORECAST_PREFIX = "On commit: "
 _MAX_NAMED = 50
 # Row statuses a reservation may take over, once its name and MAC agree.
 _TAKEABLE_STATUSES = frozenset({"allocated", "static_dhcp", "dhcp", "discovered"})
+# Reservations written between two progress reports.
+_PROGRESS_EVERY = 100
+# From this many reservations on, the preview says the scope will take long.
+_LARGE_SCOPE = 500
+
+
+class ImportProgress(Protocol):
+    """What a commit tells whoever follows it (#6152)."""
+
+    async def scope_started(self, index: int, cidr: str) -> None: ...
+
+    async def holding(self, subnet_id: uuid.UUID, zone_ids: set[Any]) -> None:
+        """The rows the scope being written may lock until it commits."""
+
+    async def reservations_written(self, done: int) -> None: ...
 
 
 @dataclass
@@ -112,6 +129,11 @@ class CommitScopeResult:
     # #6000 — the old scope's reservation addresses an Overwrite kept, and
     # those it freed with their E911 binding deactivated (#3964).
     addresses_kept: list[str] = field(default_factory=list)
+    # #6152 — what the Overwrite deleted: the addresses (with their DNS
+    # records) and the old scope's pools and reservations.
+    addresses_removed: list[str] = field(default_factory=list)
+    pools_removed: int = 0
+    reservations_removed: int = 0
     addresses_freed: list[str] = field(default_factory=list)
     # What happened to the scope's IPAM addresses; joins the result's warnings.
     warnings: list[str] = field(default_factory=list)
@@ -146,6 +168,10 @@ class CommitResult:
     @property
     def total_subnets_created(self) -> int:
         return sum(1 for s in self.scopes if s.subnet_created)
+
+    @property
+    def total_addresses_removed(self) -> int:
+        return sum(len(s.addresses_removed) for s in self.scopes)
 
     @property
     def total_pools_created(self) -> int:
@@ -329,11 +355,33 @@ def _canonical_cidr(raw: str) -> str:
 
 
 def _scope_error(exc: Exception) -> str:
-    """Operator-facing reason a scope failed. A statement error's own text
-    (a driver error, or a bind value SQLAlchemy could not process) carries
-    the SQL statement and bound values, so it never goes out."""
-    if isinstance(exc, StatementError):
-        logger.warning("dhcp_import_scope_db_error", error=str(exc.orig))
+    """Operator-facing reason a scope failed. A database error's own text
+    (a driver error, a bind value SQLAlchemy could not process, or a session
+    left to roll back) carries the SQL statement and bound values, so it never
+    goes out."""
+    if isinstance(exc, TimeoutError):
+        # asyncpg's command timeout: its own text is empty.
+        logger.warning("dhcp_import_scope_timeout")
+        return (
+            "the database did not answer in time: another change, such as a second "
+            "import, was holding rows this scope writes. Nothing was written for this "
+            "scope. Run the preview again to see what is there now."
+        )
+    if isinstance(exc, IntegrityError) and getattr(exc.orig, "sqlstate", None) == "23505":
+        constraint = unique_violation_constraint(exc)
+        logger.warning("dhcp_import_scope_unique", constraint=constraint)
+        if constraint == "uq_dhcp_scope_group_subnet":
+            return (
+                "this server group already has a scope for this subnet: it was created "
+                "while this import ran. Nothing was written for this scope. Run the "
+                "preview again, then choose skip or overwrite."
+            )
+        return (
+            "a row this scope writes already exists: it was created while this import "
+            "ran. Nothing was written for this scope. Run the preview again."
+        )
+    if isinstance(exc, SQLAlchemyError):
+        logger.warning("dhcp_import_scope_db_error", error=str(getattr(exc, "orig", exc)))
         return (
             "the database refused this scope's data (a value is not valid for its "
             "column); check the scope's pools, reservations and options"
@@ -716,6 +764,12 @@ async def describe_mirrors(
         if replaces:
             line += " This applies only if you overwrite the existing scope."
         out.append(line)
+        if new + present >= _LARGE_SCOPE:
+            out.append(
+                f"{_FORECAST_PREFIX}{cidr}: this is a large scope, so the commit can run "
+                "for several minutes. Until it is written, changes in its subnet and its "
+                "DNS zone, and in other subnets that use that zone, wait and are refused."
+            )
         out.extend(_left_warnings(cidr, left, prefix=_FORECAST_PREFIX))
         out.extend(
             _duplicate_name_warnings(
@@ -734,6 +788,8 @@ async def _mirror_statics(
     cidr: str,
     user: User,
     audits: list[AuditLog],
+    progress: ImportProgress | None = None,
+    done_before: int = 0,
 ) -> tuple[dict[str, int], list[str]]:
     """Give the imported reservations their IPAM addresses, as the static form
     does (#6078). Returns the counts and the warnings that say what was done."""
@@ -771,7 +827,9 @@ async def _mirror_statics(
             audits.append(pending)
     # One op batch per zone, not one per address (#341).
     async with _batched_dns_ops(db):
-        for st in statics:
+        for index, st in enumerate(statics):
+            if progress is not None and index and index % _PROGRESS_EVERY == 0:
+                await progress.reservations_written(done_before + index)
             address = str(st.ip_address)
             row = rows.get(address)
 
@@ -936,6 +994,25 @@ def _scope_kwargs(
     )
 
 
+async def _report_holding(
+    db: AsyncSession,
+    progress: ImportProgress,
+    subnet: Subnet,
+    scope_id: uuid.UUID | None,
+) -> None:
+    """Name the subnet, and the zones its names and ``scope_id``'s reservations
+    are published in, to whoever follows the commit. Read-only."""
+    from app.api.v1.ipam.router import _resolve_effective_zone  # noqa: PLC0415
+    from app.services.lock_order import zone_ids_for_scope_statics  # noqa: PLC0415
+
+    zones: set[Any] = set()
+    if zone_id := await _resolve_effective_zone(db, subnet):
+        zones.add(uuid.UUID(str(zone_id)))
+    if scope_id is not None:
+        zones |= await zone_ids_for_scope_statics(db, [scope_id])
+    await progress.holding(subnet.id, zones)
+
+
 async def _commit_one_scope(
     db: AsyncSession,
     *,
@@ -947,6 +1024,8 @@ async def _commit_one_scope(
     action: ConflictAction,
     current_user: User,
     now: datetime,
+    progress: ImportProgress | None = None,
+    done_before: int = 0,
 ) -> CommitScopeResult:
     """Apply one parsed scope: resolve its IPAM subnet, honour the
     operator's skip/overwrite choice on an existing scope, then create
@@ -971,12 +1050,17 @@ async def _commit_one_scope(
         )
         subnet_created = True
 
+    if progress is not None:
+        await _report_holding(db, progress, subnet, None)
+
     # include_deleted so a soft-deleted scope (still holding the unique
     # slot) is handled via skip/overwrite rather than blowing up on the
     # constraint at flush time.
     existing = await _existing_scope(db, target_group_id, subnet.id, include_deleted=True)
     overwrote = False
     overwrite: _OverwritePlan | None = None
+    addresses_removed: list[str] = []
+    pools_removed = reservations_removed = 0
     # Subnets whose counters this scope moves (#3354).
     touched_subnets: set[uuid.UUID] = set()
     # The ``ip_address`` audit rows, added once every address is written:
@@ -1016,6 +1100,10 @@ async def _commit_one_scope(
         # those something hangs off, stay (``_plan_overwrite``).
         reservations = _stored_reservations(parsed)
         overwrite = await _plan_overwrite(db, existing.id, subnet.id, reservations)
+        addresses_removed = [str(p.row.address) for p in overwrite.removed]
+        pools_removed, reservations_removed = len(existing.pools), len(existing.statics)
+        if progress is not None:
+            await _report_holding(db, progress, subnet, existing.id)
         await _lock_overwrite(db, subnet, overwrite, reservations)
         await remove_ipam_for_scope_statics(
             db,
@@ -1078,8 +1166,18 @@ async def _commit_one_scope(
             row = await db.get(IPAddress, ip_id)
             if row is not None:
                 row.static_assignment_id = str(by_key[key].id)
+    if progress is not None:
+        await _report_holding(db, progress, subnet, scope.id)
     ipam_counts, ipam_warnings = await _mirror_statics(
-        db, scope, subnet, statics, cidr=cidr, user=current_user, audits=ip_audits
+        db,
+        scope,
+        subnet,
+        statics,
+        cidr=cidr,
+        user=current_user,
+        audits=ip_audits,
+        progress=progress,
+        done_before=done_before,
     )
     addresses_kept: list[str] = []
     addresses_freed: list[str] = []
@@ -1126,6 +1224,9 @@ async def _commit_one_scope(
                 "overwrote_existing": overwrote,
                 "addresses_kept": addresses_kept,
                 "addresses_freed": addresses_freed,
+                "addresses_removed": addresses_removed,
+                "pools_removed": pools_removed,
+                "reservations_removed": reservations_removed,
                 **ipam_counts,
             },
         )
@@ -1147,6 +1248,9 @@ async def _commit_one_scope(
         reservations_created=res_created,
         addresses_kept=addresses_kept,
         addresses_freed=addresses_freed,
+        addresses_removed=addresses_removed,
+        pools_removed=pools_removed,
+        reservations_removed=reservations_removed,
         warnings=ipam_warnings,
     )
 
@@ -1235,6 +1339,7 @@ async def commit_import(
     ipam_block_id: uuid.UUID | None,
     conflict_actions: dict[str, ConflictAction],
     current_user: User,
+    progress: ImportProgress | None = None,
 ) -> CommitResult:
     """Apply ``preview`` to the DB inside per-scope savepoints.
 
@@ -1315,7 +1420,13 @@ async def commit_import(
                 "which no server in the target group can serve"
             )
 
-    for parsed in preview.scopes:
+    done = 0
+    for index, parsed in enumerate(preview.scopes):
+        done_before = done
+        done += len(_stored_reservations(parsed))
+        if progress is not None:
+            await progress.reservations_written(done_before)
+            await progress.scope_started(index, parsed.subnet_cidr)
         try:
             cidr = _canonical_cidr(parsed.subnet_cidr)
         except ValueError:
@@ -1340,6 +1451,8 @@ async def commit_import(
                     action=action,
                     current_user=current_user,
                     now=now,
+                    progress=progress,
+                    done_before=done_before,
                 )
         except Exception as exc:  # noqa: BLE001 — operator-facing error capture
             result = CommitScopeResult(
@@ -1349,6 +1462,8 @@ async def commit_import(
             )
         results.append(result)
         warnings.extend(result.warnings)
+    if progress is not None:
+        await progress.reservations_written(done)
     classes_created = await _commit_client_classes(
         db,
         preview=preview,
