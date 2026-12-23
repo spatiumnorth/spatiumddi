@@ -121,6 +121,7 @@ from app.services.ipam.address_create_rules import (
     assert_static_dhcp_has_mac,
     assert_subnet_takes_addresses,
     holds_address,
+    reserved_addresses,
     take_address_row,
 )
 from app.services.ipam.address_set_gate import (
@@ -2135,6 +2136,8 @@ async def _pick_next_available_ip(
         )
     )
     used: set[str] = {str(row[0]) for row in used_result}
+    # A live reservation holds its address with no IPAM row too (#6078).
+    used.update(str(ip) for ip in await db.scalars(reserved_addresses(subnet.id)))
 
     dynamic_ranges = await _load_dynamic_pool_ranges(db, subnet.id)
 
@@ -11493,7 +11496,9 @@ async def create_address(
 
     # Check address not already in use
     assert_not_boundary_address(subnet, body.address)
-    await assert_address_unallocated(db, subnet_id, body.address)
+    await assert_address_unallocated(
+        db, subnet_id, body.address, mac_address=body.mac_address, duid=body.duid
+    )
 
     # GHSA-875w — a zone named in the body must be one the token may write.
     await _enforce_zone_token_scope(
@@ -13022,6 +13027,7 @@ async def _build_bulk_allocate_candidates(
         select(IPAddress.address).where(IPAddress.subnet_id == subnet.id, holds_address())
     )
     existing_ips = {str(addr) for (addr,) in existing_rows.all()}
+    reserved_ips = {str(ip) for ip in await db.scalars(reserved_addresses(subnet.id))}
     if isinstance(net, ipaddress.IPv4Network):
         # A subnet made with skip_auto_addresses holds no network / broadcast
         # rows, but its total leaves both out (#3321): refuse them, as a single
@@ -13051,7 +13057,8 @@ async def _build_bulk_allocate_candidates(
                 address=ip_str,
                 hostname=hostname,
                 fqdn=None,
-                in_use=ip_str in existing_ips,
+                # A reservation with no IPAM row holds its address (#6078).
+                in_use=ip_str in existing_ips or ip_str in reserved_ips,
                 in_dynamic_pool=_ip_int_in_dynamic_pool(ip_int, dynamic_ranges),
                 fqdn_collision=False,
             )

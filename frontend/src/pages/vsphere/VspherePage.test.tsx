@@ -165,4 +165,26 @@ describe("VspherePage", () => {
         .disabled,
     ).toBe(true);
   });
+
+  it("asks for the stored password when verification is turned off", async () => {
+    open();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    await screen.findByDisplayValue("vc.example.test");
+    const save = () =>
+      screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    const verify = () =>
+      screen.getByRole("checkbox", { name: /verify/i }) as HTMLInputElement;
+    expect(save().disabled).toBe(false);
+    fireEvent.click(verify());
+    const password = screen.getByPlaceholderText(
+      /re-enter to change TLS checking/,
+    );
+    expect(save().disabled).toBe(true);
+    expect(document.body.textContent).toMatch(/checked less strictly/);
+    fireEvent.change(password, { target: { value: "pw" } });
+    expect(save().disabled).toBe(false);
+    // Back on: nothing is weaker, so nothing is asked.
+    fireEvent.click(verify());
+    expect(save().disabled).toBe(false);
+  });
 });

@@ -61,6 +61,7 @@ from app.services.dns.zone_synthesis import unauthored_zone_error
 from app.services.ipam.address_create_rules import (
     boundary_address_refusal,
     holds_address,
+    reservation_hold_refusal,
     take_address_row,
 )
 from app.services.ipam.probe_policy import check_probe_target
@@ -707,6 +708,11 @@ async def _preview_create_ip_address(
             f" — note: address is already recorded with status "
             f"{existing.status!r}; apply will fail unless you delete it first"
         )
+    elif await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid):
+        suffix = (
+            " — note: a DHCP reservation holds this address; apply will fail unless "
+            "the MAC (or DUID) is the reservation's"
+        )
 
     parts = [
         f"Create IP {args.address}",
@@ -959,7 +965,9 @@ async def _validate_submit_create_ip_address(
     assert_subnet_takes_addresses(subnet)
     assert_static_dhcp_has_mac(args.status, args.mac_address, args.duid, args.address)
     assert_not_boundary_address(subnet, args.address)
-    await assert_address_unallocated(db, subnet.id, args.address)
+    await assert_address_unallocated(
+        db, subnet.id, args.address, mac_address=args.mac_address, duid=args.duid
+    )
     reason = await _static_dhcp_scope_error(db, subnet, args)
     if reason is not None:
         raise HTTPException(status_code=422, detail=reason)
@@ -1040,6 +1048,9 @@ async def _apply_create_ip_address(
             f"Address {args.address} is already allocated in subnet {subnet.network} "
             f"(status={existing.status})"
         )
+    held = await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid)
+    if held is not None:
+        raise ValueError(held)
 
     if args.duid and ":" not in args.address:
         raise ValueError("duid is only valid on an IPv6 address")
