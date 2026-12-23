@@ -1681,6 +1681,10 @@ removed) or was reassigned to a different MAC — gives operators a
 - One row per server per lease, where a lease is one address, one client and
   one start time. An agent re-reading its lease file, a replayed spool and the
   sweep do not write it twice. Each member of a Kea HA pair records its own.
+- A declined lease (the client found the address already in use) shows as
+  `declined` with the client it was granted to, keeps no DNS name, and its
+  address stays taken in IPAM until Kea's probation period ends
+  (`decline-probation-period`, 24 h). Needs a DHCP agent that reports declines.
 - The expiry sweep deletes an ended `dhcp_lease` row (expired, released or
   declined) 24 hours after its expiry, once history holds it.
 - Surfaced on the DHCP server detail as a new **Lease History**

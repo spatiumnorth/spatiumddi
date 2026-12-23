@@ -98,6 +98,8 @@ def kea_lease_to_event(lease: dict[str, Any]) -> dict[str, Any] | None:
         return None
     ip = str(lease.get("ip-address") or "").strip()
     mac = str(lease.get("hw-address") or "").strip()
+    if not mac and lease.get("state") == 1:
+        mac = "00:00:00:00:00:00"  # declined: Kea keeps no address (#6096)
     if not ip or not mac:
         return None
     try:
