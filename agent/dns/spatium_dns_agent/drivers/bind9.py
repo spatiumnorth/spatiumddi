@@ -2807,7 +2807,8 @@ def _link_last_good(last_good: Path, staged: Path) -> None:
         for left in (dst, dst.with_name(dst.name + ".tmp")):
             with contextlib.suppress(OSError):
                 left.unlink()
-        if src.is_file():
+        # ``os.path``: ``Path.is_file`` raises on a name past the limit.
+        if os.path.isfile(src):
             os.link(src, dst)
 
 
@@ -5512,7 +5513,9 @@ class Bind9Driver(DriverBase):
         True where the staged file was written out anew rather than copied."""
         staged = new_dir / rel
         journal = last_good.with_name(last_good.name + _NAMED_JOURNAL_SUFFIX)
-        keep = journal.is_file()
+        # ``os.path``: a long zone's journal name may not fit, and then named
+        # has none, but ``Path.is_file`` raises (#3672).
+        keep = os.path.isfile(journal)
         if keep and not self.daemon_running():
             state = _named_zone_state(zname, last_good, new_dir)
             if isinstance(state, _NamedZoneState):
