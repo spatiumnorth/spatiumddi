@@ -34,6 +34,7 @@ from app.services.ipam.new_device import (
     baseline_import,
     new_device_counts,
     normalize_oui_prefix,
+    not_merely_typed,
     remove_allowlist_entry,
 )
 from app.services.oui import bulk_lookup_vendors, normalize_mac_key
@@ -213,7 +214,7 @@ async def list_sightings(
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[SightingOut]:
     """Paginated review queue. Defaults to unacknowledged new devices."""
-    conds: list[Any] = []
+    conds: list[Any] = [not_merely_typed()]
     if classification:
         if classification not in ("new", "acknowledged", "known"):
             raise HTTPException(status_code=422, detail="invalid classification")

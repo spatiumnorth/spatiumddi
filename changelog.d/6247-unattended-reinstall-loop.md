@@ -1,0 +1,3 @@
+### Fixed
+
+- **If you reinstall unattended over an existing SpatiumDDI appliance, your answer file now needs `replace_existing: true`.** `confirm_wipe: true` alone no longer replaces one: the installer stops, says which disk holds SpatiumDDI, and writes nothing. A machine that booted the DVD or USB stick before its disk used to start the unattended install again after every restart and wipe the appliance it had just installed. A disk left by an install that did not finish can still be retried without the new key, and attended installs are unchanged ([#6247](https://github.com/spatiumnorth/spatiumddi/issues/6247)).

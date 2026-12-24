@@ -19,6 +19,7 @@ from typing import Any
 
 from app.core.dns_names import reported_reservation_name
 from app.drivers.dhcp.windows import WindowsDHCPReadOnlyDriver
+from app.services.dhcp.normalize import distinct_client_id
 
 from .canonical import (
     ImportedPool,
@@ -68,7 +69,7 @@ def _scope_from_dict(raw: dict[str, Any]) -> ImportedScope | None:
                 hostname=reported_reservation_name(
                     s.get("hostname"), None, [(raw.get("options") or {}).get("domain-name")]
                 ),
-                client_id=s.get("client_id"),
+                client_id=distinct_client_id(mac, s.get("client_id")),
             )
         )
     if not raw.get("lease_time", 86400):

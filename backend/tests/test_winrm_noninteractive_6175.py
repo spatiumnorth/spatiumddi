@@ -46,6 +46,11 @@ class _Protocol:
         pass
 
 
+class _Socket:
+    def close(self) -> None:
+        pass
+
+
 def _fake_session(monkeypatch: pytest.MonkeyPatch, stderr: bytes, status: int) -> _Protocol:
     protocol = _Protocol(stderr, status)
     real_init = winrm.Session.__init__
@@ -55,6 +60,8 @@ def _fake_session(monkeypatch: pytest.MonkeyPatch, stderr: bytes, status: int) -
         self.protocol = protocol
 
     monkeypatch.setattr(winrm.Session, "__init__", init)
+    # The port check in front of the session (#6169).
+    monkeypatch.setattr(_winrm.socket, "create_connection", lambda *a, **kw: _Socket())
     return protocol
 
 

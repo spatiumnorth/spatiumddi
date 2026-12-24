@@ -823,6 +823,11 @@ function TargetModal({
     { baseUrl, username },
     target && { baseUrl: target.base_url, username: target.username },
     () => setPassword(""),
+    target && {
+      stored: { verifyTls: target.verify_tls },
+      verifyTls,
+      caBundle: caBundlePem,
+    },
   );
   const mustEnter = reask.asks(target?.password_present);
 

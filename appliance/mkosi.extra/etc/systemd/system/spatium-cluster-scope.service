@@ -1,0 +1,22 @@
+[Unit]
+Description=Forward only the cluster's traffic, keep its networks to its nodes and pods
+Documentation=https://github.com/spatiumnorth/spatiumddi/blob/main/docs/deployment/APPLIANCE.md
+# Loaded before the network is up, like nftables.service, and from the same
+# merged /etc: k3s's config names the CIDRs.
+DefaultDependencies=no
+After=local-fs.target etc.mount spatium-etc-reconcile.service
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+# Load the table again whenever nftables.service restarts, in case the stop
+# flushed the whole ruleset and this table with it.
+PartOf=nftables.service
+After=nftables.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/spatium-cluster-scope apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

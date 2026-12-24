@@ -668,7 +668,8 @@ def bind_check_names_error(
     check_owner: bool = True,
     check_target: bool = True,
 ) -> str | None:
-    """Why BIND's default ``check-names`` would refuse this record, or None.
+    """Why BIND's default ``check-names``, or its zone loader, would refuse
+    this record, or None.
 
     *owner* is the record's full owner name (relative owner + zone), *value*
     its stored value and *origin* the zone's name. MX and SRV values may carry
@@ -690,6 +691,16 @@ def bind_check_names_error(
         too_long = name_length_error(_owner_absolute(owner, origin), field=f"{rtype} record name")
         if too_long is not None:
             return too_long + "; BIND refuses a zone that holds it."
+        # #6098 — a delegation cannot be a wildcard (RFC 4592 section 4.2).
+        # The only record type BIND refuses at a wildcard owner: its zone
+        # loader rejects the whole zone, and a dynamic update drops it silently.
+        if rtype == "NS" and owner.strip().split(".", 1)[0] == "*":
+            return (
+                f"NS record name '{_owner_absolute(owner, origin).rstrip('.')}' is a "
+                "wildcard, which an NS record cannot be (RFC 4592): BIND refuses "
+                "the whole zone that holds it. Delegate each child name with its "
+                "own NS record."
+            )
     if check_target and value is not None and rtype in _TARGET_LENGTH_TYPES:
         tokens_ = value.split()
         if tokens_:

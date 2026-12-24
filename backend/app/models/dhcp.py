@@ -378,7 +378,8 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # #1067 — the agent's own word about the Kea daemon, reported on every
     # heartbeat (``daemon: {status, reason}``; sync.py sets ``degraded`` when a
     # control socket is unreachable or a config was rejected, ``ok`` after a
-    # good reload). Same shape and semantics as ``DNSServer`` — see there.
+    # good reload; kea_down.py for a Kea that keeps exiting, #6295). Same shape
+    # and semantics as ``DNSServer`` — see there.
     daemon_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     daemon_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     daemon_status_since: Mapped[datetime | None] = mapped_column(
@@ -1328,8 +1329,10 @@ DHCPRecordOp = DHCPConfigOp
 class DHCPLeaseHistory(UUIDPrimaryKeyMixin, Base):
     """Historical record of a DHCP lease that left the active set.
 
-    Written on absence-delete (pull_leases), time-based expiry sweep
-    (dhcp_lease_cleanup), and MAC-reassignment within pull_leases.
+    Written once per lease end: the agent's lease-events report
+    (released / expired / declined), the time-based expiry sweep
+    (dhcp_lease_cleanup), a teardown (``purge_lease``) and MAC-reassignment
+    within pull_leases. See ``services.dhcp.lease_history``.
     Retained for PlatformSettings.dhcp_lease_history_retention_days days
     (default 90).
     """

@@ -91,7 +91,7 @@ from app.services.dhcp.ipam_mirror import (
     lease_hostname_suppressed_subnets,
 )
 from app.services.dhcp.lease_cleanup import purge_lease
-from app.services.dhcp.lease_history import record_lease_history
+from app.services.dhcp.lease_history import RecordedLeaseEnds
 from app.services.dhcp.normalize import norm_ip, norm_mac
 from app.services.dhcp.static_ipam import (
     exchange_mirror_rows,
@@ -847,7 +847,10 @@ async def _pull_leases_core(
                 old_mac = str(existing.mac_address) if existing.mac_address else None
                 old_client = (old_mac.lower() if old_mac else None, existing.duid, existing.iaid)
                 if old_client != (str(mac).lower() if mac else None, duid, iaid):
-                    record_lease_history(db, existing, lease_state="superseded", expired_at=now)
+                    recorded = await RecordedLeaseEnds.load(
+                        db, server_ids=[server.id], leases=[(ip, existing.starts_at)]
+                    )
+                    recorded.record(db, existing, lease_state="superseded", expired_at=now)
                 existing.mac_address = mac
                 existing.duid = duid
                 existing.iaid = iaid

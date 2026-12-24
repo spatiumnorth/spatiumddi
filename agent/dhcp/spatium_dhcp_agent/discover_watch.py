@@ -43,7 +43,15 @@ import structlog
 from .config import AgentConfig
 from .dhcp_fingerprint import DHCP_DISCOVER, _format_mac
 from .push import CPPoster, disabled_spool, late_bound
-from .scapy_sniff import bind_relay_source_ports
+from .scapy_sniff import (
+    SNIFFER_SETTLE_SECONDS,
+    bind_relay_source_ports,
+    close_sniffer,
+    open_sniffer,
+    report_sniffer_died,
+    report_sniffer_failure,
+    sniffer_alive,
+)
 from .spool import Shipper, Spool
 
 log = structlog.get_logger(__name__)
@@ -55,8 +63,6 @@ WINDOW_SECONDS = 60
 DEFAULT_CLIENT_FLOOR = 5
 #: Ship a relay only when it forwarded this many distinct MACs in the window.
 DEFAULT_RELAY_FLOOR = 10
-#: How long ``start()`` waits for the sniffer's thread to fail on its socket open.
-SNIFFER_SETTLE_SECONDS = 1.0
 MAX_MACS = 50_000
 MAX_RELAY_MACS = 20_000
 #: Server-side caps on one POST (``DiscoverRateBatch``).
@@ -167,27 +173,6 @@ def _load_layers() -> None:
     bind_relay_source_ports()
 
 
-def sniff_interfaces(iface: str) -> list[str] | str | None:
-    """What to hand ``AsyncSniffer(iface=...)`` for the configured ``iface``.
-
-    ``"any"`` must not become ``iface=None``: scapy 2.8 then opens one socket
-    on every interface but types every frame it reads as ``Raw`` (the warning
-    is "Unable to guess type ... Using Raw"), so ``udp and dst port 67`` never
-    matches and the watch sees nothing -- silently, with the sniffer reported
-    as started. Naming the interfaces parses them as Ethernet. Loopback is
-    left out (no client DISCOVER arrives there). An interface that appears
-    after start is not watched until the agent restarts; ``None`` means the
-    host has no interface to name, and lets scapy pick its default.
-    """
-    if iface != "any":
-        return iface
-    try:
-        names = sorted(n for n in os.listdir("/sys/class/net") if n != "lo")
-    except OSError:
-        return None
-    return names or None
-
-
 def _env_int(name: str, default: int) -> int:
     try:
         return max(1, int(os.environ.get(name, "") or default))
@@ -260,63 +245,31 @@ class DiscoverWatchShipper:
             log.warning("discover_watch_scapy_missing", error=str(exc))
             return False
         try:
-            self._sniffer = AsyncSniffer(
-                iface=sniff_interfaces(self.iface),
-                filter="udp and dst port 67",
-                prn=self._on_packet,
-                store=False,
+            self._sniffer = open_sniffer(
+                AsyncSniffer,
+                self.iface,
+                "udp and dst port 67",
+                self._on_packet,
+                # Clients arrive; a frame going out is a bridge repeating it.
+                inbound_only=True,
             )
             self._sniffer.start()
         except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "discover_watch_sniffer_start_failed", iface=self.iface, error=str(exc)
+            report_sniffer_failure(
+                log, "discover_watch_sniffer_start_failed", exc, self.iface
             )
             self._sniffer = None
             return False
-        # ``start()`` does not raise when the socket cannot open: scapy opens it
-        # in the sniffer's own thread, which dies with the ``PermissionError``
-        # (``running`` still reads True). Give that thread a moment to fail.
-        if not self._sniffer_alive(settle=SNIFFER_SETTLE_SECONDS):
-            self._report_sniffer_died("discover_watch_sniffer_start_failed")
+        # ``start()`` returns before the socket is open (see ``sniffer_alive``).
+        if not sniffer_alive(self._sniffer, settle=SNIFFER_SETTLE_SECONDS):
+            report_sniffer_died(
+                log, "discover_watch_sniffer_start_failed", self._sniffer, self.iface
+            )
             self._sniffer = None
             return False
         log.info("discover_watch_sniffer_started", iface=self.iface)
         self.sniffing = True
         return True
-
-    def _sniffer_alive(self, settle: float = 0.0) -> bool:
-        """Is the sniffer's thread alive (so its packet socket is open)?
-
-        With ``settle``, waits that long for a thread that is about to die on
-        the socket open (no ``CAP_NET_RAW``); a thread that outlives it holds
-        its socket.
-        """
-        sniffer = self._sniffer
-        if sniffer is None:
-            return False
-        deadline = time.monotonic() + settle
-        while True:
-            thread = getattr(sniffer, "thread", None)
-            if thread is None or not thread.is_alive():
-                return False
-            if time.monotonic() >= deadline:
-                return True
-            time.sleep(0.05)
-
-    def _report_sniffer_died(self, event: str) -> None:
-        exc = getattr(self._sniffer, "exception", None)
-        denied = isinstance(exc, PermissionError)
-        log.warning(
-            event,
-            iface=self.iface,
-            error=repr(exc) if exc is not None else "sniffer thread exited",
-            missing_capability="CAP_NET_RAW" if denied else None,
-            hint=(
-                "the agent needs CAP_NET_RAW to open its packet socket"
-                if denied
-                else None
-            ),
-        )
 
     def _cp_client(self) -> httpx.Client:
         return httpx.Client(
@@ -346,13 +299,15 @@ class DiscoverWatchShipper:
                 self._stop.wait(timeout=30.0)
             return
         while not self._stop.is_set():
-            if not self._sniffer_alive():
+            if not sniffer_alive(self._sniffer):
                 # The sniffer thread died after it started: nothing is being
                 # counted. Report it; the controller restarts the watch on the
                 # next bundle.
                 self.sniffing = False
                 self.sniffer_failed = True
-                self._report_sniffer_died("discover_watch_sniffer_died")
+                report_sniffer_died(
+                    log, "discover_watch_sniffer_died", self._sniffer, self.iface
+                )
                 self._sniffer = None
                 while not self._stop.is_set():
                     self._stop.wait(timeout=30.0)
@@ -364,7 +319,7 @@ class DiscoverWatchShipper:
             self._stop.wait(timeout=1.0)
         if self._sniffer is not None:
             try:
-                self._sniffer.stop()
+                close_sniffer(self._sniffer)
             except Exception as exc:  # noqa: BLE001
                 log.debug("discover_watch_sniffer_stop_failed", error=str(exc))
         self.sniffing = False

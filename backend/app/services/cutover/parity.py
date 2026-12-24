@@ -87,10 +87,9 @@ def _comparable_record(source_server: DNSServer, name: str, rtype: str) -> bool:
     different things:
 
     * **Path B** (WinRM ``Get-DnsServerResourceRecord``) maps only
-      ``_PULL_RECORD_TYPES``. Anything else reaches the parser as a raw
-      ``.ToString()`` it refuses to guess at, so a CAA / TLSA / SSHFP / NAPTR /
-      LOC row in the database would read as "Windows does not have it" purely
-      because the PowerShell walker cannot emit it.
+      ``_PULL_RECORD_TYPES`` and skips the rest, so a LOC / SVCB / HTTPS row in
+      the database would read as "Windows does not have it" purely because the
+      read does not return it.
     * **Path A** (AXFR) has no type allowlist but strips DNSSEC artefacts,
       which the signing daemon mints and rotates and which never exist as
       SpatiumDDI records anyway.
@@ -327,6 +326,26 @@ async def compute_dns_parity(
 
     not_compared = 0
     uncomparable_types: set[str] = set()
+
+    # #6160 — records Windows serves that the read cannot carry. One with
+    # nothing under that name and type here stops answering at cutover.
+    for name, rtype in getattr(on_wire, "unread", []):
+        if any(n.lower() == name.lower() and t == rtype for n, t in db_buckets):
+            continue  # counted with the database row below
+        report.differences.append(
+            ParityDifference(
+                classification=windows_only_class,  # type: ignore[arg-type]
+                name=_display_name(name),
+                record_type=rtype,
+                detail=(
+                    f"{_display_name(name)} {rtype} is served by Windows and SpatiumDDI "
+                    "cannot read it, so it was never brought across. Recreate it here "
+                    "or it stops answering at cutover."
+                ),
+                source_value=None,
+                target_value=None,
+            )
+        )
 
     for bucket in sorted(set(wire_buckets) | set(db_buckets)):
         name, rtype = bucket

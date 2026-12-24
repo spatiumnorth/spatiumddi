@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ExternalLink } from "lucide-react";
+import { TenantRefusedNote } from "@/components/tenant-refused";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { api, versionApi } from "@/lib/api";
 
 /**
@@ -26,6 +28,9 @@ import { api, versionApi } from "@/lib/api";
  * image) is reported as "not available in this build"; a dev server's SPA
  * fallback would answer the same URL with index.html, so a text/html answer
  * counts as absent rather than being rendered as licence text.
+ *
+ * Those routes refuse a tenant user (#4263), so for one the page asks for no
+ * file and says so (#6316); the version is theirs to read (#6317).
  */
 
 const PRODUCT = "SpatiumDDI";
@@ -180,7 +185,8 @@ export function AboutPage() {
   });
   const version = versionInfo?.version ?? __APP_VERSION__;
   const applianceMode = versionInfo?.appliance_mode ?? false;
-  const notice = useText(NOTICE_PATH);
+  const tenantUser = useTenantUser();
+  const notice = useText(NOTICE_PATH, !tenantUser);
 
   return (
     <div className="h-full overflow-auto p-4 sm:p-6">
@@ -203,11 +209,13 @@ export function AboutPage() {
             {PRODUCT} is licensed under the Apache License, Version 2.0.
             Copyright SpatiumDDI Contributors. Published by Spatium North.
           </p>
-          <LazyText
-            path={LICENSE_PATH}
-            label="the licence"
-            testId="about-license"
-          />
+          {!tenantUser && (
+            <LazyText
+              path={LICENSE_PATH}
+              label="the licence"
+              testId="about-license"
+            />
+          )}
         </Section>
 
         <Section title="Links">
@@ -225,27 +233,29 @@ export function AboutPage() {
           </ul>
         </Section>
 
-        <Section title="Third-party notices">
-          <p className="text-sm text-muted-foreground">
-            Generated when each image is built, so they list what that build
-            contains. The hand-written catalogue, with the rationale for each
-            component, is{" "}
-            <ExtLink href="https://www.spatiumddi.com/THIRD_PARTY.html">
-              THIRD_PARTY
-            </ExtLink>
-            .
-          </p>
-          <LazyText
-            path={NPM_LICENSES_PATH}
-            label="the Web UI libraries (npm)"
-            testId="about-npm"
-          />
-          <LazyText
-            path={PYTHON_LICENSES_PATH}
-            label="the backend libraries (Python)"
-            testId="about-python"
-          />
-        </Section>
+        {!tenantUser && (
+          <Section title="Third-party notices">
+            <p className="text-sm text-muted-foreground">
+              Generated when each image is built, so they list what that build
+              contains. The hand-written catalogue, with the rationale for each
+              component, is{" "}
+              <ExtLink href="https://www.spatiumddi.com/THIRD_PARTY.html">
+                THIRD_PARTY
+              </ExtLink>
+              .
+            </p>
+            <LazyText
+              path={NPM_LICENSES_PATH}
+              label="the Web UI libraries (npm)"
+              testId="about-npm"
+            />
+            <LazyText
+              path={PYTHON_LICENSES_PATH}
+              label="the backend libraries (Python)"
+              testId="about-python"
+            />
+          </Section>
+        )}
 
         <Section title="Appliance and GPL components">
           {applianceMode ? (
@@ -255,8 +265,9 @@ export function AboutPage() {
               when the BGP advertiser is enabled, FRRouting. Their corresponding
               source is available from Debian and from each upstream project,
               and on request from Spatium North through the source repository
-              above. The licence of each component is listed in the notice
-              below.
+              above.
+              {!tenantUser &&
+                " The licence of each component is listed in the notice below."}
             </p>
           ) : (
             <p className="text-sm" data-testid="about-gpl">
@@ -265,13 +276,22 @@ export function AboutPage() {
               advertiser is enabled, FRRouting. Their corresponding source is
               available from Debian and from each upstream project, and on
               request from Spatium North through the source repository above.
-              The licence of each component is listed in the notice below.
+              {!tenantUser &&
+                " The licence of each component is listed in the notice below."}
             </p>
           )}
         </Section>
 
         <Section title="Notice">
-          <TextBlock loaded={notice} testId="about-notice" what="The NOTICE" />
+          {tenantUser ? (
+            <TenantRefusedNote what="The licence text, the NOTICE and the library lists are" />
+          ) : (
+            <TextBlock
+              loaded={notice}
+              testId="about-notice"
+              what="The NOTICE"
+            />
+          )}
         </Section>
       </div>
     </div>

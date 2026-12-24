@@ -1155,9 +1155,10 @@ class FindDHCPServerStatsArgs(BaseModel):
         "packets?'. socket_drop counts packets the kernel dropped before the "
         "server could read them (its receive buffer filled — the node is "
         "short of CPU); queue_evicted counts DHCPv4 requests the server read "
-        "and then discarded from its full packet queue during a burst, which "
-        "no server-side counter records; receive_drop counts packets the "
-        "server read and then discarded. Any may be null, meaning the agent "
+        "and then discarded from its full packet queue during a burst; "
+        "receive_drop counts packets the "
+        "server read and then discarded for other reasons. Any may be null, "
+        "meaning the agent "
         "did not measure it (too old, no raw-socket capability, a v6-only "
         "server) — null is NOT zero, and must not be reported as 'no packets "
         "were dropped'."
@@ -1271,7 +1272,7 @@ class FindDHCPLeaseHistoryArgs(BaseModel):
     ip_address: str | None = Field(default=None, description="IP or CIDR.")
     hostname_search: str | None = Field(default=None, description="Hostname substring.")
     lease_state: str | None = Field(
-        default=None, description="expired | released | removed | superseded."
+        default=None, description="expired | released | declined | removed | superseded."
     )
     server_id: str | None = Field(default=None, description="Filter to one DHCP server UUID.")
     days: int = Field(default=90, ge=1, le=3650, description="Trailing window in days.")

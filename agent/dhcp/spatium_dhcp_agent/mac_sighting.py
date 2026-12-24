@@ -41,7 +41,15 @@ import structlog
 
 from .config import AgentConfig
 from .push import CPPoster, disabled_spool, late_bound
-from .scapy_sniff import load_layers, sniff_interfaces
+from .scapy_sniff import (
+    SNIFFER_SETTLE_SECONDS,
+    close_sniffer,
+    load_layers,
+    open_sniffer,
+    report_sniffer_died,
+    report_sniffer_failure,
+    sniffer_alive,
+)
 from .spool import Shipper, Spool
 
 log = structlog.get_logger(__name__)
@@ -249,10 +257,10 @@ class MacSightingShipper:
     ) -> None:
         self.cfg = cfg
         self.token_ref = token_ref
-        # Default interface "any" listens on every non-loopback interface (see
-        # scapy_sniff.sniff_interfaces), so it works on host networking too.
-        # Operators on bridge networks should set DHCP_MAC_SIGHTING_IFACE
-        # explicitly.
+        # Default interface "any" listens on every non-loopback interface,
+        # including one that appears or comes back later (see scapy_sniff), so
+        # it works on host networking too. Operators on bridge networks should
+        # set DHCP_MAC_SIGHTING_IFACE explicitly.
         self.iface = iface or os.environ.get("DHCP_MAC_SIGHTING_IFACE") or "any"
         self._stop = threading.Event()
         self._state = _ShipperState()
@@ -314,20 +322,25 @@ class MacSightingShipper:
             log.warning("mac_sighting_scapy_missing", error=str(exc))
             return False
         try:
-            self._sniffer = AsyncSniffer(
-                iface=sniff_interfaces(self.iface),
+            self._sniffer = open_sniffer(
+                AsyncSniffer,
+                self.iface,
                 # ARP frames carry the sender MAC+IP; ICMPv6 (which
                 # includes ND NS/NA) carries the IPv6 pairing.
-                filter="arp or icmp6",
-                prn=self._on_packet,
-                store=False,
+                "arp or icmp6",
+                self._on_packet,
             )
             self._sniffer.start()
         except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "mac_sighting_sniffer_start_failed",
-                iface=self.iface,
-                error=str(exc),
+            report_sniffer_failure(
+                log, "mac_sighting_sniffer_start_failed", exc, self.iface
+            )
+            self._sniffer = None
+            return False
+        # ``start()`` returns before the socket is open (see ``sniffer_alive``).
+        if not sniffer_alive(self._sniffer, settle=SNIFFER_SETTLE_SECONDS):
+            report_sniffer_died(
+                log, "mac_sighting_sniffer_start_failed", self._sniffer, self.iface
             )
             self._sniffer = None
             return False
@@ -402,6 +415,13 @@ class MacSightingShipper:
                 self._stop.wait(timeout=30.0)
             return
         while not self._stop.is_set():
+            if self._sniffer is not None and not sniffer_alive(self._sniffer):
+                # Nothing is being read any more. Say so once; what is already
+                # buffered or spooled still ships.
+                report_sniffer_died(
+                    log, "mac_sighting_sniffer_died", self._sniffer, self.iface
+                )
+                self._sniffer = None
             if self._should_flush():
                 self._flush()
             elif len(self._shipper.spool):
@@ -411,7 +431,7 @@ class MacSightingShipper:
             self._stop.wait(timeout=1.0)
         if self._sniffer is not None:
             try:
-                self._sniffer.stop()
+                close_sniffer(self._sniffer)
             except Exception:  # noqa: BLE001
                 pass
         # Final flush on shutdown so we don't drop the last bucket.

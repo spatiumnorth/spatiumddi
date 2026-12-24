@@ -738,7 +738,12 @@ prefix), and changes only when a v1 client can no longer talk to the
 server. The appliance installer uses `product` to check that the URL it was
 given is a control plane before it wipes a disk.
 
-A signed-in caller (a session or an API token) gets the full answer:
+A signed-in tenant user (a user of a group bound to a tenant, or a token
+pinned to one) gets `version` and nothing more: `restricted` is `false`, the
+release-check fields are null or `false` and the appliance fields are
+withheld, as in the anonymous answer (#6317).
+
+Any other signed-in caller (a session or an API token) gets the full answer:
 
 ```json
 {

@@ -16,6 +16,7 @@ import {
 } from "react";
 import { useSharedSessionSet } from "./zoneTreeState";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { BlocklistCoverageWarning } from "@/components/dns/BlocklistCoverageWarning";
 import { FormError } from "@/components/ui/form-error";
 import { humanTime } from "../network/_shared";
 import { primaryNsError } from "@/lib/primary-ns";
@@ -182,7 +183,7 @@ import {
   feedSkippedTitle,
   feedSkippedTotal,
 } from "@/lib/blocklistFeedSkipped";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import { isRefused } from "@/lib/refusal";
 import { copyOrAlert, copyToClipboard } from "@/lib/clipboard";
 import { useSecretCloseGuard } from "@/hooks/useSecretCloseGuard";
@@ -501,7 +502,7 @@ const SELF_HOSTED_CRED_FIELDS: Record<string, CloudCredField[]> = {
       label: "Verify the TLS certificate",
       checkbox: true,
       checkboxDefault: true,
-      help: "Turn off only for a self-signed certificate you have no way to trust — the token is sent on every request. When editing, this shows the default rather than the stored value (credentials are never returned); the stored value is kept unless you tick or untick it.",
+      help: "Turn off only for a self-signed certificate you have no way to trust — the token is sent on every request.",
     },
   ],
 };
@@ -1727,13 +1728,34 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   const [cloudCreds, setCloudCreds] = useState<Record<string, string>>({});
   const [cloudClearCreds, setCloudClearCreds] = useState(false);
 
-  const hasExistingCreds = !!server?.has_credentials;
+  // A driver switch drops the stored credential, so the new driver has none.
+  const hasExistingCreds =
+    !!server?.has_credentials && server.driver === driver;
+  // What the certificate checkbox shows until it is touched: the stored
+  // setting where the API returns it (technitium_api), else verify.
+  const storedVerifyTLS =
+    server?.driver === driver ? (server?.verify_tls ?? true) : true;
 
+  // The port WinRM will use: the typed one, else the default for TLS.
+  const winEffectivePort = (port: string, useTls: boolean) =>
+    parseInt(port, 10) || (useTls ? 5986 : 5985);
   // #4135 — a moved host / port needs the stored WinRM password or API token
   // entered again (or cleared).
   const reask = useCredentialReask(
-    { host, port },
-    server && { host: server.host, port: server.port },
+    {
+      host,
+      port,
+      ...(winSeed && driver === "windows_dns"
+        ? { winrmPort: winEffectivePort(winPort, winUseTLS) }
+        : {}),
+    },
+    server && {
+      host: server.host,
+      port: server.port,
+      ...(winSeed && driver === "windows_dns"
+        ? { winrmPort: winEffectivePort(winSeed.port, winSeed.useTls) }
+        : {}),
+    },
     () => {
       setWinPassword("");
       setCloudCreds((c) => {
@@ -1741,6 +1763,20 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
         return rest;
       });
     },
+    driver === "windows_dns"
+      ? winSeed && {
+          stored: winSeed,
+          useTls: winUseTLS,
+          verifyTls: winVerifyTLS,
+          transport: winTransport,
+        }
+      : {
+          stored: { verifyTls: storedVerifyTLS },
+          verifyTls:
+            cloudCreds.verify_tls === undefined
+              ? storedVerifyTLS
+              : cloudCreds.verify_tls === "true",
+        },
   );
   const mustEnterWinPassword =
     driver === "windows_dns" &&
@@ -2222,6 +2258,9 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             placeholder="Optional notes"
           />
         </Field>
+        {!editing && (
+          <BlocklistCoverageWarning groupId={groupId} driver={driver} />
+        )}
         {editing && (
           <>
             <Field label="Server group">
@@ -2258,6 +2297,13 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                   group&rsquo;s zones are discarded, and the agent picks up the
                   new group&rsquo;s config on its next poll.
                 </p>
+              )}
+              {(targetGroupId !== server!.group_id ||
+                driver !== server!.driver) && (
+                <BlocklistCoverageWarning
+                  groupId={targetGroupId}
+                  driver={driver}
+                />
               )}
             </Field>
             <label className="flex items-start gap-2 text-sm">
@@ -2557,7 +2603,11 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                       className="mt-0.5"
                       checked={
                         (cloudCreds[f.key] ??
-                          String(f.checkboxDefault ?? true)) === "true"
+                          String(
+                            f.key === "verify_tls"
+                              ? storedVerifyTLS
+                              : (f.checkboxDefault ?? true),
+                          )) === "true"
                       }
                       onChange={(e) =>
                         setCloudCreds((c) => ({
@@ -5420,7 +5470,7 @@ export function ZoneDetailView({
             block above is the other half: with menus the row fits, but a
             narrow window must wrap the actions under the title rather
             than clip them again (the Wave D admin-page rule). */}
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 max-md:shrink">
           <AskAIButton
             context={[
               `DNS zone ${zone.name}`,
@@ -7312,7 +7362,7 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
         {servers.map((s) => (
           <div
             key={s.id}
-            className="flex items-center justify-between rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
+            className="flex items-center justify-between rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40 max-md:flex-wrap"
             onClick={() => setDetailServer(s)}
             title="Click to view details"
           >
@@ -7385,7 +7435,7 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 max-md:ml-auto">
               <AgentMemoryCell server={s} className="mr-2" />
               {isCloudDriver(s.driver) && (
                 <button
@@ -9479,6 +9529,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     data: opts,
     isFetching,
     isError: optsError,
+    error: optsErrorValue,
   } = useQuery({
     queryKey: ["dns-options", groupId],
     queryFn: () => dnsApi.getOptions(groupId),
@@ -10007,7 +10058,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     if (optsError && !isFetching)
       return (
         <p className="text-sm text-destructive">
-          Could not load the group's options.
+          <ListReadError error={optsErrorValue} what="the group's options" />
         </p>
       );
     return <p className="text-sm text-muted-foreground">Loading…</p>;
@@ -11638,7 +11689,7 @@ export function RecordsTab({
         </div>
       </div>
 
-      <div className="overflow-hidden rounded-lg border">
+      <div className="overflow-hidden rounded-lg border max-md:overflow-x-auto">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b bg-muted/40 text-xs">
@@ -12817,6 +12868,11 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
     queryKey: ["dns-views", group.id],
     queryFn: () => dnsApi.listViews(group.id),
   });
+  const { data: servers = [] } = useQuery({
+    queryKey: ["dns-servers", group.id],
+    queryFn: () => dnsApi.listServers(group.id),
+  });
+  const nonApplying = servers.filter((s) => s.applies_blocklists === false);
   const viewIds = useMemo(() => new Set(views.map((v) => v.id)), [views]);
   const viewName = useMemo(
     () => new Map(views.map((v) => [v.id, v.name])),
@@ -13194,6 +13250,19 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
       {listError && lists.length === 0 && (
         <p className="text-sm">
           <ListReadError error={listError} what="blocking lists" />
+        </p>
+      )}
+
+      {/* #6052 — a mixed group is allowed, so name who does not apply them. */}
+      {nonApplying.length > 0 && applied.some((l) => l.enabled) && (
+        <p
+          role="note"
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs text-amber-700 dark:border-amber-900 dark:bg-amber-900/20 dark:text-amber-400"
+        >
+          Blocklists are not applied by{" "}
+          {nonApplying.map((s) => `${s.name} (${s.driver})`).join(", ")}. A
+          query to {nonApplying.length === 1 ? "that server" : "those servers"}{" "}
+          for a listed name is answered.
         </p>
       )}
 
@@ -14802,8 +14871,8 @@ function GroupDetailView({
   return (
     <div className="flex flex-col h-full">
       <div className="border-b px-5 py-3">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center justify-between gap-3 max-md:flex-wrap">
+          <div className="flex items-center gap-2 min-w-0 max-md:flex-wrap">
             <Globe className="h-4 w-4 text-muted-foreground flex-shrink-0" />
             <h2 className="font-semibold text-base truncate">{group.name}</h2>
             <span
@@ -14817,7 +14886,7 @@ function GroupDetailView({
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2 flex-shrink-0">
+          <div className="flex items-center gap-2 flex-shrink-0 max-md:flex-shrink max-md:flex-wrap">
             <button
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-accent"
               onClick={() => {
@@ -14896,7 +14965,7 @@ function GroupDetailView({
       </div>
 
       <div
-        className="flex border-b"
+        className="flex border-b max-md:flex-wrap"
         {...tabListProps("DNS group sections", { manual: true })}
       >
         {tabs.map((t) => (
@@ -15216,7 +15285,7 @@ export function SyncWithServersResultModal({
                       )}
                       {srv.result.zones_skipped_system.length > 0 && (
                         <div className="text-[11px] text-muted-foreground">
-                          Skipped Windows system zones:{" "}
+                          Zones not imported or synced:{" "}
                           <span className="font-mono">
                             {srv.result.zones_skipped_system.join(", ")}
                           </span>
@@ -15807,6 +15876,15 @@ export function DNSPage() {
     });
   }
 
+  // #6207 — below md the tree folds behind a button naming the selection.
+  const fold = useFoldingPane(
+    selection?.type === "zone"
+      ? (liveZone ?? selection.zone).name.replace(/\.$/, "")
+      : selection
+        ? (liveGroup ?? selection.group).name
+        : null,
+  );
+
   const groupTypeDot: Record<string, string> = {
     internal: "bg-blue-500",
     external: "bg-violet-500",
@@ -15815,9 +15893,11 @@ export function DNSPage() {
   };
 
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="flex h-full overflow-hidden max-md:flex-col">
       {/* ── Sidebar ── */}
       <ResizablePane
+        fold={fold}
+        foldName={selection?.type === "zone" ? "Zone" : "Server group"}
         storageKey="dns"
         defaultWidth={288}
         label="Resize DNS server groups tree"
@@ -15919,6 +15999,7 @@ export function DNSPage() {
                     onClick={() => {
                       setSelection({ type: "group", group: g });
                       if (!expanded) toggleGroup(g.id);
+                      fold.pick();
                     }}
                   >
                     <span
@@ -15944,9 +16025,10 @@ export function DNSPage() {
                       selectedZoneId={
                         selection?.type === "zone" ? selection.zone.id : null
                       }
-                      onSelectZone={(z) =>
-                        setSelection({ type: "zone", group: g, zone: z })
-                      }
+                      onSelectZone={(z) => {
+                        setSelection({ type: "zone", group: g, zone: z });
+                        fold.pick();
+                      }}
                     />
                   </div>
                 )}
@@ -15957,7 +16039,10 @@ export function DNSPage() {
       </ResizablePane>
 
       {/* ── Main panel ── */}
-      <div className="flex-1 overflow-hidden">
+      <div
+        {...fold.detailProps}
+        className={cn("flex-1 overflow-hidden", fold.detailClassName)}
+      >
         {!selection && (
           <div className="flex h-full items-center justify-center">
             <div className="text-center">

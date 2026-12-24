@@ -42,6 +42,8 @@ from typing import Any
 from fastapi import HTTPException
 from pydantic import BaseModel
 
+from app.core.json_equality import json_equal
+
 
 def resolve_update_changes(
     body: BaseModel,
@@ -141,7 +143,7 @@ def _same(old: Any, new: Any, *, unordered: bool) -> bool:
     a, b = _norm(old), _norm(new)
     if unordered and isinstance(a, list) and isinstance(b, list):
         return sorted(map(repr, a)) == sorted(map(repr, b))
-    return bool(a == b)
+    return json_equal(a, b)
 
 
 def snapshot(obj: Any, keys: Iterable[str]) -> dict[str, Any]:

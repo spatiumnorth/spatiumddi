@@ -15,6 +15,7 @@ import {
   type DomainWhoisState,
   formatApiError,
 } from "@/lib/api";
+import { whoisNaText } from "@/lib/domainWhois";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -99,7 +100,13 @@ function ExpiryBadge({ expiresAt }: { expiresAt: string | null }) {
   );
 }
 
-function StateBadge({ state }: { state: DomainWhoisState }) {
+function StateBadge({
+  state,
+  title,
+}: {
+  state: DomainWhoisState;
+  title?: string;
+}) {
   const styles: Record<DomainWhoisState, string> = {
     ok: "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-400",
     drift:
@@ -110,12 +117,13 @@ function StateBadge({ state }: { state: DomainWhoisState }) {
     unreachable:
       "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
     unknown: "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
-    // #986 — the name is not under a delegated TLD, so RDAP is skipped
-    // rather than attempted and reported as an outage.
+    // #986 — there is no server to ask, so RDAP is skipped rather than
+    // attempted and reported as an outage.
     "n/a": "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
   };
   return (
     <span
+      title={title}
       className={cn(
         "inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider",
         styles[state],
@@ -532,7 +540,7 @@ export function DomainsPage() {
             <option value="expiring">expiring</option>
             <option value="expired">expired</option>
             <option value="unreachable">unreachable</option>
-            <option value="n/a">n/a (no registry)</option>
+            <option value="n/a">n/a (no registry or no RDAP)</option>
             <option value="unknown">unknown</option>
           </select>
           <span className="ml-auto text-xs text-muted-foreground">
@@ -771,7 +779,7 @@ function DomainRow({
           {domain.name}
         </Link>
         {/* #986 — a domain under a non-public TLD can never have RDAP
-            data, which is why its state sits at "n/a". */}
+            data; the state badge's tooltip says why a row is "n/a". */}
         <ZoneScopePill scope={domain.name_scope} className="ml-2" />
       </td>
       <td className="px-3 py-2 text-muted-foreground">
@@ -781,7 +789,10 @@ function DomainRow({
         <ExpiryBadge expiresAt={domain.expires_at} />
       </td>
       <td className="px-3 py-2">
-        <StateBadge state={domain.whois_state} />
+        <StateBadge
+          state={domain.whois_state}
+          title={whoisNaText(domain) ?? undefined}
+        />
       </td>
       <td className="px-3 py-2">
         {domain.nameserver_drift ? (
@@ -793,10 +804,15 @@ function DomainRow({
         )}
       </td>
       <td className="px-3 py-2">
-        {domain.dnssec_signed ? (
-          <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+        {domain.dnssec_status === "signed" ? (
+          <CheckCircle2
+            aria-label="Signed"
+            className="h-4 w-4 text-emerald-600 dark:text-emerald-400"
+          />
         ) : (
-          <span className="text-xs text-muted-foreground">—</span>
+          <span className="whitespace-nowrap text-xs text-muted-foreground">
+            {domain.dnssec_status === "unsigned" ? "Unsigned" : "Not checked"}
+          </span>
         )}
       </td>
       <td className="px-3 py-2 text-xs text-muted-foreground tabular-nums whitespace-nowrap">
