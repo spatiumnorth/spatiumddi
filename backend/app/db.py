@@ -91,6 +91,23 @@ engine = create_async_engine(
     },
 )
 
+
+# #6381 — no JIT on the request pool. PostgreSQL compiles an expensive query
+# with LLVM, and the backend keeps that memory: one tag-key autocomplete over
+# 125k addresses and 200k records left its backend at 24 MB of private memory
+# instead of 7 MB, and took twice as long. With every pooled connection doing
+# it that is most of an appliance's Postgres memory limit, within the first ten
+# minutes, where the recycling above cannot help. The api's queries are too
+# short to win compile time back (see also ``disable_jit_for_transaction``).
+# A statement after connecting, not a startup parameter: a connection pooler in
+# front of an external database may refuse one it does not know.
+@event.listens_for(engine.sync_engine, "connect")
+def _connect_without_jit(dbapi_connection: Any, _record: Any) -> None:
+    # Through asyncpg itself, outside a transaction: a SET the pool's rollback
+    # undid would be worth nothing.
+    dbapi_connection.run_async(lambda conn: conn.execute("SET jit = off"))
+
+
 AsyncSessionLocal = async_sessionmaker(
     engine,
     class_=AsyncSession,

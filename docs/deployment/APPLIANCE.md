@@ -123,7 +123,8 @@ not the operator's:
   above; a three-node cluster on a 12 GiB seed gets 3019Mi, a nine-node one
   4507Mi.
   A backend grows with the work it has done, so the api closes a pooled
-  connection after 600 seconds, and the limit counts ~33 MiB a connection
+  connection after 600 seconds and turns PostgreSQL's JIT off on it, and the
+  limit counts ~33 MiB a connection
   where the node has room for it (#6381): never more than the RAM left beside
   the 2 GiB reserve and the node's api, worker and frontend pods, and never
   less than the figures above. That raises it on clusters of large nodes
