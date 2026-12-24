@@ -54,6 +54,7 @@ except ImportError:  # pragma: no cover - runtime-optional
     dns = None  # type: ignore[assignment]
 
 from ..blocklist_entries import entry_count, iter_entries
+from ..blocklist_names import exception_name, max_rendered_length, render_name
 from ..ingest import read_seen_keys as _read_seen_keys
 from ..oom_watch import cgroup_memory_limit_bytes as _cgroup_memory_limit_bytes
 from ._forwarders import bind_zone_forwarder as _bind_zone_forwarder
@@ -649,10 +650,10 @@ def _redirect_rdata(target: str) -> str | None:
     someone queries the domain.
 
     Returns None for a target that cannot be a domain name, so the
-    caller can drop the entry. ``target`` is free-form on the API and
-    reaches here unvalidated; whitespace would split the rdata into
-    extra fields and an empty label is malformed, and either makes BIND
-    refuse the whole zone rather than just that record. Same
+    caller can drop the entry. ``target`` is free-form on the API and a
+    stored row may hold anything; whitespace would split the rdata into
+    extra fields, an empty or over-long label is malformed, and any of
+    them makes BIND refuse the whole zone rather than just that record. Same
     defend-at-the-render-boundary reasoning as ``strip_control_chars``
     on the domain side (#597). Note that odd-but-parseable targets — a
     pasted URL, ``host:8080`` — do load, so they are left alone here
@@ -666,7 +667,7 @@ def _redirect_rdata(target: str) -> str | None:
         ip = ipaddress.ip_address(text)
     except ValueError:
         name = text.rstrip(".")
-        if not name or any(c.isspace() for c in name) or ".." in name:
+        if render_name(name) is None:
             return None
         return f"CNAME {name}."
     return f"{'AAAA' if ip.version == 6 else 'A'} {ip}"
@@ -2584,7 +2585,10 @@ def _zone_label(zname: str, view: str | None) -> str:
 #: stops a #2157 agent's dropping file from being linked forward.
 #:
 #: 3 (#4191): a ``*.N`` owner is written once however many entries name it.
-_RPZ_RENDER_REVISION = 3
+#:
+#: 4 (#6418): a row named cannot load is left out, and a ``*.N`` exception
+#: renders as ``N``.
+_RPZ_RENDER_REVISION = 4
 _RPZ_HASH_SUFFIX = ".sha256"
 
 
@@ -5131,12 +5135,13 @@ class Bind9Driver(DriverBase):
         collisions: list[str] = []
         bad_targets: list[str] = []
         bad_sinkholes: set[str] = set()
+        unloadable: set[str] = set()
         # A temp file renamed into place, so the file is always a NEW inode
         # (#2157): ``path`` may be a name another tree hard-links.
         tmp = path.with_name(path.name + ".tmp")
         with tmp.open("w", encoding="utf-8", buffering=1 << 20) as fh:
             for line in self._rpz_zone_lines(
-                bl, seen, collisions, bad_targets, bad_sinkholes
+                bl, seen, collisions, bad_targets, unloadable, bad_sinkholes
             ):
                 fh.write(line)
                 fh.write("\n")
@@ -5144,6 +5149,18 @@ class Bind9Driver(DriverBase):
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        if unloadable:
+            log.warning(
+                "bind9_rpz_rows_skipped",
+                zone=zname,
+                count=len(unloadable),
+                sample=sorted(x[:80] for x in unloadable)[:5],
+                detail=(
+                    "These blocklist rows are not domain names named can load, "
+                    "so they were left out of the zone; correct or remove them "
+                    "in the list."
+                ),
+            )
         if bad_sinkholes:
             log.warning(
                 "bind9_rpz_sinkhole_ip_unusable",
@@ -5164,7 +5181,7 @@ class Bind9Driver(DriverBase):
                 sample=sorted(set(bad_targets))[:5],
                 detail=(
                     "A redirect entry's target cannot be a domain name "
-                    "(whitespace or an empty label). Those entries were "
+                    "(whitespace, or an empty or over-long label). Those entries were "
                     "dropped; rendering them would make BIND reject the "
                     "whole zone."
                 ),
@@ -5196,25 +5213,39 @@ class Bind9Driver(DriverBase):
         seen: dict[str, tuple[str, ...]],
         collisions: list[str],
         bad_targets: list[str],
+        unloadable: set[str],
         bad_sinkholes: set[str] | None = None,
     ) -> Iterator[str]:
         """Yield the RPZ zone file's lines; see ``_write_rpz_zone_file``."""
         yield "$TTL 60"
         yield f"@ IN SOA localhost. root.localhost. ( {_rpz_serial(bl)} 3600 600 86400 60 )"
         yield "@ IN NS localhost."
+        # Every name goes through ``render_name`` first (#6418): named
+        # refuses the whole zone for one line it cannot parse.
+        max_len = max_rendered_length(str(bl.get("rpz_zone_name") or ""))
+        exceptions: dict[str, str] = {}
+        for x in bl.get("exceptions") or []:
+            if not x:
+                continue
+            d = render_name(exception_name(str(x)), max_len)
+            if d is None:
+                unloadable.add(str(x))
+            else:
+                exceptions.setdefault(d.lower(), d)
         # Exceptions are emitted as passthru below, so an entry for the
         # same name must not also be emitted. Matches the control-plane
         # renderer, which already skips excluded domains.
-        excluded = {
-            str(x).rstrip(".").lower() for x in (bl.get("exceptions") or []) if x
-        }
+        excluded = set(exceptions)
         # First writer of an owner name wins. The choice between two
         # disagreeing lists is arbitrary — what is NOT arbitrary is that
         # the zone must load, since the alternative is enforcing nothing
         # at all. Collisions are logged so the operator can reconcile the
         # lists rather than wonder which one is in effect.
         for e in iter_entries(bl):
-            domain = e["domain"].rstrip(".")
+            domain = render_name(e["domain"], max_len)
+            if domain is None:
+                unloadable.add(e["domain"])
+                continue
             key = domain.lower()
             # An exception emits ``N`` and ``*.N`` as passthru, so a
             # subdomains-only entry ``*.N`` (adblock ``.N^``, #4037) would
@@ -5272,12 +5303,7 @@ class Bind9Driver(DriverBase):
         # Exceptions → passthrough (never blocked even if a broader rule
         # matches). Deduped on the same lowercased key so two spellings of
         # one name cannot land twice either.
-        emitted_exceptions: set[str] = set()
-        for exc in bl.get("exceptions") or []:
-            d = str(exc).rstrip(".")
-            if not d or d.lower() in emitted_exceptions:
-                continue
-            emitted_exceptions.add(d.lower())
+        for d in exceptions.values():
             yield f"{d} CNAME rpz-passthru."
             yield f"*.{d} CNAME rpz-passthru."
 

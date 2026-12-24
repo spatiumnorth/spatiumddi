@@ -1,0 +1,3 @@
+### Fixed
+
+- One line in a DNS blocking list that is not a name (a pasted hosts-file line, a name with a comment behind it), or an exception typed as `*.name`, no longer stops every list of its server group or view from taking changes. Bulk add now reads the name out of a hosts line and skips what is no name, a single add or edit refuses it, and `*.name` as an exception is stored as `name`. Lists that already hold such a row recover by themselves at the upgrade: the row stays listed, is not sent to the servers, and is named in the API log ([#6418](https://github.com/spatiumnorth/spatiumddi/issues/6418)).
