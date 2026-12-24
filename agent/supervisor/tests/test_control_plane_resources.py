@@ -61,34 +61,33 @@ def _limit(doc: dict, component: str) -> str:
 
 
 def test_sizing_scales_with_ram_inside_the_clamps() -> None:
-    # The issue's 8 GiB example: reserve 2 → api 3, worker 1.5, Postgres 1.5,
-    # raised to what one node's 52 connections need (#2156, #6381).
+    # The issue's 8 GiB example: reserve 2 → api 3, worker 1.5, Postgres 1.5.
     eight = k8s_api.control_plane_resources(8192)
     assert _limit(eight, "api") == "3072Mi"
     assert _limit(eight, "worker") == "1536Mi"
-    assert _limit(eight, "postgresql") == "2356Mi"
+    assert _limit(eight, "postgresql") == "1536Mi"
     assert eight["postgresql"]["cnpg"]["parameters"]["shared_buffers"] == "384MB"
     assert eight["worker"]["concurrency"] == 2
     # The issue's 12 GiB seed, whose primary OOMed at the chart's 1Gi.
     twelve = k8s_api.control_plane_resources(12288)
     assert _limit(twelve, "api") == "5120Mi"
     assert _limit(twelve, "worker") == "2560Mi"
-    assert _limit(twelve, "postgresql") == "2664Mi"
+    assert _limit(twelve, "postgresql") == "2560Mi"
     assert twelve["postgresql"]["cnpg"]["parameters"]["shared_buffers"] == "640MB"
     assert twelve["worker"]["concurrency"] == 2
     six = k8s_api.control_plane_resources(6144)
     assert _limit(six, "api") == "2048Mi"
     assert _limit(six, "worker") == "1024Mi"
     # #2156 — the share is the chart's 1Gi floor, which cannot hold one
-    # node's 52 connections at 33 MiB beside 256MB of shared_buffers.
-    assert _limit(six, "postgresql") == "2228Mi"
+    # node's 52 connections at 15 MiB beside 256MB of shared_buffers.
+    assert _limit(six, "postgresql") == "1292Mi"
     # Floors: a 2 GiB box still gets the minimum the bundle build needs, and
     # the database never gets less than the chart ships (1Gi, 256MB) or than
     # its connections need (#2156).
     small = k8s_api.control_plane_resources(2048)
     assert _limit(small, "api") == "1024Mi"
     assert _limit(small, "worker") == "1024Mi"
-    assert _limit(small, "postgresql") == "2228Mi"
+    assert _limit(small, "postgresql") == "1292Mi"
     assert small["postgresql"]["cnpg"]["parameters"]["shared_buffers"] == "256MB"
     # #2240 — the scale lab's 24 GiB node: the worker's 2/5 share (~8.8
     # GiB) is under what the api's and Postgres' caps leave (10 GiB).
@@ -128,19 +127,17 @@ def test_the_budget_fits_the_node_beside_the_reserve() -> None:
     the seven-node lab bottomed out at 551 MiB MemAvailable under load."""
     # #2240 — still true with the worker's larger share: it only takes what
     # the api and Postgres leave.
-    # #2156, #6381 — from 16 GiB: below it the Postgres limit is raised past
-    # its share to hold one node's connections (8 GiB: 2356Mi, 12 GiB:
-    # 2664Mi), a ceiling over the reserve rather than a cgroup kill of the
-    # database.
-    for mem in (16384, 20480, 22528, 24030, 24576, 32768, 65536):
+    # #2156 — from 8 GiB: below it the Postgres limit is raised past its
+    # share to hold one node's connections (6 GiB: 1292Mi), a ceiling 268 MiB
+    # over the reserve rather than a cgroup kill of the database.
+    for mem in (8192, 12288, 16384, 20480, 22528, 24030, 24576, 32768, 65536):
         s = k8s_api.control_plane_sizing(mem)
         assert s["api"] + s["worker"] + s["postgres"] + 2048 <= mem, (mem, s)
     s = k8s_api.control_plane_sizing(12288)
-    assert s["api"] + s["worker"] + s["postgres"] + 2048 == 12288 + 104
     assert s == {
         "api": 5120,
         "worker": 2560,
-        "postgres": 2664,
+        "postgres": 2560,
         "shared_buffers": 640,
         "postgres_request": 640,
         "concurrency": 2,
@@ -243,7 +240,7 @@ def test_the_overrides_carry_the_sizing_and_state_the_redis_kind(monkeypatch) ->
             # #3021 — the instances reach their own node's API server.
             "nodeLocalApiServer": {"enabled": True},
         },
-        "resources": {"requests": {"memory": "384Mi"}, "limits": {"memory": "2356Mi"}},
+        "resources": {"requests": {"memory": "384Mi"}, "limits": {"memory": "1536Mi"}},
     }
     # #2156 — one node keeps the application's own pool.
     assert doc["api"]["databasePool"] == {"size": 10, "maxOverflow": 20}
@@ -275,7 +272,7 @@ def test_the_overrides_carry_the_cpu_limits_2240(monkeypatch) -> None:
         },
         "resources": {
             "requests": {"memory": "1024Mi"},
-            "limits": {"memory": "9746Mi", "cpu": "4000m"},
+            "limits": {"memory": "5264Mi", "cpu": "4000m"},
         },
     }
 
@@ -289,7 +286,7 @@ def test_an_unknown_cpu_count_writes_no_cpu_limit(monkeypatch) -> None:
     assert ok
     doc = rec.doc
     assert doc["api"]["resources"] == {"limits": {"memory": "3072Mi"}}
-    assert doc["postgresql"]["resources"]["limits"] == {"memory": "2356Mi"}
+    assert doc["postgresql"]["resources"]["limits"] == {"memory": "1536Mi"}
 
 
 def test_without_a_size_the_document_is_what_it_was(monkeypatch) -> None:
@@ -363,8 +360,8 @@ def test_an_operators_own_postgres_parameters_survive_the_merge(monkeypatch) -> 
             },
             "nodeLocalApiServer": {"enabled": True},
         },
-        # #2156 — three nodes' connections (134 x 34 MiB + 640 + 256).
-        "resources": {"requests": {"memory": "640Mi"}, "limits": {"memory": "5452Mi"}},
+        # #2156 — three nodes' connections (134 x 16 MiB + 640 + 256).
+        "resources": {"requests": {"memory": "640Mi"}, "limits": {"memory": "3040Mi"}},
     }
 
 

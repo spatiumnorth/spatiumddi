@@ -372,7 +372,7 @@ Deployment's `replicas`.
 | api (one uvicorn process) | 256Mi / 512Mi | 380 to 710 at p50, up to 854 at p95, 1276 in one sample |
 | worker | 256Mi / 1Gi, four processes | worker and beat together: 600 to 1017 at p50, up to 1106 at p95, with two worker processes |
 | beat | 128Mi / 256Mi | (with the worker above) |
-| PostgreSQL | 256Mi / 1Gi | not readable from RSS (shared buffers count once per backend). The appliance gives it 2.2 GiB or more (#6381) |
+| PostgreSQL | 256Mi / 1Gi | not readable from RSS (shared buffers count once per backend). The appliance gives it 1.3 GiB or more |
 | Redis | 64Mi / 512Mi | 23 to 70 at p50 |
 
 The api's resident memory there was above the old 512Mi default limit in

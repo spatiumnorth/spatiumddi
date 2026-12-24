@@ -1238,12 +1238,11 @@ leaves the operator's value alone.
 {{/*
 #2955 — ``postgresql.resources`` with the memory LIMIT raised, when needed, to
 hold the connections the chart derived. Postgres' shared memory per slot is
-small; what a limit has to carry is the backends themselves, 32 MiB of
-private memory each under load (measured, #6381, with transparent huge pages,
-on connections the api closes after 600 s)
+small; what a limit has to carry is the backends themselves, ~14 MiB of
+private memory each under load (measured, #2156, with transparent huge pages)
 plus the page tables mapping shared_buffers (shared_buffers / 512). So the
 limit is never below shared_buffers + 256 MiB + max_connections x
-(32 + shared_buffers / 512) MiB: the rule the appliance's supervisor applies
+(14 + shared_buffers / 512) MiB: the rule the appliance's supervisor applies
 (``k8s_api.control_plane_sizing``). Only RAISED, only when the chart derived
 max_connections (an operator or the appliance that sets max_connections owns
 the memory too), never added where no limit is set, and the request is left
@@ -1262,7 +1261,7 @@ Args: the root context.
 {{- if and $derived $limits.memory -}}
 {{- $sb := include "spatiumddi.postgresSharedBuffersMiB" . | int -}}
 {{- $conns := include "spatiumddi.postgresMaxConnections" . | int -}}
-{{- $need := add $sb 256 (mul $conns (add 32 (div (add $sb 511) 512))) -}}
+{{- $need := add $sb 256 (mul $conns (add 14 (div (add $sb 511) 512))) -}}
 {{- $have := include "spatiumddi.quantityMiB" $limits.memory | int -}}
 {{- if and (ge $have 0) (lt $have $need) -}}
 {{- $_ := set $limits "memory" (printf "%dMi" $need) -}}

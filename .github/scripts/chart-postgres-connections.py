@@ -15,7 +15,7 @@ parameter). A render with neither (external database, appliance role chart) is
 skipped; ``--require`` fails when nothing was checked.
 
 ``--check-memory`` also asserts the Postgres memory limit holds those
-connections: shared_buffers + 256 MiB + max_connections x (32 MiB +
+connections: shared_buffers + 256 MiB + max_connections x (14 MiB +
 shared_buffers / 512), the appliance's rule (k8s_api.control_plane_sizing,
 #2156). A render whose operator pins max_connections owns its memory too, so
 the gate runs it only on the chart-derived shapes.
@@ -42,7 +42,7 @@ WORKER_SLACK = 1
 # the application role.
 SUPERUSER_RESERVED = 3
 # #2156 — one backend's private memory under load (MiB) and the fixed allowance.
-BACKEND_MIB = 32
+BACKEND_MIB = 14
 FIXED_MIB = 256
 _MIB = {"Ki": 1 / 1024, "Mi": 1, "Gi": 1024, "Ti": 1024 * 1024}
 

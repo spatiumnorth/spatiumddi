@@ -1005,6 +1005,22 @@ _render_control_helmchart() {
         [ "$v" -gt "$5" ] && v="$5"
         printf '%s' "$v"
     }
+    # #2156, #6381 — the Postgres limit (k8s_api.postgres_limit_mib): the share,
+    # raised to hold the connections at 14 MiB a backend, and at 32 MiB as far
+    # as the node has room beside the 2048 MiB reserve and the api and worker
+    # pods (with more than one node, the 128 MiB frontend pod and the 128 MiB
+    # TLS sidecar too). A backend adds shared_buffers / 512 of page tables.
+    _pg_limit_mib() {  # mem, cp_size, share, api, worker, shared_buffers, connections
+        local fixed=$(( $6 + 256 )) pt=$(( ($6 + 511) / 512 )) limit wanted room
+        limit=$(( fixed + $7 * (14 + pt) ))
+        [ "$limit" -lt "$3" ] && limit="$3"
+        wanted=$(( fixed + $7 * (32 + pt) ))
+        room=$(( $1 - 2048 - $4 - $5 ))
+        [ "$2" -gt 1 ] && room=$(( room - 128 - 128 ))
+        [ "$wanted" -gt "$room" ] && wanted="$room"
+        [ "$wanted" -gt "$limit" ] && limit="$wanted"
+        printf '%s' "$limit"
+    }
     _clamp_cores() {  # count, divisor, lo, hi
         local v=$(( $1 / $2 ))
         [ "$v" -lt "$3" ] && v="$3"
@@ -1016,7 +1032,7 @@ _render_control_helmchart() {
     }
     local MEM_TOTAL_MIB BUDGET_MIB API_MEM_MIB WORKER_MEM_MIB WORKER_LEFT_MIB WORKER_CONCURRENCY
     local POSTGRES_MEM_MIB POSTGRES_SHARED_BUFFERS_MB POSTGRES_MEM_REQUEST_MIB
-    local PG_CONNECTIONS PG_BACKEND_MIB PG_NEED_MIB PG_MAX_CONNECTIONS
+    local PG_CONNECTIONS PG_MAX_CONNECTIONS
     local CPU_COUNT API_CPU_CORES POSTGRES_CPU_CORES API_LIMITS_YAML POSTGRES_LIMITS_YAML
     local API_SIZING_YAML WORKER_SIZING_YAML POSTGRES_SIZING_YAML POSTGRES_PARAMETERS_YAML
     MEM_TOTAL_MIB=$(_mem_total_mib)
@@ -1061,16 +1077,12 @@ _render_control_helmchart() {
         # the api pod's whole pool (10 + 20), its #2782 after-commit hooks
         # (2) and its #2944 readiness-probe connection (1), each worker
         # process with its hooks (1 + 2) plus one, no WAL sender, the reserve
-        # of 10 and celery-beat's hooks (2). One backend costs 32 MiB plus the
-        # page tables mapping shared_buffers (shared_buffers / 512, rounded
-        # up); the limit is never below
-        # shared_buffers + 256 MiB + the connections x that. Only ever raises
-        # the share above (a node under ~6 GiB), so shared_buffers, the
-        # request and the worker stay as sized.
+        # of 10 and celery-beat's hooks (2). ``_pg_limit_mib`` then only ever
+        # raises the share above, so shared_buffers, the request and the worker
+        # stay as sized.
         PG_CONNECTIONS=$(( 1 * (10 + 20 + 2 + 1 + WORKER_CONCURRENCY * (1 + 2) + 1) + 0 + 10 + 2 ))
-        PG_BACKEND_MIB=$(( 32 + (POSTGRES_SHARED_BUFFERS_MB + 511) / 512 ))
-        PG_NEED_MIB=$(( POSTGRES_SHARED_BUFFERS_MB + 256 + PG_CONNECTIONS * PG_BACKEND_MIB ))
-        if [ "$POSTGRES_MEM_MIB" -lt "$PG_NEED_MIB" ]; then POSTGRES_MEM_MIB=$PG_NEED_MIB; fi
+        POSTGRES_MEM_MIB=$(_pg_limit_mib "$MEM_TOTAL_MIB" 1 "$POSTGRES_MEM_MIB" \
+            "$API_MEM_MIB" "$WORKER_MEM_MIB" "$POSTGRES_SHARED_BUFFERS_MB" "$PG_CONNECTIONS")
         # max_connections: the chart's 200 until the budget passes it.
         PG_MAX_CONNECTIONS=200
         if [ "$PG_CONNECTIONS" -gt "$PG_MAX_CONNECTIONS" ]; then PG_MAX_CONNECTIONS=$PG_CONNECTIONS; fi

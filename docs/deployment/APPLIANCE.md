@@ -116,16 +116,20 @@ not the operator's:
   the primary runs a WAL sender per replica. So the api's pool
   per pod shrinks past four nodes (10 + 20 up to four, 10 + 3 at nine;
   about 120 api connections in all), and the limit is never below
-  shared_buffers + 256 MiB + those connections × ~33 MiB each. A backend
-  grows with the work it has done, so the api also closes a pooled connection
-  after 600 seconds (#6381). The cluster
+  shared_buffers + 256 MiB + those connections × ~15 MiB each. The cluster
   can open 52 connections at one node, 134 at three and 227 at nine (two
   worker processes); `max_connections` stays at the appliance floor of 200
-  until that passes it, then follows it. One node of 16 GiB or more keeps the
-  share above; an 8 GiB node gets about 2.3 GiB, a three-node cluster on a 12 GiB
-  seed 5431Mi, a nine-node one 8593Mi. These are ceilings, not reservations:
-  Postgres uses that much only when every connection is open and busy. A promote or demote that moves the limit is one CloudNativePG
-  rolling restart.
+  until that passes it, then follows it. One node of 8 GiB or more keeps the share
+  above; a three-node cluster on a 12 GiB seed gets 3019Mi, a nine-node one
+  4507Mi.
+  A backend grows with the work it has done, so the api closes a pooled
+  connection after 600 seconds, and the limit counts ~33 MiB a connection
+  where the node has room for it (#6381): never more than the RAM left beside
+  the 2 GiB reserve and the node's api, worker and frontend pods, and never
+  less than the figures above. That raises it on clusters of large nodes
+  (seven 48 GiB nodes: 9746Mi, from 5264Mi). A single node, and a cluster of
+  nodes under about 22 GiB, keeps the limit it had. A promote or demote
+  that moves the limit is one CloudNativePG rolling restart.
   These limits are keys the supervisor **owns**, so a different value written
   into that HelmChartConfig by hand is put back on the next heartbeat; there
   is no supported per-install override for them today (see "Who owns which

@@ -155,32 +155,77 @@ def test_one_backend_costs_at_least_what_the_killed_primary_measured() -> None:
     # The live primary's shared_buffers was 774 MiB.
     assert k8s_api.postgres_backend_mib(774) >= measured_anon + measured_pt
     # Page tables grow with shared_buffers: 8 bytes per 4 KiB page mapped.
-    assert k8s_api.postgres_backend_mib(256) == 33
-    assert k8s_api.postgres_backend_mib(619) == 34
+    young = k8s_api._PG_BACKEND_GRANTED_MIB
+    assert k8s_api.postgres_backend_mib(256, young) == 15
+    assert k8s_api.postgres_backend_mib(619, young) == 16
+    assert k8s_api.postgres_backend_mib(1024, young) == 16
     assert k8s_api.postgres_backend_mib(1024) == 34
 
 
-def test_one_backend_costs_what_a_ten_minute_old_one_held() -> None:
+def test_the_reported_cluster_holds_ten_minute_old_backends() -> None:
     """#6381: ten minutes after it took over, in the fastest stretch of a long
-    import on seven nodes, the primary held 2,964 MB of private memory for its
-    95 connections. The api closes a connection at that age, so that is the
-    backend the limit has to hold."""
-    measured = 2964 / 95  # ~31
+    import on seven 48 GiB nodes, the primary held 2,964 MB of private memory
+    for its 95 connections (~31 each). The api closes a connection at that age,
+    so that is the backend the limit has to hold."""
+    measured = 2964 / 95
     assert k8s_api.postgres_backend_mib(1024) >= measured
     sized = k8s_api.control_plane_sizing(48 * 1024, 7)
-    assert sized["postgres"] >= (
-        sized["shared_buffers"] + sized["postgres_connections"] * measured
+    assert sized["postgres"] == 1024 + 256 + 249 * 34 == 9746
+    assert sized["postgres"] >= sized["shared_buffers"] + sized["postgres_connections"] * measured
+
+
+def _granted_before_6381(mem_mib: int, sized: dict[str, int]) -> int:
+    young = k8s_api.postgres_backend_mib(
+        sized["shared_buffers"], k8s_api._PG_BACKEND_GRANTED_MIB
+    )
+    return max(
+        _share_only_limit(mem_mib),
+        sized["shared_buffers"]
+        + k8s_api._PG_FIXED_MIB
+        + sized["postgres_connections"] * young,
+    )
+
+
+@pytest.mark.parametrize("cp_size", [1, 3, 5, 7, 9])
+def test_the_raise_stops_at_what_the_node_has_left(cp_size: int) -> None:
+    """#6381: never below what an install had, and above it only while the
+    limit fits beside the reserve and the node's other pods."""
+    beside = 256 if cp_size > 1 else 0  # frontend pod + the api's TLS sidecar
+    raised = 0
+    for mem in range(2048, 131072, 997):
+        s = k8s_api.control_plane_sizing(mem, cp_size)
+        granted = _granted_before_6381(mem, s)
+        assert s["postgres"] >= granted
+        if s["postgres"] > granted:
+            raised += 1
+            assert s["api"] + s["worker"] + s["postgres"] + beside + 2048 <= mem
+    # One node's connections fit its share already wherever there is room.
+    assert bool(raised) is (cp_size > 1)
+
+
+def test_the_frontend_and_sidecar_limits_are_the_charts() -> None:
+    for parent in Path(__file__).resolve().parents:
+        values = parent / "charts" / "spatiumddi" / "values.yaml"
+        if values.is_file():
+            break
+    else:
+        raise AssertionError("could not find charts/spatiumddi/values.yaml")
+    doc = yaml.safe_load(values.read_text(encoding="utf-8"))
+    assert doc["frontend"]["resources"]["limits"]["memory"] == f"{k8s_api._FRONTEND_MEM_MIB}Mi"
+    assert (
+        doc["api"]["tlsListener"]["resources"]["limits"]["memory"]
+        == f"{k8s_api._TLS_LISTENER_MEM_MIB}Mi"
     )
 
 
 def test_the_issue_seed_at_one_three_and_nine_nodes() -> None:
-    """The cluster in the report: one node takes 2643Mi, three 5431Mi,
-    nine 8593Mi — above the ~2479 MiB the cgroup held at the kill, with room
+    """The cluster in the report: one node keeps 2479Mi, three take 3019Mi,
+    nine 4507Mi — above the ~2479 MiB the cgroup held at the kill, with room
     for the 227 backends nine nodes can now open (#2782's hooks and #2944's
     probe included)."""
     limits = {cp: k8s_api.control_plane_sizing(_ISSUE_SEED_MIB, cp)["postgres"] for cp in (1, 3, 9)}
-    assert limits == {1: 619 + 256 + 52 * 34, 3: 619 + 256 + 134 * 34, 9: 619 + 256 + 227 * 34}
-    assert limits == {1: 2643, 3: 5431, 9: 8593}
+    assert limits == {1: 2479, 3: 619 + 256 + 134 * 16, 9: 619 + 256 + 227 * 16}
+    assert limits == {1: 2479, 3: 3019, 9: 4507}
     killed_at = (_ANON + _SHMEM + _KERNEL) / _MIB
     assert killed_at == pytest.approx(2479, abs=2)
     assert limits[9] > killed_at
@@ -200,7 +245,8 @@ def test_the_limit_holds_its_connections_everywhere(mem_mib: int, cp_size: int) 
     need = (
         s["shared_buffers"]
         + k8s_api._PG_FIXED_MIB
-        + s["postgres_connections"] * k8s_api.postgres_backend_mib(s["shared_buffers"])
+        + s["postgres_connections"]
+        * k8s_api.postgres_backend_mib(s["shared_buffers"], k8s_api._PG_BACKEND_GRANTED_MIB)
     )
     assert s["postgres"] >= need
     # Only ever a raise over the share, never a cut.
@@ -209,10 +255,10 @@ def test_the_limit_holds_its_connections_everywhere(mem_mib: int, cp_size: int) 
     assert s["postgres_request"] >= s["shared_buffers"]
 
 
-@pytest.mark.parametrize("mem_mib", [16000, 16384, 24030, 24576, 65536])
-def test_a_single_node_from_sixteen_gib_is_unchanged(mem_mib: int) -> None:
-    """One node's 58 connections fit the share on a 16 GiB node and up, so
-    those installs render exactly what they did."""
+@pytest.mark.parametrize("mem_mib", [8192, 12288, 16384, 24030, 24576, 65536])
+def test_a_single_node_from_eight_gib_is_unchanged(mem_mib: int) -> None:
+    """One node's 52-58 connections fit the share from 8 GiB up, so those
+    installs render exactly what they did."""
     assert k8s_api.control_plane_sizing(mem_mib, 1)["postgres"] == _share_only_limit(mem_mib)
 
 
@@ -250,7 +296,7 @@ def test_nine_nodes_write_the_smaller_pool_and_the_larger_limit(monkeypatch) -> 
     doc = rec.doc
     assert doc["api"]["replicas"] == 9
     assert doc["api"]["databasePool"] == {"size": 10, "maxOverflow": 3}
-    assert doc["postgresql"]["resources"]["limits"] == {"memory": "8593Mi", "cpu": "3000m"}
+    assert doc["postgresql"]["resources"]["limits"] == {"memory": "4507Mi", "cpu": "3000m"}
     assert doc["postgresql"]["cnpg"]["instances"] == 9
     assert doc["postgresql"]["cnpg"]["parameters"] == {
         "shared_buffers": "619MB",
