@@ -58,8 +58,11 @@ return 1
 
 
 class SweepQueue:
-    def __init__(self) -> None:
-        self._outstanding = f"{PREFIX}outstanding"
+    def __init__(self, name: str = "outstanding", places: int = MAX_OUTSTANDING) -> None:
+        """``name`` and ``places`` give another kind of long task its own
+        places (nmap's subnet scans, #6130)."""
+        self._outstanding = f"{PREFIX}{name}"
+        self._places = places
         self._client: Any = None
 
     def _redis(self) -> Any:
@@ -77,10 +80,10 @@ class SweepQueue:
         try:
             client = self._redis()
             client.zremrangebyscore(self._outstanding, "-inf", time.time())
-            return max(0, MAX_OUTSTANDING - int(client.zcard(self._outstanding)))
+            return max(0, self._places - int(client.zcard(self._outstanding)))
         except Exception as exc:  # noqa: BLE001 — any Redis failure
             logger.warning("ipam.discovery.queue_unavailable", error=str(exc))
-            return MAX_OUTSTANDING
+            return self._places
 
     def waiting(self, subnet_id: str) -> bool:
         """Already queued or running, or failed a moment ago."""
@@ -105,7 +108,7 @@ class SweepQueue:
                     now,
                     now + ttl,
                     subnet_id,
-                    MAX_OUTSTANDING,
+                    self._places,
                     max(QUEUED_TTL_S, RUNNING_TTL_S),
                 )
             )

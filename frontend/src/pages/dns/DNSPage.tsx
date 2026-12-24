@@ -1729,17 +1729,34 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   const [cloudCreds, setCloudCreds] = useState<Record<string, string>>({});
   const [cloudClearCreds, setCloudClearCreds] = useState(false);
 
-  const hasExistingCreds = !!server?.has_credentials;
+  // A driver switch drops the stored credential, so the new driver has none.
+  const hasExistingCreds =
+    !!server?.has_credentials && server.driver === driver;
   // What the certificate checkbox shows until it is touched: the stored
   // setting where the API returns it (technitium_api), else verify.
   const storedVerifyTLS =
     server?.driver === driver ? (server?.verify_tls ?? true) : true;
 
+  // The port WinRM will use: the typed one, else the default for TLS.
+  const winEffectivePort = (port: string, useTls: boolean) =>
+    parseInt(port, 10) || (useTls ? 5986 : 5985);
   // #4135 — a moved host / port needs the stored WinRM password or API token
   // entered again (or cleared).
   const reask = useCredentialReask(
-    { host, port },
-    server && { host: server.host, port: server.port },
+    {
+      host,
+      port,
+      ...(winSeed && driver === "windows_dns"
+        ? { winrmPort: winEffectivePort(winPort, winUseTLS) }
+        : {}),
+    },
+    server && {
+      host: server.host,
+      port: server.port,
+      ...(winSeed && driver === "windows_dns"
+        ? { winrmPort: winEffectivePort(winSeed.port, winSeed.useTls) }
+        : {}),
+    },
     () => {
       setWinPassword("");
       setCloudCreds((c) => {
@@ -15303,7 +15320,7 @@ export function SyncWithServersResultModal({
                       )}
                       {srv.result.zones_skipped_system.length > 0 && (
                         <div className="text-[11px] text-muted-foreground">
-                          Skipped Windows system zones:{" "}
+                          Zones not imported or synced:{" "}
                           <span className="font-mono">
                             {srv.result.zones_skipped_system.join(", ")}
                           </span>

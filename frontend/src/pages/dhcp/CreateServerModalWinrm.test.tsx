@@ -131,3 +131,43 @@ describe("Windows DHCP WinRM settings round-trip", () => {
     });
   });
 });
+
+describe("a changed WinRM port asks for the stored password", () => {
+  const password = () => control<HTMLInputElement>("Password");
+  const move = (value: string) =>
+    fireEvent.change(port(), { target: { value } });
+
+  it("another port requires it; the stored one does not", async () => {
+    ui(STORED);
+    await ready();
+    expect(password().required).toBe(false);
+    move("8099");
+    expect(password().required).toBe(true);
+    expect(password().placeholder).toMatch(/re-enter/);
+    move("5986");
+    expect(password().required).toBe(false);
+  });
+
+  it("clearing the box is the default port, which is the stored one", async () => {
+    ui(STORED);
+    await ready();
+    move("");
+    expect(password().required).toBe(false);
+  });
+});
+
+describe("a driver switch has no stored credential", () => {
+  it("the new driver's token reads as required, not as stored", async () => {
+    ui(STORED);
+    await ready();
+    fireEvent.change(control<HTMLSelectElement>("Driver"), {
+      target: { value: "fortigate" },
+    });
+    expect(screen.queryByText("API token set.")).toBeNull();
+    expect(control<HTMLInputElement>("API Token").placeholder).toBe("required");
+    fireEvent.change(control<HTMLSelectElement>("Driver"), {
+      target: { value: "windows_dhcp" },
+    });
+    expect(screen.getByText("Credentials set.")).toBeTruthy();
+  });
+});

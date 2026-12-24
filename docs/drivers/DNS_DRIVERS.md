@@ -556,8 +556,8 @@ Activated when `DNSServer.credentials_encrypted` is set. Record writes then go o
 | Operation | Mechanism | Notes |
 |---|---|---|
 | List zones | `Get-DnsServerZone \| Where { -not $_.IsAutoCreated }` | Feeds the group-level "Sync with Servers" step 1. |
-| Create zone | `Add-DnsServerPrimaryZone -Name <n> -ReplicationScope Domain -DynamicUpdate Secure` | Guarded by a strict `Get-DnsServerZone -ErrorAction Stop` probe: only Win32 9601 (zone does not exist) reads as absent, so access-denied and other probe failures fail the op instead of passing as converged (#1537). An existing zone, or a lost create race (Win32 9609), is success. |
-| Delete zone | `Remove-DnsServerZone -Name <n> -Force` | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
+| Create zone | `Add-DnsServerPrimaryZone -Name <n> -ReplicationScope Domain -DynamicUpdate Secure`; `-ZoneFile` when that reports 9901 (not a domain controller). Primary only: other types are refused (#6170). | Guarded by a strict `Get-DnsServerZone -ErrorAction Stop` probe: only Win32 9601 (zone does not exist) reads as absent, so access-denied and other probe failures fail the op instead of passing as converged (#1537). An existing zone, or a lost create race (Win32 9609), is success. |
+| Delete zone | `Remove-DnsServerZone -Name <n> -Force`, only if the server holds it as Primary (#6164) | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
 | Pull records | `Get-DnsServerResourceRecord -ZoneName <n>` | Sidesteps AXFR ACLs on AD-integrated zones. Returns JSON that the driver normalises into `RecordData`. |
 | Test connection | `(Get-DnsServerSetting -All).BuildNumber` | Cheap probe used by the `POST /dns/test-windows-credentials` endpoint and the UI's Test button. |
 | Record writes | `Add-` / `Remove-DnsServerResourceRecord`, batched per zone | See below for TXT, NAPTR, CAA, SSHFP, TLSA and the apex NS. |

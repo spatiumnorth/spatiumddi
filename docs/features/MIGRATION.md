@@ -88,7 +88,10 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   stripped with a warning — re-sign post-import via the zone DNSSEC tab.
 - **Windows DNS live-pull** — pick a registered `windows_dns` server
   with WinRM credentials; the importer walks `Get-DnsServerZone` +
-  `Get-DnsServerResourceRecord`.
+  `Get-DnsServerResourceRecord`. Records of a type the read cannot carry
+  (LOC, HTTPS, SVCB, WINS, …) are named in the preview and counted as
+  skipped (#6160). A conditional forwarder is imported with its
+  forwarders, or left out and named if they cannot be read (#6161).
 - **PowerDNS REST** — paste an API URL + key (read once, never
   persisted); the importer walks `/api/v1/servers/{server}/zones`.
 - **Technitium REST** *(issue #744)* — paste a console URL + API token
@@ -316,6 +319,25 @@ happen to each, and the commit decides again on the state it finds:
   row is made for that reservation.
 
 A scope in the Trash cannot be overwritten (#5815).
+
+### Whether imported scopes are enabled (#6197)
+
+A Windows DHCP server is read live and is still serving its scopes, so a
+Windows import creates them **disabled**: nothing reaches Kea until a scope
+is enabled, and two servers never answer one subnet by accident. Enable each
+scope once Windows has stopped answering it, or let the
+[guided cutover](#windows--spatiumddi-cutover-756) do both: it expects the
+imported scope to be disabled.
+
+To enable them on commit instead, tick **Enable the imported scopes on
+commit**, or send `enable_scopes: true` to
+`POST /dhcp/import/windows/commit`; do that only if no client can reach both
+servers. A scope that is disabled on Windows stays disabled either way. A Kea
+or ISC file import keeps each scope's state from the file, as before;
+unticking the box (`enable_scopes: false`) imports them disabled.
+
+**Overwrite** never disables a scope that is already enabled here unless the
+scopes are being enabled from the source, whose state they then take.
 
 ### Not imported
 
@@ -694,7 +716,9 @@ as records. Those rows are counted into `not_compared` and surfaced as
 a warning instead of falling out as `intentionally_diverged` — a
 difference there says something about the reader, not about the two
 servers, and chasing it means "fixing" records that are already
-correct on both sides.
+correct on both sides. A record Windows serves that the read cannot
+carry, with nothing under that name and type in SpatiumDDI, is reported
+as a difference: it stops answering at cutover (#6160).
 
 **`unverified` — the pull returned, and the answer cannot be trusted.**
 `WindowsDNSDriver._parse_records` logs a warning and returns an **empty

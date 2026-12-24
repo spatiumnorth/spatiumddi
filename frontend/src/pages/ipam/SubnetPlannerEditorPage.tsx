@@ -41,6 +41,8 @@ import { suggestChildCidr } from "@/lib/plan-suggest";
 import { hydrationAction } from "@/lib/plan-hydration";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { useTenantUser } from "@/hooks/useTenantUser";
+import { TenantRefusedSelect } from "@/components/tenant-refused";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { apiErrorStatus } from "@/lib/refusal";
@@ -764,11 +766,13 @@ export function PropertiesPanel({
   // invalidations refresh these pickers without a full reload.
   // #2135 — DNS server groups only exist while core.dns is on.
   const dnsOn = useModuleOn("core.dns");
+  // The server group lists refuse every tenant user.
+  const tenantUser = useTenantUser();
   const { data: dnsGroups = [] } = useQuery({
     queryKey: ["dns-groups"],
     queryFn: () => dnsApi.listGroups(),
     staleTime: 5 * 60 * 1000,
-    enabled: dnsOn,
+    enabled: dnsOn && !tenantUser,
   });
   // #2130 — DHCP server groups only exist while core.dhcp is on.
   const dhcpOn = useModuleOn("core.dhcp");
@@ -776,7 +780,7 @@ export function PropertiesPanel({
     queryKey: ["dhcp-groups"],
     queryFn: () => dhcpApi.listGroups(),
     staleTime: 5 * 60 * 1000,
-    enabled: dhcpOn,
+    enabled: dhcpOn && !tenantUser,
   });
 
   const isSubnet = node.kind === "subnet";
@@ -867,40 +871,54 @@ export function PropertiesPanel({
         </p>
         {dnsOn && (
           <Field label="DNS server group">
-            <select
-              value={node.dns_group_id ?? ""}
-              onChange={(e) =>
-                onChange({ dns_group_id: e.target.value || null })
-              }
-              disabled={readOnly}
-              className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
-            >
-              <option value="">— inherit —</option>
-              {dnsGroups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
+            {tenantUser ? (
+              <TenantRefusedSelect
+                linked={!!node.dns_group_id}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              />
+            ) : (
+              <select
+                value={node.dns_group_id ?? ""}
+                onChange={(e) =>
+                  onChange({ dns_group_id: e.target.value || null })
+                }
+                disabled={readOnly}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              >
+                <option value="">— inherit —</option>
+                {dnsGroups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            )}
           </Field>
         )}
         {dhcpOn && (
           <Field label="DHCP server group">
-            <select
-              value={node.dhcp_server_group_id ?? ""}
-              onChange={(e) =>
-                onChange({ dhcp_server_group_id: e.target.value || null })
-              }
-              disabled={readOnly}
-              className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
-            >
-              <option value="">— inherit —</option>
-              {dhcpGroups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
+            {tenantUser ? (
+              <TenantRefusedSelect
+                linked={!!node.dhcp_server_group_id}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              />
+            ) : (
+              <select
+                value={node.dhcp_server_group_id ?? ""}
+                onChange={(e) =>
+                  onChange({ dhcp_server_group_id: e.target.value || null })
+                }
+                disabled={readOnly}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              >
+                <option value="">— inherit —</option>
+                {dhcpGroups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            )}
           </Field>
         )}
         {isSubnet && (

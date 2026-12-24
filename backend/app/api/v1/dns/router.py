@@ -91,10 +91,13 @@ from app.core.responses import CsvResponse, DnsZoneResponse, ZipResponse
 from app.core.stored_secret_guard import (
     VERIFY_TLS_DEFAULTS,
     WINRM_TLS_DEFAULTS,
+    checked_credential_block,
     require_secret_for_changed_connection,
+    require_secret_for_new_winrm_port,
     require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
+    winrm_port,
 )
 from app.core.update_nulls import apply_clear_list, changed_keys, resolve_update_changes
 from app.drivers._winrm import validate_transport, winrm_settings_diff
@@ -1152,6 +1155,11 @@ class ServerUpdate(BaseModel):
     # Cloud DNS driver credentials (issue #37). Same contract as the
     # windows block: None = leave alone, {} = clear, dict = replace.
     cloud_credentials: dict[str, Any] | None = None
+
+    @field_validator("windows_credentials")
+    @classmethod
+    def _well_formed_block(cls, v: Any) -> Any:
+        return checked_credential_block(WindowsCredentialsInput, v)
 
     @field_validator("driver")
     @classmethod
@@ -3555,6 +3563,17 @@ async def update_server(
                 changes["status"] = "syncing"
         else:
             changes["status"] = "disabled"
+    # The stored credential belongs to the driver it was entered for (a WinRM
+    # login or an API token), so a driver switch drops it instead of keeping it
+    # to be sent wherever a later edit points; the new driver's is entered as
+    # on create (as for DHCP servers, #5136, #5137).
+    target_driver = body.driver or server.driver
+    driver_switched = target_driver != server.driver
+    # A credential block of a driver the server does not have is ignored: it
+    # must neither count as sending the stored credential again nor change the
+    # stored blob's settings. ``{}`` (clear) is honoured for any driver.
+    if target_driver != "windows_dns" and body.windows_credentials not in (None, {}):
+        body = body.model_copy(update={"windows_credentials": None})
     require_secret_with_destination_change(
         server,
         {
@@ -3564,7 +3583,7 @@ async def update_server(
         },
         destination=("host", "port"),
         secrets={
-            "credentials": server.credentials_encrypted,
+            "credentials": None if driver_switched else server.credentials_encrypted,
             "api_key": server.api_key_encrypted,
         },
     )
@@ -3582,6 +3601,10 @@ async def update_server(
         # A re-render still owed from an earlier re-enable is owed again,
         # from the next one; nothing is done for a disabled server.
         server.zone_resync_pending_since = None
+
+    if driver_switched and server.credentials_encrypted:
+        server.credentials_encrypted = None
+        changes["credentials_cleared_on_driver_switch"] = True
 
     # Credentials contract matches DHCP:
     #   None → leave alone, {} → clear, partial dict → decrypt-merge-reencrypt
@@ -3602,6 +3625,7 @@ async def update_server(
                     secret="password",
                     defaults=WINRM_TLS_DEFAULTS,
                 )
+                require_secret_for_new_winrm_port(existing, patch)
                 before_creds = dict(existing)
                 existing.update(patch)
                 server.credentials_encrypted = encrypt_dict(existing)
@@ -4036,9 +4060,16 @@ async def test_windows_credentials_endpoint(
                 )
             existing = decrypt_dict(srv.credentials_encrypted)
             require_secret_for_changed_connection(
-                SimpleNamespace(**{**WINRM_TLS_DEFAULTS, **existing, "host": srv.host}),
-                {**creds, "host": body.host},
-                destination=("host",),
+                SimpleNamespace(
+                    **{
+                        **WINRM_TLS_DEFAULTS,
+                        **existing,
+                        "host": srv.host,
+                        "winrm_port": winrm_port(existing),
+                    }
+                ),
+                {**creds, "host": body.host, "winrm_port": winrm_port({**existing, **creds})},
+                destination=("host", "winrm_port"),
                 secrets={"password": existing.get("password")},
             )
             existing.update(creds)
@@ -4293,6 +4324,14 @@ def _infer_zone_kind(name: str, is_reverse: bool | None) -> str:
     return "forward"
 
 
+def _skipped_zone_label(server: DNSServer, name: str, meta: dict[str, Any]) -> str:
+    """A zone Sync leaves alone, with why for the Windows zone kinds (#6164)."""
+    if server.driver != "windows_dns":
+        return name
+    kind = str(meta.get("zone_type") or "non-primary").lower()
+    return f"{name} ({kind} zone on the server)"
+
+
 async def _sync_single_server(
     db: DB,
     server: DNSServer,
@@ -4380,7 +4419,7 @@ async def _sync_single_server(
             # server only transfers or forwards. Absent key = adoptable, so
             # every other driver is unaffected.
             if meta.get("manageable") is False:
-                zones_skipped_system.append(name)
+                zones_skipped_system.append(_skipped_zone_label(server, name, meta))
                 continue
             is_reverse = bool(meta.get("is_reverse_lookup"))
             kind = _infer_zone_kind(name, is_reverse)
@@ -4516,6 +4555,15 @@ async def _sync_single_server(
                 continue
             # #3758 — forward / stub zones aren't held authoritatively; skip.
             if non_authoritative_reason(zone) is not None:
+                continue
+            # #6164 — an earlier version imported Windows secondary, stub and
+            # forwarder zones as primary. Nothing is written to or read from
+            # one; deleting it here leaves it on the server.
+            meta = zone_meta_by_name.get(zone.name.rstrip("."), {})
+            if server.driver == "windows_dns" and meta.get("manageable") is False:
+                zones_skipped_system.append(
+                    _skipped_zone_label(server, zone.name.rstrip("."), meta)
+                )
                 continue
             result = await sync_zone_with_server(db, zone, apply=True, server=server)
             await db.commit()
@@ -10994,6 +11042,7 @@ async def _push_zone_to_agentless_servers(
         CloudDNSDriverBase,
     )
     from app.drivers.dns.base import RecordData  # noqa: PLC0415
+    from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
 
     # ``group_id`` overrides the zone's own when the caller needs to drive
     # a group the zone is not (yet / no longer) in — the #935 move pushes a
@@ -11028,6 +11077,12 @@ async def _push_zone_to_agentless_servers(
     targets = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
     if not targets:
         return []
+    # #6170 — refused here with a 422; the driver refuses it again for the
+    # paths that do not come through this function.
+    if op == "create" and any(s.driver == "windows_dns" for s in targets):
+        refusal = zone_type_refusal(zone.zone_type)
+        if refusal:
+            raise HTTPException(status_code=422, detail=refusal)
 
     # On delete, cloud providers that must empty a zone before deleting
     # it scope that emptying to the records SpatiumDDI manages — the

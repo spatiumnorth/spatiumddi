@@ -935,7 +935,7 @@ _PS_LIST_ZONES = (
     "Get-DnsServerZone "
     "| Where-Object { -not $_.IsAutoCreated } "
     "| Select-Object ZoneName, ZoneType, IsDsIntegrated, IsReverseLookupZone, "
-    "DynamicUpdate "
+    "DynamicUpdate, @{n='MasterServers';e={@($_.MasterServers | ForEach-Object { \"$_\" }) -join ' '}} "
     "| ConvertTo-Json -Compress"
 )
 
@@ -973,7 +973,10 @@ def _ps_list_records(zone_name: str, names: Sequence[str] | None = None) -> str:
     # is unpacked into a flat object — ConvertTo-Json otherwise descends
     # into nested RecordData and blows up the output with noise.
     if names is None:
-        fetch = f"$records = Get-DnsServerResourceRecord -ZoneName '{zone}' -ErrorAction Stop"
+        # In a ``try`` because ``-ErrorAction Stop`` alone does not end the
+        # script for this cmdlet: a refused read came back as an empty zone.
+        fetch = f"""try{{$records = Get-DnsServerResourceRecord -ZoneName '{zone}' -ErrorAction Stop}}
+catch{{if($_.FullyQualifiedErrorId -notmatch 'WIN32 9601'){{throw}};$records=@()}}"""
     else:
         wanted = ",".join(ps_single_quote(n) for n in names)
         # 9714 / 9601: the name, or the zone, is not there. Anything else
@@ -1109,16 +1112,35 @@ def _partial_txt_names(raw: str) -> set[str]:
     return {str(i.get("HostName") or "@").lower() for i in _listed_items(raw) if i.get("Partial")}
 
 
-def _parse_records(raw: str) -> list[RecordData]:
+class PulledRecords(list[RecordData]):
+    """The records read from a zone, and what the read had to leave out.
+
+    ``unread`` is ``(owner name, type)`` for each record the server holds
+    that is not among them (LOC, HTTPS, SVCB, WINS, …). Anything that
+    destroys or replaces the server's zone must look at it (#6171, #6160).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unread: list[tuple[str, str]] = []
+
+
+# Signing artefacts: the signer makes them again, so none is a lost record.
+_SIGNING_TYPES = frozenset({"SOA", "RRSIG", "DNSKEY", "NSEC", "NSEC3", "NSEC3PARAM"})
+
+
+def _parse_records(raw: str) -> PulledRecords:
     """Parse ``_ps_list_records`` JSON output into neutral ``RecordData``.
 
     Normalises the same three Windows JSON shapes as ``_parse_zones`` —
     empty string for zero records, single object for one, array for 2+.
     """
-    out: list[RecordData] = []
+    out = PulledRecords()
     for item in _listed_items(raw):
         rtype, value = _item_type_and_value(item)
         if rtype not in _PULL_RECORD_TYPES or value is None:
+            if rtype not in _SIGNING_TYPES:
+                out.unread.append((str(item.get("HostName") or "@"), rtype or "unknown"))
             continue
         name = str(item.get("HostName") or "@")
         if not name:
@@ -1208,6 +1230,12 @@ def _parse_zones(raw: str) -> list[dict[str, Any]]:
                 "is_ad_integrated": bool(item.get("IsDsIntegrated")),
                 "is_reverse_lookup": bool(item.get("IsReverseLookupZone")),
                 "dynamic_update": item.get("DynamicUpdate"),
+                # Space-joined: PowerShell 5 serialises an array property as
+                # ``{value, Count}``.
+                "masters": str(item.get("MasterServers") or "").split(),
+                # #6164 — a secondary, stub or forwarder zone is not this
+                # server's to own: Sync must not adopt it as a primary.
+                "manageable": str(item.get("ZoneType") or "Primary") == "Primary",
             }
         )
     return out
@@ -1216,16 +1244,35 @@ def _parse_zones(raw: str) -> list[dict[str, Any]]:
 # Output lines ``_ps_apply_zone`` writes when the server was already in
 # the requested state (#1537). ``apply_zone_change`` keys "no change" off
 # these, so the script and the parser must agree — pinned by a test.
-_ZONE_NOOP_MARKERS = ("already exists on server", "was not present on server")
+_ZONE_NOOP_MARKERS = (
+    "already exists on server",
+    "was not present on server",
+    "was left on server",
+)
+
+
+def zone_type_refusal(zone_type: str | None) -> str | None:
+    """Why this driver cannot create a zone of ``zone_type`` (#6170).
+
+    It only creates primary zones. Anything else used to be created as an
+    empty primary, which answers "no such name" for the names it was meant to
+    forward or transfer.
+    """
+    if zone_type in (None, "", "primary"):
+        return None
+    return (
+        f"a {zone_type} zone cannot be created on a Windows DNS server through "
+        "SpatiumDDI, which only creates primary zones there. Create it in DNS "
+        "Manager on the server, or use a BIND9 group."
+    )
 
 
 def _ps_apply_zone(zone: Any, op: str) -> str:
     """PowerShell script for ``apply_zone_change(op=create|delete)``.
 
-    Create uses ``Add-DnsServerPrimaryZone -ReplicationScope Domain`` —
-    AD-integrated is the sane default for a DC. If the Windows host isn't
-    a DC the operator will see the PS error (``Active Directory not
-    available``) and can flip to a file-backed zone from DNS Manager.
+    Create makes a primary zone, the only type this driver creates
+    (``zone_type_refusal``): AD-integrated on a domain controller, file-backed
+    on a server that is not one.
 
     Delete uses ``Remove-DnsServerZone -Force`` so we don't stall on the
     interactive confirmation prompt.
@@ -1249,6 +1296,11 @@ try {{
     }}
 }}"""
     if op == "create":
+        refusal = zone_type_refusal(getattr(zone, "zone_type", None))
+        if refusal:
+            raise ValueError(refusal)
+        bare = (getattr(zone, "name", "") or "").rstrip(".")
+        zone_file = _ps_escape_single_quoted(bare.replace("/", "_") + ".dns")
         # Existing zone → no-op with a reassuring log line rather than a
         # hard error. The common case is: operator seeded the zone in
         # DNS Manager, imported it via sync, then edited it in SpatiumDDI
@@ -1261,7 +1313,13 @@ if ($zone) {{
     Write-Output 'zone ''{name}'' already exists on server'
 }} else {{
     try {{
-        Add-DnsServerPrimaryZone -Name '{name}' -ReplicationScope Domain -DynamicUpdate Secure -ErrorAction Stop
+        try {{
+            Add-DnsServerPrimaryZone -Name '{name}' -ReplicationScope Domain -DynamicUpdate Secure -ErrorAction Stop
+        }} catch {{
+            # 9901: no Active Directory partition, so not a domain controller.
+            if ($_.FullyQualifiedErrorId -notmatch 'WIN32 9901') {{ throw }}
+            Add-DnsServerPrimaryZone -Name '{name}' -ZoneFile '{zone_file}' -ErrorAction Stop
+        }}
         Write-Output 'zone ''{name}'' created'
     }} catch {{
         if ($_.FullyQualifiedErrorId -match 'WIN32 9609') {{
@@ -1279,7 +1337,10 @@ if ($zone) {{
         # DHCP-side semantics.
         return f"""
 {probe}
-if ($zone) {{
+if ($zone -and $zone.ZoneType -ne 'Primary') {{
+    # #6164 — SpatiumDDI only creates primary zones, so this one is not its own.
+    Write-Output 'zone ''{name}'' was left on server: it is not a primary zone there'
+}} elseif ($zone) {{
     try {{
         Remove-DnsServerZone -Name '{name}' -Force -ErrorAction Stop
         Write-Output 'zone ''{name}'' deleted'
