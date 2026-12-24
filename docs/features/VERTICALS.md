@@ -357,7 +357,7 @@ explanation an operator wrote.
 | Origin | Behaviour |
 |---|---|
 | #23 discovery sweep | Skipped before any packet, `last_discovery_at` stamped so the dispatcher stops re-queueing, reason recorded on the audit row. The dispatcher also skips flagged subnets so a flagged estate doesn't generate a task per subnet per interval. |
-| `tools.nmap` | 422 before the scan row is persisted. Covers CIDR targets in both directions — a `/16` sweep reaches a flagged `/24` inside it, and a `/25` inside a flagged `/16` is equally covered. |
+| `tools.nmap` | 422 before the scan row is persisted. Covers CIDR targets in both directions — a `/16` sweep reaches a flagged `/24` inside it, and a `/25` inside a flagged `/16` is equally covered. A subnet scanned in parts (#6130) asks again before each part, so a flag set while the scan runs stops it there; a flag already set when it started was overridden by whoever queued it. |
 | `tools.nmap` auto-profile on DHCP lease | Checked before the refresh window, so it cannot be bypassed by tuning the other guards. |
 | `tools.network` ping / traceroute / mtr / port-test / tls-cert | 422 with the operator's reason quoted back. Gated before the vantage branch, so an appliance-vantage run is refused identically — the hazard is packets reaching the device, not which host emits them. |
 | "Re-profile now" on an IP | 422. It bypasses the refresh window on purpose; it does not bypass this, because the operator who clicked it is usually not the one who wrote the vendor bulletin onto the subnet. |
