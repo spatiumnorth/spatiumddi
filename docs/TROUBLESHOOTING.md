@@ -304,7 +304,8 @@ A power cut can leave zero bytes in a file Kea was writing. Kea refuses to
 start when the first line of a lease file it reads is not the CSV header.
 
 **What the container does by itself.** Before every start of a daemon it
-checks `kea-leases4.csv` (or `6`) and the files Kea reads beside it (`.2`,
+checks `kea-leases4.csv` (or `6`; with `KEA_LEASE_FILE` set, that file and
+the DHCPv6 one beside it, such as `dhcp.csv` and `dhcp-v6.csv`) and the files Kea reads beside it (`.2`,
 `.1`, `.completed`, `.pid`). A lease file whose header Kea would refuse is
 kept as `<name>.damaged-<time>` (at most three per file) and rewritten from
 its whole rows. A file with a good header is not touched. The container log

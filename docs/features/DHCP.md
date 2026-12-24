@@ -347,6 +347,8 @@ kea-dhcp6 answers nothing. The host's own DHCPv6-client return
 one.
 
 **Leases (#1141).** The agent tails `kea-leases6.csv` beside the v4 file
+(with a `KEA_LEASE_FILE` of your own, `leases4` in its name becomes
+`leases6`; a name without it gets `-v6`, `dhcp.csv` → `dhcp-v6.csv`)
 and walks `lease6-get-page` on start and after an outage. A v6 lease is
 identified by **DUID + IAID**, so `dhcp_lease.mac_address` is nullable,
 `duid` / `iaid` are stored, and a CHECK requires one identity or the other.
