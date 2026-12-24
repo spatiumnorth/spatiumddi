@@ -108,7 +108,7 @@ def test_sweep_keeps_nmaps_counts() -> None:
 
 def test_list_scan_counts_nothing_up_or_down() -> None:
     s = parse_nmap_xml(LIST_ONLY, sweep=True)
-    assert s["host_counts"] == {"up": 0, "down": 8, "total": 8}
+    assert s["host_counts"] == {"up": 0, "down": 0, "total": 8}
 
 
 def test_scan_of_no_addresses() -> None:

@@ -646,7 +646,7 @@ def parse_nmap_xml(xml_str: str, *, sweep: bool = False) -> dict:
     scan emits no ``<scaninfo>`` and so yields ``{}``.
 
     ``host_counts`` is nmap's own ``<runstats><hosts>`` -- ``up`` / ``down`` /
-    ``total`` addresses. ``hosts`` cannot say this: nmap lists no element for
+    ``total`` addresses, with those a list scan never probed not counted down. ``hosts`` cannot say this: nmap lists no element for
     an address that did not answer. None when nmap did not finish the document
     (a killed scan), in which case a sweep still has ``hosts: []``.
     """
@@ -686,6 +686,10 @@ def parse_nmap_xml(xml_str: str, *, sweep: bool = False) -> dict:
         return out
 
     parsed = [_parse_host(h) for h in host_elems]
+    if out["host_counts"]:
+        # nmap's "down" is every address that is not up, so also one that it
+        # only listed (-sL, state "unknown") and never probed.
+        out["host_counts"]["down"] -= sum(h["host_state"] == "unknown" for h in parsed)
     first = parsed[0]
     out["address"] = first["address"]
     out["host_state"] = first["host_state"]
