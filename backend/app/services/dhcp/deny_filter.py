@@ -18,11 +18,14 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
+import structlog
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.drivers.dhcp.base import MACSyncResult
 from app.models.dhcp import DHCPMACBlock, DHCPServer
+
+logger = structlog.get_logger(__name__)
 
 _WARNING_MACS = 5
 
@@ -64,7 +67,18 @@ async def deny_sync_lock(engine: AsyncEngine, server_id: uuid.UUID) -> AsyncIter
         finally:
             if locked:
                 # A pooled connection keeps a session lock: give it back.
-                await conn.execute(text("SELECT pg_advisory_unlock(:ns, hashtext(:sid))"), params)
+                try:
+                    await conn.execute(
+                        text("SELECT pg_advisory_unlock(:ns, hashtext(:sid))"), params
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    # Dropped during a long WinRM call (failover, idle kill), and
+                    # the lock with it. Discard the connection; raising here would
+                    # end the pass and leave the other servers unsynced.
+                    logger.warning(
+                        "dhcp_mac_blocks_unlock_failed", server=str(server_id), error=str(exc)
+                    )
+                    await conn.invalidate()
 
 
 def deny_state(

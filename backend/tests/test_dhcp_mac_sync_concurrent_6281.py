@@ -23,12 +23,13 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dhcp import windows
 from app.drivers.dhcp.base import MACSyncResult
 from app.models.dhcp import DHCPMACBlock, DHCPServer
-from app.services.dhcp.deny_filter import deny_sync_lock
+from app.services.dhcp.deny_filter import _SYNC_LOCK_NS, deny_sync_lock
 from app.tasks import dhcp_mac_blocks, module_gate
 from tests.conftest import _test_engine
 from tests.test_dhcp_agentless_intervals_4759 import _server, _use_test_db
@@ -169,6 +170,41 @@ async def test_the_lock_is_given_back_when_the_server_fails(
 
 
 @pytest.mark.asyncio
+async def test_a_lost_lock_connection_does_not_end_the_pass(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failover or an idle kill during a long WinRM call drops the lock's
+    connection, and the lock with it. The other servers are still synced."""
+    for _ in range(2):
+        srv = await _server(db_session, "windows_dhcp")
+        srv.mac_blocks_pushed = True
+    await db_session.commit()
+    _use_test_db(monkeypatch, dhcp_mac_blocks)
+    calls: list[str] = []
+
+    class _Drv:
+        async def sync_mac_blocks(self, synced: Any, *, desired: Any) -> MACSyncResult:
+            if not calls:
+                killed = await db_session.execute(
+                    text(
+                        "SELECT pg_terminate_backend(pid, 5000) FROM pg_locks"
+                        " WHERE locktype = 'advisory' AND classid = :ns AND database ="
+                        " (SELECT oid FROM pg_database WHERE datname = current_database())"
+                    ),
+                    {"ns": _SYNC_LOCK_NS},
+                )
+                assert [row[0] for row in killed] == [True]
+                await db_session.commit()
+            calls.append(synced.name)
+            return MACSyncResult()
+
+    monkeypatch.setattr(dhcp_mac_blocks, "get_driver", lambda _name: _Drv())
+    result = await dhcp_mac_blocks._run_sync(force=True)
+    assert len(calls) == 2
+    assert result["servers_synced"] == 2 and result["errors"] == []
+
+
+@pytest.mark.asyncio
 async def test_manual_sync_leaves_the_deny_list_to_a_running_sync(
     client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -191,9 +227,14 @@ async def test_manual_sync_leaves_the_deny_list_to_a_running_sync(
     _patch(monkeypatch, [])
     calls: list[Any] = []
 
+    free_during_call: list[bool] = []
+
     class _Drv:
         async def sync_mac_blocks(self, _srv: Any, *, desired: Any) -> MACSyncResult:
             calls.append(desired)
+            # The other way round: the request's lock keeps the task off.
+            async with deny_sync_lock(_test_engine, srv_id) as free:
+                free_during_call.append(free)
             return MACSyncResult()
 
     monkeypatch.setattr(servers_api, "get_driver", lambda _name: _Drv())
@@ -211,7 +252,7 @@ async def test_manual_sync_leaves_the_deny_list_to_a_running_sync(
     # Free again: the manual sync does the deny list itself.
     r = await client.post(url, headers=headers)
     assert r.status_code == 200, r.text
-    assert len(calls) == 1
+    assert len(calls) == 1 and free_during_call == [False]
 
 
 @pytest.mark.parametrize(("retries", "queued"), [(0, True), (10_000, False)])
