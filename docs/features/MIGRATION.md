@@ -304,8 +304,11 @@ happen to each, and the commit decides again on the state it finds:
 - So is an address with a DNS alias, OT device, BACnet/IP device, multicast
   membership, DICOM AE or E911 location binding. If the file reserves it for
   another MAC, the new reservation takes it over, and its host name and MAC
-  come from the file. If only another scope reserves it, that reservation
-  takes it. Otherwise it stays as an `allocated` address with no reservation.
+  come from the file. Otherwise it stays as an `allocated` address with no
+  reservation.
+- So is an address the file does not reserve and another scope on the subnet
+  does (a subnet served by two server groups, #6079). That reservation takes
+  it, with its own MAC and host name, and the DNS records follow.
 - A kept address that takes a new host name from the file takes its DNS
   records and CNAME aliases with it (#6028). A file that gives it no name
   sends its CNAME aliases to the Trash. A file that names it after one of its

@@ -3329,7 +3329,7 @@ export function ServerDetailView({
           );
         if (result.addresses_kept?.length)
           scopeBits.push(
-            `kept ${result.addresses_kept.join(", ")} (records attached)`,
+            `kept ${result.addresses_kept.join(", ")} (records attached, or reserved by another scope)`,
           );
         // #1110 — shared with another Windows member that imports them.
         if (result.scopes_deferred)
