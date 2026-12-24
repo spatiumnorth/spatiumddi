@@ -20,6 +20,7 @@ import {
   type Domain,
   type DomainWhoisState,
 } from "@/lib/api";
+import { whoisNaText } from "@/lib/domainWhois";
 import { RdapPanel } from "@/components/network/rdap-panel";
 import { CertsCompactTable } from "@/pages/network/CertificatesPage";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
@@ -167,12 +168,18 @@ function NameserverDiffPanel({ domain }: { domain: Domain }) {
     domain.expected_nameservers.map((ns) => ns.toLowerCase()),
   );
   const actual = domain.actual_nameservers ?? [];
+  // #6189 — with no lookup there is nothing to compare, so neither verdict.
+  const unobservable = domain.whois_state === "n/a" && actual.length === 0;
 
   return (
     <div className="rounded-lg border bg-card p-5">
       <div className="mb-4 flex items-center gap-2">
         <h2 className="text-sm font-semibold">Nameserver Configuration</h2>
-        {domain.nameserver_drift ? (
+        {unobservable ? (
+          <span className="rounded bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+            Not checked
+          </span>
+        ) : domain.nameserver_drift ? (
           <span className="inline-flex items-center gap-1 rounded bg-red-100 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:bg-red-950/30 dark:text-red-400">
             <AlertTriangle className="h-3 w-3" />
             Drift detected
@@ -206,7 +213,9 @@ function NameserverDiffPanel({ domain }: { domain: Domain }) {
           </p>
           {actual.length === 0 ? (
             <p className="text-xs text-muted-foreground/70">
-              Not yet observed — refresh WHOIS to populate.
+              {unobservable
+                ? "Not available — there is no RDAP lookup for this name."
+                : "Not yet observed — refresh WHOIS to populate."}
             </p>
           ) : (
             <div className="flex flex-wrap gap-1.5">
@@ -242,7 +251,9 @@ function WhoisTab({ domain }: { domain: Domain }) {
       <RdapPanel
         payload={domain.whois_data as Record<string, unknown> | null}
         kind="domain"
-        emptyMessage="No WHOIS data available — try Refresh WHOIS"
+        emptyMessage={
+          whoisNaText(domain) ?? "No WHOIS data available — try Refresh WHOIS"
+        }
       />
     </div>
   );
@@ -532,6 +543,8 @@ export function DomainDetailPage() {
     );
   }
 
+  const naText = whoisNaText(domain);
+
   return (
     <div className="h-full overflow-auto p-6">
       <div className="mx-auto max-w-[1200px] space-y-5">
@@ -621,21 +634,11 @@ export function DomainDetailPage() {
               value={
                 <span className="inline-flex flex-wrap items-center gap-2">
                   <WhoisStateBadge state={domain.whois_state} />
-                  {/* #986 — "n/a" is not a failed lookup, it is a name with
-                      no registry to look up. Say so, or it reads as an
-                      error the operator is expected to fix — and say WHICH
-                      reason: "not under a delegated TLD" is true of .lan and
-                      flatly false of example.com (under .com) and of a
-                      reverse zone (under .arpa). Both of those are skipped
-                      because nothing registers them, not because their TLD
-                      is undelegated. */}
-                  {domain.whois_state === "n/a" && (
+                  {/* #986 — "n/a" is not a failed lookup. Say why, or it
+                      reads as an error the operator is expected to fix. */}
+                  {naText && (
                     <span className="text-[11px] text-muted-foreground">
-                      {domain.name_scope === "reserved"
-                        ? "Reserved special-use name — those are not registered with anyone, so RDAP is skipped."
-                        : domain.name_scope === "reverse"
-                          ? "Reverse-lookup name — delegated with an address block rather than registered as a domain, so RDAP is skipped."
-                          : "Not under a delegated top-level domain — there is no registry to query, so RDAP is skipped."}
+                      {naText}
                     </span>
                   )}
                 </span>

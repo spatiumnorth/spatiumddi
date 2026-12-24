@@ -49,6 +49,7 @@ from app.api.v1.dns.router import ServerOptionsUpdate as _ServerOptionsUpdate
 from app.api.v1.dns.router import TrustAnchorCreate as _TrustAnchorCreate
 from app.core import maintenance_mode
 from app.core.config_text import has_control_chars, reject_control_chars
+from app.core.json_equality import json_equal
 from app.core.permissions import is_effective_superadmin
 from app.models.auth import User
 from app.services.ai.operations import (
@@ -276,7 +277,7 @@ async def _apply_update_conformity_policy(
 
     applied: dict[str, Any] = {}
     for key, value in changes.items():
-        if getattr(p, key) != value:
+        if not json_equal(getattr(p, key), value):
             setattr(p, key, value)
             applied[key] = value
     if "enabled" in applied and not p.enabled:

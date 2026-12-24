@@ -272,6 +272,9 @@ class TemplateApplyResponse(BaseModel):
     target_id: uuid.UUID
     fields_written: list[str]
     children_carved: list[dict[str, Any]] = []
+    # False when the target was not recorded as an instance of this template
+    # (the caller may not write every value a reapply would stamp).
+    instance_recorded: bool = True
 
 
 class TemplateReapplySkip(BaseModel):
@@ -326,6 +329,17 @@ async def _serialize(db: Any, row: IPAMTemplate) -> IPAMTemplateResponse:
     return resp
 
 
+async def _enforce_authored_zones(
+    db: DB, user: Any, zone_ids: list[Any], *, already: list[Any] | None = None
+) -> None:
+    """The token's zone grants, on the zones a template is authored with. Run
+    before the existence check, so the answer does not depend on whether the
+    zone exists."""
+    from app.api.v1.ipam.router import _enforce_zone_token_scope  # noqa: PLC0415
+
+    await _enforce_zone_token_scope(db, user, None, zone_ids, already=already or [])
+
+
 # ── Endpoints ────────────────────────────────────────────────────────────
 
 
@@ -360,6 +374,9 @@ async def list_templates(
 async def create_template(
     body: IPAMTemplateCreate, current_user: CurrentUser, db: DB
 ) -> IPAMTemplateResponse:
+    await _enforce_authored_zones(
+        db, current_user, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])]
+    )
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     row = IPAMTemplate(**body.model_dump())
     db.add(row)
@@ -429,6 +446,15 @@ async def update_template(
     )
     clear_flags = {k: v for k, v in changes.items() if k.startswith("clear_") and v}
     direct_changes = {k: v for k, v in changes.items() if not k.startswith("clear_")}
+    await _enforce_authored_zones(
+        db,
+        current_user,
+        [
+            direct_changes.get("dns_zone_id"),
+            *(direct_changes.get("dns_additional_zone_ids") or []),
+        ],
+        already=[row.dns_zone_id, *(row.dns_additional_zone_ids or [])],
+    )
     await assert_zones_exist(
         db,
         [
@@ -558,6 +584,25 @@ async def _require_apply_rules(
         )
 
 
+async def may_record_instance(
+    db: DB, user: Any, template: IPAMTemplate, target: IPBlock | Subnet
+) -> bool:
+    """Whether ``target`` may be recorded as an instance of ``template``.
+
+    /reapply-all stamps every recorded instance with force, under the rights
+    of whoever runs it. So a target is recorded only when ``user`` could do
+    that forced stamp (and, for a block layout, the carve) themselves."""
+    try:
+        if isinstance(target, IPBlock) and template.child_layout is not None:
+            _require_target_write(user, "subnet")
+        await _require_apply_rules(db, user, template, target, force=True)
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_403_FORBIDDEN:
+            raise
+        return False
+    return True
+
+
 @router.post("/{template_id}/apply", response_model=TemplateApplyResponse)
 async def apply_template(
     template_id: uuid.UUID,
@@ -586,8 +631,9 @@ async def apply_template(
             # #6273 — before the template writes the block row.
             await lock_ipam_spaces(db, [block.space_id])
             await require_live_target(db, block.space_id, block.id)
+        record = await may_record_instance(db, current_user, template, block)
         try:
-            written = apply_template_to_block(template, block, force=body.force)
+            written = apply_template_to_block(template, block, force=body.force, record=record)
         except TemplateError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         carved: list[dict[str, Any]] = []
@@ -611,6 +657,7 @@ async def apply_template(
                 "fields_written": written,
                 "children_carved": carved,
                 "force": body.force,
+                "instance_recorded": block.applied_template_id == template.id,
             },
         )
         await db.commit()
@@ -620,6 +667,7 @@ async def apply_template(
             target_id=block.id,
             fields_written=written,
             children_carved=carved,
+            instance_recorded=block.applied_template_id == template.id,
         )
 
     # subnet target
@@ -633,8 +681,9 @@ async def apply_template(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
     _require_target_write(current_user, "subnet", subnet.id)
     await _require_apply_rules(db, current_user, template, subnet, force=body.force)
+    record = await may_record_instance(db, current_user, template, subnet)
     try:
-        written = apply_template_to_subnet(template, subnet, force=body.force)
+        written = apply_template_to_subnet(template, subnet, force=body.force, record=record)
     except TemplateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     write_audit(
@@ -649,6 +698,7 @@ async def apply_template(
             "target_id": str(subnet.id),
             "fields_written": written,
             "force": body.force,
+            "instance_recorded": subnet.applied_template_id == template.id,
         },
     )
     await db.commit()
@@ -657,6 +707,7 @@ async def apply_template(
         target_kind="subnet",
         target_id=subnet.id,
         fields_written=written,
+        instance_recorded=subnet.applied_template_id == template.id,
     )
 
 
