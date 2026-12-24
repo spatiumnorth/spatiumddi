@@ -1250,6 +1250,7 @@ class SpatiumConsumer(Consumer):
     binds them on the connection it is about to retry. A capped interval does
     not hammer Sentinel: each attempt is one master lookup, bounded by the
     Sentinel timeouts above (<= 3 s), so a worker sends at most one Sentinel
+<<<<<<< HEAD
     query per 2 s while no master exists.
 
     The tries are not limited (``broker_connection_max_retries`` is None,
@@ -1260,6 +1261,13 @@ class SpatiumConsumer(Consumer):
     a restarted process only connects again. So the probe decides where there
     is one, and on Docker Compose, where nothing restarts an unhealthy
     container, the worker is back as soon as the broker is.
+=======
+    query per 2 s while no master exists. Side effect: celery's
+    ``broker_connection_max_retries`` (100) is now spent in roughly 3.5-8
+    minutes of continuous broker outage instead of ~45, after which the
+    worker exits and its restart policy brings it back. The k8s liveness
+    probe (``app.worker_liveness``) does not count a broker outage for 300 s.
+>>>>>>> origin/release/1.1.1
     """
 
     class Blueprint(Consumer.Blueprint):

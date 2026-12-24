@@ -10,6 +10,7 @@ liveness check.
 from __future__ import annotations
 
 import fcntl
+<<<<<<< HEAD
 import socket
 import struct
 import time
@@ -21,6 +22,15 @@ SNIFFER_SETTLE_SECONDS = 1.0
 
 _SIOCGIFFLAGS = 0x8913
 _IFF_UP = 0x1
+=======
+import os
+import socket
+import struct
+
+_SIOCGIFFLAGS = 0x8913
+_IFF_UP = 0x1
+_IFF_RUNNING = 0x40
+>>>>>>> origin/release/1.1.1
 
 
 def load_layers() -> None:
@@ -67,8 +77,13 @@ def bind_relay_source_ports() -> None:
     _relay_ports_bound = True
 
 
+<<<<<<< HEAD
 def interface_is_up(name: str) -> bool:
     """Is the interface administratively up? False when it cannot be asked."""
+=======
+def interface_is_usable(name: str) -> bool:
+    """Is the interface up with a carrier? False when it cannot be asked."""
+>>>>>>> origin/release/1.1.1
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             reply = fcntl.ioctl(
@@ -76,7 +91,19 @@ def interface_is_up(name: str) -> bool:
             )
     except OSError:
         return False
+<<<<<<< HEAD
     return bool(struct.unpack_from("H", reply, 16)[0] & _IFF_UP)
+=======
+    flags = struct.unpack_from("H", reply, 16)[0]
+    return flags & (_IFF_UP | _IFF_RUNNING) == _IFF_UP | _IFF_RUNNING
+
+
+def interface_names() -> dict[str, int]:
+    """``{name: ifindex}`` of every interface but loopback, from the kernel's
+    interface table (``/sys/class/net`` also holds the bonding driver's
+    ``bonding_masters`` file, #6146)."""
+    return {name: idx for idx, name in socket.if_nameindex() if name != "lo"}
+>>>>>>> origin/release/1.1.1
 
 
 def sniff_interfaces(iface: str) -> list[str] | str | None:
