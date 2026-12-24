@@ -1,4 +1,5 @@
-"""One line that is not a name must not stop a zone's lists (#6418)."""
+"""One line that is not a name must not stop a zone's lists (#6418), and the
+"Blocked by" lookup knows ``*.name`` entries (#6428)."""
 
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ from app.models.dns import (
     DNSServerGroup,
 )
 from app.services.dns.agent_config import build_config_bundle, encode_bundle_body
+from app.services.dns_blocklist_match import match_domain
 from app.services.dns_blocklist_parse import parse_feed_detailed
 
 #: What BIND 9.20 refuses a policy zone for, as a stored row could hold it.
@@ -256,3 +258,53 @@ async def test_a_row_stored_before_the_check_can_still_be_edited(
         headers=headers,
     )
     assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
+async def test_lookup_knows_star_entries(db_session: AsyncSession) -> None:
+    grp, _ = await _group(db_session)
+    await _list(db_session, grp, ["*.trk.example", "*.zip"], wildcard=False)
+    await db_session.commit()
+
+    async def ask(name: str) -> tuple[str, list[str]]:
+        res = await match_domain(db_session, name, group_id=grp.id, view_id=None)
+        return res.effective, [m.entry_domain for m in res.matches]
+
+    assert await ask("www.trk.example") == ("blocked", ["*.trk.example"])
+    assert await ask("a.b.trk.example") == ("blocked", ["*.trk.example"])
+    assert await ask("trk.example") == ("none", [])
+    assert await ask("nottrk.example") == ("none", [])
+    assert await ask("some.zip") == ("blocked", ["*.zip"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exception", "name", "effective"),
+    [
+        ("trk.example", "www.trk.example", "allowed"),
+        ("*.trk.example", "www.trk.example", "allowed"),
+        ("a.trk.example", "a.trk.example", "allowed"),
+        ("a.trk.example", "x.a.trk.example", "allowed"),
+        ("*.a.trk.example", "a.trk.example", "allowed"),
+        ("a.trk.example", "b.trk.example", "blocked"),
+        ("example", "www.trk.example", "blocked"),
+    ],
+)
+async def test_lookup_star_entry_against_exceptions(
+    db_session: AsyncSession, exception: str, name: str, effective: str
+) -> None:
+    grp, _ = await _group(db_session)
+    await _list(db_session, grp, ["*.trk.example"], [exception])
+    await db_session.commit()
+    res = await match_domain(db_session, name, group_id=grp.id, view_id=None)
+    assert res.effective == effective
+
+
+@pytest.mark.asyncio
+async def test_lookup_idn_and_skipped_rows(db_session: AsyncSession) -> None:
+    grp, _ = await _group(db_session)
+    await _list(db_session, grp, ["bücher.example"])
+    await db_session.commit()
+    for asked in ("www.xn--bcher-kva.example", "bücher.example"):
+        res = await match_domain(db_session, asked, group_id=grp.id, view_id=None)
+        assert res.effective == "blocked", asked

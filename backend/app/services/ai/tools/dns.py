@@ -1131,7 +1131,8 @@ class FindBlocklistMatchesArgs(BaseModel):
     description=(
         "Which DNS blocking lists cover one domain name, and is it blocked? "
         "Looks at the name and each parent suffix: an exact entry covers only "
-        "itself, a wildcard entry covers its subdomains too, and an exception "
+        "itself, a wildcard entry covers its subdomains too, a *.name entry the "
+        "subdomains and not the name, and an exception "
         "carves a name out when it is at least as specific as the entry. "
         "Returns effective (blocked / allowed / none, over the lists applied to "
         "group_id / view_id), the matching entries (list, entry domain, wildcard, "
