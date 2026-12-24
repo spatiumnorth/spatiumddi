@@ -109,7 +109,8 @@ export function CertificatesTab() {
   const { isSuperadmin } = usePermissions();
 
   // #3067 — what the store's routes check. Making a cert the Web UI cert
-  // (Activate, "Activate immediately", or an ACME issue that activates)
+  // (Activate, or "Use it as this appliance's Web UI certificate" on an
+  // upload, a signed-CSR paste or an ACME issue)
   // deploys it to nginx and stays on `admin` on `appliance`.
   const { can } = usePermissions();
   const applianceAdmin = can("admin", "appliance");
@@ -157,7 +158,9 @@ export function CertificatesTab() {
               {writeGate.disabled
                 ? "A user with write permission on the TLS certificate store can upload a PEM cert + private key from an existing CA, or generate a CSR locally (key stays on the server) and bring back the signed cert."
                 : "Upload a PEM cert + private key from an existing CA, or generate a CSR locally (key stays on the server) and bring back the signed cert."}{" "}
-              Activating a certificate makes nginx serve it.
+              DNS server groups pick their DoT / DoH / DoQ certificate from here
+              too. Activating a certificate makes nginx serve it for this
+              console; adding one does not, unless you ask for it.
             </p>
           ) : (
             <p className="mt-1 text-xs text-muted-foreground">
@@ -697,6 +700,40 @@ function Field({
 
 // ── Upload modal (4b.1) ─────────────────────────────────────────────
 
+/** #6426 — the one control that makes a new certificate the Web UI's, the same
+ *  in the three dialogs that add one. Off when a dialog opens: the store also
+ *  holds certificates for DNS server groups, and a console served with a
+ *  certificate for another name is refused by browsers. */
+function WebUiCertificateChoice({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const hintId = useId();
+  return (
+    <div>
+      <label className="flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          aria-describedby={hintId}
+          className="rounded border-input"
+        />
+        Use it as this appliance's Web UI certificate
+      </label>
+      <p id={hintId} className="ml-6 mt-0.5 text-[11px] text-muted-foreground">
+        nginx then serves it for this console instead of the current one. Tick
+        it only for a certificate that names the address you open the console
+        at, not for a DNS server group's DoT / DoH / DoQ certificate. You can
+        also activate a stored certificate later.
+      </p>
+    </div>
+  );
+}
+
 function UploadCertificateModal({
   canActivate,
   onClose,
@@ -712,7 +749,7 @@ function UploadCertificateModal({
   const [certPem, setCertPem] = useState("");
   const [keyPem, setKeyPem] = useState("");
   const [notes, setNotes] = useState("");
-  const [activate, setActivate] = useState(true);
+  const [activate, setActivate] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const upload = useMutation({
@@ -775,15 +812,7 @@ function UploadCertificateModal({
         />
 
         {canActivate && (
-          <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={activate}
-              onChange={(e) => setActivate(e.target.checked)}
-              className="rounded border-input"
-            />
-            Activate immediately
-          </label>
+          <WebUiCertificateChoice checked={activate} onChange={setActivate} />
         )}
 
         {error && <ErrorBanner message={error} />}
@@ -1088,7 +1117,7 @@ function ImportSignedCertModal({
   onSuccess: () => void;
 }) {
   const [certPem, setCertPem] = useState("");
-  const [activate, setActivate] = useState(true);
+  const [activate, setActivate] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const importIt = useMutation({
@@ -1141,15 +1170,7 @@ function ImportSignedCertModal({
         />
 
         {canActivate && (
-          <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={activate}
-              onChange={(e) => setActivate(e.target.checked)}
-              className="rounded border-input"
-            />
-            Activate immediately
-          </label>
+          <WebUiCertificateChoice checked={activate} onChange={setActivate} />
         )}
 
         {error && <ErrorBanner message={error} />}
@@ -1452,6 +1473,8 @@ function AcmeIssueModal({
   const [domainsTouched, setDomainsTouched] = useState(false);
   // dns-01 only — let an unmanaged domain be solved by a hand-added TXT.
   const [allowManual, setAllowManual] = useState(false);
+  // #6426 — only on when asked for.
+  const [useForWebUi, setUseForWebUi] = useState(false);
   // Per-domain dns-01 solvability preview (populated by the Check button).
   const [preview, setPreview] = useState<ACMEDomainResolution[] | null>(null);
 
@@ -1584,8 +1607,9 @@ function AcmeIssueModal({
         // allow_manual only matters for dns-01; harmless to omit otherwise.
         allow_manual: challengeType === "dns-01" ? allowManual : undefined,
         // #3067 — activating takes over the Web UI certificate, which needs
-        // `admin` on `appliance`; off an appliance nothing serves it.
-        activate: canActivate,
+        // `admin` on `appliance`; off an appliance nothing serves it. #6426 —
+        // and only when the box says so.
+        activate: canActivate && useForWebUi,
       });
     } catch {
       // onError handlers already surfaced the message.
@@ -1602,11 +1626,13 @@ function AcmeIssueModal({
           proves domain control via DNS-01 (over SpatiumDDI-managed or
           cloud-hosted zones, with a manual-TXT fallback) or HTTP-01. When the
           order completes the issued cert is stored{" "}
-          {canActivate
-            ? "and activated automatically. The active cert, and any a DNS group serves for DoT / DoH, auto-renew ~30 days before they expire."
-            : isApplianceHost
-              ? "in the certificate store, ready to pick for DoT / DoH. It is not made the Web UI certificate: that needs admin permission on the appliance. A cert a DNS group serves auto-renews ~30 days before it expires."
-              : "in the certificate store, ready to pick for DoT / DoH. A cert a DNS group serves auto-renews ~30 days before it expires."}
+          {canActivate && useForWebUi
+            ? "and made this appliance's Web UI certificate. The Web UI certificate, and any a DNS group serves for DoT / DoH, auto-renew ~30 days before they expire."
+            : canActivate
+              ? "in the certificate store, ready to pick for DoT / DoH; the Web UI certificate stays as it is. The Web UI certificate, and any a DNS group serves for DoT / DoH, auto-renew ~30 days before they expire."
+              : isApplianceHost
+                ? "in the certificate store, ready to pick for DoT / DoH. It is not made the Web UI certificate: that needs admin permission on the appliance. A cert a DNS group serves auto-renews ~30 days before it expires."
+                : "in the certificate store, ready to pick for DoT / DoH. A cert a DNS group serves auto-renews ~30 days before it expires."}
         </p>
 
         <ModalTabs
@@ -1910,6 +1936,13 @@ function AcmeIssueModal({
               </div>
             )}
           </div>
+        )}
+
+        {canActivate && (
+          <WebUiCertificateChoice
+            checked={useForWebUi}
+            onChange={setUseForWebUi}
+          />
         )}
 
         {error && <ErrorBanner message={error} />}

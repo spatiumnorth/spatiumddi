@@ -1,0 +1,3 @@
+### Fixed
+
+- **Appliance: adding a certificate for a DNS group's DoT / DoH no longer changes the Web UI's certificate** (#6426). **Changed default:** the Upload certificate and Paste signed certificate dialogs no longer open with "Activate immediately" ticked, and Issue via Let's Encrypt no longer activates on its own. All three now have the box "Use it as this appliance's Web UI certificate", off until you tick it: tick it when you replace the console's own certificate (renewals by Let's Encrypt are unaffected). API calls behave as before: `activate` still defaults to `true`. If a DNS certificate already took over your console's certificate, open the console by its IP address, go to Certificates and press Activate on the former one.
