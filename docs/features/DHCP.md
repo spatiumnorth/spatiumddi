@@ -1673,10 +1673,11 @@ hourly lease-file cleanup could leave both the live file and its `.2` empty.
 The DHCP agent syncs them: the cleanup's new files as soon as it sees them
 (it looks five times a second), the live file at most every 5 seconds while it
 grows. A cleanup deletes the old files before any sync can happen, so the agent
-also keeps a second name (a hard link, no extra space) for the live file and
+also keeps a second name (a hard link, not a copy) for the live file and
 `.2`, `<file>.kept`, and moves it only once the new file is on disk. If a cut
-leaves `.2` or `.completed` empty, the container puts the kept files back
-before it starts Kea and logs `kea_lease_file_restored`.
+leaves `.2` or `.completed` empty or all zeros, the container puts the kept
+files back before it starts Kea and logs
+`kea_lease_file_restored`.
 
 The syncing runs in a thread of its own, so a slow or hung disk does not delay
 Kea or the agent's other work; `kea_lease_file_sync_failed` is logged once when

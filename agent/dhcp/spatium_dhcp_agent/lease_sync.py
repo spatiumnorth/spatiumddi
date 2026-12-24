@@ -21,11 +21,12 @@ them:
 * the directory when a name got another file.
 
 A sync cannot come before ``kea-lfc``'s deletes, so the live file and ``.2``
-also get a second name, ``<file>.kept`` (a hard link: no copy, no space). It
-moves to a new file only once that file is on the disk, so the old content
-stays there meanwhile. A power cut inside that gap leaves ``.2`` or
-``.completed`` without a byte, which ``kea-lfc`` never writes (it always writes
-a header), and :func:`restore` then puts the kept files back before Kea starts.
+also get a second name, ``<file>.kept`` (a hard link: no copy). It moves to a
+new file only once that file is on the disk, so the old content stays there
+meanwhile. A power cut inside that gap leaves ``.2`` or ``.completed`` empty or
+all zeros, which ``kea-lfc`` never writes (it always writes a header), and
+:func:`restore` then puts the kept files back before Kea starts. Kea's start
+and the agent's run side by side, so no kept name moves onto such a file.
 
 It runs in its own thread, one ``fsync`` at a time, so a disk that hangs holds
 up nothing else: not Kea, the lease tailer or the heartbeat.
@@ -67,11 +68,18 @@ def _inode(path: Path) -> int | None:
         return None
 
 
-def _size(path: Path) -> int | None:
+def _blank(path: Path) -> bool:
+    """A file that is there and holds nothing but zero bytes, or no byte at all:
+    what a power cut leaves of a file that never reached the disk. Kea and
+    ``kea-lfc`` always write a header, so they never leave one."""
     try:
-        return path.stat().st_size
+        with path.open("rb") as fh:
+            while chunk := fh.read(65536):
+                if chunk.count(0) != len(chunk):
+                    return False
     except FileNotFoundError:
-        return None
+        return False
+    return True
 
 
 def restore(live: Path) -> list[str]:
@@ -81,25 +89,28 @@ def restore(live: Path) -> list[str]:
     The caller has checked that no ``kea-lfc`` is running. The kept live file
     comes back as ``.1``, which Kea loads after ``.2``, as it was rotated.
     """
-    lost = [
-        p for p in (_named(live, ".completed"), _named(live, ".2")) if _size(p) == 0
-    ]
+    lost = [p for p in (_named(live, ".completed"), _named(live, ".2")) if _blank(p)]
     if not lost:
         return []
     restored = []
+    # ``.1`` first, and each name replaced in one step: the agent starts beside
+    # this and moves no kept name while ``.1`` is there or ``.2`` is blank.
     for kept, name in (
-        (_named(live, ".2" + KEPT), _named(live, ".2")),
         (_named(live, KEPT), _named(live, ".1")),
+        (_named(live, ".2" + KEPT), _named(live, ".2")),
     ):
-        if not _size(kept) or _size(name) or _inode(kept) == _inode(live):
+        usable = kept.exists() and not _blank(kept) and _inode(kept) != _inode(live)
+        if not usable or (name.exists() and not _blank(name)):
             continue
-        name.unlink(missing_ok=True)
-        os.link(kept, name)
+        tmp = _named(name, ".restore-tmp")
+        tmp.unlink(missing_ok=True)
+        os.link(kept, tmp)
+        os.replace(tmp, name)
         restored.append(name.name)
     if restored:
         # They would hide .2 / .1 (.completed) or say nothing (.2).
         for path in lost:
-            if _size(path) == 0:
+            if _blank(path):
                 path.unlink()
         _fsync(live.parent)
         log.warning(
@@ -202,11 +213,13 @@ class LeaseSync:
                 if state is None or state[1] != inode:
                     return  # not on the disk yet: the old names stay
                 synced[path] = inode
-            moved = False
-            for path, inode in synced.items():
+            stale = {p: i for p, i in synced.items() if _inode(_named(p, KEPT)) != i}
+            # A blank file is what a power cut left, and the kept names are what
+            # :func:`restore` will read: they stay until it has run.
+            if not stale or any(_blank(p) for p in files):
+                return
+            for path, inode in stale.items():
                 kept = _named(path, KEPT)
-                if _inode(kept) == inode:
-                    continue
                 tmp = _named(kept, ".tmp")
                 tmp.unlink(missing_ok=True)
                 os.link(path, tmp)
@@ -214,7 +227,6 @@ class LeaseSync:
                     tmp.unlink()
                     return
                 os.replace(tmp, kept)
-                moved = True
         except FileNotFoundError:
             return  # a cleanup started meanwhile; next time
         except OSError as exc:
@@ -222,8 +234,7 @@ class LeaseSync:
                 self._unlinkable.add(live)
                 log.error("kea_lease_file_keep_failed", file=str(live), error=str(exc))
             return
-        if moved:
-            self._sync(live.parent)
+        self._sync(live.parent)
 
     def run(self, stop: threading.Event) -> None:
         while not stop.is_set():

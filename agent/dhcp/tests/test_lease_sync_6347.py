@@ -302,3 +302,60 @@ def test_healthy_files_are_not_restored_over(tmp_path: Path) -> None:
     before = _files(tmp_path)
     assert lease_sync.restore(live) == []
     assert _files(tmp_path) == before
+
+
+@pytest.mark.parametrize("live_after_cut", ["", HEADER + "new\n"], ids=["lost", "synced"])
+def test_the_agent_looking_first_leaves_the_kept_copies_alone(
+    tmp_path: Path, live_after_cut: str
+) -> None:
+    """The entrypoint's check and the agent start side by side."""
+    live = _before_the_next_look(tmp_path)
+    (tmp_path / (live.name + ".2")).write_text("")
+    live.write_text(live_after_cut)
+
+    lease_sync.LeaseSync([live]).tick()
+    lease_repair.check(live, 4)
+
+    files = _files(tmp_path)
+    assert files[live.name + ".2"] == HEADER + "older\n"
+    assert files[live.name + ".1"] == HEADER + "old\n"
+
+
+@pytest.mark.parametrize("name", [".2", ".completed"])
+def test_a_result_of_zero_bytes_is_a_lost_one_too(tmp_path: Path, name: str) -> None:
+    live = _before_the_next_look(tmp_path)
+    result = tmp_path / (live.name + ".2")
+    if name != ".2":
+        result = result.rename(tmp_path / (live.name + name))
+    result.write_bytes(bytes(200_000))
+    live.write_text(HEADER)
+
+    lease_sync.LeaseSync([live]).tick()
+    reports = lease_repair.check(live, 4)
+
+    assert reports == []
+    assert _files(tmp_path) == {
+        live.name: HEADER,
+        live.name + ".2": HEADER + "older\n",
+        live.name + ".1": HEADER + "old\n",
+    }
+
+
+def test_the_agent_looking_during_a_restore_takes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = _before_the_next_look(tmp_path)
+    (tmp_path / (live.name + ".2")).write_text("")
+    live.write_text(HEADER + "new\n")
+    sync = lease_sync.LeaseSync([live])
+    sync.tick()
+    real = os.replace
+
+    def replace_then_look(src, dst) -> None:
+        real(src, dst)
+        monkeypatch.setattr(os, "replace", real)
+        sync.tick()
+        monkeypatch.setattr(os, "replace", replace_then_look)
+
+    monkeypatch.setattr(os, "replace", replace_then_look)
+    assert lease_sync.restore(live) == [live.name + ".1", live.name + ".2"]
