@@ -296,3 +296,64 @@ async def test_a_replayed_grant_that_had_ended_does_not_end_a_current_lease(
     await _send(concurrent_client, server, _grant(_B, "host-b", timedelta()))
     assert await _names(db_session) == {_IP: "host-b"}
     assert ("A", "host-b", _IP) in await _records(db_session)
+
+
+async def _a_superseded_then_b_gone(client: AsyncClient, db: AsyncSession) -> tuple[Any, ...]:
+    """A was granted, renewed, then B's grant ended it, and B gave the address
+    back. Returns the server and A's two grant lines."""
+    subnet, _block = await _ddns_subnet(db)
+    one, _two = await _two_agents(db, [subnet])
+    grant = _grant(_A, "host-a", _OLD_A)
+    await _send(client, one, grant)
+    renewal = _grant(_A, "host-a", timedelta(minutes=30))
+    await _send(client, one, renewal)
+    await _send(client, one, _grant(_B, "host-b", _NEW_B))
+    await _send(client, one, _release(_B, "host-b"))
+    assert await _states(db, one) == {_A: "expired", _B: "released"}
+    return one, grant, renewal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lines", ["grants", "one-batch-each", "with-release"])
+async def test_a_replay_does_not_bring_back_a_superseded_lease(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+    lines: str,
+) -> None:
+    """Kea wrote no end of A's lease on the member that was away, so the file it
+    replays after a restart carries A's grant lines alone."""
+    server, grant, renewal = await _a_superseded_then_b_gone(concurrent_client, db_session)
+    ends = await _ends(db_session, server)
+    assert await _names(db_session) == {}
+
+    if lines == "grants":
+        await _send(concurrent_client, server, grant, renewal)
+    elif lines == "one-batch-each":
+        await _send(concurrent_client, server, grant)
+        await _send(concurrent_client, server, renewal)
+    else:
+        release = _release(_A, "host-a", starts_at=renewal["starts_at"])
+        await _send(concurrent_client, server, grant, renewal, release)
+
+    assert (await _states(db_session, server))[_A] == "expired"
+    assert await _ends(db_session, server) == ends
+    await _nothing_left(db_session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("b_start", ["before", "ahead-of-this-clock"])
+async def test_a_client_that_had_been_superseded_gets_the_address_again(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+    b_start: str,
+) -> None:
+    """A's next real grant starts after the lease that was ended, also when it
+    reads older than B's (a clock stepped back)."""
+    server, _grant_line, _renewal = await _a_superseded_then_b_gone(concurrent_client, db_session)
+    ago = timedelta() if b_start == "before" else timedelta(minutes=20)
+
+    await _send(concurrent_client, server, _grant(_A, "host-a", ago))
+
+    assert (await _states(db_session, server))[_A] == "active"
+    assert await _names(db_session) == {_IP: "host-a"}
+    assert ("A", "host-a", _IP) in await _records(db_session)
