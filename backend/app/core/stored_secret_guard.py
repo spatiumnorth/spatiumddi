@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from fastapi import HTTPException
+from pydantic import BaseModel, ValidationError
 
 
 def _present(value: Any) -> bool:
@@ -112,6 +113,33 @@ def require_secret_for_weaker_tls(
         destination=(),
         secrets={secret: stored.get(secret)},
         blank_keeps=(secret,),
+    )
+
+
+def winrm_port(creds: Mapping[str, Any]) -> int:
+    """The port a WinRM connection with ``creds`` goes to: the stored one, else
+    the default for ``use_tls`` (as ``drivers/_winrm.effective_winrm_settings``
+    reads it)."""
+    return int(creds.get("winrm_port") or (5986 if creds.get("use_tls") else 5985))
+
+
+def require_secret_for_new_winrm_port(
+    stored: Mapping[str, Any], changes: Mapping[str, Any]
+) -> None:
+    """422 when an edit of a stored WinRM blob moves the port the password is
+    sent to (:func:`winrm_port`) without sending the password again.
+
+    ``stored`` is the decrypted blob and ``changes`` the submitted part of it.
+    """
+    require_secret_with_destination_change(
+        SimpleNamespace(winrm_port=winrm_port(stored)),
+        {
+            "winrm_port": winrm_port({**stored, **changes}),
+            "password": changes.get("password"),
+        },
+        destination=("winrm_port",),
+        secrets={"password": stored.get("password")},
+        blank_keeps=("password",),
     )
 
 
@@ -247,6 +275,29 @@ def require_secret_with_destination_change(
                     "(stored credentials are not re-sent to a different destination)"
                 ),
             )
+
+
+def checked_credential_block(model: type[BaseModel], value: Any) -> Any:
+    """A server edit's credential block, or a ``ValueError`` saying what is
+    wrong with it.
+
+    The field is typed ``model | dict`` so that ``{}`` can mean "clear", and
+    the union keeps a block that fails ``model`` as a plain dict: its password
+    would count as sent again (:func:`sent_server_credential`) while nothing
+    in the block is stored.
+    """
+    if not isinstance(value, dict) or not value:
+        return value
+    try:
+        return model.model_validate(value)
+    except ValidationError as exc:
+        # Field and reason only: the submitted values hold the password.
+        raise ValueError(
+            "; ".join(
+                f"{'.'.join(map(str, e['loc']))}: {e['msg'].removeprefix('Value error, ')}"
+                for e in exc.errors()
+            )
+        ) from None
 
 
 def sent_server_credential(windows_credentials: Any, cloud_credentials: Any) -> str | None:

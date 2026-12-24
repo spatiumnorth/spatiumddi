@@ -1,0 +1,3 @@
+### Fixed
+
+- **Zero bytes a power cut leaves in Kea's lease file no longer stop good leases from being reported.** They ended up in the address the DHCP agent sent, and the control plane refused the whole batch of up to 100 leases. The agent now takes no lease from a damaged line (what is left of one can name a different address) and reads Kea's lease table at once instead, and it drops any row whose address or MAC does not parse. The control plane skips an unreadable lease, with a count and a warning, instead of refusing the batch it arrived in ([#6280](https://github.com/spatiumnorth/spatiumddi/issues/6280)).

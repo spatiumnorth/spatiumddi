@@ -167,6 +167,13 @@ function HomeRedirect() {
   return <Navigate to={tenantUser ? "/ipam" : "/dashboard"} replace />;
 }
 
+// The dashboard reads install-wide data throughout, so a tenant user who gets
+// there (a sign-in lands on it) goes on to IPAM without asking for any (#6316).
+function DashboardRoute() {
+  const { tenantUser } = useTenantUserState();
+  return tenantUser ? <Navigate to="/ipam" replace /> : <DashboardPage />;
+}
+
 export default function App() {
   // Issue #888 — keep the browser tab on the operator's configured title.
   useBrandDocumentTitle();
@@ -191,7 +198,7 @@ export default function App() {
         <Route path="account" element={<AccountPage />} />
         <Route path="appliance" element={<AppliancePage />} />
         <Route path="appliance/setup" element={<SetupWizardPage />} />
-        <Route path="dashboard" element={<DashboardPage />} />
+        <Route path="dashboard" element={<DashboardRoute />} />
         <Route path="ipam" element={<IPAMPage />} />
         <Route path="ipam/nat" element={<NATPage />} />
         <Route path="ipam/stale" element={<StaleIPReportPage />} />

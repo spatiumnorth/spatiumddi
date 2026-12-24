@@ -70,7 +70,8 @@ class AlertRule(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     #   "domain_nameserver_drift"     — fires when Domain.nameserver_drift = true.
     #   "domain_registrar_changed"    — fires once per registrar transition.
     #                                    Auto-resolves after 7 days.
-    #   "domain_dnssec_status_changed"— fires once per dnssec_signed flip.
+    #   "domain_dnssec_status_changed"— fires once per dnssec_signed flip
+    #                                 (NULL, never answered, is skipped).
     #                                    Auto-resolves after 7 days.
     #   "compliance_change"           — fires on audit-log mutations to
     #                                    subnets / IPs / DHCP scopes whose

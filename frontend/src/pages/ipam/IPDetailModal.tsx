@@ -889,7 +889,8 @@ function CertsSection({ addressId }: { addressId: string }) {
 
 function MulticastMembershipsSection({ addressId }: { addressId: string }) {
   const { enabled } = useFeatureModules();
-  const canRead = usePermissions().can("read", "multicast");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "multicast") && !tenantUser;
   const multicastEnabled = enabled("network.multicast") && canRead;
 
   const q = useQuery({
@@ -946,7 +947,8 @@ function BACnetDeviceSection({ addressId }: { addressId: string }) {
   // module list is still loading, so without it a hard page load fires
   // one request that 404s when the module is off.
   const { enabled, ready } = useFeatureModules();
-  const canRead = usePermissions().can("read", "bacnet_device");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "bacnet_device") && !tenantUser;
   const bacnetEnabled = ready && enabled("network.bacnet") && canRead;
 
   const q = useQuery({
@@ -1019,7 +1021,8 @@ function BACnetDeviceSection({ addressId }: { addressId: string }) {
 
 function DICOMAESection({ addressId }: { addressId: string }) {
   const { enabled, ready } = useFeatureModules();
-  const canRead = usePermissions().can("read", "dicom_ae");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "dicom_ae") && !tenantUser;
   const dicomEnabled = ready && enabled("network.dicom") && canRead;
 
   const q = useQuery({
@@ -1084,7 +1087,8 @@ function DICOMAESection({ addressId }: { addressId: string }) {
 
 function OTDeviceSection({ addressId }: { addressId: string }) {
   const { enabled, ready } = useFeatureModules();
-  const canRead = usePermissions().can("read", "ot_device");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "ot_device") && !tenantUser;
   const otEnabled = ready && enabled("network.ot") && canRead;
 
   const q = useQuery({
@@ -1153,7 +1157,8 @@ function OTDeviceSection({ addressId }: { addressId: string }) {
  *  module is off or nothing in the active RIB covers the address. */
 function BgpRouteLookupSection({ address }: { address: string }) {
   const { enabled } = useFeatureModules();
-  const canRead = usePermissions().can("read", "bgp_lg_peer");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "bgp_lg_peer") && !tenantUser;
   const lgEnabled = enabled("network.looking_glass") && canRead;
 
   const q = useQuery({
@@ -1294,7 +1299,7 @@ export function DeviceProfileSection({
   const [sessionScan, setSessionScan] = useState<NmapScanRead | null>(null);
 
   const scanQuery = useQuery({
-    enabled: !!addr.last_profile_scan_id && canReadScans,
+    enabled: !!addr.last_profile_scan_id && canReadScans && !tenantRefusal,
     queryKey: ["nmap-scan", addr.last_profile_scan_id],
     queryFn: () => nmapApi.getScan(addr.last_profile_scan_id as string),
     staleTime: 30_000,
