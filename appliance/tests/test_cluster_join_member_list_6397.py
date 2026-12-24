@@ -165,9 +165,7 @@ def test_a_redriven_member_stops_an_activating_k3s_before_cleaning(tmp_path: Pat
     (tmp_path / "dropin").mkdir()
     (tmp_path / "dropin" / "spatium-cluster.yaml").write_text("server: https://10.0.0.1:6443\n")
     (tmp_path / "etcd-config").write_text("name: x\n")
-    rc, state, log, _ = _join(
-        tmp_path, [(0, "")], etcd_config=tmp_path / "etcd-config"
-    )
+    rc, state, log, _ = _join(tmp_path, [(0, "")], etcd_config=tmp_path / "etcd-config")
     assert rc == 0, log
     assert "re-driving without an identity wipe" in log
     _assert_k3s_is_stopped_at_every_cleanup(tmp_path)
