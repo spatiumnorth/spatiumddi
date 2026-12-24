@@ -57,6 +57,7 @@ def test_short_circuits_on_matching_applied_hash(_appliance) -> None:
 def test_skips_when_trigger_present(_appliance) -> None:
     trigger, _ = _appliance
     trigger.write_text("stale\n")
+    appliance_state.record_trigger_boot(trigger)  # written in this boot (#6298)
     fired = appliance_state.maybe_fire_firewall_reload(
         {"enabled": True, "config_hash": "h2", "firewall_conf": "body\n"}
     )

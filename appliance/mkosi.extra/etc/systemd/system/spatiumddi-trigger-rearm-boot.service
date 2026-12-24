@@ -1,0 +1,19 @@
+[Unit]
+Description=Record trigger files left by an earlier boot (#6253)
+Documentation=https://github.com/spatiumnorth/spatiumddi/issues/6253
+ConditionKernelCommandLine=!boot=live
+# Before every .path unit (they start after sysinit.target) and so before
+# anything that writes a trigger in this boot.
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/spatiumddi/release-state
+After=local-fs.target
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/spatiumddi-trigger-rearm --boot
+
+[Install]
+WantedBy=sysinit.target

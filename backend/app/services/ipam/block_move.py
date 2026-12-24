@@ -37,7 +37,7 @@ from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.subnet_hold import SubnetHold
 from app.models.tenant import Tenant
 from app.services.integration_ownership import INTEGRATION_OWNERSHIP, owning_integration
-from app.services.lock_order import lock_subnet_allocation
+from app.services.lock_order import lock_ipam_spaces, lock_subnet_allocation
 
 # Advisory-lock namespace for block-move. Distinct from the resize
 # namespaces so a move and a resize on the *same* block don't
@@ -694,6 +694,9 @@ async def commit_move(
     await lock_subnet_allocation(
         db, *(uuid.UUID(s) for s in (*plan.descendant_subnet_ids, *plan.trashed_subnet_ids))
     )
+    # #6273 — creates in the target space wait until the move has committed.
+    # After the gates: a resize takes a gate, then its space's lock.
+    await lock_ipam_spaces(db, [target_space_id])
     plan = await assemble_move_plan(db, moved_block, target_space_id, target_parent_id)
 
     if plan.integration_blockers:

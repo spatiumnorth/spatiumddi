@@ -146,6 +146,15 @@ server:
 
 For a first-time setup, **(B) is by far the most common.**
 
+### No leases after a power cut or a late link
+
+Kea skips an interface that has no link when it loads its configuration. Its
+log says `the interface <name> is not running` (or `is down`). Releases before
+1.1.1 never open that socket later: once the link is up, restart the DHCP pod
+or container (on an appliance, `sudo k3s kubectl delete pod -n <ns> <kea-pod>`;
+with compose, `docker compose restart dhcp-kea`). From 1.1.1 the agent has Kea
+open it, about 10 seconds after the link is back.
+
 ### Split (A) from (B) in two minutes
 
 Run these on the appliance host (SSH as `admin`, or F1-login at the
@@ -301,6 +310,15 @@ kept as `<name>.damaged-<time>` (at most three per file) and rewritten from
 its whole rows. A file with a good header is not touched. The container log
 has `kea_lease_file_repaired` with the rows kept and dropped, and the audit log
 has `dhcp.agent.lease_file_repaired` for the server.
+
+Kea itself never syncs these files. The DHCP agent does it (every 5 seconds,
+and at once after a lease-file cleanup), and keeps the last synced `.2` and
+live file under `<name>.kept`, so a power cut takes the last few seconds of
+leases rather than every lease. `kea_lease_file_restored` at a start means a
+cut took a cleanup's result and the kept files were put back. See
+[Lease files and power cuts](features/DHCP.md#4f-lease-files-and-power-cuts-6347).
+`kea_lease_file_sync_failed` in the container log means it cannot: check the
+disk under `/var/lib/kea`.
 
 **What can be lost.** Rows that stood in the damaged part are gone, unless an
 older copy (`.2`, `.1`) holds the lease. Clients keep their address and get it

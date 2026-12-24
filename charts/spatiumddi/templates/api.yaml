@@ -164,6 +164,13 @@ spec:
           # liveness and 107 readiness misses in ~50 min on a node with idle
           # CPU, then a liveness kill of a busy, healthy process). See the
           # values file for the numbers and why each one is what it is.
+          #
+          # #6289 — neither probe below runs until the startup probe has
+          # passed once. Without it liveness counted the start itself, and a
+          # start slowed past its budget was killed every time.
+          {{- with (include "spatiumddi.apiStartupProbe" (.Values.api.probes | default dict)) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           {{- with .Values.api.probes.liveness }}
           livenessProbe:
             httpGet:
