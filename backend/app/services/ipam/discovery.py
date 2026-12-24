@@ -51,8 +51,8 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
-from app.models.dhcp import DHCPPool, DHCPScope
 from app.models.ipam import IPAddress, Subnet
+from app.services.dhcp.pool_ranges import subnet_served_ranges
 from app.services.ipam import sweep_budget
 from app.services.ipam.new_device import (
     TYPED_SOURCES,
@@ -539,30 +539,6 @@ async def _sweep_unfinished(db: AsyncSession, subnet: Subnet) -> str | None:
 # ── Reconciliation writer ───────────────────────────────────────────
 
 
-async def _dynamic_pool_ranges(db: AsyncSession, subnet_id) -> list[tuple[int, int]]:
-    """``[(start_int, end_int)]`` for every dynamic DHCP pool on the subnet.
-
-    Mirrors ``api.v1.ipam.router._load_dynamic_pool_ranges`` (kept local
-    so the service doesn't import the router)."""
-    rows = await db.execute(
-        select(DHCPPool.start_ip, DHCPPool.end_ip)
-        .join(DHCPScope, DHCPScope.id == DHCPPool.scope_id)
-        .where(DHCPScope.subnet_id == subnet_id)
-        .where(DHCPPool.pool_type == "dynamic")
-    )
-    out: list[tuple[int, int]] = []
-    for start_ip, end_ip in rows.all():
-        try:
-            s = int(ipaddress.ip_address(str(start_ip)))
-            e = int(ipaddress.ip_address(str(end_ip)))
-        except (ValueError, TypeError):
-            continue
-        if s > e:
-            s, e = e, s
-        out.append((s, e))
-    return out
-
-
 def _in_ranges(ip_int: int, ranges: list[tuple[int, int]]) -> bool:
     return any(s <= ip_int <= e for s, e in ranges)
 
@@ -591,7 +567,7 @@ async def reconcile_subnet(db: AsyncSession, subnet: Subnet, sweep: SweepResult)
     skip_endpoints = net.version == 4 and net.prefixlen <= 30
     network_int = int(net.network_address) if skip_endpoints else None
     broadcast_int = int(net.broadcast_address) if skip_endpoints else None
-    dynamic_ranges = await _dynamic_pool_ranges(db, subnet.id)
+    dynamic_ranges = await subnet_served_ranges(db, subnet.id)
 
     existing_rows = list(
         (await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet.id)))

@@ -1,3 +1,4 @@
+import { poolCovering } from "@/lib/dhcpPools";
 import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -117,7 +118,7 @@ import {
   formatApiError,
   formatDialogError,
 } from "@/lib/api";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import {
   NEEDS_SUPERADMIN,
   disabledBecause,
@@ -175,6 +176,7 @@ import {
 } from "@/hooks/useUtilizationThresholds";
 import { FreshRowError } from "@/components/FreshRowError";
 import { useRowHighlight } from "@/lib/useRowHighlight";
+import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
@@ -4063,6 +4065,8 @@ export function AddAddressModal({
     { name: string; record_type: "CNAME" | "A" }[]
   >([]);
   const [error, setError] = useState<string | null>(null);
+  // #6120 — what the save also changed on a DHCP reservation.
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const [pendingWarnings, setPendingWarnings] = useState<
     CollisionWarning[] | null
   >(null);
@@ -4110,20 +4114,16 @@ export function AddAddressModal({
     if (mode !== "manual" || !address) return null;
     const ipInt = ipStringToInt(address);
     if (!Number.isFinite(ipInt)) return null;
-    for (const p of allPools) {
-      if (p.pool_type !== "dynamic") continue;
-      const s = ipStringToInt(p.start_ip);
-      const e = ipStringToInt(p.end_ip);
-      if (
-        Number.isFinite(s) &&
-        Number.isFinite(e) &&
-        ipInt >= s &&
-        ipInt <= e
-      ) {
-        return p;
-      }
-    }
-    return null;
+    const covering = poolCovering(
+      allPools.map((pool) => ({
+        pool,
+        type: pool.pool_type,
+        startInt: ipStringToInt(pool.start_ip),
+        endInt: ipStringToInt(pool.end_ip),
+      })),
+      ipInt,
+    );
+    return covering?.type === "dynamic" ? covering.pool : null;
   })();
 
   // Preview the IP the backend would hand out on "next available";
@@ -4341,10 +4341,17 @@ export function AddAddressModal({
       // unmirrored reservation must NOT surface as "Failed to allocate
       // address" (the row exists, so re-submitting collides). Report it
       // as a partial success instead.
-      const staticError = created.dhcp_static_warning ?? null;
-      return { created, staticError };
+      // #6120 — the same field also says what the save changed on a
+      // reservation that was there already; that is not a failure.
+      const changed = created.dhcp_static_changed
+        ? (created.dhcp_static_warning ?? null)
+        : null;
+      const staticError = changed
+        ? null
+        : (created.dhcp_static_warning ?? null);
+      return { created, staticError, changed };
     },
-    onSuccess: ({ staticError }) => {
+    onSuccess: ({ staticError, changed }) => {
       qc.invalidateQueries({ queryKey: ["addresses", subnetId] });
       qc.invalidateQueries({ queryKey: ["dns-records"] });
       qc.invalidateQueries({ queryKey: ["dns-group-records"] });
@@ -4363,6 +4370,10 @@ export function AddAddressModal({
           `Address allocated, but the DHCP reservation was not created: ${staticError.replace(/\.\s*$/, "")}. ` +
             "The address row was created — close this and edit the row once the cause is fixed.",
         );
+        return;
+      }
+      if (changed) {
+        setSavedNote(changed);
         return;
       }
       onClose();
@@ -4409,6 +4420,15 @@ export function AddAddressModal({
     hostname && selectedZone
       ? `${hostname}.${selectedZone.name.replace(/\.$/, "")}`
       : null;
+
+  if (savedNote)
+    return (
+      <SavedNoticeModal
+        title="Address saved"
+        notes={[savedNote]}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal title="Allocate IP Address" onClose={onClose}>
@@ -6052,12 +6072,19 @@ export function SubnetDetail({
   // needs-MAC 422 / DHCP-lease 409 / RBAC 403) — without it the cell silently
   // reverts on refetch and the operator thinks the edit saved.
   const [inlineEditError, setInlineEditError] = useState<string | null>(null);
+  // #6120 — what an inline edit or a restore changed on the reservation.
+  const [reservationNote, setReservationNote] = useState<string | null>(null);
+  const noteReservationChange = (row: IPAddress) => {
+    if (row.dhcp_static_changed && row.dhcp_static_warning)
+      setReservationNote(row.dhcp_static_warning);
+  };
   // Inline (double-click) edits of hostname / description / status on the IP
   // table.
   const inlineEditMut = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Partial<IPAddress> }) =>
       ipamApi.updateAddress(id, data),
-    onSuccess: () => {
+    onSuccess: (row) => {
+      noteReservationChange(row);
       setInlineEditError(null);
       qc.invalidateQueries({ queryKey: ["addresses"] });
       // A status edit moves the subnet's and its blocks' counts (#3325).
@@ -6252,11 +6279,8 @@ export function SubnetDetail({
   function ipPoolInfo(addr: IPAddress): { type: string; name: string } | null {
     const ipInt = ipStringToInt(String(addr.address));
     if (!Number.isFinite(ipInt)) return null;
-    for (const p of poolBounds) {
-      if (ipInt >= p.startInt && ipInt <= p.endInt)
-        return { type: p.type, name: p.name };
-    }
-    return null;
+    const p = poolCovering(poolBounds, ipInt);
+    return p ? { type: p.type, name: p.name } : null;
   }
 
   const { data: dnsDrift } = useQuery({
@@ -6507,10 +6531,13 @@ export function SubnetDetail({
     // is suppressed because those slots belong to the DHCP server, not
     // to IPAM allocation. Reserved/excluded pools still surface gaps
     // since the operator can manually allocate inside them.
+    const gapBounds = sortedPools.map((p) => ({
+      type: p.pool_type,
+      startInt: p._start,
+      endInt: p._end,
+    }));
     const gapInsideDynamicPool = (s: number, e: number) =>
-      sortedPools.some(
-        (p) => p.pool_type === "dynamic" && p._start <= s && e <= p._end,
-      );
+      poolCovering(gapBounds, s, e)?.type === "dynamic";
 
     let prevIpInt: number | null = null;
     for (const addr of sortedAddresses) {
@@ -6639,7 +6666,8 @@ export function SubnetDetail({
   const restoreAddr = useMutation({
     mutationFn: (id: string) =>
       ipamApi.updateAddress(id, { status: "allocated" }),
-    onSuccess: () => {
+    onSuccess: (row) => {
+      noteReservationChange(row);
       qc.invalidateQueries({ queryKey: ["addresses", subnet.id] });
       qc.invalidateQueries({ queryKey: ["dns-records"] });
       qc.invalidateQueries({ queryKey: ["dns-group-records"] });
@@ -7224,8 +7252,8 @@ export function SubnetDetail({
             </div>
           ) : (
             <>
-              <div className="mb-2 flex items-center gap-2 px-1">
-                <div className="min-w-0 flex-1">
+              <div className="mb-2 flex items-center gap-2 px-1 max-md:flex-wrap">
+                <div className="min-w-0 flex-1 max-md:basis-full">
                   <TagFilterChips
                     value={addressTagFilters}
                     onChange={setAddressTagFilters}
@@ -8395,6 +8423,13 @@ export function SubnetDetail({
           onClose={() => setShowOrphans(false)}
         />
       )}
+      {reservationNote && (
+        <SavedNoticeModal
+          title="Address saved"
+          notes={[reservationNote]}
+          onClose={() => setReservationNote(null)}
+        />
+      )}
       {editingAddress && (
         <EditAddressModal
           address={editingAddress}
@@ -8886,6 +8921,7 @@ export function DnsSyncModal({
               {data.missing.length === 0 &&
                 data.mismatched.length === 0 &&
                 data.stale.length === 0 &&
+                !data.blocked?.length &&
                 !result &&
                 (data.reverse_zone_skipped_reason || data.reverse_view_gap ? (
                   // Not a green check while PTRs are not where they are
@@ -8900,6 +8936,23 @@ export function DnsSyncModal({
                     ✓ In sync — no drift detected.
                   </p>
                 ))}
+
+              {/* #6090 — listed, never applied: a CNAME holds the name. */}
+              {(data.blocked?.length ?? 0) > 0 && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                  <p className="font-semibold">
+                    Name held by a CNAME ({data.blocked!.length})
+                  </p>
+                  <ul className="mt-1 space-y-1">
+                    {data.blocked!.map((b) => (
+                      <li key={`${b.ip_id}:${b.zone_id}`} className="break-all">
+                        <span className="font-mono">{b.ip_address}</span>{" "}
+                        {b.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {/* #6134 — said, not silently skipped. */}
               {!!data.held_back?.length && (
@@ -10834,6 +10887,8 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const [dnsZoneTouched, setDnsZoneTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showMacHistory, setShowMacHistory] = useState(false);
+  // #6120 — what the save also changed on a DHCP reservation.
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const [pendingWarnings, setPendingWarnings] = useState<
     CollisionWarning[] | null
   >(null);
@@ -11108,7 +11163,11 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       )
         diff.status = status;
       if (Object.keys(diff).length === 0) {
-        return { updated: address, staticError: null as string | null };
+        return {
+          updated: address,
+          staticError: null as string | null,
+          changed: null as string | null,
+        };
       }
       const updated = await ipamApi.updateAddress(address.id, {
         ...(diff as Partial<IPAddress>),
@@ -11121,10 +11180,16 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       // #867 — same partial-failure contract as AddAddressModal (#516):
       // the row update is idempotent, so an unmirrored reservation is
       // retried by simply saving again once the cause is fixed.
-      const staticError = updated.dhcp_static_warning ?? null;
-      return { updated, staticError };
+      // #6120 — or what the save changed on the reservation unasked.
+      const changed = updated.dhcp_static_changed
+        ? (updated.dhcp_static_warning ?? null)
+        : null;
+      const staticError = changed
+        ? null
+        : (updated.dhcp_static_warning ?? null);
+      return { updated, staticError, changed };
     },
-    onSuccess: ({ staticError }) => {
+    onSuccess: ({ staticError, changed }) => {
       qc.invalidateQueries({ queryKey: ["addresses", address.subnet_id] });
       // A status edit moves the subnet's and its blocks' counts (#3325).
       qc.invalidateQueries({ queryKey: ["subnets"] });
@@ -11145,6 +11210,10 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
           `Address saved, but the DHCP reservation was not created: ${staticError.replace(/\.\s*$/, "")}. ` +
             "Fix the cause and press Save again to retry the reservation.",
         );
+        return;
+      }
+      if (changed) {
+        setSavedNote(changed);
         return;
       }
       onClose();
@@ -11189,6 +11258,15 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const canNmap =
     nmapPerms.can("write", "manage_nmap_scans") &&
     nmapPerms.can("read", "manage_nmap_scans");
+
+  if (savedNote)
+    return (
+      <SavedNoticeModal
+        title="Address saved"
+        notes={[savedNote]}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal title={`Edit ${address.address}`} onClose={onClose}>
@@ -12600,6 +12678,9 @@ export function BulkEditAddressesModal({
   const [editIcon, setEditIcon] = useState(false);
   const [icon, setIcon] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // What the edit changed on DHCP reservations unasked (#6120), and the rows
+  // whose DNS could not follow it (#6090).
+  const [notes, setNotes] = useState<string[]>([]);
 
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
@@ -12762,10 +12843,26 @@ export function BulkEditAddressesModal({
       qc.invalidateQueries({ queryKey: ["blocks"] });
       if (subnetId)
         qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
+      const skippedReasons = [
+        ...new Set(Object.values(res.skipped_reasons ?? {})),
+      ];
+      if (res.warnings?.length) {
+        // Stays open until read; the skipped rows are reported with it.
+        const skippedNote = res.skipped.length
+          ? [
+              [
+                `${res.updated_count} updated; ${res.skipped.length} skipped.`,
+                ...skippedReasons,
+              ].join(" "),
+            ]
+          : [];
+        setNotes([...res.warnings, ...skippedNote]);
+        return;
+      }
       if (res.skipped.length > 0) {
         // Say why (#3905): a delegate's rows outside its address set are not
         // "system/orphan rows". Older servers send no reasons.
-        const reasons = [...new Set(Object.values(res.skipped_reasons ?? {}))];
+        const reasons = skippedReasons;
         setError(
           `${res.updated_count} updated; ${res.skipped.length} skipped` +
             (reasons.length > 0 ? `. ${reasons.join(" ")}` : "."),
@@ -12796,6 +12893,15 @@ export function BulkEditAddressesModal({
     editRole ||
     editIcon ||
     editReservedUntil;
+
+  if (notes.length > 0)
+    return (
+      <SavedNoticeModal
+        title="Addresses saved"
+        notes={notes}
+        onClose={onDone}
+      />
+    );
 
   return (
     <Modal
@@ -19664,6 +19770,14 @@ export function IPAMPage() {
     setSearchParams({ block: block.id }, { replace: true });
   }
 
+  // #6207 — below md the tree folds behind a button naming the selection.
+  const selectedNet = selectedSubnet ?? selectedBlock;
+  const fold = useFoldingPane(
+    selectedNet
+      ? [selectedNet.network, selectedNet.name].filter(Boolean).join(" · ")
+      : (selectedSpace?.name ?? null),
+  );
+
   const selectedSubnetBlock = detailBlocks?.find(
     (b) => b.id === selectedSubnet?.block_id,
   );
@@ -19677,9 +19791,13 @@ export function IPAMPage() {
       : [];
 
   return (
-    <div className="flex h-full">
+    <div className="flex h-full max-md:flex-col">
       {/* ── Left tree panel ── */}
       <ResizablePane
+        fold={fold}
+        foldName={
+          selectedSubnet ? "Subnet" : selectedBlock ? "Block" : "IP space"
+        }
         storageKey="ipam"
         defaultWidth={288}
         label="Resize IP spaces tree"
@@ -19809,7 +19927,10 @@ export function IPAMPage() {
                     key={b.id}
                     type="button"
                     role="listitem"
-                    onClick={() => selectBlock(b)}
+                    onClick={() => {
+                      selectBlock(b);
+                      fold.pick();
+                    }}
                     aria-current={selectedBlock?.id === b.id || undefined}
                     className={cn(
                       "flex w-full min-w-0 items-center gap-1.5 rounded px-2 py-1 text-left text-xs hover:bg-muted",
@@ -19830,7 +19951,10 @@ export function IPAMPage() {
                     key={sn.id}
                     type="button"
                     role="listitem"
-                    onClick={() => selectSubnet(sn)}
+                    onClick={() => {
+                      selectSubnet(sn);
+                      fold.pick();
+                    }}
                     aria-current={selectedSubnet?.id === sn.id || undefined}
                     className={cn(
                       "flex w-full min-w-0 items-center gap-1.5 rounded px-2 py-1 text-left text-xs hover:bg-muted",
@@ -19869,9 +19993,19 @@ export function IPAMPage() {
               selectedSubnetId={selectedSubnet?.id ?? null}
               selectedBlockId={selectedBlock?.id ?? null}
               isSpaceSelected={selectedSpace?.id === space.id}
-              onSelectSpace={() => selectSpace(space)}
-              onSelectSubnet={selectSubnet}
-              onSelectBlock={selectBlock}
+              onSelectSpace={() => {
+                selectSpace(space);
+                fold.pick();
+              }}
+              onSelectSubnet={(sn) => {
+                selectSubnet(sn);
+                // null: the tree deleted the selected subnet; stay open.
+                if (sn) fold.pick();
+              }}
+              onSelectBlock={(bl) => {
+                selectBlock(bl);
+                fold.pick();
+              }}
               filter={treeFilter}
               onHiddenChange={onSpaceHiddenChange}
             />
@@ -19907,7 +20041,13 @@ export function IPAMPage() {
       </ResizablePane>
 
       {/* ── Right detail panel ── */}
-      <div className="flex flex-1 flex-col overflow-hidden">
+      <div
+        {...fold.detailProps}
+        className={cn(
+          "flex flex-1 flex-col overflow-hidden",
+          fold.detailClassName,
+        )}
+      >
         {selectedSubnet ? (
           <SubnetDetail
             subnet={selectedSubnet}

@@ -1606,6 +1606,11 @@ subnet) and `freshness_s`.
   wins: the lease's last grant or renewal (`dhcp`), an address's discovery stamp
   (`arp` / `ping` / `snmp`) and `ip_mac_history` sightings. A MAC with no lease is
   not present, whatever else saw it.
+- **A sighting belongs to the MAC that was there.** An address's discovery stamp
+  stays when its MAC changes. It counts for the current MAC only if it is not
+  older than the first time that MAC was recorded on the address, and no other
+  MAC has been recorded there since. Saving an address does not move the time of
+  a sighting.
 - **Randomized MACs** (locally-administered bit set) carry `randomized: true`:
   the identity may rotate per network.
 - **Polled DHCP.** Leases from a Windows DHCP server arrive by polling, so their
@@ -1994,15 +1999,31 @@ name, the Trash refuses to restore a CNAME alias by hand (409): it would carry
 the name given up. Naming the address in Edit IP is the way back, and answers
 409 itself when another record has taken an alias's name meanwhile.
 
-**An address cannot be named after its own alias.** A name that holds a CNAME
-holds nothing else, so Edit IP answers 409, and so does creating, renaming or
-moving a DHCP reservation onto such a name (REST and the Copilot), before
-anything is written. Delete the alias first, or pick another name. A sync that
-cannot ask (an import, a DHCP pull or cutover, a lease, a restore from Trash)
-changes nothing in DNS instead: the address's records, PTR and aliases stay on
-the old name, and an import reports it in its result. Delete the alias and the
+**An address cannot be named after a CNAME** (#1441, #6090), its own alias or
+anyone else's: a name that holds a CNAME holds nothing else. Creating an
+address, Next available, Edit IP, and creating, renaming or moving a DHCP
+reservation (REST and the Copilot) answer 409 before anything is written,
+naming the record that holds the name (only the rule, to a user who cannot read
+the zone). Bulk allocate counts such a name as a name collision.
+
+What cannot be asked (a bulk zone change, an import, a DHCP pull or cutover, a
+lease, a restore from Trash) keeps the address's records, PTR and aliases on
+the **old name** until the new one can be published, and reports it where it
+has a result to report it in. Delete the CNAME and the next Sync DNS,
+auto-sync or save publishes the new name and removes the old records. An
+address with nothing published yet publishes nothing, neither A / AAAA nor PTR.
+A lease whose client asks for a CNAME's name keeps the name the address is
+already published under.
+
+The address's own CNAME alias is treated the same way. Delete the alias and the
 next sync publishes the new name. A CNAME alias you pointed somewhere else is
-treated like anyone else's CNAME: no record is written at that name.
+treated like anyone else's CNAME.
+
+A CNAME in an **additional zone** holds that zone only: the record there stays
+on the old name, with the aliases that follow it, while the other zones move.
+While an address is held, an alias added to it points at the name still
+published, and removing an additional zone from it still removes the record
+there. A bulk edit that leaves addresses held stays open until you close it.
 
 **Deleting a DHCP reservation** sends all of the address's aliases, A / AAAA
 ones too, to the Trash, and frees the address without its name. They do not come
@@ -2011,11 +2032,15 @@ back by themselves; see [DHCP.md](DHCP.md) for when the Trash restores them
 published by Sync DNS or auto-sync, however it got that way (a released
 reservation, an expired `reserved` hold, a MAC that discovery filled in on a free
 address you had named). Sync DNS lists it under **Free addresses not published**
-instead of **Missing** (#6134).
+instead of **Missing** (#6134). No Sync DNS commit creates a record for it,
+whatever the request names: an API client that lists it in `create_for_ip_ids`
+gets the reason in `errors`, and the rest of the request is applied (#6306).
 
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
-points it at the current name.
+points it at the current name. It lists an address whose name a CNAME holds
+under **Name held by a CNAME**, with the reason, and offers nothing to create,
+change or remove for it.
 
 ### ✅ 15.7 IP Alias Refresh + Delete Confirmation
 
@@ -2532,6 +2557,10 @@ rerun reaches the rest and ``instances_remaining`` says how many,
 ``SubnetCreate.template_id`` add optional pre-fill on the create
 paths; carrier rows now carry an ``applied_template_id`` SET-NULL
 FK so a "reapply across instances" sweep can find every row touched.
+A carrier gets that link only when the caller could make the forced
+stamp themselves (and, for a block layout, the carve); otherwise the
+apply or create still writes what it was allowed to and the apply
+response says ``instance_recorded: false``.
 Block templates with ``child_layout`` carve sub-subnets sequentially
 on apply (and on create); idempotent — sub-subnets already at a
 target CIDR are skipped. Admin → Platform → IPAM Templates page

@@ -23,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import decrypt_str
+from app.core.json_equality import json_equal
 from app.models.audit import AuditLog
 from app.models.ddi_mirror import DDIMirrorObject, DDIMirrorTarget
 from app.services.ddi_mirror.base import (
@@ -90,7 +91,7 @@ def _same(row: DDIMirrorObject, o: SourceObject) -> bool:
         and row.view == o.view
         and row.value == o.value
         and row.comment == o.comment
-        and row.data == o.data
+        and json_equal(row.data, o.data)
     )
 
 

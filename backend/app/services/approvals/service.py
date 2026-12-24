@@ -37,6 +37,7 @@ from app.models.audit import AuditLog
 from app.models.auth import Group, User
 from app.models.change_request import CHANGE_REQUEST_ORIGINS, ChangeRequest
 from app.services.api_token_scopes import enforce_operation_token_scope
+from app.services.dhcp import sync_notes
 
 logger = structlog.get_logger(__name__)
 
@@ -1422,7 +1423,10 @@ async def approve_change_request(
             db, cr, approver=approver, request=request, note=note
         ) as approval_audit:
             async with collecting_wakes():
-                result = await op.apply(db, approver, args)
+                # #6120 - the requester reads the result too, and may not read
+                # what the approver can: a reservation note names no values.
+                with sync_notes.values_hidden(requester_id != approver.id):
+                    result = await op.apply(db, approver, args)
     except OperationPermissionError as exc:
         await _safe_rollback(db)
         raise DecisionForbidden(str(exc)) from exc

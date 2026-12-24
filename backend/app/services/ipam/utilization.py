@@ -21,7 +21,7 @@ import ipaddress
 import uuid
 from collections.abc import Iterable
 
-from sqlalchemy import ColumnElement, and_, func, not_, select
+from sqlalchemy import ColumnElement, and_, func, not_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPAddress, Subnet
@@ -58,6 +58,22 @@ def _counting_row_at(alias: str, address_sql: str) -> str:
         "AND a.status != 'available' AND a.status != 'broadcast' "
         "AND NOT (a.status = 'network' AND family(a.address) = 4))"
     )
+
+
+async def disable_jit_for_transaction(db: AsyncSession) -> None:
+    """Turn PostgreSQL's JIT off until the current transaction ends (#6314).
+
+    Call it before summing ``block_subnet_contribution_sql``. The planner
+    estimates a block at the average number of subnets per block, so once a
+    few blocks hold thousands the statement's cost passes ``jit_above_cost``
+    for every block, and compiling it takes many times longer than running
+    it, on each IPAM write, under the audit-chain lock.
+
+    ``SET LOCAL`` in the transaction, not a connection startup parameter or a
+    server setting: it also reaches an external database, and a connection
+    pooler may refuse a startup parameter it does not know.
+    """
+    await db.execute(text("SET LOCAL jit = off"))
 
 
 def block_subnet_contribution_sql(alias: str = "s") -> str:

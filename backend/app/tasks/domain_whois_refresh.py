@@ -105,7 +105,7 @@ async def _refresh_due_async() -> dict[str, Any]:
         refreshed = 0
         unreachable = 0
         # #986 — kept apart from ``unreachable`` on purpose. A name with no
-        # registry behind it is not a failed lookup, and folding the two
+        # registry or no RDAP service (#6189) is not a failed lookup, and folding the two
         # together would report every .lan / .internal row as an
         # unreachable registry on every tick — the exact mislabelling this
         # change exists to remove.
@@ -294,8 +294,8 @@ async def _refresh_one_by_id_async(domain_id: str) -> dict[str, Any]:
             state_changed=result.state_changed,
         )
         return {
-            # #986 — "skipped" is its own status, not a failed lookup: the
-            # name has no registry behind it and never will.
+            # #986 — "skipped" is its own status, not a failed lookup: there
+            # is no server to ask about this name (#6189).
             "status": "skipped" if result.skipped_reason else "ran",
             "domain": d.name,
             "rdap_reachable": result.rdap_reachable,
