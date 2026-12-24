@@ -304,7 +304,9 @@ def test_healthy_files_are_not_restored_over(tmp_path: Path) -> None:
     assert _files(tmp_path) == before
 
 
-@pytest.mark.parametrize("live_after_cut", ["", HEADER + "new\n"], ids=["lost", "synced"])
+@pytest.mark.parametrize(
+    "live_after_cut", ["", HEADER + "new\n"], ids=["lost", "synced"]
+)
 def test_the_agent_looking_first_leaves_the_kept_copies_alone(
     tmp_path: Path, live_after_cut: str
 ) -> None:
