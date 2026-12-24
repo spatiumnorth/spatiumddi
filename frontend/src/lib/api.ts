@@ -13315,9 +13315,8 @@ export const reportSchedulesApi = {
 // ── Domain registration (RDAP / WHOIS tracking) ─────────────────────────────
 
 export type DomainWhoisState =
-  // "n/a" (#986) — the name is not under a delegated TLD, so there is no
-  // registry to query and the refresh skips it rather than reporting the
-  // registry as unreachable.
+  // "n/a" (#986, #6190) — there is nothing to ask, or nothing SpatiumDDI
+  // can read, so it is not reported as an unreachable registry.
   "n/a" | "ok" | "drift" | "expiring" | "expired" | "unreachable" | "unknown";
 
 export interface Domain {
@@ -13342,6 +13341,25 @@ export interface Domain {
   registrar_provider_id: string | null;
   /** #986 — TLD scope of the name; non-public means RDAP is skipped. */
   name_scope?: ZoneNameScope;
+  /** Why the state is "n/a"; null otherwise. */
+  whois_na_reason?:
+    | "reserved"
+    | "reverse"
+    | "undelegated"
+    | "no_rdap_service"
+    | "whois_unsupported_format"
+    | "whois_terms_forbid"
+    | null;
+  /** #6190 — where the registration facts came from, and when. */
+  data_source?: "rdap" | "whois" | null;
+  data_fetched_at?: string | null;
+  /** Why the last WHOIS attempt produced nothing. */
+  lookup_error?: string | null;
+  lookup_server?: string | null;
+  /** Fields this registry's answers never carry. */
+  unpublished_fields?: string[];
+  /** The registry forbids automated lookups: only Refresh updates the row. */
+  manual_refresh_only?: boolean;
   created_at: string;
   modified_at: string;
 }
@@ -13391,8 +13409,15 @@ export const domainsApi = {
   update: (id: string, body: DomainUpdate) =>
     api.put<Domain>(`/domains/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/domains/${id}`),
-  refreshWhois: (id: string) =>
-    api.post<Domain>(`/domains/${id}/refresh-whois`).then((r) => r.data),
+  /** ``bulk``: one of a batch, so a manual-only registry is not asked. */
+  refreshWhois: (id: string, opts: { bulk?: boolean } = {}) =>
+    api
+      .post<Domain>(
+        `/domains/${id}/refresh-whois`,
+        undefined,
+        opts.bulk ? { params: { bulk: true } } : undefined,
+      )
+      .then((r) => r.data),
   bulkDelete: (ids: string[]) =>
     api
       .post<{ deleted: number }>("/domains/bulk-delete", { ids })

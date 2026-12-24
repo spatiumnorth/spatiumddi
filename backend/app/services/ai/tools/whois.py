@@ -8,8 +8,9 @@ Three tools, all wrapping existing helpers:
 * ``lookup_whois_domain`` — IANA RDAP bootstrap → registry → domain
   lookup (same shape the WHOIS panel on the Domains page renders).
 
-All three are ``default_enabled=False`` — they make outbound HTTP
-requests to public RDAP servers, which some operators (air-gapped /
+All three are ``default_enabled=False`` — they make outbound requests to
+public RDAP servers (and, for a domain whose TLD has none it can use, to the
+registry's port-43 WHOIS server, #6190), which some operators (air-gapped /
 strict egress) want to opt into explicitly. Surfaces with a clear
 ``[disabled]`` annotation in the LLM's tool catalog when off. Each also
 spends the caller's ``offprem`` network-tool budget, shared with the
@@ -18,14 +19,19 @@ Tools page's whois / DNS-propagation routes.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import User
+from app.services import whois
 from app.services.ai.tools.base import register_tool
-from app.services.rdap import lookup_domain
+from app.services.dns.name_scope import classify_zone_name
+from app.services.dns.tld_registry import effective_registry
+from app.services.domain_refresh import lookup_unlisted, unpublished_fields
+from app.services.rdap import lookup_domain, rdap_service_state
 from app.services.rdap_asn import lookup_asn
 from app.services.rdap_ip import lookup_ip
 
@@ -160,27 +166,73 @@ class LookupWhoisDomainArgs(BaseModel):
         "Look up the public WHOIS / RDAP record for a domain name — "
         "answers 'who owns this domain?'. Returns the registrar, the "
         "registrant org, expiry / creation / updated dates, the "
-        "DNSSEC status, and the published nameservers. Same path the "
-        "Domains page already uses for refresh, so the result reflects "
-        "what your registrar shows."
+        "DNSSEC status, and the published nameservers. Uses RDAP (.io and "
+        ".de at the registry's own server), or port-43 WHOIS where there is "
+        "no usable RDAP service (.edu, .us, .me, and .io / .de when their "
+        "server cannot be reached); ``source`` says which and ``fetched_at`` when. .edu is "
+        "not looked up here: its registry forbids automated lookups, so only "
+        "a person's Refresh WHOIS on the Domains page asks it (``list_domains`` "
+        "shows what was last read). "
+        ".co is not available (the registry forbids storing its data). "
+        "Fields named in ``unpublished_fields`` are never published by that "
+        "registry. Same path the Domains page uses for refresh."
     ),
     args_model=LookupWhoisDomainArgs,
     category="ops",
     default_enabled=False,
 )
 async def lookup_whois_domain(
-    db: AsyncSession,  # noqa: ARG001
+    db: AsyncSession,
     user: User,  # noqa: ARG001
     args: LookupWhoisDomainArgs,
 ) -> dict[str, Any]:
     result = await lookup_domain(args.name)
+    source = "rdap"
+    if result is None and await rdap_service_state(args.name) == "absent":
+        tlds = (await effective_registry(db)).tlds
+        if classify_zone_name(args.name, tlds=tlds).scope == "public":
+            source = "whois"
+            tld = whois.tld_of(args.name.strip())
+            if tld in whois.STORAGE_FORBIDDEN:
+                return {
+                    "name": args.name,
+                    "whois_na_reason": "whois_terms_forbid",
+                    "detail": (
+                        f"Registration data is not available for .{tld}: the registry's "
+                        "terms do not allow SpatiumDDI to store it, so no lookup is made."
+                    ),
+                }
+            # A model or an MCP client calling a tool is not a person
+            # pressing Refresh, which is all this registry allows.
+            if whois.is_manual_only(args.name.strip()):
+                return {
+                    "name": args.name,
+                    "manual_refresh_only": True,
+                    "detail": (
+                        f"The .{tld} registry does not allow automated lookups, so none "
+                        "was made. Press Refresh WHOIS on the domain under Domains "
+                        "(add it there first); list_domains shows what was last read."
+                    ),
+                }
+            outcome = await lookup_unlisted(args.name)
+            source = outcome.source
+            if outcome.skipped is not None:
+                return {"name": args.name, "error": outcome.skipped}
+            if outcome.error is not None:
+                return {
+                    "name": args.name,
+                    "source": source,
+                    "lookup_error": outcome.error,
+                    "lookup_server": outcome.server,
+                    "error": f"{source.upper()} lookup failed: {outcome.error}.",
+                }
+            result = outcome.parsed
     if result is None:
         return {
             "name": args.name,
             "error": (
-                "RDAP lookup failed — the TLD may not have an RDAP server, "
-                "the domain may not exist, or the registry returned a non-2xx. "
-                "Some legacy ccTLDs still only support port-43 WHOIS."
+                "Lookup failed — the domain may not exist, the registry may have "
+                "returned a non-2xx, or IANA's RDAP registry could not be loaded."
             ),
         }
 
@@ -196,7 +248,11 @@ async def lookup_whois_domain(
         "expires_at": _iso("expires_at"),
         "last_renewed_at": _iso("last_renewed_at"),
         "nameservers": result.get("nameservers", []),
+        # None: the registry's WHOIS answer says nothing about DNSSEC.
         "dnssec_signed": result.get("dnssec_signed", False),
+        "source": source,
+        "fetched_at": datetime.now(UTC).isoformat(),
+        "unpublished_fields": unpublished_fields(source, result.get("raw")),
     }
 
 

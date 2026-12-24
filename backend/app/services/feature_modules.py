@@ -155,7 +155,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="network.domains",
         label="Domains",
         group="Network",
-        description="Domain registration records — registrar, expiry, DNSSEC and nameserver drift. Each row is refreshed from public RDAP registries (an off-prem lookup of the domain name) on creation and every 24 h. Off on a fresh install (nothing is sent), but on by default wherever Domain records already exist; turn this off to stop all of that traffic and hide the Domains pages and API.",
+        description="Domain registration records — registrar, expiry, DNSSEC and nameserver drift. Each row is refreshed from the public registry (RDAP, or port-43 WHOIS where the TLD has no usable RDAP service: an off-prem lookup of the domain name) on creation and every 24 h (.edu only when you press Refresh WHOIS). Off on a fresh install (nothing is sent), but on by default wherever Domain records already exist; turn this off to stop all of that traffic and hide the Domains pages and API.",
         default_enabled=False,
         default_on_if_rows_in="domain",
     ),
