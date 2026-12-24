@@ -2100,6 +2100,7 @@ async def enqueue_record_op(
     # ``wake_publishing`` dependency flushes it after the outer commit.
     collect_wake(dns_group_channel(zone.group_id))
     await reassert_ptrs_after_a_deletes(db, zone, primary, [{"op": op, "record": record}])
+    await _republish_refused_apex_ns(db, zone, [{"op": op, "record": record}])
     # Return the primary's op when the primary is among the enabled servers,
     # else the first enabled agent's op. The return must be truthy whenever we
     # actually enqueued something — a disabled primary + enabled secondary still
@@ -2262,7 +2263,115 @@ async def _fanout_agent_ops(
     # next poll instead of the belt-and-braces tick. Flushed after the outer
     # commit by the request's ``wake_publishing`` dependency.
     collect_wake(dns_group_channel(zone.group_id))
+    await _republish_refused_apex_ns(db, zone, ops)
     return result
+
+
+async def refused_zone_changes(
+    db: AsyncSession, server_ids: Collection[uuid.UUID], zone_name: str
+) -> dict[uuid.UUID, list[DNSRecordOp]]:
+    """Per server, the ops of ``zone_name`` it answered with an error and has
+    not applied since (#6242): the ones still retried, and the latest apex NS
+    op when it has failed for good (the record stays unpublished)."""
+    if not server_ids:
+        return {}
+    where = (DNSRecordOp.server_id.in_(list(server_ids)), DNSRecordOp.zone_name == zone_name)
+    retried = (
+        await db.execute(
+            select(DNSRecordOp)
+            .where(
+                *where,
+                DNSRecordOp.state.in_(QUEUED_OP_STATES),
+                DNSRecordOp.last_error.is_not(None),
+            )
+            .order_by(DNSRecordOp.created_at, DNSRecordOp.seq)
+            .limit(20)
+        )
+    ).scalars()
+    apex_ns = (
+        await db.execute(
+            select(DNSRecordOp)
+            .where(*where, _op_type_sql() == "NS", _op_name_sql() == "@")
+            .distinct(DNSRecordOp.server_id)
+            .order_by(DNSRecordOp.server_id, DNSRecordOp.created_at.desc(), DNSRecordOp.seq.desc())
+        )
+    ).scalars()
+    out: dict[uuid.UUID, list[DNSRecordOp]] = {}
+    for op in [*retried, *(o for o in apex_ns if o.state == "failed" and o.last_error)]:
+        out.setdefault(op.server_id, []).append(op)
+    return out
+
+
+async def _republish_refused_apex_ns(
+    db: AsyncSession, zone: DNSZone, ops: list[dict[str, Any]]
+) -> None:
+    """Queue the apex NS again when ``ops`` add the address it was missing (#6242).
+
+    named refuses an update that leaves an apex NS with no address in the zone,
+    so the NS op failed; the address alone does not bring the record back until
+    the next full render, and a ``failed`` op is never sent again. Queued after
+    the address op, and only when the latest NS op of some server was answered
+    with an error: one that is merely not acknowledged yet (the NS and its
+    address saved together, say) is on its way already.
+    """
+    origin = zone.name.lower() if zone.name.endswith(".") else zone.name.lower() + "."
+
+    def _absolute(name: str) -> str:
+        n = name.strip().lower()
+        if n in ("", "@"):
+            return origin
+        return n if n.endswith(".") else f"{n}.{origin}"
+
+    added = {
+        _absolute(str(o["record"].get("name") or "@"))
+        for o in ops
+        if o["op"] in ("create", "update")
+        and str(o["record"].get("type") or "").upper() in ("A", "AAAA")
+    }
+    if not added or zone.zone_type != "primary":
+        return
+    apex_ns = (
+        (
+            await db.execute(
+                select(DNSRecord)
+                .where(
+                    DNSRecord.zone_id == zone.id,
+                    func.lower(DNSRecord.name).in_(("@", "", origin)),
+                    func.upper(DNSRecord.record_type) == "NS",
+                    DNSRecord.deleted_at.is_(None),
+                )
+                .order_by(DNSRecord.value)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    targets = {_absolute(r.value) for r in apex_ns}
+    if not any(
+        t in added or any(a.startswith("*.") and t.endswith(a[1:]) for a in added) for t in targets
+    ):
+        return
+    latest = await db.execute(
+        select(DNSRecordOp.state, DNSRecordOp.last_error)
+        .where(
+            DNSRecordOp.server_id.in_(
+                select(DNSServer.id).where(DNSServer.group_id == zone.group_id)
+            ),
+            DNSRecordOp.zone_name == zone.name,
+            _op_type_sql() == "NS",
+            _op_name_sql().in_(("@", origin)),
+        )
+        .distinct(DNSRecordOp.server_id)
+        .order_by(DNSRecordOp.server_id, DNSRecordOp.created_at.desc(), DNSRecordOp.seq.desc())
+    )
+    if not any(
+        error is not None and state in ("failed", *QUEUED_OP_STATES)
+        for state, error in latest.all()
+    ):
+        return
+    await enqueue_record_op(
+        db, zone, "update", record_op_payload(apex_ns[0]), target_serial=bump_zone_serial(zone)
+    )
 
 
 async def enqueue_agent_record_ops(

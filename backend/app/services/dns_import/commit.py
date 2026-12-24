@@ -55,7 +55,14 @@ from app.services.dns_import.soa_mailbox import (
 from app.services.ipam.zone_binding import prune_zone_ids
 
 from . import cname_check
-from .apex_ns import ApexNsPolicy, group_names, is_apex_ns_warning, replace_apex_ns
+from .apex_ns import (
+    ApexNsPolicy,
+    group_names,
+    is_apex_ns_warning,
+    is_unaddressed_ns_warning,
+    replace_apex_ns,
+    unaddressed_ns_warning,
+)
 from .canonical import (
     REPLICA_ZONE_TYPES,
     ConflictAction,
@@ -800,7 +807,11 @@ async def commit_import(
     # so drop it here too rather than trust the preview.
     drop_alias = drivers == {"powerdns"} and not await group_can_resolve_alias(db, target_group_id)
     # The CNAME-rule warnings are recomputed below from the zones as committed.
-    warnings = [w for w in preview.warnings if not cname_check.is_cname_warning(w)]
+    warnings = [
+        w
+        for w in preview.warnings
+        if not cname_check.is_cname_warning(w) and not is_unaddressed_ns_warning(w)
+    ]
     # #1892 — "replace" swaps an imported apex NS naming a host outside the
     # group for the group's own servers; "keep" (default) imports it as is.
     apex_names = await group_names(db, target_group_id) if apex_ns_policy == "replace" else None
@@ -824,6 +835,9 @@ async def commit_import(
                 # The plan's preview warning said to commit with "replace";
                 # done, so it no longer belongs in the result.
                 warnings = [w for w in warnings if not is_apex_ns_warning(w, parsed.name)]
+        # #6242 — judged on the records as committed, like the CNAME rule.
+        if bind9_target and (ns_warning := unaddressed_ns_warning(parsed)):
+            warnings.append(ns_warning)
         if parsed.soa is not None and parsed.soa.primary_ns:
             mname = parsed.soa.primary_ns.rstrip(".")
             if mname and primary_ns_error(mname) is not None:

@@ -13,6 +13,7 @@ import {
 } from "@/lib/api";
 import { FormError } from "@/components/ui/form-error";
 import { Field } from "@/components/ui/field";
+import { ZoneWarning } from "./ZoneWarnings";
 
 const STATUS_LABEL: Record<ApplyTemplateStatus, string> = {
   add: "Add",
@@ -58,6 +59,7 @@ export function ApplyTemplateModal({
   const [params, setParams] = useState<Record<string, string>>({});
   const [preview, setPreview] = useState<ApplyTemplatePreview | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  const [zoneWarning, setZoneWarning] = useState("");
 
   const templates = useMemo(
     () => (catalog?.templates ?? []).filter((t) => t.record_count > 0),
@@ -73,6 +75,7 @@ export function ApplyTemplateModal({
     setParams(seed);
     setPreview(null);
     setDone(null);
+    setZoneWarning("");
   }
 
   const previewMut = useMutation({
@@ -84,6 +87,7 @@ export function ApplyTemplateModal({
     onSuccess: (p) => {
       setPreview(p);
       setDone(null);
+      setZoneWarning("");
     },
   });
 
@@ -98,6 +102,7 @@ export function ApplyTemplateModal({
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });
       setPreview(null);
+      setZoneWarning(r.zone_warning ?? "");
       setDone(
         `Added ${r.created} record${r.created === 1 ? "" : "s"}` +
           (r.present ? `; ${r.present} already present` : "") +
@@ -221,6 +226,7 @@ export function ApplyTemplateModal({
                 </div>
               )}
 
+              {zoneWarning && <ZoneWarning text={zoneWarning} />}
               {done && (
                 <p
                   role="status"
