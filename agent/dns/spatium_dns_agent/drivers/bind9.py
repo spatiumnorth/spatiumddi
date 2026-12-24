@@ -1502,6 +1502,32 @@ def _labels_are_host_names(origin: str) -> bool:
     return not body or all(_HOST_LABEL_RE.match(label) for label in body.split("."))
 
 
+def _ns_target_has_address(target: str, origin: str, owners: dict[str, set[str]]) -> bool:
+    """True when named accepts ``target``, a name inside ``origin``, as a name
+    server at the apex (#6242). The control plane's copy, with the rules, is
+    ``ns_target_has_address`` in ``app.services.dns.zone_apex``."""
+    target, origin = target.lower(), origin.lower()
+    labels = target.removesuffix("." + origin).split(".") if target != origin else []
+    ancestors = [".".join([*labels[i:], origin]) for i in range(len(labels), 0, -1)]
+    for name in ancestors:
+        types = owners.get(name, set())
+        if "NS" in types and name != origin:
+            return True
+        if "DNAME" in types:
+            return False
+    types = owners.get(target, set())
+    if target != origin and "NS" in types:
+        return True
+
+    def _exists(name: str) -> bool:
+        return name in owners or any(o.endswith("." + name) for o in owners)
+
+    if not _exists(target):
+        closest = next((n for n in reversed(ancestors) if _exists(n)), origin)
+        types = owners.get(f"*.{closest}", set())
+    return "CNAME" not in types and bool(types & {"A", "AAAA"})
+
+
 class ZoneApex(NamedTuple):
     """What a zone file opens with — see ``_zone_apex``."""
 
@@ -1596,10 +1622,21 @@ def _zone_apex(zone: dict[str, Any]) -> ZoneApex:
     )
     if placeholder_glue:
         notes.append(("placeholder", placeholder))
-    for n in declared_ns:
-        low = n.lower()
-        if _inside(n, origin) and low not in addressed and low != placeholder.lower():
-            notes.append(("unaddressed_ns", n))
+    # An address of its own settles it. Only for the rest is every name of the
+    # zone indexed: this runs on every render, and a zone can be very large.
+    bare = [
+        n
+        for n in declared_ns
+        if _inside(n, origin) and n.lower() != placeholder.lower() and n.lower() not in addressed
+    ]
+    if bare:
+        owners: dict[str, set[str]] = {}
+        for rec in zone.get("records") or []:
+            owner = _zone_file_name(str(rec.get("name") or ""), origin).lower()
+            owners.setdefault(owner, set()).add(str(rec.get("type") or "").upper())
+        notes.extend(
+            ("unaddressed_ns", n) for n in bare if not _ns_target_has_address(n, origin, owners)
+        )
 
     mname = primary_ns or (declared_ns[0] if declared_ns else placeholder)
     rname = admin or rname_fallback
