@@ -1003,6 +1003,9 @@ export interface IPAddress {
   // ``static_dhcp`` row could not be mirrored into a DHCP reservation
   // server-side (no scope, several scopes, or a conflict).
   dhcp_static_warning?: string | null;
+  // #6120 — true when ``dhcp_static_warning`` says what the save also changed
+  // on the reservation, rather than why none was written.
+  dhcp_static_changed?: boolean;
   // True when this row is a dynamic-lease mirror created by the DHCP
   // lease-pull task. Such rows are read-only in the UI — the DHCP server
   // owns their state and any edit would get overwritten on the next pull.
@@ -2228,6 +2231,8 @@ export const ipamApi = {
         dns_cleared: string[];
         /** Why each skipped row was skipped, keyed by id (#3905). */
         skipped_reasons?: Record<string, string>;
+        /** What the edit changed on DHCP reservations unasked (#6120). */
+        warnings?: string[];
       }>(`/ipam/addresses/bulk-edit`, data)
       .then((r) => r.data),
   backfillReverseZonesSpace: (spaceId: string) =>
@@ -2471,6 +2476,8 @@ export interface AddressImportCommitResponse {
   skipped: number;
   dns_synced: number;
   errors: string[];
+  /** Reservation sync refusals, and what it changed unasked (#6120). */
+  dhcp_warnings?: string[];
 }
 
 export type ImportStrategy = "skip" | "overwrite" | "fail";
@@ -8669,6 +8676,8 @@ export interface DHCPImportPreview {
   total_pools: number;
   total_reservations: number;
   address_family_histogram: Record<string, number>;
+  /** What commit does to the scopes' enabled state unless told (#6197). */
+  activation_note?: string | null;
 }
 
 export interface DHCPImportConflictDecision {
@@ -8686,6 +8695,7 @@ export interface DHCPImportCommitScope {
   error: string | null;
   addresses_kept?: string[];
   addresses_freed?: string[];
+  is_active?: boolean | null;
 }
 
 export interface DHCPImportCommitResult {
@@ -8717,6 +8727,8 @@ interface DHCPImportCommitBody {
   ipam_block_id?: string | null;
   plan: DHCPImportPreview;
   conflict_actions: Record<string, DHCPImportConflictDecision>;
+  /** Enable the scopes as the source has them; see MIGRATION.md (#6197). */
+  enable_scopes?: boolean;
 }
 
 export const dhcpImportApi = {
@@ -10369,7 +10381,7 @@ export interface DHCPRateBucket {
   receive_drop: number | null;
   socket_drop: number | null;
   /** #2889 — DHCPv4 requests the server read and then evicted from its full
-   *  packet queue during a burst; no server counter records them. Same
+   *  packet queue during a burst; not part of `receive_drop`. Same
    *  `null` rule. Optional: a control plane older than #2889 omits it. */
   queue_evicted?: number | null;
 }
@@ -10942,6 +10954,12 @@ export const dhcpApi = {
     api
       .get<DHCPMACBlock[]>(`/dhcp/server-groups/${groupId}/mac-blocks`)
       .then((r) => r.data),
+  listServerDenyEntries: (groupId: string) =>
+    api
+      .get<
+        DHCPServerDenyEntries[]
+      >(`/dhcp/server-groups/${groupId}/mac-blocks/server-entries`)
+      .then((r) => r.data),
   createMacBlock: (groupId: string, data: DHCPMACBlockWrite) =>
     api
       .post<DHCPMACBlock>(`/dhcp/server-groups/${groupId}/mac-blocks`, data)
@@ -11219,6 +11237,9 @@ export interface DHCPStaticAssignment {
   ip_address_id: string | null;
   created_at: string;
   modified_at: string;
+  // #6120 — on a create / update: what the save changed on the reservation's
+  // IPAM address beyond what was asked for.
+  warnings?: string[];
 }
 
 /** A DHCP server observed answering on a managed segment (#370). */
@@ -11428,6 +11449,22 @@ export interface DHCPMACBlock {
   match_count: number;
   vendor: string | null;
   ipam_matches: DHCPMACBlockIPAMMatch[];
+}
+
+/** What a Windows server's Deny list holds that is not SpatiumDDI's. */
+export interface DHCPServerDenyEntries {
+  server_id: string;
+  server_name: string;
+  // Null = the list has never been read.
+  read_at: string | null;
+  enabled: boolean | null;
+  // Why the last sync failed; `entries` is then what was read before it.
+  error: string | null;
+  entries: {
+    mac_address: string;
+    description: string;
+    also_blocked: boolean;
+  }[];
 }
 
 export interface DHCPMACBlockWrite {
@@ -12938,10 +12975,17 @@ export const reportsApi = {
 
 // ── Domain registration (RDAP / WHOIS tracking) ─────────────────────────────
 
+/** #6189 — why a domain's state is "n/a". */
+export type DomainWhoisNaReason =
+  | "reserved"
+  | "reverse"
+  | "undelegated"
+  | "no_rdap_service";
+
 export type DomainWhoisState =
-  // "n/a" (#986) — the name is not under a delegated TLD, so there is no
-  // registry to query and the refresh skips it rather than reporting the
-  // registry as unreachable.
+  // "n/a" (#986, #6189) — there is no server to ask (no registry, or a
+  // registry without RDAP), so the refresh skips it rather than reporting
+  // the registry as unreachable.
   "n/a" | "ok" | "drift" | "expiring" | "expired" | "unreachable" | "unknown";
 
 export interface Domain {
@@ -12966,6 +13010,7 @@ export interface Domain {
   registrar_provider_id: string | null;
   /** #986 — TLD scope of the name; non-public means RDAP is skipped. */
   name_scope?: ZoneNameScope;
+  whois_na_reason?: DomainWhoisNaReason | null;
   created_at: string;
   modified_at: string;
 }
@@ -13489,7 +13534,7 @@ export interface DHCPMetricsPoint {
   receive_drop: number | null;
   socket_drop: number | null;
   /** #2889 — DHCPv4 requests the server read and then evicted from its full
-   *  packet queue during a burst; no server counter records them. Same
+   *  packet queue during a burst; not part of `receive_drop`. Same
    *  `null` rule. Optional: a control plane older than #2889 omits it. */
   queue_evicted?: number | null;
 }

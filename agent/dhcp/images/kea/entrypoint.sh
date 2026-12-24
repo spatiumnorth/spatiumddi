@@ -29,6 +29,8 @@
 #   - installs SIGTERM/SIGINT traps that forward to the in-flight
 #     daemon AND flip a "stopping" flag so the outer loop doesn't
 #     retry during container shutdown;
+#   - checks the lease files and repairs one Kea could not open (#6295);
+#   - records a repeated fast exit for the agent to report (#6295);
 #   - crash-counts only fast exits (<30s uptime) so we don't
 #     eventually give up on a long-running daemon that happens to
 #     die after weeks of uptime.
@@ -36,6 +38,20 @@ set -eu
 
 : "${SPATIUM_API_URL:?SPATIUM_API_URL is required}"
 : "${SPATIUM_AGENT_KEY:?SPATIUM_AGENT_KEY is required (issue #246: pairing-code exchange was removed in #170 Wave A3 — paste the long hex key directly; Application appliances receive it via the supervisor's role-compose.env automatically)}"
+
+# #6224 — have Kea wait for its sockets with poll(), not its default select().
+# When an interface Kea holds a raw (LPF) socket on goes down, the kernel
+# leaves a pending "Network is down" error on that socket. select() then
+# reports it readable for ever, Kea 3.2.1 asks how many bytes are waiting
+# (none) and never reads the error, and one CPU core stays busy until a packet
+# arrives there or Kea reloads, also after the link is back. With poll() Kea
+# sees an error event, takes the error off the socket (SO_ERROR), logs it once
+# and goes back to sleep. Both daemons inherit this, and a value already set
+# wins. Kea has no setting for it, only this variable, so the image build
+# checks Kea still reads it and scripts/kea-link-down-check.sh measures it.
+# Reported upstream as https://gitlab.isc.org/isc-projects/kea/-/work_items/5000;
+# the variable can go once a Kea release carries the fix from ISC.
+export KEA_EVENT_HANDLER_TYPE="${KEA_EVENT_HANDLER_TYPE:-poll}"
 
 # Ensure state + runtime dirs are writable by the agent user.
 mkdir -p /var/lib/spatium-dhcp-agent /var/lib/kea /run/kea /var/log/kea
@@ -74,6 +90,31 @@ KEA6_PID_FILE="/run/kea/kea-dhcp6.kea-dhcp6.pid"
 # entire container came back up with the tmpfs state intact.
 rm -f "$KEA_PID_FILE" "$KEA6_PID_FILE" 2>/dev/null || true
 
+# The lease files, v6 beside v4 as the agent derives it (config.py).
+LEASE_FILE="${KEA_LEASE_FILE:-/var/lib/kea/kea-leases4.csv}"
+LEASE_FILE6=$(printf '%s' "$LEASE_FILE" | sed 's/leases4/leases6/g')
+
+# #6295 — Kea refuses to start over a lease file whose first line is not its
+# header, so each file it reads is checked (and repaired) before EVERY start.
+# A healthy file is only read. A failure here must not keep Kea from starting.
+check_leases() {
+    # A KEA_LEASE_FILE with no "leases4" in it gives both families one name.
+    # That file is kea-dhcp4's: checked as v6, a good one would be rewritten.
+    if [ "$1" = 6 ] && [ "$2" = "$LEASE_FILE" ]; then
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    $RUN_AS python3 -m spatium_dhcp_agent.lease_repair --family "$1" "$2" \
+        || echo "kea-dhcp$1: lease file check failed, starting Kea anyway" >&2
+}
+
+# #6295 — a daemon that exits again within 30 s is recorded for the agent's
+# heartbeat, which lives too briefly in a crash loop to notice on its own.
+record_down() {
+    # shellcheck disable=SC2086
+    $RUN_AS python3 -m spatium_dhcp_agent.kea_down --family "$1" --exit-code "$2" || true
+}
+
 supervise_kea() {
     STOPPING=0
     KEA_CHILD=
@@ -86,12 +127,13 @@ supervise_kea() {
     fails=0
     while [ "$STOPPING" -eq 0 ]; do
         rm -f "$KEA_PID_FILE" 2>/dev/null || true
+        check_leases 4 "$LEASE_FILE"
         start_ts=$(date +%s)
         # shellcheck disable=SC2086  # RUN_AS is a deliberate word list, or empty
         $RUN_AS kea-dhcp4 -c "$KEA_CFG" &
         KEA_CHILD=$!
-        wait "$KEA_CHILD" || true
-        code=$?
+        code=0
+        wait "$KEA_CHILD" || code=$?
         KEA_CHILD=
         [ "$STOPPING" -eq 1 ] && break
         end_ts=$(date +%s)
@@ -101,8 +143,13 @@ supervise_kea() {
         else
             fails=$((fails + 1))
         fi
+        if [ "$fails" -ge 2 ]; then
+            record_down 4 "$code"
+        fi
         if [ "$fails" -ge 5 ]; then
             echo "kea-dhcp4 crash-looping (5x in <30s), giving up code=$code" >&2
+            # Kea can exit 0 on its own; giving up is never a success.
+            [ "$code" -ne 0 ] || code=1
             return "$code"
         fi
         echo "kea-dhcp4 exited code=$code after ${runtime}s, restarting (attempt $fails/5)" >&2
@@ -119,12 +166,13 @@ supervise_kea6() {
     fails=0
     while [ "$STOPPING" -eq 0 ]; do
         rm -f "$KEA6_PID_FILE" 2>/dev/null || true
+        check_leases 6 "$LEASE_FILE6"
         start_ts=$(date +%s)
         # shellcheck disable=SC2086  # RUN_AS is a deliberate word list, or empty
         $RUN_AS kea-dhcp6 -c "$KEA_CFG6" &
         KEA6_CHILD=$!
-        wait "$KEA6_CHILD" || true
-        code=$?
+        code=0
+        wait "$KEA6_CHILD" || code=$?
         KEA6_CHILD=
         [ "$STOPPING" -eq 1 ] && break
         end_ts=$(date +%s)
@@ -134,8 +182,13 @@ supervise_kea6() {
         else
             fails=$((fails + 1))
         fi
+        if [ "$fails" -ge 2 ]; then
+            record_down 6 "$code"
+        fi
         if [ "$fails" -ge 5 ]; then
             echo "kea-dhcp6 crash-looping (5x in <30s), giving up code=$code" >&2
+            # Kea can exit 0 on its own; giving up is never a success.
+            [ "$code" -ne 0 ] || code=1
             return "$code"
         fi
         echo "kea-dhcp6 exited code=$code after ${runtime}s, restarting (attempt $fails/5)" >&2

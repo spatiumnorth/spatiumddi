@@ -40,6 +40,18 @@ from app.services.rdap import (
 logger = structlog.get_logger(__name__)
 
 
+def whois_na_reason(whois_state: str, name_scope: str) -> str | None:
+    """Why a row sits at ``n/a``, for API clients. None for any other state.
+
+    ``reserved`` / ``reverse`` / ``undelegated`` are the name's scope. A
+    ``public`` name only reaches ``n/a`` when IANA's bootstrap names no RDAP
+    server for its TLD (#6189), so nothing extra has to be stored.
+    """
+    if whois_state != "n/a":
+        return None
+    return "no_rdap_service" if name_scope == "public" else name_scope
+
+
 @dataclass(frozen=True)
 class DomainRefreshResult:
     """Outcome of a single :func:`refresh_one_domain` call.
@@ -115,38 +127,51 @@ async def refresh_one_domain(
     # Mirrors the ASN side, where a private AS number sits at "n/a" and
     # the refresh is skipped (``tasks/asn_whois_refresh``).
     #
+    # The same holds for a delegated TLD whose registry runs no RDAP service
+    # (.edu, .io, .co — #6189): there is no server to ask.
+    #
     # TWO STAGES, and the split is the whole correctness argument.
     #
     # A ``reserved`` or ``reverse`` name is settled locally: those are
     # special-use namespaces and in-addr.arpa, which no registry has ever
     # served and none ever will, so no outbound call is made at all.
     #
-    # ``undelegated`` is NOT settled locally, because our TLD list is the
+    # Everything else is NOT settled locally, because our TLD list is the
     # one bundled with this release plus whatever the operator last
     # refreshed — a snapshot, not the truth. A TLD delegated since that
     # snapshot classifies ``undelegated`` here while RDAP would answer
     # perfectly well, and skipping it would freeze ``expires_at`` forever
     # with ``domain_expiring`` alerts sitting on data that never updates.
     # So the decision is handed to the LIVE bootstrap registry, which is
-    # authoritative and self-heals. ``unknown`` (IANA unreachable) falls
-    # through to the lookup deliberately: it must never be read as "no
-    # registry exists", which would mark the whole estate n/a in one tick.
+    # authoritative and self-heals: a TLD that gains RDAP is picked up at the
+    # next refresh. ``unknown`` (IANA unreachable) is stored as
+    # ``unreachable``: it must never be read as "no registry exists", which
+    # would mark the whole estate n/a in one tick.
+    #
+    # A skip leaves the registration facts alone, so a row whose TLD drops
+    # out of the bootstrap keeps its last known expiry date.
     #
     # The privacy win survives — a `.lan` name still reaches no registry,
     # since the bootstrap is a cached GET of one static public file that
     # a real lookup fetches anyway and that carries no domain name.
     scope = classify_zone_name(domain.name, tlds=tlds)
     skip_scope: str | None = None
+    service: str | None = None
     if scope.scope in ("reserved", "reverse"):
         skip_scope = scope.scope
-    elif scope.scope == "undelegated" and await rdap_service_state(domain.name) == "absent":
-        skip_scope = scope.scope
+    else:
+        service = await rdap_service_state(domain.name)
+        if service == "absent":
+            skip_scope = scope.scope
 
     if skip_scope is not None:
         domain.whois_last_checked_at = when
         domain.next_check_at = when + timedelta(hours=max(1, interval_hours))
         domain.whois_state = "n/a"
-        # One reason per scope. "not under a delegated top-level domain" is
+        # A row that was never looked up has nothing to drift from.
+        if not domain.actual_nameservers:
+            domain.nameserver_drift = False
+        # One reason per scope. "not in the list of top-level domains" is
         # true of `.lan` and FALSE of the other two: `example.com` is under
         # `.com` and `10.in-addr.arpa` under `.arpa`, both delegated. They
         # are skipped because nothing *registers* them, which is a different
@@ -169,10 +194,19 @@ async def refresh_one_domain(
                 "with an address block, not registered as a domain, so there "
                 "is no registration to look up."
             )
-        else:
+        elif skip_scope == "undelegated":
+            # Our TLD list is a snapshot, so say only what it and IANA show.
+            tld = domain.name.rstrip(".").rsplit(".", 1)[-1]
             reason = (
-                f"{domain.name} is not under a delegated top-level domain — "
-                "there is no registry to query."
+                f"{domain.name}: .{tld} is not in SpatiumDDI's list of top-level "
+                "domains and IANA names no RDAP server for it, so there is nothing "
+                "to query."
+            )
+        else:
+            tld = domain.name.rstrip(".").rsplit(".", 1)[-1]
+            reason = (
+                f"The registry for .{tld} offers no RDAP service, so expiry and "
+                "registrar are not available."
             )
         logger.info("domain_rdap_skipped", domain=domain.name, name_scope=skip_scope)
         return DomainRefreshResult(
@@ -186,13 +220,14 @@ async def refresh_one_domain(
             registrar_changed=False,
             nameserver_drift_before=drift_before,
             nameserver_drift_after=bool(domain.nameserver_drift),
-            nameserver_drift_changed=False,
+            nameserver_drift_changed=(drift_before != bool(domain.nameserver_drift)),
             dnssec_signed_before=dnssec_before,
             dnssec_signed_after=bool(domain.dnssec_signed),
             dnssec_signed_changed=False,
         )
 
-    parsed = await lookup_domain(domain.name)
+    # No bootstrap, no server to ask: don't try to fetch it a second time.
+    parsed = None if service == "unknown" else await lookup_domain(domain.name)
     domain.whois_last_checked_at = when
     domain.next_check_at = when + timedelta(hours=max(1, interval_hours))
 

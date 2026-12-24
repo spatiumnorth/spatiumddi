@@ -17,8 +17,7 @@ import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
 } from "@/components/ui/use-draggable-modal";
-import { TenantRefusedNote } from "@/components/tenant-refused";
-import { useTenantUser } from "@/hooks/useTenantUser";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
 
 type Scope = { space_id?: string; block_id?: string; subnet_id?: string };
 
@@ -48,11 +47,8 @@ function PopulateFromDnsModal({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // The zone list refuses every tenant user; the populate routes do not (#6027).
-  const tenantUser = useTenantUser();
   const zonesQ = useQuery({
     queryKey: ["populate-dns-zones"],
-    enabled: !tenantUser,
     queryFn: async () => {
       const groups = await dnsApi.listGroups();
       // A group the person cannot read is left out (the legend says "you can
@@ -148,7 +144,6 @@ function PopulateFromDnsModal({
                   Source zones (none ticked = every forward zone you can read)
                 </legend>
                 <div className="max-h-32 overflow-auto rounded border p-2">
-                  {tenantUser && <TenantRefusedNote what="The zone list is" />}
                   {zonesQ.isError && (
                     <p role="alert" className="text-xs">
                       <ListReadError error={zonesQ.error} what="the zones" />
@@ -329,7 +324,12 @@ export function PopulateFromDnsButton({
   onCommitted: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const gate = permissionGate(canWrite, "Requires write permission on subnets");
+  // The API refuses a tenant user the preview and the commit, as the DNS pages.
+  const tenantRefusal = useTenantRefusal();
+  const gate = permissionGate(
+    canWrite && !tenantRefusal,
+    tenantRefusal ?? "Requires write permission on subnets",
+  );
   return (
     <>
       <button
