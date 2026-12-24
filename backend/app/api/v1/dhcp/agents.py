@@ -1803,7 +1803,7 @@ async def _ingest_lease_events(
             default=None,
         )
 
-    def _end_earlier_grants(key: tuple[Any, ...], ev: Any) -> None:
+    def _end_earlier_grants(key: tuple[Any, ...], ev: Any, lease: DHCPLease) -> None:
         """A later grant of an address ends another client's lease of it (#6391).
 
         Kea holds one lease per address, so a server that reports a grant to
@@ -1813,14 +1813,20 @@ async def _ingest_lease_events(
         the ends it missed, and its old row went on holding the address
         (``address_still_held``) until it expired. This server's rows only:
         a partner's list is for the partner to report.
+
+        Start times come from Kea's clock, which can be stepped back and
+        differs between the members of a pair, so a later start is not proof
+        by itself. A grant whose own end history holds is a replay, and ends
+        only leases that have ended too: a lease with no recorded end can be
+        the one the client holds now.
         """
         ip = norm_ip(ev.ip_address)
         granted = _utc(ev.starts_at)
         ended_at = _sighting_time(ev.starts_at, now, offset)
-        for other_key, other in lease_by_key.items():
-            if other_key == key or other.state != "active":
-                continue
-            if norm_ip(str(other.ip_address)) != ip:
+        replayed = recorded_ends.holds(lease)
+        for other_key in clients_at.get(ip, ()):
+            other = lease_by_key.get(other_key)
+            if other_key == key or other is None or other.state != "active":
                 continue
             # The latest start it has had, not that of an old row of it being
             # replayed earlier in this batch.
@@ -1828,6 +1834,8 @@ async def _ingest_lease_events(
             if started is None or _utc(started) >= granted:
                 continue
             other.starts_at = started
+            if replayed and not recorded_ends.holds(other):
+                continue
             cut_short = other.expires_at is None or _utc(other.expires_at) > ended_at
             if cut_short:
                 other.expires_at = ended_at
@@ -2009,7 +2017,7 @@ async def _ingest_lease_events(
                 ),
             )
         elif ev.starts_at is not None:
-            _end_earlier_grants(key, ev)
+            _end_earlier_grants(key, ev, lease)
         upserted += 1
     # #6144 — a stored start never goes back. A restarted agent re-reads Kea's
     # lease file oldest row first, over several batches, and a start left at an

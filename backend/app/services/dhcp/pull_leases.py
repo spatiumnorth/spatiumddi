@@ -734,6 +734,20 @@ async def _pull_leases_core(
         locked_mirrors = await lock_mirror_rows(db, mirror_keys, discovered=True)
     else:
         locked_mirrors = []
+    # #6392: the ``discovered`` rows a lease takes over, asked once for the
+    # whole pull. A dry run locks nothing, so it reads them for its counts.
+    found: list[IPAddress] = [row for row in locked_mirrors if row.status == "discovered"]
+    if not apply:
+        wire_ips_all = [ip for ip, sn in wire_subnet.items() if sn is not None and ip]
+        for i in range(0, len(wire_ips_all), 5000):
+            res = await db.execute(
+                select(IPAddress).where(
+                    IPAddress.status == "discovered",
+                    IPAddress.address.in_(wire_ips_all[i : i + 5000]),
+                )
+            )
+            found.extend(res.scalars().all())
+    takeable = await discovered_rows_a_lease_may_take(db, found)
     # (subnet, mirror row, client hostname) to publish DDNS for, after the pass.
     ddns_todo: list[tuple[Subnet, IPAddress, str | None]] = []
 
@@ -882,9 +896,7 @@ async def _pull_leases_core(
                     continue
             else:
                 result.ipam_created += 1
-        elif ipam_row.auto_from_lease or ipam_row.id in await discovered_rows_a_lease_may_take(
-            db, [ipam_row]
-        ):
+        elif ipam_row.auto_from_lease or ipam_row.id in takeable:
             # Only refresh rows we own, and take over a ``discovered`` row
             # nothing of an operator's is on (#6392). Manually-allocated rows
             # are left alone — the lease + IPAM coexist.

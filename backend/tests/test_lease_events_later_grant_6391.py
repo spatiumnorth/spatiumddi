@@ -266,3 +266,33 @@ async def test_a_grant_for_a_trashed_scope_ends_nothing(
     assert (
         await db_session.execute(select(IPAddress.hostname).where(IPAddress.address == _IP))
     ).scalar_one() == "host-a"
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_grant_that_had_ended_does_not_end_a_current_lease(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+) -> None:
+    """A's start reads LATER than B's (the clock was stepped back, or the other
+    member's ran ahead). B holds the address now. A's old lines, replayed in a
+    batch of their own, must not take it from B."""
+    subnet, _block = await _ddns_subnet(db_session)
+    server, _ = await _two_agents(db_session, [subnet])
+    grant_a = _grant(_A, "host-a", timedelta(minutes=5))
+    release_a = _release(_A, "host-a")
+    await _send(concurrent_client, server, grant_a)
+    await _send(concurrent_client, server, release_a)
+    await _send(concurrent_client, server, _grant(_B, "host-b", timedelta(minutes=30)))
+    assert await _names(db_session) == {_IP: "host-b"}
+
+    await _send(concurrent_client, server, grant_a)
+    await _send(concurrent_client, server, release_a)
+
+    assert (await _states(db_session, server))[_B] == "active"
+    assert (_B, "superseded") not in await _ends(db_session, server)
+    # The row is still there. (It reads A until B renews, because B's start
+    # time says it is the older one.)
+    assert _IP in await _names(db_session)
+    await _send(concurrent_client, server, _grant(_B, "host-b", timedelta()))
+    assert await _names(db_session) == {_IP: "host-b"}
+    assert ("A", "host-b", _IP) in await _records(db_session)

@@ -141,15 +141,31 @@ async def discovered_rows_a_lease_may_take(db: Any, rows: list[IPAddress]) -> se
     for an address they saw. No person made it, so it must not keep the
     device's lease, and with it its DNS name, off the address. One that carries
     anything of an operator's stays as it is: a lease mirror is deleted when
-    its lease ends.
+    its lease ends. So does one the audit log says a person wrote to, as a bulk
+    edit that added a tag and took it off again leaves nothing on the row.
     """
     from app.services.dhcp.static_ipam import _rows_with_dependants  # noqa: PLC0415
     from app.services.e911.address_bindings import bound_ip_ids  # noqa: PLC0415
+    from app.services.integration_ownership import _operator_touched  # noqa: PLC0415
 
-    ids = [row.id for row in rows if _nothing_typed_on(row)]
-    if not ids:
-        return set()
-    return set(ids) - await _rows_with_dependants(db, ids) - set(await bound_ip_ids(db, ids))
+    candidates = [row.id for row in rows if _nothing_typed_on(row)]
+    takeable: set[Any] = set()
+    # In chunks: a first pull after a sweep can ask about a whole estate, and
+    # asyncpg refuses a statement with more than 32,767 parameters.
+    for start in range(0, len(candidates), 5000):
+        ids = candidates[start : start + 5000]
+        touched = await db.execute(
+            select(IPAddress.id).where(
+                IPAddress.id.in_(ids), _operator_touched("ip_address", IPAddress.id)
+            )
+        )
+        takeable |= (
+            set(ids)
+            - set(touched.scalars().all())
+            - await _rows_with_dependants(db, ids)
+            - set(await bound_ip_ids(db, ids))
+        )
+    return takeable
 
 
 async def lease_hostname_suppressed_subnets(

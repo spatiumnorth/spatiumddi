@@ -1797,9 +1797,9 @@ DHCPLease (not persisted long-term — cached in Redis, written to DB for histor
 
 ### Which IPAM row a lease takes
 
-A lease creates the address's IPAM row, or takes over an `available` row, an earlier lease's mirror, or a `discovered` row nobody has edited (#6392): no name other than a reverse-DNS one, no description, tags, custom fields, owner, role, DNS records or registry record on it. Any other row is left as it is.
+A lease creates the address's IPAM row, or takes over an `available` row, an earlier lease's mirror, or a `discovered` row nobody has edited (#6392): no name other than a reverse-DNS one, no description, tags, custom fields, owner, role, DNS records or registry record on it, and no audit-log entry by a person. Any other row is left as it is.
 
-A grant of an address to another client ends the earlier client's lease on the reporting server (#6391): Kea holds one lease per address, and a member of an HA pair that was away while the address changed hands gets the current lease from its partner, not the end it missed.
+A grant of an address to another client ends the earlier client's lease on the reporting server (#6391): Kea holds one lease per address, and a member of an HA pair that was away while the address changed hands gets the current lease from its partner, not the end it missed. Start times are Kea's clock, so a replayed grant whose end is already in history ends only leases that have ended too. A lease released while a member was away, whose address no other client took, stays on that member's list until it expires.
 
 ### DDNS on renewal (#3776)
 

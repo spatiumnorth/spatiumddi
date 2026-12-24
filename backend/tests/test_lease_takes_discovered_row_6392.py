@@ -12,9 +12,11 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit import AuditLog
+from app.models.auth import User
 from app.models.feature_module import FeatureModule
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp import pull_leases
@@ -187,3 +189,76 @@ async def test_the_windows_lease_pull_takes_a_discovered_row_too(
     await db_session.refresh(mirror)
     expected = ("discovered", False, None) if edited else ("dhcp", True, "win")
     assert (mirror.status, mirror.auto_from_lease, mirror.hostname) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_row_a_person_touched_and_emptied_again_is_left_alone(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+) -> None:
+    """Bulk edit stamps no ``user_modified_at``. A tag added and removed again
+    leaves nothing on the row, but the audit log says a person had it."""
+    server, subnet = await _setup(concurrent_client, db_session)
+    await _found(db_session, subnet)
+    row = await _row(db_session)
+    user = User(username="op", email="op@example.test", display_name="op", hashed_password="x")
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(
+        AuditLog(
+            user_id=user.id,
+            user_display_name="op",
+            auth_source="local",
+            action="update",
+            resource_type="ip_address",
+            resource_id=str(row.id),
+            resource_display=_IP,
+            result="success",
+        )
+    )
+    await db_session.commit()
+
+    await _send(concurrent_client, server, _lease())
+
+    assert (await _row(db_session)).status == "discovered"
+    assert await _records(db_session) == []
+
+
+@pytest.mark.asyncio
+async def test_the_windows_lease_pull_reads_discovered_rows_once(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Thousands of swept rows must not cost a set of queries each."""
+    server, _other, _scope, subnet, _mirror = await _pair(db_session)
+    wire = []
+    for n in range(100, 140):
+        address = f"10.40.0.{n}"
+        db_session.add(
+            IPAddress(
+                subnet_id=subnet.id,
+                address=address,
+                status="discovered",
+                last_seen_at=datetime.now(UTC),
+            )
+        )
+        wire.append({"ip_address": address, "mac_address": f"aa:bb:cc:00:01:{n:02x}"})
+    await db_session.commit()
+    monkeypatch.setattr(pull_leases, "get_driver", lambda _name: _StubDriver(wire))
+    monkeypatch.setattr(pull_leases, "is_agentless", lambda _name: True)
+    calls: list[int] = []
+    real = pull_leases.discovered_rows_a_lease_may_take
+
+    async def _counted(db: Any, rows: list[IPAddress]) -> set[Any]:
+        calls.append(len(rows))
+        return await real(db, rows)
+
+    monkeypatch.setattr(pull_leases, "discovered_rows_a_lease_may_take", _counted)
+    await pull_leases.pull_leases_from_server(db_session, server, apply=True)
+    await db_session.commit()
+
+    assert len(calls) == 1
+    taken = await db_session.scalar(
+        select(func.count()).select_from(IPAddress).where(IPAddress.status == "dhcp")
+    )
+    assert taken >= len(wire)
