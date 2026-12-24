@@ -14,10 +14,10 @@ that buffer is now the spool's byte cap (trim oldest, counted on the
 heartbeat). ``AGENT_SPOOL_ENABLED=false`` falls back to the pre-#1077
 in-memory retry buffer.
 
-Kea memfile CSV format (v4)::
+Kea memfile CSV format (v4, header read off a live Kea 3.2.1)::
 
     address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,
-    hostname,state,user_context,hwtype,hwaddr_source,pool_id
+    hostname,state,user_context,pool_id
 
 ``state`` values: 0=default (active), 1=declined, 2=expired-reclaimed,
 3=released (Kea 3.0 lease affinity).
@@ -45,8 +45,10 @@ from __future__ import annotations
 
 import csv
 import io
+import ipaddress
 import math
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -130,6 +132,59 @@ def _is_deletion(valid_lifetime: int) -> bool:
     return valid_lifetime == 0
 
 
+# Six octets, as Kea writes a hardware address. It can record other lengths
+# (InfiniBand's is 20); the control plane's ``macaddr`` column takes only this.
+_MAC_RE = re.compile(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}")
+
+
+def _is_address(ip: str, version: int) -> bool:
+    try:
+        return ipaddress.ip_address(ip).version == version
+    except ValueError:
+        return False
+
+
+def _bad_identity(row: list[str], version: int) -> bool:
+    """A data row the parsers drop because its address or MAC does not parse."""
+    columns, mac_column = (10, 1) if version == 4 else (14, 12)
+    if len(row) < columns or row[0].startswith("address"):
+        return False
+    mac = row[mac_column].strip()
+    # A v6 lease is keyed on its DUID, so a bad MAC does not cost the row.
+    bad_mac = version == 4 and bool(mac) and not _MAC_RE.fullmatch(mac)
+    return bad_mac or not _is_address(row[0].strip(), version)
+
+
+def _without_zero_bytes(data: str, lifetime_column: int) -> str:
+    """Drop the lines a power cut damaged with zero bytes (#6280).
+
+    The file's new length reaches the disk and the data does not, so it reads
+    back as a run of zero bytes, and the first row Kea appends after the
+    restart starts on the same line, behind them. What follows the last zero
+    byte can as well be the END of an older row, and nothing in it tells the
+    two apart: ``192.168.1.5,…`` cut to ``2.168.1.5,…`` keeps every column and
+    names another address. So no lease is read off a damaged line (Kea drops
+    the whole line when it loads the file, too): the caller asks Kea's own
+    lease table instead. A removal (``valid_lifetime`` 0) is the exception,
+    since that table no longer holds it, and one with a wrong address matches
+    no lease and creates none.
+
+    Done before the CSV parse: a run longer than ``csv.field_size_limit``
+    raises there, after the read offset has moved past the whole chunk.
+    """
+    lines = data.split("\n")
+    damaged = sum("\0" in line for line in lines)
+    log.warning("lease_file_zero_bytes_skipped", lines=damaged, zero_bytes=data.count("\0"))
+    kept = []
+    for line in lines:
+        if "\0" in line:
+            line = line.rpartition("\0")[2]
+            if line.split(",")[lifetime_column : lifetime_column + 1] != ["0"]:
+                continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def _rows(data: str) -> list[list[str]]:
     return list(csv.reader(io.StringIO(data))) if data else []
 
@@ -155,13 +210,13 @@ def _parse_row_v6(row: list[str]) -> dict[str, Any] | None:
     try:
         ip = row[0].strip()
         duid = row[1].strip()
-        if not ip or not duid or row[6].strip() != _LEASE6_IA_NA:
+        if not _is_address(ip, 6) or not duid or row[6].strip() != _LEASE6_IA_NA:
             return None
         valid_lifetime = int(row[2]) if row[2] else 0
         expire_epoch = int(row[3]) if row[3] else 0
         iaid = int(row[7]) if row[7].strip() else None
         hostname = row[11].strip() or None
-        mac = row[12].strip() or None
+        mac = row[12].strip() if _MAC_RE.fullmatch(row[12].strip()) else None
         state = _state(row[13], valid_lifetime)
     except (ValueError, IndexError):
         return None
@@ -196,7 +251,7 @@ def _parse_row(row: list[str]) -> dict[str, Any] | None:
         # required field — a MAC-less row can't be mirrored, so skip it
         # rather than 422 the whole batch (mirrors the Windows pull path,
         # which drops leases with no ClientId).
-        if not ip or not mac:
+        if not _is_address(ip, 4) or not mac or not _MAC_RE.fullmatch(mac):
             return None
         valid_lifetime = int(row[3]) if row[3] else 0
         expire_epoch = int(row[4]) if row[4] else 0
@@ -510,6 +565,12 @@ class LeaseWatcher:
     def _read_new_rows(self, path: Path) -> list[list[str]]:
         data = self._read_new_text(path)
         self._read_at[path] = time.time()
+        if "\0" in data:
+            v6 = path == self.cfg.kea_lease_file_v6
+            data = _without_zero_bytes(data, lifetime_column=2 if v6 else 3)
+            # What the damaged lines held, Kea's lease table still has.
+            snapshot = self.snapshot_v6 if v6 else self.snapshot
+            snapshot.request("lease_file_damaged", immediate=True)
         if not data:
             return []
         rows = _rows(data)
@@ -585,6 +646,10 @@ class LeaseWatcher:
             else:
                 n, held = len(rows), len(rows)
             self._chunks[attr] = {"n": n, "lo": lo, "hi": now, "held": held}
+        version = 6 if attr == "_pending_v6" else 4
+        unreadable = sum(_bad_identity(row, version) for row in rows)
+        if unreadable:
+            log.warning("lease_file_rows_unreadable", file=path.name, rows=unreadable)
         try:
             for row in rows:
                 evt = parse(row)

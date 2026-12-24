@@ -34,7 +34,7 @@ from app.services.dhcp.static_ipam import (
     detach_ipam_for_static,
     publish_handover_ddns,
     static_aliases,
-    static_hostname_alias_error,
+    static_hostname_cname_error,
     static_hostname_zone_error,
     upsert_ipam_for_static,
 )
@@ -288,11 +288,11 @@ async def create_static(
     )
     if name_err is not None:
         raise HTTPException(status_code=422, detail=name_err)
-    alias_err = await static_hostname_alias_error(
+    cname_err = await static_hostname_cname_error(
         db, scope, body.hostname, body.ip_address, user=user
     )
-    if alias_err is not None:
-        raise HTTPException(status_code=409, detail=alias_err)
+    if cname_err is not None:
+        raise HTTPException(status_code=409, detail=cname_err)
     st = DHCPStaticAssignment(
         scope_id=scope_id,
         created_by_user_id=user.id,
@@ -386,11 +386,11 @@ async def update_static(
         if name_err is not None:
             raise HTTPException(status_code=422, detail=name_err)
     if {"hostname", "ip_address"} & changes.keys():
-        alias_err = await static_hostname_alias_error(
+        cname_err = await static_hostname_cname_error(
             db, scope, changes.get("hostname", st.hostname), new_ip, user=user
         )
-        if alias_err is not None:
-            raise HTTPException(status_code=409, detail=alias_err)
+        if cname_err is not None:
+            raise HTTPException(status_code=409, detail=cname_err)
     before = snapshot(st, changes)
     for k, v in changes.items():
         setattr(st, k, v)

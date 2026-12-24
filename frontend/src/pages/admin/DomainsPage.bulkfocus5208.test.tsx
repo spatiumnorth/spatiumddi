@@ -36,6 +36,7 @@ const base = {
   actual_nameservers: [],
   nameserver_drift: false,
   dnssec_signed: false,
+  dnssec_status: "unknown",
   whois_last_checked_at: "2026-10-01T00:00:00Z",
   whois_state: "ok",
   whois_data: null,
