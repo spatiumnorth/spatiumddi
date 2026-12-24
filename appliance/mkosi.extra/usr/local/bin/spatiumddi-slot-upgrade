@@ -150,6 +150,17 @@ staged_identity_json() {
     printf '%s' "$out"
 }
 
+# #6072 — seconds of uptime, so the apply's age survives a stepped clock.
+UPTIME_FILE="${SPATIUM_UPTIME_FILE:-/proc/uptime}"
+uptime_secs() {
+    local up
+    if read -r up _ 2>/dev/null < "$UPTIME_FILE"; then
+        printf '%s' "${up%.*}"
+    else
+        date +%s
+    fi
+}
+
 # #421 — keep the coarse in-flight stamp fresh while we work. Best-effort:
 # a transient write hiccup must not kill the ticker subshell under set -e
 # (a dead ticker would let the supervisor falsely reap a live apply).
@@ -184,6 +195,9 @@ stop_inflight_ticker() {
 }
 
 fail() {  # $1 = human reason
+    # systemd goes on signalling processes a stopping unit starts, and the
+    # helpers below write the result; they inherit the ignore.
+    trap '' TERM INT HUP
     stop_inflight_ticker  # before the terminal write so it can't be reverted
     echo
     echo "  ✗ $1"
@@ -203,6 +217,7 @@ fail() {  # $1 = human reason
 # a no-op then.
 on_exit() {
     local rc=$?
+    trap '' TERM INT HUP
     stop_inflight_ticker
     if [ -f "${TRIGGER}.state" ]; then
         local st
@@ -320,6 +335,11 @@ fi
 # in-flight with nothing to record the failure. on_exit acts only on an
 # in-flight state, so arming it first changes no other path.
 trap on_exit EXIT
+# A unit stop or its time limit signals the whole cgroup. Left at its default,
+# the signal could kill bash with no terminal state written; a handler that does
+# nothing keeps bash waiting for the apply, which the same signal ends, and the
+# failure is then reported below. Children keep the default action.
+trap : TERM INT HUP
 mark_inflight
 write_progress "queued" "starting slot upgrade"
 start_inflight_ticker
@@ -334,8 +354,12 @@ APPLY_ARGS=("apply" "$IMAGE_SRC")
 # later; capture the rc without tripping set -e so we can branch on it.
 echo "  → $UPGRADE_SLOT_BIN ${APPLY_ARGS[*]} (timeout ${APPLY_TIMEOUT_SECONDS}s)"
 apply_rc=0
+apply_from=$(uptime_secs)
 timeout --kill-after=30 "$APPLY_TIMEOUT_SECONDS" \
     "$UPGRADE_SLOT_BIN" "${APPLY_ARGS[@]}" || apply_rc=$?
+# Before anything below forks: the signal that ended the apply may still be
+# going round the cgroup.
+[ "$apply_rc" -eq 0 ] || trap '' TERM INT HUP
 if [ "$apply_rc" -eq 0 ]; then
     echo
     echo "  apply succeeded — calling set-next-boot"
@@ -356,8 +380,16 @@ if [ "$apply_rc" -eq 0 ]; then
     else
         fail "set-next-boot failed (image is written but next-boot not armed)"
     fi
-elif [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -eq 137 ]; then
+elif { [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -eq 137 ]; } \
+        && [ $(($(uptime_secs) - apply_from)) -ge "$APPLY_TIMEOUT_SECONDS" ]; then
+    # 137 too: `timeout -k` reports it when the apply needed the SIGKILL.
     fail "apply timed out after ${APPLY_TIMEOUT_SECONDS}s (stalled download or dd) — see slot-upgrade.log"
+elif [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -gt 128 ]; then
+    # 124 before the limit: some builds of `timeout` answer that, not 143,
+    # when they are told to stop themselves.
+    [ "$apply_rc" -ne 124 ] || apply_rc=143
+    # #6072 — killed by something else (kill, the OOM killer, a shutdown).
+    fail "the apply was killed after $(($(uptime_secs) - apply_from))s (signal $((apply_rc - 128))) — see slot-upgrade.log and the journal for what killed it"
 else
     # rc=5 is #1026's architecture refusal: the image was written to the
     # inactive slot and the bootloader deliberately NOT pointed at it.

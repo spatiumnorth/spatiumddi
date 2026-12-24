@@ -141,8 +141,9 @@ FailoverRole = Literal["Active", "Standby"]
 
 
 class _Tuning(BaseModel):
-    #: Hot standby: THIS side's role (the side the relationship is created
-    #: on for a create; for an update, the side it runs on).
+    #: Hot standby: THIS side's role on the server the relationship is created
+    #: on. Windows cannot change it afterwards: an update takes only the role
+    #: the side will have anyway (``Active`` on a change into hot standby).
     server_role: FailoverRole | None = None
     #: Load balance: THIS side's share of client requests, 0–100.
     load_balance_percent: int | None = Field(default=None, ge=0, le=100)
@@ -171,9 +172,10 @@ class FailoverRelationshipCreate(_Tuning):
 
 class FailoverRelationshipUpdate(_Tuning):
     mode: FailoverMode | None = None
-    #: The side the change runs on. Windows applies ``load_balance_percent``
-    #: and ``server_role`` to THAT server (the partner gets the complement),
-    #: so either one requires it; otherwise any drivable side is used.
+    #: The side the change runs on. Windows applies ``load_balance_percent`` to
+    #: THAT server (the partner gets the complement) and makes it Active on a
+    #: change into hot standby, so both require it; otherwise any drivable side
+    #: is used.
     server_id: uuid.UUID | None = None
 
 

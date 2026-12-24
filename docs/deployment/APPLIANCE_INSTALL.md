@@ -224,6 +224,28 @@ not a DNS or DHCP outage.
 
 ---
 
+## What each node is
+
+Three separate choices decide what a node does:
+
+| Choice | Values | When it can change |
+|---|---|---|
+| What was installed | **First node** or **Additional node** | Only by installing again |
+| Member of the control-plane cluster | yes or no | Any time, with **Manage control plane cluster…** in Fleet. The first node is always a member |
+| The services it runs | one DNS engine, DHCP, Looking Glass | Any time, per node in Fleet |
+
+- An additional node is not a Kubernetes worker of the control plane. It
+  runs its own small k3s and talks to the control plane over HTTPS, so it
+  can stand at another site.
+- When it is promoted, it joins the control-plane cluster and gets a full
+  copy of it: api, worker, web tier, PostgreSQL and Redis. Its DNS and DHCP
+  services stay. Size it like the first node.
+- A cluster has 1, 3, 5 or 7 members, so members are added two at a time. A
+  fourth node by itself stays outside the cluster: it can serve DNS and
+  DHCP, but it adds nothing to the control plane.
+
+---
+
 ## 6. Grow to a high-availability control plane
 
 A single first node is a one-node control plane. To survive a node loss,

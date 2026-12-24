@@ -165,6 +165,9 @@ async def test_saving_a_scope_drops_a_stored_option_51(
     sent: dict[str, Any] = {}
 
     class _Drv:
+        async def read_scope_state(self, _server: Any, _scope_id: str) -> dict[str, Any]:
+            return {"present": True}
+
         async def apply_scope(self, _server: Any, **kw: Any) -> bool:
             sent.update(kw)
             return True

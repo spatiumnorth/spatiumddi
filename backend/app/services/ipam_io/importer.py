@@ -49,6 +49,7 @@ from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.sync_notes import AddressState, address_state
 from app.services.icons import validate_icon
+from app.services.import_savepoint import entity_savepoint
 from app.services.ipam.address_create_rules import (
     assert_subnet_takes_addresses,
     boundary_address_refusal,
@@ -68,6 +69,7 @@ from app.services.ipam.subnet_placeholders import (
     subnet_kind_for,
 )
 from app.services.ipam_io.parser import ParsedPayload
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 from app.services.tenancy import find_space_by_name
 
 logger = structlog.get_logger(__name__)
@@ -616,6 +618,11 @@ async def commit_import(
     await _coerce_multi_select_cells(db, payload)
     space = await _resolve_space(db, space_id, space_name)
     result_obj = ImportResult(space_id=str(space.id))
+    if payload.subnets:
+        # #6273 — held to the caller's commit, so a create or a second import
+        # cannot add a range this run has already checked.
+        await lock_ipam_spaces(db, [space.id])
+        await require_live_target(db, space.id)
 
     existing_blocks = await _load_existing_blocks(db, space.id)
     existing_subnets = await _load_existing_subnets(db, space.id)
@@ -1385,14 +1392,13 @@ def _count_dns_sync(result_obj: Any, canonical: str, ip: Any, published: bool) -
     (#2921); a name skipped for a reason an operator can act on is reported in
     ``errors``, as a sync that raised is. A subnet with no zone is the normal
     case and says nothing.
-    A row left on its old name because the new one is its own CNAME alias
-    (#6028) is reported there too.
     """
-    note = getattr(ip, "_dns_alias_note", None)
-    if note:
-        result_obj.errors.append(f"{canonical}: {note}")
     if published:
         result_obj.dns_synced += 1
+        # #6090 — published, but an additional zone kept the old name.
+        held = getattr(ip, "_dns_cname_hold", None)
+        if held:
+            result_obj.errors.append(f"{canonical}: {held}")
         return
     reason = getattr(ip, "_dns_skip_reason", None)
     if reason:
@@ -1441,7 +1447,10 @@ async def commit_address_import(
     result_obj = AddressImportResult(subnet_id=str(subnet.id))
 
     async def _sync_dhcp(
-        ip_row: IPAddress, canonical: str, was: AddressState | None = None
+        ip_row: IPAddress,
+        canonical: str,
+        previous: dict[str, Any] | None = None,
+        was: AddressState | None = None,
     ) -> None:
         """Mirror the router's server-side DHCP reservation sync (#1628).
 
@@ -1450,13 +1459,28 @@ async def commit_address_import(
         edit. A warning (no scope / ambiguous scope / conflict) is
         collected, not raised; a driver push failure is appended to the
         per-row errors — the import never hard-fails a batch.
+
+        #6177 — a failed push also undoes the reservation row, and the address
+        goes back to the status and identity it had (``previous``; a new row
+        becomes ``allocated``). Left as ``static_dhcp`` with no reservation on
+        the server, nothing would ever correct it.
         """
         try:
-            sync = await sync_static_for_ipam_row(
-                db, ip_row, created_by_user_id=current_user.id, user=current_user, was=was
-            )
+            async with entity_savepoint(db):
+                sync = await sync_static_for_ipam_row(
+                    db, ip_row, created_by_user_id=current_user.id, user=current_user, was=was
+                )
         except Exception as exc:  # noqa: BLE001
-            result_obj.errors.append(f"{canonical}: DHCP reservation sync failed: {exc}")
+            # The savepoint rollback expired what the sync had changed.
+            await db.refresh(ip_row)
+            kept = previous or {"status": "allocated"}
+            refused = ip_row.status == "static_dhcp"
+            for key in ("status", "mac_address", "duid"):
+                if key in kept:
+                    setattr(ip_row, key, kept[key])
+            await db.flush()
+            stored = f"; the address is stored as {ip_row.status}" if refused else ""
+            result_obj.errors.append(f"{canonical}: DHCP reservation sync failed: {exc}{stored}")
             return
         if sync.warning:
             result_obj.dhcp_warnings.append(f"{canonical}: {sync.warning}")
@@ -1600,7 +1624,7 @@ async def commit_address_import(
                         )
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-                await _sync_dhcp(existing_ip, canonical, was)
+                await _sync_dhcp(existing_ip, canonical, old_snapshot, was)
                 result_obj.updated += 1
                 continue
             # strategy == "fail" already raised above; unreachable.

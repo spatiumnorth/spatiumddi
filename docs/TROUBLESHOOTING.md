@@ -146,6 +146,15 @@ server:
 
 For a first-time setup, **(B) is by far the most common.**
 
+### No leases after a power cut or a late link
+
+Kea skips an interface that has no link when it loads its configuration. Its
+log says `the interface <name> is not running` (or `is down`). Releases before
+1.1.1 never open that socket later: once the link is up, restart the DHCP pod
+or container (on an appliance, `sudo k3s kubectl delete pod -n <ns> <kea-pod>`;
+with compose, `docker compose restart dhcp-kea`). From 1.1.1 the agent has Kea
+open it, about 10 seconds after the link is back.
+
 ### Split (A) from (B) in two minutes
 
 Run these on the appliance host (SSH as `admin`, or F1-login at the
@@ -288,6 +297,53 @@ shows the container is *not* on the host's interfaces, the container is
 on the wrong network.
 
 ---
+
+## The DHCP container keeps restarting over a damaged lease file
+
+A power cut can leave zero bytes in a file Kea was writing. Kea refuses to
+start when the first line of a lease file it reads is not the CSV header.
+
+**What the container does by itself.** Before every start of a daemon it
+checks `kea-leases4.csv` (or `6`) and the files Kea reads beside it (`.2`,
+`.1`, `.completed`, `.pid`). A lease file whose header Kea would refuse is
+kept as `<name>.damaged-<time>` (at most three per file) and rewritten from
+its whole rows. A file with a good header is not touched. The container log
+has `kea_lease_file_repaired` with the rows kept and dropped, and the audit log
+has `dhcp.agent.lease_file_repaired` for the server.
+
+Kea itself never syncs these files. The DHCP agent does it (every 5 seconds,
+and at once after a lease-file cleanup), and keeps the last synced `.2` and
+live file under `<name>.kept`, so a power cut takes the last few seconds of
+leases rather than every lease. `kea_lease_file_restored` at a start means a
+cut took a cleanup's result and the kept files were put back. See
+[Lease files and power cuts](features/DHCP.md#4f-lease-files-and-power-cuts-6347).
+`kea_lease_file_sync_failed` in the container log means it cannot: check the
+disk under `/var/lib/kea`.
+
+**What can be lost.** Rows that stood in the damaged part are gone, unless an
+older copy (`.2`, `.1`) holds the lease. Clients keep their address and get it
+back when they renew, but until then Kea can offer it to another client. After
+a repair that kept few rows, or after `kea_lease_file_empty`, watch for address
+conflicts until the lease time has passed once. A static reservation is not
+affected: it comes from the configuration, not from the lease file.
+
+**If it still restarts.** The server shows as not serving (`kea_crash_loop` as
+the daemon reason, and the `agent_daemon_degraded` alert after five minutes).
+Read Kea's own error in the container log. To get a lease file out of the way
+by hand, stop the container and rename the file on its volume; the next start
+reads what is left:
+
+```bash
+# Docker Compose (the volume is <project>_dhcp_kea_leases)
+docker compose stop dhcp-kea
+docker run --rm -v <project>_dhcp_kea_leases:/l alpine mv /l/kea-leases4.csv /l/kea-leases4.csv.bad
+docker compose start dhcp-kea
+```
+
+On the appliance the directory is
+`/var/lib/spatiumddi/agents/dhcp-kea/leases` on the node. To bring rows back
+from a `.damaged-…` copy, stop the container first and append the rows (not
+the damaged lines) under the header of the live file.
 
 ## Resetting the admin password
 

@@ -236,6 +236,16 @@ for _sc in /var/lib/spatiumddi/release-state/slot-upgrade-pending.state \
 done
 chmod 0755 /var/log/spatiumddi
 
+# #6216 — a slot upgrade that lost power mid-way leaves its download on /var,
+# where it counts against the space the retry needs. Every boot, so a node
+# upgraded from a release without this is cleared too. Before anything that
+# waits on k3s: the control plane may check this node's free space as soon as
+# it reports in.
+if [ -x /usr/local/bin/spatium-upgrade-slot ]; then
+    /usr/local/bin/spatium-upgrade-slot clean-staging || \
+        echo "WARN: could not remove the staged slot download; see the lines above"
+fi
+
 # The named group behind $SPATIUM_HOST_GID. Nothing on the host needs the
 # NAME to enforce anything (every chgrp above is numeric), but the
 # installer's admin account (uid 1000) is added to it so it keeps reading
@@ -1779,6 +1789,8 @@ fi
 # ── Phase 8 — refresh per-slot version sidecar ──────────────────────────────
 # Best-effort: a failure here doesn't block — the api just falls back
 # to "unknown" for the slot the operator hasn't booted into recently.
+# #6074 — a failed slot switch from an earlier boot says nothing about this one.
+rm -f /var/lib/spatiumddi/release-state/slot-action-failure.json
 if [ -x /usr/local/bin/spatium-upgrade-slot ] && [ -e /etc/spatiumddi/role-config ]; then
     /usr/local/bin/spatium-upgrade-slot sync-versions || \
         echo "WARN: sync-versions failed — OS Image card will show 'unknown' for slot versions"
@@ -2731,6 +2743,13 @@ commit_slot_if_healthy() {
             | awk -F= '/^saved_entry=/{print $2}')
     if [ "$saved" = "$current_slot" ]; then
         echo "  slot $current_slot is already the durable default — nothing to commit."
+        return 0
+    fi
+    # #6071 — a slot whose image write did not complete is never committed,
+    # even when an operator picked it in the GRUB menu and it came up.
+    if grub-editenv "${grub_boot_dir}/grub/grubenv" list 2>/dev/null \
+            | grep -qx "spatium_incomplete_${current_slot#slot_}=1"; then
+        echo "  WARN: the last image write to $current_slot did not complete: NOT committing it. Run the upgrade again." >&2
         return 0
     fi
     echo "  trial boot detected (booted=$current_slot, durable=${saved:-unset})."

@@ -76,7 +76,8 @@ class DHCPMetricSample(Base):
     # every column above is NOT NULL DEFAULT 0.
     #
     # ``receive_drop`` is Kea's own ``pkt4/6-receive-drop``: packets it read
-    # and then discarded. ``socket_drop`` is the kernel's per-socket
+    # and then discarded, less any queue eviction Kea counts there too (that
+    # is ``queue_evicted``, #6297). ``socket_drop`` is the kernel's per-socket
     # ``sk_drops`` on UDP/67 + UDP/547 — packets Kea never saw because its
     # receive buffer was full. They are not interchangeable, and the second
     # is the one that moves when a node is short of CPU: measured against
@@ -91,14 +92,15 @@ class DHCPMetricSample(Base):
     receive_drop: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     socket_drop: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # #2889 — DHCPv4 requests Kea read and then evicted from its
-    # multi-threading packet queue when a burst outran its worker. Kea keeps
-    # no statistic for it, and neither counter above moves: ``socket_drop``
-    # is before Kea reads, ``receive_drop`` is the worker, after the queue.
-    # The agent derives it — kernel-counted arrivals at Kea's intake, less
-    # the DHCPv4 share of ``socket_drop``, less ``pkt4-received``. Loss
-    # exactly like ``socket_drop``, and NULL means unmeasured exactly like
-    # it: an agent without ``CAP_NET_RAW``, a v6-only server, the bucket in
-    # which its counting socket reopened, or an agent older than this change.
+    # multi-threading packet queue when a burst outran its worker. Where Kea
+    # publishes ``pkt4-queue-full`` (3.2.1) the agent reports that. A Kea
+    # without it (3.0.x) keeps no statistic, so the agent derives it:
+    # kernel-counted arrivals at Kea's intake, less the DHCPv4 share of
+    # ``socket_drop``, less ``pkt4-received``. Loss exactly like
+    # ``socket_drop``, and NULL means unmeasured exactly like it: a v6-only
+    # server, an agent older than #2889, or, where it is derived, an agent
+    # without ``CAP_NET_RAW`` and the bucket in which its counting socket
+    # reopened.
     queue_evicted: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     # #4193 — the agent's own memory, sampled from the heartbeat into the

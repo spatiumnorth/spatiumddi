@@ -3309,6 +3309,7 @@ async def _apply_create_dns_record(
         find_cname_conflict,
         is_apex,
     )
+    from app.services.dns.ns_address import apex_ns_warning
     from app.services.dns.record_identity import describe_identical, find_identical_record
     from app.services.dns.record_ops import enqueue_record_op
     from app.services.dns.serial import bump_zone_serial
@@ -3442,6 +3443,8 @@ async def _apply_create_dns_record(
         },
         target_serial=target_serial,
     )
+    # #6242 — as the REST create: saved, and said when BIND will not serve it.
+    zone_warning = await apex_ns_warning(db, zone, [(row.name, row.record_type)])
 
     write_audit(
         db,
@@ -3475,6 +3478,7 @@ async def _apply_create_dns_record(
         "fqdn": fqdn,
         "record_type": rtype,
         "value": args.value,
+        **({"warning": zone_warning} if zone_warning else {}),
     }
 
 
@@ -4223,13 +4227,13 @@ async def _assert_static_hostname_fits_zone(
     db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
 ) -> None:
     """422 for a hostname the reservation's zone cannot hold, as REST create (#5258),
-    and its 409 for a name that is one of the address's own aliases (#6028).
+    and its 409 for a name a CNAME holds (#6028, #6090).
 
     The refusal names the zone only to a user who can read it."""
     from fastapi import HTTPException  # noqa: PLC0415
 
     from app.services.dhcp.static_ipam import (  # noqa: PLC0415
-        static_hostname_alias_error,
+        static_hostname_cname_error,
         static_hostname_zone_error,
     )
 
@@ -4238,11 +4242,21 @@ async def _assert_static_hostname_fits_zone(
     )
     if name_err is not None:
         raise HTTPException(status_code=422, detail=name_err)
-    alias_err = await static_hostname_alias_error(
+    cname_err = await static_hostname_cname_error(
         db, scope, args.hostname, args.ip_address, user=user
     )
-    if alias_err is not None:
-        raise HTTPException(status_code=409, detail=alias_err)
+    if cname_err is not None:
+        from app.services.refusal import HTTPRefusal  # noqa: PLC0415
+
+        # A failed portal request is read by its requester: no zone, no target.
+        raise HTTPRefusal(
+            409,
+            cname_err,
+            requester_text=(
+                f"{args.hostname} is taken by a CNAME record, so the reservation cannot "
+                "use that name. Pick another hostname."
+            ),
+        )
 
 
 async def _apply_create_dhcp_static(
