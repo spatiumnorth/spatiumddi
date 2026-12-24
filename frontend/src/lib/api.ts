@@ -15003,6 +15003,14 @@ export interface ApplianceRow {
       at?: string;
       detail?: string;
     };
+    // #6074 — the node's last slot switch failed. Absent once one succeeds or
+    // the node reboots.
+    slot_action_failure?: {
+      action?: string;
+      slot?: string;
+      at?: string;
+      reason?: string;
+    };
     // #999 Part A — raw md / multipath reading, with NO verdict attached
     // (the appliance row carries that in `storage_findings` below). Typed
     // as the reading rather than as `NodeStorage` on purpose: `findings`
