@@ -985,6 +985,8 @@ export interface IPAddress {
   owner_user_id?: string | null;
   last_seen_at?: string | null;
   last_seen_method?: string | null;
+  /** #6155 — why it cannot be told whether the device is there; else null. */
+  seen_unknown_reason?: string | null;
   tags: Record<string, unknown>;
   custom_fields: Record<string, unknown>;
   // Linkage (§3) — populated by Wave 3 DDNS/DHCP integration.
@@ -11490,6 +11492,8 @@ export interface DHCPLease {
   ends_at: string | null;
   expires_at: string | null;
   last_seen_at: string;
+  /** #6155 — set when its renewals cannot be seen: ``last_seen_at`` says nothing. */
+  seen_unknown_reason?: string | null;
   vendor?: string | null;
   // Issue #112 phase 3 — flag from the curated VoIP-phone vendor list.
   // Drives a Phone icon next to the lease's MAC in the lease table.

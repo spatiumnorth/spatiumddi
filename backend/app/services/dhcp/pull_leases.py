@@ -870,7 +870,10 @@ async def _pull_leases_core(
                 existing.hostname = lease.get("hostname") or existing.hostname
                 existing.client_id = lease.get("client_id") or existing.client_id
                 existing.state = "active"
-                existing.expires_at = lease.get("expires_at") or existing.expires_at
+                # As the server reports it, "no expiry" included (#6155): a
+                # lease that became a reservation must not keep the old one,
+                # which would expire it here and hide that it shows no renewals.
+                existing.expires_at = lease.get("expires_at")
                 existing.last_seen_at = seen
                 if scope_id is not None and existing.scope_id != scope_id:
                     existing.scope_id = scope_id

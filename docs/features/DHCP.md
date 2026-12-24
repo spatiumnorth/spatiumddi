@@ -1742,11 +1742,15 @@ The stale-IP report does not list lease mirrors, so it is not affected.
 - **Shorter lease time.** The first renewal after the scope's lease time was
   shortened moves the expiry earlier. It counts while the new expiry is still
   ahead. Changing the lease time alone moves no expiry.
-- **Reservations** have no expiry on Windows, so their renewals cannot be seen.
-  A reserved client is stamped when its lease is first listed (an
-  `InactiveReservation` is not imported, so also each time it comes back), and
-  otherwise needs a sweep or SNMP to read present.
-- **Unlimited leases** never move their expiry: seen when first listed only.
+- **Reservations and unlimited leases show no renewals.** A Windows
+  reservation has no expiry and an unlimited lease never moves it, so their
+  presence is **unknown** unless another source has seen the address (see
+  [below](#unknown-reservations-and-unlimited-leases)). The lease is stamped
+  when first listed (an `InactiveReservation` is not imported, so also each
+  time it comes back).
+- **An expiry you edit counts as a renewal.** Changing one lease's expiry on
+  the server (PowerShell or the console) to a later time, or to an earlier one
+  that is still ahead, cannot be told apart from the client renewing.
 - **Upgrading** stamps nothing as new. Leases already held keep the stamp of the
   last poll before the upgrade until they are renewed, so they age out of a
   short presence window in the meantime.
@@ -1755,6 +1759,30 @@ The stale-IP report does not list lease mirrors, so it is not affected.
 
 The same stamp goes to the lease, its IPAM address and the MAC history. A
 FortiGate's leases follow the same rule, on the expiry it reports.
+
+### Unknown: reservations and unlimited leases
+
+An active lease from an agentless server (Windows, FortiGate) with no expiry,
+or with an unlimited one, says nothing about whether its client is still there.
+Unless ping, ARP, SNMP, L2 sniffing or a scan saw the address, SpatiumDDI
+reports it as **unknown**, with the reason, not as present and not as away.
+Kea agents report every renewal, so this never applies to their leases.
+
+| Where | What unknown looks like |
+|---|---|
+| `POST /api/v1/presence`, `find_device_presence` | `present: null` and `unknown_reason`, when nothing else saw the MAC within `window_seconds` |
+| Address list, search and detail | a hollow "unknown" dot; `seen_unknown_reason`, when no other source saw it in 7 days |
+| Server lease table and lease API | "Unknown" in place of Last seen; `seen_unknown_reason` |
+| Stale-IP report and its deprecate action, `stale_ip_count`, `stale_reservation` | left out |
+| Reconciliation | in neither `in_ipam_not_seen` nor `status_mismatch` |
+| `last_seen_within` conformity check | not applicable (a subnet is judged on its other addresses) |
+| `ip_free_but_responding` | the listing does not count as the host answering |
+
+`last_seen_at` keeps the stored time (the CSV / JSON export and `find_ip` show
+it too): for such a lease it is when the lease was listed, not a renewal. A
+reservation whose client has no current lease is an `InactiveReservation` on
+Windows and is judged like any other address. To get a real answer for a
+reserved device, enable a discovery sweep or SNMP ARP polling on its subnet.
 
 ### DDNS on renewal (#3776)
 

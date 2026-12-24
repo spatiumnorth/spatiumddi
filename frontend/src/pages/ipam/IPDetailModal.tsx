@@ -292,6 +292,7 @@ export function IPDetailModal({
               <SeenDot
                 lastSeenAt={addr.last_seen_at}
                 lastSeenMethod={addr.last_seen_method}
+                unknownReason={addr.seen_unknown_reason}
                 size="md"
               />
               {addr.role && (
@@ -328,10 +329,14 @@ export function IPDetailModal({
                 `status: ${addr.status}`,
                 addr.role ? `role: ${addr.role}` : null,
                 addr.description ? `description: ${addr.description}` : null,
-                addr.last_seen_at
-                  ? `last seen: ${addr.last_seen_at}` +
-                    (addr.last_seen_method ? ` (${addr.last_seen_method})` : "")
-                  : null,
+                addr.seen_unknown_reason
+                  ? `presence: unknown (${addr.seen_unknown_reason})`
+                  : addr.last_seen_at
+                    ? `last seen: ${addr.last_seen_at}` +
+                      (addr.last_seen_method
+                        ? ` (${addr.last_seen_method})`
+                        : "")
+                    : null,
                 `subnet_id: ${addr.subnet_id}`,
                 `ip_address_id: ${addr.id}`,
               ]
@@ -493,7 +498,14 @@ export function IPDetailModal({
             </Field>
             <Field label="Last seen">
               <span title={addr.last_seen_at ?? ""}>
-                {addr.last_seen_at ? (
+                {addr.seen_unknown_reason ? (
+                  <>
+                    Unknown
+                    <span className="block text-[11px] text-muted-foreground">
+                      {addr.seen_unknown_reason}
+                    </span>
+                  </>
+                ) : addr.last_seen_at ? (
                   <>
                     {fmtTs(addr.last_seen_at)}
                     {addr.last_seen_method && (

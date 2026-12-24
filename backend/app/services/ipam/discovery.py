@@ -60,6 +60,7 @@ from app.services.ipam.new_device import (
     classify_mac,
     is_locally_administered,
 )
+from app.services.ipam.renewal_blind import blind_address_ids
 from app.services.ipam.utilization import recount_subnets_and_blocks
 
 logger = structlog.get_logger(__name__)
@@ -754,6 +755,9 @@ async def build_reconciliation_report(
       recent liveness signal (never seen, or ``last_seen_at`` older than
       the stale window). "Allocated but nothing answered." A row the latest
       sweep could not ping is left out: nothing asked it (#6038).
+    An address whose lease shows no renewals and that nothing else saw in the
+    window is in neither seen nor unseen bucket (#6155).
+
     * ``discovered_not_allocated`` — ``status='discovered'`` rows: seen
       on the wire but never formally allocated by an operator.
     * ``status_mismatch`` — rows marked ``available`` that are answering
@@ -781,12 +785,16 @@ async def build_reconciliation_report(
 
     allocated_states = {"allocated", "reserved", "static_dhcp"}
     not_probed = await _last_sweep_not_probed(db, subnet)
+    # #6155 — unknown, neither unseen nor answering.
+    blind = await blind_address_ids(db, [r.id for r in rows])
     in_ipam_not_seen: list[dict] = []
     discovered_not_allocated: list[dict] = []
     status_mismatch: list[dict] = []
 
     for r in rows:
         seen_recent = r.last_seen_at is not None and r.last_seen_at >= stale_cutoff
+        if r.id in blind and (not seen_recent or r.last_seen_method == "dhcp"):
+            continue
         if r.status in allocated_states and not seen_recent:
             if not _in_ranges(int(ipaddress.ip_address(str(r.address))), not_probed):
                 in_ipam_not_seen.append(_entry(r))

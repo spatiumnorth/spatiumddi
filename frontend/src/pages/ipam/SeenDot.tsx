@@ -15,8 +15,12 @@ import { humanTime } from "@/pages/network/_shared";
  *   24h–7d    → amber   "stale"
  *   > 7d      → red     "cold"
  *   never     → grey    "never seen"
+ *
+ * ``unknownReason`` (the API's ``seen_unknown_reason``, #6155) overrides all
+ * of them with a hollow ring, "unknown": whether the device is there cannot be
+ * told, so neither an age nor "never" may be claimed.
  */
-export type SeenState = "alive" | "stale" | "cold" | "never";
+export type SeenState = "alive" | "stale" | "cold" | "never" | "unknown";
 
 const HOUR_MS = 3600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -37,23 +41,27 @@ export function getSeenState(lastSeenAt: string | null | undefined): SeenState {
 export function SeenDot({
   lastSeenAt,
   lastSeenMethod,
+  unknownReason,
   size = "sm",
   withLabel = false,
 }: {
   lastSeenAt: string | null | undefined;
   lastSeenMethod?: string | null;
+  unknownReason?: string | null;
   size?: "sm" | "md";
   withLabel?: boolean;
 }) {
-  const state = getSeenState(lastSeenAt);
+  const state: SeenState = unknownReason ? "unknown" : getSeenState(lastSeenAt);
   const dotCls = {
     alive: "bg-emerald-500",
     stale: "bg-amber-500",
     cold: "bg-rose-500",
     never: "bg-zinc-300 dark:bg-zinc-600",
+    unknown: "border border-zinc-500 bg-transparent dark:border-zinc-400",
   }[state];
   const sizeCls = size === "md" ? "h-2.5 w-2.5" : "h-2 w-2";
   const tip = (() => {
+    if (state === "unknown") return `Unknown — ${unknownReason}`;
     if (state === "never") return "Never seen on the wire";
     const rel = humanTime(lastSeenAt);
     const via = lastSeenMethod ? ` via ${lastSeenMethod}` : "";
