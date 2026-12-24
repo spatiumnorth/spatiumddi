@@ -81,7 +81,8 @@ class Domain(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     # ── WHOIS bookkeeping ────────────────────────────────────────────
     # ``whois_data`` carries the last successful answer: the raw RDAP
-    # response, or for a port-43 WHOIS lookup (#6190) the parsed facts only
+    # response, or for a port-43 WHOIS lookup or a registry RDAP server IANA
+    # does not list (#6190) the parsed facts only
     # (the answer text holds contacts and is never stored). A failed lookup
     # leaves it, and every registration column, as it was. The endpoint
     # surfaces it back to the UI as a collapsible JSON viewer.

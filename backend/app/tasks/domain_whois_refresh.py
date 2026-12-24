@@ -57,9 +57,10 @@ _SINGLETON_ID = 1
 # predates the validator can't drive a 0-second poll loop.
 _MIN_INTERVAL_HOURS = 1
 _MAX_INTERVAL_HOURS = 168
-# #6190 — port-43 lookups per TLD in one sweep. The rest stay due and are
-# taken by later ticks, so a large estate is spread over the day.
-_WHOIS_PER_TLD_PER_SWEEP = 20
+# #6190 — lookups per TLD in one sweep at a registry IANA's RDAP list does not
+# name. The rest stay due and are taken by later ticks, so a large estate is
+# spread over the day.
+_UNLISTED_PER_TLD_PER_SWEEP = 20
 
 
 def _clamp_interval(hours: int | None) -> int:
@@ -122,13 +123,13 @@ async def _refresh_due_async() -> dict[str, Any]:
         drift_changes = 0
         dnssec_changes = 0
         errors: list[str] = []
-        whois_asked: Counter[str] = Counter()
+        unlisted_asked: Counter[str] = Counter()
         deferred = 0
         manual_only = 0
 
         for d in rows:
             tld = d.name.rsplit(".", 1)[-1]
-            if whois_asked[tld] >= _WHOIS_PER_TLD_PER_SWEEP:
+            if unlisted_asked[tld] >= _UNLISTED_PER_TLD_PER_SWEEP:
                 deferred += 1
                 continue
             scanned += 1
@@ -151,8 +152,8 @@ async def _refresh_due_async() -> dict[str, Any]:
             if result.lookup_error in ("deferred", "too_soon"):
                 deferred += 1
                 continue
-            if result.via_whois and result.skipped_reason is None:
-                whois_asked[tld] += 1
+            if result.registry_lookup and result.skipped_reason is None:
+                unlisted_asked[tld] += 1
             if result.manual_only:
                 # Not asked, so neither refreshed nor failed. A state that
                 # moved by the date alone is still audited below.

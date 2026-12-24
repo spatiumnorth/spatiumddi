@@ -1,5 +1,8 @@
 """Port-43 WHOIS for domains whose TLD runs no RDAP service (#6190).
 
+Also the RDAP servers of ``.io`` and ``.de``, which IANA does not list: they
+are asked first and WHOIS is the fallback. No test reaches a registry.
+
 The parsers run on answers captured from the registries (contact values
 replaced). The network side runs against a fake WHOIS server on a local port:
 only the name resolution, the port and the address rule are swapped, so the
@@ -9,6 +12,7 @@ socket handling, limits and failure classification are the real ones.
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 import uuid
 from collections.abc import AsyncIterator
@@ -16,6 +20,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,10 +29,15 @@ from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.domain import Domain
 from app.models.feature_module import FeatureModule
-from app.services import feature_modules, rdap, whois
+from app.services import feature_modules, rdap, registry_rdap, whois
 from app.services.domain_refresh import refresh_one_domain
 
 _DATA = pathlib.Path(__file__).parent / "data" / "whois"
+_RDAP_DATA = _DATA.parent / "rdap"
+
+
+def _rdap(name: str) -> bytes:
+    return (_RDAP_DATA / f"{name}.json").read_bytes()
 
 
 def _sample(name: str) -> str:
@@ -107,6 +117,13 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     # Tests refresh one name repeatedly; the floor has its own test.
     monkeypatch.setattr(whois, "MIN_REPEAT_SECONDS", 0, raising=False)
     monkeypatch.setattr(rdap, "_get_bootstrap", _bootstrap)
+
+    def _unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no network in tests", request=request)
+
+    # The registry RDAP servers are unreachable unless a test answers for them,
+    # so a ``.io`` / ``.de`` lookup falls back to WHOIS.
+    monkeypatch.setattr(registry_rdap, "_transport", lambda: httpx.MockTransport(_unreachable))
     whois.reset_caches()
 
 
@@ -619,7 +636,7 @@ async def test_sweep_spreads_a_registry_over_ticks(
         yield db_session
 
     monkeypatch.setattr(task_mod, "task_session", _session)
-    monkeypatch.setattr(task_mod, "_WHOIS_PER_TLD_PER_SWEEP", 2)
+    monkeypatch.setattr(task_mod, "_UNLISTED_PER_TLD_PER_SWEEP", 2)
     await _admin(db_session)
     for i in range(5):
         await _add(db_session, f"d{i}.io")
@@ -1093,3 +1110,350 @@ async def test_edu_behind_an_rdap_service_is_on_the_schedule(
     d = await _add(db_session, "mit.edu", data_source="rdap")
     body = (await client.get(f"/api/v1/domains/{d.id}", headers=h)).json()
     assert body["manual_refresh_only"] is False
+
+
+# ── registry RDAP servers IANA does not list (.io, .de) ──────────────
+
+
+class FakeRdap:
+    """Stored answers in place of the two registries' RDAP servers."""
+
+    def __init__(self) -> None:
+        self.requests: list[str] = []
+        self.status = 200
+        self.media = "application/rdap+json"
+        self.body: bytes | None = None
+        self.headers: dict[str, str] = {}
+        self.error: type[httpx.TransportError] | None = None
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(str(request.url))
+        if self.error is not None:
+            raise self.error("boom", request=request)
+        body = self.body
+        if body is None:
+            stored = {"nic.io": "io", "denic.de": "de", "unsigned.de": "de-unsigned"}
+            body = _rdap(stored[request.url.path.rsplit("/", 1)[1]])
+        headers = {"content-type": self.media, **self.headers}
+        return httpx.Response(self.status, content=body, headers=headers)
+
+
+@pytest.fixture
+def registry(monkeypatch: pytest.MonkeyPatch) -> FakeRdap:
+    fake = FakeRdap()
+    monkeypatch.setattr(registry_rdap, "_transport", lambda: httpx.MockTransport(fake.handle))
+    return fake
+
+
+async def test_io_is_read_from_the_registrys_rdap_server(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois, registry: FakeRdap
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+
+    body = await _refresh(client, h, d)
+
+    assert registry.requests == ["https://rdap.identitydigital.services/rdap/domain/nic.io"]
+    assert server.queries == []
+    assert (body["data_source"], body["lookup_server"], body["lookup_error"]) == (
+        "rdap",
+        "rdap.identitydigital.services",
+        None,
+    )
+    over_whois = whois.parse_answer("io", "nic.io", _sample("io"))
+    for key in ("registrar", "registrant_org"):
+        assert body[key] == over_whois[key], key
+    assert _date(body["expires_at"]).date() == over_whois["expires_at"].date()
+    assert body["actual_nameservers"] == over_whois["nameservers"]
+    assert body["dnssec_signed"] is False
+    assert body["whois_state"] == "ok"
+    assert body["unpublished_fields"] == []
+    # Parsed facts only: no contact detail of the payload is stored.
+    stored = json.dumps(body["whois_data"])
+    for secret in ("Placeholder", "example.invalid", "tel:", "vcard"):
+        assert secret not in stored, secret
+    # Not more than daily, whatever the interval.
+    gap = _date(body["next_check_at"]) - _date(body["whois_last_checked_at"])
+    assert gap >= timedelta(hours=24)
+
+
+@pytest.mark.parametrize("name,signed", [("denic.de", True), ("unsigned.de", False)])
+async def test_de_over_rdap_keeps_what_it_does_not_publish(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    server: FakeWhois,
+    registry: FakeRdap,
+    name: str,
+    signed: bool,
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(
+        db_session,
+        name,
+        registrar="Kept Registrar",
+        registrant_org="Kept Org",
+        expires_at=datetime(2030, 1, 1, tzinfo=UTC),
+        dnssec_signed=not signed,
+    )
+
+    body = await _refresh(client, h, d)
+
+    assert server.queries == []
+    assert body["data_source"] == "rdap"
+    assert body["lookup_server"] == "rdap.denic.de"
+    assert body["registrar"] == "Kept Registrar"
+    assert body["registrant_org"] == "Kept Org"
+    assert body["expires_at"].startswith("2030-01-01")
+    assert set(body["unpublished_fields"]) == {
+        "registrar",
+        "registrant_org",
+        "registered_at",
+        "expires_at",
+    }
+    # DENIC sends the key and no flag; an unsigned name has no secureDNS.
+    assert body["dnssec_signed"] is signed
+    assert len(body["actual_nameservers"]) >= 2
+    assert not any(ns.endswith(".") for ns in body["actual_nameservers"])
+
+
+async def test_a_row_filled_over_whois_moves_to_rdap(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois, registry: FakeRdap
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+    registry.error = httpx.ConnectError
+    before = await _refresh(client, h, d)
+    assert before["data_source"] == "whois"
+
+    registry.error = None
+    whois.reset_caches()
+    after = await _refresh(client, h, d)
+
+    assert after["data_source"] == "rdap"
+    assert after["lookup_server"] == "rdap.identitydigital.services"
+    for key in ("registrar", "registrant_org", "actual_nameservers", "dnssec_signed"):
+        assert after[key] == before[key], key
+    assert _date(after["expires_at"]).date() == _date(before["expires_at"]).date()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"error": httpx.ConnectError},
+        {"error": httpx.ConnectTimeout},
+        {"error": httpx.ReadTimeout},
+        {"status": 403},
+        {"status": 429},
+        {"status": 500},
+        {"status": 302, "headers": {"location": "https://elsewhere.example/domain/nic.io"}},
+        {"status": 404, "media": "text/html", "body": b"<html>moved</html>"},
+        {"body": b"not json"},
+        {"body": b"[" * 30000},
+        {"body": b'{"objectClassName": "domain", "ldhName": "other.io"}'},
+        {"body": b'{"objectClassName": "domain", "ldhName": "nic.io"}'},
+        {"body": b"x" * (64 * 1024 + 1)},
+    ],
+    ids=[
+        "refused",
+        "connect-timeout",
+        "read-timeout",
+        "403",
+        "429",
+        "500",
+        "redirect",
+        "html-404",
+        "not-json",
+        "nested",
+        "other-name",
+        "partial",
+        "too-large",
+    ],
+)
+async def test_whois_is_the_fallback(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    server: FakeWhois,
+    registry: FakeRdap,
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict[str, Any],
+) -> None:
+    # The per-name floor must not stop the second protocol of one refresh.
+    monkeypatch.setattr(whois, "MIN_REPEAT_SECONDS", 60)
+    for key, value in change.items():
+        setattr(registry, key, value)
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+
+    body = await _refresh(client, h, d)
+
+    assert len(registry.requests) == 1, "the redirect is not followed"
+    assert server.domain_queries == [b"nic.io\r\n"]
+    assert (body["data_source"], body["lookup_server"]) == ("whois", "whois.nic.io")
+    assert body["whois_state"] == "ok"
+
+
+async def test_no_such_domain_is_not_asked_again_over_whois(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois, registry: FakeRdap
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+    first = await _refresh(client, h, d)
+
+    registry.status, registry.body = 404, _rdap("nf-io")
+    body = await _refresh(client, h, d)
+
+    assert server.queries == []
+    assert body["whois_state"] == "unreachable"
+    assert body["lookup_error"] == "not_found"
+    assert body["lookup_server"] == "rdap.identitydigital.services"
+    for key in ("registrar", "expires_at", "actual_nameservers", "data_source"):
+        assert body[key] == first[key], key
+
+
+async def test_iana_wins_once_it_lists_the_tld(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    server: FakeWhois,
+    registry: FakeRdap,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _bootstrap() -> dict[str, str]:
+        return {"io": "https://rdap.example/"}
+
+    async def _none(_name: str) -> None:
+        return None
+
+    monkeypatch.setattr(rdap, "_get_bootstrap", _bootstrap)
+    monkeypatch.setattr("app.services.domain_refresh.lookup_domain", _none)
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+
+    body = await _refresh(client, h, d)
+
+    assert registry.requests == [] and server.queries == []
+    assert body["whois_state"] == "unreachable"
+
+
+async def test_us_is_never_asked_over_rdap(
+    client: AsyncClient, db_session: AsyncSession, server: FakeWhois, registry: FakeRdap
+) -> None:
+    h = await _admin(db_session)
+    d = await _add(db_session, "about.us")
+
+    body = await _refresh(client, h, d)
+
+    assert registry.requests == []
+    assert body["data_source"] == "whois"
+
+
+async def test_a_registry_rdap_server_on_a_private_address_is_not_contacted(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dialled: list[str] = []
+
+    async def _private(_host: str) -> list[str]:
+        return ["10.1.2.3"]
+
+    async def _connect(*args: Any, **_kw: Any) -> Any:
+        dialled.append(str(args))
+        raise OSError("no")
+
+    # The real transport, with only name resolution swapped.
+    monkeypatch.undo()
+    monkeypatch.setattr(whois, "_redis", _connect)
+    monkeypatch.setattr(whois, "_resolve", _private)
+    whois.reset_caches()
+
+    with pytest.raises(whois.WhoisError) as exc:
+        await registry_rdap.lookup_domain("nic.io")
+
+    assert exc.value.code == "blocked_address"
+    assert not any("10.1.2.3" in d for d in dialled)
+
+
+async def test_rdap_is_held_to_the_per_name_floor_and_the_rate_back_off(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    server: FakeWhois,
+    registry: FakeRdap,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(whois, "MIN_REPEAT_SECONDS", 60)
+    h = await _admin(db_session)
+    d = await _add(db_session, "nic.io")
+    first = await _refresh(client, h, d)
+    again = await _refresh(client, h, d)
+
+    assert len(registry.requests) == 1 and server.queries == []
+    assert again["whois_last_checked_at"] == first["whois_last_checked_at"]
+
+    monkeypatch.setattr(whois, "MIN_REPEAT_SECONDS", 0)
+    registry.status = 429
+    await _refresh(client, h, d)
+    await _refresh(client, h, d)
+
+    assert len(registry.requests) == 2, "left alone after the refusal"
+    assert await whois.backoff_seconds("rdap.identitydigital.services") > 0
+
+
+async def test_sweep_spreads_an_rdap_registry_over_ticks(
+    db_session: AsyncSession,
+    server: FakeWhois,
+    registry: FakeRdap,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.tasks.domain_whois_refresh as task_mod
+
+    _as_task(monkeypatch, db_session)
+    monkeypatch.setattr(task_mod, "_UNLISTED_PER_TLD_PER_SWEEP", 2)
+    registry.status, registry.body = 404, _rdap("nf-io")
+    await _admin(db_session)
+    for i in range(3):
+        await _add(db_session, f"d{i}.io")
+
+    summary = await task_mod._refresh_due_async()
+
+    assert (summary["refreshed"], summary["deferred"]) == (2, 1)
+    assert len(registry.requests) == 2
+
+
+async def test_copilot_reads_io_from_the_registrys_rdap_server(
+    db_session: AsyncSession, server: FakeWhois, registry: FakeRdap
+) -> None:
+    from app.services.ai.tools.whois import LookupWhoisDomainArgs, lookup_whois_domain
+
+    out = await lookup_whois_domain(
+        db_session, None, LookupWhoisDomainArgs(name="nic.io")  # type: ignore[arg-type]
+    )
+
+    assert out["source"] == "rdap"
+    assert out["registrant_org"] == "Internet Computer Bureau Ltd"
+    assert server.queries == []
+
+    registry.status, registry.body = 404, _rdap("nf-io")
+    whois.reset_caches()
+    out = await lookup_whois_domain(
+        db_session, None, LookupWhoisDomainArgs(name="nic.io")  # type: ignore[arg-type]
+    )
+    assert (out["lookup_error"], out["lookup_server"]) == (
+        "not_found",
+        "rdap.identitydigital.services",
+    )
+
+
+async def test_an_iana_rdap_payload_cannot_pass_for_a_parsed_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {"source": "rdap", "unpublished": ["expires_at"], "ldhName": "a.com"}
+
+    async def _get(self: Any, url: str, **_kw: Any) -> httpx.Response:
+        return httpx.Response(200, json=payload, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _get)
+
+    result = await rdap.lookup_domain("a.com")
+
+    assert result is not None
+    assert "source" not in result["raw"] and "unpublished" not in result["raw"]

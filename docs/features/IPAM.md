@@ -2582,17 +2582,26 @@ distinct from DNSZone (records SpatiumDDI serves vs. registry-side metadata).
 
 - Data model: `domain` table tracking registrar / registrant / expiry / DNSSEC status / nameservers
 - **RDAP refresh** — TLD → RDAP-base lookup driven by the IANA bootstrap registry (`data.iana.org/rdap/dns.json`), cached 6 h; routes `.com` → `rdap.verisign.com/com/v1/`, etc.
-- **WHOIS fallback** (#6190) — for a TLD the bootstrap lists no RDAP server for, port-43 WHOIS: see below
+- **Registries IANA lists no RDAP server for** (#6190) — the registry's own RDAP server (`.io`, `.de`) or port-43 WHOIS: see below
 - **Nameserver drift** — operator-pinned expected list vs. registry-advertised list, with a side-by-side diff panel
 - **Alert rules** — `domain_expiring` (severity escalation around `threshold_days`), `domain_nameserver_drift`, `domain_registrar_changed`, `domain_dnssec_status_changed`
 - Per-row expiry countdown badges (green > 90 d / amber 30–90 d / red < 30 d / dark-red expired)
 - **Explicit `dns_zone.domain_id` linkage** with sub-zone suffix-match fallback — `test.example.com` shows up under `example.com`'s linked-zones tab; `example.com.au` correctly does NOT
 
-#### Registries without RDAP (#6190)
+#### Registries IANA lists no RDAP server for (#6190)
 
-230-odd delegated TLDs run no RDAP service. For those the refresh asks `whois.iana.org` (about the TLD alone) for the registry's WHOIS server, and then that server, over TCP 43. It needs outbound TCP 43 from the api and worker containers. It follows the `network.domains` switch, like the RDAP refresh.
+IANA's bootstrap lists no RDAP server for about 230 delegated TLDs. Two of those registries run one anyway, and SpatiumDDI asks it over HTTPS:
 
-WHOIS answers are free text, so SpatiumDDI reads them per registry:
+| TLD | Server |
+|---|---|
+| `.io` | `rdap.identitydigital.services` |
+| `.de` | `rdap.denic.de` |
+
+If IANA lists either TLD later, IANA's server is used instead. When the registry's server cannot be reached, is too slow, refuses the query or sends an answer that is not a whole record, the same refresh asks over WHOIS. A definite "no such domain" from it is final. `HTTP_PROXY` is not used for these two servers, and redirects are not followed. `.us` also has an RDAP server, but its terms forbid copying or otherwise using the answers, so `.us` is asked over WHOIS only.
+
+For every other such TLD the refresh asks `whois.iana.org` (about the TLD alone) for the registry's WHOIS server, and then that server, over TCP 43. WHOIS, including the `.io` / `.de` fallback, needs outbound TCP 43 from the api and worker containers. All of it follows the `network.domains` switch, like the RDAP refresh.
+
+WHOIS answers are free text, so SpatiumDDI reads them per registry. What is read, over either protocol:
 
 | TLD | Registrar | Registrant org | Registered | Expires | DNSSEC |
 |---|---|---|---|---|---|
@@ -2611,20 +2620,20 @@ The `.edu` registry does not allow automated lookups, so a `.edu` domain is look
 
 Such a row has `manual_refresh_only` true and no `next_check_at`. The page shows when the data was last read and how long ago. Nothing reports the missing daily check as a fault; the state still moves to `expiring` or `expired` as the stored date draws near, and a `domain_expiring` or drift alert says on which day the facts were read. After a renewal, press *Refresh WHOIS* to clear the alert. Renaming a domain to a `.edu` name drops what was recorded for the old name, since no sweep would replace it. A field a registry never publishes shows *Not published by the registry*; no expiry alert can be expected for `.de`. `.edu` publishes days without a time, and the page shows the day as the registry prints it, in any browser time zone. Any other TLD without RDAP reads `n/a` ("answers WHOIS in a format SpatiumDDI does not read"), and its domain names are not sent.
 
-The page and the API say where the facts came from (`data_source`: `rdap` or `whois`) and when (`data_fetched_at`). A lookup that fails sets `whois_state` to `unreachable` with a `lookup_error`, and keeps the previous registrar, expiry and name servers:
+The page and the API say where the facts came from (`data_source`: `rdap` or `whois`, with `lookup_server` naming the server for the registries in this section) and when (`data_fetched_at`). A lookup that fails sets `whois_state` to `unreachable` with a `lookup_error`, and keeps the previous registrar, expiry and name servers:
 
 | `lookup_error` | Meaning |
 |---|---|
 | `connect_timeout`, `connect_refused`, `connect_failed` | TCP 43 could not be opened, usually an outbound firewall |
 | `timeout`, `empty`, `too_large` | the server was too slow (10 s), closed without answering, or sent more than 64 KiB |
 | `unreadable` | the answer was not a whole record in the expected layout |
-| `not_found` | the registry has no registration for the name |
+| `not_found` | the registry has no registration for the name (over WHOIS, or a "no such domain" from its own RDAP server) |
 | `rate_limited` | refused for rate reasons; that server is left alone for 1 h, doubling up to 24 h |
 | `blocked_address` | the server name did not resolve to a public address |
 | `invalid_name` | the stored name is not a valid domain name and was not sent |
 | `deferred` | other lookups were waiting for that server; the next sweep runs it |
 
-Registries forbid bulk querying. A row answered over WHOIS is asked at most daily by the sweep (`.edu` never, see above) whatever the refresh interval, a *Refresh WHOIS* within a minute of the last query for that name sends nothing and leaves the row as it is, queries to one server are 3 s apart, and one hourly sweep asks at most 20 names per TLD, so a large estate is spread over the day. Contact names, phone numbers and addresses are never stored, and neither is the answer text.
+Registries forbid bulk querying. A row of a TLD in this section is asked at most daily by the sweep (`.edu` never, see above) whatever the refresh interval, a *Refresh WHOIS* within a minute of the last query for that name sends nothing and leaves the row as it is, queries to one server are 3 s apart, and one hourly sweep asks at most 20 names per TLD, so a large estate is spread over the day. Contact names, phone numbers and addresses are never stored, and neither is the answer text.
 
 ### Customer / Site / Provider
 

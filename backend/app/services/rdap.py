@@ -10,9 +10,10 @@ domain — it's a *registry*, not a query proxy. An earlier shape that
 relied on it failed silently for everything but a couple of well-known
 test domains.)
 
-Many TLDs run no RDAP service (.edu, .io, .us, .de among them).
-For those, :mod:`app.services.whois` asks the registry over port 43
-(#6190); this module is RDAP only.
+IANA lists no RDAP server for many TLDs (.edu, .io, .us, .de among
+them). For those (#6190), :mod:`app.services.registry_rdap` knows the server
+of the few registries that run one unlisted, and :mod:`app.services.whois`
+asks the others over port 43; this module follows the IANA list only.
 
 This module is intentionally side-effect free — :func:`lookup_domain`
 just returns a dict (or ``None`` on failure). The caller is responsible
@@ -428,6 +429,10 @@ async def lookup_domain(name: str) -> dict[str, Any] | None:
     entities = payload.get("entities") if isinstance(payload.get("entities"), list) else []
     events = payload.get("events") if isinstance(payload.get("events"), list) else []
     dates = _extract_event_dates(events)
+    # These two mark a record SpatiumDDI parsed itself (#6190); a server's
+    # payload must not pass for one.
+    payload.pop("source", None)
+    payload.pop("unpublished", None)
 
     return {
         "registrar": _extract_registrar(entities),

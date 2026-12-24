@@ -1,9 +1,10 @@
-"""Port-43 WHOIS for domains whose registry runs no RDAP service (#6190).
+"""Port-43 WHOIS for domains whose TLD IANA lists no RDAP server for (#6190).
 
 :mod:`app.services.rdap` stays the only source for a TLD IANA lists an RDAP
-server for. This module is the fallback for the others (``.edu``, ``.io``,
-``.us``, ``.me``, ``.de``, ...), and it follows the same switch: the
-``network.domains`` feature module.
+server for. This module serves the others (``.edu``, ``.us``, ``.me``, ...),
+and it is the fallback for the two whose registry runs an RDAP server IANA
+does not list (``.io``, ``.de``; :mod:`app.services.registry_rdap`). It
+follows the same switch: the ``network.domains`` feature module.
 
 Registries set terms of use for WHOIS, and two of them shape what is asked. A
 registry marked ``manual_only`` in :data:`REGISTRIES` is queried only when a
@@ -368,7 +369,9 @@ def parse_answer(tld: str, domain: str, text: str) -> dict[str, Any]:
     return _as_lookup(domain, record, registry.unpublished)
 
 
-def _as_lookup(domain: str, record: Record, unpublished: tuple[str, ...]) -> dict[str, Any]:
+def _as_lookup(
+    domain: str, record: Record, unpublished: tuple[str, ...], *, source: str = "whois"
+) -> dict[str, Any]:
     events = [
         {"eventAction": action, "eventDate": when.isoformat()}
         for action, when in (
@@ -381,7 +384,7 @@ def _as_lookup(domain: str, record: Record, unpublished: tuple[str, ...]) -> dic
     # ``raw`` borrows RDAP's field names so the one WHOIS/RDAP panel renders
     # both. It holds parsed registration facts only, never the answer text.
     raw: dict[str, Any] = {
-        "source": "whois",
+        "source": source,
         "ldhName": domain,
         "status": list(record.status),
         "events": events,
@@ -647,17 +650,25 @@ async def server_for(tld: str) -> str | None:
     return server
 
 
-async def lookup_domain(name: str, server: str) -> dict[str, Any]:
+async def claim_name(domain: str) -> bool:
+    """Take ``domain``'s turn; False when it was asked moments ago."""
+    if not MIN_REPEAT_SECONDS:
+        return True
+    return await _claim(f"spatium:whois:name:{domain}", MIN_REPEAT_SECONDS)
+
+
+async def lookup_domain(name: str, server: str, *, claimed: bool = False) -> dict[str, Any]:
     """Ask ``server`` about ``name``, whose TLD must have a parser.
 
     Returns the same keys as :func:`app.services.rdap.lookup_domain` plus
-    ``unpublished``; raises :class:`WhoisError` otherwise.
+    ``unpublished``; raises :class:`WhoisError` otherwise. ``claimed`` is True
+    when the caller already holds the name's turn (:func:`claim_name`).
     """
     domain = query_name(name)
     tld = domain.rsplit(".", 1)[-1]
     if await backoff_seconds(server):
         raise WhoisError("rate_limited", server)
-    if MIN_REPEAT_SECONDS and not await _claim(f"spatium:whois:name:{domain}", MIN_REPEAT_SECONDS):
+    if not claimed and not await claim_name(domain):
         raise WhoisError("too_soon", server)
     await _take_turn(server)
     text = await _exchange(server, REGISTRIES[tld].query_line(domain))
@@ -680,6 +691,7 @@ __all__ = [
     "STORAGE_FORBIDDEN",
     "WhoisError",
     "backoff_seconds",
+    "claim_name",
     "is_manual_only",
     "lookup_domain",
     "parse_answer",

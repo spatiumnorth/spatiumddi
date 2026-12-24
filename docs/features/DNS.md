@@ -3978,10 +3978,11 @@ counts these under `skipped_no_registry`, never under `unreachable` —
 folding them together would report every `.lan` row as a broken registry
 on every tick, which is the mislabelling this exists to remove.
 
-A *public* name whose TLD runs no RDAP service is not one of these: it is
-asked over port-43 WHOIS (#6190, `docs/features/IPAM.md`), and reads `n/a`
-only when the registry offers no WHOIS server or one SpatiumDDI cannot
-read.
+A *public* name whose TLD IANA lists no RDAP server for is not one of
+these: it is asked at the registry's own RDAP server (`.io`, `.de`) or over
+port-43 WHOIS (#6190, `docs/features/IPAM.md`), and reads `n/a` only when
+the registry offers no WHOIS server or one SpatiumDDI cannot read, or its
+terms forbid storing the data.
 
 **The decision is made in two stages, and the split is load-bearing.**
 

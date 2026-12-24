@@ -378,4 +378,17 @@ describe("a registry that forbids automated lookups (#6190)", () => {
     await screen.findByText("Data Source");
     expect(value("Next Check")).toBe("—");
   });
+
+  it("does not call a parsed RDAP record the registry's raw answer", async () => {
+    current = {
+      ...DE,
+      data_source: "rdap",
+      whois_data: { source: "rdap", ldhName: "example.de" },
+    };
+    mount("/admin/domains/dom-1");
+    expect(
+      await screen.findByRole("button", { name: /parsed RDAP data/ }),
+    ).toBeTruthy();
+    expect(value("Data Source")).toMatch(/^RDAP, fetched/);
+  });
 });

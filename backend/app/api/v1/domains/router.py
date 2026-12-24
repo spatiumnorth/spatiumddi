@@ -521,8 +521,9 @@ async def refresh_whois(
         ),
     ),
 ) -> DomainRead:
-    """Synchronously hit RDAP (or, for a TLD without it, port-43 WHOIS) for
-    this domain, write the response back, and return the updated row.
+    """Synchronously hit RDAP (or, for a TLD without a usable RDAP server,
+    port-43 WHOIS) for this domain,
+    write the response back, and return the updated row.
 
     A lookup that produces nothing is the "unreachable"
     bucket — we still update ``whois_last_checked_at`` so operators

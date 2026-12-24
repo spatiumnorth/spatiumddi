@@ -1,0 +1,78 @@
+{
+  "rdapConformance": [
+    "rdap_level_0",
+    "denic_version_0"
+  ],
+  "notices": [
+    {
+      "title": "Terms and Conditions of Use",
+      "description": [
+        "The above data may only be used within the scope of technical or administrative  [shortened]"
+      ]
+    }
+  ],
+  "ldhName": "denic.de",
+  "status": [
+    "active"
+  ],
+  "nameservers": [
+    {
+      "ldhName": "ns1.denic.de.",
+      "ipAddresses": {
+        "v4": [
+          "77.67.63.106"
+        ],
+        "v6": [
+          "2001:668:1f:11:0:0:0:106"
+        ]
+      },
+      "objectClassName": "nameserver"
+    },
+    {
+      "ldhName": "ns2.denic.de.",
+      "ipAddresses": {
+        "v4": [
+          "81.91.164.6"
+        ],
+        "v6": [
+          "2a02:568:0:2:0:0:0:54"
+        ]
+      },
+      "objectClassName": "nameserver"
+    },
+    {
+      "ldhName": "ns3.denic.de.",
+      "ipAddresses": {
+        "v4": [
+          "195.243.137.27"
+        ],
+        "v6": [
+          "2003:8:14:0:0:0:0:106"
+        ]
+      },
+      "objectClassName": "nameserver"
+    },
+    {
+      "ldhName": "ns4.denic.net.",
+      "objectClassName": "nameserver"
+    }
+  ],
+  "secureDNS": {
+    "keyData": [
+      {
+        "algorithm": 8,
+        "flags": 257,
+        "protocol": 3,
+        "publicKey": "AwEAAb/xrM2MD+xm84YNYby6TxkMaC6PtzF2bB9WBB7ux7iqzhViob4GKvQ6L7CkXjyAxfKbTzrdvXoAPpsAPW4pkThReDAVp3QxvUKrkBM8/uWRF3wpaUoPsAHm1dbcL9aiW3lqlLMZjDEwDfU6lxLcPg9d14fq4dc44FvPx6aYcymkgJoYvR6P1wECpxqlEAR2K1cvMtqCqvVESBQV/EUtWiALNuwR2PbhwtBWJd+e8BdFI7OLkit4uYYux6Yu35uyGQ=="
+      }
+    ]
+  },
+  "events": [
+    {
+      "eventAction": "last changed",
+      "eventDate": "2024-12-19T13:33:43+01:00"
+    }
+  ],
+  "entities": [],
+  "objectClassName": "domain"
+}

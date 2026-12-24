@@ -9,8 +9,8 @@ Three tools, all wrapping existing helpers:
   lookup (same shape the WHOIS panel on the Domains page renders).
 
 All three are ``default_enabled=False`` — they make outbound requests to
-public RDAP servers (and, for a domain whose TLD has none, to the registry's
-port-43 WHOIS server, #6190), which some operators (air-gapped /
+public RDAP servers (and, for a domain whose TLD has none it can use, to the
+registry's port-43 WHOIS server, #6190), which some operators (air-gapped /
 strict egress) want to opt into explicitly. Surfaces with a clear
 ``[disabled]`` annotation in the LLM's tool catalog when off. Each also
 spends the caller's ``offprem`` network-tool budget, shared with the
@@ -30,7 +30,7 @@ from app.services import whois
 from app.services.ai.tools.base import register_tool
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
-from app.services.domain_refresh import unpublished_fields
+from app.services.domain_refresh import lookup_unlisted, unpublished_fields
 from app.services.rdap import lookup_domain, rdap_service_state
 from app.services.rdap_asn import lookup_asn
 from app.services.rdap_ip import lookup_ip
@@ -166,9 +166,10 @@ class LookupWhoisDomainArgs(BaseModel):
         "Look up the public WHOIS / RDAP record for a domain name — "
         "answers 'who owns this domain?'. Returns the registrar, the "
         "registrant org, expiry / creation / updated dates, the "
-        "DNSSEC status, and the published nameservers. Uses RDAP, or "
-        "port-43 WHOIS where the TLD has no RDAP service (.edu, .io, .us, "
-        ".me, .de); ``source`` says which and ``fetched_at`` when. .edu is "
+        "DNSSEC status, and the published nameservers. Uses RDAP (.io and "
+        ".de at the registry's own server), or port-43 WHOIS where there is "
+        "no usable RDAP service (.edu, .us, .me, and .io / .de when their "
+        "server cannot be reached); ``source`` says which and ``fetched_at`` when. .edu is "
         "not looked up here: its registry forbids automated lookups, so only "
         "a person's Refresh WHOIS on the Domains page asks it (``list_domains`` "
         "shows what was last read). "
@@ -213,30 +214,19 @@ async def lookup_whois_domain(
                         "(add it there first); list_domains shows what was last read."
                     ),
                 }
-            try:
-                server = await whois.server_for(tld)
-                if server is None:
-                    return {
-                        "name": args.name,
-                        "error": f"The registry for .{tld} offers no RDAP or WHOIS service.",
-                    }
-                if tld not in whois.REGISTRIES:
-                    return {
-                        "name": args.name,
-                        "error": (
-                            f"The registry for .{tld} answers WHOIS in a format "
-                            "SpatiumDDI does not read."
-                        ),
-                    }
-                result = await whois.lookup_domain(args.name, server)
-            except whois.WhoisError as exc:
+            outcome = await lookup_unlisted(args.name)
+            source = outcome.source
+            if outcome.skipped is not None:
+                return {"name": args.name, "error": outcome.skipped}
+            if outcome.error is not None:
                 return {
                     "name": args.name,
                     "source": source,
-                    "lookup_error": exc.code,
-                    "lookup_server": exc.server,
-                    "error": f"WHOIS lookup failed: {exc.code}.",
+                    "lookup_error": outcome.error,
+                    "lookup_server": outcome.server,
+                    "error": f"{source.upper()} lookup failed: {outcome.error}.",
                 }
+            result = outcome.parsed
     if result is None:
         return {
             "name": args.name,
