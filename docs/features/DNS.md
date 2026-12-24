@@ -1275,6 +1275,8 @@ The New Subnet and Edit Subnet DDNS tabs carry an "Inherit from parent" toggle l
 
 **Name conflicts (#3362):** DDNS publishes a name only when nothing else is at it in the zone it writes into, or the address already owns it (RFC 4703). Any record holds the name: an operator A / AAAA / CNAME of another value, an MX- or TXT-only name, an NS delegation, a record in any view, or a record generated for another address (a static host, another lease). Not holders: the address's own generated records (a renewal keeps its name) and an operator A / AAAA in no view with the address's own value, which is adopted as before (#1867). Another address's generated `dhcp-<tail>` name is reserved and never taken from a client. On a clash the lease is published under its own generated name; if that is held too, nothing is published and the IPAM row is left without a name. Each clash logs `ddns_name_conflict` and writes an audit row (`result=denied`, details in `new_value`), at most once per address every five minutes. Two leases that ask for the same new name at the same moment, through different requests, can both publish it; the first of them to renew then moves to its generated name. Windows DHCP's own dynamic updates straight to Windows DNS do not pass through SpatiumDDI and are not covered.
 
+**A client that moves keeps its name (#6294).** A client that gets another address can be refused its own name for a moment, because the record of its old address still stands: the agent's report was cut between the new lease and the end of the old one, or another client took the old address in the same report. So whenever a lease report makes DDNS remove or rename a record, the client that held that name is looked up on the lease records of that address (the latest granted one with that name, so an earlier device of the same name is not mistaken for it), and each active lease of the same client (MAC, or DUID for DHCPv6, in the same DHCP server group) that asks for the name is run through DDNS again. The same checks apply as at a renewal: a name anything else holds stays held, and another device that asked for the same name is not given it by this step. A client with two live leases keeps its name on the first one for as long as that one lasts. Not covered, and left to the client's next renewal: a name freed by the expiry sweep, by deleting a lease or an IPAM address, or by an operator removing the record that held it.
+
 **Sanitisation:** client-provided hostnames are folded to lower-case, and a static reservation's hostname keeps the case the operator typed (#5335; DNS names are compared case-insensitively, and every published record owner and PTR target is lower-case). Beyond the case, non-`[a-z0-9-]` characters collapse to `-`, leading/trailing hyphens strip, and the result truncates at RFC 1035's 63-character label limit.
 
 ### Idempotency
@@ -3256,6 +3258,26 @@ fit its file is left out, because named does not load a zone over one. With no
 room to stage the kept copy it goes in by hard link, and where that fails too
 the apply fails with nothing changed. This holds for every primary zone, dynamic
 or not.
+
+**An apex NS with no address (#6242).** BIND will not load a zone whose apex NS
+names a host inside it with no A or AAAA record (a CNAME does not count; a
+wildcard or a delegation does, as in named), and refuses a dynamic update that
+would leave one, including the removal of the last address. The control plane
+accepts the write, since the address may be the next record added, and says so:
+`zone_warning` on record create, update, bulk create, bulk delete, template
+apply and zone-file / spreadsheet import, a warning on a server-import preview
+and on a Copilot apply. A single record delete answers 204 with no body, so it
+is reported on the zone page. The zone page says whether the zone is served from
+its last good copy, was never loaded, or is served as before the refused
+change, and lists the changes each server has not taken (the zone's
+`server-state`, `refused_changes` and `held`). `refused_changes` names records,
+so it is empty for a caller without `read` on `dns_record`, and `held` is
+`unknown` where a server's report was cut short before naming the zone. Adding
+the address queues an apex NS that was answered with an error again, so it is
+published without another edit. A refused removal of an address is not queued
+again if the NS record is removed instead, and once it has failed for good the
+zone page does not list it: the server answers the old address until its next
+full render. Only BIND9 groups: other engines accept the zone.
 
 **A mirror the third party deleted stays deleted.** The reverse also happens
 inside that window: a third party deletes a record the ingest has already

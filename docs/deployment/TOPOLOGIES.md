@@ -340,15 +340,18 @@ recommended HA path for operators who installed from the ISO.
   fast reschedule tolerations + a migrate Job gating app pods on the
   alembic head. No `celery-beat-leader` to run.
 - **Control-plane workloads stay on control-plane nodes** via a per-role
-  node label, so promoting a DNS-only appliance never schedules Postgres
-  onto it.
+  node label: a DNS-only appliance that is not promoted runs no
+  PostgreSQL. A promoted one does; every member carries a full copy of the
+  control plane.
 
 **Bring-up:**
 
-1. Install the first appliance (ISO, **Control plane** role) — that's
+1. Install the first appliance (ISO, **First node**) — that's
    the etcd seed + a working one-node control plane.
-2. Install two more appliances and pair them (Appliance role, or a
-   second/third Control-plane install).
+2. Install two more appliances as **Additional node**, pair and approve
+   them. Not as a second "First node": that is a separate SpatiumDDI, and
+   promote refuses it. See
+   [What each node is](APPLIANCE_INSTALL.md#what-each-node-is).
 3. `/appliance → Fleet → Manage control plane cluster…` → select the two
    → promote. Within ~60 s: etcd quorum across 3, CNPG at 3 instances,
    Redis Sentinel 3-node, api/worker/frontend at 3 replicas.
