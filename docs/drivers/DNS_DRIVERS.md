@@ -251,6 +251,12 @@ error text and order are what they always were. Other drivers keep the per-op
 path (`plan_op_batches` on the driver base returns one run per op). The TSIG key
 file is parsed once and re-read only when it changes.
 
+Because an apex NS goes to `named` in a message of its own, the order of the ops
+matters: `named` refuses an apex NS whose in-zone name server has no address
+yet, or no longer. So the control plane queues one change's ops for a BIND9
+server with the apex NS behind the addresses the change adds and ahead of the
+addresses it removes ([#6388](https://github.com/spatiumnorth/spatiumddi/issues/6388)).
+
 The served-serial sweep (every 60 s, one SOA read per primary zone, #2835) no
 longer holds the next page back: while ops are being drained it waits, for at
 most 10 minutes, and the sweep that then runs leaves out the zones an op
