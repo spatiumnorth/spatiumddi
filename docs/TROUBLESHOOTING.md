@@ -644,6 +644,61 @@ kubectl -n spatium delete pod <cluster>-<n>
 CNPG joins a fresh copy from the primary. Do one instance at a time and wait for it
 to be Ready.
 
+## The database stays down while a `join` Job is unfinished (CNPG)
+
+On a multi-node control plane the whole application can stop answering and not
+come back by itself. It was seen while nodes were being promoted on an
+overloaded host: a node read `NotReady` for a while, the primary's pod was
+evicted, and the operator never created it again.
+
+CloudNativePG creates no pod while any Job of the cluster is unfinished. A new
+replica is built by a `join` Job that copies from the primary, so when the
+primary's pod goes away before the Job is done, each waits for the other: the Job
+for something to copy from, the operator for the Job. It looks like this:
+
+```bash
+kubectl -n spatium get pods -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql -o wide
+# no primary pod (or one that reads Evicted), only a ...-join-... pod: Pending, CreateContainerError,
+# ImagePullBackOff, or Running and logging "DB not available, will retry"
+kubectl -n spatium get cluster spatium-control-spatiumddi-postgresql \
+  -o jsonpath='{.status.currentPrimary}{" / "}{.status.phase}{"\n"}'
+kubectl -n spatium get jobs -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql
+# the ...-join Job shows Running (or Failed), 0/1
+```
+
+On an appliance the supervisor repairs this by itself, in two steps:
+
+1. Once the primary has had no pod for five minutes and the join cannot finish
+   without it, it deletes the Job, and logs
+   `supervisor.heartbeat.postgres_primary_blocked_repaired`. No volume is
+   touched. The operator then creates the primary on its own volume.
+2. The half-made volume claim of the joining instance stays. Once the primary
+   has been Ready for five more minutes with that claim still unfinished, the
+   supervisor deletes it
+   (`supervisor.heartbeat.postgres_half_made_claim_deleted`), and the operator
+   builds the replica again.
+
+To do the same by hand, or on your own Kubernetes, delete the Job first:
+
+```bash
+# <n> is the joining instance's number, the one in the Job's name.
+kubectl -n spatium delete job spatium-control-spatiumddi-postgresql-<n>-join
+```
+
+Wait until the primary is Running and Ready. Only then, if the replica is not
+rebuilt, remove its unfinished claim:
+
+```bash
+kubectl -n spatium get pvc -l cnpg.io/instanceName=spatium-control-spatiumddi-postgresql-<n> \
+  -o custom-columns=NAME:.metadata.name,STATUS:.metadata.annotations.cnpg\\.io/pvcStatus
+# only if it reads "initializing" (an unfinished copy), and never the primary's:
+kubectl -n spatium delete pvc spatium-control-spatiumddi-postgresql-<n>
+```
+
+A volume claim that reads `ready` holds data: leave it alone.
+
+---
+
 ## `/health/platform` says `celery-beat` is unhealthy
 
 **Read the component name as a symptom, not a diagnosis.** Beat only
