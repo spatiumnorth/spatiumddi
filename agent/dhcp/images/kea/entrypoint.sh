@@ -10,12 +10,15 @@
 # liability, not a feature: its crash-loop give-up path would be seen by the
 # child-exit poll below and take the whole container down with it.
 #
-# kea-dhcp6 runs always-on alongside kea-dhcp4 (dual-stack): it boots
-# from a minimal idle config (``interfaces: []`` + empty ``subnet6``)
-# that binds nothing, so it is safe on hosts with no IPv6. Once the
-# control plane ships a v6 scope, the agent's sync loop rewrites
-# kea-dhcp6.conf and reloads the v6 control socket — the daemon is
-# already running and just picks up the new subnets.
+# kea-dhcp6 runs always-on alongside kea-dhcp4 (dual-stack).
+#
+# Both daemons boot from the image's idle config (``interfaces: []`` and no
+# subnets) and answer nobody until the agent has applied a configuration
+# from the control plane or from its cache. Do not give the image config an
+# interface: Kea with no subnets refuses a renewing client with a DHCPNAK,
+# and the client drops its address (#6308). The idle kea-dhcp6 also binds
+# nothing, so it is safe on hosts with no IPv6; a v6 scope is picked up by
+# rewriting kea-dhcp6.conf and reloading its control socket.
 #
 # Each Kea daemon runs under a supervise-loop so a transient crash
 # (bind race against Docker/k8s networking during restart, partner

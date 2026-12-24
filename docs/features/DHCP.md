@@ -1855,6 +1855,20 @@ Each DHCP server is managed by an **SpatiumDDI Agent** — a lightweight sidecar
 3. Agent reports lease events back to SpatiumDDI API in real time
 4. Agent writes a "last successful sync" timestamp to local disk
 
+**When the container starts
+([#6308](https://github.com/spatiumnorth/spatiumddi/issues/6308)):**
+Kea comes up on the image's idle configuration, which listens on no
+interface, and answers nobody until the agent has applied the cached bundle
+(or, on a server with no cache, the first one from the control plane). A
+client that renews in that moment hears nothing and asks again. A daemon
+whose control socket does not answer at that moment is asked again after each
+poll of the control plane until it takes the configuration. Before #6308 the
+idle DHCPv4 configuration listened on every interface with no subnet, so
+such a client was refused with a DHCPNAK and dropped its address. A server
+with no usable configuration (never configured, cache lost or refused with no
+previous good one) stays silent, and on the appliance its Kea pod stays not
+Ready.
+
 **When control plane is unreachable:**
 1. Agent detects connectivity failure after 3 consecutive failed polls
 2. Agent logs: `"Control plane unreachable — operating from cached config"`
@@ -1948,7 +1962,11 @@ the agent's bookkeeping. The `-t` check rejects *without* disturbing the
 running daemon, so Kea itself is fine either way — but the refused document
 has already been written to those paths, and that file is what Kea reads on
 its next start. Leaving it turns a rejected apply into a crash loop the next
-time the container restarts.
+time the container restarts. When there is no previous bundle to re-render
+(or Kea refuses that one too), the file of every daemon that refused the
+render, or that it could not be checked for, is put back as it was: on a
+fresh server the idle configuration that answers nobody
+([#6308](https://github.com/spatiumnorth/spatiumddi/issues/6308)).
 
 Before #882 a refused config was reported as a **success**: the loop advanced
 its etag, called `_record_success()`, logged `dhcp_config_applied` and stamped

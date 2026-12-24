@@ -132,8 +132,8 @@ _OFFLINE_RETRY_SECONDS = 60.0
 # in the background just before the agent, so the control socket may not
 # exist for up to a second or two. Retry reload until the socket answers
 # or we give up. After ``_BOOTSTRAP_RELOAD_TIMEOUT`` we let Kea keep
-# running on its pre-boot config and rely on the next real config change
-# (or an operator restart) to pick up the new render.
+# running on its pre-boot config, which answers nobody (#6308); the run loop
+# asks again until the daemon answers (``_retry_unreached``).
 _BOOTSTRAP_RELOAD_TIMEOUT = 15.0
 _BOOTSTRAP_RELOAD_INTERVAL = 1.0
 
@@ -240,12 +240,11 @@ class SyncLoop:
         # Preload cached bundle — offline-operation guarantee.
         #
         # Kea was just launched by the entrypoint with the Dockerfile-baked
-        # config and will not pick up the rendered bundle unless we issue a
-        # config-reload. Retry the reload for a few seconds to cover Kea's
-        # own startup (socket may not exist yet). Without this retry, if
-        # the control plane later returns 304 on /config, Kea would stay
-        # on its baked config forever — in particular losing HA state on
-        # any agent restart.
+        # config, which listens on no interface (#6308), and will not pick up
+        # the rendered bundle unless we issue a config-reload. Retry the
+        # reload for a few seconds to cover Kea's own startup (socket may not
+        # exist yet). A daemon still not answering is asked again by the run
+        # loop: with a 304 on /config nothing else would.
         bundle, etag = load_config(self.cfg.state_dir)
         # #882 — a restart must not re-break Kea with the bundle that broke
         # it. ``current.json`` is what the control plane last SENT, which is
@@ -274,6 +273,7 @@ class SyncLoop:
         if bundle is not None:
             self._notify_bundle(bundle)
             self._current_etag = etag
+            on_disk = self._snapshot_kea_documents()
             try:
                 self._apply_bundle(
                     bundle,
@@ -317,6 +317,7 @@ class SyncLoop:
                 # fall back rather than leave Kea on the baked image config.
                 log.exception("bootstrap_cache_apply_failed")
                 if booting_from_previous:
+                    self._put_back_unaccepted(on_disk)
                     # It was the last-known-GOOD bundle that just failed, not
                     # ``current`` — ``etag`` was rebound to ``prev_etag`` above.
                     # Do NOT quarantine it: that would overwrite the record
@@ -337,7 +338,7 @@ class SyncLoop:
                 else:
                     if etag:
                         self._quarantine.record(etag, truncate_error(str(e)))
-                    self._bootstrap_fallback(etag, e)
+                    self._bootstrap_fallback(etag, e, on_disk)
 
     def _notify_bundle(self, bundle: dict[str, Any]) -> None:
         if self.on_bundle is None:
@@ -351,10 +352,13 @@ class SyncLoop:
         self.apply_status = status
         self.heartbeat.config_apply = status
 
-    def _bootstrap_fallback(self, failed_etag: str | None, exc: BaseException) -> None:
+    def _bootstrap_fallback(
+        self, failed_etag: str | None, exc: BaseException, on_disk: dict[str, Any]
+    ) -> None:
         """Boot from the last-known-good bundle after ``current`` failed (#882)."""
         prev_bundle, prev_etag = load_previous_config(self.cfg.state_dir)
         if prev_bundle is None or prev_etag == failed_etag:
+            self._put_back_unaccepted(on_disk)
             self._set_status(
                 ApplyStatus(
                     status=STATUS_NO_PREVIOUS,
@@ -371,6 +375,7 @@ class SyncLoop:
                 reload_retry_timeout=_BOOTSTRAP_RELOAD_TIMEOUT,
             )
         except Exception as revert_exc:
+            self._put_back_unaccepted(on_disk)
             self._set_status(
                 ApplyStatus(
                     status=STATUS_REVERT_FAILED,
@@ -408,16 +413,18 @@ class SyncLoop:
         daemon is fine — but ``_apply_bundle`` has already written the
         refused document to ``kea_config_path``, and that file is what Kea
         reads on its next start. Leaving it would turn a rejected apply into
-        a crash loop the next time the container restarts.
+        a crash loop the next time the container restarts. With no good
+        bundle to re-render, the document that was on disk is put back.
         """
         with self._apply_lock:
+            on_disk = self._snapshot_kea_documents()
             try:
                 self._apply_bundle(bundle, reload_kea=True, allow_incremental=True)
             except ConfigApplyError as e:
-                self._handle_apply_failure(etag, e.phase, e.cause)
+                self._handle_apply_failure(etag, e.phase, e.cause, on_disk)
                 return False
             except Exception as e:
-                self._handle_apply_failure(etag, None, e)
+                self._handle_apply_failure(etag, None, e, on_disk)
                 return False
 
             self._quarantine.clear()
@@ -434,13 +441,18 @@ class SyncLoop:
             return True
 
     def _handle_apply_failure(
-        self, etag: str, phase: str | None, cause: BaseException
+        self,
+        etag: str,
+        phase: str | None,
+        cause: BaseException,
+        on_disk: dict[str, Any],
     ) -> None:
         log.error("sync_apply_failed", etag=etag, phase=phase, error=str(cause))
         self._quarantine.record(etag, truncate_error(f"{phase or 'apply'}: {cause}"))
 
         prev_bundle, prev_etag = load_previous_config(self.cfg.state_dir)
         if prev_bundle is None:
+            self._put_back_unaccepted(on_disk)
             self._set_status(
                 ApplyStatus(
                     status=STATUS_NO_PREVIOUS,
@@ -455,6 +467,7 @@ class SyncLoop:
         try:
             self._apply_bundle(prev_bundle, reload_kea=True)
         except Exception as revert_exc:
+            self._put_back_unaccepted(on_disk)
             self._set_status(
                 ApplyStatus(
                     status=STATUS_REVERT_FAILED,
@@ -788,6 +801,7 @@ class SyncLoop:
         # #882 — reset per apply; set below once a daemon accepts the doc.
         self._reload_confirmed = False
         self._reloaded = set()
+        self._last_reload_results = {}
         # Issue #258 — explicit narrowing. Pre-#258 the inline
         # ternary fell through to ``bundle`` for ANY non-dict value
         # of ``bundle["bundle"]`` (list, str, None, …) and the
@@ -1317,6 +1331,30 @@ class SyncLoop:
             files[path] = path.read_text() if path.exists() else None
         return {"files": files, "v6_unicast": self._v6_unicast_applied}
 
+    def _put_back_unaccepted(self, snapshot: dict[str, Any]) -> None:
+        """A bundle Kea refused and nothing to fall back to: put back the file
+        of every daemon that did not accept the last render (#6308).
+
+        Kea reads that file on its next start, and a refused one there makes it
+        exit until the container gives up. What was there before is a document
+        it ran, or the image's idle one, which answers nobody. No reload: the
+        refusing daemon never left its old document, and one that accepted keeps
+        both the new document and its file. So does one whose control socket did
+        not answer: its document passed ``-t``, and the file is how that daemon
+        gets it when it starts.
+        """
+        for daemon, path in (
+            ("dhcp4", self.cfg.kea_config_path),
+            ("dhcp6", self.cfg.kea_config_path_v6),
+        ):
+            text = snapshot["files"][path]
+            result = self._last_reload_results.get(daemon)
+            if text is None or result in (RELOAD_OK, RELOAD_UNREACHABLE):
+                continue
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(text)
+            tmp.replace(path)
+
     def _restore_kea_documents(self, snapshot: dict[str, Any]) -> None:
         """Put the snapshotted documents back, and reload from them only a
         daemon that ACCEPTED the refused render. The two daemons reload
@@ -1378,10 +1416,33 @@ class SyncLoop:
         result = self.reapply_current_bundle("dhcp6_unicast_addresses_changed")
         self._v6_refused = key if result is False else None
 
+    def _retry_unreached(self) -> None:
+        """Ask again for a daemon whose control socket did not answer (#6308).
+
+        It still runs what it started on, which for the image's config is
+        nothing, and no one else would ask: the bundle's ETag has not moved,
+        so every poll is a 304. A daemon that did take the bundle is skipped
+        as unchanged by the re-apply.
+        """
+        unreached = RELOAD_UNREACHABLE in self._last_reload_results.values()
+        if not unreached or self._live is None:
+            return
+        before = self.apply_status
+        if not self.reapply_current_bundle("kea_unreachable"):
+            return
+        if before.status == STATUS_REVERTED:
+            # Still not what the control plane saved.
+            self._set_status(before)
+        if self._reload_confirmed:
+            # Accepted now, so it is what a later bad bundle falls back to.
+            # ``commit_config`` skips a live bundle that is not ``current``.
+            commit_config(self.cfg.state_dir, self._live[1])
+
     def run(self) -> None:
         while not self._stop.is_set():
             self._poll_once()
             self._recheck_v6_unicast()
+            self._retry_unreached()
             # Safety net: cap poll rate even if the server returns 200s
             # back-to-back (bad bundle state, clock skew, etc.). The long-poll
             # blocks ~30s when etag matches, so this doesn't add latency in
