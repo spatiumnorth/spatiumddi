@@ -8033,6 +8033,7 @@ class Bind9Driver(DriverBase):
         relevant = _apex_address_names(origin, zone.get("primary_ns"))
         ns: list[str] = []
         addressed: set[str] = set()
+        address_types: dict[str, set[str]] = {}
         for r in zone.get("records") or []:
             rtype = str(r.get("type") or "").upper()
             owner = _zone_file_name(str(r.get("name") or ""), origin)
@@ -8040,6 +8041,7 @@ class Bind9Driver(DriverBase):
                 ns.append(_zone_file_name(str(r.get("value") or ""), origin))
             elif rtype in {"A", "AAAA"} and owner.lower() in relevant:
                 addressed.add(owner.lower())
+                address_types.setdefault(owner.lower(), set()).add(rtype)
         state = {
             "name": name,
             "primary_ns": zone.get("primary_ns"),
@@ -8047,6 +8049,7 @@ class Bind9Driver(DriverBase):
             "ttl": zone.get("ttl", 3600),
             "ns": ns,
             "addressed": sorted(addressed),
+            "address_types": {k: sorted(v) for k, v in address_types.items()},
             "signed": bool(zone.get("dnssec_enabled")),
         }
         lines.append(f"{key}\t{json.dumps(state, separators=(',', ':'))}")
@@ -8178,12 +8181,21 @@ class Bind9Driver(DriverBase):
         elif rtype in {"A", "AAAA"} and owner in _apex_address_names(
             origin, state.get("primary_ns")
         ):
-            addressed = set(state.get("addressed") or [])
+            # An op carries one type's RRset: the owner stays addressed while
+            # the other type has members.
+            address_types = dict(state.get("address_types") or {})
+            held = set(address_types.get(owner) or ())
             if members:
+                held.add(rtype)
+            else:
+                held.discard(rtype)
+            address_types[owner] = sorted(held)
+            addressed = set(state.get("addressed") or [])
+            if held:
                 addressed.add(owner)
             else:
                 addressed.discard(owner)
-            new = {**state, "addressed": sorted(addressed)}
+            new = {**state, "addressed": sorted(addressed), "address_types": address_types}
         else:
             return
         overlay = getattr(self, "_apex_overlay", None)
@@ -8198,7 +8210,10 @@ class Bind9Driver(DriverBase):
         if after.placeholder_glue and not before.placeholder_glue:
             upd.add(glue, ttl, "A", _PLACEHOLDER_NS_ADDRESS)
         if rtype != "NS":
-            # An op on ``ns1``'s own A RRset replaced any glue already.
+            # An op on ``ns1``'s own A RRset replaced any glue already; an
+            # AAAA op leaves the A glue for us to take out.
+            if rtype == "AAAA" and before.placeholder_glue and not after.placeholder_glue:
+                upd.delete(glue, "A", _PLACEHOLDER_NS_ADDRESS)
             return
         desired = list(new["ns"]) or list(after.ns)
         if not members:

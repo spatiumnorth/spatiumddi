@@ -943,3 +943,61 @@ def test_a_change_named_refuses_for_itself_keeps_the_serial_going_6387(
 
     assert named.sent_soas[-1] == [2026102602]
     assert named.serial == 2026102602
+
+
+def _a_records_sent_for_ns1(
+    driver: Bind9Driver,
+    monkeypatch: pytest.MonkeyPatch,
+    held: list[tuple[str, str]],
+    op: str,
+    rtype: str,
+    value: str,
+) -> list[str]:
+    """Apply one address op on ``ns1`` of a zone whose apex NS is ``ns1`` and
+    return what its update message does to ``ns1``'s A RRset."""
+    driver._apex_lines = []
+    driver._remember_apex(
+        {
+            "name": "example.test.",
+            "records": [
+                {"name": "@", "type": "NS", "value": "ns1.example.test."},
+                *({"name": "ns1", "type": t, "value": v} for t, v in held),
+            ],
+        }
+    )
+    driver._apex_blob = ("\n" + "\n".join(driver._apex_lines) + "\n").encode()
+    sent: list[str] = []
+    named = _FakeNamed(1)
+
+    def recording(q: Any, where: str, **kw: Any) -> Any:
+        if isinstance(q, dns.update.UpdateMessage):
+            for rrset in q.update:
+                if rrset.name.to_text() in ("ns1", "ns1.example.test.") and rrset.rdtype == dns.rdatatype.A:
+                    sent.extend(rd.to_text() for rd in rrset)
+        return named(q, where, **kw)
+
+    monkeypatch.setattr(dns.query, "tcp", recording)
+    members = [] if op == "delete" else [{"value": value}]
+    record = {"name": "ns1", "type": rtype, "value": value, "rrset": {"members": members}}
+    driver.apply_record_op({"zone_name": "example.test.", "op": op, "record": record})
+    return sent
+
+
+@pytest.mark.parametrize(
+    ("gone", "value"), [("AAAA", "2001:db8::1"), ("A", "192.0.2.1")], ids=["aaaa", "a"]
+)
+def test_removing_one_of_a_name_servers_two_addresses_adds_no_glue(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch, gone: str, value: str
+) -> None:
+    """The other address still resolves it, so no 127.0.0.1 is written beside
+    it."""
+    held = [("A", "192.0.2.1"), ("AAAA", "2001:db8::1")]
+    sent = _a_records_sent_for_ns1(driver, monkeypatch, held, "delete", gone, value)
+    assert not any("127.0.0.1" in s for s in sent)
+
+
+def test_an_aaaa_given_to_an_unaddressed_name_server_takes_the_glue_out(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent = _a_records_sent_for_ns1(driver, monkeypatch, [], "create", "AAAA", "2001:db8::1")
+    assert sent == ["127.0.0.1"]
