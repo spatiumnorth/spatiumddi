@@ -384,6 +384,31 @@ async def test_heartbeat_imports_install_time_key_into_ssh_settings(
     assert shown["imported"][0]["fingerprint"].startswith("SHA256:")
 
 
+async def test_heartbeat_install_key_waits_for_approval(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A pending row, which anyone holding a pairing code can make, adds no
+    login to the appliance hosts."""
+    s = await _settings(db_session)
+    s.ssh_authorized_keys = []
+    row, token = await _approved_supervisor(db_session)
+    row.state = "pending_approval"
+    await db_session.commit()
+
+    r = await client.post(
+        "/api/v1/appliance/supervisor/heartbeat",
+        json={
+            "appliance_id": str(row.id),
+            "session_token": token,
+            "ssh_install_keys": [_ed25519_key("new@host")],
+        },
+    )
+    assert r.status_code == 200, r.text
+
+    await db_session.refresh(s)
+    assert s.ssh_authorized_keys == []
+
+
 async def test_heartbeat_install_key_already_held_is_not_duplicated(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:

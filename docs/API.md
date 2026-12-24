@@ -497,6 +497,20 @@ token owner's password or code. Without it the answer is `403` with
 wrong ones in 15 minutes are answered `429`. The backup calls that need it are
 listed in [`features/SYSTEM_ADMIN.md`](features/SYSTEM_ADMIN.md#what-asks-you-to-confirm-again).
 
+Two more sets of calls need it:
+
+| Call | When |
+|---|---|
+| `POST /appliance/appliances/{id}/approve` and `…/reauthorize` | Always, for an appliance not already approved. The body is new: these calls took none before |
+| `PUT /settings` | Only when the request adds a key to `ssh_authorized_keys`, loosens SSH access, or changes an `apt_*` setting. Sending stored values back unchanged does not count |
+
+```bash
+# The password is read from a file only the script's user can read.
+jq -n --rawfile pw /etc/spatium/password '{stepup_password: ($pw | rtrimstr("\n"))}' |
+  curl -fsS -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+    -d @- "$BASE/api/v1/appliance/appliances/$APPLIANCE_ID/approve"
+```
+
 ---
 
 ## 4. Authorization (RBAC)

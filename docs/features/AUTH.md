@@ -379,6 +379,18 @@ session alone doesn't prove and an SSO account has no local password.
   answers `429` with `Retry-After` set to the time left on the block, and
   that refusal is audited too (`error_detail: stepup_blocked`, #1413). An SSO account must enrol TOTP before it can
   mint an API token.
+- **So do approving an appliance and opening up the appliance hosts.**
+  `POST /appliance/appliances/{id}/approve` and `…/reauthorize` ask, because an
+  approved appliance is handed the install's agent keys. `PUT /settings` asks
+  when the request adds an SSH key, loosens SSH access (password sign-in or
+  root login switched on, the source restriction switched off, the allowed
+  networks widened or emptied, the port changed) or changes the package
+  sources, their signing keys or credentials, the proxies or unattended
+  upgrades. Removing or renaming a key, tightening SSH, sending the stored
+  values back unchanged and every other setting do not ask. The Copilot cannot
+  approve an appliance, since a proposal has nowhere to take the answer. The
+  SSH keys an appliance reports from its installer are imported only once it is
+  approved.
 - **So does granting superadmin through a group (#1412).** A user is also
   a superadmin when one of their groups holds a role carrying `*` / `*`, or
   a live `*` / `*` time-bound grant. So the step-up is required by any

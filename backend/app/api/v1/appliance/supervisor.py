@@ -3117,8 +3117,11 @@ async def _supervisor_heartbeat(
         row.ssh_key_count = body.ssh_key_count
     # #5486 — fold the install-time keys into the SSH settings (audited; the
     # wake after the commit below reaches the rest of the fleet).
+    # Approved rows only: a row nobody has approved yet must not add a login
+    # to every appliance host. The supervisor keeps reporting the keys until
+    # the settings carry them, so they arrive once it is approved.
     ssh_keys_imported = False
-    if body.ssh_install_keys:
+    if body.ssh_install_keys and row.state == APPLIANCE_STATE_APPROVED:
         ssh_cfg = (
             await db.execute(select(PlatformSettings).where(PlatformSettings.id == 1))
         ).scalar_one_or_none()

@@ -24,7 +24,9 @@ from app.models.network import NetworkDevice
 from app.models.settings import PlatformSettings
 from app.models.wol_schedule import WolCalendar
 
-pytestmark = pytest.mark.asyncio
+# The step-up in front of host settings is covered by
+# test_host_settings_confirmation.py.
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("host_change_confirmed")]
 
 
 async def _admin(db: AsyncSession) -> dict[str, str]:

@@ -6,7 +6,8 @@ without one, so the same step-up guards creating or promoting a superadmin,
 resetting a superadmin's password, minting an API token, reading an auth
 provider's secrets, the backup actions that hand out or load the whole
 install (a backup with secrets, a restore, reading a stored archive, adding or
-changing a backup destination).
+changing a backup destination), approving an appliance, and the host settings
+that let someone onto the appliance hosts or decide what they install.
 
 Every other password check inside a session follows the same attempt limit and
 audit rule: :func:`require_local_password` for the routes that take only a

@@ -4843,7 +4843,7 @@ export const settingsApi = {
    *  the `PlatformSettingsPublic` fields. Readers outside Settings must use
    *  no others. */
   get: () => api.get<PlatformSettings>("/settings").then((r) => r.data),
-  update: (data: Partial<PlatformSettings>) =>
+  update: (data: Partial<PlatformSettings> & StepUpFields) =>
     api.put<PlatformSettings>("/settings", data).then((r) => r.data),
   /** Issue #886 — upload the branding logo (PNG, ≤512 KB). Superadmin
    *  only, audited server-side. */
@@ -4889,7 +4889,7 @@ export const settingsApi = {
       .then((r) => r.data),
   /** Issue #155 — PUT the APT host-config block (carries write shapes
    *  for the secret-bearing gpg-key / auth fields). */
-  updateApt: (data: AptSettingsUpdate) =>
+  updateApt: (data: AptSettingsUpdate & StepUpFields) =>
     api.put<PlatformSettings>("/settings", data).then((r) => r.data),
   /** Issue #155 — structural pre-apply check for a candidate APT config
    *  (no save). The host runner does the real apt-get-update validation;
