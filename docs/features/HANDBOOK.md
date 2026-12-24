@@ -52,7 +52,8 @@ Things worth knowing:
   2,000 rows, and the page says how many it left out.
 - **Format:** PDF (Letter or A4), one Markdown file, or a zip with one Markdown
   file per chapter and per site. Two runs over the same data differ only in the
-  generated time, so the Markdown can be kept in git.
+  generated time, so the Markdown can be kept in git. The page remembers the
+  paper size you chose last in this browser.
 - **Customer notes** and **service costs** are left out unless you tick them.
 - A customer's handbook lists no devices. It does carry the notes and emergency
   location of each site the customer is at, which other customers may share, so

@@ -89,7 +89,10 @@ beforeEach(() => {
   outline.mockReset().mockResolvedValue(answer);
   download.mockReset().mockResolvedValue(undefined);
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+});
 
 function show() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -127,6 +130,24 @@ describe("Network handbook page", () => {
     await waitFor(() => expect(download).toHaveBeenCalled());
     expect(download.mock.calls[0][0]).toBe("md");
     expect(download.mock.calls[0][1].chapters).toEqual(["overview"]);
+  });
+
+  it("remembers the paper size", async () => {
+    show();
+    const size = await screen.findByLabelText("Page size");
+    expect((size as HTMLSelectElement).value).toBe("letter");
+    await userEvent.setup().selectOptions(size, "a4");
+    cleanup();
+
+    show();
+    await screen.findByText("3 sites");
+    const again = screen.getByLabelText("Page size") as HTMLSelectElement;
+    expect(again.value).toBe("a4");
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: /Generate handbook/ }));
+    await waitFor(() => expect(download).toHaveBeenCalled());
+    expect(download.mock.calls[0][1].page_size).toBe("a4");
   });
 
   it("cannot generate with nothing ticked", async () => {

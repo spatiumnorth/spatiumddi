@@ -16,10 +16,15 @@ import {
   type HandbookFormat,
   type HandbookOptions,
 } from "@/lib/api";
+import { safeLocalStorage } from "@/lib/safeStorage";
 import { cn } from "@/lib/utils";
 
 type Scope = HandbookOptions["scope"];
 type Detail = HandbookOptions["detail"];
+type PageSize = "letter" | "a4";
+
+// The paper in the printer is the same next time, so the choice is kept.
+const PAGE_SIZE_KEY = "spatium.handbook.page-size";
 
 const INPUT_CLS =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm disabled:opacity-50";
@@ -56,7 +61,9 @@ export function HandbookPage() {
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
   const [format, setFormat] = useState<HandbookFormat>("pdf");
   const [detail, setDetail] = useState<Detail>("auto");
-  const [pageSize, setPageSize] = useState<"letter" | "a4">("letter");
+  const [pageSize, setPageSize] = useState<PageSize>(() =>
+    safeLocalStorage.getItem(PAGE_SIZE_KEY) === "a4" ? "a4" : "letter",
+  );
   const [customerNotes, setCustomerNotes] = useState(false);
   const [costs, setCosts] = useState(false);
 
@@ -313,9 +320,11 @@ export function HandbookPage() {
                     className={INPUT_CLS}
                     value={pageSize}
                     disabled={format !== "pdf"}
-                    onChange={(e) =>
-                      setPageSize(e.target.value as "letter" | "a4")
-                    }
+                    onChange={(e) => {
+                      const next = e.target.value as PageSize;
+                      setPageSize(next);
+                      safeLocalStorage.setItem(PAGE_SIZE_KEY, next);
+                    }}
                   >
                     <option value="letter">Letter</option>
                     <option value="a4">A4</option>
