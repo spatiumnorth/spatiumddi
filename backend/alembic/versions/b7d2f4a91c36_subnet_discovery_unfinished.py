@@ -1,7 +1,7 @@
 """subnet: record a discovery sweep that did not finish (#6268)
 
 Revision ID: b7d2f4a91c36
-Revises: e3a7c5d91f24
+Revises: 7c4031f46ffc
 Create Date: 2026-12-23
 
 ``subnet.last_discovery_at`` is when a sweep last finished. These two columns
@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "b7d2f4a91c36"
-down_revision = "e3a7c5d91f24"
+down_revision = "7c4031f46ffc"
 branch_labels = None
 depends_on = None
 
