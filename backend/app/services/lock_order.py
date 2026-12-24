@@ -59,6 +59,17 @@ UPDATE``, the lock the serial-bump UPDATE takes anyway: a concurrent record
 insert's foreign-key check (``FOR KEY SHARE`` on its zone) is not blocked by
 it.
 
+An IP space's **write lock** (#6273, :func:`lock_ipam_spaces`) is also step 0:
+a transaction-scoped advisory lock per space, held over "does this range
+overlap a live subnet, block or hold?" and the insert that follows, so two
+requests cannot both pass the check. Every writer that adds or widens a range
+takes it (create, resize, block move, holds, planner, templates, imports, Trash
+restore, multicast auto-block); split and merge do not, since their results lie
+inside rows that stay committed until they commit. A writer that *waits* for
+it must hold no row lock. An integration mirror reaches its subnet step with
+rows already written, so it only tries the lock (:func:`claim_mirror_subnets`)
+and leaves a new subnet to its next pass when the lock is busy.
+
 A scope's **gate** (#3748, :func:`lock_scope_gates`) sits beside it at step 0,
 ahead of the zone gate: shared for a lease-events batch, exclusive for every
 delete that takes scope rows ``FOR UPDATE`` or deletes them — the scope delete,
@@ -120,12 +131,16 @@ from __future__ import annotations
 import ipaddress
 import uuid
 import zlib
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any
 
+import structlog
+from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = structlog.get_logger(__name__)
 
 # Bind parameters per lock statement; asyncpg refuses more than 32,767.
 _CHUNK = 1000
@@ -196,6 +211,127 @@ async def lock_mirror_rows(
             r for r in res.scalars().all() if (r.subnet_id, norm_ip(str(r.address))) in keys
         )
     return rows
+
+
+#: Advisory-lock namespace of the per-space write lock (#6273), "IPSP".
+IPAM_SPACE_NS = 0x49505350
+
+#: How long a request waits for another write to the same space. Below the
+#: engine's 30 s ``command_timeout``, so the caller gets an answer it can retry.
+IPAM_SPACE_LOCK_TIMEOUT = "20s"
+
+
+def _space_key(space_id: Any) -> int:
+    """Signed 32-bit crc32 of the space id: the second int of the lock's key."""
+    key = zlib.crc32(str(space_id).encode("utf-8"))
+    return key - 2**32 if key >= 2**31 else key
+
+
+async def lock_ipam_spaces(db: AsyncSession, space_ids: Iterable[Any]) -> None:
+    """Step 0 (#6273): take the write lock of each space in ``space_ids``, in
+    ascending key order, to the end of the transaction.
+
+    Call it before the overlap check that guards an insert (or a wider
+    ``network``), and before the transaction's first row lock: the holder may
+    wait for rows, so a waiter must hold none. Under READ COMMITTED every
+    statement after it sees what the previous holder committed. Raises 423 when
+    another write keeps the space for ``IPAM_SPACE_LOCK_TIMEOUT``. Two spaces
+    whose ids collide on the crc32 share a lock, which only costs a wait."""
+    keys = sorted({_space_key(s) for s in space_ids if s is not None})
+    if not keys:
+        return
+    previous = await db.scalar(text("SELECT current_setting('lock_timeout')"))
+    set_timeout = text("SELECT set_config('lock_timeout', :value, true)")
+    await db.execute(set_timeout, {"value": IPAM_SPACE_LOCK_TIMEOUT})
+    for key in keys:
+        try:
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(:ns, :key)"), {"ns": IPAM_SPACE_NS, "key": key}
+            )
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) != "55P03":  # lock_not_available
+                raise
+            raise HTTPException(
+                status_code=423,
+                detail=(
+                    "Another change to this IP space (an import or a large update) is still "
+                    "running. Try again shortly."
+                ),
+            ) from exc
+    await db.execute(set_timeout, {"value": previous})
+
+
+async def require_live_target(db: AsyncSession, space_id: Any, block_id: Any = None) -> None:
+    """404 unless the space, and the block a new range goes under, are still live.
+
+    For a writer that read them before :func:`lock_ipam_spaces`: the wait can
+    last seconds, and a delete committed meanwhile would otherwise leave a live
+    row under a trashed block."""
+    from app.models.ipam import IPBlock, IPSpace  # noqa: PLC0415
+
+    space = select(IPSpace.id).where(IPSpace.id == space_id, IPSpace.deleted_at.is_(None))
+    if await db.scalar(space) is None:
+        raise HTTPException(status_code=404, detail="IP space not found")
+    if block_id is None:
+        return
+    block = select(IPBlock.id).where(
+        IPBlock.id == block_id, IPBlock.space_id == space_id, IPBlock.deleted_at.is_(None)
+    )
+    if await db.scalar(block) is None:
+        raise HTTPException(status_code=404, detail="Block not found in this space")
+
+
+async def claim_mirror_subnets[T](
+    db: AsyncSession,
+    space_id: Any,
+    desired: Sequence[T],
+    cidr_of: Callable[[T], str],
+    warnings: list[str],
+) -> list[T]:
+    """The space write lock for an integration mirror pass (#6273), never
+    waiting; call it before the pass reads the space's blocks and subnets.
+
+    A pass that has no new subnet to add takes nothing, so creates do not wait
+    on steady-state mirroring. One that has takes the lock to its commit, so it
+    cannot insert a twin of a subnet being created by hand. When the lock is
+    busy, the new subnets are left out of the returned list for the next pass."""
+    if not desired:
+        return list(desired)
+    have = {
+        str(n)
+        for (n,) in (
+            await db.execute(
+                text(
+                    "SELECT network FROM subnet "
+                    "WHERE space_id = CAST(:space_id AS uuid) AND deleted_at IS NULL"
+                ),
+                {"space_id": str(space_id)},
+            )
+        ).all()
+    }
+    new: set[str] = set()
+    for item in desired:
+        cidr = cidr_of(item)
+        if not cidr:
+            continue
+        try:
+            canonical = str(ipaddress.ip_network(cidr, strict=False))
+        except ValueError:
+            continue  # the pass reports it
+        if canonical not in have:
+            new.add(cidr)
+    if not new:
+        return list(desired)
+    if await db.scalar(
+        text("SELECT pg_try_advisory_xact_lock(:ns, :key)"),
+        {"ns": IPAM_SPACE_NS, "key": _space_key(space_id)},
+    ):
+        return list(desired)
+    logger.info("ipam_mirror_subnets_deferred", space_id=str(space_id), count=len(new))
+    warnings.append(
+        f"{len(new)} new subnet(s) deferred to the next pass: the IP space is being changed"
+    )
+    return [item for item in desired if cidr_of(item) not in new]
 
 
 #: Advisory-lock namespace of the per-zone sync gate (#3724), "ZSYN".
