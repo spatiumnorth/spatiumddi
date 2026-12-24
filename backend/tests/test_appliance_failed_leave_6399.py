@@ -22,6 +22,7 @@ from app.models.appliance import (
     CLUSTER_ROLE_MEMBER,
     DESIRED_CLUSTER_ROLE_NONE,
 )
+from tests.test_appliance_control_plane_promote import _appliance, _set_sync
 from tests.test_appliance_demote_quorum import DEMOTE, _admin, _hdr, _sessions, _three
 from tests.test_appliance_evict_etcd import _beat
 
@@ -213,3 +214,79 @@ async def test_a_cleared_demote_is_forgotten_once_the_node_is_a_member(
 
     out = await _beat(client, seed, tokens["seed"])
     assert out["replace_node_names"] == ["m2"]  # a dead-node Replace again
+
+
+async def test_a_wiped_row_under_a_live_members_name_evicts_nothing(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """A re-installed box pairs as a new row; the seed removes by hostname."""
+    token = await _admin(db_session)
+    seed, stays, stuck = await _three(db_session)
+    stays.hostname = stuck.hostname.upper()
+    stuck.cluster_join_state = CLUSTER_JOIN_STATE_FAILED
+    stuck.cluster_join_reason = WIPED
+    stuck.last_seen_at = None
+    tokens = await _sessions(db_session, seed)
+
+    resp = await client.post(DEMOTE, json={"appliance_ids": [str(stuck.id)]}, headers=_hdr(token))
+    assert resp.status_code == 200, resp.text
+
+    await db_session.refresh(stuck)
+    assert stuck.cluster_role is None and not stuck.evict_requested
+    assert stuck.cluster_join_state == CLUSTER_JOIN_STATE_LEFT
+    out = await _beat(client, seed, tokens["seed"])
+    assert out["evict_node_names"] == []
+
+
+async def test_required_sync_does_not_keep_a_reset_node_in(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    token = await _admin(db_session)
+    _seed_row, other, stuck = await _three(db_session)
+    other.cluster_role = None
+    stuck.cluster_join_state = CLUSTER_JOIN_STATE_FAILED
+    stuck.cluster_join_reason = WIPED
+    await _set_sync(db_session, enabled=True, number=1, data_durability="required")
+    await db_session.commit()
+
+    resp = await client.post(DEMOTE, json={"appliance_ids": [str(stuck.id)]}, headers=_hdr(token))
+
+    assert resp.status_code == 200, resp.text
+
+
+async def test_replace_after_a_cleared_demote_that_still_reports_leaving(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    token = await _admin(db_session)
+    seed, _stays, leaver, tokens = await _cluster(db_session)
+    base = f"/api/v1/appliance/fleet/control-plane/{leaver.id}"
+    await client.post(f"{base}/clear-cluster-state", json={"force": True}, headers=_hdr(token))
+    await _beat(client, leaver, tokens["m2"], cluster_join_state="leaving", cluster_join_reason="")
+
+    resp = await client.post(f"{base}/replace", headers=_hdr(token))
+    assert resp.status_code == 200, resp.text
+
+    out = await _beat(client, seed, tokens["seed"])
+    assert out["replace_node_names"] == []
+
+
+async def test_a_promote_does_not_count_a_reset_node(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """Seed + one member + a stuck row: two more would make four members."""
+    token = await _admin(db_session)
+    seed, _stays, stuck = await _three(db_session)
+    stuck.cluster_join_state = CLUSTER_JOIN_STATE_FAILED
+    stuck.cluster_join_reason = WIPED
+    seed.node_ip = "192.0.2.10"
+    new = [await _appliance(db_session, n, appliance_variant="appliance") for n in ("n1", "n2")]
+    await db_session.commit()
+
+    resp = await client.post(
+        "/api/v1/appliance/fleet/control-plane/promote",
+        json={"appliance_ids": [str(a.id) for a in new]},
+        headers=_hdr(token),
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert "4 members" in resp.text

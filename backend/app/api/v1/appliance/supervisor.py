@@ -447,6 +447,51 @@ def _hand_leaver_to_seed(row: Appliance) -> None:
     row.cluster_join_state_at = datetime.now(UTC)
 
 
+async def _name_held_by_another_member(db: AsyncSession, row: Appliance) -> bool:
+    """True when another appliance row under ``row``'s hostname is a member or
+    joining (#6399). A re-installed box pairs as a NEW row, and the seed
+    removes the k8s Node and etcd member by hostname: evicting for the old row
+    would take the live one's."""
+    if not row.hostname:
+        return False
+    others = (
+        (
+            await db.execute(
+                select(Appliance).where(
+                    Appliance.id != row.id,
+                    sa_func.lower(Appliance.hostname) == row.hostname.lower(),
+                    or_(
+                        Appliance.cluster_role.in_((CLUSTER_ROLE_PRIMARY, CLUSTER_ROLE_MEMBER)),
+                        Appliance.desired_cluster_role == DESIRED_CLUSTER_ROLE_MEMBER,
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return any(not _wiped_member(o) for o in others)
+
+
+async def _remove_wiped_member(db: AsyncSession, row: Appliance) -> None:
+    """Take a node that reset itself out of the cluster (#6399): the seed's
+    eviction, unless its hostname is now another member's, where there is
+    nothing under that name the seed may remove."""
+    if not await _name_held_by_another_member(db, row):
+        _hand_leaver_to_seed(row)
+        return
+    row.cluster_role = None
+    row.desired_cluster_role = None
+    row.cluster_join_state = CLUSTER_JOIN_STATE_LEFT
+    row.cluster_join_state_at = datetime.now(UTC)
+    row.cluster_join_reason = None
+    logger.warning(
+        "control_plane_wiped_member_not_evicted",
+        hostname=row.hostname,
+        detail="another member has this hostname; only the old row was dropped",
+    )
+
+
 def _node_is_own_ready_cluster(health: dict[str, Any] | None) -> bool:
     """PURE (#6399): the node's own kubeapi shows a cluster of this one Node,
     Ready."""
@@ -3621,7 +3666,6 @@ async def _supervisor_heartbeat(
     # kept, and the row stays ``evicting`` then ``failed``, not ``left``, until
     # the node is seen Ready on its own.
     elif _wiped_member(row):
-        _hand_leaver_to_seed(row)
         logger.warning(
             "control_plane_leave_failed",
             appliance_id=str(row.id),
@@ -3629,6 +3673,7 @@ async def _supervisor_heartbeat(
             reason=row.cluster_join_reason,
             detail="the node had already reset itself; removing it from the cluster",
         )
+        await _remove_wiped_member(db, row)
     # #590 — and clear it on a refused leave, for the same reason a failed
     # join clears above: the leave runner also renames its trigger away, so
     # a desired-state left standing re-fires the destructive leave every
@@ -6457,7 +6502,8 @@ async def promote_control_plane(
     # #1543 — reshapes the cluster or re-stamps a node: never mid-upgrade.
     await assert_no_upgrade_in_flight(db, operation_hint="a control-plane promote")
 
-    members = await _effective_cp_members(db)
+    # #6399 — a node that reset itself is no member, whatever its row says.
+    members = [m for m in await _effective_cp_members(db) if not _wiped_member(m)]
     primary = await _resolve_primary(db, members)
     if primary is None:
         raise HTTPException(
@@ -7015,7 +7061,12 @@ async def demote_control_plane(
     # the heartbeat names the demote's target (``control_plane_size_target``),
     # before the leavers go, so no commit waits on a departing standby.
     sync = _postgres_sync_of(await db.get(PlatformSettings, 1))
-    if sync.enabled and sync.data_durability == "required" and remaining < sync.number + 1:
+    if (
+        leavers  # #6399 — removing only reset nodes takes no standby away
+        and sync.enabled
+        and sync.data_durability == "required"
+        and remaining < sync.number + 1
+    ):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"Demoting {len(targets)} appliance(s) would leave {remaining} control-plane "
@@ -7047,7 +7098,7 @@ async def demote_control_plane(
 
     for row in targets:
         if row in wiped:
-            _hand_leaver_to_seed(row)
+            await _remove_wiped_member(db, row)
         else:
             row.desired_cluster_role = DESIRED_CLUSTER_ROLE_NONE
             row.cluster_join_state = CLUSTER_JOIN_STATE_LEAVING
@@ -7191,6 +7242,8 @@ async def replace_control_plane_member(
     # replacement is waited for, so the seed must not hold the size for one.
     demoted = (
         row.desired_cluster_role == DESIRED_CLUSTER_ROLE_NONE
+        # Only a leave reports this, also after clear-cluster-state.
+        or row.cluster_join_state == CLUSTER_JOIN_STATE_LEAVING
         or bool(row.evict_requested and row.evict_after_demote)
         or row.cluster_join_reason == _DEMOTE_ABANDONED_REASON
         or _leave_failed_after_wipe(row)

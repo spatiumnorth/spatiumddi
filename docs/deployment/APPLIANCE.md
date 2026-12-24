@@ -875,7 +875,9 @@ any other demoted node, and the cluster is sized without it. Its row reads
 `left`. A node whose k3s never comes up cannot report anything, so its row
 stays `leaving`: use Replace on it. A Replace of a node that was being
 demoted, also after its cluster state was cleared, waits for no replacement
-and does not hold the old size.
+and does not hold the old size. When another member
+now has the same hostname (the box was re-installed and promoted), only the
+old row is dropped: the seed removes by hostname and would take the live one.
 
 A member whose leave was refused keeps everything a member has (#5632): its
 `spatium.io/role-control-plane` label, so control-plane pods and its own
