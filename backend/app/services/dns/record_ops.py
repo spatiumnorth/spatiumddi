@@ -2420,10 +2420,10 @@ _RETRACT_CHUNK = 5000
 # #6208 — how many rows one delete command takes. ``command_timeout`` (``app.db``,
 # 30 s) bounds a command as a whole, and a flush, or one DELETE over a list of
 # ids, is one command. A deleted row costs what its foreign keys cost: without
-# the indexes of #6277 a read of a whole other table, some 14 ms at 250,000 rows.
-# A hundred rows then take seconds on a table of a million, far inside the limit,
-# and the extra round trips are lost in the time of the delete.
-DELETE_BATCH = 100
+# the indexes of #6277 a read of a whole other table, up to 170 ms measured with
+# a million addresses. Fifty rows then stay far inside the limit, and the extra
+# round trips are lost in the time of the delete.
+DELETE_BATCH = 50
 
 
 async def _queue_record_deletes(
