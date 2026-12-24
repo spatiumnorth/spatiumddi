@@ -311,6 +311,15 @@ its whole rows. A file with a good header is not touched. The container log
 has `kea_lease_file_repaired` with the rows kept and dropped, and the audit log
 has `dhcp.agent.lease_file_repaired` for the server.
 
+Kea itself never syncs these files. The DHCP agent does it (every 5 seconds,
+and at once after a lease-file cleanup), and keeps the last synced `.2` and
+live file under `<name>.kept`, so a power cut takes the last few seconds of
+leases rather than every lease. `kea_lease_file_restored` at a start means a
+cut took a cleanup's result and the kept files were put back. See
+[Lease files and power cuts](features/DHCP.md#4f-lease-files-and-power-cuts-6347).
+`kea_lease_file_sync_failed` in the container log means it cannot: check the
+disk under `/var/lib/kea`.
+
 **What can be lost.** Rows that stood in the damaged part are gone, unless an
 older copy (`.2`, `.1`) holds the lease. Clients keep their address and get it
 back when they renew, but until then Kea can offer it to another client. After
