@@ -863,6 +863,22 @@ per-token resource-instance binding (`resource_grants`, #374) can narrow
 further to specific `{action, resource_type, resource_id}` grants, validated
 at create time to be a subset of what the issuing user holds.
 
+Each grant's action holds on that grant's row only. A token with `read` on
+subnet A and `write` on subnet C writes C and only reads A, and `write` without
+`delete` on a row deletes nothing there, whatever another grant allows. A write
+is judged by its method, previews of a write included.
+
+A write is also held to the rows. One that names no subnet, address or zone,
+and does not take its rows from the body to check each, is refused: a bound
+token creates no zone or subnet, and changes no server group, view, ACL, TSIG
+key, block or space. Nor can it change what its row is: a zone-bound token
+cannot change its zone's name, kind, type, view or linked subnet, domain or
+customer (a request that sends the stored values back is fine), and a
+subnet-bound token is held to the rule for a role scoped to one subnet (#2438),
+so it cannot change the subnet's block, VLAN, site, customer, DHCP or DNS
+server group or inherit switches, nor publish into a zone the subnet does not
+already use unless it also holds that zone.
+
 The IPAM router and the DNS zone and pool routers also check the ids a
 request names before any handler runs: `subnet_id`, `address_id` and `zone_id` must be within the
 token's grants, whether they appear in the path or the query string, and a
@@ -873,7 +889,10 @@ subnets (DNS-sync previews, aggregation suggestions) and the IPAM reports
 Free-space queries over a block or space are refused to a token bound to
 subnets, since free space is a fact about every subnet in the container.
 `backend/tests/test_token_path_scope_sweep.py` walks the route table for
-each of these rules, so a route added later is covered without an edit.
+each of these rules, and `test_token_binding_action_and_row.py` for the action
+and the rows of every write, so a route added later is covered without an edit.
+A write that takes its rows from the body declares `@checks_bound_rows`
+(`app/api/token_binding.py`).
 
 Outside those routers a resource-scoped token is refused with `403`.
 A report, dashboard or metrics series mounted elsewhere answers about
@@ -883,8 +902,9 @@ instance. The only exceptions are routes that narrow their own answer to
 the token's grants or return nothing about the estate: `GET /auth/me`,
 `GET /auth/me/permissions`, global search (`GET /search`,
 `GET /search/types`), the MCP endpoint (`/ai/mcp`, which applies the
-per-tool rule below), and the DNS tools that query public resolvers
-(`/dns/tools/*`). A route joins that list by being mounted with
+per-tool rule below), and the list of default public resolvers
+(`GET /dns/tools/default-resolvers`). The propagation check refuses such a
+token: the caller chooses both the name and the resolvers it asks. A route joins that list by being mounted with
 `include_token_scoped` (`app/api/token_path_scope.py`) or by declaring
 `@honours_token_binding` (`app/api/token_binding.py`); a route added
 anywhere else refuses such a token until it does. The same rule covers
@@ -896,7 +916,10 @@ IPAM write that names a DNS zone in its body (`dns_zone_id`,
 `extra_zone_ids`, the zone bindings of a subnet, block or space) may name
 only one of the subnet's own effective zones, the row's current zone, or a
 zone the token
-holds a `dns_zone` grant on (GHSA-875w). Reads that belong to no grantable
+holds a `dns_zone` `write` grant on (GHSA-875w). A MAC or host name already in
+use on a row the token cannot read is reported without its address, name,
+subnet or id, and a resize preview answers a subnet-bound token with the
+refusal alone. Reads that belong to no grantable
 resource at all, such as a DNS server's recent events and `rndc status`,
 are refused to a resource-scoped token (GHSA-c4v7).
 
@@ -1211,4 +1234,4 @@ multi-protocol auth.
 - Delegate IP ranges and zones by role
 - API tokens with auto-expiry
 - **Scoped API tokens** — `scopes` JSONB column on `api_token` lists the scopes the token carries (vs. inheriting all of the user's permissions). The vocabulary is exactly `read`, `ipam:write`, `dns:write` and `dhcp:write`; anything else (`subnet:read`, `*`, …) is refused with a 422 naming the unknown scope, and the retired `agent` scope is refused with its own explanation. Scopes form a union — the first scope that matches a request passes it — and an empty list means no scope restriction. The token can do at most what its scopes allow AND what the user has permission for. The scope section above has the detail.
-- **Resource-scoped API tokens** (#374) — a `resource_grants` list binds a token to specific instances (`{action, resource_type, resource_id}`, resource_type ∈ `subnet` / `dns_zone`) so a leaked CI / Terraform secret can only touch the one subnet or zone it was minted for. The binding only ever *narrows* the owner: the effective permission is the intersection of the owner's RBAC and the token grants, validated at create time to be a subset of what the issuer holds (you can't mint a token more powerful than yourself). Enforced per-row at the IP-create/edit/delete + DNS-record CRUD handlers.
+- **Resource-scoped API tokens** (#374) — a `resource_grants` list binds a token to specific instances (`{action, resource_type, resource_id}`, resource_type ∈ `subnet` / `dns_zone`) so a leaked CI / Terraform secret can only touch the one subnet or zone it was minted for. The binding only ever *narrows* the owner: the effective permission is the intersection of the owner's RBAC and the token grants, validated at create time to be a subset of what the issuer holds (you can't mint a token more powerful than yourself). Action and row are checked together, on every route the token can reach.

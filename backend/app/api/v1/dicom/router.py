@@ -538,7 +538,7 @@ async def _load_ip(db: AsyncSession, ip_address_id: uuid.UUID, user: User) -> IP
     # An address the caller cannot read answers as an unknown id.
     if ip is None or not owner_may_know_address(user, ip):
         raise HTTPException(status_code=422, detail="ip_address_id not found")
-    _enforce_subnet_token_scope(user, ip.subnet_id)
+    _enforce_subnet_token_scope(user, ip.subnet_id, "write")
     return ip
 
 
@@ -559,7 +559,7 @@ async def _load_anchor(
         return None
     ip = await db.get(IPAddress, ae.ip_address_id)
     if ip is not None:
-        _enforce_subnet_token_scope(user, ip.subnet_id)
+        _enforce_subnet_token_scope(user, ip.subnet_id, "write")
     return ip
 
 
@@ -957,7 +957,7 @@ async def get_ae_by_address(ip_address_id: uuid.UUID, db: DB, user: CurrentUser)
             status_code=404,
             detail="No DICOM application entity recorded for this IP address",
         )
-    _enforce_subnet_token_scope(user, ip.subnet_id)
+    _enforce_subnet_token_scope(user, ip.subnet_id, "read")
 
     ae = (
         (

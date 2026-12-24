@@ -8168,6 +8168,7 @@ async def update_zone(
     # row — so an operator can't flip a zone to secondary without masters,
     # nor empty the masters on an existing secondary.
     _refuse_superadmin_zone_fields(current_user, changes, zone)
+    _refuse_bound_token_zone_move(current_user, changes, zone)
     # #2075 — a Primary NS that is not a host name makes BIND refuse the zone.
     # Only a changed value is held to it (the #1784 / #1310 rule): the Edit
     # dialog and a GET-then-PUT client re-send the stored value on every save,
@@ -10728,7 +10729,7 @@ async def get_delegation_preview(
         )
     # The preview reads the parent's records and the apply writes them: a
     # zone-bound token must be bound to the parent as well as the child.
-    _enforce_zone_token_scope(current_user, parent.id)
+    _enforce_zone_token_scope(current_user, parent.id, "read")
     preview = await compute_delegation(db, parent, child)
     return DelegationPreviewResponse.model_validate(
         {"has_parent": True, **preview_to_dict(preview)}
@@ -10765,7 +10766,7 @@ async def apply_delegation(
             status_code=404,
             detail=f"No parent zone found in this group for {child.name.rstrip('.')}",
         )
-    _enforce_zone_token_scope(current_user, parent.id)
+    _enforce_zone_token_scope(current_user, parent.id, "write")
     reason = unauthored_parent_reason(parent)
     if reason is not None:
         raise HTTPException(status_code=409, detail=reason)
@@ -11571,7 +11572,7 @@ async def list_records(
     caller who may read the zone itself; a record-only reader gets null.
     """
     zone = await _require_zone(group_id, zone_id, db)
-    _enforce_zone_token_scope(_, zone_id)
+    _enforce_zone_token_scope(_, zone_id, "read")
     stmt = select(DNSRecord).where(DNSRecord.zone_id == zone_id)
     if record_type:
         stmt = stmt.where(func.upper(DNSRecord.record_type) == record_type.upper())
@@ -11862,7 +11863,7 @@ async def create_record(
     current_user: CurrentUser,
 ) -> DNSRecord:
     zone = await _require_zone(group_id, zone_id, db, lock="write")
-    _enforce_zone_token_scope(current_user, zone_id)
+    _enforce_zone_token_scope(current_user, zone_id, "write")
     _reject_if_synthesised_zone(zone, "add records to")
     _reject_if_unauthored_zone(zone, "add")
     await _require_superadmin_for_lua(
@@ -11982,7 +11983,7 @@ async def update_record(
     current_user: CurrentUser,
 ) -> DNSRecord:
     record = await _require_record(group_id, zone_id, record_id, db, lock=True)
-    _enforce_zone_token_scope(current_user, zone_id)
+    _enforce_zone_token_scope(current_user, zone_id, "write")
     _reject_if_synthesised_record(record, "edit")
     zone = await db.get(DNSZone, record.zone_id)
     if zone is not None:
@@ -12235,7 +12236,7 @@ async def delete_record(
         )
     else:
         record = await _require_record(group_id, zone_id, record_id, db, lock=True)
-    _enforce_zone_token_scope(current_user, zone_id)
+    _enforce_zone_token_scope(current_user, zone_id, "delete")
     _reject_if_synthesised_record(record, "delete")
 
     # Zone + field snapshot captured before the soft-delete stamp so both paths
@@ -13080,7 +13081,7 @@ async def _bulk_create_records(
     audited operation in the same transaction as the records.
     """
     zone = await _require_zone(group_id, zone_id, db, lock="write")
-    _enforce_zone_token_scope(current_user, zone_id)
+    _enforce_zone_token_scope(current_user, zone_id, "write")
     _reject_if_synthesised_zone(zone, "add records to")
     _reject_if_unauthored_zone(zone, "add")
 
@@ -14581,14 +14582,15 @@ async def _require_view(group_id: uuid.UUID, view_id: uuid.UUID, db: DB) -> DNSV
     return view
 
 
-def _enforce_zone_token_scope(user: Any, zone_id: uuid.UUID) -> None:
-    """403 when a resource-scoped API token (#374) isn't bound to this DNS zone.
+def _enforce_zone_token_scope(user: Any, zone_id: uuid.UUID, action: str) -> None:
+    """403 when a resource-scoped API token (#374) isn't granted ``action`` on
+    this DNS zone.
 
     No-op for sessions / unscoped tokens — only a zone-bound token is
     constrained, so record list / create / edit / delete in any other zone
     403s while its own zone works.
     """
-    if not token_scope_allows(user, "dns_zone", zone_id):
+    if not token_scope_allows(user, "dns_zone", zone_id, action):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="API token is not scoped to this DNS zone",
@@ -14672,6 +14674,44 @@ def _refuse_superadmin_zone_fields(
             )
 
 
+# The zone fields that say which names a zone answers for, or what it is
+# attached to. A token bound to the zone (#374) is bound to the zone as it was
+# named when the token was made: under another name, reverse names included, it
+# would answer for names its grant never covered.
+_BOUND_TOKEN_FIXED_ZONE_FIELDS = (
+    "name",
+    "kind",
+    "view_id",
+    "zone_type",
+    "linked_subnet_id",
+    "domain_id",
+    "customer_id",
+)
+
+
+def _refuse_bound_token_zone_move(user: Any, changes: dict[str, Any], zone: DNSZone) -> None:
+    """403 when a resource-bound token changes one of
+    :data:`_BOUND_TOKEN_FIXED_ZONE_FIELDS`. A request that sends the stored
+    value back changes nothing and passes, so a read-then-write client still
+    saves its other edits."""
+    if not _token_grants_for(user):
+        return
+    for field in _BOUND_TOKEN_FIXED_ZONE_FIELDS:
+        if field not in changes:
+            continue
+        new, old = changes[field], getattr(zone, field)
+        if field == "name":
+            new = (new or "").rstrip(".").lower()
+            old = old.rstrip(".").lower()
+        if new != old:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"API token is bound to specific DNS zones and cannot change a zone's {field}"
+                ),
+            )
+
+
 async def _require_zone(
     group_id: uuid.UUID,
     zone_id: uuid.UUID,
@@ -14713,7 +14753,7 @@ async def _require_zone(
     # dns_zone-scoped token could read/export ANY zone. No-op for sessions /
     # unscoped tokens. 404-before-403 keeps zone-existence non-leaky.
     if user is not None:
-        _enforce_zone_token_scope(user, zone_id)
+        _enforce_zone_token_scope(user, zone_id, "read")
     return zone
 
 

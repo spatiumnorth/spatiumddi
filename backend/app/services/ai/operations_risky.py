@@ -462,7 +462,7 @@ async def _preview_delete_subnet(
     if subnet is None:
         return PreviewResult(ok=False, detail="Subnet not found")
     # Per-row API-token binding — mirrors the inline handler.
-    _enforce_subnet_token_scope(user, args.subnet_id)
+    _enforce_subnet_token_scope(user, args.subnet_id, "delete")
 
     if args.permanent:
         from app.services.e911.delete_guard import (  # noqa: PLC0415
@@ -534,7 +534,7 @@ async def _apply_delete_subnet(
     subnet = await db.get(Subnet, args.subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(user, args.subnet_id)
+    _enforce_subnet_token_scope(user, args.subnet_id, "delete")
 
     if not args.permanent:
         # #3744: no lease row, mirror or DDNS record of the scopes' leases is

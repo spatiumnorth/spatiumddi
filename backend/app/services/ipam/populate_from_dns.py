@@ -257,7 +257,7 @@ async def build_plan(
 ) -> Plan:
     """Classify every candidate record. Read-only."""
     plan = Plan()
-    allowed_subnets = [s for s in subnets if token_scope_allows(user, "subnet", str(s.id))]
+    allowed_subnets = [s for s in subnets if token_scope_allows(user, "subnet", str(s.id), "read")]
     plan.subnets_in_scope = len(allowed_subnets)
     index = _SubnetIndex(allowed_subnets)
     writable = {s.id: user_has_permission(user, "write", "subnet", s.id) for s in allowed_subnets}
@@ -277,7 +277,7 @@ async def build_plan(
     readable: dict[uuid.UUID, DNSZone] = {}
     for z in zones:
         ok = user_has_permission(user, "read", "dns_zone", z.id) and token_scope_allows(
-            user, "dns_zone", str(z.id)
+            user, "dns_zone", str(z.id), "read"
         )
         if ok:
             readable[z.id] = z

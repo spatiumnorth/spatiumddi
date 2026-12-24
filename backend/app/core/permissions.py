@@ -166,8 +166,8 @@ def _token_grants_allow(
     * **Coarse check** (``req_rid is None`` — the router-level method gate):
       pass if any grant covers (action, resource_type) regardless of the
       grant's own resource_id. This lets a subnet-scoped token through the
-      coarse gate so the request reaches the handler, where the per-row
-      ``token_scope_allows`` enforces the specific instance. A wildcard grant
+      coarse gate so the request reaches the path floor and the handler, where
+      ``token_scope_allows`` holds the action to the specific instance. A wildcard grant
       (``*``/``*``) always passes.
     * **Scoped check** (``req_rid`` set — a per-row gate): a grant must match
       action + resource_type + resource_id (grant resource_id None/``*`` = any
@@ -194,28 +194,37 @@ def _token_grants_allow(
     return False
 
 
-def token_scope_allows(user: User, resource_type: str, resource_id: str | UUID | None) -> bool:
+def token_scope_allows(
+    user: User, resource_type: str, resource_id: str | UUID | None, action: str
+) -> bool:
     """Per-row token-binding gate for handlers (issue #374).
 
     Returns ``True`` for any request whose credential carries NO resource
     grants (sessions, plain tokens) — so normal callers are completely
-    unaffected. For a resource-scoped token, returns ``True`` only when a
-    grant covers (resource_type, resource_id). Call this inside a handler
-    once the target resource is known, e.g.::
+    unaffected. For a resource-scoped token, returns ``True`` only when ONE
+    grant covers ``action``, ``resource_type`` and ``resource_id`` together:
+    ``read`` on one row and ``write`` on another is not ``write`` on the first.
+    ``action`` is what the caller is about to do with the row (``read`` is
+    implied by ``write`` / ``delete``). Call this inside a handler once the
+    target resource is known, e.g.::
 
-        if not token_scope_allows(user, "subnet", subnet.id):
+        if not token_scope_allows(user, "subnet", subnet.id, "write"):
             raise HTTPException(403, "API token is not scoped to this subnet")
+
+    ``resource_id=None`` asks for a grant covering every instance of the type,
+    which is what creating a new row of it takes.
     """
     grants = _token_grants_for(user)
     if not grants:
         return True
     req_rid = str(resource_id) if resource_id is not None else None
-    for g in grants:
-        if not _resource_type_matches(g.get("resource_type", ""), resource_type):
-            continue
-        if _resource_id_matches(g.get("resource_id"), req_rid):
-            return True
-    return False
+    # One grant at a time, and the id matched here: ``_token_grants_allow``
+    # answers a None id as the coarse router gate does (any row's grant will do).
+    return any(
+        _token_grants_allow([g], action, resource_type, None)
+        and _resource_id_matches(g.get("resource_id"), req_rid)
+        for g in grants
+    )
 
 
 def token_scoped_resource_ids(user: User, resource_type: str) -> set[str] | None:

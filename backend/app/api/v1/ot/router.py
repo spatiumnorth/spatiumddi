@@ -537,7 +537,7 @@ def _enforce_subnet_scope(user: Any, subnet_id: uuid.UUID) -> None:
     """
     from app.api.v1.ipam.router import _enforce_subnet_token_scope  # noqa: PLC0415
 
-    _enforce_subnet_token_scope(user, subnet_id)
+    _enforce_subnet_token_scope(user, subnet_id, "write")
 
 
 def _token_subnet_scope(user: Any) -> set[uuid.UUID] | None:

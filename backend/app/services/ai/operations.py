@@ -436,7 +436,7 @@ async def _user_can_write_address(
         user_can_write_ip,
     )
 
-    if not token_scope_allows(user, "subnet", subnet.id):
+    if not token_scope_allows(user, "subnet", subnet.id, "write"):
         return False
     subnet_writable = user_has_permission(user, "write", "subnet", subnet.id)
     if subnet_writable:
@@ -3097,7 +3097,7 @@ def _user_can_write_zone_records(user: User, zone_id: object) -> bool:
     )
 
     return user_has_permission(user, "write", "dns_record") and token_scope_allows(
-        user, "dns_zone", str(zone_id)
+        user, "dns_zone", str(zone_id), "write"
     )
 
 
