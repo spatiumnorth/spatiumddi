@@ -13015,6 +13015,9 @@ export interface Domain {
   actual_nameservers: string[];
   nameserver_drift: boolean;
   dnssec_signed: boolean;
+  /** #6255 — "unknown" until a registry has answered; ``dnssec_signed`` is
+   *  false then too, so read this. */
+  dnssec_status: "signed" | "unsigned" | "unknown";
   whois_last_checked_at: string | null;
   whois_state: DomainWhoisState;
   whois_data: Record<string, unknown> | null;
@@ -13583,6 +13586,8 @@ export interface VersionInfo {
   // identity fields below are then withheld (null / false), and ``version`` is
   // the placeholder "restricted", which parseRelease reads as unknown. The
   // console only asks while signed in, so it always sees ``restricted: false``.
+  // A tenant user gets ``version`` alone: the release-check fields are null /
+  // false and the appliance fields are withheld from them too (#6317).
   restricted: boolean;
   version: string;
   latest_version: string | null;
@@ -14997,6 +15002,14 @@ export interface ApplianceRow {
       version?: string;
       at?: string;
       detail?: string;
+    };
+    // #6074 — the node's last slot switch failed. Absent once one succeeds or
+    // the node reboots.
+    slot_action_failure?: {
+      action?: string;
+      slot?: string;
+      at?: string;
+      reason?: string;
     };
     // #999 Part A — raw md / multipath reading, with NO verdict attached
     // (the appliance row carries that in `storage_findings` below). Typed
