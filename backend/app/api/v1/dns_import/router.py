@@ -596,7 +596,7 @@ async def bind9_commit(
         user=current_user.display_name,
     )
     out = _commit_result_to_pydantic(result)
-    out.warnings.extend(await zone_provision_warnings(db))
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
     return out
 
 
@@ -762,7 +762,7 @@ async def windows_dns_commit(
         user=current_user.display_name,
     )
     out = _commit_result_to_pydantic(result)
-    out.warnings.extend(await zone_provision_warnings(db))
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
     return out
 
 
@@ -912,7 +912,7 @@ async def powerdns_commit(
         user=current_user.display_name,
     )
     out = _commit_result_to_pydantic(result)
-    out.warnings.extend(await zone_provision_warnings(db))
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
     return out
 
 
@@ -1052,7 +1052,7 @@ async def technitium_commit(
         user=current_user.display_name,
     )
     out = _commit_result_to_pydantic(result)
-    out.warnings.extend(await zone_provision_warnings(db))
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
     return out
 
 
@@ -1195,5 +1195,5 @@ async def cloud_dns_commit(
         user=current_user.display_name,
     )
     out = _commit_result_to_pydantic(result)
-    out.warnings.extend(await zone_provision_warnings(db))
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
     return out

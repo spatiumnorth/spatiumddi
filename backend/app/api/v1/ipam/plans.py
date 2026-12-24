@@ -1008,5 +1008,5 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
         block_ids=created_blocks,
         subnet_ids=created_subnets,
         applied_at=plan.applied_at,
-        warnings=await zone_provision_warnings(db),
+        warnings=await zone_provision_warnings(db, current_user),
     )

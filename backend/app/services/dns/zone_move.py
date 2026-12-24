@@ -65,6 +65,7 @@ from app.services.dns.dnssec_signers import SIGNING_DRIVERS, lock_group, signing
 from app.services.dns.named_conf_validation import is_name_reference, key_reference
 from app.services.dns.pool_geo import EXTERNAL_IMPORT_SOURCE, build_geo_steering
 from app.services.dns.record_ops import (
+    _agentless_zone_targets,
     clear_dnssec_key_state,
     count_queued_zone_ops,
     sweep_zone_ops,
@@ -1492,6 +1493,15 @@ async def commit_move(
     await clear_dnssec_key_state(db, zone)
 
     zone.group_id = target_group.id
+    # #6157 — a stored refusal is the OLD group's server's. A target with no
+    # agentless server is owed nothing; one whose servers are all enabled gets
+    # the zone from the move itself (or the move fails); a paused one is left to
+    # the retry sweep.
+    if zone.agentless_create_due_at is not None:
+        zone.agentless_create_error = None
+        targets = await _agentless_zone_targets(db, target_group.id)
+        if all(s.is_enabled for s in targets):
+            zone.agentless_create_due_at = None
 
     # A group created in the UI may never have been through agent
     # registration, where the legacy group TSIG key is generated. Same

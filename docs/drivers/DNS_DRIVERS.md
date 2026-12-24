@@ -537,7 +537,7 @@ The catalog is for BIND secondaries outside the group. They point `catalog-zones
 
 Located at [`app/drivers/dns/windows.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/windows.py). Class: `WindowsDNSDriver`. Two capability tiers coexist on the same driver class; which one applies at runtime depends on whether `DNSServer.credentials_encrypted` is set.
 
-### 3.1 Path A — RFC 2136 (always available)
+### 3.1 Path A — RFC 2136 (no credentials)
 
 | Operation | Mechanism | Notes |
 |---|---|---|

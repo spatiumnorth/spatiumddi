@@ -372,7 +372,7 @@ async def _run_commit(
         user=current_user.display_name,
     )
     out = _commit_result_to_pydantic(result)
-    out.warnings.extend(await zone_provision_warnings(db))
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
     return out
 
 

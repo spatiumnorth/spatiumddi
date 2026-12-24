@@ -1060,7 +1060,7 @@ A subnet gets one reverse zone per `/24` it spans (#1840), never one enclosing z
 
 > **Overlapping IP spaces (#844).** The same CIDR in two IP spaces computes the same reverse zone name, and a DNS group can hold only one zone by that name — sharing it would merge two tenants' PTRs into one RRset (cross-tenant hostname disclosure). SpatiumDDI therefore refuses to attach a second space's subnet to a reverse zone another space's subnet created (the IPs get no PTR, logged as `reverse_zone_cross_space_conflict`), and PTR sync skips reverse zones linked to a different space's subnet. **Overlapping IP spaces need a separate DNS server group per space.** Operator-created reverse zones with no linked subnet stay shared — no space can be attributed to them.
 
-> **A reverse zone an agentless server refuses (#6157).** In a group of agentless servers (Windows DNS with credentials, Technitium API, an opted-in cloud provider) SpatiumDDI creates the zone on the server after saving it. When the server refuses, the subnet is still saved, the zone is kept and the create is retried every few minutes, and the refusal is reported: in `warnings` on the answer to the subnet create, update, resize, reverse-zone backfill and plan apply (`dns_warnings` on the IPAM import), in `zone_warnings` of the Sync DNS summary and preview, and as `provider_create_warning` on the zone. The zone's records are not published until a create succeeds. To give the zone up, set `skip_reverse_zone` on the subnet through the API, then delete the zone.
+> **A reverse zone an agentless server refuses (#6157).** In a group of agentless servers (Windows DNS with credentials, Technitium API, an opted-in cloud provider) SpatiumDDI creates the zone on the server after saving it. When the server refuses, the subnet is still saved, the zone is kept and the create is retried every few minutes, and the refusal is reported: in `warnings` on the answer to the subnet create, update, resize, reverse-zone backfill and plan apply (`dns_warnings` on the IPAM import), in the `errors` of a Sync DNS commit, in `warnings` on the DNS and DHCP imports, in `zone_warnings` of the Sync DNS summary and preview, and as `provider_create_warning` on the zone. The zone's records are not published until a create succeeds. What the server answered (its name and error) is shown only to a caller who can read the DNS zone or its server group. To give the zone up, set `skip_reverse_zone` on the subnet through the API, then delete the zone.
 
 ---
 
@@ -2573,7 +2573,7 @@ Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire. I
 | Setting | Default | Description |
 |---|---|---|
 | `dns_pull_from_server_enabled` | off | Master toggle. |
-| `dns_pull_from_server_interval_minutes` | 30 | AXFR + RFC 2136 is heavier than a DB diff; a low cadence is usually wrong. |
+| `dns_pull_from_server_interval_minutes` | 30 | Zone reads and record writes are heavier than a DB diff; a low cadence is usually wrong. |
 
 Implementation: `app.tasks.dns_pull.auto_pull_dns_from_server`.
 

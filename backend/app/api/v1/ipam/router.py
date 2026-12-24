@@ -102,7 +102,11 @@ from app.services.dns.ddns import (
     resolve_effective_ddns,
     resolve_effective_ddns_for_block,
 )
-from app.services.dns.record_ops import purge_trashed_address_records, zone_provision_warnings
+from app.services.dns.record_ops import (
+    purge_trashed_address_records,
+    zone_not_on_server_messages,
+    zone_provision_warnings,
+)
 from app.services.dns.sync_check import (
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
@@ -7822,7 +7826,7 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
     logger.info(
         "subnet_created", subnet_id=str(subnet.id), network=canonical, gateway=subnet.gateway
     )
-    subnet.warnings = await zone_provision_warnings(db)  # type: ignore[attr-defined]
+    subnet.warnings = await zone_provision_warnings(db, current_user)  # type: ignore[attr-defined]
     return subnet
 
 
@@ -9229,7 +9233,7 @@ async def update_subnet(
 
     await db.commit()
     await db.refresh(subnet)
-    subnet.warnings = await zone_provision_warnings(db)  # type: ignore[attr-defined]
+    subnet.warnings = await zone_provision_warnings(db, current_user)  # type: ignore[attr-defined]
     return subnet
 
 
@@ -9535,7 +9539,7 @@ async def resize_subnet_commit(
 
     await db.commit()
     await db.refresh(subnet)
-    subnet.warnings = await zone_provision_warnings(db)  # type: ignore[attr-defined]
+    subnet.warnings = await zone_provision_warnings(db, current_user)  # type: ignore[attr-defined]
     return SubnetResizeCommitResponse(
         subnet=SubnetResponse.model_validate(subnet),
         old_cidr=result.old_cidr,
@@ -10392,7 +10396,7 @@ async def dns_sync_summary(
         held_back=len(report.held_back),
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
-        zone_warnings=report.zone_warnings,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
     )
 
 
@@ -10419,7 +10423,7 @@ async def dns_sync_preview(
         reverse_zone_names=report.reverse_zone_names,
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
-        zone_warnings=report.zone_warnings,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -10891,7 +10895,7 @@ async def dns_sync_commit(
             )
         )
     await db.commit()
-    errors += await zone_provision_warnings(db)
+    errors += await zone_provision_warnings(db, current_user)
     return DnsSyncCommitResponse(
         created=created,
         updated=updated,
@@ -10922,7 +10926,7 @@ async def dns_sync_preview_block(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
-        zone_warnings=report.zone_warnings,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -10977,7 +10981,7 @@ async def dns_sync_commit_block(
             )
         )
     await db.commit()
-    errors += await zone_provision_warnings(db)
+    errors += await zone_provision_warnings(db, current_user)
     return DnsSyncCommitResponse(
         created=created,
         updated=updated,
@@ -11007,7 +11011,7 @@ async def dns_sync_preview_space(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
-        zone_warnings=report.zone_warnings,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -11061,7 +11065,7 @@ async def dns_sync_commit_space(
             )
         )
     await db.commit()
-    errors += await zone_provision_warnings(db)
+    errors += await zone_provision_warnings(db, current_user)
     return DnsSyncCommitResponse(
         created=created,
         updated=updated,
@@ -11145,7 +11149,7 @@ async def backfill_reverse_zones_subnet(
     # Asked for by name on this one subnet: overrides its create-time opt-out (#2735).
     resp = await _backfill_reverse_zones(db, [s], current_user, honour_opt_out=False)
     await db.commit()
-    resp.warnings = await zone_provision_warnings(db)
+    resp.warnings = await zone_provision_warnings(db, current_user)
     return resp
 
 
@@ -11170,7 +11174,7 @@ async def backfill_reverse_zones_block(
     subnets = list(subs_res.scalars().all())
     resp = await _backfill_reverse_zones(db, subnets, current_user)
     await db.commit()
-    resp.warnings = await zone_provision_warnings(db)
+    resp.warnings = await zone_provision_warnings(db, current_user)
     return resp
 
 
@@ -11189,7 +11193,7 @@ async def backfill_reverse_zones_space(
     subnets = list(subs_res.scalars().all())
     resp = await _backfill_reverse_zones(db, subnets, current_user)
     await db.commit()
-    resp.warnings = await zone_provision_warnings(db)
+    resp.warnings = await zone_provision_warnings(db, current_user)
     return resp
 
 

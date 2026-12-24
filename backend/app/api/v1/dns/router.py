@@ -242,7 +242,7 @@ from app.services.dns.record_ops import (
     enqueue_record_op,
     enqueue_record_ops_batch,
     enqueue_record_ops_bulk,
-    note_zone_seen_at_provider,
+    note_zones_seen_at_provider,
     queued_op_counts,
     record_op_payload,
     zone_not_on_server_message,
@@ -2378,8 +2378,8 @@ async def _zones_out(db: DB, zones: Sequence[DNSZone]) -> list[ZoneResponse]:
         row.name_scope = scope.scope
         row.dnssec_multi_signer = bool(z.dnssec_enabled) and z.group_id in multi
         row.dnssec_unmanaged_warning = bool(z.dnssec_enabled) and z.group_id in unmanaged
-        if z.agentless_create_due_at is not None:
-            row.provider_create_warning = zone_not_on_server_message(z)
+        # Whoever is served the zone reads zones, so gets the server's answer.
+        row.provider_create_warning = zone_not_on_server_message(z, with_answer=True)
         row.name_scope_detail = ZoneNameScopeDetail(
             scope=scope.scope,
             reason=scope.reason,
@@ -4443,22 +4443,26 @@ async def _sync_single_server(
         # Re-query zones after the import step so newly-imported rows
         # are excluded from the "missing on server" set automatically.
         db_zones_res = await db.execute(select(DNSZone).where(DNSZone.group_id == group_id))
+        # #6157 — the zone rows are written after the loop, and before the
+        # audit rows: a query or flush in the loop would hold the audit chain
+        # across the next provider call, and a zone row written after that
+        # lock can deadlock (#3503).
+        pushed_audit: list[AuditLog] = []
+        seen: list[tuple[DNSZone, str | None, bool]] = []
         for zone in db_zones_res.scalars().all():
             bare = zone.name.rstrip(".")
             if bare in server_zone_set:
-                await note_zone_seen_at_provider(db, zone, server, error=None, created=False)
+                seen.append((zone, None, False))
                 continue
             try:
                 changed = await driver.apply_zone_change(server, zone, "create")
-                await note_zone_seen_at_provider(
-                    db, zone, server, error=None, created=changed is not False
-                )
+                seen.append((zone, None, changed is not False))
                 if changed is False:
                     # Already on the server (a zone the listing hid from this
                     # token): adopted, not pushed (#1771).
                     continue
                 zones_pushed_to_server.append(bare)
-                db.add(
+                pushed_audit.append(
                     AuditLog(
                         user_id=current_user.id,
                         user_display_name=current_user.display_name,
@@ -4473,13 +4477,16 @@ async def _sync_single_server(
                 )
             except Exception as exc:  # noqa: BLE001 — per-zone isolation
                 zones_push_to_server_errors.append(f"{bare}: {exc}")
-                await note_zone_seen_at_provider(db, zone, server, error=str(exc), created=False)
+                seen.append((zone, str(exc) or type(exc).__name__, False))
                 logger.warning(
                     "dns.sync_from_server.zone_push_failed",
                     server=str(server.id),
                     zone=zone.name,
                     error=str(exc),
                 )
+        await note_zones_seen_at_provider(db, server, seen)
+        await db.flush()
+        db.add_all(pushed_audit)
         await db.commit()
 
     # 4. Per-zone record sync.
@@ -7158,30 +7165,36 @@ async def _refuse_powerdns_unsupported_zone_type(
         raise HTTPException(status_code=422, detail=refusal)
 
 
+async def windows_zone_type_refusal(
+    db: AsyncSession, group_id: uuid.UUID, zone_type: str
+) -> str | None:
+    """Why a new ``zone_type`` zone is refused on this group, or None (#6159).
+
+    A Windows DNS server SpatiumDDI writes to gets primary zones only, so any
+    other type would be answered there as an empty primary, or not at all.
+    Without credentials the zone is only recorded. Shared with the Copilot's
+    create."""
+    if zone_type not in _windows_unsupported_zone_types():
+        return None
+    if group_id not in await _groups_with_windows_writes(db, [group_id]):
+        return None
+    return (
+        f"a {zone_type} zone cannot be created on a Windows DNS server through "
+        "SpatiumDDI, which only creates primary zones there. Create it in DNS "
+        "Manager on the server, or use a BIND9 group."
+    )
+
+
 async def _refuse_windows_unsupported_zone_type(
     db: DB, group_id: uuid.UUID, zone_type: str, current: DNSZone | None = None
 ) -> None:
-    """422 a secondary / stub / forward zone on a group whose Windows DNS
-    server SpatiumDDI writes to (#6159).
-
-    It creates primary zones only, so any other type would be answered there as
-    an empty primary, or not at all. Refused on the transition only, as for
-    PowerDNS above; without credentials the zone is only recorded.
-    """
+    """422 :func:`windows_zone_type_refusal`, on the transition only, as for
+    PowerDNS above."""
     if current is not None and current.zone_type == zone_type:
         return
-    if zone_type not in _windows_unsupported_zone_types():
-        return
-    if group_id not in await _groups_with_windows_writes(db, [group_id]):
-        return
-    raise HTTPException(
-        status_code=422,
-        detail=(
-            f"a {zone_type} zone cannot be created on a Windows DNS server through "
-            "SpatiumDDI, which only creates primary zones there. Create it in DNS "
-            "Manager on the server, or use a BIND9 group."
-        ),
-    )
+    refusal = await windows_zone_type_refusal(db, group_id, zone_type)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
 
 
 async def _check_zone_forward_transport(

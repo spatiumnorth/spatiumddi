@@ -23,7 +23,7 @@ Both DNS Path B and DHCP Path A use WinRM, so they share most of the setup:
    - DNS Path B → in `DnsAdmins` on the DC (or a delegated group with the same DNS rights).
    - DHCP → in `DHCP Administrators` if SpatiumDDI should write scopes / reservations / exclusions; `DHCP Users` is enough to mirror leases and scopes read-only.
 4. **Configure the account in SpatiumDDI** when you add the server — username / password / transport (`ntlm` recommended for domain-joined, `credssp` where the server has to reach another one, `basic` if you must).
-5. (DNS Path A only) **Enable dynamic updates** — set each zone you want SpatiumDDI to write records to to **Nonsecure and secure**. Path B writes with PowerShell, so it works with **Secure only** or with dynamic updates off.
+5. (DNS Path A only) **Enable dynamic updates** — on each zone SpatiumDDI writes records to, choose **Nonsecure and secure**. Path B writes with PowerShell, so it works with **Secure only** or with dynamic updates off.
 6. (DNS Path A only) **Allow AXFR** from the SpatiumDDI host, or use Path B (WinRM) to sidestep AXFR entirely.
 
 Test from the SpatiumDDI UI with the **Test Connection** button on the server create form before saving.

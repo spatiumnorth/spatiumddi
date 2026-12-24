@@ -157,3 +157,31 @@ async def test_windows_server_refuses_an_rndc_port_and_key(
     cleared = await client.put(server, headers=headers, json={"api_port": None})
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["api_port"] is None
+
+
+@pytest.mark.parametrize("zone_type", ["secondary", "stub", "forward"])
+async def test_the_copilot_refuses_what_the_rest_create_refuses(
+    db_session: AsyncSession, zone_type: str
+) -> None:
+    from app.services.ai.operations import CreateDNSZoneArgs, get_operation
+
+    user = User(
+        username=f"cp-{uuid.uuid4().hex[:6]}",
+        email=f"{uuid.uuid4().hex[:6]}@example.test",
+        display_name="cp",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    user.groups = []
+    db_session.add(user)
+    grp = await _group(db_session, "windows_dns")
+    await db_session.commit()
+    op = get_operation("create_dns_zone")
+    assert op is not None
+    args = CreateDNSZoneArgs(name="cp.example.com", group_id=str(grp.id), zone_type=zone_type)
+
+    preview = await op.preview(db_session, user, args)
+
+    assert preview.ok is False and "Windows DNS" in preview.detail
+    with pytest.raises(ValueError, match="Windows DNS"):
+        await op.apply(db_session, user, args)

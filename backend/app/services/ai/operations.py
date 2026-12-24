@@ -3848,6 +3848,12 @@ async def _preview_create_dns_zone(
     conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
+    # #6159 — and its Windows zone-type refusal.
+    from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
+
+    conflict = await windows_zone_type_refusal(db, grp.id, args.zone_type)
+    if conflict is not None:
+        return PreviewResult(ok=False, detail=conflict)
     if args.dnssec_enabled:
         # #1762 — single-signer rule; read-only here, re-checked under lock
         # at apply.
@@ -3930,6 +3936,11 @@ async def _apply_create_dns_zone(
         raise ValueError(conflict)
     # #4570 — re-checked at apply, like the gates above.
     conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    if conflict is not None:
+        raise ValueError(conflict)
+    from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
+
+    conflict = await windows_zone_type_refusal(db, grp.id, args.zone_type)
     if conflict is not None:
         raise ValueError(conflict)
     # #1762 — the single-signer rule the REST create applies, re-checked at
