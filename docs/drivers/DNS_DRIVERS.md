@@ -471,7 +471,8 @@ the control-plane preview template `named.conf.j2`.
   dry-run (count + log drops, drop nothing) for sizing the limit safely.
 - `minimal_responses`, `tcp_clients`, `clients_per_query`,
   `max_clients_per_query`, `recursive_clients` each render only when set.
-- `serve_stale_enabled` renders `stale-answer-enable yes;`; `stale_answer_ttl`
+- `serve_stale_enabled` renders `stale-cache-enable yes;` (keep expired
+  records; without it nothing stale is ever served, #6419) and `stale-answer-enable yes;`; `stale_answer_ttl`
   and `max_stale_ttl` (`stale-answer-ttl`, `max-stale-ttl`) render only while
   it is on (#3567).
 - **Every field defaults to a no-op**, so adding the feature renders

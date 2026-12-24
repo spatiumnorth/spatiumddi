@@ -955,7 +955,7 @@ DNSServerOptions.tcp_clients: int | null            -- optional; max simultaneou
 DNSServerOptions.clients_per_query: int | null      -- optional; starting per-query duplicate-client cap
 DNSServerOptions.max_clients_per_query: int | null  -- optional; ceiling for clients_per_query
 DNSServerOptions.recursive_clients: int | null      -- optional; "recursive-clients" cap on simultaneous recursive lookups
-DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-answer-enable yes;" (answer from expired cache)
+DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-cache-enable yes;" + "stale-answer-enable yes;" (keep expired records and answer from them)
 DNSServerOptions.stale_answer_ttl: int | null       -- optional; "stale-answer-ttl", only rendered while serve-stale is on
 DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl", only rendered while serve-stale is on
 ```

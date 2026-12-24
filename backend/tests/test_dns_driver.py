@@ -316,6 +316,7 @@ def test_render_server_config_resolver_limits_and_serve_stale(zone: ZoneData) ->
         SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
     )
     assert "recursive-clients 5000;" in out
+    assert "stale-cache-enable yes;" in out
     assert "stale-answer-enable yes;" in out
     assert "stale-answer-ttl 30;" in out
     assert "max-stale-ttl 86400;" in out
@@ -328,6 +329,7 @@ def test_render_server_config_serve_stale_gates_its_ttls(zone: ZoneData) -> None
             SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
         )
         assert "recursive-clients" not in out
+        assert "stale-cache" not in out
         assert "stale-answer" not in out
         assert "max-stale-ttl" not in out
 
