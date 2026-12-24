@@ -299,6 +299,26 @@ _SECRET_DESTINATION_KEYS = (
 )
 
 
+def _secret_port(provider_type: str, config: dict[str, Any]) -> Any:
+    """The port sign-in sends the stored secret to: the configured one, else
+    the type's default (as ``core/auth`` reads it). ``None`` for a type whose
+    config has no port of its own."""
+    defaults = {
+        "ldap": 636 if config.get("use_ssl", True) else 389,
+        "radius": 1812,
+        "tacacs": 49,
+    }
+    if provider_type not in defaults:
+        return None
+    raw = config.get("port")
+    if raw is None:
+        return defaults[provider_type]
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
 #: The LDAP config keys behind each TLS setting, for the refusal text.
 _LDAP_TLS_KEYS = {
     "use_tls": "use_ssl / start_tls",
@@ -345,6 +365,14 @@ async def update_provider(
                 secrets={"secrets": provider.secrets_encrypted},
                 labels=_LDAP_TLS_KEYS,
             )
+        # After the TLS rule, so turning TLS off is named as that even where
+        # it also moves the default port.
+        require_secret_with_destination_change(
+            SimpleNamespace(port=_secret_port(provider.type, old_cfg)),
+            {"port": _secret_port(provider.type, body.config), "secrets": body.secrets},
+            destination=("port",),
+            secrets={"secrets": provider.secrets_encrypted},
+        )
 
     changes: dict[str, Any] = {}
     if body.name is not None and body.name != provider.name:

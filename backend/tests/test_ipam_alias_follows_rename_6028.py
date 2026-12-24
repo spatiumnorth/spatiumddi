@@ -11,11 +11,11 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
-from app.models.dhcp import DHCPScope, DHCPServerGroup
+from app.models.dhcp import DHCPScope, DHCPServerGroup, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSRecordOp, DNSZone
 from app.models.ipam import IPAddress, Subnet
 from app.services.dns.ddns import apply_ddns_for_lease
@@ -439,18 +439,30 @@ async def test_a_reservation_cannot_take_the_name_of_its_addresss_own_alias(
     assert r.status_code == 409, r.text
     assert (await client.get(create, headers=headers)).json() == []
 
-    # A reservation moved onto the address, carrying the alias's name.
+    # A reservation moved onto the address, taking the alias's name.
     r = await client.post(
         create,
         headers=headers,
         json={
             "ip_address": "10.98.5.40",
             "mac_address": "02:60:01:02:0a:0c",
-            "hostname": "door-12",
+            "hostname": "spare",
         },
     )
     assert r.status_code == 201, r.text
     moved = f"/api/v1/dhcp/statics/{r.json()['id']}"
+    r = await client.put(moved, headers=headers, json={"ip_address": ADDR, "hostname": "door-12"})
+    assert r.status_code == 409, r.text
+    assert await _served(db_session, ip_id) == before
+
+    # One that already carries the name (kept from an earlier version, which let
+    # it) may not move there either.
+    await db_session.execute(
+        update(DHCPStaticAssignment)
+        .where(DHCPStaticAssignment.id == uuid.UUID(moved.rsplit("/", 1)[1]))
+        .values(hostname="door-12")
+    )
+    await db_session.commit()
     r = await client.put(moved, headers=headers, json={"ip_address": ADDR})
     assert r.status_code == 409, r.text
     assert await _served(db_session, ip_id) == before
@@ -508,8 +520,8 @@ async def test_a_sync_that_cannot_ask_keeps_the_old_name(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     """A DHCP import, pull or cutover writes the reservation and mirrors it."""
-    from app.models.dhcp import DHCPStaticAssignment
     from app.services.dhcp.static_ipam import upsert_ipam_for_static
+    from app.services.dhcp_import.commit import _MIRRORED_FIELDS
 
     _headers, _sid, zone, ip_id, scope = await _cam(client, db_session)
     before, ops = await _served(db_session, ip_id), await _op_count(db_session)
@@ -523,7 +535,9 @@ async def test_a_sync_that_cannot_ask_keeps_the_old_name(
     await db_session.flush()
     warnings: list[str] = []
 
-    await upsert_ipam_for_static(db_session, scope, static, warnings=warnings)
+    await upsert_ipam_for_static(
+        db_session, scope, static, warnings=warnings, asked=_MIRRORED_FIELDS
+    )
     await db_session.commit()
 
     assert await _served(db_session, ip_id) == before
@@ -548,7 +562,9 @@ async def test_an_import_onto_the_aliass_name_keeps_the_old_name_and_says_so(
     )
 
     assert r.status_code == 200, r.text
-    assert any("door-12" in e and "left as it was" in e for e in r.json()["errors"]), r.text
+    (error,) = (e for e in r.json()["errors"] if "door-12" in e)
+    # It names the CNAME and the name the address keeps.
+    assert "holds a CNAME" in error and "cam-12" in error, error
     assert await _served(db_session, ip_id) == before
 
 

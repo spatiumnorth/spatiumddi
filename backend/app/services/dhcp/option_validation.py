@@ -52,6 +52,7 @@ from functools import lru_cache
 from typing import Any, Protocol
 
 from app.core.dns_names import contains_control_chars, validate_fqdn
+from app.core.json_equality import json_equal
 from app.drivers.dhcp.base import STANDARD_OPTION_NAMES
 from app.drivers.dhcp.kea import (
     _KEA_OPTION_NAMES,
@@ -680,7 +681,7 @@ def _changed_options(
     return [
         (str(key), value)
         for key, value in options.items()
-        if not (str(key) in prev and prev[str(key)] == value)
+        if not (str(key) in prev and json_equal(prev[str(key)], value))
     ]
 
 
