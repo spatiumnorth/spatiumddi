@@ -59,8 +59,9 @@ class TimeBoundGrantCreate(BaseModel):
     expires_at: datetime
     reason: str = ""
     # #1412 — the caller's step-up, needed only when the grant is ``*`` / ``*``
-    # and the group has members who are not already superadmins, or a
-    # directory group mapped into it.
+    # and the group has members, or a directory group mapped into it, that it
+    # would make superadmins, or keep so for longer than the group's current
+    # ``*`` / ``*`` grants do.
     stepup_password: str | None = None
     stepup_totp_code: str | None = None
 
@@ -204,15 +205,17 @@ async def create_time_bound_grant(
         )
 
     # A ``*`` / ``*`` grant makes every member, and every account a provider
-    # maps into the group, a superadmin until it expires (#1412). Checked before the row is written: a refused step-up commits
-    # its audit row.
+    # maps into the group, a superadmin until it expires (#1412), so one that
+    # outlasts the full rights the group holds for now asks as a first one
+    # does. Checked before the row is written: a refused step-up commits its
+    # audit row.
     method: str | None = None
     granted = 0
     if permissions_grant_superadmin(requested):
         group_id = body.group_id
 
         def _change(model: SuperadminModel) -> None:
-            model.granted_groups.add(group_id)
+            model.grant_until(group_id, expires)
 
         method, granted = await require_stepup_if_granting_superadmin(
             db,

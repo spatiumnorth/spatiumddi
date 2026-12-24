@@ -359,7 +359,9 @@ session alone doesn't prove and an SSO account has no local password.
   hold, or a `*` / `*` grant. The check is on the effect, computed before
   anything is written (`app.services.superadmin_grant`), so an edit that
   touches only existing superadmins needs none, and one that reaches fifty
-  users needs one. Superadmin status here ignores `is_active`: judged the
+  users needs one. A `*` / `*` grant that ends later than the `*` / `*` grants
+  a group holds now is judged as if the group held none, so it asks for the
+  time it adds. Superadmin status here ignores `is_active`: judged the
   active-only way, a stolen session could disable a role-only superadmin,
   reset its password with no step-up, and re-enable it. The dialogs learn
   that a step-up is needed from the server — a `403` carrying

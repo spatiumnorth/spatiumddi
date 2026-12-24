@@ -68,6 +68,9 @@ class SuperadminModel:
     group_roles: dict[uuid.UUID, set[uuid.UUID]] = field(default_factory=lambda: defaultdict(set))
     role_wildcard: dict[uuid.UUID, bool] = field(default_factory=dict)
     granted_groups: set[uuid.UUID] = field(default_factory=set)
+    # When the last live ``*`` / ``*`` grant of a group in ``granted_groups``
+    # lapses.
+    granted_until: dict[uuid.UUID, datetime] = field(default_factory=dict)
     # Groups that some provider mapping puts external accounts into.
     mapped_groups: set[uuid.UUID] = field(default_factory=set)
     # Accounts with ``is_active`` set. Only :meth:`durable_active_superadmins` reads
@@ -75,6 +78,12 @@ class SuperadminModel:
     # module docstring), but "is anyone left who can administer the install"
     # cannot.
     active: set[uuid.UUID] = field(default_factory=set)
+
+    def grant_until(self, group_id: uuid.UUID, expires_at: datetime) -> None:
+        """Add a ``*`` / ``*`` time-bound grant."""
+        self.granted_groups.add(group_id)
+        current = self.granted_until.get(group_id, expires_at)
+        self.granted_until[group_id] = max(current, expires_at)
 
     def group_grants_superadmin(self, group_id: uuid.UUID) -> bool:
         return group_id in self.granted_groups or any(
@@ -121,16 +130,15 @@ async def load_model(db: AsyncSession) -> SuperadminModel:
             TimeBoundGrant.action,
             TimeBoundGrant.resource_type,
             TimeBoundGrant.resource_id,
+            TimeBoundGrant.expires_at,
         ).where(
             TimeBoundGrant.revoked_at.is_(None),
             TimeBoundGrant.expires_at > datetime.now(UTC),
         )
     )
-    model.granted_groups = {
-        group_id
-        for group_id, action, resource_type, resource_id in live.tuples()
-        if is_full_grant(action, resource_type, resource_id)
-    }
+    for group_id, action, resource_type, resource_id, expires_at in live.tuples():
+        if is_full_grant(action, resource_type, resource_id):
+            model.grant_until(group_id, expires_at)
     model.mapped_groups = set(
         (await db.execute(select(AuthGroupMapping.internal_group_id))).scalars()
     )
@@ -187,19 +195,27 @@ class NewSuperadmins(set[uuid.UUID]):
 
 
 async def newly_superadmin(
-    db: AsyncSession, change: Callable[[SuperadminModel], None]
+    db: AsyncSession, change: Callable[[SuperadminModel], None], *, lock: bool = True
 ) -> NewSuperadmins:
     """Who the change would make an effective superadmin who is not now.
 
     ``change`` mutates an in-memory copy, so call this BEFORE writing
     anything: a refused step-up then has nothing to roll back.
 
+    A grant that outlasts a group's current ``*`` / ``*`` grants is judged
+    against the group without them: what it adds is the time after they lapse.
+
     Takes :func:`lock_superadmin_changes`, so the caller must commit (or roll
-    back) its change in the same transaction."""
-    await lock_superadmin_changes(db)
+    back) its change in the same transaction. ``lock=False`` is for a preview,
+    which writes nothing and whose transaction may stay open for a long time."""
+    if lock:
+        await lock_superadmin_changes(db)
     before = await load_model(db)
     after = copy.deepcopy(before)
     change(after)
+    for group_id, until in before.granted_until.items():
+        if after.granted_until.get(group_id, until) > until:
+            before.granted_groups.discard(group_id)
     return NewSuperadmins(
         after.superadmins() - before.superadmins(),
         {

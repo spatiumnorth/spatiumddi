@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import is_effective_superadmin
@@ -868,3 +868,112 @@ async def test_the_last_holder_of_a_starred_role_cannot_be_removed(
     r = await client.put(f"/api/v1/groups/{group.id}", headers=headers, json={"role_ids": []})
 
     assert r.status_code == 409, r.text
+
+
+# ── A grant that outlasts the full rights a group has for now ────────────────
+
+
+async def _temporary_full_rights(db: AsyncSession, group: Group, *, hours: int) -> None:
+    db.add(
+        TimeBoundGrant(
+            group_id=group.id,
+            action="*",
+            resource_type="*",
+            expires_at=datetime.now(UTC) + timedelta(hours=hours),
+            reason="",
+        )
+    )
+    await db.commit()
+
+
+def _until(**delta: int) -> str:
+    return (datetime.now(UTC) + timedelta(**delta)).isoformat()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("populated", ["member", "mapping"])
+async def test_a_grant_that_outlasts_temporary_full_rights_needs_the_step_up(
+    client: AsyncClient, db_session: AsyncSession, populated: str
+) -> None:
+    _, headers = await _admin(db_session)
+    if populated == "member":
+        group = await _group(db_session, roles=[], users=[await _plain_user(db_session)])
+    else:
+        group, _m = await _mapped_group(db_session, roles=[])
+    await _temporary_full_rights(db_session, group, hours=2)
+    url = "/api/v1/groups/time-bound-grants"
+
+    # Ending inside the confirmed time gives nothing new.
+    r = await client.post(
+        url, headers=headers, json=_grant_body(group, expires_at=_until(minutes=30))
+    )
+    assert r.status_code == 201, r.text
+
+    body = _grant_body(group, expires_at=_until(days=365))
+    _asks(await client.post(url, headers=headers, json=body))
+    r = await client.post(url, headers=headers, json={**body, "stepup_password": _PW})
+    assert r.status_code == 201, r.text
+
+
+@pytest.mark.asyncio
+async def test_a_longer_grant_to_a_group_with_a_full_rights_role_needs_no_step_up(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, headers = await _admin(db_session)
+    group = await _group(
+        db_session,
+        roles=[await _role(db_session, _STAR)],
+        users=[await _plain_user(db_session)],
+    )
+    await _temporary_full_rights(db_session, group, hours=2)
+
+    r = await client.post(
+        "/api/v1/groups/time-bound-grants",
+        headers=headers,
+        json=_grant_body(group, expires_at=_until(days=365)),
+    )
+
+    assert r.status_code == 201, r.text
+
+
+@pytest.mark.asyncio
+async def test_the_copilot_grant_refuses_one_that_outlasts_temporary_full_rights(
+    db_session: AsyncSession,
+) -> None:
+    from app.services.ai.operations import (
+        GrantTemporaryAccessArgs,
+        _apply_grant_temporary_access,
+    )
+
+    admin, _ = await _admin(db_session)
+    group = await _group(db_session, roles=[], users=[await _plain_user(db_session)])
+    await _temporary_full_rights(db_session, group, hours=2)
+    longer = GrantTemporaryAccessArgs(
+        group_id=str(group.id), action="*", resource_type="*", expires_in_hours=200
+    )
+
+    with pytest.raises(ValueError, match="superadmin"):
+        await _apply_grant_temporary_access(db_session, admin, longer)
+
+
+@pytest.mark.asyncio
+async def test_a_copilot_preview_holds_no_lock(db_session: AsyncSession) -> None:
+    """The chat keeps its transaction open while its other tools run, so a
+    preview must not hold up every change to who is a superadmin."""
+    from app.services.ai.operations import (
+        GrantTemporaryAccessArgs,
+        _preview_grant_temporary_access,
+    )
+    from app.services.superadmin_grant import _LAST_SUPERADMIN_LOCK_KEY
+
+    admin, _ = await _admin(db_session)
+    group = await _group(db_session, roles=[], users=[await _plain_user(db_session)])
+    star = GrantTemporaryAccessArgs(group_id=str(group.id), action="*", resource_type="*")
+    assert (await _preview_grant_temporary_access(db_session, admin, star)).ok is False
+
+    async with _TestSessionLocal() as other:
+        free = await other.scalar(
+            text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _LAST_SUPERADMIN_LOCK_KEY}
+        )
+        await other.rollback()
+    assert free is True

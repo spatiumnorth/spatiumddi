@@ -5966,7 +5966,7 @@ def _grant_refusal(granted: NewSuperadmins) -> str:
 
 
 async def _grant_makes_superadmins(
-    db: AsyncSession, group_id: UUID, args: GrantTemporaryAccessArgs
+    db: AsyncSession, group_id: UUID, args: GrantTemporaryAccessArgs, *, lock: bool = True
 ) -> NewSuperadmins | None:
     """Who a ``*`` / ``*`` grant would make superadmins (#1412), or None."""
     from app.services.superadmin_grant import (  # noqa: PLC0415
@@ -5983,7 +5983,8 @@ async def _grant_makes_superadmins(
     ]
     if not permissions_grant_superadmin(requested):
         return None
-    return await newly_superadmin(db, lambda m: m.granted_groups.add(group_id))
+    expires = datetime.now(UTC) + timedelta(hours=args.expires_in_hours)
+    return await newly_superadmin(db, lambda m: m.grant_until(group_id, expires), lock=lock)
 
 
 async def _preview_grant_temporary_access(
@@ -6007,7 +6008,7 @@ async def _preview_grant_temporary_access(
     group = await db.get(Group, gid)
     if group is None:
         return PreviewResult(ok=False, detail=f"No group with id {args.group_id}.")
-    granted = await _grant_makes_superadmins(db, gid, args)
+    granted = await _grant_makes_superadmins(db, gid, args, lock=False)
     if granted:
         return PreviewResult(ok=False, detail=_grant_refusal(granted))
     expires = datetime.now(UTC) + timedelta(hours=args.expires_in_hours)
