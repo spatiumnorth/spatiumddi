@@ -1563,6 +1563,14 @@ export function ProposalCard({
             {APPROVAL_QUEUED_MESSAGE}
           </div>
         )}
+        {applied && typeof proposal?.result?.warning === "string" && (
+          <div
+            role="alert"
+            className="mt-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400"
+          >
+            {proposal.result.warning}
+          </div>
+        )}
         {applied && proposal?.result && (
           <details className="mt-2 text-xs">
             <summary className="cursor-pointer text-muted-foreground">
