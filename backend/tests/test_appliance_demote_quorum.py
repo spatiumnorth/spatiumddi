@@ -415,21 +415,14 @@ async def _sessions(db_session: AsyncSession, *rows) -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "reason",
-    [
-        # rc != 0 from --leave-self: etcd refused the removal, k3s restarted.
-        (
-            "leave refused: this node's etcd member removal was not confirmed by the "
-            "cluster, so the node was not reset (see etcd-evict.log)"
-        ),
-        # wiped, but the standalone k3s never came Ready.
-        "leave failed; k3s not Ready",
-    ],
-)
-async def test_a_failed_leave_uncordons_the_node(
-    db_session: AsyncSession, client: AsyncClient, monkeypatch, reason: str
+async def test_a_refused_leave_uncordons_the_node(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch
 ) -> None:
+    # A leave that failed after the reset is test_appliance_failed_leave_6399.
+    reason = (
+        "leave refused: this node's etcd member removal was not confirmed by the "
+        "cluster, so the node was not reset (see etcd-evict.log)"
+    )
     from tests.test_appliance_evict_etcd import _beat
 
     member, member_token = await _leaving_member(db_session, "m-failed")
