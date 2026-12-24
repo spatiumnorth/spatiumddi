@@ -44,7 +44,8 @@ async def test_dns_readers_leave_out_the_unreported_minute(
 ) -> None:
     user, token = await _make_user(db_session)
     server = await _make_dns_server(db_session)
-    db_session.add(DNSMetricSample(server_id=server.id, bucket_at=_minute(3), queries_total=300))
+    reported = _minute(3)  # once: the clock can turn a minute before the last line
+    db_session.add(DNSMetricSample(server_id=server.id, bucket_at=reported, queries_total=300))
     db_session.add(_heartbeat(DNSMetricSample, server.id))
     await db_session.commit()
 
@@ -56,7 +57,7 @@ async def test_dns_readers_leave_out_the_unreported_minute(
 
     exported, newest = await collect_dns_points(db_session, None)
     assert [p.fields["queries_total"] for p in exported] == [300]
-    assert newest == _minute(3)
+    assert newest == reported
 
 
 @pytest.mark.asyncio

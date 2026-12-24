@@ -111,22 +111,23 @@ async def test_an_address_with_its_own_name_still_gets_its_a_record(
 
 
 @pytest.mark.asyncio
-async def test_renaming_onto_a_cname_retracts_the_old_record_and_writes_none(
+async def test_renaming_onto_a_cname_keeps_the_old_record_and_writes_none(
     db_session: AsyncSession,
 ) -> None:
+    """#6090: a background rename cannot be refused, so the old name stays."""
     subnet, zone = await _setup(db_session)
     ip = await _ip(db_session, subnet, "10.81.1.12", "app")
     await _sync_dns_record(db_session, ip, subnet)
     await db_session.flush()
-    assert len(await _address_records(db_session, zone, "app")) == 1
+    (rec,) = await _address_records(db_session, zone, "app")
 
     ip.hostname = "www"
     await _sync_dns_record(db_session, ip, subnet, action="update")
     await db_session.flush()
 
-    assert await _address_records(db_session, zone, "app") == []
+    assert await _address_records(db_session, zone, "app") == [rec]
     assert await _address_records(db_session, zone, "www") == []
-    assert ip.dns_record_id is None
+    assert ip.dns_record_id == rec.id
 
 
 @pytest.mark.asyncio
@@ -188,20 +189,20 @@ async def test_no_ptr_is_written_for_a_name_that_holds_a_cname(db_session: Async
 
 
 @pytest.mark.asyncio
-async def test_renaming_onto_a_cname_retracts_the_ptr(db_session: AsyncSession) -> None:
+async def test_renaming_onto_a_cname_keeps_the_ptr_on_the_old_name(
+    db_session: AsyncSession,
+) -> None:
     subnet, zone = await _setup(db_session)
     await _reverse_zone(db_session, subnet, zone)
     ip = await _ip(db_session, subnet, "10.81.1.21", "app")
     await _sync_dns_record(db_session, ip, subnet)
     await db_session.flush()
-    assert len(await _ptrs(db_session, ip)) == 1
 
     ip.hostname = "www"
-    await _sync_dns_record(db_session, ip, subnet, action="update")
+    assert await _sync_dns_record(db_session, ip, subnet, action="update") is False
     await db_session.flush()
 
-    assert await _ptrs(db_session, ip) == []
-    assert ip.reverse_zone_id is None
+    assert [p.value for p in await _ptrs(db_session, ip)] == ["app.corp.test."]
 
 
 @pytest.mark.asyncio
