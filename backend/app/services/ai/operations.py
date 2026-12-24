@@ -51,6 +51,7 @@ from app.core.mac import canonicalize_mac
 from app.models.address_set import AddressSet, validate_address_set_shape
 from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
+from app.services.ai.uuid_args import OptionalUuidArg, UuidArg
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns.name_targets import absolute_target_error
@@ -520,7 +521,7 @@ def expires_at_default() -> datetime:
 class CreateIPAddressArgs(BaseModel):
     """Args for the ``create_ip_address`` operation."""
 
-    subnet_id: str = Field(
+    subnet_id: UuidArg = Field(
         description="UUID of the subnet to create the address in",
         # #759 — marks this as a resource reference. The requests portal
         # renders a permission-filtered picker off this annotation (the value
@@ -1625,7 +1626,7 @@ class CreateWolScheduleArgs(BaseModel):
             "Fleet 'appliance' NIC (prefer an on-segment appliance)."
         ),
     )
-    vantage_appliance_id: str | None = Field(
+    vantage_appliance_id: OptionalUuidArg = Field(
         default=None,
         description="Appliance UUID — required when vantage_kind is 'appliance'.",
     )
@@ -2421,7 +2422,7 @@ register(
 class AllocateSubnetArgs(BaseModel):
     """Args for the ``allocate_subnet`` operation."""
 
-    block_id: str = Field(
+    block_id: UuidArg = Field(
         description="UUID of the parent IP block to carve the subnet from",
         # #759 — resource reference; see CreateIPAddressArgs.subnet_id.
         json_schema_extra={"x-resource": "ip_block"},
@@ -4058,7 +4059,7 @@ register(
 class CreateDHCPStaticArgs(BaseModel):
     """Args for the ``create_dhcp_static`` operation."""
 
-    scope_id: str = Field(
+    scope_id: UuidArg = Field(
         description="UUID of the parent DHCP scope.",
         # #759 — resource reference; see CreateIPAddressArgs.subnet_id.
         json_schema_extra={"x-resource": "dhcp_scope"},
@@ -4583,7 +4584,7 @@ register(
 class ArchiveSessionArgs(BaseModel):
     """Args for the ``archive_session`` operation."""
 
-    session_id: str = Field(description="UUID of the AI chat session to archive.")
+    session_id: UuidArg = Field(description="UUID of the AI chat session to archive.")
 
 
 async def _preview_archive_session(
@@ -4664,7 +4665,7 @@ class CreateMulticastGroupArgs(BaseModel):
     enforces, surfaced here for clean preview rejection.
     """
 
-    space_id: str = Field(description="UUID of the parent IPSpace that hosts this group.")
+    space_id: UuidArg = Field(description="UUID of the parent IPSpace that hosts this group.")
     address: str = Field(
         description=(
             "Multicast address. IPv4 inside 224.0.0.0/4 (e.g. "
@@ -4680,7 +4681,7 @@ class CreateMulticastGroupArgs(BaseModel):
             "'AAPL options L2'."
         ),
     )
-    domain_id: str | None = Field(
+    domain_id: OptionalUuidArg = Field(
         default=None,
         description=(
             "Optional PIM domain UUID. When supplied, the group "
@@ -4853,7 +4854,7 @@ class AllocateMulticastGroupsArgs(BaseModel):
     learns one grammar that maps cleanly onto operator muscle
     memory."""
 
-    space_id: str = Field(description="UUID of the parent IPSpace.")
+    space_id: UuidArg = Field(description="UUID of the parent IPSpace.")
     count: int = Field(
         ge=1,
         le=_MULTICAST_BULK_MAX,
@@ -4889,7 +4890,7 @@ class AllocateMulticastGroupsArgs(BaseModel):
         default="",
         description="Free-text application label applied to every group (e.g. 'SMPTE 2110 video').",
     )
-    domain_id: str | None = Field(
+    domain_id: OptionalUuidArg = Field(
         default=None,
         description="Optional PIM domain UUID to bind every new group to.",
     )

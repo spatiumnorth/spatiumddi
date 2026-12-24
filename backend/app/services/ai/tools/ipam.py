@@ -42,6 +42,7 @@ from app.models.vrf import VRF
 from app.services.ai.operations_writes import PopulateIpamFromDnsArgs
 from app.services.ai.tools.base import register_tool, tool_permission_allows
 from app.services.ai.tools.scope import token_allows_subnet, token_subnet_ids, token_zone_ids
+from app.services.ai.uuid_args import UuidArg
 from app.services.icons import refresh_overrides, resolve_ip_icon
 from app.services.integration_ownership import owning_integration
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
@@ -469,7 +470,7 @@ async def find_subnet_forecasts(
 
 
 class SubnetSummaryArgs(BaseModel):
-    subnet_id: str = Field(description="Subnet UUID.")
+    subnet_id: UuidArg = Field(description="Subnet UUID.")
 
 
 @register_tool(

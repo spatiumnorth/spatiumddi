@@ -39,6 +39,7 @@ from app.services.ai.operations_writes import (
 )
 from app.services.ai.tools.base import register_tool
 from app.services.ai.tools.scope import token_allows_zone, token_zone_ids
+from app.services.ai.uuid_args import OptionalUuidArg
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
 from app.services.dns.blocklist_feed_health import feed_sync_state
 from app.services.dns.name_scope import classify_zone_name
@@ -51,7 +52,7 @@ _ZONE_NAME_SCOPES = frozenset({"public", "reserved", "undelegated", "reverse"})
 
 
 class ListZonesArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter by DNS server group UUID.")
+    group_id: OptionalUuidArg = Field(default=None, description="Filter by DNS server group UUID.")
     kind: str | None = Field(
         default=None,
         description="Filter by zone kind: 'forward' or 'reverse'.",
@@ -232,7 +233,7 @@ async def list_dns_zones(db: AsyncSession, user: User, args: ListZonesArgs) -> l
 
 
 class QueryRecordsArgs(BaseModel):
-    zone_id: str | None = Field(default=None, description="Filter by zone UUID.")
+    zone_id: OptionalUuidArg = Field(default=None, description="Filter by zone UUID.")
     record_type: str | None = Field(
         default=None,
         description=(
@@ -887,8 +888,8 @@ class ListDNSRecordsArgs(BaseModel):
         default=None,
         description="Substring match on the right-hand-side value (target IP / FQDN / TXT).",
     )
-    zone_id: str | None = Field(default=None, description="Restrict to one zone by UUID.")
-    group_id: str | None = Field(
+    zone_id: OptionalUuidArg = Field(default=None, description="Restrict to one zone by UUID.")
+    group_id: OptionalUuidArg = Field(
         default=None,
         description="Restrict to zones under one DNS server group by UUID.",
     )
@@ -1176,8 +1177,8 @@ class ListDNSPoolsArgs(BaseModel):
         default=None,
         description="Substring match on pool name or record_name.",
     )
-    zone_id: str | None = Field(default=None, description="Restrict to one zone by UUID.")
-    group_id: str | None = Field(
+    zone_id: OptionalUuidArg = Field(default=None, description="Restrict to one zone by UUID.")
+    group_id: OptionalUuidArg = Field(
         default=None, description="Restrict to one DNS server group by UUID."
     )
     enabled: bool | None = Field(default=None, description="Filter by ``enabled`` flag.")
@@ -1269,7 +1270,7 @@ async def list_dns_pools(
 
 class ListDNSViewsArgs(BaseModel):
     search: str | None = Field(default=None, description="Substring match on view name.")
-    group_id: str | None = Field(
+    group_id: OptionalUuidArg = Field(
         default=None, description="Restrict to one DNS server group by UUID."
     )
     limit: int = Field(default=50, ge=1, le=500)
@@ -1611,7 +1612,7 @@ async def list_dnssec_policies(
 
 
 class FindDNSQueryStatsArgs(BaseModel):
-    server_id: str | None = Field(
+    server_id: OptionalUuidArg = Field(
         default=None,
         description="Filter to one DNS server UUID. Omit for every server.",
     )
@@ -2363,9 +2364,11 @@ async def list_blocklist_templates(
 
 
 class FindScheduledDnsChangesArgs(BaseModel):
-    zone_id: str | None = Field(default=None, description="Restrict to one zone (UUID).")
-    group_id: str | None = Field(default=None, description="Restrict to one server group (UUID).")
-    record_id: str | None = Field(
+    zone_id: OptionalUuidArg = Field(default=None, description="Restrict to one zone (UUID).")
+    group_id: OptionalUuidArg = Field(
+        default=None, description="Restrict to one server group (UUID)."
+    )
+    record_id: OptionalUuidArg = Field(
         default=None, description="Only changes aimed at this record (UUID)."
     )
     state: str | None = Field(
