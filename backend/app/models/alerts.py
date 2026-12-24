@@ -110,11 +110,12 @@ class AlertRule(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # ``last_scanned_audit_seq`` is the high-water mark; the evaluator
     # only reads audit rows whose ``seq`` is greater (#6409: ``seq``
     # follows commit order, ``timestamp`` does not).
-    # ``last_scanned_audit_at`` says when the evaluator got that far. NULL
-    # on a fresh rule means "never scanned": the first pass marks the
-    # newest row as read so historical audit rows don't retroactively page
-    # the operator. A rule with a time and no ``seq`` was last evaluated by
-    # an earlier release, and the evaluator derives the ``seq`` from the time.
+    # ``last_scanned_audit_at`` is the ``timestamp`` of the row that mark
+    # names, and the evaluator takes the ``seq`` only while the two agree
+    # (else it works the ``seq`` out from the time: an earlier release, a
+    # restore). NULL means "never scanned": the first pass marks the newest
+    # row as read so historical audit rows don't retroactively page the
+    # operator.
     classification: Mapped[str | None] = mapped_column(String(30), nullable=True)
     change_scope: Mapped[str | None] = mapped_column(String(20), nullable=True)
     last_scanned_audit_at: Mapped[datetime | None] = mapped_column(

@@ -6380,23 +6380,38 @@ async def _resolve_compliance_subnet(
     return None
 
 
-async def _compliance_cursor(db: AsyncSession, rule: AlertRule, newest_seq: int) -> int:
+async def _compliance_cursor(db: AsyncSession, rule: AlertRule) -> int:
     """The ``audit_log.seq`` the rule has read up to (#6409).
 
-    Stored on the rule. It is worked out from the older timestamp marker
-    when there is none yet (a rule last evaluated by an earlier release),
-    or when it lies past the newest row (an ``audit_log`` restored from an
-    older backup).
+    ``last_scanned_audit_seq`` counts only while the row it names is still
+    there with the time in ``last_scanned_audit_at``: the two are written
+    together. Otherwise it is worked out from the time, which is the case for
+    a rule last evaluated by an earlier release (no ``seq``, or one that
+    release has since left behind) and after ``audit_log`` or ``alert_rule``
+    was restored or emptied, where ``seq`` starts over or comes from another
+    log.
     """
     cursor = rule.last_scanned_audit_seq
-    if cursor is not None and cursor <= newest_seq:
-        return cursor
+    if cursor == 0:
+        return 0
+    if cursor is not None:
+        stamp = (
+            await db.execute(select(AuditLog.timestamp).where(AuditLog.seq == cursor))
+        ).scalar()
+        if stamp is not None and stamp == rule.last_scanned_audit_at:
+            return cursor
+    # ``seq + 0`` keeps the planner on the time: for a plain ``min(seq)`` it
+    # walks the ``seq`` index from the oldest row until one is late enough.
     first_unread = (
         await db.execute(
-            select(func.min(AuditLog.seq)).where(AuditLog.timestamp > rule.last_scanned_audit_at)
+            select(func.min(AuditLog.seq + 0)).where(
+                AuditLog.timestamp > rule.last_scanned_audit_at
+            )
         )
     ).scalar()
-    return newest_seq if first_unread is None else first_unread - 1
+    if first_unread is not None:
+        return first_unread - 1
+    return (await db.execute(select(func.max(AuditLog.seq)))).scalar() or 0
 
 
 async def _evaluate_compliance_change_rule(
@@ -6475,16 +6490,21 @@ async def _evaluate_compliance_change_rule(
 
     # Read before the scan and used as its upper bound: everything up to it
     # is committed, so the mark can move there when the scan finds nothing.
-    newest_seq = (await db.execute(select(func.max(AuditLog.seq)))).scalar() or 0
+    newest = (
+        await db.execute(
+            select(AuditLog.seq, AuditLog.timestamp).order_by(AuditLog.seq.desc()).limit(1)
+        )
+    ).first()
+    newest_seq, newest_at = (newest.seq, newest.timestamp) if newest else (0, now)
 
     # First run baselines to the newest row and exits without firing on
     # history.
     if rule.last_scanned_audit_at is None:
         rule.last_scanned_audit_seq = newest_seq
-        rule.last_scanned_audit_at = now
+        rule.last_scanned_audit_at = newest_at
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
-    cursor = await _compliance_cursor(db, rule, newest_seq)
+    cursor = await _compliance_cursor(db, rule)
 
     audit_rows = (
         (
@@ -6503,14 +6523,14 @@ async def _evaluate_compliance_change_rule(
     )
 
     # A full batch stops at its last row; anything less has read everything.
-    # ``last_scanned_audit_at`` moves along for the API, and for an earlier
-    # release, which reads only that.
+    # The time written is that row's own: ``_compliance_cursor`` checks it,
+    # the API shows it, and an earlier release reads on from it.
     if len(audit_rows) == _COMPLIANCE_CHANGE_SCAN_LIMIT:
         rule.last_scanned_audit_seq = audit_rows[-1].seq
         rule.last_scanned_audit_at = audit_rows[-1].timestamp
     else:
         rule.last_scanned_audit_seq = newest_seq
-        rule.last_scanned_audit_at = now
+        rule.last_scanned_audit_at = newest_at
 
     if not audit_rows:
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
