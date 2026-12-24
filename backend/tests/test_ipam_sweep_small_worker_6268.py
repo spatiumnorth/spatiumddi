@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from celery.signals import celeryd_after_setup
 from httpx import AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.celery_app import celery_app
@@ -235,6 +235,71 @@ async def test_a_killed_sweep_shows_and_a_finished_one_clears_it(
     report = await _report(db_session, subnet_id)
     assert report["unfinished_sweep"] is None
     assert report["last_discovery_at"] > LAST.isoformat()
+
+
+async def _row_read_during_a_sweep(db: AsyncSession, **since: Any) -> Subnet:
+    """A subnet read while its sweep ran, and what the row says by now."""
+    subnet = await _swept_subnet(db)
+    subnet.discovery_unfinished_at = LAST + timedelta(minutes=5)
+    subnet.discovery_unfinished_reason = "running"
+    await db.flush()
+    await db.execute(
+        update(Subnet)
+        .where(Subnet.id == subnet.id)
+        .values(**since)
+        .execution_options(synchronize_session=False)
+    )
+    return subnet
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_that_ends_during_the_report_reads_as_finished(
+    db_session: AsyncSession,
+) -> None:
+    ended = LAST + timedelta(minutes=6)
+    subnet = await _row_read_during_a_sweep(
+        db_session,
+        last_discovery_at=ended,
+        discovery_unfinished_at=None,
+        discovery_unfinished_reason=None,
+    )
+    assert subnet.discovery_unfinished_reason == "running"
+
+    report = await build_reconciliation_report(db_session, subnet)
+
+    assert report["unfinished_sweep"] is None
+    assert report["last_discovery_at"] == ended.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_that_starts_during_the_report_reads_as_running(
+    db_session: AsyncSession,
+) -> None:
+    started = LAST + timedelta(minutes=7)
+    subnet = await _row_read_during_a_sweep(db_session, discovery_unfinished_at=started)
+
+    report = await build_reconciliation_report(db_session, subnet)
+
+    assert report["unfinished_sweep"] == {"at": started.isoformat(), "reason": "running"}
+
+
+@pytest.mark.asyncio
+async def test_the_report_reads_the_addresses_after_the_sweeps_state(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subnet = await _swept_subnet(db_session)
+    state = discovery._sweep_unfinished
+
+    async def finds_one_more(db: AsyncSession, row: Subnet) -> str | None:
+        db.add(IPAddress(subnet_id=row.id, address="10.66.16.44", status="discovered"))
+        await db.flush()
+        return await state(db, row)
+
+    monkeypatch.setattr(discovery, "_sweep_unfinished", finds_one_more)
+
+    report = await build_reconciliation_report(db_session, subnet)
+
+    assert [r["address"] for r in report["discovered_not_allocated"]] == ["10.66.16.44"]
 
 
 @pytest.mark.asyncio

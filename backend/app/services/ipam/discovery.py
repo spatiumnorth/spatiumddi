@@ -533,7 +533,19 @@ async def _sweep_unfinished(db: AsyncSession, subnet: Subnet) -> str | None:
         ),
         {"ns": DISCOVERY_LOCK_NS, "sid": str(subnet.id)},
     )
-    return "running" if held else "interrupted"
+    if held:
+        return "running"
+    # It may have finished since the caller read the row, and another may have
+    # started, so read the row again before calling it cut off.
+    started = subnet.discovery_unfinished_at
+    await db.refresh(
+        subnet,
+        ["last_discovery_at", "discovery_unfinished_at", "discovery_unfinished_reason"],
+    )
+    reason = subnet.discovery_unfinished_reason
+    if reason == "running" and subnet.discovery_unfinished_at == started:
+        return "interrupted"
+    return reason
 
 
 # ── Reconciliation writer ───────────────────────────────────────────
@@ -764,6 +776,10 @@ async def build_reconciliation_report(
     now = datetime.now(UTC)
     stale_cutoff = now - timedelta(minutes=max(1, stale_minutes))
 
+    # Before the addresses: a sweep that ends while they load would otherwise
+    # read as cut off, or put its time on addresses read before it finished.
+    unfinished = await _sweep_unfinished(db, subnet)
+
     rows = list(
         (await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet.id)))
         .scalars()
@@ -796,8 +812,6 @@ async def build_reconciliation_report(
             discovered_not_allocated.append(_entry(r))
         elif r.status == "available" and seen_recent:
             status_mismatch.append(_entry(r))
-
-    unfinished = await _sweep_unfinished(db, subnet)
 
     return {
         "subnet_id": str(subnet.id),
