@@ -53,6 +53,7 @@ def test_parse_row_skips_header_and_short_rows() -> None:
 def test_flush_body_uses_leases_key(monkeypatch) -> None:
     # The POST envelope key must be ``leases`` (not ``events``).
     import types
+    from datetime import datetime
 
     from spatium_dhcp_agent import leases as leases_mod
 
@@ -72,6 +73,7 @@ def test_flush_body_uses_leases_key(monkeypatch) -> None:
             import copy
 
             captured["path"] = path
+            captured["headers"] = headers
             # Snapshot — _flush clears _pending after the post, and the body
             # holds a live reference to that same list.
             captured["json"] = copy.deepcopy(json)
@@ -91,6 +93,8 @@ def test_flush_body_uses_leases_key(monkeypatch) -> None:
     w._flush()
 
     assert captured["path"] == "/api/v1/dhcp/agents/lease-events"
+    # #6144 — the control plane reads Kea's clock off this.
+    assert datetime.fromisoformat(captured["headers"]["X-Agent-Time"]).tzinfo is not None
     assert "leases" in captured["json"] and "events" not in captured["json"]
     assert captured["json"]["leases"][0]["ip_address"] == "10.0.0.50"
     # #1077 — every lease batch carries a batch_id the server dedupes on.

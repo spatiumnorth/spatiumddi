@@ -186,9 +186,8 @@ def _syncable_types(driver: Any, fallback: frozenset[str] | set[str]) -> frozens
 
     The old hardcoded sets omitted CAA entirely, so CAA drift could never
     be repaired through sync even though every cloud driver advertises
-    CAA. Deriving the set per driver also keeps the push phase honest:
-    the Windows driver's advertised set is exactly the old push set, so
-    Windows pushes gain nothing it cannot serve.
+    CAA. Deriving the set per driver also keeps the push phase honest: a
+    driver is only sent the types it advertises.
     """
     advertised = _driver_record_types(driver)
     if advertised is None:
@@ -221,7 +220,9 @@ def targets_are_relative(server: Any) -> bool:
 
     False for the drivers whose API takes the name as given, so a dot-less
     name holding a dot is already absolute: the cloud providers, and Windows
-    Path B (``-HostNameAlias 'a.b'``). A single label stays relative on both.
+    Path B (``-HostNameAlias 'a.b'``). A single label stays relative on both:
+    the Windows cmdlets would publish it at the root, so that driver qualifies
+    it against the zone before writing (#6162).
 
     Both sides of a comparison are read the same way: the wire side is
     absolute (trailing dot) on every driver but the cloud ones, whose
@@ -737,10 +738,40 @@ async def _send_imports_to_peers(
     )
 
 
+def _root_published_target_keys(
+    db_rows: list[DNSRecord], zone_name: str, *, relative_targets: bool
+) -> set[RecordKey]:
+    """What a Windows server holds for each DB row whose single-label target
+    was written before #6162: ``host1`` published as ``host1.``, at the root.
+
+    Such a record is the DB row served wrong, so Sync must not import it as a
+    second value; the push then writes the row's own RRset, which replaces it.
+    """
+    out: set[RecordKey] = set()
+    for row in db_rows:
+        rtype = row.record_type.upper()
+        target = (row.value or "").strip()
+        if rtype not in _NAME_VALUED_TYPES or not target or target == "@" or "." in target:
+            continue
+        wrong = RecordData(
+            name=row.name,
+            record_type=rtype,
+            value=f"{target}.",
+            priority=row.priority,
+            weight=row.weight,
+            port=row.port,
+        )
+        out.add(_key(wrong, zone_name, relative_targets=relative_targets))
+    return out
+
+
 def _not_importable(primary: Any, db_rows: list[DNSRecord], zone_name: str) -> set[RecordKey]:
-    """On-wire keys the import must skip for ``primary``'s driver. Only the
-    agentless Technitium driver ever wrote the pre-#1760 TXT form."""
-    if getattr(primary, "driver", None) != "technitium_api":
+    """On-wire keys the import must skip for ``primary``'s driver: what an
+    earlier version of that driver wrote wrong for a row the DB still holds."""
+    driver = getattr(primary, "driver", None)
+    if driver == "windows_dns" and getattr(primary, "credentials_encrypted", None):
+        return _root_published_target_keys(db_rows, zone_name, relative_targets=False)
+    if driver != "technitium_api":
         return set()
     return _legacy_technitium_txt_keys(
         db_rows, zone_name, relative_targets=targets_are_relative(primary)
@@ -812,9 +843,8 @@ async def pull_zone_from_server(
 # Record types the push phase will send to the server via apply_record_change.
 # Legacy fallback only (#1533): the live filter is derived per server from
 # the driver's advertised ``capabilities()["record_types"]`` — see
-# ``_syncable_types``. This set mirrors the Windows driver's
-# _SUPPORTED_RECORD_TYPES, which is what the derivation yields for Windows
-# anyway; it survives solely for a driver that publishes no record_types.
+# ``_syncable_types``. This set survives solely for a driver that publishes no
+# record_types.
 _PUSHABLE_TYPES = frozenset({"A", "AAAA", "CNAME", "MX", "TXT", "PTR", "SRV", "NS", "TLSA"})
 
 

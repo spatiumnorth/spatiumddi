@@ -75,9 +75,9 @@ class Domain(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     nameserver_drift: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
-    dnssec_signed: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, server_default="false"
-    )
+    # NULL until a registry has answered (#6255): "false" is an answer
+    # (unsigned), so it cannot also stand for "nothing has been asked yet".
+    dnssec_signed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     # ── WHOIS bookkeeping ────────────────────────────────────────────
     # ``whois_data`` carries the raw RDAP response (or None on
@@ -89,10 +89,10 @@ class Domain(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     whois_data: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # whois_state: ok | drift | expiring | expired | unreachable | unknown
-    # | n/a  — "n/a" (#986) is a name whose TLD is not delegated, so there
-    # is no registry to query; the refresh skips it rather than reporting
-    # the registry as unreachable. Mirrors ``asn.whois_state="n/a"`` for a
-    # private AS number.
+    # | n/a  — "n/a" (#986, #6189) is a name with no server to query: no
+    # registry behind it, or a registry without an RDAP service. The refresh
+    # skips it rather than reporting the registry as unreachable. Mirrors
+    # ``asn.whois_state="n/a"`` for a private AS number.
     whois_state: Mapped[str] = mapped_column(
         String(16), nullable=False, default="unknown", server_default="unknown"
     )

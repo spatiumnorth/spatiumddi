@@ -16,6 +16,7 @@ from app.api.v1.dhcp._mac import canonicalize_mac
 from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.dns_names import validate_optional_hostname
+from app.core.json_equality import json_equal
 from app.core.permissions import (
     require_resource_permission,
     type_level_allows,
@@ -34,10 +35,11 @@ from app.services.dhcp.static_ipam import (
     lock_reservation_rows,
     publish_handover_ddns,
     static_aliases,
-    static_hostname_alias_error,
+    static_hostname_cname_error,
     static_hostname_zone_error,
     upsert_ipam_for_static,
 )
+from app.services.dhcp.sync_notes import requested_labels, requested_of_new
 from app.services.dhcp.windows_writethrough import push_static_change
 from app.services.tags import apply_tag_filter
 
@@ -183,6 +185,9 @@ class StaticResponse(BaseModel):
     tags: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     modified_at: datetime
+    # On a create / update: what the save changed on the reservation's IPAM
+    # address that the caller did not ask to change (#6120).
+    warnings: list[str] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
 
@@ -219,7 +224,7 @@ def _comparable(field: str, v: Any) -> Any:
 
 def _same_value(field: str, current: Any, sent: Any) -> bool:
     """True when ``sent`` is the stored ``current`` value, however spelled."""
-    return bool(_comparable(field, current) == _comparable(field, sent))
+    return json_equal(_comparable(field, current), _comparable(field, sent))
 
 
 @router.get("/scopes/{scope_id}/statics", response_model=list[StaticResponse])
@@ -284,11 +289,11 @@ async def create_static(
     )
     if name_err is not None:
         raise HTTPException(status_code=422, detail=name_err)
-    alias_err = await static_hostname_alias_error(
+    cname_err = await static_hostname_cname_error(
         db, scope, body.hostname, body.ip_address, user=user
     )
-    if alias_err is not None:
-        raise HTTPException(status_code=409, detail=alias_err)
+    if cname_err is not None:
+        raise HTTPException(status_code=409, detail=cname_err)
     st = DHCPStaticAssignment(
         scope_id=scope_id,
         created_by_user_id=user.id,
@@ -298,7 +303,15 @@ async def create_static(
     await db.flush()
     await push_static_change(db, st, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, st, user=user)
+    notes: list[str] = []
+    await upsert_ipam_for_static(
+        db,
+        scope,
+        st,
+        user=user,
+        warnings=notes,
+        asked=requested_of_new(st),
+    )
     await _recount_subnet(db, scope.subnet_id)
     write_audit(
         db,
@@ -313,6 +326,7 @@ async def create_static(
     await db.flush()
     await db.refresh(st)
     await db.commit()
+    st.warnings = notes
     return st
 
 
@@ -375,11 +389,11 @@ async def update_static(
         if name_err is not None:
             raise HTTPException(status_code=422, detail=name_err)
     if {"hostname", "ip_address"} & changes.keys():
-        alias_err = await static_hostname_alias_error(
+        cname_err = await static_hostname_cname_error(
             db, scope, changes.get("hostname", st.hostname), new_ip, user=user
         )
-        if alias_err is not None:
-            raise HTTPException(status_code=409, detail=alias_err)
+        if cname_err is not None:
+            raise HTTPException(status_code=409, detail=cname_err)
     if changes:
         # #6208 — the address rows before the reservation, the order every
         # delete takes them in. A delete that got there first has removed both.
@@ -400,7 +414,16 @@ async def update_static(
         return st
     await push_static_change(db, st, action="update", prev_mac=prev_mac, prev_ip=prev_ip)
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, st, action="update", user=user)
+    notes: list[str] = []
+    await upsert_ipam_for_static(
+        db,
+        scope,
+        st,
+        action="update",
+        user=user,
+        warnings=notes,
+        asked=requested_labels(changes),
+    )
     await _recount_subnet(db, scope.subnet_id)
     write_audit(
         db,
@@ -416,6 +439,7 @@ async def update_static(
     await db.flush()
     await db.refresh(st)
     await db.commit()
+    st.warnings = notes
     return st
 
 

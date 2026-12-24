@@ -21,8 +21,8 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
-# pywinrm dispatches PowerShell as ``powershell.exe -EncodedCommand <b64>``
-# wrapped by CMD.EXE (``skip_cmd_shell=False``), so the whole command line
+# PowerShell is dispatched as ``powershell -NonInteractive -encodedcommand
+# <b64>`` wrapped by CMD.EXE (``skip_cmd_shell=False``), so the whole command line
 # is bound by CMD's ~8191-char limit. The encoded command is
 # ``base64(utf-16-le(script))`` ≈ 2.67× the script's character count. We
 # budget conservatively, leaving headroom for the ``powershell.exe
@@ -50,6 +50,17 @@ PROBE_CONNECT_TIMEOUT_SEC = 10.0
 # write sent the damaged text to Windows. Prefixed to every script; the ``try``
 # is for a host with no console to set.
 _PS_UTF8_OUTPUT = "try{[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false}catch{}\n"
+
+
+# A script over the command-line budget can be handed to PowerShell on stdin
+# instead: the command line then carries only this loader, and the script
+# follows as base64 (ASCII, so the console's input code page cannot damage it).
+_PS_STDIN_LOADER = (
+    "& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString("
+    "[Convert]::FromBase64String([Console]::In.ReadToEnd()))))"
+)
+# One WinRM ``Send`` per this many bytes, well under the default envelope limit.
+_STDIN_CHUNK = 65536
 
 
 class WinRMCommandTooLong(RuntimeError):
@@ -197,6 +208,22 @@ def _warn_insecure_transport(host: str, transport: str, use_tls: bool, verify_tl
         )
 
 
+def _run_non_interactive(session: Any, script: str) -> Any:
+    """``winrm.Session.run_ps`` with ``-NonInteractive``.
+
+    Without it a cmdlet that asks for confirmation waits for an answer that
+    never comes, and pywinrm keeps reading for as long as the command runs, so
+    the call never returns and the PowerShell process stays on the host
+    (#6175). pywinrm's ``run_ps`` takes no switches, so this repeats it,
+    including the error cleaning that turns CLIXML on stderr into text.
+    """
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = session.run_cmd(f"powershell -NonInteractive -encodedcommand {encoded}")
+    if result.std_err:
+        result.std_err = session._clean_error_msg(result.std_err)
+    return result
+
+
 def run_ps(
     host: str,
     creds: dict[str, Any],
@@ -204,13 +231,16 @@ def run_ps(
     *,
     op_label: str = "winrm",
     connect_timeout_sec: float | None = None,
+    stdin_if_too_long: bool = False,
 ) -> str:
     """Run a PowerShell script on a Windows host over WinRM.
 
     Blocking — call via ``asyncio.to_thread``. Returns stdout as text.
     Raises :class:`WinRMCommandTooLong` if the encoded command would
     overflow the CMD.EXE budget (split the batch and retry), or
-    ``RuntimeError`` on a non-zero exit / WinRM transport error.
+    ``RuntimeError`` on a non-zero exit / WinRM transport error. With
+    ``stdin_if_too_long`` such a script is sent on stdin instead of refused,
+    for callers whose script cannot be split.
 
     Before the session, a TCP connection to the WinRM port is opened with
     ``connect_timeout_sec`` (default ``PROBE_CONNECT_TIMEOUT_SEC``) and
@@ -222,7 +252,8 @@ def run_ps(
     # Guard the size BEFORE building a session so an oversized batch is a
     # clear, catchable error rather than a truncated-command failure.
     enc_len = encoded_command_len(script)
-    if enc_len > MAX_ENCODED_COMMAND:
+    over_budget = enc_len > MAX_ENCODED_COMMAND
+    if over_budget and not stdin_if_too_long:
         raise WinRMCommandTooLong(
             f"{op_label}: encoded PowerShell command is {enc_len} chars, over the "
             f"{MAX_ENCODED_COMMAND} CMD.EXE budget — split the batch into smaller chunks"
@@ -266,7 +297,10 @@ def run_ps(
         operation_timeout_sec=_OPERATION_TIMEOUT_SEC,
         read_timeout_sec=_READ_TIMEOUT_SEC,
     )
-    result = session.run_ps(_PS_UTF8_OUTPUT + script)
+    if over_budget:
+        result = _run_ps_over_stdin(session, _PS_UTF8_OUTPUT + script)
+    else:
+        result = _run_non_interactive(session, _PS_UTF8_OUTPUT + script)
     stdout = (result.std_out or b"").decode("utf-8-sig", errors="replace")
     stderr = (result.std_err or b"").decode("utf-8", errors="replace")
     if result.status_code != 0:
@@ -275,3 +309,32 @@ def run_ps(
             f"{stderr.strip() or stdout.strip() or '<no output>'}"
         )
     return stdout
+
+
+def _run_ps_over_stdin(session: Any, script: str) -> Any:
+    """``session.run_ps`` for a script too long for a command line."""
+    from winrm import Response  # noqa: PLC0415
+
+    loader = base64.b64encode(_PS_STDIN_LOADER.encode("utf-16-le")).decode("ascii")
+    payload = base64.b64encode(script.encode("utf-16-le"))
+    protocol = session.protocol
+    shell_id = protocol.open_shell()
+    try:
+        command_id = protocol.run_command(
+            shell_id, f"powershell -NoProfile -NonInteractive -encodedcommand {loader}"
+        )
+        for start in range(0, len(payload), _STDIN_CHUNK):
+            protocol.send_command_input(
+                shell_id,
+                command_id,
+                payload[start : start + _STDIN_CHUNK],
+                end=start + _STDIN_CHUNK >= len(payload),
+            )
+        result = Response(protocol.get_command_output(shell_id, command_id))
+        protocol.cleanup_command(shell_id, command_id)
+    finally:
+        protocol.close_shell(shell_id)
+    if result.std_err:
+        # PowerShell serialises stderr as CLIXML; ``run_ps`` does the same.
+        result.std_err = session._clean_error_msg(result.std_err)
+    return result

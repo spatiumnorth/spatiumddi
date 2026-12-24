@@ -50,6 +50,7 @@ import {
 } from "@/lib/api";
 import { zoneKindForName } from "@/lib/dnsNames";
 import { useZoneLabeler } from "@/hooks/useZoneLabeler";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import {
   expandTemplate,
   hostLabelError,
@@ -234,6 +235,7 @@ export function BulkAllocateModal({
 
   // Pull effective DNS so we can populate the zone dropdown with just the
   // zones that actually apply to this subnet (mirrors AddAddressModal).
+  const tenantUser = useTenantUser();
   const {
     data: effectiveDns,
     isFetching: effectiveFetching,
@@ -241,6 +243,8 @@ export function BulkAllocateModal({
   } = useQuery({
     queryKey: ["effective-dns-subnet", subnet.id],
     queryFn: () => ipamApi.getEffectiveSubnetDns(subnet.id),
+    // The DNS reads refuse every tenant user.
+    enabled: !tenantUser,
     // Always re-read on open: Edit Subnet can have moved the primary zone
     // since the last read (#3078).
     staleTime: 0,
@@ -672,7 +676,11 @@ export function BulkAllocateModal({
               {createDnsRecords &&
                 availableZones.length === 0 &&
                 zonesSettled &&
-                (effectiveDns?.dns_zone_id ? (
+                (tenantUser ? (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    DNS zones are not available to tenant users.
+                  </p>
+                ) : effectiveDns?.dns_zone_id ? (
                   // #3903: the zone list wants a read this caller may lack,
                   // while the subnet's own effective DNS names the zone.
                   <p className="mt-1 text-xs text-muted-foreground">

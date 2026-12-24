@@ -9,7 +9,9 @@ them back into IPAM:
   ``net.ipv4.ping_group_range``), we fall back to a TCP-connect probe
   across a small set of common ports — a connect success OR a
   ``ConnectionRefusedError`` both prove the host is up. No raw sockets,
-  no CAP_NET_RAW required, so it works in an unprivileged worker.
+  no CAP_NET_RAW required, so it works in an unprivileged worker. Both
+  go through a subnet in steps, within a neighbour-table budget all
+  sweeps share (``sweep_budget``, #6123).
 * **ARP scan** — reads the worker's own ARP cache (``/proc/net/arp``).
   Only useful for subnets the worker is L2-adjacent to, but free and
   it catches hosts that drop ICMP. Also enriches ``mac_address``.
@@ -40,6 +42,7 @@ import os
 import socket
 import struct
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -48,8 +51,9 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
-from app.models.dhcp import DHCPPool, DHCPScope
 from app.models.ipam import IPAddress, Subnet
+from app.services.dhcp.pool_ranges import subnet_served_ranges
+from app.services.ipam import sweep_budget
 from app.services.ipam.new_device import (
     TYPED_SOURCES,
     MacObservationResult,
@@ -72,6 +76,8 @@ MAX_SWEEP_HOSTS = 4096
 _TCP_PROBE_PORTS = (22, 80, 443, 445, 3389, 8006, 53, 8080)
 
 _ICMP_TIMEOUT_S = 2.0
+# Time given to a step's replies before the next one is booked.
+_STEP_REPLY_S = 1.0
 _TCP_TIMEOUT_S = 1.0
 _TCP_CONCURRENCY = 128
 
@@ -80,8 +86,13 @@ _TCP_CONCURRENCY = 128
 # the kernel waiting for ARP (about 3 s) and keeps its share of the send
 # buffer meanwhile, so a mostly empty subnet fills it.
 _SEND_RETRY_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS})
-# Asked for on the ICMP socket; the kernel caps it at ``net.core.wmem_max``.
-_ICMP_SNDBUF = 4 * 1024 * 1024
+# Asked for on the ICMP socket; the kernel caps it at ``net.core.wmem_max``
+# and then doubles it. Deliberately small (#6123): every ping to a silent
+# on-link address holds its share of this buffer until ARP gives up, so it also
+# limits how many neighbour entries one socket fills at once. ``wmem_max`` was
+# 212992 up to Linux 6.17 and is 4 MiB from 6.18, where asking for more let a
+# /22 go out in one burst and fill the node's table (1024 entries).
+_ICMP_SNDBUF = 212992
 # TCP connect errors that mean nothing left this host, so the target was never
 # asked. ``EHOSTUNREACH`` is not one: there it is what a failed ARP looks like.
 _TCP_NOT_SENT_ERRNOS = frozenset(
@@ -97,8 +108,8 @@ _TCP_NOT_SENT_ERRNOS = frozenset(
         errno.EPERM,
     }
 )
-# Most time one sweep may spend getting its pings out: a flat part plus a part
-# per host, far above what a full ARP timeout per buffer-load needs.
+# Most time one step of a sweep may spend getting its pings out: a flat part
+# plus a part per host, far above what a full ARP timeout per buffer-load needs.
 _SEND_BUDGET_BASE_S = 30.0
 _SEND_BUDGET_PER_HOST_S = 0.05
 
@@ -206,7 +217,59 @@ async def _send_ping(
                 await _wait_writable(loop, sock.fileno(), remaining)
 
 
-async def _icmp_sweep(hosts: list[str], timeout: float) -> tuple[set[str], set[str]] | None:
+class SweepAborted(Exception):
+    """The caller no longer wants this subnet probed."""
+
+
+class _Pacer:
+    """One sweep's draw on the shared neighbour budget."""
+
+    def __init__(
+        self,
+        max_start_wait: float | None,
+        on_step: Callable[[], None],
+        first_in_line: bool,
+        still_wanted: Callable[[], Awaitable[bool]] | None,
+    ) -> None:
+        self._budget = sweep_budget.get_budget()
+        self._max_start_wait = max_start_wait
+        self._on_step = on_step
+        self._first_in_line = first_in_line
+        self._still_wanted = still_wanted
+
+    def close(self) -> None:
+        self._budget.close()
+
+    async def steps(
+        self, hosts: list[str], alive: set[str], hold: Callable[[int], float]
+    ) -> AsyncIterator[tuple[list[str], bool]]:
+        """``(step, is_last)`` for the hosts in turn. The caller probes a step
+        and adds whoever answered to ``alive`` before asking for the next."""
+        offset = 0
+        while offset < len(hosts):
+            want = min(sweep_budget.STEP, len(hosts) - offset)
+            booking = await sweep_budget.take(
+                self._budget,
+                want,
+                hold(want),
+                # Only before the first ping: a sweep under way is finished.
+                self._max_start_wait if offset == 0 else None,
+                self._first_in_line,
+            )
+            # Asked after the wait, right before the pings (#722): a long sweep
+            # must stop when the subnet is flagged or deleted under it.
+            if self._still_wanted is not None and not await self._still_wanted():
+                raise SweepAborted
+            step = hosts[offset : offset + booking.count]
+            offset += len(step)
+            yield step, offset >= len(hosts)
+            self._budget.settle(booking, len(alive.intersection(step)))
+            self._on_step()
+
+
+async def _icmp_sweep(
+    hosts: list[str], timeout: float, pacer: _Pacer
+) -> tuple[set[str], set[str]] | None:
     """Unprivileged ICMP echo sweep. Returns ``(alive, not_probed)``, or None
     when an ICMP datagram socket can't be created (caller falls back to TCP)."""
     try:
@@ -245,18 +308,22 @@ async def _icmp_sweep(hosts: list[str], timeout: float) -> tuple[set[str], set[s
         return None
 
     try:
-        deadline = loop.time() + _SEND_BUDGET_BASE_S + _SEND_BUDGET_PER_HOST_S * len(hosts)
-        for i, host in enumerate(hosts):
-            error = await _send_ping(sock, _icmp_echo(ident, i & 0xFFFF), host, deadline)
-            if error is not None:
-                # One unreachable host (e.g. EHOSTUNREACH / no route) must
-                # not abort the whole sweep — record it and keep blasting.
-                not_probed.add(host)
-                send_error = str(error)
-                continue
-            if i % 128 == 0:
-                await asyncio.sleep(0)  # cooperative yield while blasting
-        await asyncio.sleep(timeout)
+        sent = 0
+        async for step, last in pacer.steps(hosts, alive, lambda _n: sweep_budget.SILENT_HOLD_S):
+            deadline = loop.time() + _SEND_BUDGET_BASE_S + _SEND_BUDGET_PER_HOST_S * len(step)
+            for i, host in enumerate(step):
+                packet = _icmp_echo(ident, (sent + i) & 0xFFFF)
+                error = await _send_ping(sock, packet, host, deadline)
+                if error is not None:
+                    # One unreachable host (e.g. EHOSTUNREACH / no route) must
+                    # not abort the whole sweep — record it and keep blasting.
+                    not_probed.add(host)
+                    send_error = str(error)
+                    continue
+                if i % 128 == 0:
+                    await asyncio.sleep(0)  # cooperative yield while blasting
+            sent += len(step)
+            await asyncio.sleep(timeout if last else min(timeout, _STEP_REPLY_S))
     finally:
         try:
             loop.remove_reader(sock.fileno())
@@ -305,7 +372,7 @@ async def _tcp_alive(host: str, ports: tuple[int, ...], timeout: float) -> bool 
 
 
 async def _tcp_sweep(
-    hosts: list[str], timeout: float, concurrency: int
+    hosts: list[str], timeout: float, concurrency: int, pacer: _Pacer
 ) -> tuple[set[str], set[str]]:
     """TCP-connect sweep. Returns ``(alive, not_probed)``."""
     sem = asyncio.Semaphore(concurrency)
@@ -320,7 +387,14 @@ async def _tcp_sweep(
             elif up is None:
                 not_probed.add(host)
 
-    await asyncio.gather(*(probe(h) for h in hosts))
+    def hold(count: int) -> float:
+        # A silent address is retried port by port, and keeps its neighbour
+        # entry for as long as that lasts.
+        rounds = -(-count // concurrency)
+        return rounds * len(_TCP_PROBE_PORTS) * timeout + sweep_budget.SILENT_HOLD_S
+
+    async for step, _last in pacer.steps(hosts, alive, hold):
+        await asyncio.gather(*(probe(h) for h in step))
     return alive, not_probed
 
 
@@ -349,40 +423,55 @@ def read_arp_table(path: str = "/proc/net/arp") -> dict[str, str]:
     return out
 
 
-async def sweep_subnet(cidr: str) -> SweepResult | None:
+async def sweep_subnet(
+    cidr: str,
+    *,
+    max_start_wait: float | None = None,
+    first_in_line: bool = False,
+    still_wanted: Callable[[], Awaitable[bool]] | None = None,
+) -> SweepResult | None:
     """Run the ping sweep + ARP read for one subnet CIDR.
 
     Returns None when the subnet can't be swept (IPv6 or larger than
-    ``MAX_SWEEP_HOSTS``)."""
+    ``MAX_SWEEP_HOSTS``). Raises ``SweepBusy``, having sent nothing, when other
+    sweeps would keep this one waiting longer than ``max_start_wait``, and
+    ``SweepAborted`` when ``still_wanted`` says no before a step.
+    ``first_in_line`` is for a sweep an operator asked for."""
     hosts = enumerate_hosts(cidr)
     if hosts is None:
         return None
+    net = ipaddress.ip_network(cidr, strict=False)
 
     result = SweepResult()
-    if hosts:
-        icmp = await _icmp_sweep(hosts, _ICMP_TIMEOUT_S)
-        if icmp is None:
-            result.ping_alive, result.not_probed = await _tcp_sweep(
-                hosts, _TCP_TIMEOUT_S, _TCP_CONCURRENCY
-            )
-        else:
-            result.ping_alive, result.not_probed = icmp
-            result.icmp_used = True
 
-    # ARP cache — only keep entries that fall inside this subnet. An
-    # ARP-complete entry means the host answered an ARP, so it's up even
-    # if it dropped our ICMP/TCP probe. ``alive`` unions ping + arp.
-    try:
-        net = ipaddress.ip_network(cidr, strict=False)
-    except ValueError:
-        net = None
-    if net is not None:
+    def read_arp() -> None:
+        # ARP cache — only keep entries that fall inside this subnet. An
+        # ARP-complete entry means the host answered an ARP, so it's up even
+        # if it dropped our ICMP/TCP probe. ``alive`` unions ping + arp.
         for ip, mac in read_arp_table().items():
             try:
                 if ipaddress.ip_address(ip) in net:
                     result.arp[ip] = mac
             except ValueError:
                 continue
+
+    if hosts:
+        # Read after every step: a long sweep's early entries can be gone again
+        # by its end.
+        pacer = _Pacer(max_start_wait, read_arp, first_in_line, still_wanted)
+        try:
+            icmp = await _icmp_sweep(hosts, _ICMP_TIMEOUT_S, pacer)
+            if icmp is None:
+                result.ping_alive, result.not_probed = await _tcp_sweep(
+                    hosts, _TCP_TIMEOUT_S, _TCP_CONCURRENCY, pacer
+                )
+            else:
+                result.ping_alive, result.not_probed = icmp
+                result.icmp_used = True
+        finally:
+            pacer.close()
+
+    read_arp()
     result.not_probed -= result.alive  # ARP vouched for it anyway
     return result
 
@@ -424,30 +513,6 @@ async def _last_sweep_not_probed(db: AsyncSession, subnet: Subnet) -> list[tuple
 # ── Reconciliation writer ───────────────────────────────────────────
 
 
-async def _dynamic_pool_ranges(db: AsyncSession, subnet_id) -> list[tuple[int, int]]:
-    """``[(start_int, end_int)]`` for every dynamic DHCP pool on the subnet.
-
-    Mirrors ``api.v1.ipam.router._load_dynamic_pool_ranges`` (kept local
-    so the service doesn't import the router)."""
-    rows = await db.execute(
-        select(DHCPPool.start_ip, DHCPPool.end_ip)
-        .join(DHCPScope, DHCPScope.id == DHCPPool.scope_id)
-        .where(DHCPScope.subnet_id == subnet_id)
-        .where(DHCPPool.pool_type == "dynamic")
-    )
-    out: list[tuple[int, int]] = []
-    for start_ip, end_ip in rows.all():
-        try:
-            s = int(ipaddress.ip_address(str(start_ip)))
-            e = int(ipaddress.ip_address(str(end_ip)))
-        except (ValueError, TypeError):
-            continue
-        if s > e:
-            s, e = e, s
-        out.append((s, e))
-    return out
-
-
 def _in_ranges(ip_int: int, ranges: list[tuple[int, int]]) -> bool:
     return any(s <= ip_int <= e for s, e in ranges)
 
@@ -476,7 +541,7 @@ async def reconcile_subnet(db: AsyncSession, subnet: Subnet, sweep: SweepResult)
     skip_endpoints = net.version == 4 and net.prefixlen <= 30
     network_int = int(net.network_address) if skip_endpoints else None
     broadcast_int = int(net.broadcast_address) if skip_endpoints else None
-    dynamic_ranges = await _dynamic_pool_ranges(db, subnet.id)
+    dynamic_ranges = await subnet_served_ranges(db, subnet.id)
 
     existing_rows = list(
         (await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet.id)))
@@ -561,6 +626,7 @@ async def record_mac_observation(
     mac_address: str | None,
     *,
     source: str = "sweep",
+    seen_at: datetime | None = None,
 ) -> MacObservationResult | None:
     """Upsert an observed ``(ip_id, mac)`` into ``ip_mac_history`` (issue #369).
 
@@ -582,6 +648,13 @@ async def record_mac_observation(
     sighting (#6037). Returns a :class:`MacObservationResult` describing the
     outcome (so the caller can fire a ``device.first_seen`` event), or ``None``
     on a missing MAC.
+
+    ``seen_at`` is when the MAC was seen, for a caller reporting something older
+    than now: a DHCP agent re-sends leases nobody has renewed (#6144).
+    ``last_seen`` never moves back, and an older sighting leaves the ``source``
+    of the newer one. A new row's ``first_seen`` is that time too, so it is
+    never later than ``last_seen``. A row that was only typed takes all three
+    from its first sighting, however old: the time it was typed is not one.
 
     ``source`` is one of ``sweep`` / ``snmp`` / ``dhcp_lease`` / ``l2_sniff``.
     :func:`~app.services.ipam.mac_history.record_mac_history` writes the same
@@ -605,13 +678,22 @@ async def record_mac_observation(
                 INSERT INTO ip_mac_history
                     (id, ip_address_id, mac_address, first_seen, last_seen,
                      classification, source, is_randomized)
-                VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr), now(), now(),
+                VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr),
+                        LEAST(now(), CAST(:seen_at AS timestamptz)),
+                        COALESCE(CAST(:seen_at AS timestamptz), now()),
                         :classification, :source, :is_randomized)
                 ON CONFLICT (ip_address_id, mac_address)
-                DO UPDATE SET last_seen = now(), source = :source,
+                DO UPDATE SET last_seen = CASE
+                                  WHEN ip_mac_history.source = ANY(:typed)
+                                  THEN EXCLUDED.last_seen
+                                  ELSE GREATEST(ip_mac_history.last_seen, EXCLUDED.last_seen) END,
+                              source = CASE
+                                  WHEN ip_mac_history.source = ANY(:typed)
+                                      OR EXCLUDED.last_seen >= ip_mac_history.last_seen
+                                  THEN EXCLUDED.source ELSE ip_mac_history.source END,
                               first_seen = CASE
                                   WHEN ip_mac_history.source = ANY(:typed)
-                                  THEN now() ELSE ip_mac_history.first_seen END,
+                                  THEN EXCLUDED.first_seen ELSE ip_mac_history.first_seen END,
                               is_randomized = EXCLUDED.is_randomized
                 RETURNING
                     (xmax = 0) OR EXISTS (SELECT 1 FROM prior WHERE source = ANY(:typed))
@@ -625,6 +707,7 @@ async def record_mac_observation(
                 "source": source,
                 "typed": sorted(TYPED_SOURCES),
                 "is_randomized": is_randomized,
+                "seen_at": seen_at,
             },
         )
     ).one()
