@@ -16,6 +16,7 @@ import time
 
 import structlog
 
+from . import lease_sync
 from .bootstrap import ensure_token
 from .config import AgentConfig
 from .dhcp_fingerprint import DhcpFingerprintShipper
@@ -94,6 +95,10 @@ def run(cfg: AgentConfig) -> int:
     tls_warning = cfg.tls_warning()
     if tls_warning:
         log.warning("control_plane_tls", detail=tls_warning)
+
+    # #6347 — before the bootstrap, which can wait on the control plane while
+    # Kea is already writing leases.
+    lease_sync.start((cfg.kea_lease_file, cfg.kea_lease_file_v6))
 
     _agent_id, token = ensure_token(cfg)
     token_ref = [token]

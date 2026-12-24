@@ -884,6 +884,23 @@ older supervisor fired before being upgraded, is reported and not re-fired. On a
 box that still holds the seed's join drop-in, the fired join re-drives without
 wiping k3s (#1052) and settles once the node is Ready.
 
+The join does not start until the node's own firewall opens the etcd ports to
+its peers (#6252). One heartbeat carries both the join order and the peer list,
+and the join stops k3s with the supervisor's pod inside it, so the supervisor
+hands the ruleset to the host first and writes the join trigger only once
+`firewall-applied-hash` and `firewall-applied-status` say it is loaded. It waits
+a few seconds in the same heartbeat, then looks again on each later one. It
+never joins over a ruleset that is not loaded: after 5 minutes the row reads
+`failed` with the reason and the last firewall status, nothing on the node has
+changed, and the join still starts if the ruleset loads while the control plane
+is retrying.
+
+The host starts each runner from a `.path` unit watching its trigger file. A
+file written while systemd is in a `daemon-reload` is missed by that watch, so
+`spatiumddi-trigger-rearm.timer` looks every 20 s for a trigger at least 30 s old
+whose runner has not been started since it was written, and starts it (#6253). A
+trigger left by an earlier boot is not started.
+
 A demote is refused (409) while any control-plane member is unhealthy — no
 heartbeat for 90 s, or a k8s Node that is NotReady or missing — and the
 error names every unhealthy member. The seed is judged by its k8s Node
@@ -3008,7 +3025,7 @@ something lesser:**
   disk can wear two different names);
 * the **live install medium**, the same #554 guard the target gets — a
   preseed naming the USB as `mirror_disk` is that bug through a new door;
-* a member that is already an md member or one path of a multipath map.
+* a member of somebody else's md array, or one path of a multipath map.
 
 The mirror is **not offered on the reinstall-keeping-`/var` path**:
 `KEEP_VAR` reuses the existing partition table, and converting to a
@@ -3018,7 +3035,35 @@ takes the full-wipe path — its disks are tagged `[RAID member — mirror
 destroyed]` in the picker rather than refused, because the installer
 stops and zeroes its own arrays before the wipe. Somebody else's array
 is still refused outright: wiping one member of it degrades it
-silently, which is what #995 filed the refusal for.
+silently, which is what #995 filed the refusal for. Every array on a
+disk has to be the installer's own, not only one of them.
+
+**What counts as the installer's own array.** Every member is a
+partition holding a raid1 named `any:state`, `any:root_a`, `any:root_b`
+or `any:var`, and one of these is true:
+
+* the array carries one of those names as its filesystem label. A label
+  alone is not enough: a `var` volume on somebody's raid0 or raid5 is
+  refused;
+* an install stopped after creating the arrays and before formatting
+  them (#6284): each member is on the partition number its name belongs
+  to, and partition 2 of its disk is still named `spatium-incomplete`;
+* the array is not started, as with one disk of a mirror whose other
+  disk failed or was replaced (#6284): no label can be read, so each
+  member has to be on its own partition number of a disk whose partition
+  table is the mirror layout, name for name. Such a disk still counts as
+  an existing install, so an unattended run needs `replace_existing: true`.
+
+Anything else is refused, and the message names the array and the
+`mdadm --stop` / `mdadm --zero-superblock` commands that remove it. Disks
+left unformatted by an installer from before 1.1.2 have no
+`spatium-incomplete` mark, so those commands are the way through for
+them too.
+
+**Reinstalling over a mirror (#6335).** The new partition table puts the
+partitions where the old one had them, so each new partition is cleared
+of its old RAID superblock before the arrays are created. An array that
+cannot be stopped ends the install before that disk is wiped.
 
 **The survivor has to boot, which takes three things beyond the array
 itself**, each of which fails differently and quietly:
@@ -4373,7 +4418,12 @@ those two screens can read and the alert, evaluated in the worker, cannot.
 **Cached images are cleaned up.** `spatium-upgrade-slot` removes its
 staged copy in `/var/lib/spatiumddi/slot-staging/` as soon as the slot
 write is over, success or failure (a failed run's copy was never reused:
-the next apply discards it before fetching). On the control plane, a
+the next apply discards it before fetching). A kill (power loss, the
+runner's time limit, a signal) skips that step, so
+`spatium-upgrade-slot clean-staging` also runs at every boot and when the
+slot-upgrade unit ends; it removes nothing while an apply runs (#6216).
+An `apply` run by hand from a shell and killed is cleared at the next boot
+or by the next apply. On the control plane, a
 periodic task (every 10 minutes, on the worker) deletes a stored upgrade
 image, audited as `appliance.upgrade_image_reclaimed`, once:
 
