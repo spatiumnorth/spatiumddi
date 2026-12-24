@@ -24,7 +24,7 @@ import {
   type SubnetRole,
   formatApiError,
 } from "@/lib/api";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn, zebraBodyCls } from "@/lib/utils";
 
@@ -113,10 +113,37 @@ export function VLANsPage() {
     });
   }
 
+  // #6207 — below md the tree folds behind a button naming the selection.
+  // The VLAN's tag comes from the same list its router's tree row reads.
+  const vlanRouterId =
+    selection?.kind === "vlan" ? selection.routerId : undefined;
+  const { data: selectedRouterVlans } = useQuery({
+    queryKey: ["vlans", vlanRouterId],
+    queryFn: () => vlansApi.listVlans(vlanRouterId!),
+    enabled: !!vlanRouterId,
+  });
+  const selectedVlan =
+    selection?.kind === "vlan"
+      ? selectedRouterVlans?.find((v) => v.id === selection.id)
+      : undefined;
+  const fold = useFoldingPane(
+    selectedVlan
+      ? `${selectedVlan.vlan_id} ${selectedVlan.name}`
+      : selection?.kind === "router"
+        ? (routers.find((r) => r.id === selection.id)?.name ?? null)
+        : null,
+  );
+  function pickFromTree(sel: Selection) {
+    setSelection(sel);
+    fold.pick();
+  }
+
   return (
-    <div className="flex h-[calc(100vh-3.5rem)]">
+    <div className="flex h-[calc(100vh-3.5rem)] max-md:flex-col">
       {/* Sidebar */}
       <ResizablePane
+        fold={fold}
+        foldName={selection?.kind === "vlan" ? "VLAN" : "Router"}
         storageKey="vlans"
         defaultWidth={288}
         label="Resize routers tree"
@@ -172,14 +199,20 @@ export function VLANsPage() {
               expanded={expanded.has(r.id)}
               selection={selection}
               onToggle={() => toggleExpand(r.id)}
-              onSelect={setSelection}
+              onSelect={pickFromTree}
             />
           ))}
         </div>
       </ResizablePane>
 
       {/* Main detail */}
-      <main className="flex-1 overflow-y-auto p-6">
+      <main
+        {...fold.detailProps}
+        className={cn(
+          "flex-1 overflow-y-auto p-6 max-md:p-4",
+          fold.detailClassName,
+        )}
+      >
         {selection === null && (
           <div className="flex flex-col items-center justify-center h-full text-muted-foreground">
             <RouterIcon className="h-12 w-12 mb-2 opacity-40" />

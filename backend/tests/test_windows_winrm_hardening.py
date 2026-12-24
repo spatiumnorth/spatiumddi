@@ -25,6 +25,7 @@ from app.drivers._winrm import (
 from app.drivers.dhcp import windows as dhcp_win
 from app.drivers.dhcp.base import ReservationItem
 from app.drivers.dns import windows as dns_win
+from app.drivers.dns._windows_rrset import add_statement, blocks_script, rrset_block
 from app.drivers.dns.base import RecordChange, RecordData
 
 # ── shared _winrm chokepoint ───────────────────────────────────────────
@@ -176,36 +177,22 @@ def _txt_changes(n: int, value_len: int) -> list[tuple[int, RecordChange]]:
     return out
 
 
-def test_dns_pack_record_chunks_splits_large_txt() -> None:
-    # A handful of big DKIM-sized TXT records must split across chunks,
-    # each under the encoded budget — the old fixed count of 6 had no
-    # length check and would overflow the cmdline.
-    eligible = _txt_changes(12, 350)
-    chunks = dns_win._pack_record_chunks(eligible)
-    assert len(chunks) >= 2
-    for chunk in chunks:
-        script = dns_win._ps_apply_record_batch([c for _, c in chunk])
-        assert encoded_command_len(script) <= MAX_ENCODED_COMMAND
-    assert sum(len(c) for c in chunks) == len(eligible)
+def test_dns_pack_blocks_splits_by_count() -> None:
+    # A script over the command-line budget goes over stdin, so blocks are
+    # packed by count, not by encoded length.
+    blocks = [
+        rrset_block(i, "example.com", c.record.name, "TXT", [], [c.record], 3600)
+        for i, (_, c) in enumerate(_txt_changes(30, 350))
+    ]
+    chunks = dns_win._pack_blocks(blocks)
+    assert [len(c) for c in chunks] == [25, 5]
+    assert [i for c in chunks for i in c] == list(range(30))
+    assert encoded_command_len(blocks_script(blocks[:25])) > MAX_ENCODED_COMMAND
 
 
-def test_dns_batch_txt_value_quote_stripped() -> None:
-    # The batch payload should carry the literal TXT text (quotes stripped)
-    # for parity with the singular + RFC-2136 paths.
-    rec = RecordData(name="@", record_type="TXT", value='"hello world"')
-    change = RecordChange(op="create", zone_name="x.", record=rec, target_serial=1)
-    script = dns_win._ps_apply_record_batch([change])
-    # The base64 payload decodes to JSON whose v field has no surrounding quotes.
-    import base64 as _b64
-    import json as _json
-    import re as _re
-
-    m = _re.search(r"FromBase64String\('([^']+)'\)", script)
-    assert m, "payload not found in batch script"
-    ops = _json.loads(_b64.b64decode(m.group(1)).decode("utf-8"))
-    # #783 moved each op's value into a members list (``m``) so one op can
-    # carry a whole RRset; the quote-stripping this test guards is unchanged.
-    assert [member["v"] for member in ops[0]["m"]] == ["hello world"]
+def test_dns_txt_value_quote_stripped() -> None:
+    record = RecordData(name="@", record_type="TXT", value='"hello world"')
+    assert "-DescriptiveText 'hello world'" in add_statement("x", "@", record, 60)
 
 
 # ── credential schema validators (#11) ─────────────────────────────────

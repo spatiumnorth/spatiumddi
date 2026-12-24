@@ -864,6 +864,26 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
 {{- end -}}
 
 {{/*
+#6218 — pod-template annotation for the api and the worker: a changed agent
+key given as a value changes it, so the next apply restarts both and they read
+the new key (env from a Secret is only resolved at container start). One hash
+over the three keys together. A kind with an existingSecret is left out: its
+value is not the key in use. Off unless restartOnAgentKeyChange is set, which
+the appliance's firstboot does; empty otherwise, and with no key value set.
+*/}}
+{{- define "spatiumddi.agentKeysChecksum" -}}
+{{- if .Values.restartOnAgentKeyChange -}}
+{{- $keys := list -}}
+{{- range list .Values.dnsAgents.agentKey .Values.dhcpAgents.agentKey .Values.lookingGlass.agentKey -}}
+{{- $keys = append $keys (ternary "" (toString (.value | default "")) (not (empty .existingSecret))) -}}
+{{- end -}}
+{{- if join "" $keys -}}
+checksum/agent-keys: {{ $keys | join "|" | sha256sum | quote }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 #3208 — resources of the ``wait-for-*`` init containers (``initContainers.
 resources``). ``alembic`` in the wait-for-migrate loop imports the whole app's
 model tree, so the memory limit leaves room for that.

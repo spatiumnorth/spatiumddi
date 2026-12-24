@@ -52,7 +52,7 @@ from .config_apply import (
     Quarantine,
     truncate_error,
 )
-from .drivers.base import SERIAL_UNREAD, DriverBase, HeldZone
+from .drivers.base import SERIAL_UNREAD, DriverBase, HeldZone, holds_render
 from .fetch import OPS_ONLY_HEADER, get_config
 from .instance import (
     AGENT_INSTANCE,
@@ -775,7 +775,9 @@ class SyncLoop:
 
     def _set_aside_live_tree(self) -> None:
         live = self.cfg.state_dir / "rendered"
-        if not live.exists():
+        # The empty one a start makes must not replace a tree already held: a
+        # start killed during a hold left the zones' only copies there (#6147).
+        if not holds_render(live):
             return
         held = self.cfg.state_dir / "rendered.held"
         try:
