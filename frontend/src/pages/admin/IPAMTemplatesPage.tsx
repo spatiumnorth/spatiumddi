@@ -200,6 +200,22 @@ function EditTemplate({
 
 type TabKey = "general" | "stamp" | "ddns" | "children";
 
+/** The `<option>` for the template's stored server group when the list cannot
+ *  hold it (the role may not read it, or the read failed), so the select does
+ *  not draw "none" over a group the template has (#6389). Nothing is shown
+ *  while the list is still loading. */
+function MissingGroupOption({
+  groupId,
+  list,
+}: {
+  groupId: string;
+  list: { isLoading: boolean; data?: { id: string }[] };
+}) {
+  if (!groupId || list.isLoading) return null;
+  if (list.data?.some((g) => g.id === groupId)) return null;
+  return <option value={groupId}>(current group)</option>;
+}
+
 function TemplateEditor({
   initial,
   mode,
@@ -222,17 +238,21 @@ function TemplateEditor({
   // edit, while core.dns is off. The stored values stay in the form state
   // and are sent back unchanged on save.
   const dnsOn = useModuleOn("core.dns");
+  // #6389 — a list the role may not read is not asked (each refusal writes a
+  // `denied` audit row); the picker keeps the template's group regardless.
+  const { can } = usePermissions();
   const dnsGroupsQ = useQuery({
     queryKey: ["dns-groups"],
     queryFn: dnsApi.listGroups,
-    enabled: dnsOn,
+    enabled: dnsOn && can("read", "dns_group"),
   });
   // #2130 — no DHCP server groups to pick while core.dhcp is off.
   const dhcpOn = useModuleOn("core.dhcp");
   const dhcpGroupsQ = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: dhcpApi.listGroups,
-    enabled: dhcpOn,
+    // The server-group routes are gated on `dhcp_server`.
+    enabled: dhcpOn && can("read", "dhcp_server"),
   });
 
   function set<K extends keyof TemplateForm>(key: K, v: TemplateForm[K]) {
@@ -421,6 +441,10 @@ function TemplateEditor({
                     className={inputCls}
                   >
                     <option value="">— none —</option>
+                    <MissingGroupOption
+                      groupId={initial.dns_group_id}
+                      list={dnsGroupsQ}
+                    />
                     {(dnsGroupsQ.data ?? []).map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
@@ -444,6 +468,10 @@ function TemplateEditor({
                     className={inputCls}
                   >
                     <option value="">— none —</option>
+                    <MissingGroupOption
+                      groupId={initial.dhcp_group_id}
+                      list={dhcpGroupsQ}
+                    />
                     {(dhcpGroupsQ.data ?? []).map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
