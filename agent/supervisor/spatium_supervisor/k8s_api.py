@@ -2606,6 +2606,13 @@ _API_CPU_MAX = 4
 # 1.6 GiB of private memory (~14 MiB each, most of it transparent huge
 # pages), 660 MiB of shared buffers and 150 MiB of page tables.
 #
+# #6381 — 14 MiB is a young backend. They grow with the work they have done,
+# and the api kept its connections for good: a long import on seven nodes
+# averaged 46 MB a backend and the primary was killed nine times. The api now
+# closes a pooled connection after 600 s (``app.db.REQUEST_POOL_RECYCLE_S``),
+# and ten minutes into the fastest stretch of that import the primary held 31
+# MB for each connection, which is the figure budgeted now.
+#
 # Two halves, so the envelope is closed from both sides:
 #
 # * the api's pool per pod shrinks as pods are added, so the cluster's api
@@ -2613,9 +2620,9 @@ _API_CPU_MAX = 4
 #   unchanged up to four nodes, 13 per pod at nine;
 # * the limit is never below shared_buffers + a fixed allowance + the
 #   connections that can then be open x what one backend costs
-#   (``postgres_connection_budget``). One backend is the issue's measured
-#   ~14 MiB of private memory (with THP) plus its page tables for mapping
-#   shared_buffers in 4 KiB pages (8 bytes per page, so shared_buffers / 512).
+#   (``postgres_connection_budget``). One backend is 32 MiB of private memory
+#   (with THP, #6381) plus its page tables for mapping shared_buffers in 4 KiB
+#   pages (8 bytes per page, so shared_buffers / 512).
 #
 # #2782 — the after-commit event publisher and audit forwarder share one
 # small engine per PROCESS (``pool_size=2, max_overflow=0``), outside the
@@ -2642,7 +2649,7 @@ _HOOK_DB_CONN_PER_PROCESS = 2
 # #2944 — the readiness probe's own engine, per api pod.
 _PROBE_DB_CONN_PER_API_POD = 1
 _PG_CONN_RESERVE = 10
-_PG_BACKEND_BASE_MIB = 14
+_PG_BACKEND_BASE_MIB = 32
 _PG_FIXED_MIB = 256
 # The appliance's floor: charts/spatiumddi/values.yaml's pre-#2955 200. The
 # chart now derives max_connections (and the memory limit) from its own pools
@@ -2690,8 +2697,8 @@ def postgres_connection_budget(cp_size: int, worker_concurrency: int) -> int:
 
 def postgres_backend_mib(shared_buffers_mb: int) -> int:
     """PURE (#2156): what one Postgres backend costs the instance's cgroup, in
-    MiB: the measured private memory plus the page tables mapping
-    shared_buffers (rounded up)."""
+    MiB: the private memory of one that has worked for ten minutes (#6381)
+    plus the page tables mapping shared_buffers (rounded up)."""
     return _PG_BACKEND_BASE_MIB + (shared_buffers_mb + 511) // 512
 
 

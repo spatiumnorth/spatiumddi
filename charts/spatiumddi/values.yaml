@@ -954,9 +954,9 @@ postgresql:
     storageClass: ""             # empty → cluster default StorageClass
   # #2955 — while max_connections is derived (the default, either kind) the
   # chart RAISES the memory limit to shared_buffers + 256 MiB +
-  # max_connections x (14 MiB + shared_buffers / 512), the appliance's rule
-  # (#2156): ~14 MiB is one busy backend. At the defaults that is 5919Mi
-  # standalone and 6077Mi on CNPG. The request is not touched, so scheduling
+  # max_connections x (32 MiB + shared_buffers / 512), the appliance's rule
+  # (#2156): 32 MiB is one busy backend (#6381). At the defaults that is
+  # 12561Mi standalone and 12755Mi on CNPG. The request is not touched, so scheduling
   # is unchanged; set max_connections (and smaller pools) to keep a lower limit.
   resources:
     requests: { cpu: 100m, memory: 256Mi }

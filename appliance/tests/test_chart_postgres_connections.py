@@ -93,8 +93,8 @@ def _run(manifest: str, tmp_path: Path, *flags: str) -> subprocess.CompletedProc
 
 # 10 x (30 + 3) + 2 x (4 x 3 + 1) + 3 beat + 3 superuser-reserved.
 _POOLS = 330 + 26 + 3 + 3
-# 256 + 256 + 371 x (14 + 1).
-_NEED_MIB = 256 + 256 + 371 * 15
+# 256 + 256 + 371 x (32 + 1).
+_NEED_MIB = 256 + 256 + 371 * 33
 
 
 def test_the_chart_defaults_pass(tmp_path: Path) -> None:

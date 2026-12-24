@@ -28,6 +28,18 @@ def _json_serializer(value: Any) -> str:
     return json.dumps(value, default=str)
 
 
+# #6381 — the longest a request-pool connection is kept. A Postgres backend
+# grows with the work it has done (catalogue and plan caches, freed heap it
+# never gives back), and a pool that never closes its connections keeps all of
+# it: a long import on a seven-node cluster left the primary's backends at 46
+# MB each on average (100 MB at most) until its memory cgroup killed it, again
+# and again. SQLAlchemy checks the age at CHECKOUT only, so a connection in use
+# (one long transaction) is never cut; a session takes a new checkout after
+# every commit, so a long job that commits as it goes is recycled too. The
+# Postgres memory limit is sized for backends this young: the appliance's
+# ``k8s_api._PG_BACKEND_BASE_MIB``.
+REQUEST_POOL_RECYCLE_S = 600
+
 engine = create_async_engine(
     settings.database_url,
     pool_size=settings.database_pool_size,
@@ -50,6 +62,7 @@ engine = create_async_engine(
     #     produce the same symptom without pre-ping; with it, the
     #     pool quietly recycles and the request succeeds.
     pool_pre_ping=True,
+    pool_recycle=REQUEST_POOL_RECYCLE_S,
     # #590 — pre-ping only helps when a dead connection FAILS FAST
     # (postgres restarted on a live host → RST). A node death is a
     # BLACK HOLE: the peer vanishes mid-connection, nothing answers,

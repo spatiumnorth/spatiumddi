@@ -116,12 +116,15 @@ not the operator's:
   the primary runs a WAL sender per replica. So the api's pool
   per pod shrinks past four nodes (10 + 20 up to four, 10 + 3 at nine;
   about 120 api connections in all), and the limit is never below
-  shared_buffers + 256 MiB + those connections × ~15 MiB each. The cluster
+  shared_buffers + 256 MiB + those connections × ~33 MiB each. A backend
+  grows with the work it has done, so the api also closes a pooled connection
+  after 600 seconds (#6381). The cluster
   can open 52 connections at one node, 134 at three and 227 at nine (two
   worker processes); `max_connections` stays at the appliance floor of 200
-  until that passes it, then follows it. One node of 8 GiB or more keeps the share
-  above; a three-node cluster on a 12 GiB seed gets 3019Mi, a nine-node one
-  4507Mi. A promote or demote that moves the limit is one CloudNativePG
+  until that passes it, then follows it. One node of 16 GiB or more keeps the
+  share above; an 8 GiB node gets about 2.3 GiB, a three-node cluster on a 12 GiB
+  seed 5431Mi, a nine-node one 8593Mi. These are ceilings, not reservations:
+  Postgres uses that much only when every connection is open and busy. A promote or demote that moves the limit is one CloudNativePG
   rolling restart.
   These limits are keys the supervisor **owns**, so a different value written
   into that HelmChartConfig by hand is put back on the next heartbeat; there

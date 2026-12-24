@@ -194,10 +194,10 @@ the api alone can open at the HPA maximum). Changing `max_connections` on
 CloudNativePG rolls the instances; on a standalone Postgres it restarts it. A
 single Postgres with no WAL senders (the `kubectl run` above) needs 369.
 
-Memory: a busy backend costs ~14 MiB of private memory (measured, #2156), so a
-Postgres that can hold 371 connections needs shared_buffers + 256 MiB + 371 x
-(14 + shared_buffers / 512) MiB, about 6 GiB at 256MB of shared_buffers, when
-all of them are in use. `k8s/ha/postgres-cluster.yaml` sets no `resources`, so
+Memory: a busy backend costs 32 MiB of private memory (measured, #6381, on
+connections the api closes after 600 s), so a Postgres that can hold 371
+connections needs shared_buffers + 256 MiB + 371 x (32 + shared_buffers / 512)
+MiB, about 12.5 GiB at 256MB of shared_buffers, when all of them are in use. `k8s/ha/postgres-cluster.yaml` sets no `resources`, so
 the instances are bounded only by their node; if you add a memory limit, size
 it from that formula (the umbrella chart raises its own limit this way while it
 derives `max_connections`). The CI chart gate (`chart-postgres-connections.py`)
