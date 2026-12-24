@@ -1795,6 +1795,12 @@ DHCPLease (not persisted long-term — cached in Redis, written to DB for histor
   `dhcp_pull_leases_interval_seconds` (see §15)
 - Leases are used to update `IPAddress.status`, `IPAddress.last_seen`, and trigger DDNS
 
+### Which IPAM row a lease takes
+
+A lease creates the address's IPAM row, or takes over an `available` row, an earlier lease's mirror, or a `discovered` row nobody has edited (#6392): no name other than a reverse-DNS one, no description, tags, custom fields, owner, role, DNS records or registry record on it. Any other row is left as it is.
+
+A grant of an address to another client ends the earlier client's lease on the reporting server (#6391): Kea holds one lease per address, and a member of an HA pair that was away while the address changed hands gets the current lease from its partner, not the end it missed.
+
 ### DDNS on renewal (#3776)
 
 A renewal with an unchanged hostname writes nothing when the published records are already right. Otherwise it repairs them: a deleted A/AAAA or PTR is republished, and a changed effective `ddns_ttl` (subnet, block or space) is applied to the existing records. The TTL of a DDNS-generated record follows `ddns_ttl`, so a TTL hand-edited on such a record is reset to the effective `ddns_ttl` at the next renewal. To pin a TTL, change `ddns_ttl` on the subnet, block or space, or replace the record with a manual one; an operator's own record keeps its TTL. See [DNS.md §7](DNS.md) for the rest of the DDNS pipeline.
@@ -2342,7 +2348,7 @@ Per poll:
 1. Enumerate agentless DHCP servers (`DHCPServer.driver in AGENTLESS_DRIVERS`).
 2. For each, call `driver.get_leases(server)` over WinRM.
 3. Upsert the lease into `DHCPLease` by `(server_id, ip_address)`. One pull per server runs at a time: the scheduled pass and the manual Sync share a per-server Postgres advisory lock, so a server another pull is already reconciling is skipped for that pass (#2262). If an address already carries more than one row (left by overlapping pulls before that lock existed), the pull keeps the most recently seen row and deletes the rest instead of failing.
-4. If the lease's IP falls inside a known subnet, mirror it into `IPAddress` with `status="dhcp"` and `auto_from_lease=True`.
+4. If the lease's IP falls inside a known subnet, mirror it into `IPAddress` with `status="dhcp"` and `auto_from_lease=True`. A `discovered` row nobody has edited is taken over (#6392); other rows that are not lease mirrors are left as they are.
 5. **Absence-delete** — any active `DHCPLease` row for this server whose IP didn't appear in the wire response is deleted, along with its mirrored `auto_from_lease=True` IPAM row. The Windows DHCP driver only returns *currently-active* leases, so absence from the response is the server's way of saying "that lease is gone" (admin purged it, client released it, etc.). Before this fix, deleted-on-server leases persisted in our DB indefinitely because `pull_leases` was upsert-only and the time-based cleanup sweep only looked at `expires_at`. The response adds two counters — `removed` (lease rows dropped) and `ipam_revoked` (IPAM mirrors cleaned up alongside) — both surface in the scheduled-task audit row and the manual sync modal.
 **Failures are visible on the server row (#2306).** When a server's scheduled pull raises, the reason is stored on `dhcp_server.last_sync_error` (with `last_sync_error_at`) and the server list shows an amber **Sync failing** chip; the next successful pull clears it. `status` is not used for this because the health probe rewrites it every cycle.
 

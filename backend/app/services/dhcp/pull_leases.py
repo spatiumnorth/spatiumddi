@@ -82,6 +82,7 @@ from app.models.dhcp import (
 )
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp.ipam_mirror import (
+    discovered_rows_a_lease_may_take,
     insert_ipam_mirror_row,
     lease_hostname_suppressed_subnets,
 )
@@ -730,7 +731,7 @@ async def _pull_leases_core(
                 sid = held_subnet.id if held_subnet is not None else None
             if sid is not None:
                 mirror_keys.add((sid, norm_ip(str(held.ip_address))))
-        locked_mirrors = await lock_mirror_rows(db, mirror_keys)
+        locked_mirrors = await lock_mirror_rows(db, mirror_keys, discovered=True)
     else:
         locked_mirrors = []
     # (subnet, mirror row, client hostname) to publish DDNS for, after the pass.
@@ -881,10 +882,15 @@ async def _pull_leases_core(
                     continue
             else:
                 result.ipam_created += 1
-        elif ipam_row.auto_from_lease:
-            # Only refresh rows we own. Manually-allocated rows are left
-            # alone — the lease + IPAM coexist.
+        elif ipam_row.auto_from_lease or ipam_row.id in await discovered_rows_a_lease_may_take(
+            db, [ipam_row]
+        ):
+            # Only refresh rows we own, and take over a ``discovered`` row
+            # nothing of an operator's is on (#6392). Manually-allocated rows
+            # are left alone — the lease + IPAM coexist.
             if apply:
+                ipam_row.status = "dhcp"
+                ipam_row.auto_from_lease = True
                 await _refresh_lease_owned_row(
                     db, ipam_row, lease, mac, now, write_hostname=not hostname_suppressed
                 )
