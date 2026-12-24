@@ -199,11 +199,14 @@ export function CustomerChip({
   className?: string;
 }) {
   const show = useOwnershipModules().customer;
+  // As the picker: the list refuses every tenant user (#6027), so the chip
+  // does not ask either (#6365).
+  const tenantUser = useTenantUser();
   const list = useQuery({
     queryKey: ["customers-picker"],
     queryFn: () => customersApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show && !!customerId,
+    enabled: show && !!customerId && !tenantUser,
   });
   const readsEvery = useReadsEveryCustomer();
   if (!customerId || !show) return null;
@@ -251,11 +254,13 @@ export function SiteChip({
   className?: string;
 }) {
   const show = useOwnershipModules().site;
+  // As the picker, not asked for a tenant user (#6365).
+  const tenantUser = useTenantUser();
   const { data } = useQuery({
     queryKey: ["sites-picker"],
     queryFn: () => sitesApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show && !!siteId,
+    enabled: show && !!siteId && !tenantUser,
   });
   if (!siteId || !show) return null;
   const s = (data?.items ?? []).find((x) => x.id === siteId);
@@ -283,11 +288,12 @@ export function ProviderChip({
   className?: string;
 }) {
   const show = useOwnershipModules().provider;
+  const tenantUser = useTenantUser();
   const { data } = useQuery({
     queryKey: ["providers-picker"],
     queryFn: () => providersApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show && !!providerId,
+    enabled: show && !!providerId && !tenantUser,
   });
   if (!providerId || !show) return null;
   const p = (data?.items ?? []).find((x) => x.id === providerId);

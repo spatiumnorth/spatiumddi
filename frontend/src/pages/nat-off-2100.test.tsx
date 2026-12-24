@@ -124,6 +124,9 @@ describe("Dashboard NAT card", () => {
   beforeEach(() => localStorage.setItem("dashboard-tab", "ipam"));
 
   it("reads the NAT count and shows the card while NAT is on (control)", async () => {
+    answer("authApi", "myPermissions", () =>
+      Promise.resolve({ is_superadmin: true, grants: [] }),
+    );
     answer("natApi", "list", () =>
       Promise.resolve({ total: 3, page: 1, per_page: 1, items: [] }),
     );

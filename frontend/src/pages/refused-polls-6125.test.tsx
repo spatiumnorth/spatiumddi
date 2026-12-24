@@ -57,7 +57,12 @@ vi.mock("@/lib/api", async () => {
               return () => {
                 calls.set(k, (calls.get(k) ?? 0) + 1);
                 if (k === "authApi.myPermissions")
-                  return Promise.resolve({ is_superadmin: false, grants: [] });
+                  return Promise.resolve({
+                    is_superadmin: false,
+                    grants: [
+                      { action: "read", resource_type: "*", resource_id: null },
+                    ],
+                  });
                 if (k === "versionApi.get")
                   return Promise.resolve({ appliance_mode: false });
                 if (granted && k === "dnsApi.getServerZoneState")
@@ -219,6 +224,10 @@ async function held(ui: React.ReactElement, open?: () => void) {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  // The permissions answer first, then the reads it allows (#6365).
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10);
+  });
   await act(async () => {
     await vi.advanceTimersByTimeAsync(50);
   });

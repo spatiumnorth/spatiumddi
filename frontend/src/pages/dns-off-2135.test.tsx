@@ -427,6 +427,9 @@ describe("Dashboard on a hard reload with the DNS tab persisted", () => {
   });
 
   it("reads the DNS groups while DNS is on (control)", async () => {
+    answer("authApi", "myPermissions", () =>
+      Promise.resolve({ is_superadmin: true, grants: [] }),
+    );
     open(<DashboardPage />);
     await waitFor(() => expect(calls).toContain("dnsApi.listGroups"));
   });
