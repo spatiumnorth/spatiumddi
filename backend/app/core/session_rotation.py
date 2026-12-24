@@ -23,9 +23,9 @@ row, which has no ``rotated_at``, so the walk below stops there and refuses
 at once. Revoking the successor therefore also ends the grace of every row
 that rotated into it: the grace never outlives the session it points to.
 
-A rotation and a revocation that follows one take the same per-user lock
-(:func:`lock_user_rotations`), so a chain cannot grow while its end is being
-looked for.
+A rotation and a revocation take the same per-user lock
+(:func:`lock_user_rotations`), so no successor appears while one session, or
+all of an account's, is being revoked.
 """
 
 from __future__ import annotations
@@ -109,6 +109,9 @@ async def resolve_live_session_id(db: Any, jti: str | None, now: datetime) -> st
 
 #: Lock namespace of a user's refresh rotations, "SESS".
 _ROTATION_LOCK_NS: Final[int] = 0x53455353
+#: Lock every rotation holds shared, "SEAL": taken exclusively to revoke the
+#: sessions of several accounts without one lock per account.
+_ALL_ROTATIONS_LOCK_NS: Final[int] = 0x5345414C
 
 
 async def lock_user_rotations(db: Any, user_id: uuid.UUID) -> None:
@@ -121,10 +124,13 @@ async def lock_user_rotations(db: Any, user_id: uuid.UUID) -> None:
     while a revocation is still on its way to it. These locks are queued,
     so a revocation waits only for the refreshes already ahead of it. Two
     users whose ids collide on the crc32 share a lock, which only costs a
-    wait.
+    wait. Also holds the all-accounts lock shared, first.
     """
     from sqlalchemy import text  # noqa: PLC0415
 
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock_shared(:ns, 0)"), {"ns": _ALL_ROTATIONS_LOCK_NS}
+    )
     key = zlib.crc32(str(user_id).encode("utf-8"))
     await db.execute(
         text("SELECT pg_advisory_xact_lock(:ns, :key)"),
@@ -132,31 +138,52 @@ async def lock_user_rotations(db: Any, user_id: uuid.UUID) -> None:
     )
 
 
+async def _lock_rotations_of(db: Any, live: tuple[Any, ...]) -> None:
+    """Take the rotation lock for the owners of the sessions matching ``live``.
+
+    Before the caller's pending changes are flushed, so this lock comes first
+    and the account row and audit-chain locks after it.
+    """
+    from sqlalchemy import select, text  # noqa: PLC0415
+
+    from app.models.auth import UserSession  # noqa: PLC0415
+
+    with db.no_autoflush:
+        owners = (
+            (await db.execute(select(UserSession.user_id).where(*live).distinct().limit(2)))
+            .scalars()
+            .all()
+        )
+        if len(owners) == 1:
+            await lock_user_rotations(db, owners[0])
+        elif owners:
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(:ns, 0)"), {"ns": _ALL_ROTATIONS_LOCK_NS}
+            )
+
+
 async def revoke_live_sessions(db: Any, *criteria: Any) -> int:
     """Revoke every live ``UserSession`` matching ``criteria``; return how many.
 
     The bulk revocations (logout, password change and reset, disabling an
-    account, unlinking or deleting a provider) used to be one ``UPDATE …
-    WHERE NOT revoked``. Under READ COMMITTED that statement's snapshot is
-    taken when it starts, so a refresh rotating one of those rows at the
-    same moment slipped a successor past it: the UPDATE waited on the row
-    the refresh had locked, found it already revoked once the refresh
-    committed, and never saw the successor the refresh had just inserted,
-    which stayed live, along with the rotated cookie's grace into it (#2941).
+    account, unlinking or deleting a provider). A refresh rotating one of
+    the matching rows would put a successor past the UPDATE, whose snapshot
+    is taken when it starts (#2941). So the rotation lock is taken first:
+    refreshes already running are waited for, and later ones wait, then find
+    their row revoked by something that is not a rotation and get a 401.
 
-    So the matching rows are locked first, in id order (two revocations of
-    one account must not deadlock on each other), and the UPDATE runs as a
-    second statement. Waiting on a row a refresh holds means that refresh
-    has committed by the time the UPDATE takes its snapshot, so its
-    successor matches; a refresh arriving after the lock waits, and then
-    finds its row revoked by something that is not a rotation and gets a
-    401.
+    The rows are then locked in id order (two revocations of one account
+    must not deadlock on each other) and updated as a second statement,
+    which still covers most of the same ground against an API process of an
+    earlier release, mid rolling upgrade, that rotates under the row lock
+    only.
     """
     from sqlalchemy import select, update  # noqa: PLC0415
 
     from app.models.auth import UserSession  # noqa: PLC0415
 
     live = (UserSession.revoked.is_(False), *criteria)
+    await _lock_rotations_of(db, live)
     await db.execute(select(UserSession.id).where(*live).order_by(UserSession.id).with_for_update())
     result = await db.execute(update(UserSession).where(*live).values(revoked=True))
     return int(result.rowcount or 0)

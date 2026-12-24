@@ -1039,8 +1039,11 @@ async def refresh_token_endpoint(request: Request, response: Response, db: DB) -
         return RefreshResponse()
     token_hash = hash_refresh_token(raw_refresh)
 
+    # The grace window is judged by when the request arrived, not by when it
+    # got past the lock below.
+    arrived = datetime.now(UTC)
     # Before any row lock, so that a revocation of this user's session waits
-    # for one refresh at most and is not outrun by the next one.
+    # for the refreshes already running and is not outrun by the next one.
     owner_id = (
         await db.execute(
             select(UserSession.user_id).where(UserSession.refresh_token_hash == token_hash)
@@ -1061,7 +1064,11 @@ async def refresh_token_endpoint(request: Request, response: Response, db: DB) -
     # A cookie rotated within the grace window stands for its successor; any
     # other revoked cookie resolves to None. ``session`` is the live session
     # this refresh renews.
-    session = await rotation_successor(db, presented, now) if presented is not None else None
+    session = None
+    if presented is not None:
+        # A rotation committed while this request waited counts as age zero.
+        graced_at = max(arrived, presented.rotated_at or arrived)
+        session = await rotation_successor(db, presented, graced_at)
     in_grace = session is not None and session is not presented
     if session is None and presented is not None and presented.rotated_at is not None:
         # A cookie that was rotated away, presented again after the grace

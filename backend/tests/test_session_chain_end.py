@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncGenerator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -22,8 +22,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_refresh_token
 from app.core.session_rotation import (
+    ROTATION_GRACE,
     ChainOutcome,
     lock_user_rotations,
+    revoke_live_sessions,
     revoke_session_chain,
 )
 from app.db import get_db
@@ -240,18 +242,21 @@ async def test_a_refresh_loop_does_not_outrun_the_revocation(
         assert await _live(db_session, user) == []
 
 
+async def _lock_waiters() -> int:
+    async with _TestSessionLocal() as probe:
+        return (
+            await probe.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE wait_event_type = 'Lock' AND datname = current_database()"
+                )
+            )
+        ).scalar_one()
+
+
 async def _until_waiting_on_a_lock() -> None:
     for _ in range(400):
-        async with _TestSessionLocal() as probe:
-            waiting = (
-                await probe.execute(
-                    text(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE wait_event_type = 'Lock' AND datname = current_database()"
-                    )
-                )
-            ).scalar_one()
-        if waiting:
+        if await _lock_waiters():
             return
         await asyncio.sleep(0.025)
     raise AssertionError("nothing queued on a lock")  # pragma: no cover
@@ -426,3 +431,137 @@ async def test_a_logged_out_chain_is_told_apart(
 async def test_an_unknown_id_is_not_an_ended_session(db_session: AsyncSession) -> None:
     found = await revoke_session_chain(db_session, uuid.uuid4())
     assert found.outcome is ChainOutcome.BROKEN
+
+
+# ── revocations of every session, beside a refresh ──────────────────────────
+
+
+async def _rotate_row(db: AsyncSession, row_id: uuid.UUID) -> uuid.UUID | None:
+    """What ``/auth/refresh`` does to the row ``row_id``, up to but not
+    including the commit. ``None`` when the row is no longer live."""
+    row = (
+        await db.execute(
+            select(UserSession)
+            .where(UserSession.id == row_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    if row.revoked:
+        return None
+    successor = UserSession(
+        user_id=row.user_id,
+        refresh_token_hash=create_refresh_token(str(row.user_id))[1],
+        created_at=row.created_at,
+        expires_at=row.expires_at,
+    )
+    db.add(successor)
+    await db.flush()
+    row.revoked = True
+    row.rotated_at = datetime.now(UTC)
+    row.rotated_to_id = successor.id
+    await db.flush()
+    return successor.id
+
+
+async def test_revoking_every_session_is_not_passed_by_two_rotations(
+    db_session: AsyncSession, real_connections: None
+) -> None:
+    """One rotation is in flight when the revocation starts, and the next one
+    arrives between its row locks and its UPDATE."""
+    user = await _new_user(db_session)
+    async with _client() as tab:
+        _t, cookie = await _login(tab, user)
+    first = (await _row(db_session, cookie)).id
+    await db_session.commit()
+    async with _TestSessionLocal() as a, _TestSessionLocal() as b, _TestSessionLocal() as rev:
+        await lock_user_rotations(a, user.id)
+        second = await _rotate_row(a, first)
+        assert second is not None
+        written = asyncio.Event()
+
+        async def next_rotation() -> None:
+            await lock_user_rotations(b, user.id)
+            await _rotate_row(b, second)
+            written.set()
+
+        tasks: list[asyncio.Task[None]] = []
+        execute = rev.execute
+
+        async def paused_before_update(statement, *args, **kwargs):
+            if getattr(statement, "is_update", False):
+                tasks.append(asyncio.create_task(next_rotation()))
+                # It either does its writes now, or queues behind the revocation.
+                for _ in range(400):
+                    if written.is_set() or await _lock_waiters():
+                        break
+                    await asyncio.sleep(0.025)
+
+                async def commit_once_waited_for() -> None:
+                    await written.wait()
+                    await _until_waiting_on_a_lock()
+                    await b.commit()
+
+                if written.is_set():
+                    tasks.append(asyncio.create_task(commit_once_waited_for()))
+            return await execute(statement, *args, **kwargs)
+
+        rev.execute = paused_before_update  # type: ignore[method-assign]
+        revocation = asyncio.create_task(revoke_live_sessions(rev, UserSession.user_id == user.id))
+        await _until_waiting_on_a_lock()
+        await a.commit()
+        await asyncio.wait_for(revocation, 30)
+        await rev.commit()
+        await asyncio.wait_for(asyncio.gather(*tasks), 30)
+        await b.commit()
+
+    await db_session.rollback()
+    assert await _live(db_session, user) == []
+
+
+async def test_revoking_several_accounts_waits_for_their_rotations(
+    db_session: AsyncSession, real_connections: None
+) -> None:
+    one, two = await _new_user(db_session), await _new_user(db_session)
+    async with _client() as tab:
+        await _login(tab, one)
+        await _login(tab, two)
+    async with _TestSessionLocal() as holder, _TestSessionLocal() as rev:
+        await lock_user_rotations(holder, two.id)
+        task = asyncio.create_task(
+            revoke_live_sessions(rev, UserSession.user_id.in_([one.id, two.id]))
+        )
+        await _until_waiting_on_a_lock()
+        assert not task.done()
+        await holder.commit()
+        assert await asyncio.wait_for(task, 30) == 2
+        await rev.commit()
+
+
+async def test_a_second_tab_that_waited_for_the_lock_keeps_its_grace(
+    db_session: AsyncSession, real_connections: None
+) -> None:
+    """The window is measured from when the request arrived, not from when
+    it got the lock."""
+    user = await _new_user(db_session)
+    async with _client() as tab:
+        _t, first = await _login(tab, user)
+        await _rotate(tab, first, 1)
+        await db_session.execute(
+            update(UserSession)
+            .where(UserSession.id == (await _row(db_session, first)).id)
+            .values(rotated_at=datetime.now(UTC) - ROTATION_GRACE + timedelta(seconds=2))
+        )
+        await db_session.commit()
+        async with _TestSessionLocal() as holder:
+            await lock_user_rotations(holder, user.id)
+            task = asyncio.create_task(_refresh_with(tab, first))
+            await _until_waiting_on_a_lock()
+            await asyncio.sleep(3)
+            await holder.commit()
+        r = await task
+
+    assert r.status_code == 200, r.text
+    await db_session.rollback()
+    assert await _audits(db_session, "session.refresh_reuse_detected") == []
+    assert len(await _live(db_session, user)) == 1
