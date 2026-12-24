@@ -68,6 +68,7 @@ from app.services.dhcp.option_validation import (
     vendor_class_match_renderable,
     vendor_class_match_test,
 )
+from app.services.dhcp.pool_ranges import cut_pools
 from app.services.dhcp.radvd import (
     build_ra_config,
     render_radvd_conf,
@@ -342,7 +343,7 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         if subnet is None:
             continue
         subnet_cidr = str(subnet.network) if subnet.network else ""
-        pools = tuple(
+        stored_pools = tuple(
             PoolDef(
                 start_ip=str(p.start_ip),
                 end_ip=str(p.end_ip),
@@ -357,12 +358,19 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
             )
             for p in sc.pools
         )
+        # #6198 — cut here and not only in the renderers, so an agent older
+        # than the control plane (and an HA partner of a newer one) does not
+        # lease from an excluded range.
+        pools = tuple(cut_pools(stored_pools))
         statics = tuple(
             StaticAssignmentDef(
                 ip_address=str(s.ip_address),
                 mac_address=str(s.mac_address) if s.mac_address is not None else None,
                 hostname=s.hostname or "",
-                client_id=s.client_id,
+                # #6199 — one identifier per reservation. Dropped here too, so
+                # an agent older than the renderer fix gets a config Kea loads,
+                # and the ETag moves off a bundle it has already refused.
+                client_id=None if s.mac_address is not None else s.client_id,
                 options_override=canonical_domain_options(s.options_override) or None,
                 duid=getattr(s, "duid", None),
             )

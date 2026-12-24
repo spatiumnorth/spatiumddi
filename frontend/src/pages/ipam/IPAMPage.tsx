@@ -1,3 +1,4 @@
+import { poolCovering } from "@/lib/dhcpPools";
 import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -4113,20 +4114,16 @@ export function AddAddressModal({
     if (mode !== "manual" || !address) return null;
     const ipInt = ipStringToInt(address);
     if (!Number.isFinite(ipInt)) return null;
-    for (const p of allPools) {
-      if (p.pool_type !== "dynamic") continue;
-      const s = ipStringToInt(p.start_ip);
-      const e = ipStringToInt(p.end_ip);
-      if (
-        Number.isFinite(s) &&
-        Number.isFinite(e) &&
-        ipInt >= s &&
-        ipInt <= e
-      ) {
-        return p;
-      }
-    }
-    return null;
+    const covering = poolCovering(
+      allPools.map((pool) => ({
+        pool,
+        type: pool.pool_type,
+        startInt: ipStringToInt(pool.start_ip),
+        endInt: ipStringToInt(pool.end_ip),
+      })),
+      ipInt,
+    );
+    return covering?.type === "dynamic" ? covering.pool : null;
   })();
 
   // Preview the IP the backend would hand out on "next available";
@@ -6236,11 +6233,8 @@ export function SubnetDetail({
   function ipPoolInfo(addr: IPAddress): { type: string; name: string } | null {
     const ipInt = ipStringToInt(String(addr.address));
     if (!Number.isFinite(ipInt)) return null;
-    for (const p of poolBounds) {
-      if (ipInt >= p.startInt && ipInt <= p.endInt)
-        return { type: p.type, name: p.name };
-    }
-    return null;
+    const p = poolCovering(poolBounds, ipInt);
+    return p ? { type: p.type, name: p.name } : null;
   }
 
   const { data: dnsDrift } = useQuery({
@@ -6491,10 +6485,13 @@ export function SubnetDetail({
     // is suppressed because those slots belong to the DHCP server, not
     // to IPAM allocation. Reserved/excluded pools still surface gaps
     // since the operator can manually allocate inside them.
+    const gapBounds = sortedPools.map((p) => ({
+      type: p.pool_type,
+      startInt: p._start,
+      endInt: p._end,
+    }));
     const gapInsideDynamicPool = (s: number, e: number) =>
-      sortedPools.some(
-        (p) => p.pool_type === "dynamic" && p._start <= s && e <= p._end,
-      );
+      poolCovering(gapBounds, s, e)?.type === "dynamic";
 
     let prevIpInt: number | null = null;
     for (const addr of sortedAddresses) {
