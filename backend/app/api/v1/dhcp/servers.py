@@ -653,11 +653,24 @@ async def list_servers(db: DB, _: CurrentUser) -> list[ServerResponse]:
     return [ServerResponse.from_model(s) for s in res.scalars().all()]
 
 
-@router.post("", response_model=ServerResponse, status_code=status.HTTP_201_CREATED)
-async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerResponse:
-    existing = await db.execute(select(DHCPServer).where(DHCPServer.name == body.name))
+async def _checked_server_name(db: DB, name: str) -> str:
+    """A name typed for a server, trimmed: 422 when blank, 409 when taken.
+
+    #6272: a space left at either end is never meant, and Kea cannot take one in
+    a failover pair's peer names.
+    """
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="A DHCP server needs a name")
+    existing = await db.execute(select(DHCPServer).where(DHCPServer.name == name))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="A DHCP server with that name exists")
+    return name
+
+
+@router.post("", response_model=ServerResponse, status_code=status.HTTP_201_CREATED)
+async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerResponse:
+    body = body.model_copy(update={"name": await _checked_server_name(db, body.name)})
 
     await _assert_driver_mix_allowed(db, body.server_group_id, body.driver)
     await _assert_group_options_servable(db, body.server_group_id, body.driver)
@@ -808,6 +821,13 @@ async def update_server(
     clear_group = "server_group_id" in body.model_fields_set and body.server_group_id is None
     if clear_group:
         changes["server_group_id"] = None
+    # #6272 — only a name that changes is checked, so an edit of another field
+    # sends a stored name back as it is, whatever it holds.
+    if body.name is not None and body.name != s.name:
+        if body.name.strip() == s.name:
+            del changes["name"]
+        else:
+            changes["name"] = await _checked_server_name(db, body.name)
     target_group = changes.get("server_group_id", s.server_group_id)
     target_driver = changes.get("driver", s.driver)
     if target_group != s.server_group_id or target_driver != s.driver:
@@ -968,6 +988,8 @@ async def update_server(
     )
     if clear_group:
         audit_payload["server_group_id"] = None
+    if "name" in changes:
+        audit_payload["name"] = changes["name"]
     if appliance_repointed_id is not None:
         audit_payload["appliance_repointed_id"] = str(appliance_repointed_id)
     if "windows_credentials_set" in changes:
