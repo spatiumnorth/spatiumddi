@@ -541,16 +541,14 @@ async def test_unexpected_client_rule_skips_the_keys_spatiumddi_generated(
         "203.0.113.2": view_transfer_key(group_key, "external").name + ".",
         "203.0.113.3": group_key.name,
         "203.0.113.4": "ops-key",
+        # A view renamed or deleted since the transfer (#6064).
         "203.0.113.5": view_transfer_key(group_key, "not-a-view-here").name,
     }
     for ip, key in signed.items():
         await _event(db_session, server, zone, result="completed", ip=ip, tsig=key)
     rule = await _rule(db_session, alerts_svc.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT)
     got = await alerts_svc._matching_dns_transfer_unexpected_client_subjects(db_session, rule)
-    assert sorted(sid for sid, *_ in got) == [
-        f"{zone.id}:203.0.113.4",
-        f"{zone.id}:203.0.113.5",
-    ]
+    assert [sid for sid, *_ in got] == [f"{zone.id}:203.0.113.4"]
 
 
 @pytest.mark.asyncio
@@ -655,3 +653,95 @@ async def test_unexpected_client_rule_ipv4_mapped_peer_and_key_spelling(
     rule = await _rule(db_session, alerts_svc.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT)
     got = await alerts_svc._matching_dns_transfer_unexpected_client_subjects(db_session, rule)
     assert [sid for sid, *_ in got] == [f"{zone.id}:203.0.113.6"]
+
+
+@pytest.mark.asyncio
+async def test_an_operator_key_cannot_take_the_view_key_prefix(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """What lets the rule recognise a view key by its name alone (#6064)."""
+    grp, _, _ = await _setup(db_session)
+    headers = await _user(db_session)
+    await db_session.commit()
+    resp = await client.post(
+        f"/api/v1/dns/groups/{grp.id}/tsig-keys",
+        json={"name": "spatium_xfr_0123456789abcdef"},
+        headers=headers,
+    )
+    assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_unexpected_client_rule_knows_the_old_groups_key_after_a_server_move(
+    db_session: AsyncSession,
+) -> None:
+    old, _, _ = await _setup(db_session)
+    old.tsig_key_name = "spatium-old"
+    _, server, zone = await _setup(db_session, allow_transfer=None)
+    await _event(db_session, server, zone, result="completed", ip="203.0.113.5", tsig="spatium-old")
+    rule = await _rule(db_session, alerts_svc.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT)
+    assert (
+        await alerts_svc._matching_dns_transfer_unexpected_client_subjects(db_session, rule) == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_unexpected_client_rule_drops_a_zone_deleted_for_good(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The row outlives the zone and its allow-transfer list, so a host only
+    that list allowed must not be judged by the group's lists alone (#6064)."""
+    grp, server, zone = await _setup(db_session, allow_transfer=["192.0.2.50"])
+    await _event(db_session, server, zone, result="completed", ip="192.0.2.50")
+    await _event(db_session, server, zone, result="completed", ip="203.0.113.5")
+    rule = await _rule(db_session, alerts_svc.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT)
+    headers = await _user(db_session)
+    zone_id, group_id = zone.id, grp.id
+    await db_session.commit()
+
+    async def subjects() -> list[str]:
+        got = await alerts_svc._matching_dns_transfer_unexpected_client_subjects(db_session, rule)
+        return [sid for sid, *_ in got]
+
+    assert await subjects() == [f"{zone_id}:203.0.113.5"]
+    resp = await client.delete(
+        f"/api/v1/dns/groups/{group_id}/zones/{zone_id}?permanent=true", headers=headers
+    )
+    assert resp.status_code == 204, resp.text
+    assert await subjects() == []
+    # The rows themselves are kept.
+    rows = (await db_session.execute(select(DNSZoneTransferEvent))).scalars().all()
+    assert [r.zone_id for r in rows] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_unexpected_client_rule_still_reads_zones_served_without_a_zone_row(
+    db_session: AsyncSession,
+) -> None:
+    """The catalog zone and a blocklist's RPZ zones never have a zone id, and a
+    name a current zone holds is still judged."""
+    grp, server, zone = await _setup(db_session, allow_transfer=None)
+    grp.catalog_zone_name = "catalog.spatium.invalid."
+    names = [
+        "catalog.spatium.invalid.",
+        "spatium-blocklist.rpz.",
+        "spatium-blocklist-internal.rpz.",
+        zone.name,
+        "gone.example.",
+    ]
+    for name in names:
+        db_session.add(
+            DNSZoneTransferEvent(
+                server_id=server.id,
+                server_name=server.name,
+                zone_name=name,
+                ts=datetime.now(UTC) - timedelta(minutes=5),
+                client_ip="203.0.113.5",
+                result="completed",
+                raw="",
+            )
+        )
+    await db_session.flush()
+    rule = await _rule(db_session, alerts_svc.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT)
+    got = await alerts_svc._matching_dns_transfer_unexpected_client_subjects(db_session, rule)
+    assert sorted(sid for sid, *_ in got) == sorted(f"name:{n}:203.0.113.5" for n in names[:-1])
