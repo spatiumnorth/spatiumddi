@@ -901,6 +901,29 @@ def read_control_plane_not_converged() -> dict[str, str] | None:
     return out or None
 
 
+# #6074 — spatium-upgrade-slot's record of the last switch of what boots that
+# failed (action, slot, at, reason). Removed by the next one that succeeds.
+_SLOT_ACTION_FAILURE_FILE = Path(
+    "/var/lib/spatiumddi-host/release-state/slot-action-failure.json"
+)
+
+
+def read_slot_action_failure() -> dict[str, str] | None:
+    """The failed slot switch record, or None when absent/unreadable."""
+    try:
+        data = json.loads(_SLOT_ACTION_FAILURE_FILE.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    out = {
+        k: _scrub_text(str(data[k]))[:500]
+        for k in ("action", "slot", "at", "reason")
+        if k in data
+    }
+    return out or None
+
+
 # #272 Phase 7b — control-plane cluster join/leave. The join trigger
 # carries the seed's kubeapi URL + join token; the host-side runner
 # (spatium-cluster-join) reconfigures k3s to join the seed as a server
@@ -2269,9 +2292,9 @@ def read_slot_versions() -> tuple[str | None, str | None]:
 
     Returns ``(slot_a_version, slot_b_version)`` — either or both may
     be ``None`` when the sidecar is missing entirely. ``"unstamped"`` /
-    ``"unreadable"`` / ``"unknown"`` sentinel values are passed through
-    verbatim; the Fleet UI's ``slotVersion()`` helper normalises them
-    to ``"—"``.
+    ``"unreadable"`` / ``"unknown"`` / ``"incomplete"`` (the slot's image
+    write did not finish, #6071) sentinel values are passed through verbatim;
+    the Fleet UI normalises the first three to ``"—"``.
 
     Strict appliance-only — non-appliance deploys don't have the host
     bind mount + the sidecar wouldn't exist anyway. Returns the same
@@ -5765,6 +5788,11 @@ def collect() -> dict[str, object]:
         _not_converged = read_control_plane_not_converged()
         if _not_converged is not None:
             _extra["control_plane_not_converged"] = _not_converged
+        # #6074 — a slot switch the host could not carry out. The request
+        # itself answered 200, so this is the only report of why.
+        _switch_failure = read_slot_action_failure()
+        if _switch_failure is not None:
+            _extra["slot_action_failure"] = _switch_failure
         cluster_health = {**(cluster_health or {}), **_extra}
     k3s_version = read_k3s_version() if is_appliance else None
     kubeconfig = read_kubeconfig() if is_appliance else None

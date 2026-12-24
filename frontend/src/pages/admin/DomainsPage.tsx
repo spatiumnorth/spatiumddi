@@ -804,10 +804,15 @@ function DomainRow({
         )}
       </td>
       <td className="px-3 py-2">
-        {domain.dnssec_signed ? (
-          <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+        {domain.dnssec_status === "signed" ? (
+          <CheckCircle2
+            aria-label="Signed"
+            className="h-4 w-4 text-emerald-600 dark:text-emerald-400"
+          />
         ) : (
-          <span className="text-xs text-muted-foreground">—</span>
+          <span className="whitespace-nowrap text-xs text-muted-foreground">
+            {domain.dnssec_status === "unsigned" ? "Unsigned" : "Not checked"}
+          </span>
         )}
       </td>
       <td className="px-3 py-2 text-xs text-muted-foreground tabular-nums whitespace-nowrap">

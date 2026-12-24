@@ -4,9 +4,10 @@ The runner in :mod:`app.services.nmap.runner` does all the real work;
 this module exists purely so the API can dispatch a scan onto a
 worker and return 202 immediately. A *started* scan is never retried —
 re-running on a worker crash would replay potentially noisy port
-traffic without consent. The **only** retry is for a not-yet-visible
-row (``NmapScanRowMissing``): that fires before any scan traffic and
-absorbs the dispatch-before-commit race (#510).
+traffic without consent. The **only** retries fire before any scan
+traffic: a not-yet-visible row (``NmapScanRowMissing``, the
+dispatch-before-commit race, #510), and a subnet scan waiting its turn
+behind another (#6130).
 """
 
 from __future__ import annotations
@@ -19,9 +20,13 @@ import structlog
 
 from app.celery_app import celery_app
 from app.core.task_lock import single_flight
-from app.services.nmap.runner import NmapScanRowMissing, run_scan
+from app.services.nmap.runner import QUEUE_RETRY_SECONDS, NmapScanRowMissing, run_scan
 
 logger = structlog.get_logger(__name__)
+
+# Turns a queued subnet scan waits for, more than a day's worth: every scan
+# ahead of it ends within half an hour.
+_MAX_QUEUE_DEFERS = 10_000
 
 
 @celery_app.task(name="app.tasks.nmap.run_scan", bind=True, max_retries=8)
@@ -36,7 +41,7 @@ def run_scan_task(self: Any, scan_id_str: str) -> dict[str, str]:
     scan_id = uuid.UUID(scan_id_str)
     logger.info("nmap_run_scan_task_started", scan_id=scan_id_str)
     try:
-        asyncio.run(run_scan(scan_id))
+        outcome = asyncio.run(run_scan(scan_id))
     except NmapScanRowMissing as exc:
         # The dispatcher flushed the row but hadn't committed when we picked up
         # the task. Retry with capped exponential backoff — a lease-event
@@ -50,4 +55,6 @@ def run_scan_task(self: Any, scan_id_str: str) -> dict[str, str]:
         except self.MaxRetriesExceededError:
             logger.warning("nmap_run_scan_never_appeared", scan_id=scan_id_str)
             return {"scan_id": scan_id_str, "status": "missing"}
+    if outcome == "deferred":
+        raise self.retry(countdown=QUEUE_RETRY_SECONDS, max_retries=_MAX_QUEUE_DEFERS)
     return {"scan_id": scan_id_str}

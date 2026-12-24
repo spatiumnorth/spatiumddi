@@ -75,6 +75,10 @@ _UUID_RE = re.compile(r"root=UUID=([0-9a-fA-F-]+)")
 
 
 SlotName = Literal["slot_a", "slot_b"]
+
+# #6071 — what the host reports as a slot's version when the last image write
+# to it did not complete. Such a slot is refused as a boot target.
+INCOMPLETE_SLOT_VERSION = "incomplete"
 UpgradeState = Literal["ready", "in-flight", "done", "failed"]
 
 

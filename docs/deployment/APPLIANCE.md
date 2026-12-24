@@ -171,7 +171,8 @@ not the operator's:
   MAC, an HA standby declining an out-of-scope query) and is not a fault
   signal. A burst deeper than Kea's 1,024-packet queue loses requests one
   stage later, after Kea has read them; that is the `queue_evicted` metric
-  (#2889), which the same alert also fires on. See
+  (#2889, read from Kea's `pkt4-queue-full` since #6297), which the same
+  alert also fires on. See
   [`DHCP.md` §4c](../features/DHCP.md).
 
 Beyond that: **500k records in one group** is not a supported single-node
@@ -823,9 +824,11 @@ state on its heartbeat:
   place, so a join no longer closes any node's web port (#1173).
   Coverage only ever grows, so a demote never churns the cert.
 - **Per-role node-label gating** keeps control-plane workloads on
-  control-plane nodes (`spatium.io/role-control-plane=true`), so
-  promoting a DNS-only appliance never schedules Postgres onto it
-  (CLAUDE.md non-negotiable #16).
+  control-plane nodes (`spatium.io/role-control-plane=true`,
+  CLAUDE.md non-negotiable #16). A node that is not promoted has no such
+  label and runs no PostgreSQL. A promoted one gets the label, and with it
+  a full copy of the control plane, PostgreSQL included, beside the DNS and
+  DHCP services it already runs.
 
 ### Fleet UI
 
@@ -1556,7 +1559,8 @@ A node has one neighbour table, shared with every pod, and the Linux default
 limit of 1024 entries (`gc_thresh3`) is reached on a flat /22. A full table
 drops packets to new neighbours without an error to the sender and logs
 `neighbor table overflow`. The image raises the three limits to 1024 / 4096 /
-8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep counts on it:
+8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep and nmap subnet
+scans count on it:
 on the appliance its budget is 4096 entries, elsewhere 512
 ([IPAM.md](../features/IPAM.md#ip-discovery)). If you lower the limits on a node,
 set `IPAM_SWEEP_NEIGHBOUR_BUDGET` to half of the new `gc_thresh3` or less.
@@ -3754,6 +3758,16 @@ installer excludes both paths from the live-root copy.
      While it runs, `set-default`, `set-next-boot` and `rollback` are
      refused, from the console and a shell too, and without the ESP
      mounted at `/boot/efi` it writes nothing.
+   - Before the first byte, grubenv records the slot as incompletely
+     written (`spatium_incomplete_a` / `_b`); the record is removed
+     last, once the image is written, checked and named by `grub.cfg`
+     (#6071). The record of the running slot, if it has one, is cleared
+     before the write: it is the slot the trial falls back to. An apply
+     that is killed, loses power or refuses the image leaves it: the
+     slot reads "incomplete write", `set-default`, `set-next-boot` and
+     `rollback` refuse it, and GRUB does not fall back to it. Run the
+     upgrade again to write the slot. A slot written by an older
+     release has no record and stays usable.
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,
@@ -3795,6 +3809,13 @@ installer excludes both paths from the live-root copy.
    migrate step had already run, the reverted release cannot
    start on the migrated database: see
    [Rolling back](#rolling-back-the-database-stays-on-var-1227).
+
+If **Approve trial** (or Set as default on the running trial) cannot be
+committed on the node, for example because `/boot/efi` is read-only,
+Fleet and the console show the node's reason and the approval stays
+pending. It applies only to the trial boot it was given for: after a
+reboot, or when the slot holds another release, it is dropped and has to
+be given again (#6074).
 
 **CLI access (for emergency / scripted upgrades):**
 

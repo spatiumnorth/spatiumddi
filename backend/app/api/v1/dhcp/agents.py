@@ -12,6 +12,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import time
 import uuid
 from collections import Counter
@@ -24,7 +25,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError, PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -43,7 +44,7 @@ from app.core.agent_wake import (
 from app.core.celery_dispatch import dispatch
 from app.core.db_transient import is_transient_db_error
 from app.core.denial_audit import AgentAuthRefused
-from app.core.dns_names import sanitize_hostname
+from app.core.dns_names import sanitize_host_label, sanitize_hostname
 from app.core.http_etag import etag_matches, format_etag
 from app.core.jwt_compat import JWTError
 from app.core.versions import is_installed_target
@@ -214,6 +215,24 @@ class AgentRegisterResponse(BaseModel):
     pending_approval: bool
 
 
+class LeaseFileRepair(BaseModel):
+    """One lease file the DHCP container dealt with before Kea started (#6295).
+
+    ``problem``: ``bad_header`` (Kea would not have started; the file was
+    rewritten from its whole rows) or ``empty`` (the file had no content).
+    ``kept_as`` names the copy of the original beside the lease file.
+    """
+
+    family: Literal[4, 6]
+    file: str = Field(max_length=255)
+    problem: str = Field(max_length=32)
+    at: datetime | None = None
+    rows_kept: int = Field(default=0, ge=0)
+    rows_dropped: int = Field(default=0, ge=0)
+    zero_bytes: int = Field(default=0, ge=0)
+    kept_as: str | None = Field(default=None, max_length=255)
+
+
 class AgentHeartbeatRequest(BaseModel):
     # #482 — reject a wrong-envelope heartbeat loudly instead of validating
     # into an all-default body (ops_ack=[] → the ACK loop runs 0× → 200 → the
@@ -264,6 +283,10 @@ class AgentHeartbeatRequest(BaseModel):
     # and the agent's RSS). Loose dict, validated by ``apply_reported_memory``;
     # see the DNS heartbeat model. Absent on an older agent.
     memory: dict[str, Any] | None = None
+    # #6295 — lease files the DHCP container repaired (or found empty) before
+    # starting Kea. Sent until one heartbeat carrying them is answered, and
+    # written to the audit log. Absent from an older agent.
+    lease_repairs: list[LeaseFileRepair] = Field(default_factory=list, max_length=20)
     # Bound the ACK list so a malformed / hostile heartbeat can't pin memory.
     ops_ack: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
     failed_ops_count: int = 0
@@ -348,22 +371,58 @@ class LeaseEvent(BaseModel):
     @field_validator("duid")
     @classmethod
     def _canonical_duid(cls, v: str | None) -> str | None:
-        return canonical_duid(v) if v is not None else None
+        # A DUID carrying zero bytes is left as sent for the handler to skip:
+        # refusing it here would refuse the whole batch (#6280).
+        if v is None or "\0" in v:
+            return v
+        return canonical_duid(v)
 
     @model_validator(mode="after")
     def _has_identity(self) -> LeaseEvent:
-        # An unparseable address keeps the pre-#1141 rule (a MAC is
-        # required) rather than being guessed at.
+        # An unparseable address has no family to hold it to, and refusing it
+        # here would refuse the whole batch; the handler skips it (#6280).
         try:
             family = ipaddress.ip_address(self.ip_address.strip()).version
         except ValueError:
-            family = 4
+            return self
         if family == 6:
             if not self.duid:
                 raise ValueError("a DHCPv6 lease needs a duid")
+            # The DUID is a v6 lease's identity, so a hardware address the
+            # database cannot store (InfiniBand's is 20 octets, and the lease
+            # snapshot sends it) does not cost the lease (#6280).
+            if self.mac_address and not _storable_mac(self.mac_address):
+                self.mac_address = None
         elif not self.mac_address:
             raise ValueError("a DHCPv4 lease needs a mac_address")
         return self
+
+
+def _storable_mac(mac: str) -> bool:
+    """Six octets, in any of the separator forms ``macaddr`` reads."""
+    return re.fullmatch(r"[0-9a-fA-F]{12}", re.sub(r"[:.-]", "", mac)) is not None
+
+
+def _unstorable_field(ev: LeaseEvent) -> str | None:
+    """The field of one event the database would refuse, if any (#6280).
+
+    A power cut leaves zero bytes in Kea's lease file, and an agent without
+    the fix sends them on as part of an address. The database refuses the
+    statement that carries one, which cost the batch's other leases too.
+    """
+    try:
+        ipaddress.ip_address(ev.ip_address)
+    except ValueError:
+        return "ip_address"
+    # A zone id (``fe80::1%eth0``) parses in Python and not in ``inet``.
+    if "%" in ev.ip_address:
+        return "ip_address"
+    if ev.mac_address and not _storable_mac(ev.mac_address):
+        return "mac_address"
+    for name in ("duid", "client_id", "user_class", "state"):
+        if "\0" in (getattr(ev, name) or ""):
+            return name
+    return None
 
 
 def _utc(value: datetime) -> datetime:
@@ -584,6 +643,8 @@ class DiscoverRateBatch(BaseModel):
 
 class LeaseEventsAck(IngestAck):
     upserted: int = 0
+    # Entries the database could not store, left out of the batch (#6280).
+    skipped: int = 0
 
 
 class MacSightingsAck(IngestAck):
@@ -1349,6 +1410,23 @@ async def agent_heartbeat(
     server.status = "active"
     if not displaced:
         await _apply_heartbeat_reports(request, body, db, server)
+    # #6295 — whichever process sends it: the agent drops the report once this
+    # request is answered, and the repair happened on this server's volume.
+    for repair in body.lease_repairs:
+        logger.warning(
+            "dhcp_lease_file_repaired",
+            server_id=str(server.id),
+            **repair.model_dump(exclude={"at"}),
+        )
+        write_audit(
+            db,
+            user=None,
+            action="dhcp.agent.lease_file_repaired",
+            resource_type="dhcp_server",
+            resource_id=str(server.id),
+            resource_display=server.name,
+            new_value=repair.model_dump(mode="json"),
+        )
 
     for ack in body.ops_ack:
         op_id = ack.get("op_id")
@@ -1392,6 +1470,35 @@ async def agent_lease_events(
     auth: tuple[DHCPServer, dict[str, Any]] = Depends(_auth_agent),
     x_agent_time: Annotated[str | None, Header()] = None,
 ) -> dict[str, Any]:
+    """Bulk lease ingestion from the agent (:func:`_ingest_lease_events`).
+
+    Then each DDNS name the batch took off an address is offered again to the
+    client that held it, at the other addresses it has (#6294).
+    """
+    from app.services.dns.ddns import collect_freed_names
+
+    server, _ = auth
+    server_id, group_id = str(server.id), server.server_group_id
+    with collect_freed_names() as freed:
+        ack = await _ingest_lease_events(body, db, server, freed, x_agent_time)
+    try:
+        await _publish_freed_names(db, freed, server_id=server_id, group_id=group_id)
+    except Exception as exc:  # noqa: BLE001
+        # The batch is committed. As in the DDNS chunks: a lost database is
+        # the agent's to resend, anything else waits for the next renewal.
+        await db.rollback()
+        _reraise_if_database_gone(exc)
+        logger.warning("dhcp_agent_lease_ddns_freed_failed", server=server_id, error=str(exc))
+    return ack
+
+
+async def _ingest_lease_events(
+    body: LeaseEventBatch,
+    db: AsyncSession,
+    server: DHCPServer,
+    freed: set[tuple[str, str]],
+    x_agent_time: str | None,
+) -> dict[str, Any]:
     """Bulk lease ingestion from the agent.
 
     In addition to upserting the DHCPLease row, we mirror live leases into
@@ -1419,8 +1526,32 @@ async def agent_lease_events(
     from app.services.dns.ddns import DDNSReadCache, ddns_lease_writes_nothing
     from app.services.feature_modules import is_module_enabled
 
-    server, _ = auth
     server_id = str(server.id)
+    group_id = server.server_group_id
+    # #6280 — one entry the database cannot store is skipped, not the batch.
+    events: list[LeaseEvent] = []
+    skipped_fields: list[str] = []
+    for event in body.leases:
+        bad_field = _unstorable_field(event)
+        if bad_field is None:
+            events.append(event)
+        else:
+            skipped_fields.append(bad_field)
+    unreadable = len(skipped_fields)
+    if unreadable:
+        # Field names only: the values are client-supplied bytes.
+        logger.warning(
+            "dhcp_lease_events_unreadable_skipped",
+            server=server_id,
+            skipped=unreadable,
+            fields=sorted(set(skipped_fields)),
+        )
+        if not events:
+            # Nothing usable: not a success. The agent counts it as rejected.
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="No lease in the batch has a readable address and identity.",
+            )
     # #1077 — a replay of a batch already committed writes nothing. Claimed
     # before any write so the receipt and the rows share one transaction.
     if not await claim_batch(
@@ -1430,13 +1561,18 @@ async def agent_lease_events(
         # that lost the database in it answered 503 with the receipt already
         # committed: this replay finishes the publishes. Idempotent: a name
         # already published is a no-op, and a row since released is gone.
-        await _replay_deferred_ddns(db, body.leases, server)
-        return duplicate_response(upserted=0)
+        await _replay_deferred_ddns(db, events, server)
+        # #6294 — the first attempt may have freed names it never offered
+        # again. Which is not recorded, so every name a lease of this batch's
+        # addresses has is looked at.
+        freed |= await _names_at(
+            db, {ev.ip_address for ev in events}, server_id=server_id, group_id=group_id
+        )
+        return duplicate_response(upserted=0, skipped=unreadable)
     now = datetime.now(UTC)
     offset = _clock_offset(x_agent_time, now)
-    events = body.leases
     if not events:
-        return {"upserted": 0}
+        return {"upserted": 0, "skipped": unreadable}
 
     # New-device watch (issue #459) — only log MAC sightings to ip_mac_history
     # when the operator has opted in; keeps this hot ingestion path (up to 100
@@ -2413,7 +2549,7 @@ async def agent_lease_events(
     await recount_subnets_and_blocks(db, recount_ids, audit_lock=False)
     await db.commit()
     await _publish_deferred_ddns(db, deferred_ddns, server_id=server_id, grants=deferred_grants)
-    return {"upserted": upserted}
+    return {"upserted": upserted, "skipped": unreadable}
 
 
 #: A deferred DDNS transaction (#3816) holds its zone rows for at most
@@ -2461,6 +2597,195 @@ async def _replay_deferred_ddns(db: AsyncSession, events: list[Any], server: Any
     await _publish_deferred_ddns(db, deferred, server_id=str(server.id), grants=grants)
 
 
+def _client_of(lease: Any) -> tuple[str | None, str | None]:
+    """(MAC, DUID) of a lease's client: a DHCPv6 lease is its DUID's (#1141),
+    a DHCPv4 lease its MAC's."""
+    if lease.duid:
+        return (None, lease.duid)
+    return (str(lease.mac_address).lower() if lease.mac_address else None, None)
+
+
+def _group_server_ids(server_id: str, group_id: Any) -> Any:
+    """This server and its partners in its group, as a subquery."""
+    in_group = DHCPServer.id == uuid.UUID(server_id)
+    if group_id is not None:
+        in_group = or_(in_group, DHCPServer.server_group_id == group_id)
+    return select(DHCPServer.id).where(in_group)
+
+
+async def _named_leases_at(
+    db: AsyncSession, addresses: set[str], *, server_id: str, group_id: Any
+) -> list[tuple[Any, str]]:
+    """Every lease row of the group at ``addresses`` that has a name, live or
+    ended, with that name as DDNS would publish it."""
+    from app.models.dhcp import DHCPLease
+
+    if not addresses:
+        return []
+    res = await db.execute(
+        select(DHCPLease)
+        .where(
+            DHCPLease.server_id.in_(_group_server_ids(server_id, group_id)),
+            DHCPLease.ip_address.in_(sorted(addresses)),
+            DHCPLease.hostname != "",
+        )
+        .execution_options(populate_existing=True)
+    )
+    return [(lease, sanitize_host_label(lease.hostname)) for lease in res.scalars().all()]
+
+
+async def _names_at(
+    db: AsyncSession, addresses: set[str], *, server_id: str, group_id: Any
+) -> set[tuple[str, str]]:
+    """``(address, name)`` for every name a lease at ``addresses`` has."""
+    found = await _named_leases_at(db, addresses, server_id=server_id, group_id=group_id)
+    return {(norm_ip(str(lease.ip_address)), name) for lease, name in found}
+
+
+def _granted_at(lease: Any) -> datetime:
+    """When a lease row was granted or last renewed, for ordering."""
+    return _utc(lease.starts_at) if lease.starts_at else datetime.min.replace(tzinfo=UTC)
+
+
+async def _leases_wanting(
+    db: AsyncSession, freed: set[tuple[str, str]], *, server_id: str, group_id: Any
+) -> list[Any]:
+    """The active leases of the clients that held the ``freed`` names, asking
+    for those same names, one per address.
+
+    Who held a name is read from the lease rows of the address it was taken
+    off, not from the address's IPAM row, which may be another client's by now:
+    the latest granted row with that name. An earlier client's row stays after
+    it has gone, and it did not hold the name last.
+
+    What an address is leased to is its latest granted active lease, of any
+    client: a partner that has not reported yet still lists an earlier one.
+    """
+    from app.models.dhcp import DHCPLease
+
+    held = await _named_leases_at(
+        db, {ip for ip, _name in freed}, server_id=server_id, group_id=group_id
+    )
+    holders: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+    for lease, name in sorted(held, key=lambda h: _granted_at(h[0]), reverse=True):
+        key = (norm_ip(str(lease.ip_address)), name)
+        if key in freed:
+            holders.setdefault(key, _client_of(lease))
+    wanted = {(client, name) for (_ip, name), client in holders.items()}
+    macs = sorted({mac for (mac, _duid), _name in wanted if mac})
+    duids = sorted({duid for (_mac, duid), _name in wanted if duid})
+    if not (macs or duids):
+        return []
+    active = (
+        DHCPLease.server_id.in_(_group_server_ids(server_id, group_id)),
+        DHCPLease.state == "active",
+        or_(DHCPLease.expires_at.is_(None), DHCPLease.expires_at > datetime.now(UTC)),
+    )
+    theirs = select(DHCPLease.ip_address).where(
+        *active, or_(DHCPLease.mac_address.in_(macs), DHCPLease.duid.in_(duids))
+    )
+    res = await db.execute(
+        select(DHCPLease)
+        .where(*active, DHCPLease.ip_address.in_(theirs))
+        .execution_options(populate_existing=True)
+    )
+    own = uuid.UUID(server_id)
+    current: dict[str, Any] = {}
+    for lease in sorted(
+        res.scalars().all(),
+        key=lambda le: (_granted_at(le), le.server_id == own),
+        reverse=True,
+    ):
+        current.setdefault(norm_ip(str(lease.ip_address)), lease)
+    return [
+        lease
+        for lease in current.values()
+        if lease.hostname and (_client_of(lease), sanitize_host_label(lease.hostname)) in wanted
+    ]
+
+
+async def _publish_freed_names(
+    db: AsyncSession,
+    freed: set[tuple[str, str]],
+    *,
+    server_id: str,
+    group_id: Any,
+) -> None:
+    """Offer the DDNS names a batch took off an address to the client that held
+    them, at the other addresses it has a lease on (#6294).
+
+    A client that moves is refused its own name whenever the record of its old
+    address still stands when the new one is published: the agent cut its
+    batches between Kea's two rows, or another client took the old address in
+    the same batch and the new one was published first. Removing or renaming a
+    record is the only way DDNS makes a held name free, so that is what runs
+    this, after the batch's own publishes: the client's lease goes through DDNS
+    again, as at its next renewal. A name anything else holds stays held, and
+    one already published writes nothing.
+
+    No lease is filtered on the name its address has now: a partner's batch may
+    still be publishing it. The publish reads each row under its lock, after
+    that batch. Publishing may free further names, so this repeats, a few times
+    at most.
+    """
+    from app.services.dhcp.pull_leases import (
+        _find_containing_subnet,
+        _load_scope_cache,
+        _load_subnet_cache,
+    )
+    from app.services.dns.ddns import collect_freed_names
+
+    for _round in range(3):
+        if not freed:
+            return
+        leases = await _leases_wanting(db, freed, server_id=server_id, group_id=group_id)
+        if not leases:
+            return
+        subnets = await _load_subnet_cache(db)
+        scope_cache = await _load_scope_cache(db, group_id)
+        # Per reporting server, as ``_still_granted`` checks its current lease.
+        todo: dict[str, dict[tuple[Any, str], tuple[Any, str | None]]] = {}
+        grants: dict[tuple[Any, str], tuple[str | None, str | None]] = {}
+        clients: dict[tuple[Any, str], tuple[str | None, str | None]] = {}
+        for lease in leases:
+            ip = norm_ip(str(lease.ip_address))
+            subnet = _find_containing_subnet(ip, subnets, preferred_subnet_ids=set(scope_cache))
+            if subnet is None:
+                continue
+            key = (subnet.id, ip)
+            todo.setdefault(str(lease.server_id), {})[key] = (subnet, lease.hostname)
+            grants[key] = (str(lease.mac_address) if lease.mac_address else None, lease.hostname)
+            clients[key] = _client_of(lease)
+        with collect_freed_names() as freed:
+            for reporter, deferred in todo.items():
+                await _publish_deferred_ddns(
+                    db, deferred, server_id=reporter, grants=grants, clients=clients
+                )
+
+
+async def _still_theirs(
+    db: AsyncSession,
+    by_key: dict[tuple[Any, str], Any],
+    clients: dict[tuple[Any, str], tuple[str | None, str | None]],
+) -> dict[tuple[Any, str], Any]:
+    """``by_key`` less the addresses whose mirror row is no longer the lease of
+    the client in ``clients`` (#6294)."""
+    from app.models.dhcp import DHCPLease
+
+    ids = {uuid.UUID(row.dhcp_lease_id) for row in by_key.values() if row.dhcp_lease_id}
+    if not ids:
+        return {}
+    res = await db.execute(
+        select(DHCPLease).where(DHCPLease.id.in_(ids)).execution_options(populate_existing=True)
+    )
+    holders = {str(lease.id): _client_of(lease) for lease in res.scalars().all()}
+    return {
+        key: row
+        for key, row in by_key.items()
+        if holders.get(row.dhcp_lease_id or "") == clients[key]
+    }
+
+
 async def _still_granted(
     db: AsyncSession,
     by_key: dict[tuple[Any, str], Any],
@@ -2480,6 +2805,9 @@ async def _still_granted(
             DHCPLease.ip_address.in_([str(r.address) for r in by_key.values()]),
             DHCPLease.state == "active",
         )
+        # An address can have two until the earlier client's end arrives: the
+        # current one is the latest granted, and it comes last (#6294).
+        .order_by(DHCPLease.starts_at.asc().nulls_first())
         .execution_options(populate_existing=True)
     )
     current = {norm_ip(str(le.ip_address)): le for le in res.scalars().all()}
@@ -2549,6 +2877,7 @@ async def _publish_deferred_ddns(
     *,
     server_id: str,
     grants: dict[tuple[Any, str], tuple[str | None, str | None]] | None = None,
+    clients: dict[tuple[Any, str], tuple[str | None, str | None]] | None = None,
 ) -> None:
     """Publish the DDNS of a lease-events batch's grants, after the batch's
     own transaction committed (#3816).
@@ -2571,13 +2900,16 @@ async def _publish_deferred_ddns(
     re-grant) has published it, and its publish is the authoritative one.
 
     A replay also skips what the first pass skipped (#4438): an address whose
-    DDNS would write nothing takes no zone lock."""
+    DDNS would write nothing takes no zone lock.
+
+    ``clients`` (a freed name, #6294) maps each key to the client it is offered
+    to: the address is published only while its mirror row is that client's."""
     pending = sorted(deferred, key=lambda k: (str(k[0]), k[1]))
     size = _DDNS_CHUNK_START
     try:
         while pending:
             chunk, pending = pending[:size], pending[size:]
-            outcome = await _publish_ddns_chunk(db, chunk, deferred, grants, server_id)
+            outcome = await _publish_ddns_chunk(db, chunk, deferred, grants, server_id, clients)
             if outcome is None:
                 continue
             # Names the chunk ran out of hold before reaching go first in the next.
@@ -2611,6 +2943,7 @@ async def _publish_ddns_chunk(
     deferred: dict[tuple[Any, str], tuple[Any, str | None]],
     grants: dict[tuple[Any, str], tuple[str | None, str | None]] | None,
     server_id: str,
+    clients: dict[tuple[Any, str], tuple[str | None, str | None]] | None = None,
 ) -> _DDNSChunk | None:
     """One chunk's transaction. Returns what it did, timed from the zone locks
     to the commit (the wait for them is the other member's hold, not ours), or
@@ -2626,6 +2959,8 @@ async def _publish_ddns_chunk(
     try:
         rows = await lock_mirror_rows(db, set(chunk))
         by_key = {(r.subnet_id, norm_ip(str(r.address))): r for r in rows}
+        if clients is not None:
+            by_key = await _still_theirs(db, by_key, clients)
         if grants is not None:
             by_key = await _still_granted(db, by_key, grants, server_id)
             by_key = await _drop_quiet_replays(db, by_key, deferred, server_id)

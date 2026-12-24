@@ -1,9 +1,13 @@
-"""#6154 -- an interface Kea skipped as down or without carrier gets its
-socket once the link is there, without a reload (#6274)."""
+"""#6154 -- an interface that goes down and comes back, or appears after the
+start, is listened on without a restart."""
 
 from __future__ import annotations
 
+import os
+import shutil
 import socket
+import struct
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -12,8 +16,12 @@ import pytest
 from structlog.testing import capture_logs
 
 from spatium_dhcp_agent import iface_watch as iw
+from spatium_dhcp_agent import scapy_sniff as ss
 from spatium_dhcp_agent import sync as sync_mod
 from spatium_dhcp_agent.kea_ctrl import KeaCommandUnsupported, send_command
+
+# Taken before the autouse fixture in conftest replaces it.
+_open_listen_socket = ss.open_listen_socket
 
 
 class _Clock:
@@ -21,6 +29,202 @@ class _Clock:
 
     def __call__(self) -> float:
         return self.now
+
+
+# ── the sniffers' socket, on real interfaces ──────────────────────────
+
+
+def _ip(*args: str) -> None:
+    subprocess.run(["ip", *args], check=True, capture_output=True)
+
+
+def _can_make_links() -> bool:
+    if os.geteuid() != 0 or not shutil.which("ip"):
+        return False
+    try:
+        _ip("link", "add", "t6154p", "type", "veth", "peer", "name", "t6154q")
+        _ip("link", "del", "t6154p")
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
+def _pair(n: int) -> None:
+    _ip("link", "add", f"t6154a{n}", "type", "veth", "peer", "name", f"t6154b{n}")
+    _ip("link", "set", f"t6154a{n}", "up")
+    _ip("link", "set", f"t6154b{n}", "up")
+
+
+def _hears(sock: Any, n: int, end: str = "b") -> bool:
+    """Send a DISCOVER into the pair and see whether the socket reads it."""
+    from scapy.all import BOOTP, DHCP, IP, UDP, Ether
+
+    mac = f"02:00:00:00:61:{n:02x}"
+    frame = (
+        Ether(src=mac, dst="ff:ff:ff:ff:ff:ff")
+        / IP(src="0.0.0.0", dst="255.255.255.255")
+        / UDP(sport=68, dport=67)
+        / BOOTP(chaddr=bytes.fromhex(mac.replace(":", "")))
+        / DHCP(options=[("message-type", "discover"), "end"])
+    )
+    # Not scapy's ``sendp``: it remembers ifindexes across a recreate.
+    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as out:
+        out.bind((f"t6154{end}{n}", 0))
+        out.send(bytes(frame))
+    while sock.select([sock], 1.0):
+        packet = sock.recv()
+        if packet is not None and packet.src == mac:
+            return True
+    return False
+
+
+@pytest.mark.skipif(not _can_make_links(), reason="needs CAP_NET_ADMIN and ip(8)")
+def test_the_socket_keeps_hearing_interfaces_that_bounce_and_appear() -> None:
+    ss.load_layers()
+    _pair(1)
+    sock = _open_listen_socket("any", "udp and dst port 67")
+    try:
+        assert _hears(sock, 1)
+        _ip("link", "set", "t6154a1", "down")
+        _ip("link", "set", "t6154a1", "up")
+        assert _hears(sock, 1), "down and up"
+        _ip("link", "del", "t6154a1")
+        _pair(1)
+        assert _hears(sock, 1), "removed and recreated"
+        _pair(2)
+        assert _hears(sock, 2), "appeared after the start"
+        sock.follow(ss.interface_names())
+        flags = subprocess.run(
+            ["ip", "-d", "link", "show", "t6154a2"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "promiscuity 1" in flags
+    finally:
+        sock.close()
+        for n in (1, 2):
+            subprocess.run(
+                ["ip", "link", "del", f"t6154a{n}"], capture_output=True, check=False
+            )
+
+
+def _queued(sock: Any) -> int:
+    """Frames the kernel let through the filter since the last call."""
+    return struct.unpack("II", sock.ins.getsockopt(263, 6, 8))[0]
+
+
+@pytest.mark.skipif(not _can_make_links(), reason="needs CAP_NET_ADMIN and ip(8)")
+def test_a_named_interface_is_held_by_the_kernel_filter() -> None:
+    """A flood on another interface must not reach this socket's queue, and the
+    filter follows the name to a new index."""
+    ss.load_layers()
+    _pair(1)
+    _pair(2)
+    sock = _open_listen_socket("t6154a1", "udp and dst port 67")
+    try:
+        _queued(sock)
+        assert not _hears(sock, 2)
+        assert _queued(sock) == 0, "another interface's frame was queued"
+        assert _hears(sock, 1)
+        _ip("link", "del", "t6154a1")
+        _pair(1)
+        sock.follow(ss.interface_names())
+        assert _hears(sock, 1), "removed and recreated"
+        _queued(sock)
+        assert not _hears(sock, 2)
+        assert _queued(sock) == 0
+    finally:
+        sock.close()
+        for n in (1, 2):
+            subprocess.run(
+                ["ip", "link", "del", f"t6154a{n}"], capture_output=True, check=False
+            )
+
+
+@pytest.mark.skipif(not _can_make_links(), reason="needs CAP_NET_ADMIN and ip(8)")
+def test_inbound_only_leaves_out_frames_going_out() -> None:
+    ss.load_layers()
+    _pair(1)
+    both = _open_listen_socket("t6154a1", "udp and dst port 67")
+    inbound = _open_listen_socket("t6154a1", "udp and dst port 67", True)
+    try:
+        # Sent out of a1 itself, as a bridge floods a broadcast.
+        assert _hears(both, 1, end="a")
+        assert not _hears(inbound, 1, end="a")
+        assert _hears(inbound, 1)
+    finally:
+        both.close()
+        inbound.close()
+        subprocess.run(
+            ["ip", "link", "del", "t6154a1"], capture_output=True, check=False
+        )
+
+
+def test_hears_one_name_or_every_interface_but_loopback() -> None:
+    assert ss.hears("any", "eth0") and not ss.hears("any", "lo")
+    assert ss.hears("br0", "br0") and not ss.hears("br0", "eth0")
+
+
+# ── the log ───────────────────────────────────────────────────────────
+
+
+class _Sock:
+    closed = False
+
+    def __init__(self, wanted: str) -> None:
+        self.wanted = wanted
+
+    def follow(self, names: dict[str, int]) -> None:
+        pass
+
+
+def _follower(monkeypatch, wanted: str = "any", sockets: int = 2):
+    up = {"eth0": True, "eth1": True, "veth12": True}
+    monkeypatch.setattr(
+        ss, "interface_names", lambda: {n: i for i, n in enumerate(up, 2)}
+    )
+    monkeypatch.setattr(ss, "interface_is_usable", lambda n: up.get(n, False))
+    clock = _Clock()
+    follower = ss.InterfaceFollower(clock=clock)
+    socks = [_Sock(wanted) for _ in range(sockets)]
+    for sock in socks:
+        follower._sockets.add(sock)
+    return follower, up, clock, socks
+
+
+def _run(follower, clock, seconds: float) -> None:
+    for _ in range(int(seconds / 5)):
+        follower.tick()
+        clock.now += 5
+
+
+def test_a_lost_interface_is_logged_once_however_it_flaps(monkeypatch) -> None:
+    follower, up, clock, _socks = _follower(monkeypatch)
+    with capture_logs() as logs:
+        _run(follower, clock, 10)
+        for _ in range(6):
+            up["eth1"] = up["veth12"] = False
+            _run(follower, clock, 10)
+            up["eth1"] = up["veth12"] = True
+            _run(follower, clock, 10)
+        _run(follower, clock, 60)
+        up["eth2"] = True
+        _run(follower, clock, 10)
+    assert [(e["event"], e["iface"]) for e in logs] == [
+        ("dhcp_listen_interface_lost", "eth1"),
+        ("dhcp_listen_interface_back", "eth1"),
+        ("dhcp_listen_interface_added", "eth2"),
+    ]
+
+
+def test_a_named_interface_that_is_not_there_is_logged_once(monkeypatch) -> None:
+    follower, _up, clock, _socks = _follower(monkeypatch, wanted="eth9")
+    with capture_logs() as logs:
+        _run(follower, clock, 120)
+    assert [(e["event"], e["iface"]) for e in logs] == [
+        ("dhcp_listen_interface_lost", "eth9")
+    ]
 
 
 # ── Kea: interfaces it skipped as down ────────────────────────────────
@@ -199,6 +403,19 @@ def test_kea_answering_not_supported_is_told_apart(tmp_path) -> None:
         with pytest.raises(KeaCommandUnsupported):
             send_command(path, "interface-add", {"interfaces": ["*"]})
         thread.join(5)
+
+
+def test_a_removed_interface_is_forgotten_after_an_hour(monkeypatch) -> None:
+    follower, up, clock, _socks = _follower(monkeypatch)
+    _run(follower, clock, 10)
+    for n in range(20):
+        up[f"br-{n}"] = True
+        _run(follower, clock, 10)
+        del up[f"br-{n}"]
+        _run(follower, clock, 10)
+    assert len(follower._known) == 22
+    _run(follower, clock, ss.FORGET_AFTER_SECONDS + 10)
+    assert follower._known == {"eth0", "eth1"} and not follower._lost
 
 
 # ── Retries that go on for days, and an add that opens nothing ────────
