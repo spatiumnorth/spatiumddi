@@ -264,6 +264,16 @@ def test_a_join_is_never_touched_while_the_primary_has_a_pod(
     assert api.deleted == []
 
 
+@pytest.mark.parametrize("phase", ["Failed", "Succeeded"])
+def test_a_primary_pod_that_has_ended_is_no_primary(api: Api, phase: str) -> None:
+    """The kubelet leaves an evicted pod in the list."""
+    ended = _instance_pod(PRIMARY)
+    ended["status"] = {"phase": phase, "reason": "Evicted"}
+    api.pods = [_join_pod("running"), ended]
+    assert _run({}, 300).deleted_job == JOB
+    assert api.paths == JOB_ONLY
+
+
 def test_a_primary_seen_again_starts_the_wait_again(api: Api) -> None:
     tracker: dict = {}
     _run(tracker, 270)

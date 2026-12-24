@@ -602,7 +602,7 @@ for something to copy from, the operator for the Job. It looks like this:
 
 ```bash
 kubectl -n spatium get pods -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql -o wide
-# no primary pod, only a ...-join-... pod: Pending, CreateContainerError,
+# no primary pod (or one that reads Evicted), only a ...-join-... pod: Pending, CreateContainerError,
 # ImagePullBackOff, or Running and logging "DB not available, will retry"
 kubectl -n spatium get cluster spatium-control-spatiumddi-postgresql \
   -o jsonpath='{.status.currentPrimary}{" / "}{.status.phase}{"\n"}'

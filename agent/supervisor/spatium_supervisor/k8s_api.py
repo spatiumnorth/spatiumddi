@@ -2393,8 +2393,13 @@ def repair_join_blocked_primary(
         current = str(cr_status.get("currentPrimary") or "")
         target = str(cr_status.get("targetPrimary") or "")
         primaries = {current, target} - {"", _CNPG_PENDING_FAILOVER}
+        # A pod that has ended (evicted by the kubelet) stays in the list: the
+        # operator removes it only after its check for unfinished Jobs.
         primary_pods = [
-            p for p in pods if str((p.get("metadata") or {}).get("name")) in primaries
+            p
+            for p in pods
+            if str((p.get("metadata") or {}).get("name")) in primaries
+            and (p.get("status") or {}).get("phase") not in ("Failed", "Succeeded")
         ]
         if unfinished and primary_pods:
             tracker.clear()  # a primary is up, or its pod is on the way
