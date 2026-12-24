@@ -884,6 +884,23 @@ older supervisor fired before being upgraded, is reported and not re-fired. On a
 box that still holds the seed's join drop-in, the fired join re-drives without
 wiping k3s (#1052) and settles once the node is Ready.
 
+The join does not start until the node's own firewall opens the etcd ports to
+its peers (#6252). One heartbeat carries both the join order and the peer list,
+and the join stops k3s with the supervisor's pod inside it, so the supervisor
+hands the ruleset to the host first and writes the join trigger only once
+`firewall-applied-hash` and `firewall-applied-status` say it is loaded. It waits
+a few seconds in the same heartbeat, then looks again on each later one. It
+never joins over a ruleset that is not loaded: after 5 minutes the row reads
+`failed` with the reason and the last firewall status, nothing on the node has
+changed, and the join still starts if the ruleset loads while the control plane
+is retrying.
+
+The host starts each runner from a `.path` unit watching its trigger file. A
+file written while systemd is in a `daemon-reload` is missed by that watch, so
+`spatiumddi-trigger-rearm.timer` looks every 20 s for a trigger at least 30 s old
+whose runner has not been started since it was written, and starts it (#6253). A
+trigger left by an earlier boot is not started.
+
 A demote is refused (409) while any control-plane member is unhealthy — no
 heartbeat for 90 s, or a k8s Node that is NotReady or missing — and the
 error names every unhealthy member. The seed is judged by its k8s Node
@@ -4373,7 +4390,12 @@ those two screens can read and the alert, evaluated in the worker, cannot.
 **Cached images are cleaned up.** `spatium-upgrade-slot` removes its
 staged copy in `/var/lib/spatiumddi/slot-staging/` as soon as the slot
 write is over, success or failure (a failed run's copy was never reused:
-the next apply discards it before fetching). On the control plane, a
+the next apply discards it before fetching). A kill (power loss, the
+runner's time limit, a signal) skips that step, so
+`spatium-upgrade-slot clean-staging` also runs at every boot and when the
+slot-upgrade unit ends; it removes nothing while an apply runs (#6216).
+An `apply` run by hand from a shell and killed is cleared at the next boot
+or by the next apply. On the control plane, a
 periodic task (every 10 minutes, on the worker) deletes a stored upgrade
 image, audited as `appliance.upgrade_image_reclaimed`, once:
 

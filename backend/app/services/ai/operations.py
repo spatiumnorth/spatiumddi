@@ -3310,6 +3310,7 @@ async def _apply_create_dns_record(
         find_cname_conflict,
         is_apex,
     )
+    from app.services.dns.ns_address import apex_ns_warning
     from app.services.dns.record_identity import describe_identical, find_identical_record
     from app.services.dns.record_ops import enqueue_record_op
     from app.services.dns.serial import bump_zone_serial
@@ -3443,6 +3444,8 @@ async def _apply_create_dns_record(
         },
         target_serial=target_serial,
     )
+    # #6242 — as the REST create: saved, and said when BIND will not serve it.
+    zone_warning = await apex_ns_warning(db, zone, [(row.name, row.record_type)])
 
     write_audit(
         db,
@@ -3476,6 +3479,7 @@ async def _apply_create_dns_record(
         "fqdn": fqdn,
         "record_type": rtype,
         "value": args.value,
+        **({"warning": zone_warning} if zone_warning else {}),
     }
 
 
