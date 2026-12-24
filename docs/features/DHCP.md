@@ -1685,8 +1685,14 @@ a sync fails, and `kea_lease_file_keep_failed` once when the filesystem refuses
 the hard link.
 
 **What a power cut can still take:** the leases granted or renewed in about the
-last 5 seconds, longer on a disk that takes longer than that to sync. Damaged
-files are repaired at the next start (see
+last 5 seconds, longer on a disk that takes longer than that to sync. The kept
+copies are as new as the agent's last sync, so after a restore a lease that was
+released or deleted since then can show again until it expires. On a volume
+without hard links (some network filesystems) there are no kept copies: the
+files are still synced, but a cut in the moments around a cleanup can lose
+every lease. The kept names use extra space only while a new file is not yet on
+disk, or for as long as syncing fails. Damaged files are repaired at the next
+start (see
 [Troubleshooting](../TROUBLESHOOTING.md#the-dhcp-container-keeps-restarting-over-a-damaged-lease-file)).
 
 ---
