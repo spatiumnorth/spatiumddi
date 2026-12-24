@@ -151,6 +151,9 @@ class PreviewOut(BaseModel):
     total_pools: int
     total_reservations: int
     address_family_histogram: dict[str, int]
+    # #6197 — what a commit does to the scopes' enabled state unless
+    # ``enable_scopes`` says otherwise. Set for a live Windows pull.
+    activation_note: str | None = None
 
 
 class ConflictDecision(BaseModel):
@@ -170,6 +173,10 @@ class CommitIn(BaseModel):
     conflict_actions: dict[str, ConflictDecision] = Field(default_factory=dict)
     # #6152 — answer 202 with the run at once, instead of the result when done.
     background: bool = False
+    # #6197 — true enables each scope as the source has it; false creates it
+    # disabled (an overwritten scope then keeps its current state). Unset:
+    # false for windows_dhcp, true for kea and isc_dhcp.
+    enable_scopes: bool | None = None
 
 
 class WindowsDHCPPreviewIn(BaseModel):
@@ -201,6 +208,7 @@ class CommitScopeOut(BaseModel):
     addresses_removed: list[str] = Field(default_factory=list)
     pools_removed: int = 0
     reservations_removed: int = 0
+    is_active: bool | None = None
 
 
 class CommitOut(BaseModel):
@@ -358,6 +366,7 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
                 addresses_removed=list(s.addresses_removed),
                 pools_removed=s.pools_removed,
                 reservations_removed=s.reservations_removed,
+                is_active=s.is_active,
             )
             for s in r.scopes
         ],
@@ -403,6 +412,7 @@ async def _commit(
         conflict_actions=_actions(body),
         current_user=current_user,
         progress=run,
+        enable_scopes=body.enable_scopes,
     )
     # A commit creates scopes (+ optional subnets) under the target
     # group — wake that group's parked agent long-polls so the new
@@ -746,7 +756,13 @@ async def windows_preview(
         conflicts=len(preview.conflicts),
         user=current_user.display_name,
     )
-    return _preview_to_pydantic(preview)
+    out = _preview_to_pydantic(preview)
+    out.activation_note = (
+        "Windows is still serving these scopes, so they are imported disabled. To enable "
+        "them on commit, send enable_scopes=true; do that only if no client can reach "
+        "both servers."
+    )
+    return out
 
 
 @router.post("/windows/commit", response_model=CommitOut, responses=_STARTED)

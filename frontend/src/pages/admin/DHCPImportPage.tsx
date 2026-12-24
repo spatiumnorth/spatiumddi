@@ -98,6 +98,8 @@ interface ImportState {
   result: DHCPImportCommitResult | null;
   /** The background run being followed (#6152). */
   runId: string | null;
+  /** null until the operator ticks or unticks the box: the source's default. */
+  enableScopes: boolean | null;
   phase: Phase;
   error: string | null;
 }
@@ -113,6 +115,7 @@ function emptyState(): ImportState {
     decisions: {},
     result: null,
     runId: null,
+    enableScopes: null,
     phase: "select",
     error: null,
   };
@@ -189,6 +192,9 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
   const [state, setState] = useState<ImportState>(emptyState());
   const queryClient = useQueryClient();
   const isFileSource = source === "kea" || source === "isc_dhcp";
+  // #6197 — a Windows server is read live and is still serving its scopes,
+  // so they are imported disabled unless the operator says otherwise.
+  const enableScopes = state.enableScopes ?? source !== "windows_dhcp";
 
   const groupsQ = useQuery({
     queryKey: ["dhcp-groups"],
@@ -239,6 +245,7 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
         ...s,
         preview,
         decisions,
+        enableScopes: null,
         phase: "ready",
         error: null,
       }));
@@ -256,6 +263,7 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
         ipam_block_id: state.blockId || null,
         plan: state.preview,
         conflict_actions: state.decisions,
+        enable_scopes: enableScopes,
       });
     },
     onSuccess: (answer) =>
@@ -321,6 +329,10 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
                 setState((s) => ({ ...s, decisions: updater(s.decisions) }))
               }
               conflictByCidr={conflictByCidr}
+              enableScopes={enableScopes}
+              setEnableScopes={(value) =>
+                setState((s) => ({ ...s, enableScopes: value }))
+              }
               canCreateSubnets={Boolean(state.spaceId && state.blockId)}
               onCommit={() => {
                 setState((s) => ({ ...s, phase: "committing", error: null }));
@@ -777,7 +789,11 @@ export function PreviewPanel({
   onCommit,
   committing,
   onReset,
+  enableScopes = false,
+  setEnableScopes,
 }: {
+  enableScopes?: boolean;
+  setEnableScopes?: (value: boolean) => void;
   preview: DHCPImportPreview;
   decisions: Record<string, DHCPImportConflictDecision>;
   setDecisions: (
@@ -1001,6 +1017,27 @@ export function PreviewPanel({
         )}
       </div>
 
+      {setEnableScopes && preview.scopes.length > 0 && (
+        <div className="rounded-md border bg-muted/20 p-3 text-xs">
+          <label className="flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              checked={enableScopes}
+              disabled={committing}
+              onChange={(e) => setEnableScopes(e.target.checked)}
+            />
+            Enable the imported scopes on commit
+          </label>
+          <p className="mt-1 text-muted-foreground">
+            {preview.source === "windows_dhcp"
+              ? "Windows is still serving these scopes. Left unticked, they are imported disabled, so two DHCP servers do not answer one subnet. Enable each once Windows has stopped answering it, or use the guided Windows cutover."
+              : "Ticked, each scope is enabled or disabled as the file has it. Untick to import them all disabled, for a server that is still serving them."}{" "}
+            An overwritten scope that is not enabled this way keeps its current
+            state.
+          </p>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-end gap-2">
         <HeaderButton icon={RotateCcw} onClick={onReset} disabled={committing}>
           Start over
@@ -1152,6 +1189,11 @@ export function CommitResultPanel({
                     {s.subnet_created && (
                       <span className="ml-1 rounded bg-emerald-500/15 px-1 text-[9px] text-emerald-700 dark:text-emerald-400">
                         +subnet
+                      </span>
+                    )}
+                    {s.is_active === false && (
+                      <span className="ml-1 rounded bg-amber-500/15 px-1 text-[9px] text-amber-700 dark:text-amber-400">
+                        disabled
                       </span>
                     )}
                     {(s.addresses_kept?.length ?? 0) > 0 && (

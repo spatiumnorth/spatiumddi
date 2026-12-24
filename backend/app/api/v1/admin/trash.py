@@ -17,7 +17,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import String, cast, func, literal, select, union_all
+from sqlalchemy import String, cast, func, literal, select, union_all, update
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,6 +46,8 @@ from app.services.dns.view_collisions import RenderGuard, collision_detail
 from app.services.e911.address_bindings import bound_static_mirror_ids
 from app.services.e911.delete_guard import refuse_if_e911_bound
 from app.services.ipam.orphan_aliases import (
+    freed_alias_owner,
+    freed_alias_reason,
     is_withdrawn_alias,
     orphan_record_owners,
     orphan_record_reason,
@@ -53,6 +55,7 @@ from app.services.ipam.orphan_aliases import (
     superseded_record_owners,
     superseded_record_reason,
     unnamed_alias_address,
+    was_withdrawn_alias,
     withdrawn_alias_owners,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
@@ -719,6 +722,22 @@ async def restore_row(
     target = (await db.execute(stmt)).scalar_one_or_none()
     if target is None:
         raise HTTPException(status_code=404, detail="Soft-deleted row not found")
+
+    if isinstance(target, DNSRecord) and was_withdrawn_alias(target):
+        # #6135 — an alias of a deleted reservation: back onto the address only
+        # while that host is there under the same name.
+        owner_id = await freed_alias_owner(db, target.deletion_batch_id)
+        if owner_id is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot restore {_row_label(target)}: {freed_alias_reason(target.value)}.",
+            )
+        await db.execute(
+            update(DNSRecord)
+            .where(DNSRecord.deletion_batch_id == target.deletion_batch_id)
+            .values(ip_address_id=owner_id)
+            .execution_options(include_deleted=True, synchronize_session=False)
+        )
 
     if isinstance(target, DNSRecord):
         orphan_address = (await withdrawn_alias_owners(db, [target.id])).get(target.id)

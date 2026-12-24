@@ -46,6 +46,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from app.core.request_meta import current_request_origin, fit_source_ip
 from app.models.audit import AuditLog
 
 logger = structlog.get_logger(__name__)
@@ -235,6 +236,7 @@ def compute_audit_hashes(session: Session) -> None:
     # values we just hashed over.
     now = datetime.now(UTC)
     request_id = _current_request_id()
+    origin = current_request_origin()
     for row in new_rows:
         if row.id is None:
             row.id = uuid.uuid4()
@@ -247,6 +249,18 @@ def compute_audit_hashes(session: Session) -> None:
         # hashed one. An explicit value on the row wins.
         if row.request_id is None and request_id is not None:
             row.request_id = request_id
+        # #6076 — likewise the address and user agent of the request being
+        # served, for a row whose writer did not pass them. A writer that did,
+        # ``None`` included, keeps its value: ``__dict__`` holds the key only
+        # once something assigned it. Outside a request (worker, beat,
+        # startup) there is no origin and the columns stay NULL.
+        if origin is not None:
+            if "source_ip" not in row.__dict__:
+                row.source_ip = origin.source_ip
+            if "user_agent" not in row.__dict__:
+                row.user_agent = origin.user_agent
+        if row.source_ip is not None:
+            row.source_ip = fit_source_ip(row.source_ip)
         # Also materialise any Python-side *scalar* column defaults that
         # are still unset. Columns like ``auth_source`` (default "local")
         # and ``result`` (default "success") are None at before_flush time

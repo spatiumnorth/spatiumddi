@@ -372,6 +372,8 @@ gunzip -c postgres-only-YYYYMMDD.sql.gz | docker compose exec -T postgres psql -
 
 The Compose Redis runs **without AOF persistence** (`redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru`): at most Redis's default periodic RDB snapshots land in the `redis_data` volume, so a Redis restart can lose queued Celery tasks and cached state. That is by design: there's no operator-facing data in Redis — Celery task scratch, session cache, ETag-poll bookkeeping, throttle counters — so a Redis backup is not needed. Cached state is rebuilt and periodic tasks fire again on the next beat tick; a one-off task that was queued but not yet run when Redis restarted (a manual backup run, an ACME order, a scan) is lost and has to be started again. (The Helm chart does run Redis with `--appendonly yes`.)
 
+The Celery worker stays up through a Redis restart or a Sentinel switch, and the tasks it is running go on, without a second copy starting. A task it had taken from the queue but not yet started can wait up to one hour (Celery's redelivery timeout for Redis) before it runs, if Redis was unreachable at that moment (a restart, a lost Sentinel master). So can a task whose worker is killed after it lost Redis.
+
 ---
 
 ## 10. Distributed Agent Deployments

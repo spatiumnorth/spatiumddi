@@ -47,6 +47,7 @@ from app.models.ipam import (
 )
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
+from app.services.dhcp.sync_notes import AddressState, address_state
 from app.services.icons import validate_icon
 from app.services.ipam.address_create_rules import (
     assert_subnet_takes_addresses,
@@ -56,12 +57,14 @@ from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
+    address_delete_audit,
     boundary_rows,
     create_placeholder_rows,
     find_untouched_gateway_row,
     gateway_target_problem,
     has_boundary_rows,
     holds_placeholder_rows,
+    lock_if_still_there,
     subnet_kind_for,
 )
 from app.services.ipam_io.parser import ParsedPayload
@@ -731,8 +734,10 @@ async def commit_import(
                     existing.vlan_id = vlan_id
                 if vxlan_id is not None:
                     existing.vxlan_id = vxlan_id
-                if old_gateway_row is not None:
+                gateway_delete: AuditLog | None = None  # #6149
+                if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
                     await _sync_dns_record(db, old_gateway_row, existing, action="delete")
+                    gateway_delete = address_delete_audit(current_user, old_gateway_row)
                     await db.delete(old_gateway_row)
                     await db.flush()
                 if gateway:
@@ -749,6 +754,8 @@ async def commit_import(
                     existing.custom_fields = merged
                 if tags:
                     existing.tags = {**(existing.tags or {}), **tags}
+                if gateway_delete is not None:
+                    db.add(gateway_delete)
                 db.add(
                     AuditLog(
                         user_id=current_user.id,
@@ -959,7 +966,8 @@ class AddressImportResult:
     # updated, and the rows it could not mirror (no scope, several
     # candidate scopes, or a conflicting reservation). Mirrors the
     # router's per-row ``dhcp_static_warning`` so an import reports the
-    # same outcome a UI/API create would.
+    # same outcome a UI/API create would. The same list carries what a row's
+    # sync changed on a reservation beyond what the file asked for (#6120).
     dhcp_synced: int = 0
     dhcp_warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -1432,7 +1440,9 @@ async def commit_address_import(
     assert_subnet_takes_addresses(subnet)
     result_obj = AddressImportResult(subnet_id=str(subnet.id))
 
-    async def _sync_dhcp(ip_row: IPAddress, canonical: str) -> None:
+    async def _sync_dhcp(
+        ip_row: IPAddress, canonical: str, was: AddressState | None = None
+    ) -> None:
         """Mirror the router's server-side DHCP reservation sync (#1628).
 
         Runs for every row the import wrote, so a row flipped away from
@@ -1443,7 +1453,7 @@ async def commit_address_import(
         """
         try:
             sync = await sync_static_for_ipam_row(
-                db, ip_row, created_by_user_id=current_user.id, user=current_user
+                db, ip_row, created_by_user_id=current_user.id, user=current_user, was=was
             )
         except Exception as exc:  # noqa: BLE001
             result_obj.errors.append(f"{canonical}: DHCP reservation sync failed: {exc}")
@@ -1452,6 +1462,8 @@ async def commit_address_import(
             result_obj.dhcp_warnings.append(f"{canonical}: {sync.warning}")
         elif sync.action:
             result_obj.dhcp_synced += 1
+        if sync.notice:
+            result_obj.dhcp_warnings.append(f"{canonical}: {sync.notice}")
 
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
     existing = await _load_existing_addresses(db, subnet.id)
@@ -1525,6 +1537,7 @@ async def commit_address_import(
                     "icon": existing_ip.icon,
                 }
                 had_hostname = bool(existing_ip.hostname)
+                was = address_state(existing_ip)
                 for k, v in fields.items():
                     if k == "custom_fields":
                         merged = dict(existing_ip.custom_fields or {})
@@ -1587,7 +1600,7 @@ async def commit_address_import(
                         )
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-                await _sync_dhcp(existing_ip, canonical)
+                await _sync_dhcp(existing_ip, canonical, was)
                 result_obj.updated += 1
                 continue
             # strategy == "fail" already raised above; unreachable.

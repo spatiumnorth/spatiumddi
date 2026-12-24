@@ -547,20 +547,30 @@ Located at [`app/drivers/dns/windows.py`](https://github.com/spatiumnorth/spatiu
 | Rendering (`render_server_config`, etc.) | Returns empty string | SpatiumDDI does not write named.conf-style config for Windows DNS. |
 | `reload_*` | No-op | AD replication handles zone propagation across DCs. |
 
-Supported record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `PTR`, `SRV`, `NS`, `TLSA`.
+Supported record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `PTR`, `SRV`, `NS`, `TLSA`, `CAA`, `SSHFP`, `NAPTR`.
 
 ### 3.2 Path B — WinRM + PowerShell (credentials required)
 
-Activated when `DNSServer.credentials_encrypted` is set. Does **not** replace Path A for record writes; it complements it.
+Activated when `DNSServer.credentials_encrypted` is set. Record writes then go over WinRM instead of Path A.
 
 | Operation | Mechanism | Notes |
 |---|---|---|
 | List zones | `Get-DnsServerZone \| Where { -not $_.IsAutoCreated }` | Feeds the group-level "Sync with Servers" step 1. |
-| Create zone | `Add-DnsServerPrimaryZone -Name <n> -ReplicationScope Domain -DynamicUpdate Secure` | Guarded by a strict `Get-DnsServerZone -ErrorAction Stop` probe: only Win32 9601 (zone does not exist) reads as absent, so access-denied and other probe failures fail the op instead of passing as converged (#1537). An existing zone, or a lost create race (Win32 9609), is success. |
-| Delete zone | `Remove-DnsServerZone -Name <n> -Force` | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
+| Create zone | `Add-DnsServerPrimaryZone -Name <n> -ReplicationScope Domain -DynamicUpdate Secure`; `-ZoneFile` when that reports 9901 (not a domain controller). Primary only: other types are refused (#6170). | Guarded by a strict `Get-DnsServerZone -ErrorAction Stop` probe: only Win32 9601 (zone does not exist) reads as absent, so access-denied and other probe failures fail the op instead of passing as converged (#1537). An existing zone, or a lost create race (Win32 9609), is success. |
+| Delete zone | `Remove-DnsServerZone -Name <n> -Force`, only if the server holds it as Primary (#6164) | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
 | Pull records | `Get-DnsServerResourceRecord -ZoneName <n>` | Sidesteps AXFR ACLs on AD-integrated zones. Returns JSON that the driver normalises into `RecordData`. |
 | Test connection | `(Get-DnsServerSetting -All).BuildNumber` | Cheap probe used by the `POST /dns/test-windows-credentials` endpoint and the UI's Test button. |
-| Record writes | **Still RFC 2136** | PowerShell-per-record would be too slow for hot writes. |
+| Record writes | `Add-` / `Remove-DnsServerResourceRecord`, batched per zone | See below for TXT, NAPTR, CAA, SSHFP, TLSA and the apex NS. |
+
+**Writes never leave less than they found (#6163).** A write reads the records at `(name, type)`, removes them and adds the new set; if an add is refused it removes what it added and puts the old records back, then reports the failure.
+
+**Types the cmdlets cannot carry** live in [`drivers/dns/_windows_rrset.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/_windows_rrset.py), verified on Windows Server 2025:
+
+* `Get-DnsServerResourceRecord` returns only the **first string** of a TXT record, so TXT is read with `Resolve-DnsName` against the server itself; if the answer count does not match, the names are marked partial and never overwritten (#6166).
+* `-DescriptiveText` takes one string of at most 254 bytes. Longer TXT and NAPTR are added with `dnscmd /RecordAdd` and removed with `Remove-DnsServerResourceRecord -Name -RRType` (piping the records into `Remove-` silently does nothing for them).
+* CAA, SSHFP and TLSA are added with `-Type <n> -RecordData <hex>` and read back from the raw record data (#6167).
+* The apex NS set is only added to, and a deleted value removed, never the last one (#6156).
+* A single-label target is qualified against the zone before writing (#6162).
 
 ### 3.3 Credentials
 
@@ -636,9 +646,7 @@ class DNSDriver(ABC):
 
 BIND9 + any future driver gets the plural interface for free via the default loop.
 
-**Windows batch sizing — length-measured chunks (issue #426).** The real constraint isn't WinRM's envelope cap (`MaxEnvelopeSize` defaults to 500 KB) but the way `pywinrm.run_ps` ships the script: UTF-16-LE → base64 → `powershell.exe -EncodedCommand <b64>` → **single CMD.EXE command line, hard-capped at ~8191 chars by Windows**. Base64 costs ×1.33, UTF-16-LE costs ×2, so each raw script char eats ~2.67 chars of command-line budget.
-
-Rather than a fixed op count, `_pack_record_chunks` greedily packs each chunk and measures the **actual built script** against `MAX_ENCODED_COMMAND` (7800, in [`drivers/_winrm.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/_winrm.py)) via `encoded_command_len`, so a chunk of large TXT (DKIM/SPF/DMARC) records can't silently overflow the cmdline. `_WINRM_MAX_BATCH_OPS = 25` is a coarse sanity cap on top of the length check. A single op that won't fit even alone still ships as a one-op chunk; the dispatcher catches the resulting too-long error and fails just that op. (The previous fixed count of 6 had no length check — a few big TXT records would blow the cap and fail the whole chunk.)
+**Windows batch sizing.** `pywinrm.run_ps` ships a script as UTF-16-LE → base64 → `powershell.exe -EncodedCommand <b64>`, a **single CMD.EXE command line capped at ~8191 chars by Windows**, about 2 900 characters of script (#426). The DNS driver packs `_WINRM_MAX_BATCH_OPS = 25` record sets into each script whatever its size, and a script over `MAX_ENCODED_COMMAND` (7800, in [`drivers/_winrm.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/_winrm.py)) is handed to PowerShell on **stdin** instead (`stdin_if_too_long`), so a long zone name, a name with many values or a long TXT is never refused for its size. Windows DHCP still packs its batches under the command-line budget.
 
 **Script layout.** One invocation carries data-only JSON with short keys (`i/op/z/n/t/v/ttl/pr/w/p`) and a single dispatch wrapper:
 

@@ -56,6 +56,7 @@ const show = () =>
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  me.mockImplementation(() => Promise.resolve({ is_tenant_user: false }));
 });
 
 describe("address network context errors (#6053)", () => {
@@ -73,12 +74,10 @@ describe("address network context errors (#6053)", () => {
     me.mockImplementation(() => Promise.resolve({ is_tenant_user: true }));
     fail(403, "This endpoint is not available to tenant users");
     show();
-    await screen.findByText(/not available to tenant users/);
-    await vi.waitFor(() =>
-      expect(screen.getByRole("alert").textContent).not.toContain(
-        "read permission",
-      ),
+    await screen.findByText(
+      "Network discovery data is not available to tenant users.",
     );
+    expect(document.body.textContent).not.toContain("read permission");
   });
 
   it("gives the server's reason for any other failure", async () => {

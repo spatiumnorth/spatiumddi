@@ -99,6 +99,7 @@ from app.core.auth_throttle import (
 from app.core.db_transient import is_transient_db_error
 from app.core.denial_audit import AgentAuthRefused, note_denial_audited
 from app.core.permissions import is_effective_superadmin, require_permission
+from app.core.request_meta import sidecar_client_ip
 from app.core.responses import PlainTextStreamResponse
 from app.core.versions import includes_release, is_installed_target, upgrade_direction
 from app.models.appliance import (
@@ -419,27 +420,10 @@ def _hash_code(code: str) -> str:
     return hashlib.sha256(code.encode("ascii")).hexdigest()
 
 
-_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
-
-
 def _client_ip(request: Request) -> str | None:
-    """The supervisor's address.
-
-    The api pod's TLS sidecar (#4430, ``api.tlsListener``) reaches the app over
-    the pod's loopback, so the TCP peer is 127.0.0.1 for a supervisor that came
-    in over TLS. Only a process in the pod's own network namespace can be that
-    peer, and the sidecar OVERWRITES ``X-Forwarded-For`` with the address it
-    accepted the connection from, so that header is believed from a loopback
-    peer and from nobody else (uvicorn runs with ``--no-proxy-headers``).
-    """
-    if request.client is None:
-        return None
-    host = request.client.host
-    if host in _LOOPBACK_PEERS:
-        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-        if forwarded:
-            return forwarded
-    return host
+    """The supervisor's address: the TCP peer, or the one the api pod's TLS
+    sidecar forwarded (see :func:`app.core.request_meta.sidecar_client_ip`)."""
+    return sidecar_client_ip(request)
 
 
 # #272 Phase 1 — self-bootstrap path for the control-plane appliance.

@@ -31,7 +31,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dhcp import DHCPLease, DHCPLeaseHistory
-from app.services.dhcp.normalize import norm_duid, norm_ip, norm_mac
+from app.services.dhcp.normalize import is_unidentified, norm_duid, norm_ip, norm_mac
 
 # Addresses per history lookup. An expiry backlog can hold tens of thousands,
 # and asyncpg refuses a statement with more than 32,767 parameters.
@@ -147,7 +147,13 @@ class RecordedLeaseEnds:
         expired_at: datetime,
         mac_override: str | None = None,
     ) -> None:
-        """:func:`record_lease_history`, unless history holds this end already."""
+        """:func:`record_lease_history`, unless history holds this end already.
+
+        Nothing is written for a row that names no client (#6096): it says
+        nobody held the address.
+        """
+        if is_unidentified(mac_override or lease.mac_address, lease.duid):
+            return
         if self.holds(lease, mac=mac_override):
             return
         row = record_lease_history(

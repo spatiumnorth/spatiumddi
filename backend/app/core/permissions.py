@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Annotated, NoReturn
+from typing import Annotated, Any, NoReturn
 from uuid import UUID
 
 import structlog
@@ -739,18 +739,21 @@ async def refuse_and_audit(
     :func:`_record_denial` is — the refusal never depends on it.
     """
     note_denial_audited()
+    # Without a request at hand the two are left unset, so the flush fills
+    # them from the request being served (#6076).
+    origin: dict[str, Any] = {}
+    if request is not None:
+        origin = {
+            "source_ip": get_trusted_client_ip(request),
+            "user_agent": clean_user_agent(request.headers.get("user-agent")),
+        }
     try:
         db.add(
             AuditLog(
                 user_id=user.id,
                 user_display_name=user.display_name,
                 auth_source=getattr(user, "auth_source", "local") or "local",
-                source_ip=get_trusted_client_ip(request) if request is not None else None,
-                user_agent=(
-                    clean_user_agent(request.headers.get("user-agent"))
-                    if request is not None
-                    else None
-                ),
+                **origin,
                 action=action,
                 resource_type=resource_type,
                 resource_id=resource_id,
