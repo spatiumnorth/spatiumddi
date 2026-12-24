@@ -120,7 +120,8 @@ async def test_records_match_what_one_create_writes(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     """The set-based path, and the rows it hands to the per-row sync: a name an
-    operator already wrote, a name holding a CNAME, a reclaimed free row."""
+    operator already wrote and a reclaimed free row. A name holding a CNAME is
+    not allocated."""
     h, subnet, zone_id = await _seed(client, db_session)
     group = await _call_group(client, h)
     records = f"/dns/groups/{group}/zones/{zone_id}/records"
@@ -144,9 +145,16 @@ async def test_records_match_what_one_create_writes(
         {"address": "10.62.1.10", "hostname": "one"},
     )
     out = await _call(client, h, f"/ipam/subnets/{subnet}/bulk-allocate", _range(20, 5))
-    assert out["created"] == 5, out
+    # h22 holds a CNAME, so the name is skipped as a collision (#6090).
+    assert (out["created"], out["skipped_fqdn_collision"]) == (4, 1), out
 
     db_session.expire_all()
+    assert (
+        await db_session.scalar(
+            select(func.count()).select_from(IPAddress).where(IPAddress.address == "10.62.1.22")
+        )
+        == 0
+    )
 
     async def _shape(address: str) -> tuple[Any, ...]:
         ip = (
@@ -196,9 +204,6 @@ async def test_records_match_what_one_create_writes(
     # h21 adopts the operator's A: a PTR of its own, no second A.
     adopted = await _shape("10.62.1.21")
     assert [r[0] for r in adopted[4]] == ["PTR"] and adopted[3] is True
-    # h22 holds a CNAME: nothing forward, and no PTR naming it.
-    cname = await _shape("10.62.1.22")
-    assert cname[4] == [] and cname[3] is False
 
 
 async def _call_group(client: AsyncClient, h: dict[str, str]) -> str:
@@ -206,7 +211,7 @@ async def _call_group(client: AsyncClient, h: dict[str, str]) -> str:
     return str(r.json()[0]["id"])
 
 
-def _allocate(net: Net, first: int, n: int) -> Any:
+def _allocate(net: Net, first: int, n: int, *, dns: bool = True) -> Any:
     async def _write(db: AsyncSession, user: User) -> Any:
         return await router.bulk_allocate_commit(
             net.subnet_id,
@@ -215,6 +220,7 @@ def _allocate(net: Net, first: int, n: int) -> Any:
                 range_end=net.address(first + n - 1),
                 hostname_template="b{n}",
                 template_start=first,
+                create_dns_records=dns,
             ),
             user,
             db,
@@ -430,3 +436,52 @@ async def test_a_bulk_allocate_waits_for_a_subnet_delete(
         allocated
     )
     assert await _live_rows_and_records(db_session, net) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "second,how,held",
+    [(169, "resize", "_update_utilization"), (170, "move", "_update_block_utilization")],
+)
+async def test_a_subnet_row_writer_does_not_deadlock_with_a_bulk_allocate(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,  # noqa: F811
+    race: Race,  # noqa: F811
+    second: int,
+    how: str,
+    held: str,
+) -> None:
+    """A subnet resize and a block move write the subnet row and take the
+    audit-chain lock after it. The allocate takes them the other way round at
+    its end, so both take the allocation gate first. With names published a
+    resize also waits on the reverse zone, so it allocates without."""
+    net = await make_net(client, db_session, second)
+    h = {"Authorization": f"Bearer {await _superadmin_token(db_session)}"}
+    await db_session.commit()
+    target = await _call(client, h, "/ipam/spaces", {"name": f"to-{second}"})
+
+    async def _write(db: AsyncSession, user: User) -> Any:
+        if how == "resize":
+            body = router.SubnetResizeCommitRequest(new_cidr=f"10.{second}.0.0/23")
+            return await router.resize_subnet_commit(net.subnet_id, body, user, db)
+        move = router.BlockMoveCommitRequest(
+            target_space_id=uuid.UUID(target["id"]), confirmation_cidr=f"10.{second}.0.0/16"
+        )
+        return await router.move_block_commit(uuid.UUID(net.block_id), move, user, db)
+
+    race.hold(router, held)
+    dns = how != "resize"
+    rewritten, allocated = await race.run(net.user_id, _write, _allocate(net, 20, 3, dns=dns))
+    succeeded(rewritten, allocated)
+    assert allocated.created == 3
+    rows, records, ownerless = await _live_rows_and_records(db_session, net)
+    assert (rows, records, ownerless) == (3, 3 if dns else 0, 0)
+
+
+async def test_a_new_subnet_domain_takes_the_audit_lock_before_the_subnet_row(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The order a bulk allocate takes them in at its end."""
+    h, subnet, zone_id = await _seed(client, db_session)
+    seen = await _statements(client, h, f"/ipam/subnets/{subnet}/domains", {"dns_zone_id": zone_id})
+    assert _first(seen, "INSERT INTO audit_log") < _first(seen, "UPDATE subnet SET dns_zone_id")

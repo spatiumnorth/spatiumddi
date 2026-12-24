@@ -9983,6 +9983,7 @@ async def resize_subnet_commit(
     _require_type_write(current_user, "subnet")
     from app.services.ipam.resize import ResizeError, commit_subnet_resize
 
+    await lock_subnet_allocation(db, subnet_id)  # #6334: before any row lock
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -14004,8 +14005,8 @@ async def bulk_allocate_commit(
     so the operator gets a clean retry path. ``on_collision='skip'``
     quietly drops conflicts and creates the rest.
 
-    A second bulk allocate in the subnet, and a delete, split, merge or edit
-    of the subnet, wait on the subnet's allocation gate; a next-address
+    A second bulk allocate in the subnet, and a delete, split, merge, edit,
+    resize or block move of the subnet, wait on its allocation gate; a next-address
     allocate waits on the row lock. That
     row lock is ``FOR KEY SHARE`` (#6334): the audit rows are written last, so
     a delete in this subnet takes the audit-chain lock and recounts the
@@ -14684,8 +14685,7 @@ async def add_subnet_domain(
     db.add(sd)
     await db.flush()
 
-    await _sync_primary_zone_pointer(db, subnet_id)
-
+    # #6334 — before the subnet row is written: the audit-chain lock comes first.
     db.add(
         _audit(
             current_user,
@@ -14700,6 +14700,7 @@ async def add_subnet_domain(
             },
         )
     )
+    await _sync_primary_zone_pointer(db, subnet_id)
     await db.commit()
     await db.refresh(sd)
     return SubnetDomainResponse(

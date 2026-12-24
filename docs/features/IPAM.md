@@ -2716,8 +2716,8 @@ spaces, blocks, subnets, addresses in a visual tree.
   or nothing, one audit entry per address, written at the end so other
   writes and sign-ins do not wait for it (#6334); the bulk delete and the
   orphan purge work the same way. A second bulk allocate in the same
-  subnet waits for the first, and so do an edit, delete, split or merge of
-  that subnet and a delete of its block or space. If the web server answers 504 before a bulk
+  subnet waits for the first, and so do an edit, delete, resize, split or merge of
+  that subnet, a move of its block and a delete of its block or space. If the web server answers 504 before a bulk
   write finishes, the work goes on: the dialog says so and reads the list
   again
 - **IP table polish** — sticky column headers, shift-click range

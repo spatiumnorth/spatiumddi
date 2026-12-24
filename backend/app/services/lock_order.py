@@ -37,11 +37,10 @@ A bulk allocate also holds a per-subnet **allocation gate** (#6334,
 the subnet row is only ``FOR KEY SHARE``, so that a delete of an address, which
 recounts the subnet under the audit-chain lock, does not wait for it. A request
 that deletes or rewrites the subnet itself (delete, block delete, space delete,
-split, merge, edit) takes
-the gate too, also before its first row lock: without it it holds the
-audit-chain lock while it waits for the subnet row, which deadlocks, or (split,
-merge) does not see the rows the allocate has not committed and drops them with
-the old subnet.
+split, merge, edit, resize, block move) takes the gate too, also before its
+first row lock: without it it deadlocks on the audit-chain lock and the subnet
+row, or (split, merge) does not see the rows the allocate has not committed and
+drops them with the old subnet.
 
 Why this order: it is the one the hottest writer already had. A lease-events
 batch upserts its lease rows first (one flush, which writes the rows of one
