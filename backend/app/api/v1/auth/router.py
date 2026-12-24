@@ -81,6 +81,8 @@ from app.core.security import (
 )
 from app.core.session_idle import get_session_timeout_minutes, is_idle_expired, last_activity
 from app.core.session_rotation import (
+    ChainOutcome,
+    lock_user_rotations,
     request_session_jti,
     resolve_live_session_id,
     revoke_live_sessions,
@@ -979,9 +981,19 @@ async def login_mfa(
 
 async def _revoke_reused_family(db: AsyncSession, request: Request, presented: UserSession) -> None:
     """Refresh-token reuse detected (#1252): revoke the live end of the
-    rotation chain ``presented`` belongs to and audit it. Commits, because the
-    caller answers 401 and the revocation must not roll back with it."""
-    revoked = await revoke_session_chain(db, presented.id)
+    rotation chain ``presented`` belongs to and audit it. When that end cannot
+    be found, every live session of the account is revoked: one of them may be
+    the copy's. Commits, because the caller answers 401 and the revocation
+    must not roll back with it."""
+    chain = await revoke_session_chain(db, presented.id)
+    revoked = chain.session
+    detail: dict[str, object] = {}
+    if chain.outcome is ChainOutcome.BROKEN:
+        detail["chain_broken"] = True
+        detail["sessions_revoked"] = await revoke_live_sessions(
+            db, UserSession.user_id == presented.user_id
+        )
+    family_revoked = chain.outcome is not ChainOutcome.ENDED
     user = await db.get(User, presented.user_id)
     db.add(
         AuditLog(
@@ -996,8 +1008,9 @@ async def _revoke_reused_family(db: AsyncSession, request: Request, presented: U
             resource_display=user.username if user else None,
             result="denied",
             new_value={
-                "family_revoked": revoked is not None,
+                "family_revoked": family_revoked,
                 "revoked_session_id": str(revoked.id) if revoked is not None else None,
+                **detail,
             },
         )
     )
@@ -1005,7 +1018,8 @@ async def _revoke_reused_family(db: AsyncSession, request: Request, presented: U
     logger.warning(
         "refresh_token_reuse_detected",
         user_id=str(presented.user_id),
-        family_revoked=revoked is not None,
+        family_revoked=family_revoked,
+        **detail,
     )
 
 
@@ -1024,6 +1038,16 @@ async def refresh_token_endpoint(request: Request, response: Response, db: DB) -
     if not raw_refresh:
         return RefreshResponse()
     token_hash = hash_refresh_token(raw_refresh)
+
+    # Before any row lock, so that a revocation of this user's session waits
+    # for one refresh at most and is not outrun by the next one.
+    owner_id = (
+        await db.execute(
+            select(UserSession.user_id).where(UserSession.refresh_token_hash == token_hash)
+        )
+    ).scalar_one_or_none()
+    if owner_id is not None:
+        await lock_user_rotations(db, owner_id)
 
     # Locked, and NOT filtered on ``revoked`` (#2941): two tabs refreshing
     # with the one cookie serialize here, and the second, once the first has

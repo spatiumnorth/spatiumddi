@@ -22,12 +22,19 @@ disabling the account, unlinking a provider) flips ``revoked`` on the LIVE
 row, which has no ``rotated_at``, so the walk below stops there and refuses
 at once. Revoking the successor therefore also ends the grace of every row
 that rotated into it: the grace never outlives the session it points to.
+
+A rotation and a revocation that follows one take the same per-user lock
+(:func:`lock_user_rotations`), so a chain cannot grow while its end is being
+looked for.
 """
 
 from __future__ import annotations
 
 import uuid
+import zlib
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Any, Final
 
 #: How long a rotated-away session keeps standing for its successor. Long
@@ -100,11 +107,29 @@ async def resolve_live_session_id(db: Any, jti: str | None, now: datetime) -> st
     return str(live.id) if live is not None else jti
 
 
-# A force-logout follows a rotation chain to its live end. Unlike the grace
-# walk this is not time-limited (a session viewer opened minutes ago names a
-# row that has since rotated), so the cap is looser: it only has to stop a
-# walk over corrupt data, never an honest chain from a stale list.
-_MAX_REVOKE_HOPS: Final[int] = 64
+#: Lock namespace of a user's refresh rotations, "SESS".
+_ROTATION_LOCK_NS: Final[int] = 0x53455353
+
+
+async def lock_user_rotations(db: Any, user_id: uuid.UUID) -> None:
+    """Hold off other rotations of ``user_id``'s sessions to the end of the
+    transaction.
+
+    Taken by ``/auth/refresh`` and by :func:`revoke_session_chain`, before
+    either locks a ``user_session`` row. Row locks alone do not do it: a
+    client that refreshes in a loop rotates the end of its chain away again
+    while a revocation is still on its way to it. These locks are queued,
+    so a revocation waits only for the refreshes already ahead of it. Two
+    users whose ids collide on the crc32 share a lock, which only costs a
+    wait.
+    """
+    from sqlalchemy import text  # noqa: PLC0415
+
+    key = zlib.crc32(str(user_id).encode("utf-8"))
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, :key)"),
+        {"ns": _ROTATION_LOCK_NS, "key": key - 2**32 if key >= 2**31 else key},
+    )
 
 
 async def revoke_live_sessions(db: Any, *criteria: Any) -> int:
@@ -137,8 +162,67 @@ async def revoke_live_sessions(db: Any, *criteria: Any) -> int:
     return int(result.rowcount or 0)
 
 
-async def revoke_session_chain(db: Any, session_id: uuid.UUID) -> Any:
-    """Force-logout the session ``session_id`` names; return the row revoked.
+class ChainOutcome(StrEnum):
+    """What :func:`revoke_session_chain` found at the end of a chain."""
+
+    #: The live end was revoked by this call.
+    REVOKED = "revoked"
+    #: The chain ends in a row revoked some other way: already logged out.
+    ENDED = "ended"
+    #: The end could not be reached: a cycle, a row that is gone, or a
+    #: successor that belongs to another user. A session may still be live.
+    BROKEN = "broken"
+
+
+@dataclass(frozen=True)
+class ChainRevocation:
+    outcome: ChainOutcome
+    #: The row revoked, only for :attr:`ChainOutcome.REVOKED`.
+    session: Any = None
+
+
+async def _chain_end(db: Any, session_id: uuid.UUID) -> uuid.UUID | None:
+    """The id of the last row of the rotation chain starting at ``session_id``,
+    or ``None`` when there is none: the row is gone, or the chain loops.
+
+    One recursive query, so the length of the chain costs no round trips. It
+    only steps onto a successor of the same user, and ``UNION`` drops a row
+    already visited, which is what stops it on a loop.
+    """
+    from sqlalchemy import and_, exists, select  # noqa: PLC0415
+    from sqlalchemy.orm import aliased  # noqa: PLC0415
+
+    from app.models.auth import UserSession  # noqa: PLC0415
+
+    def columns(row: Any) -> tuple[Any, ...]:
+        return (row.id, row.user_id, row.revoked, row.rotated_at, row.rotated_to_id)
+
+    chain = select(*columns(UserSession)).where(UserSession.id == session_id).cte(recursive=True)
+    nxt = aliased(UserSession)
+    chain = chain.union(
+        select(*columns(nxt))
+        .join(chain, nxt.id == chain.c.rotated_to_id)
+        .where(
+            chain.c.revoked.is_(True),
+            chain.c.rotated_at.is_not(None),
+            nxt.user_id == chain.c.user_id,
+        )
+    )
+    successor = aliased(UserSession)
+    has_successor = and_(
+        chain.c.revoked.is_(True),
+        chain.c.rotated_at.is_not(None),
+        exists().where(successor.id == chain.c.rotated_to_id, successor.user_id == chain.c.user_id),
+    )
+    end: uuid.UUID | None = (
+        await db.execute(select(chain.c.id).where(~has_successor))
+    ).scalar_one_or_none()
+    return end
+
+
+async def revoke_session_chain(db: Any, session_id: uuid.UUID) -> ChainRevocation:
+    """Force-logout the session ``session_id`` names, however many rotations
+    ago that was.
 
     A session id is a moment in a chain of rotations: the viewer lists the
     row live when it was fetched, and by the time an operator clicks
@@ -146,44 +230,54 @@ async def revoke_session_chain(db: Any, session_id: uuid.UUID) -> Any:
     named row then changes nothing (it is already revoked), the successor
     stays live, and so does the rotated cookie's grace into it. So the
     revocation follows ``rotated_to_id`` to the end of the chain and
-    revokes that, locking each row as it goes, so a rotation in flight is
-    waited for and followed rather than raced.
+    revokes that. There is no limit on the length: the client holding the
+    session decides how long its chain is.
 
-    Returns None when the chain ends in a row revoked some other way (it
-    was already logged out), or is broken or too long. Only ever revokes a
-    session of the SAME user as the named row: the caller has authorised
-    that user, and a successor naming anyone else is corrupt data.
+    Takes :func:`lock_user_rotations` and then the row lock on the end. A
+    row that turns out to have been rotated after all (by an API process
+    that does not take the lock, during a rolling upgrade) is followed on.
+
+    Only ever revokes a session of the SAME user as the named row: the
+    caller has authorised that user, and a successor naming anyone else is
+    corrupt data.
     """
     from sqlalchemy import select  # noqa: PLC0415
 
     from app.models.auth import UserSession  # noqa: PLC0415
 
-    owner = None
-    current_id: uuid.UUID | None = session_id
-    for _ in range(_MAX_REVOKE_HOPS):
-        if current_id is None:
-            return None
+    broken = ChainRevocation(ChainOutcome.BROKEN)
+    owner = (
+        await db.execute(select(UserSession.user_id).where(UserSession.id == session_id))
+    ).scalar_one_or_none()
+    if owner is None:
+        return broken
+    await lock_user_rotations(db, owner)
+
+    current = session_id
+    tried: set[uuid.UUID] = set()
+    while True:
+        end_id = await _chain_end(db, current)
+        # Coming back to a row already locked means it names a successor
+        # that cannot be followed.
+        if end_id is None or end_id in tried:
+            return broken
         row = (
             await db.execute(
                 select(UserSession)
-                .where(UserSession.id == current_id)
+                .where(UserSession.id == end_id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         if row is None:
-            return None
-        if owner is None:
-            owner = row.user_id
-        elif row.user_id != owner:
-            return None
+            return broken
         if not row.revoked:
             row.revoked = True
-            return row
+            return ChainRevocation(ChainOutcome.REVOKED, row)
         if row.rotated_at is None:
-            return None
-        current_id = row.rotated_to_id
-    return None
+            return ChainRevocation(ChainOutcome.ENDED)
+        tried.add(end_id)
+        current = end_id
 
 
 def request_session_jti(request: Any) -> str | None:
