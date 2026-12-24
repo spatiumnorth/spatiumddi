@@ -40,6 +40,7 @@ from app.core.permissions import (
 )
 from app.core.responses import PdfResponse
 from app.models.auth import User
+from app.models.ipam import Subnet
 from app.services.api_token_scopes import read_only_post, token_write
 from app.services.ipam.address_set_gate import (
     load_writable_set_ranges,
@@ -522,7 +523,11 @@ async def populate_from_dns_commit(
     """Commit "Populate IPAM from DNS" (#2251). Creates / links IPAM rows only:
     no DNS record is written, queued or re-published."""
     from app.api.v1.ipam.router import _enforce_zone_token_scope  # noqa: PLC0415
-    from app.services.ipam.populate_from_dns import PopulateError, commit_plan  # noqa: PLC0415
+    from app.services.ipam.populate_from_dns import (  # noqa: PLC0415
+        PopulateError,
+        commit_plan,
+        zones_bound_by,
+    )
 
     if body.subnet_id is not None:
         _enforce_subnet_token_binding(current_user, body.subnet_id)
@@ -530,6 +535,16 @@ async def populate_from_dns_commit(
         _refuse_bound_token(current_user, "a block or space populate")
     await _enforce_zone_token_scope(db, current_user, None, body.zone_ids or [], action="read")
     plan, opts = await _populate_plan(db, current_user, body)
+    # Reading a zone is enough to plan from it. Linking a row to it lets later
+    # edits of the row publish there, so a bound token needs ``write`` on every
+    # zone outside the ones the subnet already publishes into.
+    if body.subnet_id is not None:
+        await _enforce_zone_token_scope(
+            db,
+            current_user,
+            await db.get(Subnet, body.subnet_id),
+            zones_bound_by(plan, opts),
+        )
     scope_type, scope_id = (
         ("subnet", body.subnet_id)
         if body.subnet_id

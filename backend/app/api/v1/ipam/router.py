@@ -1371,6 +1371,17 @@ def _enforce_subnet_token_scope(user: Any, subnet_id: uuid.UUID, action: str) ->
     _enforce_token_scope(user, "subnet", subnet_id, action)
 
 
+def _refuse_bound_token_new_subnet(user: Any) -> None:
+    """403 when an API token bound to specific subnets (#374) asks for a write
+    that replaces rows with new ones (split, merge). The new subnets are under
+    no grant, and the rows it names are removed with only ``write`` on them."""
+    if not token_scope_allows(user, "subnet", None, "write"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="API token is bound to a specific subnet and cannot split or merge subnets",
+        )
+
+
 def _token_subnet_scope_uuids(user: Any) -> set[uuid.UUID] | None:
     """Subnet UUIDs a subnet-scoped token may enumerate, or ``None`` for none.
 
@@ -1665,6 +1676,11 @@ async def _assert_scoped_zones(
                     "uses (DNS zones are shared across tenants)"
                 ),
             )
+        if not token_scope_allows(user, "dns_zone", zid, "write"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"API token is not scoped to DNS zone {zid}",
+            )
         if not user_has_permission(user, "write", "dns_zone", zid):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1761,6 +1777,8 @@ async def _redact_foreign_collisions(
     which is what the warning is for, but not where: otherwise every address
     create is an oracle for the rest of the estate. Each row is asked about by
     its own subnet and id, so a caller granted that subnet keeps the details."""
+    if not _subnet_write_is_scoped(user):
+        return warnings  # type-level subnet write, as before (#2438)
     row_ids = {w["existing_ip_id"] for w in warnings if w.get("existing_ip_id")}
     if not row_ids:
         return warnings
@@ -10196,6 +10214,7 @@ async def split_subnet_commit(
     db: DB,
 ) -> SplitSubnetCommitResponse:
     _require_type_write(current_user, "subnet")
+    _refuse_bound_token_new_subnet(current_user)
     from app.services.ipam.subnet_split import SplitError, commit_subnet_split
 
     subnet = await db.get(Subnet, subnet_id)
@@ -10334,6 +10353,7 @@ async def merge_subnet_commit(
 ) -> MergeSubnetCommitResponse:
     _require_type_write(current_user, "subnet")
     _require_merge_sources_writable(current_user, subnet_id, body.sibling_subnet_ids)
+    _refuse_bound_token_new_subnet(current_user)
     from app.services.ipam.subnet_merge import MergeError, commit_subnet_merge
 
     subnet = await db.get(Subnet, subnet_id)

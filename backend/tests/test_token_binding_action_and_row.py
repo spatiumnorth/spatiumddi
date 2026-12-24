@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, generate_api_token, hash_password
 from app.models.auth import APIToken, Group, Role, User
-from app.models.dns import DNSServerGroup, DNSZone
+from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 
 _PARAM = re.compile(r"\{(\w+)(?::\w+)?\}")
@@ -615,3 +615,91 @@ async def test_a_merge_source_takes_a_write_grant_too(
     assert r.status_code == 403, r.text
     r = await client.post(url, headers=both, json=body)
     assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+async def test_a_bound_token_neither_splits_nor_merges(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    f = await _fixtures(db_session)
+    pair = [
+        Subnet(space_id=f["space"].id, block_id=f["block"].id, network=cidr, name=cidr)
+        for cidr in ("10.67.4.0/24", "10.67.5.0/24")
+    ]
+    db_session.add_all(pair)
+    await db_session.flush()
+    owner = await _owner(db_session)
+    tok = await _token(db_session, owner, *(("admin", "subnet", s) for s in pair))
+    await db_session.commit()
+    low, high = (str(s.id) for s in pair)
+
+    r = await client.post(
+        f"/api/v1/ipam/subnets/{low}/split/commit",
+        headers=tok,
+        json={"new_prefix_length": 25, "confirm_cidr": "10.67.4.0/24"},
+    )
+    assert r.status_code == 403, r.text
+    r = await client.post(
+        f"/api/v1/ipam/subnets/{low}/merge/commit",
+        headers=tok,
+        json={"sibling_subnet_ids": [high], "confirm_cidr": "10.67.4.0/23"},
+    )
+    assert r.status_code == 403, r.text
+    for sid in (low, high):
+        r = await client.get(f"/api/v1/ipam/subnets/{sid}", headers=tok)
+        assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+async def test_populating_from_a_zone_needs_write_on_it_to_link_rows(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    f = await _fixtures(db_session)
+    db_session.add(
+        DNSRecord(
+            zone_id=f["zone_a"].id,
+            name="web",
+            fqdn=f"web.{f['zone_a'].name}",
+            record_type="A",
+            value="10.67.1.50",
+        )
+    )
+    await db_session.flush()
+    owner = await _owner(db_session)
+    reader = await _token(
+        db_session, owner, ("write", "subnet", f["sub_a"]), ("read", "dns_zone", f["zone_a"])
+    )
+    writer = await _token(
+        db_session, owner, ("write", "subnet", f["sub_a"]), ("write", "dns_zone", f["zone_a"])
+    )
+    await db_session.commit()
+    body = {"subnet_id": str(f["sub_a"].id), "zone_ids": [str(f["zone_a"].id)]}
+
+    r = await client.post("/api/v1/ipam/import/dns/commit", headers=reader, json=body)
+    assert r.status_code == 403, r.text
+    r = await client.post("/api/v1/ipam/import/dns/commit", headers=writer, json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["created"] == 1
+
+
+@pytest.mark.asyncio
+async def test_mac_warning_is_unchanged_for_a_role_that_writes_every_subnet(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    f = await _fixtures(db_session)
+    role = Role(name=f"w-{f['tag']}", permissions=[{"action": "write", "resource_type": "subnet"}])
+    group = Group(name=f"w-{f['tag']}", description="", roles=[role])
+    user = await _owner(db_session)
+    user.is_superadmin = False
+    await db_session.refresh(user, ["groups"])
+    user.groups = [group]
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    r = await client.post(
+        f"/api/v1/ipam/subnets/{f['sub_a'].id}/addresses",
+        headers=headers,
+        json={"address": "10.67.1.102", "hostname": "h3", "mac_address": _MAC},
+    )
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["warnings"][0]["existing_ip_id"] == str(f["addr_b"].id)

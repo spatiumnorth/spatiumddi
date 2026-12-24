@@ -865,13 +865,17 @@ at create time to be a subset of what the issuing user holds.
 
 Each grant's action holds on that grant's row only. A token with `read` on
 subnet A and `write` on subnet C writes C and only reads A, and `write` without
-`delete` on a row deletes nothing there, whatever another grant allows. A write
-is judged by its method, previews of a write included.
+`delete` on a row does not delete it, or anything in it through a delete
+request, whatever another grant allows. A write is judged by its method,
+previews of a write included.
 
 A write is also held to the rows. One that names no subnet, address or zone,
 and does not take its rows from the body to check each, is refused: a bound
 token creates no zone or subnet, and changes no server group, view, ACL, TSIG
-key, block or space. Nor can it change what its row is: a zone-bound token
+key, block or space. It splits and merges no subnet, since both replace the rows
+its grants name with new ones. "Populate from DNS" plans from a zone it may
+read, and links addresses only to a zone it may write or one the subnet already
+publishes into. Nor can it change what its row is: a zone-bound token
 cannot change its zone's name, kind, type, view or linked subnet, domain or
 customer (a request that sends the stored values back is fine), and a
 subnet-bound token is held to the rule for a role scoped to one subnet (#2438),
