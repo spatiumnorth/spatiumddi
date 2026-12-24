@@ -1238,15 +1238,16 @@ Three counters, and only one of them moves:
 | Counter | What it means | Moves here? |
 |---|---|---|
 | per-socket `sk_drops` of the sockets Kea serves from (`/proc/net/udp`; with `dhcp-socket-type: raw`, kea-dhcp4's AF_PACKET sockets, #1283) | the kernel found the receive buffer full and discarded the datagram | **yes** |
-| `pkt4-receive-drop` / `pkt6-receive-drop` | Kea read the packet and discarded it (unparseable, `DROP` class, no subnet) | no |
+| `pkt4-receive-drop` / `pkt6-receive-drop` | Kea read the packet and discarded it (unparseable, `DROP` class, no subnet; on 3.2.1 also a queue eviction) | no |
 | `pkt4-discover-received` vs `pkt4-offer-sent` | Kea answering what it read | always equal |
-| DHCPv4 arrivals − `socket_drop` − `pkt4-received` (#2889) | Kea read the request and then evicted it from its full packet queue | under bursts deeper than the queue — see [the queue below](#keas-packet-queue) |
+| `pkt4-queue-full` (#6297), or on Kea 3.0.x DHCPv4 arrivals − `socket_drop` − `pkt4-received` (#2889) | Kea read the request and then evicted it from its full packet queue | under bursts deeper than the queue — see [the queue below](#keas-packet-queue) |
 
 Verified against kea-dhcp4 3.0.3: a run that lost **9,700** datagrams to
 buffer overflow reported `pkt4-receive-drop = 0` for its entire duration.
 All three are reported per 60 s bucket on `dhcp_metric_sample` as
 `socket_drop`, `queue_evicted` and `receive_drop`. The first two are
-treated as loss; `receive_drop` is not.
+treated as loss; `receive_drop` is not, and the agent takes queue evictions
+out of it, so nothing is counted twice.
 
 > **`receive_drop` is context, not a fault.** Kea counts a packet there when
 > it reads one and throws it away — *including on purpose*. Verified against
@@ -1420,9 +1421,10 @@ you whether you are at the knee where it is worth it.
 *What the queue does.* Under multi-threading, Kea's receive thread puts
 each packet on a queue that the workers take from. When a burst fills the
 queue, Kea evicts the oldest packet to make room. The only trace is a
-debug-level log line. `pkt4-received` is counted by the worker, so an
-evicted request appears in no statistic and no drop counter, and its client
-simply retransmits 4 s later.
+debug-level log line, and the client simply retransmits 4 s later. On Kea
+3.0.x `pkt4-received` is counted by the worker, so an evicted request appears
+in no statistic and no drop counter. Kea 3.2.1 counts it, as `pkt4-queue-full`
+(see below).
 
 *What we measured.* A three-node cluster's relayed load ramp: kea-dhcp4
 3.0.3, a pool of 1, arrival bursts of 2-4 s. Only the queue size changed
@@ -1458,7 +1460,32 @@ burst of 2,521 devices lost 690 requests that way, with `socket_drop`,
 `receive_drop` and `pkt4-received` all silent about them. The size of the
 queue, the worker count and Kea's per-packet logging were left as they
 are (#980 made those calls); the loss is **counted** instead, as
-`queue_evicted`:
+`queue_evicted`.
+
+**Where Kea has `pkt4-queue-full`** (3.2.1, which the images ship) that is
+the number (#6297). Kea counts each evicted packet in `pkt4-received` and in
+`pkt4-receive-drop` as well, so the agent subtracts it from `receive_drop`
+before storing the bucket. Measured: 8,000 DISCOVERs in a burst, 3,119
+answered, `pkt4-queue-full` 4,881, `pkt4-receive-drop` 4,881. A Kea restart or
+`statistic-reset-all` drops that minute's bucket, as for every counter. An
+agent older than this stored those evictions in `receive_drop` and reported
+`queue_evicted` 0; those buckets are not rewritten. kea-dhcp6 has
+`pkt6-queue-full` and behaves the same way, but its statistics are not polled,
+so DHCPv6 evictions are not reported.
+
+`pkt4-queue-full` is not only the queue. Kea 3.2.1 counts there, too, a
+request it throws away because `parked-packet-limit` (default 256, which
+SpatiumDDI does not change) requests are already parked, and an HA pair parks
+a request while the partner takes its lease update. Measured on a
+hot-standby pair: 2,000 REQUESTs with the standby paused,
+`pkt4-queue-full` 1,744 (2,000 less 256), although the 1,024-packet queue is
+not what ran out; the same 2,000 with the standby running added nothing.
+Those are lost requests and the alert fires on them, but the cause is the
+partner, not the CPU.
+
+**On a Kea without the statistic** (3.0.x) it is derived, and the rest of
+this section describes that. The agent decides by whether the statistic is
+there, not by Kea's version.
 
 ```
 queue_evicted = DHCPv4 arrivals − DHCPv4 socket_drop − pkt4-received
@@ -1492,6 +1519,20 @@ fingerprint sniffer, so nothing new is granted. The filter counts:
   evicted;
 - in `udp` mode (`dhcp_socket_mode: relay`) unicast only, because Kea's
   UDP sockets are bound to interface addresses and never see a broadcast.
+
+*Only where Kea has a socket* (#6282). The configuration says which
+interfaces Kea was asked to serve, not which it opened. An interface that
+was down when Kea loaded its configuration, and came up with its addresses
+unchanged, has no socket until something opens one: nothing reads the
+requests that arrive there, and the subtraction counted them as evicted, with
+an alert that blamed the CPU. (A Kea with `pkt4-queue-full` cannot count
+them: it never read them.) An interface is counted only while Kea holds a UDP socket on its address
+and port 67 (`/proc/net/udp`, sockets of the agent's own user; Kea has one
+in both socket modes). Requests on any other interface are not counted as
+loss, and the agent logs `kea_not_listening` with the interface names when
+that set changes. Kea's own log says why it has no socket
+(`DHCPSRV_OPEN_SOCKET_FAIL`). The packet-loss alert does not cover this: an
+operator whose clients on one interface get no address should look there.
 
 > **Why not an nftables counter.** The issue proposed one on the
 > appliance. Reading it needs `CAP_NET_ADMIN`, which neither the DHCP pod
@@ -1556,8 +1597,8 @@ quiet between them, like the gate load) an eviction is counted exactly,
 one bucket after it happened. A delivery path on which Kea
 receives packets the filter does not count can only lower the estimate.
 
-*NULL is unmeasured, as everywhere above.* `queue_evicted` is NULL when
-the agent cannot open the raw socket (no `CAP_NET_RAW`), on a DHCPv6-only
+*NULL is unmeasured, as everywhere above.* A derived `queue_evicted` is NULL
+when the agent cannot open the raw socket (no `CAP_NET_RAW`), on a DHCPv6-only
 server (it counts DHCPv4 only), when `socket_drop` was not measured, and for
 the bucket in which the counting socket was (re)opened because Kea's interfaces, their addresses or the socket mode
 changed. It is also NULL when Kea's interfaces resolve to more than 200
@@ -1635,6 +1676,28 @@ How the kill is seen depends on the deployment:
 > selection is narrowed to the servers the caller may read — so an HA pair's
 > two halves read as one time-ordered stream. See
 > [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
+
+### Interfaces that come and go (#6154)
+
+The agent's passive listeners (new-device watch, DHCP fingerprints, Router
+Advertisements, DISCOVER watch) set to `any` hear every interface but
+loopback, including one added later or one that was down and returns; a named
+interface is heard again when it comes back. A lost interface is logged once
+(`dhcp_listen_interface_lost`, then `dhcp_listen_interface_back`).
+
+Kea opens its own sockets only when it loads a configuration, and skips an
+interface that is down or has no carrier at that moment. Once the interface
+has been usable for 10 seconds, the agent has Kea retry its skipped sockets
+(`interface-add`, sent Kea's own interface list, so the configuration does not
+change), without a reload, so the other sockets, the leases and the HA state are
+untouched. A socket that does not open (UDP 67 held by another process) is
+logged as `dhcp_interface_socket_not_added` and tried again, ever more slowly,
+at most five minutes apart. A changed address set still draws a reload (#4428).
+
+Kea 3.2.1 itself uses a full CPU core once an interface it has a socket on is
+set administratively down or removed, and goes on doing so after the interface
+is up again, until a DHCP packet arrives there or Kea reloads. A lost carrier
+(cable out) does not cause it.
 
 ## 4e. DISCOVER-flood detection (#4737)
 
@@ -1805,6 +1868,20 @@ Each DHCP server is managed by an **SpatiumDDI Agent** — a lightweight sidecar
 3. Agent reports lease events back to SpatiumDDI API in real time
 4. Agent writes a "last successful sync" timestamp to local disk
 
+**When the container starts
+([#6308](https://github.com/spatiumnorth/spatiumddi/issues/6308)):**
+Kea comes up on the image's idle configuration, which listens on no
+interface, and answers nobody until the agent has applied the cached bundle
+(or, on a server with no cache, the first one from the control plane). A
+client that renews in that moment hears nothing and asks again. A daemon
+whose control socket does not answer at that moment is asked again after each
+poll of the control plane until it takes the configuration. Before #6308 the
+idle DHCPv4 configuration listened on every interface with no subnet, so
+such a client was refused with a DHCPNAK and dropped its address. A server
+with no usable configuration (never configured, cache lost or refused with no
+previous good one) stays silent, and on the appliance its Kea pod stays not
+Ready.
+
 **When control plane is unreachable:**
 1. Agent detects connectivity failure after 3 consecutive failed polls
 2. Agent logs: `"Control plane unreachable — operating from cached config"`
@@ -1898,7 +1975,11 @@ the agent's bookkeeping. The `-t` check rejects *without* disturbing the
 running daemon, so Kea itself is fine either way — but the refused document
 has already been written to those paths, and that file is what Kea reads on
 its next start. Leaving it turns a rejected apply into a crash loop the next
-time the container restarts.
+time the container restarts. When there is no previous bundle to re-render
+(or Kea refuses that one too), the file of every daemon that refused the
+render, or that it could not be checked for, is put back as it was: on a
+fresh server the idle configuration that answers nobody
+([#6308](https://github.com/spatiumnorth/spatiumddi/issues/6308)).
 
 Before #882 a refused config was reported as a **success**: the loop advanced
 its etag, called `_record_success()`, logged `dhcp_config_applied` and stamped
@@ -2293,6 +2374,10 @@ While the scheduled pull (or another Sync) is reconciling the same server, `sync
 ### 15.5 Scope auto-import
 
 The first lease pull against a Windows DHCP server also imports its scopes — scopes found on the server but not in SpatiumDDI are created with their options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
+
+### 15.5a When a write fails
+
+A scope, reservation or exclusion save that Windows refuses changes nothing: SpatiumDDI reads each target before writing and puts back what a failed write had already changed, on every server of the group. The error says if a server could not be put back or checked (#6182). An IP address import works row by row: a row whose reservation Windows refuses is not stored as Static DHCP (a new address is stored as `allocated`, an existing one keeps its earlier status and MAC), and the row is listed in the result's errors (#6177).
 
 ### 15.6 Not yet (Path B full CRUD)
 

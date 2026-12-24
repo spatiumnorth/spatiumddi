@@ -24,10 +24,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import structlog
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
+from app.db import task_connect_args
 from app.models.domain import Domain
 from app.services.dns.name_scope import classify_zone_name
 from app.services.rdap import (
@@ -38,6 +42,45 @@ from app.services.rdap import (
 )
 
 logger = structlog.get_logger(__name__)
+
+DnssecStatus = Literal["signed", "unsigned", "unknown"]
+
+
+async def forget_unanswered_dnssec(db_url: str) -> None:
+    """After a backup restore: an archive from before #6255 stores ``false``
+    for domains no registry had answered for. Put them back to NULL and drop
+    the alert baselines recorded from that ``false``.
+
+    Migration ``7c4031f46ffc`` does the same on an upgrade. It cannot be relied on here:
+    a selective restore loads old rows into the current schema.
+    """
+    engine = create_async_engine(db_url, poolclass=NullPool, connect_args=task_connect_args())
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE domain SET dnssec_signed = NULL WHERE NOT dnssec_signed "
+                    "AND (whois_data IS NULL OR jsonb_typeof(whois_data) = 'null')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "DELETE FROM alert_event e USING alert_rule r, domain d "
+                    "WHERE r.id = e.rule_id AND r.rule_type = 'domain_dnssec_status_changed' "
+                    "AND e.subject_id = d.id::text AND d.dnssec_signed IS NULL "
+                    "AND e.last_observed_value->>'from' IS NULL"
+                )
+            )
+    finally:
+        await engine.dispose()
+
+
+def dnssec_status(dnssec_signed: bool | None) -> DnssecStatus:
+    """The column as API clients and the Copilot read it. ``unknown`` until a
+    registry has answered (#6255)."""
+    if dnssec_signed is None:
+        return "unknown"
+    return "signed" if dnssec_signed else "unsigned"
 
 
 def whois_na_reason(whois_state: str, name_scope: str) -> str | None:
@@ -75,8 +118,9 @@ class DomainRefreshResult:
     nameserver_drift_before: bool
     nameserver_drift_after: bool
     nameserver_drift_changed: bool
-    dnssec_signed_before: bool
-    dnssec_signed_after: bool
+    # None until a registry has answered (#6255).
+    dnssec_signed_before: bool | None
+    dnssec_signed_after: bool | None
     dnssec_signed_changed: bool
 
     @property
@@ -118,7 +162,7 @@ async def refresh_one_domain(
     state_before = domain.whois_state
     registrar_before = domain.registrar
     drift_before = bool(domain.nameserver_drift)
-    dnssec_before = bool(domain.dnssec_signed)
+    dnssec_before = domain.dnssec_signed
 
     # #986 — a name with no registry behind it can never have RDAP data.
     # Skip the call rather than making it and reporting "no RDAP server"
@@ -222,7 +266,7 @@ async def refresh_one_domain(
             nameserver_drift_after=bool(domain.nameserver_drift),
             nameserver_drift_changed=(drift_before != bool(domain.nameserver_drift)),
             dnssec_signed_before=dnssec_before,
-            dnssec_signed_after=bool(domain.dnssec_signed),
+            dnssec_signed_after=domain.dnssec_signed,
             dnssec_signed_changed=False,
         )
 
@@ -259,7 +303,7 @@ async def refresh_one_domain(
     state_after = domain.whois_state
     registrar_after = domain.registrar
     drift_after = bool(domain.nameserver_drift)
-    dnssec_after = bool(domain.dnssec_signed)
+    dnssec_after = domain.dnssec_signed
 
     return DomainRefreshResult(
         rdap_reachable=parsed is not None,
@@ -278,7 +322,8 @@ async def refresh_one_domain(
         nameserver_drift_changed=(drift_before != drift_after),
         dnssec_signed_before=dnssec_before,
         dnssec_signed_after=dnssec_after,
-        dnssec_signed_changed=(parsed is not None and dnssec_before != dnssec_after),
+        # The first answer is not a change: there was nothing to change from.
+        dnssec_signed_changed=(dnssec_before is not None and dnssec_before != dnssec_after),
     )
 
 
@@ -305,7 +350,10 @@ def build_refresh_audit_payload(domain: Domain, result: DomainRefreshResult) -> 
 
 
 __all__ = [
+    "DnssecStatus",
     "DomainRefreshResult",
+    "dnssec_status",
+    "forget_unanswered_dnssec",
     "refresh_one_domain",
     "build_refresh_audit_payload",
 ]

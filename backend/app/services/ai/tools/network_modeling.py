@@ -33,7 +33,7 @@ from app.models.vrf import VRF
 from app.services.ai.tools.base import register_tool
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
-from app.services.domain_refresh import whois_na_reason
+from app.services.domain_refresh import dnssec_status, whois_na_reason
 
 
 def _try_uuid(value: str) -> uuid.UUID | None:
@@ -214,7 +214,10 @@ class ListDomainsArgs(BaseModel):
         "DNSSEC, nameserver drift). Filterable by name / registrant "
         "substring, expiring-soon window, or nameserver drift. "
         "whois_state 'n/a' means no lookup is possible; whois_na_reason "
-        "says why (e.g. no_rdap_service for .edu). Use "
+        "says why (e.g. no_rdap_service for .edu). "
+        "dnssec_status 'unknown' (dnssec_signed null) means no registry has "
+        "answered for the domain, so never report it as unsigned; its null "
+        "registrar / expiry mean not looked up, not absent. Use "
         "for questions about who registered example.com, when it "
         "expires, or which domains are about to lapse."
     ),
@@ -252,7 +255,9 @@ async def list_domains(db: AsyncSession, user: User, args: ListDomainsArgs) -> l
             "registered_at": r.registered_at.isoformat() if r.registered_at else None,
             "expires_at": r.expires_at.isoformat() if r.expires_at else None,
             "last_renewed_at": r.last_renewed_at.isoformat() if r.last_renewed_at else None,
+            # null, not false, until a registry has answered (#6255).
             "dnssec_signed": r.dnssec_signed,
+            "dnssec_status": dnssec_status(r.dnssec_signed),
             "nameserver_drift": r.nameserver_drift,
             "expected_nameservers": list(r.expected_nameservers or []),
             "actual_nameservers": list(r.actual_nameservers or []),

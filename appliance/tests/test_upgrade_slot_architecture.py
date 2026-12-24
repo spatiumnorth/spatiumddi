@@ -205,7 +205,9 @@ def test_the_refusal_is_between_the_write_and_the_bootloader() -> None:
     # bootable is written, and anchoring on it fails a correctly-placed
     # check. The real mutation is the grub render.
     render = body.index('"spatium-grub-render"')
-    sidecar = body.index("sync_slot_versions()")
+    # The last call: the one before the dd publishes "incomplete" (#6071),
+    # never the written image's version.
+    sidecar = body.rindex("sync_slot_versions()")
     assert write < refusal, "the architecture cannot be known before the image is written"
     assert refusal < render, (
         "the refusal must come BEFORE grub.cfg is re-rendered — after it, "

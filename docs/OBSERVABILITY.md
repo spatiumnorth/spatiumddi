@@ -1073,22 +1073,31 @@ and `d` the cumulative drops, so `r` close to `rb` during a burst is a buffer
 about to overflow.
 
 `queue_evicted` (#2889) is loss as well: DHCPv4 requests Kea read and then
-evicted from its full multi-threading packet queue during a burst. Kea keeps
-no statistic for it, so the agent derives it from DHCPv4 arrivals at Kea's
-intake (counted by a BPF-filtered `AF_PACKET` socket of its own), less the
-DHCPv4 share of `socket_drop`, less `pkt4-received`. The alert and the
-dashboard add it to `socket_drop`. See
+evicted from its full multi-threading packet queue during a burst. Where Kea
+publishes `pkt4-queue-full` (3.2.1, which the images ship) the agent reports
+that, and takes it out of `receive_drop`, where Kea counts it too (#6297). That
+statistic also counts requests Kea drops at its parked-packet limit, which an
+HA pair reaches when the partner stalls. A
+Kea without the statistic (3.0.x) keeps no count, so the agent derives one from
+DHCPv4 arrivals at Kea's intake (counted by a BPF-filtered `AF_PACKET` socket
+of its own), less the DHCPv4 share of `socket_drop`, less `pkt4-received`. The
+alert and the dashboard add it to `socket_drop`. Buckets stored by an agent
+older than #6297 on Kea 3.2.1 keep the evictions in `receive_drop`, with
+`queue_evicted` 0. DHCPv6 evictions (`pkt6-queue-full`) are not reported:
+kea-dhcp6's statistics are not polled. See
 [`DHCP.md` §4c](features/DHCP.md#counting-what-the-queue-evicts-2889).
 
 `receive_drop` is Kea's own `pkt4/6-receive-drop` — packets it read and then
-discarded — and is **context, not a fault**: it counts deliberate drops too.
+discarded — less any queue eviction, and is **context, not a fault**: it counts
+deliberate drops too.
 Verified against kea-dhcp4 3.0.3, a client matching a `DROP` client-class
 increments it once per packet, and a `DROP` class is exactly what the shipped
 DHCP MAC blocklist renders. See [`DHCP.md` §4c](features/DHCP.md).
 
 **All three are nullable, and NULL means UNMEASURED.** `queue_evicted` is
-also NULL when the agent cannot open a raw socket, on a DHCPv6-only server,
-and for the bucket in which its counting socket reopened. (The minute in
+also NULL on a DHCPv6-only server and, where it is derived, when the agent
+cannot open a raw socket and for the bucket in which its counting socket
+reopened. (The minute in
 which the agent starts or Kea restarts has no bucket at all, for any counter.) An agent older than #980,
 or one whose runtime cannot read `/proc/net/udp` (or, in raw mode, Kea's
 AF_PACKET sockets), reports no `socket_drop`.
@@ -1447,7 +1456,7 @@ threat-analytics rules.
 | `rogue_ra` | Unexpected IPv6 Router Advertisement on a monitored segment (#524) — the passive RA sniffer observed an RA whose `(group, source_ip, source_mac)` identity isn't an allowlisted router. Seeded **disabled** (needs `DHCP_RA_SNIFFER_ENABLED` + the `ipv6.router_advertisements` module). |
 | `ip_blocklisted` | An IP in scope for DNSBL monitoring appears on a curated RBL (#528) — a **latch** rule that auto-resolves when the IP is delisted or de-scoped. Gated on the `security.dnsbl` module + the `dnsbl_monitoring_enabled` sweep switch. |
 | `wol_wake_failed` | A Wake-on-LAN schedule's latest **finalised** run (`verify_state='done'`, started within `threshold_days`, default 1) left SENT hosts unconfirmed, **and** a fresh passive re-check still can't see them (#596). Subject is the **schedule**, not the run — a 15-minute schedule would otherwise open ~96 events a day; the one event carries the blast-radius rollup. The re-check is what makes it recovery-aware: as stragglers boot and any subsystem stamps `IPAddress.last_seen_at`, the matcher stops matching and the shared loop auto-resolves — no bespoke resolve path. A clean next run, or the failing run ageing out of the window, resolves it too. Ad-hoc single-host wakes (`wol_run.schedule_id IS NULL`) never match: they have no schedule subject, and surface through History + the `find_wol_wake_failures` copilot tool instead. Per-schedule mute via `wol_schedule.verify_alert_enabled`. Seeded **disabled** (needs post-wake verify armed on a schedule). |
-| `domain_expiring` / `domain_nameserver_drift` / `domain_registrar_changed` / `domain_dnssec_status_changed` | Registry-side domain signals (#87). The two transition-once rules latch their value into `last_observed_value` JSONB so a single flip fires exactly one event auto-resolved after 7 d. |
+| `domain_expiring` / `domain_nameserver_drift` / `domain_registrar_changed` / `domain_dnssec_status_changed` | Registry-side domain signals (#87). The two transition-once rules latch their value into `last_observed_value` JSONB so a single flip fires exactly one event auto-resolved after 7 d. A domain no registry has answered for is neither a baseline nor a change. |
 | `circuit_term_expiring` / `circuit_status_changed` | WAN circuit alerts (#93). Status-changed only fires on `suspended` / `decom` transitions and auto-resolves after 7 d. |
 | `service_term_expiring` / `service_resource_orphaned` | Service-catalog alerts (#94). Orphan-sweep walks `network_service_resource` join rows whose target was deleted. |
 | `compliance_change` | Audit-log scanner rule type (#105). One event per mutation against a classification-flagged subnet (or descendant IP / DHCP scope). Params: `classification` (one of `pci_scope` / `hipaa_scope` / `internet_facing`) and `change_scope` (one of `any_change` / `create` / `delete`). Watermark column on the rule baselines to `now()` on first run so historical audit history doesn't retro-page operators. Resource resolution falls back to `audit_log.old_value.subnet_id` for delete actions where the live row no longer exists. Three disabled seed rules ship at first boot (PCI / HIPAA / internet-facing). Auto-resolves after 24 h. |
