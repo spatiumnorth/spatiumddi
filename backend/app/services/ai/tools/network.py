@@ -24,6 +24,7 @@ from app.models.network import (
     NetworkFdbEntry,
     NetworkInterface,
 )
+from app.services.ai.address_args import OptionalIpArg
 from app.services.ai.tools.base import register_tool
 from app.services.ai.uuid_args import OptionalUuidArg
 from app.services.audit_redact import redact_audit_value
@@ -306,7 +307,7 @@ async def get_audit_history(
 
 
 class FindSwitchportArgs(BaseModel):
-    ip: str | None = Field(
+    ip: OptionalIpArg = Field(
         default=None,
         description=(
             "IPv4 / IPv6 address to look up. Resolved to a MAC via "

@@ -32,6 +32,7 @@ from app.models.ipam import Subnet
 from app.models.metrics import DHCPMetricSample
 from app.services.agents.instance_ownership import duplicate_active as duplicate_agent_active
 from app.services.agents.memory_status import fresh_memory_status
+from app.services.ai.address_args import OptionalIpArg, OptionalMacArg
 from app.services.ai.tools.base import register_tool
 from app.services.ai.uuid_args import OptionalUuidArg
 from app.services.dhcp.deny_filter import server_deny_entries
@@ -170,11 +171,11 @@ async def list_dhcp_scopes(
 class FindDHCPLeasesArgs(BaseModel):
     server_id: OptionalUuidArg = None
     scope_id: OptionalUuidArg = None
-    mac_address: str | None = Field(
+    mac_address: OptionalMacArg = Field(
         default=None,
         description="Filter by exact MAC address.",
     )
-    ip_address: str | None = Field(
+    ip_address: OptionalIpArg = Field(
         default=None,
         description="Filter by exact IP address.",
     )
@@ -429,8 +430,8 @@ async def list_dhcp_pools(
 
 class ListDHCPStaticsArgs(BaseModel):
     scope_id: OptionalUuidArg = Field(default=None, description="Filter to one DHCP scope by UUID.")
-    mac_address: str | None = Field(default=None, description="Exact MAC address match.")
-    ip_address: str | None = Field(default=None, description="Exact IP address match.")
+    mac_address: OptionalMacArg = Field(default=None, description="Exact MAC address match.")
+    ip_address: OptionalIpArg = Field(default=None, description="Exact IP address match.")
     hostname_contains: str | None = Field(
         default=None, description="Substring match on the hostname."
     )
@@ -743,7 +744,7 @@ async def list_phone_profiles(
 
 class ListDHCPMACBlocksArgs(BaseModel):
     group_id: OptionalUuidArg = Field(default=None, description="Filter by DHCP server group UUID.")
-    mac_address: str | None = Field(default=None, description="Exact MAC match.")
+    mac_address: OptionalMacArg = Field(default=None, description="Exact MAC match.")
     enabled: bool | None = Field(default=None, description="Filter by ``enabled`` flag.")
     reason: str | None = Field(
         default=None,
@@ -1272,7 +1273,7 @@ class FindDHCPLeaseHistoryArgs(BaseModel):
     mac_address: str | None = Field(
         default=None, description="Substring match on MAC (any separator form)."
     )
-    ip_address: str | None = Field(default=None, description="IP or CIDR.")
+    ip_address: OptionalIpArg = Field(default=None, description="IP or CIDR.")
     hostname_search: str | None = Field(default=None, description="Hostname substring.")
     lease_state: str | None = Field(
         default=None, description="expired | released | declined | removed | superseded."

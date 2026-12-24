@@ -31,6 +31,7 @@ from app.models.dns import (
     DNSZoneUpdateAcl,
 )
 from app.services.agents.memory_status import fresh_memory_status
+from app.services.ai.address_args import ResolverList
 from app.services.ai.operations_writes import (
     AddDnsTrustAnchorArgs,
     DeleteDnsTrustAnchorArgs,
@@ -707,7 +708,7 @@ class ForwardDnsArgs(BaseModel):
             "operator explicitly wants every record at the name."
         ),
     )
-    servers: list[str] | None = Field(
+    servers: ResolverList | None = Field(
         default=None,
         description=(
             "Optional resolver IPs (e.g. ['10.0.0.53']). Defaults to "
@@ -794,7 +795,7 @@ class ReverseDnsArgs(BaseModel):
         ...,
         description="IPv4 or IPv6 address. Built into the appropriate ``in-addr.arpa`` / ``ip6.arpa`` query.",
     )
-    servers: list[str] | None = Field(
+    servers: ResolverList | None = Field(
         default=None,
         description="Optional resolver IPs (see ``forward_dns``).",
     )

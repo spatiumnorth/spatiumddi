@@ -37,6 +37,7 @@ from app.models.multicast import (
     MulticastMembership,
 )
 from app.models.vrf import VRF
+from app.services.ai.address_args import OptionalIpArg
 from app.services.ai.tools.base import register_tool
 from app.services.ai.uuid_args import OptionalUuidArg
 
@@ -46,7 +47,7 @@ from app.services.ai.uuid_args import OptionalUuidArg
 class FindMulticastGroupArgs(BaseModel):
     space_id: OptionalUuidArg = Field(default=None, description="Filter by parent IPSpace UUID.")
     domain_id: OptionalUuidArg = Field(default=None, description="Filter by PIM domain UUID.")
-    address: str | None = Field(
+    address: OptionalIpArg = Field(
         default=None,
         description=(
             "Exact-match filter on the multicast address (e.g. "
