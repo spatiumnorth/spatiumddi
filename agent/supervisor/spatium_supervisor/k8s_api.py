@@ -2091,6 +2091,371 @@ def reclone_stuck_postgres_instances(
     return out
 
 
+# #6325 — a half-made replica that keeps the primary from coming back.
+#
+# While ANY Job of a CloudNativePG Cluster is unfinished, the operator returns
+# before it creates or re-attaches a pod (1.30.1,
+# internal/controller/cluster_controller.go: ``runningJobNames``). So when the
+# primary's pod is evicted while the ``join`` Job of a new replica cannot start
+# its pod, the Job waits for the primary (it clones from it) and the primary
+# waits for the Job: the database stays down until someone deletes the Job. A
+# ``join`` pod that did start is no better off: with no primary it logs "DB not
+# available, will retry" with no limit, and runs for ever.
+# CNPG 1.31 drops the Job but keeps the same gate for a Pending instance pod
+# (``allInstancesAreActive``), so a bump does not cure it.
+_CNPG_PVC_STATUS_ANNOTATION = "cnpg.io/pvcStatus"
+_CNPG_PVC_INITIALIZING = "initializing"
+_CNPG_PVC_READY = "ready"
+_CNPG_INSTANCE_ROLE_LABEL = "cnpg.io/instanceRole"
+_CNPG_PENDING_FAILOVER = "pending"
+# The Job roles that build a replica from the primary. ``snapshot-recovery``
+# also bootstraps a first primary from a volume snapshot; that one is told
+# apart by its instance being the Cluster's primary.
+_CNPG_REPLICA_JOB_ROLES = frozenset({"join", "snapshot-recovery"})
+# How long the primary's pod must have been absent, with the Job's pod not
+# running, before the Job is deleted; and the least time between two deletes.
+BLOCKING_JOIN_AFTER_S = 300
+BLOCKING_JOIN_MIN_INTERVAL_S = 600
+# Two sightings further apart than this are not one unbroken wait.
+_BLOCKING_JOIN_MAX_GAP_S = 180
+_CONTROL_PLANE_NODE_LABEL = "node-role.kubernetes.io/control-plane"
+
+
+@dataclass
+class BlockingJoinSighting:
+    """A Job seen keeping the primary away: when first, and when last."""
+
+    since: float
+    last: float
+
+
+@dataclass
+class BlockingJoinRepair:
+    """What one :func:`repair_join_blocked_primary` call saw and did.
+
+    ``job`` is the replica Job found keeping an absent primary away, and
+    ``seconds`` how long it has; ``held`` says why nothing is being done
+    about an unfinished Job that otherwise would qualify; ``deleted_claims``
+    and ``deleted_job`` are what was removed."""
+
+    job: str = ""
+    primary: str = ""
+    seconds: int = 0
+    pod_state: str = ""
+    held: str = ""
+    deleted_claims: list[str] = field(default_factory=list)
+    deleted_job: str = ""
+    error: str | None = None
+
+
+def _get_items(path: str) -> list[dict]:
+    """The ``items`` of a list request; ``RuntimeError`` when it failed, so
+    that a failed read is never taken for an empty list."""
+    status, resp = _request("GET", path)
+    if status != 200:
+        raise RuntimeError(f"kubeapi GET {path}: status {status}: {resp[:200]!r}")
+    try:
+        items = json.loads(resp).get("items")
+    except (ValueError, AttributeError) as exc:
+        raise RuntimeError(f"kubeapi GET {path}: unparseable list") from exc
+    return items or []
+
+
+def _job_finished(job: dict) -> bool:
+    """CNPG's own test (``JobHasOneCompletion``): the Job has succeeded."""
+    want = (job.get("spec") or {}).get("completions")
+    got = (job.get("status") or {}).get("succeeded") or 0
+    return got >= (1 if want is None else want)
+
+
+def _join_pod_progressing(pod: dict) -> bool:
+    """True when a Job pod can still get somewhere with no primary: it has
+    succeeded, or it runs a container (init containers included) and is not a
+    streaming ``join`` (a ``snapshot-recovery`` reads its snapshot, not the
+    primary). A pod being deleted does not count: its containers are going
+    away, or its node is gone and the status is the last one it sent."""
+    meta = pod.get("metadata") or {}
+    if meta.get("deletionTimestamp"):
+        return False
+    status = pod.get("status") or {}
+    if status.get("phase") == "Succeeded":
+        return True
+    if (meta.get("labels") or {}).get(_CNPG_JOB_ROLE_LABEL) == "join":
+        return False
+    return any(
+        "running" in (c.get("state") or {})
+        for key in ("initContainerStatuses", "containerStatuses")
+        for c in status.get(key) or []
+    )
+
+
+def _join_pod_state(pods: list[dict]) -> str:
+    """One line for the journal on the state of the Job's pod."""
+    for pod in pods:
+        if (pod.get("metadata") or {}).get("deletionTimestamp"):
+            continue
+        status = pod.get("status") or {}
+        for c in status.get("containerStatuses") or []:
+            reason = ((c.get("state") or {}).get("waiting") or {}).get("reason")
+            if reason:
+                return f"{status.get('phase')}: {reason}"
+        if not (pod.get("spec") or {}).get("nodeName"):
+            return f"{status.get('phase')}: not scheduled"
+        return str(status.get("phase"))
+    return "no pod"
+
+
+def _is_ready_instance(pod: dict) -> bool:
+    labels = (pod.get("metadata") or {}).get("labels") or {}
+    return not labels.get(_CNPG_JOB_ROLE_LABEL) and _pod_ready(pod)
+
+
+def is_blocking_join_actor(node_name: str) -> bool:
+    """True on the one node that may repair: the first, by name, of the
+    control-plane nodes that are Ready. Not the seed as such: its node going
+    away is one of the ways the primary is lost. ``RuntimeError`` when the
+    node list cannot be read."""
+    ready = []
+    for node in _get_items("/api/v1/nodes"):
+        meta = node.get("metadata") or {}
+        if (meta.get("labels") or {}).get(_CONTROL_PLANE_NODE_LABEL) != "true":
+            continue
+        conditions = (node.get("status") or {}).get("conditions") or []
+        if any(
+            c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
+        ):
+            ready.append(str(meta.get("name") or ""))
+    return bool(ready) and min(ready) == node_name
+
+
+def _delete_exact(path: str, meta: dict, **extra: Any) -> None:
+    """DELETE the object that was read, not a later one of the same name, and
+    only if it has not changed since (409 otherwise)."""
+    preconditions = {
+        key: meta[key] for key in ("uid", "resourceVersion") if meta.get(key)
+    }
+    status, resp = _request(
+        "DELETE",
+        path,
+        body=json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "DeleteOptions",
+                "preconditions": preconditions,
+                **extra,
+            }
+        ).encode(),
+        content_type="application/json",
+    )
+    if status not in (200, 202, 404):
+        raise RuntimeError(f"kubeapi DELETE {path}: status {status}: {resp[:200]!r}")
+
+
+def repair_join_blocked_primary(
+    tracker: dict[str, BlockingJoinSighting],
+    *,
+    now: float,
+    node_name: str,
+    last_action: float | None = None,
+    namespace: str = "spatium",
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+) -> BlockingJoinRepair:
+    """Delete the replica Job that keeps an absent primary from being
+    re-created. ``tracker`` is the caller's state across calls (mutated in
+    place, keyed by Job uid); ``now`` and ``last_action`` are monotonic.
+
+    Every one of these must hold, on every call for
+    :data:`BLOCKING_JOIN_AFTER_S`:
+
+    * the Cluster has an unfinished ``join`` / ``snapshot-recovery`` Job, and
+      no unfinished Job of another kind;
+    * the Cluster is not being deleted, hibernated, fenced or set aside from
+      reconciliation, names a primary that is not the Job's instance, and has
+      no switchover or failover under way (current and target primary agree);
+    * no pod of that primary exists, so no primary is up and none is on its
+      way, and no other instance is Ready;
+    * the primary's data claim is Bound and marked ``ready``: it has been a
+      working instance (not one still being installed or restored);
+    * no Job pod has succeeded, and none runs that could still finish: a
+      running ``join`` streams from the primary that is not there, so it
+      cannot; a running ``snapshot-recovery`` is left alone.
+
+    A failed read neither counts nor starts the wait again: the apiserver of an
+    overloaded host fails one now and then, and five clean minutes may never
+    come. Two successful checks more than :data:`_BLOCKING_JOIN_MAX_GAP_S`
+    apart are not one wait. Then, on the one acting node and at most once per
+    :data:`BLOCKING_JOIN_MIN_INTERVAL_S`: the joining instance's claims still
+    that the Job mounts and that are still marked ``initializing`` are deleted,
+    then the Job. Such a claim holds an unfinished copy of the primary and
+    never served; left behind without its Job, the operator waits for it for
+    ever once the primary is back ("Selected PVC is not ready yet"), and the
+    replica is never built. A claim marked anything else is never touched. Claims go first, so a failure in
+    between leaves the Job, and the next call finishes both.
+    """
+    base = f"/api/v1/namespaces/{quote(namespace)}"
+    jobs_base = f"/apis/batch/v1/namespaces/{quote(namespace)}/jobs"
+    selector = quote(f"{_CNPG_CLUSTER_LABEL}={cluster_name}", safe="")
+    out = BlockingJoinRepair()
+    try:
+        unfinished = [
+            job
+            for job in _get_items(f"{jobs_base}?labelSelector={selector}")
+            if not _job_finished(job)
+            and not (job.get("metadata") or {}).get("deletionTimestamp")
+        ]
+        if not unfinished:
+            tracker.clear()
+            return BlockingJoinRepair()
+        cr_path = (
+            f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+            f"/clusters/{quote(cluster_name)}"
+        )
+        status, resp = _request("GET", cr_path)
+        if status == 404:
+            tracker.clear()
+            return BlockingJoinRepair()
+        if status != 200:
+            raise RuntimeError(
+                f"kubeapi GET {cr_path}: status {status}: {resp[:200]!r}"
+            )
+        cr = json.loads(resp)
+        pods = _get_items(f"{base}/pods?labelSelector={selector}")
+
+        cr_meta = cr.get("metadata") or {}
+        cr_status = cr.get("status") or {}
+        annotations = cr_meta.get("annotations") or {}
+        current = str(cr_status.get("currentPrimary") or "")
+        target = str(cr_status.get("targetPrimary") or "")
+        primaries = {current, target} - {"", _CNPG_PENDING_FAILOVER}
+        if any(str((p.get("metadata") or {}).get("name")) in primaries for p in pods):
+            tracker.clear()  # a primary is up, or its pod is on the way
+            return BlockingJoinRepair()
+
+        job = min(unfinished, key=lambda j: str(j["metadata"].get("name")))
+        meta = job.get("metadata") or {}
+        name = str(meta.get("name") or "")
+        labels = meta.get("labels") or {}
+        instance = str(labels.get(_CNPG_INSTANCE_LABEL) or "")
+        out.job, out.primary = name, current
+
+        def held(why: str) -> BlockingJoinRepair:
+            tracker.clear()
+            out.held = why
+            return out
+
+        if cr_meta.get("deletionTimestamp"):
+            return held("the Cluster is being deleted")
+        if (
+            annotations.get("cnpg.io/hibernation") == "on"
+            or annotations.get("cnpg.io/reconciliationLoop") == "disabled"
+            or annotations.get("cnpg.io/fencedInstances") not in (None, "", "[]")
+        ):
+            return held("the Cluster is hibernated, fenced or not being reconciled")
+        if not current:
+            return held("the Cluster names no primary (being installed or restored)")
+        if current != target:
+            return held("a switchover or failover is under way")
+        if any(_is_ready_instance(p) for p in pods):
+            return held("another instance is Ready")
+        roles = {
+            str((j.get("metadata") or {}).get("labels", {}).get(_CNPG_JOB_ROLE_LABEL))
+            for j in unfinished
+        }
+        if not roles <= _CNPG_REPLICA_JOB_ROLES:
+            return held(
+                f"an unfinished Job is not a replica join ({', '.join(sorted(roles))})"
+            )
+        if not instance or instance in primaries:
+            return held("the unfinished Job builds the primary itself")
+
+        job_pods = [
+            p
+            for p in pods
+            if ((p.get("metadata") or {}).get("labels") or {}).get(_CNPG_JOB_ROLE_LABEL)
+        ]
+        if any(_join_pod_progressing(p) for p in job_pods):
+            return held("the Job can still finish without the primary")
+
+        claims = _get_items(f"{base}/persistentvolumeclaims")
+        by_name = {str((c.get("metadata") or {}).get("name")): c for c in claims}
+        for primary in sorted(primaries):
+            claim = by_name.get(primary)
+            claim_meta = (claim or {}).get("metadata") or {}
+            if (
+                claim is None
+                or claim_meta.get("deletionTimestamp")
+                or (claim.get("status") or {}).get("phase") != "Bound"
+                or (claim_meta.get("annotations") or {}).get(
+                    _CNPG_PVC_STATUS_ANNOTATION
+                )
+                != _CNPG_PVC_READY
+            ):
+                return held(
+                    f"the primary's volume claim {primary} is not there and ready"
+                )
+
+        out.pod_state = _join_pod_state(
+            [
+                p
+                for p in job_pods
+                if p["metadata"]["labels"].get(_CNPG_INSTANCE_LABEL) == instance
+            ]
+        )
+        uid = str(meta.get("uid") or name)
+        for gone in set(tracker) - {uid}:
+            tracker.pop(gone)
+        seen = tracker.get(uid)
+        if seen is None or now - seen.last > _BLOCKING_JOIN_MAX_GAP_S:
+            seen = tracker[uid] = BlockingJoinSighting(now, now)
+        seen.last = now
+        out.seconds = int(now - seen.since)
+        if out.seconds < BLOCKING_JOIN_AFTER_S:
+            return out
+        if not is_blocking_join_actor(node_name):
+            out.held = "another control-plane node does the repair"
+            return out
+        if last_action is not None and now - last_action < BLOCKING_JOIN_MIN_INTERVAL_S:
+            out.held = "a Job was deleted less than 10 minutes ago"
+            return out
+
+        spec = ((job.get("spec") or {}).get("template") or {}).get("spec") or {}
+        mounted = {
+            str((v.get("persistentVolumeClaim") or {}).get("claimName"))
+            for v in spec.get("volumes") or []
+        }
+        for claim in claims:
+            claim_meta = claim.get("metadata") or {}
+            claim_name = str(claim_meta.get("name") or "")
+            labels = claim_meta.get("labels") or {}
+            status_note = (claim_meta.get("annotations") or {}).get(
+                _CNPG_PVC_STATUS_ANNOTATION
+            )
+            if (
+                claim_name not in mounted
+                or labels.get(_CNPG_CLUSTER_LABEL) != cluster_name
+                or labels.get(_CNPG_INSTANCE_LABEL) != instance
+                or labels.get(_CNPG_INSTANCE_ROLE_LABEL) == "primary"
+                or status_note != _CNPG_PVC_INITIALIZING
+                or claim_meta.get("deletionTimestamp")
+            ):
+                continue
+            _delete_exact(
+                f"{base}/persistentvolumeclaims/{quote(claim_name)}", claim_meta
+            )
+            out.deleted_claims.append(claim_name)
+        _delete_exact(
+            f"{jobs_base}/{quote(name)}",
+            {"uid": meta.get("uid")},
+            propagationPolicy="Background",
+        )
+        out.deleted_job = name
+        tracker.clear()
+        return out
+    except (RuntimeError, OSError, ValueError, KeyError, AttributeError) as exc:
+        out.error = str(exc)
+        return out
+
+
 # #272 — durable control-plane state via k3s HelmChartConfig.
 #
 # The seed supervisor reflects cluster state (control-plane member count,

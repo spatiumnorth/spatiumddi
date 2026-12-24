@@ -537,6 +537,14 @@ _stuck_postgres_held: dict[str, str] = {}
 # verified read has been logged.
 _slot_state_logged: set[str] = set()
 
+# #6325 — the replica Job seen keeping an absent primary away, and when the
+# last one was deleted (``k8s_api.repair_join_blocked_primary``). Module
+# state: a supervisor restart starts the wait again.
+_blocking_join: dict[str, k8s_api.BlockingJoinSighting] = {}
+_blocking_join_deleted_at: float | None = None
+# What was last logged for it, so each state is logged once.
+_blocking_join_logged: str = ""
+
 # #1541 — slot-image mirror claims the seed deleted off an evicted node and
 # still owes the cluster a fresh copy of (``{claim_name: manifest}``). Nothing
 # else re-creates them — the claim is a plain Helm-owned PVC — so they are
@@ -625,6 +633,79 @@ class _ReplaceHold:
 
 
 _replace_hold = _ReplaceHold()
+
+
+def repair_join_blocked_primary(log: Any, now: float | None = None) -> None:
+    """#6325 — one tick of the repair for a replica Job that keeps the primary
+    from coming back, with its journal.
+
+    Run from the main loop, not from a heartbeat's answer: the database is
+    down when this is needed, and the control plane answers no heartbeat then.
+    Every control-plane member watches; only one acts.
+
+    ``postgres_primary_blocked_by_join`` (warning) is logged once when the
+    state is first seen, ``postgres_primary_blocked_held`` (info) once per
+    reason it is left alone, ``postgres_primary_blocked_repaired`` (warning)
+    when a Job is deleted, and ``postgres_primary_blocked_check_failed``
+    (warning) once per failure."""
+    global _blocking_join_deleted_at, _blocking_join_logged
+    if (
+        appliance_state.detect_deployment_kind() != "appliance"
+        or not _is_control_plane_member()
+    ):
+        return
+    node_name = os.environ.get("NODE_NAME", "").strip().lower()
+    if not node_name:
+        return
+    from . import k8s_api  # noqa: PLC0415
+
+    now = time.monotonic() if now is None else now
+    result = k8s_api.repair_join_blocked_primary(
+        _blocking_join,
+        now=now,
+        node_name=node_name,
+        last_action=_blocking_join_deleted_at,
+    )
+    if result.deleted_job or result.deleted_claims:
+        log.warning(
+            "supervisor.heartbeat.postgres_primary_blocked_repaired",
+            job=result.deleted_job,
+            claims=result.deleted_claims,
+            primary=result.primary,
+            join_pod=result.pod_state,
+            seconds=result.seconds,
+            reason=(
+                "the primary had no pod and this unfinished replica Job kept the "
+                "operator from creating one; it builds the replica again"
+            ),
+        )
+    if result.deleted_job:
+        _blocking_join_deleted_at = now
+        _blocking_join_logged = ""
+        return
+    if result.error:
+        state = f"error: {result.error}"
+        event, level = "postgres_primary_blocked_check_failed", log.warning
+        fields: dict[str, Any] = {"error": result.error}
+    elif result.held:
+        state = f"held: {result.job}: {result.held}"
+        event, level = "postgres_primary_blocked_held", log.info
+        fields = {"job": result.job, "reason": result.held}
+    elif result.job:
+        state = f"seen: {result.job}"
+        event, level = "postgres_primary_blocked_by_join", log.warning
+        fields = {
+            "job": result.job,
+            "primary": result.primary,
+            "join_pod": result.pod_state,
+            "delete_after_seconds": k8s_api.BLOCKING_JOIN_AFTER_S,
+        }
+    else:
+        _blocking_join_logged = ""
+        return
+    if state != _blocking_join_logged:
+        _blocking_join_logged = state
+        level(f"supervisor.heartbeat.{event}", **fields)
 
 
 def _reclone_stuck_postgres(log: Any, now: float | None = None) -> k8s_api.PostgresReclone:
