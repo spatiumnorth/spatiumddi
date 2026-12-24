@@ -28,6 +28,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.json_equality import json_equal
 from app.models.ipam import CustomFieldDefinition, IPBlock
 
 
@@ -152,7 +153,11 @@ async def validate_custom_field_values(
     """
     held: Mapping[str, Any] = stored or {}
     if stored:
-        values = {k: v for k, v in (values or {}).items() if k not in stored or stored[k] != v}
+        values = {
+            k: v
+            for k, v in (values or {}).items()
+            if k not in stored or not json_equal(stored[k], v)
+        }
     if not values:
         return
     defs = (

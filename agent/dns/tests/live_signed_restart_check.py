@@ -19,7 +19,11 @@ earlier serial than it had served, without signatures until it was done.
 * where the private half of the zone's key is gone the copy is left behind, so
   a change made meanwhile is still served;
 * in a group with views, a record change after a restart reloads that zone
-  alone (#6140).
+  alone (#6140);
+* moved to one view, to two, to another and back, unsigned and signed again,
+  while running and while down, after outside updates and while the zone is
+  refused, the served serial goes on and a plain secondary follows it (#6215);
+* so it does for a view that goes from one ``in-view`` copy to another.
 
 Exits non-zero on the first failed expectation. Never skips.
 """
@@ -96,13 +100,13 @@ def _rndc_keys(state: Path) -> None:
     )
 
 
-def _ask(name: str, rtype: str):
+def _ask(name: str, rtype: str, port: int = 53):
     import dns.message
     import dns.query
 
     query = dns.message.make_query(name, rtype, want_dnssec=True)
     try:
-        return dns.query.tcp(query, "127.0.0.1", timeout=3)
+        return dns.query.tcp(query, "127.0.0.1", timeout=3, port=port)
     except Exception:  # noqa: BLE001 — not answering yet
         return None
 
@@ -286,12 +290,268 @@ def views(state: Path) -> None:
     _stop(driver)
 
 
+_SECONDARY_PORT = 5391
+
+
+class _Secondary:
+    """A plain named that takes the zone from the agent's by zone transfer."""
+
+    def __init__(self, root: Path) -> None:
+        self.conf = root / "named.conf"
+        self.rndc = root / "rndc.conf"
+        self.log = (root / "named.log").open("w")
+        key = 'key "sec" { algorithm hmac-sha256; secret "' + _SECRET + '"; };\n'
+        self.rndc.write_text(
+            key + "options { default-server 127.0.0.1; default-port 9953; "
+            'default-key "sec"; };\n'
+        )
+        self.conf.write_text(
+            key + "controls { inet 127.0.0.1 port 9953 allow { 127.0.0.1; } "
+            'keys { "sec"; }; };\n'
+            f'options {{ directory "{root}"; pid-file none; session-keyfile none; '
+            f"listen-on port {_SECONDARY_PORT} {{ 127.0.0.1; }}; "
+            "listen-on-v6 { none; }; recursion no; dnssec-validation no; };\n"
+            f'zone "{_ZONE}" {{ type secondary; primaries {{ 127.0.0.1; }}; '
+            'file "sec.db"; };\n'
+        )
+        # Under another name, so the agent does not take it for its own named.
+        (root / "secondary").symlink_to(shutil.which("named"))
+        self.proc = subprocess.Popen(
+            [str(root / "secondary"), "-g", "-c", str(self.conf)],
+            stdout=self.log,
+            stderr=self.log,
+        )
+
+    def follow(self, want: int | None) -> int | None:
+        """Ask the primary again, as a NOTIFY would, and return the serial held."""
+        deadline = time.time() + 30
+        held = None
+        while time.time() < deadline:
+            subprocess.run(
+                ["rndc", "-c", str(self.rndc), "refresh", _ZONE],
+                capture_output=True,
+                check=False,
+            )
+            time.sleep(1)
+            r = _ask(_ZONE, "SOA", _SECONDARY_PORT)
+            held = r.answer[0][0].serial if r is not None and r.answer else None
+            if held is not None and want is not None and held >= want:
+                break
+        return held
+
+    def stop(self) -> None:
+        self.proc.kill()
+        self.proc.wait()
+        self.log.close()
+
+
+def _view_serial(state: Path, view: str) -> int | None:
+    out = subprocess.run(
+        ["rndc", "-c", str(state / "rndc.conf"), "zonestatus", _ZONE, "IN", view],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    for line in out.splitlines():
+        key, _, value = line.partition(":")
+        if key == "signed serial":
+            return int(value)
+    return None
+
+
+def _outside_update(n: int) -> None:
+    """A third party's RFC 2136 update, signed with a key the zone allows."""
+    import dns.query
+    import dns.tsigkeyring
+    import dns.update
+
+    update = dns.update.Update(
+        _ZONE,
+        keyring=dns.tsigkeyring.from_text({"spatium-group.": _SECRET}),
+        keyalgorithm="hmac-sha256",
+    )
+    update.add(f"outside{n}", 300, "A", "192.0.2.50")
+    dns.query.tcp(update, "127.0.0.1", timeout=3)
+
+
+def moves(state: Path) -> None:
+    """#6215: what a signed zone is served at never goes back."""
+
+    def bundle(
+        views: tuple[str, ...] = (), signed: bool = True, serial: int = 5
+    ) -> dict:
+        out = _bundle(serial=serial)
+        zone = out["zones"][0]
+        zone["dnssec_enabled"] = signed
+        zone["allow_transfer"] = ["127.0.0.1"]
+        if views:
+            # A record of its own keeps each view's copy a file of its own:
+            # views that render alike share one through ``in-view``.
+            out["zones"] = [
+                {
+                    **zone,
+                    "view_name": v,
+                    "records": zone["records"]
+                    + [{"name": v, "type": "A", "value": "192.0.2.7", "ttl": 300}],
+                }
+                for v in views
+            ]
+            out["views"] = [
+                {"name": v, "match_clients": ["any"], "recursion": False} for v in views
+            ]
+        return out
+
+    def refused(views: tuple[str, ...] = (), signed: bool = True) -> dict:
+        """The zone with a record named will not load: held on its last copy."""
+        out = bundle(views, signed)
+        for zone in out["zones"]:
+            zone["records"] = zone["records"] + [
+                {"name": "@", "type": "NS", "value": f"ns9.{_ZONE}", "ttl": 300}
+            ]
+        return out
+
+    secondary_dir = state / "secondary"
+    secondary_dir.mkdir()
+    driver = _start(state, bundle())
+    _wait(_signed)
+    _resign(state)
+    secondary = _Secondary(secondary_dir)
+    last = 0
+
+    def step(label: str, signed: bool, view_kept: bool = False) -> None:
+        nonlocal last
+        # A view that keeps its file keeps its serial too.
+        on = (lambda n: n >= last) if view_kept else (lambda n: n > last)
+        _wait(lambda: on(_serial() or 0) and _signed() == signed, 30)
+        now = _serial() or 0
+        check(f"{label}: the serial did not go back", on(now), f"{last} -> {now}")
+        check(f"{label}: {'signed' if signed else 'unsigned'}", _signed() == signed)
+        held = secondary.follow(now)
+        check(f"{label}: the secondary has it", (held or 0) >= now, f"{held}")
+        last = max(now, held or 0)
+
+    try:
+        print("\n=== moved and unsigned on a running server (#6215) ===")
+        step("signed", True)
+        for label, views, signed, scope in (
+            ("to one view", ("v1",), True, ("IN", "v1")),
+            ("to two views", ("v1", "v2"), True, ("IN", "v2")),
+            ("to the other view alone", ("v2",), True, ("IN", "v2")),
+            ("back to no view", (), True, ()),
+            ("DNSSEC off", (), False, ()),
+            ("DNSSEC on again", (), True, ()),
+        ):
+            before = last
+            driver.apply_config(bundle(views, signed))
+            step(label, signed, view_kept=label == "to two views")
+            if label == "to two views":
+                _wait(lambda floor=before: (_view_serial(state, "v2") or 0) > floor)
+                added = _view_serial(state, "v2") or 0
+                check(
+                    "the added view is past it", added > before, f"{before} -> {added}"
+                )
+            if signed:
+                _resign(state, *scope)
+                last = max(last, _serial() or 0)
+                secondary.follow(last)
+
+        print("\n=== updates from outside, then unsigned and moved (#6215) ===")
+        for n in range(5):
+            _outside_update(n)
+        _wait(lambda: (_serial() or 0) >= last + 5)
+        last = max(last, _serial() or 0)
+        secondary.follow(last)
+        driver.apply_config(bundle(signed=False))
+        step("DNSSEC off after outside updates", False)
+        for n in range(5, 10):
+            _outside_update(n)
+        last = _serial() or 0
+        secondary.follow(last)
+        driver.apply_config(bundle(("v1",), False))
+        step("moved after outside updates", False)
+
+        print("\n=== a refused zone (#6147, #6215) ===")
+        driver.apply_config(bundle())
+        step("signed and back to no view", True)
+        _resign(state)
+        last = max(last, _serial() or 0)
+        secondary.follow(last)
+        # A change still only in the journal when the zone is refused.
+        _outside_update(20)
+        _wait(lambda: (_serial() or 0) > last)
+        driver.apply_config(refused(signed=False))
+        step("DNSSEC off while refused", False)
+        r = _ask(f"outside20.{_ZONE}", "A")
+        check("the journal's record is still served", bool(r is not None and r.answer))
+        driver.apply_config(bundle())
+        step("mended and signed", True)
+        _resign(state)
+        last = max(last, _serial() or 0)
+        secondary.follow(last)
+        driver.apply_config(refused(("v1",)))
+        check("moved while refused: not served", _serial() is None, f"{_serial()}")
+        driver.apply_config(bundle(("v1",)))
+        step("mended after the move", True)
+
+        _resign(state, "IN", "v1")
+        last = max(last, _serial() or 0)
+        secondary.follow(last)
+        driver.apply_config(bundle())
+        step("no view before the stop", True)
+
+        print("\n=== both while down (#6215) ===")
+        _stop(driver)
+        driver = _start(state, bundle(("v1",), False))
+        step("a view and DNSSEC off at a start", False)
+        driver.apply_config(bundle((), False, serial=6))
+        now = _serial() or 0
+        check("no view again: not back", now > last, f"{last} -> {now}")
+        _stop(driver)
+    finally:
+        secondary.stop()
+
+
+def shared_views(state: Path) -> None:
+    """#6215: views that render alike share one copy. A view moved from one
+    shared copy to another moves no file."""
+
+    def bundle(**addresses: str) -> dict:
+        out = _bundle()
+        # The control plane's own key: with another one, views never share.
+        out["tsig_keys"][0]["loopback"] = True
+        zone = out["zones"][0]
+        out["zones"] = [
+            {
+                **zone,
+                "view_name": v,
+                "records": [{"name": "www", "type": "A", "value": a, "ttl": 300}],
+            }
+            for v, a in addresses.items()
+        ]
+        out["views"] = [
+            {"name": v, "match_clients": ["any"], "recursion": False} for v in addresses
+        ]
+        return out
+
+    print("\n=== a view takes up another shared copy (#6215) ===")
+    one, other = "192.0.2.1", "192.0.2.2"
+    driver = _start(state, bundle(v3=other, v1=one, v2=one))
+    _wait(lambda: (_view_serial(state, "v1") or 0) > 0)
+    _resign(state, "IN", "v1")
+    served = _view_serial(state, "v2") or 0
+    driver.apply_config(bundle(v3=other, v1=one, v2=other))
+    _wait(lambda: (_view_serial(state, "v2") or 0) > served)
+    now = _view_serial(state, "v2") or 0
+    check("the moved view's serial went on", now > served, f"{served} -> {now}")
+    _stop(driver)
+
+
 def main() -> int:
     from spatium_dns_agent.drivers import bind9
 
     # The image entrypoint's work, which this check runs without.
     Path(bind9.DNSSEC_KEY_DIR).mkdir(parents=True, exist_ok=True)
-    for step in (restarts, views):
+    for step in (restarts, views, moves, shared_views):
         state = Path(
             tempfile.mkdtemp(prefix="signed-", dir="/var/lib/spatium-dns-agent")
         )

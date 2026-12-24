@@ -532,17 +532,16 @@ describe("Populate from DNS (#6027)", () => {
     />
   );
 
-  it("says the zone list is not available, and still previews", async () => {
+  it("is disabled with the reason for a tenant user", async () => {
     signedIn(true);
     await open(button());
-    fireEvent.click(screen.getByRole("button", { name: /Populate from DNS/ }));
-    screen.getByText("The zone list is not available to tenant users.");
+    const b = screen.getByRole("button", { name: /Populate from DNS/ });
+    expect((b as HTMLButtonElement).disabled).toBe(true);
+    expect(b.getAttribute("title")).toBe("Not available to tenant users.");
+    fireEvent.click(b);
     await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(asked.has("dnsApi.listGroups")).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: /Preview/ }));
-    await waitFor(() =>
-      expect(asked.has("ipamIoApi.previewPopulateFromDns")).toBe(true),
-    );
   });
 
   it("lists the zones for a user outside every tenant", async () => {

@@ -36,7 +36,11 @@ from app.models.domain import Domain
 from app.models.settings import PlatformSettings
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
-from app.services.domain_refresh import build_refresh_audit_payload, refresh_one_domain
+from app.services.domain_refresh import (
+    build_refresh_audit_payload,
+    refresh_one_domain,
+    whois_na_reason,
+)
 from app.services.rdap import compute_nameserver_drift, derive_whois_state
 from app.services.tags import apply_tag_filter
 
@@ -56,12 +60,16 @@ router = APIRouter(
 # (nmap scans, etc).
 _BULK_DELETE_CAP = 500
 
-# "n/a" (#986) — the name is not under a delegated TLD, so there is no
-# registry to query and refresh_one_domain skips it. Mirrors the ASN side,
+# "n/a" (#986, #6189) — there is no server to query (no registry behind the
+# name, or its registry runs no RDAP service) and refresh_one_domain skips it;
+# ``whois_na_reason`` says which. Mirrors the ASN side,
 # where a private AS number sits at "n/a" and the RIR is never queried.
 _VALID_WHOIS_STATES = frozenset(
     {"ok", "drift", "expiring", "expired", "unreachable", "unknown", "n/a"}
 )
+
+# The states a successful lookup derives.
+_DATA_STATES = frozenset({"ok", "drift", "expiring", "expired"})
 
 
 # ── Schemas ─────────────────────────────────────────────────────────
@@ -172,6 +180,9 @@ class DomainRead(BaseModel):
     # "n/a" rather than cycling through "unreachable" forever. None rather
     # than "public" for the same reason as ZoneResponse.name_scope.
     name_scope: str | None = None
+    # #6189 — why ``whois_state`` is "n/a": reserved | reverse |
+    # undelegated | no_rdap_service. None in every other state.
+    whois_na_reason: str | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -222,8 +233,10 @@ def _audit(
 
 
 def _to_read(d: Domain, tlds: frozenset[str] | None = None) -> DomainRead:
+    scope = classify_zone_name(d.name, tlds=tlds).scope
     return DomainRead(
-        name_scope=classify_zone_name(d.name, tlds=tlds).scope,
+        name_scope=scope,
+        whois_na_reason=whois_na_reason(d.whois_state, scope),
         id=d.id,
         name=d.name,
         registrar=d.registrar,
@@ -403,6 +416,11 @@ async def update_domain(
         if existing.scalar_one_or_none() is not None:
             raise HTTPException(status_code=409, detail="A domain with that name already exists")
 
+    # "n/a" is a fact about the old name; let the sweep look at the new one.
+    if "name" in changes and changes["name"] != d.name and d.whois_state == "n/a":
+        d.whois_state = "unknown"
+        d.next_check_at = None
+
     for k, v in changes.items():
         setattr(d, k, v)
 
@@ -411,15 +429,20 @@ async def update_domain(
     # list-page badge reflects the operator's edit immediately —
     # without forcing a full RDAP round trip.
     if "expected_nameservers" in changes and d.actual_nameservers is not None:
-        d.nameserver_drift = compute_nameserver_drift(d.expected_nameservers, d.actual_nameservers)
-        # And refresh the derived state label (preserving expiry
-        # buckets if applicable).
-        d.whois_state = derive_whois_state(
-            rdap_returned_data=d.whois_last_checked_at is not None,
-            expires_at=d.expires_at,
-            expected_nameservers=d.expected_nameservers,
-            actual_nameservers=d.actual_nameservers or [],
+        looked_up = d.whois_state in _DATA_STATES
+        d.nameserver_drift = (looked_up or bool(d.actual_nameservers)) and (
+            compute_nameserver_drift(d.expected_nameservers, d.actual_nameservers)
         )
+        # And refresh the derived state label (preserving expiry
+        # buckets if applicable). "n/a" / "unreachable" / "unknown" say
+        # something about the lookup, which an edit does not change.
+        if looked_up:
+            d.whois_state = derive_whois_state(
+                rdap_returned_data=True,
+                expires_at=d.expires_at,
+                expected_nameservers=d.expected_nameservers,
+                actual_nameservers=d.actual_nameservers or [],
+            )
 
     _audit(
         db,

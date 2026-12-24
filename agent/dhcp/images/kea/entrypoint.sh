@@ -10,12 +10,15 @@
 # liability, not a feature: its crash-loop give-up path would be seen by the
 # child-exit poll below and take the whole container down with it.
 #
-# kea-dhcp6 runs always-on alongside kea-dhcp4 (dual-stack): it boots
-# from a minimal idle config (``interfaces: []`` + empty ``subnet6``)
-# that binds nothing, so it is safe on hosts with no IPv6. Once the
-# control plane ships a v6 scope, the agent's sync loop rewrites
-# kea-dhcp6.conf and reloads the v6 control socket — the daemon is
-# already running and just picks up the new subnets.
+# kea-dhcp6 runs always-on alongside kea-dhcp4 (dual-stack).
+#
+# Both daemons boot from the image's idle config (``interfaces: []`` and no
+# subnets) and answer nobody until the agent has applied a configuration
+# from the control plane or from its cache. Do not give the image config an
+# interface: Kea with no subnets refuses a renewing client with a DHCPNAK,
+# and the client drops its address (#6308). The idle kea-dhcp6 also binds
+# nothing, so it is safe on hosts with no IPv6; a v6 scope is picked up by
+# rewriting kea-dhcp6.conf and reloading its control socket.
 #
 # Each Kea daemon runs under a supervise-loop so a transient crash
 # (bind race against Docker/k8s networking during restart, partner
@@ -38,6 +41,20 @@ set -eu
 
 : "${SPATIUM_API_URL:?SPATIUM_API_URL is required}"
 : "${SPATIUM_AGENT_KEY:?SPATIUM_AGENT_KEY is required (issue #246: pairing-code exchange was removed in #170 Wave A3 — paste the long hex key directly; Application appliances receive it via the supervisor's role-compose.env automatically)}"
+
+# #6224 — have Kea wait for its sockets with poll(), not its default select().
+# When an interface Kea holds a raw (LPF) socket on goes down, the kernel
+# leaves a pending "Network is down" error on that socket. select() then
+# reports it readable for ever, Kea 3.2.1 asks how many bytes are waiting
+# (none) and never reads the error, and one CPU core stays busy until a packet
+# arrives there or Kea reloads, also after the link is back. With poll() Kea
+# sees an error event, takes the error off the socket (SO_ERROR), logs it once
+# and goes back to sleep. Both daemons inherit this, and a value already set
+# wins. Kea has no setting for it, only this variable, so the image build
+# checks Kea still reads it and scripts/kea-link-down-check.sh measures it.
+# Reported upstream as https://gitlab.isc.org/isc-projects/kea/-/work_items/5000;
+# the variable can go once a Kea release carries the fix from ISC.
+export KEA_EVENT_HANDLER_TYPE="${KEA_EVENT_HANDLER_TYPE:-poll}"
 
 # Ensure state + runtime dirs are writable by the agent user.
 mkdir -p /var/lib/spatium-dhcp-agent /var/lib/kea /run/kea /var/log/kea

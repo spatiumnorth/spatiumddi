@@ -706,6 +706,18 @@ time — check NTP on both rather than looking at Celery.
 
 ---
 
+## Restarting the appliance's firewall
+
+Appliance only. `systemctl reload nftables` reads `/etc/nftables.conf` and its drop-ins again, and
+is what you normally want. `systemctl restart nftables` is also safe for the cluster: a stop or a
+restart removes only the appliance's own table, `inet filter`, and leaves the Kubernetes rules in
+place (#6210). `systemctl stop nftables` therefore leaves the node without its inbound filter until
+the unit is started again, the node reboots, or a change to the appliance firewall loads
+`/etc/nftables.conf` again. Do not run `nft flush ruleset` on a node: that removes the Kubernetes
+rules too, and pods lose the network until kube-proxy and flannel write them again.
+
+---
+
 ## Appliance `/var` fills while k3s keeps restarting
 
 Appliance only. Tracked in [#5948](https://github.com/spatiumnorth/spatiumddi/issues/5948).

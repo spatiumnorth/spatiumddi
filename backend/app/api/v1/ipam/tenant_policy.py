@@ -32,6 +32,9 @@ TENANT_REFUSED_IPAM_ENDPOINTS: frozenset[str] = frozenset(
         "backfill_reverse_zones_subnet",
         "backfill_reverse_zones_block",
         "backfill_reverse_zones_space",
+        # Populate from DNS reads zones and records, as the DNS pages do
+        "populate_from_dns_preview",
+        "populate_from_dns_commit",
         # DNS record aliases and subnet <-> zone associations
         "list_aliases",
         "add_alias",
