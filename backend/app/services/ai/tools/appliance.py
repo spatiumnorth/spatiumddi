@@ -109,6 +109,14 @@ def _row_to_dict(row: Appliance) -> dict[str, Any]:
         "current_slot": row.current_slot,
         "durable_default": row.durable_default,
         "is_trial_boot": row.is_trial_boot,
+        # #6071 — "incomplete" = the last image write to that slot did not
+        # finish; it cannot be booted until an upgrade writes it again.
+        "slot_a_version": row.slot_a_version,
+        "slot_b_version": row.slot_b_version,
+        # #6074 — a default-slot change the node has not carried out yet, and
+        # why its last attempt failed.
+        "desired_default_slot": row.desired_default_slot,
+        "slot_action_failure": (row.cluster_health or {}).get("slot_action_failure"),
         "last_upgrade_state": row.last_upgrade_state,
         "desired_appliance_version": row.desired_appliance_version,
         "reboot_requested": row.reboot_requested,
