@@ -146,6 +146,15 @@ server:
 
 For a first-time setup, **(B) is by far the most common.**
 
+### No leases after a power cut or a late link
+
+Kea skips an interface that has no link when it loads its configuration. Its
+log says `the interface <name> is not running` (or `is down`). Releases before
+1.1.1 never open that socket later: once the link is up, restart the DHCP pod
+or container (on an appliance, `sudo k3s kubectl delete pod -n <ns> <kea-pod>`;
+with compose, `docker compose restart dhcp-kea`). From 1.1.1 the agent has Kea
+open it, about 10 seconds after the link is back.
+
 ### Split (A) from (B) in two minutes
 
 Run these on the appliance host (SSH as `admin`, or F1-login at the
