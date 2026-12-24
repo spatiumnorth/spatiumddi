@@ -65,7 +65,9 @@ overlap a live subnet, block or hold?" and the insert that follows, so two
 requests cannot both pass the check. Every writer that adds or widens a range
 takes it (create, resize, block move, holds, planner, templates, imports, Trash
 restore, multicast auto-block); split and merge do not, since their results lie
-inside rows that stay committed until they commit. A writer that *waits* for
+inside rows that stay committed until they commit. The permanent delete of a
+block or space takes it too (#6312): its "is it empty?" check cannot see rows a
+create or an import has not committed. A writer that *waits* for
 it must hold no row lock. An integration mirror reaches its subnet step with
 rows already written, so it only tries the lock (:func:`claim_mirror_subnets`)
 and leaves a new subnet to its next pass when the lock is busy.
