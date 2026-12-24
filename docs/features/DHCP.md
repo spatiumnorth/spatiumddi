@@ -2322,6 +2322,10 @@ While the scheduled pull (or another Sync) is reconciling the same server, `sync
 
 The first lease pull against a Windows DHCP server also imports its scopes — scopes found on the server but not in SpatiumDDI are created with their options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
 
+### 15.5a When a write fails
+
+A scope, reservation or exclusion save that Windows refuses changes nothing: SpatiumDDI reads each target before writing and puts back what a failed write had already changed, on every server of the group. The error says if a server could not be put back or checked (#6182). An IP address import works row by row: a row whose reservation Windows refuses is not stored as Static DHCP (a new address is stored as `allocated`, an existing one keeps its earlier status and MAC), and the row is listed in the result's errors (#6177).
+
 ### 15.6 Not yet (Path B full CRUD)
 
 Full config-push to Windows DHCP (analogous to Windows DNS Path B) would unlock:

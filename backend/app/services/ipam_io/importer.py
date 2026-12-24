@@ -49,6 +49,7 @@ from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.sync_notes import AddressState, address_state
 from app.services.icons import validate_icon
+from app.services.import_savepoint import entity_savepoint
 from app.services.ipam.address_create_rules import (
     assert_subnet_takes_addresses,
     boundary_address_refusal,
@@ -1441,7 +1442,10 @@ async def commit_address_import(
     result_obj = AddressImportResult(subnet_id=str(subnet.id))
 
     async def _sync_dhcp(
-        ip_row: IPAddress, canonical: str, was: AddressState | None = None
+        ip_row: IPAddress,
+        canonical: str,
+        previous: dict[str, Any] | None = None,
+        was: AddressState | None = None,
     ) -> None:
         """Mirror the router's server-side DHCP reservation sync (#1628).
 
@@ -1450,13 +1454,28 @@ async def commit_address_import(
         edit. A warning (no scope / ambiguous scope / conflict) is
         collected, not raised; a driver push failure is appended to the
         per-row errors — the import never hard-fails a batch.
+
+        #6177 — a failed push also undoes the reservation row, and the address
+        goes back to the status and identity it had (``previous``; a new row
+        becomes ``allocated``). Left as ``static_dhcp`` with no reservation on
+        the server, nothing would ever correct it.
         """
         try:
-            sync = await sync_static_for_ipam_row(
-                db, ip_row, created_by_user_id=current_user.id, user=current_user, was=was
-            )
+            async with entity_savepoint(db):
+                sync = await sync_static_for_ipam_row(
+                    db, ip_row, created_by_user_id=current_user.id, user=current_user, was=was
+                )
         except Exception as exc:  # noqa: BLE001
-            result_obj.errors.append(f"{canonical}: DHCP reservation sync failed: {exc}")
+            # The savepoint rollback expired what the sync had changed.
+            await db.refresh(ip_row)
+            kept = previous or {"status": "allocated"}
+            refused = ip_row.status == "static_dhcp"
+            for key in ("status", "mac_address", "duid"):
+                if key in kept:
+                    setattr(ip_row, key, kept[key])
+            await db.flush()
+            stored = f"; the address is stored as {ip_row.status}" if refused else ""
+            result_obj.errors.append(f"{canonical}: DHCP reservation sync failed: {exc}{stored}")
             return
         if sync.warning:
             result_obj.dhcp_warnings.append(f"{canonical}: {sync.warning}")
@@ -1600,7 +1619,7 @@ async def commit_address_import(
                         )
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-                await _sync_dhcp(existing_ip, canonical, was)
+                await _sync_dhcp(existing_ip, canonical, old_snapshot, was)
                 result_obj.updated += 1
                 continue
             # strategy == "fail" already raised above; unreachable.
