@@ -291,6 +291,34 @@ describe("agentless DNS server (API token)", () => {
     type(screen.getByLabelText("Notes"), "lab box");
     expect(saveBtn().disabled).toBe(false);
   });
+
+  const verifyBox = () =>
+    screen.getByRole("checkbox", {
+      name: /Verify the TLS certificate/,
+    }) as HTMLInputElement;
+
+  it("unticking certificate verification requires the token", async () => {
+    wrap(<ServerModal groupId="g1" server={TECH} onClose={() => {}} />);
+    await screen.findByDisplayValue("tech.example");
+    expect(verifyBox().checked).toBe(true);
+    fireEvent.click(verifyBox());
+    expect(saveBtn().disabled).toBe(true);
+    expect(token().placeholder).toMatch(/TLS checking/);
+  });
+
+  it("a server stored unverified shows it and does not ask", async () => {
+    TECH.verify_tls = false;
+    try {
+      wrap(<ServerModal groupId="g1" server={TECH} onClose={() => {}} />);
+      await screen.findByDisplayValue("tech.example");
+      expect(verifyBox().checked).toBe(false);
+      fireEvent.click(verifyBox());
+      fireEvent.click(verifyBox());
+      expect(saveBtn().disabled).toBe(false);
+    } finally {
+      delete TECH.verify_tls;
+    }
+  });
 });
 
 describe("backup target (password)", () => {
@@ -411,9 +439,25 @@ describe("auth provider (bind password)", () => {
     expect(saveBtn().disabled).toBe(false);
   });
 
-  it("changing only the port (not a destination key) does not ask", async () => {
+  it("ignoring certificate errors requires the bind password", async () => {
     await openEdit();
-    type(screen.getByDisplayValue("636"), "389");
+    fireEvent.click(screen.getByLabelText(/Ignore TLS certificate errors/));
+    expect(bind()).not.toBeNull();
+    expect(bind()!.required).toBe(true);
+    expect(saveBtn().disabled).toBe(true);
+    expect(document.body.textContent).toMatch(/checked less strictly/);
+    type(bind()!, "pw");
+    expect(saveBtn().disabled).toBe(false);
+    fireEvent.click(screen.getByLabelText(/Ignore TLS certificate errors/));
+    expect(saveBtn().disabled).toBe(false);
+  });
+
+  it("a new port requires the bind password; the old one restores stored", async () => {
+    await openEdit();
+    type(screen.getByDisplayValue("636"), "1636");
+    expect(bind()).not.toBeNull();
+    expect(saveBtn().disabled).toBe(true);
+    type(screen.getByDisplayValue("1636"), "636");
     expect(bind()).toBeNull();
     expect(saveBtn().disabled).toBe(false);
   });

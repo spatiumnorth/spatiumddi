@@ -171,7 +171,8 @@ not the operator's:
   MAC, an HA standby declining an out-of-scope query) and is not a fault
   signal. A burst deeper than Kea's 1,024-packet queue loses requests one
   stage later, after Kea has read them; that is the `queue_evicted` metric
-  (#2889), which the same alert also fires on. See
+  (#2889, read from Kea's `pkt4-queue-full` since #6297), which the same
+  alert also fires on. See
   [`DHCP.md` §4c](../features/DHCP.md).
 
 Beyond that: **500k records in one group** is not a supported single-node
@@ -823,9 +824,11 @@ state on its heartbeat:
   place, so a join no longer closes any node's web port (#1173).
   Coverage only ever grows, so a demote never churns the cert.
 - **Per-role node-label gating** keeps control-plane workloads on
-  control-plane nodes (`spatium.io/role-control-plane=true`), so
-  promoting a DNS-only appliance never schedules Postgres onto it
-  (CLAUDE.md non-negotiable #16).
+  control-plane nodes (`spatium.io/role-control-plane=true`,
+  CLAUDE.md non-negotiable #16). A node that is not promoted has no such
+  label and runs no PostgreSQL. A promoted one gets the label, and with it
+  a full copy of the control plane, PostgreSQL included, beside the DNS and
+  DHCP services it already runs.
 
 ### Fleet UI
 
@@ -1355,7 +1358,8 @@ which is why 6443 (widened to peers ∪ pod ∪ svc) answered from the same pod
 at the same moment while 10250 timed out. Every appliance therefore fell
 back to `proxy` — and paid a full connect timeout per node, on the request
 path, before it could. There is now a second rule scoping 10250 to pod ∪
-service, alongside the peer one; note it does **not** inherit
+service from the pod bridge (`cni0`; the IPv6 form names no interface on a
+multi-node cluster), alongside the peer one; note it does **not** inherit
 `kubeapi_expose_cidrs`, which widens the RBAC-guarded apiserver and has no
 business widening the kubelet.
 
@@ -1531,6 +1535,18 @@ memory pressure the kubelet evicts pods using more than their request in
 PriorityClass order, and `dns-bind9` runs in `spatium-service`, the highest
 of the three (#983), so the control plane is evicted before it: the limit,
 not eviction, is what stops it.
+
+### Neighbour (ARP) table (#6123)
+
+A node has one neighbour table, shared with every pod, and the Linux default
+limit of 1024 entries (`gc_thresh3`) is reached on a flat /22. A full table
+drops packets to new neighbours without an error to the sender and logs
+`neighbor table overflow`. The image raises the three limits to 1024 / 4096 /
+8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep and nmap subnet
+scans count on it:
+on the appliance its budget is 4096 entries, elsewhere 512
+([IPAM.md](../features/IPAM.md#ip-discovery)). If you lower the limits on a node,
+set `IPAM_SWEEP_NEIGHBOUR_BUDGET` to half of the new `gc_thresh3` or less.
 
 ### What is deliberately not set
 
@@ -1718,6 +1734,122 @@ lockout is a rebuild, which is why the escalation says so in as many words
 rather than describing the console as a recovery path.
 
 ---
+
+## What the appliance forwards
+
+An appliance is not a router. k3s needs IPv4 forwarding on (and IPv6 on a
+dual-stack cluster), but with a second NIC or a VLAN added under
+[Additional network interfaces](#additional-network-interfaces--issue-4428) the
+node does not pass packets between those networks. It forwards only:
+
+| Forwarded | What it carries |
+|---|---|
+| Anything a pod sends (`cni0`) | pod egress, pod to pod, pod to a Service, hairpin |
+| Replies, and the ICMP errors belonging to a connection | the way back for all of these |
+| Packets a DNAT rule rewrote | NodePort, hostPort, MetalLB and other LoadBalancer addresses, including a backend on another node |
+| Another cluster node reaching a pod | cross-node pod traffic over `host-gw` |
+
+Everything else is dropped and counted. The services of the appliance itself
+(Web UI, DNS, DHCP and relays, SSH) are not forwarded traffic and are answered
+on every interface as before, and the node's own connections are unaffected.
+
+**If you route through the appliance on purpose** (hosts that use it as their
+gateway, a static route on a router that points at it, or a bridge with more
+than one port that you built by hand), that stops working. Turn this off on the
+node with the [off switch](#turning-it-off-on-one-node) below. It is one switch
+for the whole table, so it also opens the pod and Service networks to hosts that
+route them by way of this node.
+
+## Pod and Service networks: nodes and pods only
+
+The appliance forwards packets for the cluster's internal networks (the pod
+and Service CIDRs chosen at install) only between its own nodes and pods. A
+machine elsewhere that routes those CIDRs by way of an appliance gets no
+answer: its packets are dropped on arrival.
+
+**If you routed to pod or Service addresses on purpose** (a static route on a
+router or a monitoring host pointing a pod or Service CIDR at an appliance
+node), that stops working. Use an address the appliance publishes instead: a
+node address with its published port or a NodePort, or a MetalLB
+LoadBalancer address. Those paths are unchanged, as are the Web UI, DNS,
+DHCP and relays, and node joins.
+
+**How it works.** `spatium-cluster-scope` loads its own nftables table,
+`inet spatium_cluster_scope`. Its `forward` chain (policy drop, after `filter`
+priority so that a REJECT from kube-proxy is still sent) holds the list under
+[What the appliance forwards](#what-the-appliance-forwards). Its `prerouting`
+chain runs at priority `mangle`: after connection tracking and ahead of
+kube-proxy's DNAT. It therefore judges the destination the sender wrote, so a Service backed by a pod and one backed by a host process (which
+arrives in `input`, not `forward`) are treated alike. A packet for one of the
+CIDRs is accepted only from this node (`lo`), its pods (`cni0`) or another
+node of the cluster, or when it answers a connection one of those opened
+(k3s does not masquerade IPv6 by default, so such answers are addressed to the
+pod). The node's own addresses are never matched, with one exception: the
+apiserver and kubelet ports (6443, 10250) refuse a connection from outside the
+node with a pod or Service source address unless that address is another
+node's. The role drop-in accepts IPv4 pod sources on those ports from `cni0`
+only (another node's pods reach a node's address as that node). IPv6 is not
+masqueraded, so on a multi-node cluster its rule names no interface and this
+table is what bounds it. Strict reverse-path filtering (`rp_filter`) is not
+used: an appliance with several interfaces can receive a client on one and
+answer by another. It is a
+separate table so that a reload of `/etc/nftables.conf` (every firewall, SSH,
+SNMP or NTP apply) leaves it in place, and it does not depend on the
+supervisor or the control plane. The Firewall tab shows the role drop-in,
+not this table, and an `/etc/nftables.d/` drop-in cannot override it (a drop
+is final, whatever another table accepts).
+
+* **CIDRs** come from the node: k3s's `config.yaml` and `config.yaml.d/`,
+  flannel's `/run/flannel/subnet.env` and the cluster's `ServiceCIDR`
+  objects (a node that joined a cluster pins none and runs with the
+  cluster's). What the cluster said last is kept in
+  `/var/lib/spatium-cluster-scope/` for the next boot.
+* **Other nodes** are the ones flannel (`host-gw`) has a route to,
+  `<peer's pod subnet> via <peer's address>`, matched by address and by
+  hardware address. `spatium-cluster-scope-watch.service` follows route
+  changes, so a node that joins is accepted within about a second of its
+  route appearing (10 s at worst), and a removed node stops being accepted
+  as soon as flannel removes its route. A node with no route to a peer
+  cannot answer that peer's pods anyway. A node that was down while another
+  was removed may keep the old route, and accept that address, until it
+  reboots.
+* **A node joining** reaches the seed on its node address (6443, etcd), which
+  this never matches. On the joiner, a Service CIDR that differs from k3s's
+  default is picked up within a minute of its apiserver answering.
+
+Peers are recognised by their addresses, so this assumes what the rest of
+the cluster firewall assumes: no other machine on the node network is using a
+node's address.
+
+**Upgrades.** It ships in the slot image, so a node gets it when it boots the
+new slot, whatever version its supervisor or the control plane runs. The
+`cni0` condition on the role drop-in's pod rules comes with the control plane
+and supervisor instead, and is valid on an older slot too. During a
+rolling cluster upgrade each node applies it as it is upgraded; a node still
+on the older release keeps forwarding for the LAN, and what it forwards
+reaches the upgraded nodes as traffic from a peer, so the change is complete
+when the last node is upgraded. Rolling a slot back removes it on that node.
+
+### Turning it off on one node
+
+For a node that routes on purpose, or to rule this out while troubleshooting:
+
+```bash
+sudo mkdir -p /var/lib/spatium-cluster-scope
+sudo touch /var/lib/spatium-cluster-scope/disabled   # table removed within 10 s
+sudo rm /var/lib/spatium-cluster-scope/disabled      # loaded again within 10 s
+```
+
+The file is on `/var`, so it stays across reboots and slot upgrades until you
+remove it.
+
+To see what is loaded and how many packets were dropped (the counters restart
+whenever the table is reloaded, for example when a node joins):
+
+```bash
+sudo nft list table inet spatium_cluster_scope
+sudo spatium-cluster-scope print     # what it would load now
+```
 
 ## Post-#170 architecture (2026-05-14, superseded by #183)
 
@@ -2063,7 +2195,8 @@ relay, which used to mean `nmcli` by hand. Note that the per-appliance
 by interface: its rules are by port and source CIDR, and apply to every
 interface the node has, so a new interface inherits exactly the policy the
 primary one has — open the ports a relay needs through a firewall policy, not
-here.
+here. The node does not forward between its interfaces (see
+[What the appliance forwards](#what-the-appliance-forwards)).
 
 **How it is applied.** Same desired-state path as the other host planes, rendered
 from the **appliance row** (`appliance.desired_network_interfaces`, migration
@@ -2906,7 +3039,9 @@ The initrd carries `md_mod` + `raid1` and a real `/etc/mdadm/mdadm.conf`
 with ARRAY lines — written from `mdadm --detail --scan` at install and
 **checked**, because a conf with no ARRAY line produces an initrd that
 cannot find root, and the install aborts there rather than at the first
-reboot.
+reboot. The same file sets `MAILADDR root`, which `mdadm --monitor`
+requires before it will run. The appliance has no `sendmail`, so array
+events are read from the journal (`mdmonitor.service`), not from mail.
 
 **Slot upgrades and rollbacks on a mirror (#3172).** On a mirrored box
 a slot is the md array (`/dev/md/root_a`, `/dev/md/root_b`), not the
@@ -3079,7 +3214,8 @@ non-interactively:
 
 - Every field present in the answer file skips its prompt.
 - A **fully** preseeded run (disk + `confirm_wipe: true` + all fields
-  for the chosen role) installs end-to-end with **zero** console
+  for the chosen role; over an existing install also
+  `replace_existing: true`, below) installs end-to-end with **zero** console
   interaction — welcome + the final confirm are skipped too. The
   terminal "Press OK to reboot" **Done** msgbox is suppressed only
   when `FULLY_UNATTENDED` is set (#549) — a partial preseed still
@@ -3103,6 +3239,36 @@ with the interactive path by construction.
 one whole disk. Prefer a stable `/dev/disk/by-id/…` or `by-path/…` id
 (a bare `sda` can renumber). A supplied-but-unresolvable disk drops to
 the interactive picker rather than guessing.
+
+**A disk that already holds SpatiumDDI needs `replace_existing: true`
+(#6247).** `confirm_wipe: true` alone is not enough there. A fully
+unattended run checks every disk it is about to write (`target_disk`,
+`mirror_disk`, `var_disk`) and stops, having written nothing, when one of
+them holds an install: a `root_A` / `root_B` partition, the first
+releases' single-slot layout, or the `/var` data disk of a split install.
+A disk that cannot be read also stops it. The console, the serial
+console and `/var/log/spatium-install.log` say which disk and how to go on.
+
+The case this is for is the **boot order**. The answer file stays where
+it was, so a machine that tries the DVD or USB stick before the disk
+starts the installer again after the reboot that ends the install. The
+installer ejects a DVD, but that is not enough everywhere: a USB stick
+cannot be ejected, and on QEMU / Proxmox the ISO stays in the virtual
+drive. It used to wipe the appliance it had just installed, over and over;
+it now stops and says so. Detach the media, or put the disk before it in
+the boot order, and restart.
+
+To reinstall unattended over an existing appliance, add
+`replace_existing: true` to the answer file (any transport). Take it out
+again afterwards, or fix the boot order first: with the key in place, a
+machine that boots the media first reinstalls after every restart. The
+answers the installer exports to STATE do not carry it.
+
+A disk left by an install that **did not finish** does not count, so a
+retry needs no new key: partition 2 (and a data disk's partition) is named
+`spatium-incomplete` until the install is complete. A disk left half
+written by an installer older than this has no such marker and does need
+the key. An attended install is unchanged: it asks, and warns, as before.
 
 **Other disks carrying SpatiumDDI labels (#4547).** The installed
 system mounts `/var`, STATE and the ESP by filesystem label (`var`,
@@ -3242,6 +3408,12 @@ key added after GA, an already-installed control plane has none in its
 existing `.env` — firstboot mints and persists one the first time it
 runs on a build that carries the Looking Glass, so an A/B slot upgrade
 picks it up rather than only fresh installs.
+
+To change an agent key (`DNS_AGENT_KEY`, `DHCP_AGENT_KEY`, `LG_AGENT_KEY`), edit it in
+`/etc/spatiumddi/.env` on the control-plane node the appliance was installed on first, then reboot
+that node. The boot writes the new key into the cluster, and the api and worker restart once by
+themselves to read it (#6218). An agent that registers with the key from its own settings needs the
+new key too.
 
 Recipe, schema table, and Azure / AWS / Proxmox / PXE examples:
 [`appliance/cloud-init/README.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/appliance/cloud-init/README.md)
@@ -3561,7 +3733,24 @@ installer excludes both paths from the live-root copy.
    - Before the download, if `saved_entry` names the slot about to be
      overwritten (an unrebooted "Set as default" / rollback onto it),
      the runner sets the default back to the running slot, so step 5's
-     fallback is the release that works (#5721).
+     fallback is the release that works (#5721). It checks again
+     before the write and after it, so a "Set as default" sent while
+     the apply runs does not skip the trial boot (#5971). It also
+     clears `next_entry` if that names this slot, as it does after an
+     earlier image was staged and not booted (#5967).
+     While it runs, `set-default`, `set-next-boot` and `rollback` are
+     refused, from the console and a shell too, and without the ESP
+     mounted at `/boot/efi` it writes nothing.
+   - Before the first byte, grubenv records the slot as incompletely
+     written (`spatium_incomplete_a` / `_b`); the record is removed
+     last, once the image is written, checked and named by `grub.cfg`
+     (#6071). The record of the running slot, if it has one, is cleared
+     before the write: it is the slot the trial falls back to. An apply
+     that is killed, loses power or refuses the image leaves it: the
+     slot reads "incomplete write", `set-default`, `set-next-boot` and
+     `rollback` refuse it, and GRUB does not fall back to it. Run the
+     upgrade again to write the slot. A slot written by an older
+     release has no record and stays usable.
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,
@@ -3603,6 +3792,13 @@ installer excludes both paths from the live-root copy.
    migrate step had already run, the reverted release cannot
    start on the migrated database: see
    [Rolling back](#rolling-back-the-database-stays-on-var-1227).
+
+If **Approve trial** (or Set as default on the running trial) cannot be
+committed on the node, for example because `/boot/efi` is read-only,
+Fleet and the console show the node's reason and the approval stays
+pending. It applies only to the trial boot it was given for: after a
+reboot, or when the slot holds another release, it is dropped and has to
+be given again (#6074).
 
 **CLI access (for emergency / scripted upgrades):**
 
@@ -3845,6 +4041,26 @@ back to the older release that keeps the appliance:
 and the audit log. Sessions are ended: sign in again. The install's own
 keys and appliance identity are kept. DNS data on the servers follows the
 database within minutes, and Kea's own lease file is not rolled back.
+
+**Pending host requests are not restored (#6151).** The snapshot is taken
+while the upgrade is scheduled, so its appliance rows still ask for it. A
+put-back, and any other restore, drops the archive's one-time requests in the
+same transaction as the replay: the scheduled OS upgrade, Boot once / set
+default, a reboot, a "clear failed upgrade" and an etcd snapshot restore. A
+rolling upgrade the archive holds as running is marked aborted, so the worker
+does not drive it again. The restore's warnings name what was dropped and on
+which node, and say nothing when nothing was pending. The node stays on the
+release you rolled back to until somebody schedules an upgrade, which works as
+usual. A rolling upgrade stopped this way can leave a node cordoned, as an
+operator's Abort can; uncordon it by hand. If the drop itself fails, the restore
+still completes and its warnings say to check Fleet before you reboot.
+
+Cluster membership is **not** covered: an archive taken while a promote, a
+demote or a node replacement was under way still asks for it, so check Fleet
+after restoring such an archive. It is the release that
+**runs** the restore that does this, so after a put-back served by 1.1.1 or
+earlier, cancel the scheduled upgrade in Fleet and check the next boot slot
+before you reboot.
 
 The put-back answers 409 with a `code` unless every one of these holds:
 `no_pre_upgrade_snapshot`, `pre_upgrade_snapshot_incomplete`,

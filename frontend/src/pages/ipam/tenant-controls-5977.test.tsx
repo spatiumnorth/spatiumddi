@@ -138,10 +138,9 @@ describe("a tenant user inside IPAM (#5977)", () => {
 
   it("is not offered Add on an address's DNS Aliases", async () => {
     signedIn(true);
-    (answers.ipamApi ??= {}).listAliases = refused;
     answer("ipamApi", "getAddress", address);
     await open(<EditAddressModal address={address} onClose={() => {}} />);
-    await screen.findByText(/permission to see aliases/);
+    await screen.findByText("DNS aliases are not available to tenant users.");
     const input = await screen.findByPlaceholderText(/alias name/);
     await vi.waitFor(() =>
       expect(input.parentElement?.classList.contains("hidden")).toBe(true),

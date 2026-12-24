@@ -46,6 +46,18 @@ class SAMLServiceError(Exception):
     """Raised on SAML configuration / network / validation failures."""
 
 
+class SAMLAutomaticSignInError(SAMLServiceError):
+    """A step-up answered by an automatic sign-in (``AUTOMATIC_SIGN_IN_CLASSES``).
+    ``authn_context`` is that class."""
+
+    def __init__(self, authn_context: str) -> None:
+        super().__init__(
+            "SAML response rejected: the identity provider signed the user in "
+            f"automatically (authentication context {authn_context})"
+        )
+        self.authn_context = authn_context
+
+
 @dataclass
 class SAMLConfig:
     # IdP
@@ -207,6 +219,34 @@ class SAMLConsumeResult:
 AUTHN_INSTANT_LEEWAY_SECONDS = 30
 
 
+#: Authentication context classes that say the user did nothing at this
+#: sign-in, so they cannot answer the MFA-enrolment step-up. Compared exactly.
+#: A class that does not say (absent, ``unspecified``, an IdP's own URI) and the
+#: certificate and smart-card classes (which may take a PIN) are accepted.
+AUTOMATIC_SIGN_IN_CLASSES = frozenset(
+    {
+        # A ticket from signing in to the machine (SAML authn context 3.4.3),
+        # and what AD FS and Entra ID name for Windows integrated sign-in.
+        OneLogin_Saml2_Constants.AC_KERBEROS,
+        "urn:federation:authentication:windows",
+        # A session from earlier, and the client's address alone.
+        "urn:oasis:names:tc:SAML:2.0:ac:classes:PreviousSession",
+        "urn:oasis:names:tc:SAML:2.0:ac:classes:InternetProtocol",
+    }
+)
+
+
+def _automatic_class(saml_auth: OneLogin_Saml2_Auth) -> str | None:
+    """The first of ``AUTOMATIC_SIGN_IN_CLASSES`` that any AuthnStatement of
+    the Assertion names, or None. python3-saml collects these from the Assertion
+    it validated as signed, after decrypting it when it was encrypted."""
+    for value in saml_auth.get_last_authn_contexts():
+        class_ref = str(value or "").strip()
+        if class_ref in AUTOMATIC_SIGN_IN_CLASSES:
+            return class_ref
+    return None
+
+
 def _authn_instant(saml_auth: OneLogin_Saml2_Auth) -> int | None:
     """The signed Assertion's ``AuthnStatement/@AuthnInstant`` as epoch
     seconds. Read from the Response's own direct-child Assertion, which
@@ -244,7 +284,9 @@ def consume_assertion(
     of the MFA-enrolment step-up (#1354): the Assertion's ``AuthnInstant`` must
     be no earlier than that instant (less the skew leeway) and not in the
     future, and one with no ``AuthnInstant`` is refused. An IdP that ignored
-    ``ForceAuthn`` and vouched for its old session proves nothing new.
+    ``ForceAuthn`` and vouched for its old session proves nothing new. Nor does
+    one that signed the user in without their doing anything: such a class
+    raises ``SAMLAutomaticSignInError``.
     """
     settings = OneLogin_Saml2_Settings(_settings_dict(cfg), sp_validation_only=False)
     # Validate the Response as received at ``cfg.sp_acs_url`` (#1335): the ACS
@@ -292,6 +334,9 @@ def consume_assertion(
             raise SAMLServiceError(
                 "SAML response rejected: the assertion's AuthnInstant is in the future"
             )
+        automatic = _automatic_class(saml_auth)
+        if automatic is not None:
+            raise SAMLAutomaticSignInError(automatic)
 
     attrs = saml_auth.get_attributes() or {}
     name_id = saml_auth.get_nameid() or ""

@@ -35,6 +35,8 @@ from app.services.dhcp_import import (
     KeaImportError,
     WindowsDHCPImportError,
     commit_import,
+    describe_mirrors,
+    describe_overwrites,
     detect_conflicts,
     drop_invalid_options,
     drop_invalid_pools,
@@ -121,6 +123,9 @@ class ScopeConflictOut(BaseModel):
     existing_reservation_count: int = 0
     soft_deleted: bool = False
     action: Literal["skip", "overwrite"] = "skip"
+    overwrite_removes: list[str] = Field(default_factory=list)
+    overwrite_keeps: list[str] = Field(default_factory=list)
+    overwrite_frees: list[str] = Field(default_factory=list)
 
 
 class PreviewOut(BaseModel):
@@ -136,6 +141,9 @@ class PreviewOut(BaseModel):
     total_pools: int
     total_reservations: int
     address_family_histogram: dict[str, int]
+    # #6197 — what a commit does to the scopes' enabled state unless
+    # ``enable_scopes`` says otherwise. Set for a live Windows pull.
+    activation_note: str | None = None
 
 
 class ConflictDecision(BaseModel):
@@ -153,6 +161,10 @@ class CommitIn(BaseModel):
     # Keyed by canonical scope CIDR. Scopes the operator left untouched
     # default to skip-on-conflict / create-otherwise.
     conflict_actions: dict[str, ConflictDecision] = Field(default_factory=dict)
+    # #6197 — true enables each scope as the source has it; false creates it
+    # disabled (an overwritten scope then keeps its current state). Unset:
+    # false for windows_dhcp, true for kea and isc_dhcp.
+    enable_scopes: bool | None = None
 
 
 class WindowsDHCPPreviewIn(BaseModel):
@@ -179,6 +191,9 @@ class CommitScopeOut(BaseModel):
     pools_created: int = 0
     reservations_created: int = 0
     error: str | None = None
+    addresses_kept: list[str] = Field(default_factory=list)
+    addresses_freed: list[str] = Field(default_factory=list)
+    is_active: bool | None = None
 
 
 class CommitOut(BaseModel):
@@ -291,6 +306,9 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
                 pools_created=s.pools_created,
                 reservations_created=s.reservations_created,
                 error=s.error,
+                addresses_kept=list(s.addresses_kept),
+                addresses_freed=list(s.addresses_freed),
+                is_active=s.is_active,
             )
             for s in r.scopes
         ],
@@ -340,6 +358,7 @@ async def _run_commit(
             ipam_block_id=body.ipam_block_id,
             conflict_actions=_actions(body),
             current_user=current_user,
+            enable_scopes=body.enable_scopes,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -386,8 +405,16 @@ async def _attach_conflicts(
     preview.warnings.extend(drop_invalid_pools(preview.scopes))
     # #3730 — an option the scope API refuses is never stored; say so here.
     preview.warnings.extend(drop_invalid_options(preview.scopes, preview.client_classes))
+    # #6000 — what Overwrite would delete and keep, after the drops above.
+    await describe_overwrites(db, preview)
     preview.total_pools = sum(len(s.pools) for s in preview.scopes)
     preview.total_reservations = sum(len(s.reservations) for s in preview.scopes)
+    # #6078 — how many IPAM addresses and DNS records the commit will make.
+    preview.warnings.extend(
+        await describe_mirrors(
+            db, preview, target_group_id=target_group_id, ipam_space_id=ipam_space_id
+        )
+    )
 
 
 # ── Kea endpoints ────────────────────────────────────────────────────
@@ -536,7 +563,13 @@ async def windows_preview(
         conflicts=len(preview.conflicts),
         user=current_user.display_name,
     )
-    return _preview_to_pydantic(preview)
+    out = _preview_to_pydantic(preview)
+    out.activation_note = (
+        "Windows is still serving these scopes, so they are imported disabled. To enable "
+        "them on commit, send enable_scopes=true; do that only if no client can reach "
+        "both servers."
+    )
+    return out
 
 
 @router.post("/windows/commit", response_model=CommitOut)

@@ -127,6 +127,25 @@ def set_session_scope(session: Any, scope: frozenset[uuid.UUID] | None) -> None:
         session.info[SCOPE_KEY] = scope
 
 
+# ── Lookup by name ──────────────────────────────────────────────────────────
+
+
+async def find_space_by_name(session: Any, name: str) -> Any:
+    """The live IP space a name alone means, or ``None``.
+
+    Names are unique per tenant (#4263), so a name can match more than one
+    space. A tenant user's session already sees only their tenant's spaces;
+    anyone else gets the install-wide one. A tenant's space is meant only when
+    it is picked by id.
+    """
+    from app.models.ipam import IPSpace
+
+    stmt = select(IPSpace).where(IPSpace.name == name, IPSpace.deleted_at.is_(None))
+    if session_scope(session) is None:
+        stmt = stmt.where(IPSpace.tenant_id.is_(None))
+    return (await session.execute(stmt.limit(1))).scalar_one_or_none()
+
+
 # ── Read filter ─────────────────────────────────────────────────────────────
 
 

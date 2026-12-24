@@ -1,0 +1,3 @@
+### Fixed
+
+- **Writing a record at the root of a Windows DNS zone no longer deletes records at other names** ([#6211](https://github.com/spatiumnorth/spatiumddi/issues/6211)). With WinRM credentials, adding, editing or deleting one `@` record removed records of that type at other names too, without a warning. The same happened when writing any name that has names below it (writing `web` where `db.web` exists could delete `db`). Records lost this way are not restored: run **Sync with Servers** to publish again those SpatiumDDI holds, and check the zone for dynamic registrations that only Windows had.

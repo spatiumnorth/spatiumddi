@@ -29,6 +29,8 @@ on arm64 (#1026), and the labels are the same on both.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import http.client
 import json
@@ -288,6 +290,51 @@ def slot_release_fields(slot: dict[str, str]) -> dict[str, str] | None:
     return slot_probe(slot)[0]
 
 
+# #6071 — a slot whose image write did not complete. Recorded in grubenv,
+# which lives on the ESP: both slots share it, it survives a reboot at any
+# point of the write, grub.cfg reads it, and a release that does not know the
+# variable carries it along untouched. ``apply`` sets it before the first byte
+# and removes it last, after the write is verified. NO record means UNKNOWN,
+# never incomplete: a slot written by an older release has none.
+INCOMPLETE = "incomplete"
+
+
+def _incomplete_key(partlabel: str) -> str:
+    return f"spatium_incomplete_{partlabel[-1].lower()}"  # root_b / slot_b → _b
+
+
+def _slot_write_incomplete(slot: str) -> bool:
+    """``slot`` (``root_a`` or ``slot_a`` form) is recorded as not completely
+    written. An unreadable grubenv is unknown, not incomplete."""
+    return _grubenv_value(_incomplete_key(slot)) == "1"
+
+
+def _set_slot_incomplete(partlabel: str, incomplete: bool) -> bool:
+    """Set or remove the record, on disk before returning. False when grubenv
+    does not read back as asked (grub-editenv can exit 0 and store nothing)."""
+    key = _incomplete_key(partlabel)
+    edit = ["set", f"{key}=1"] if incomplete else ["unset", key]
+    try:
+        subprocess.run(["grub-editenv", str(GRUBENV), *edit], check=True)
+        for path in (GRUBENV, GRUBENV.parent):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        env = subprocess.run(
+            ["grub-editenv", str(GRUBENV), "list"],
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"ERROR: could not update grubenv {key}: {exc}", file=sys.stderr)
+        return False
+    if (f"{key}=1" in env) != incomplete:
+        return False
+    _sync_mirror_esp()
+    return True
+
+
 def _version_label(slot: dict[str, str], fields: dict[str, str] | None) -> str:
     """``slot_version_label`` over fields already read (no second mount)."""
     if not slot.get("fslabel"):
@@ -301,11 +348,14 @@ def _version_label(slot: dict[str, str], fields: dict[str, str] | None) -> str:
 def slot_version_label(slot: dict[str, str]) -> str:
     """The slot's APPLIANCE_VERSION, or a sentinel describing why not.
 
-    The three sentinels (``unknown`` / ``unreadable`` / ``unstamped``)
-    are load-bearing: they reach ``slot-versions.json``, the Fleet card,
-    the console and the GRUB menu titles, and the UI's ``slotVersion``
-    helper renders them as "—".
+    The sentinels (``unknown`` / ``unreadable`` / ``unstamped``, and
+    ``incomplete`` for a write that did not finish, #6071) are load-bearing:
+    they reach ``slot-versions.json``, the Fleet card, the console and the
+    GRUB menu titles. The UI's ``slotVersion`` helper renders the first three
+    as "—" and says what ``incomplete`` means.
     """
+    if _slot_write_incomplete(slot["partlabel"]):
+        return INCOMPLETE
     if not slot.get("fslabel"):
         return "unknown"
     return _version_label(slot, slot_release_fields(slot))
@@ -756,6 +806,63 @@ def _paced_copy(src, dst, *, clock=None, sleep=None) -> int:
             sleep(ahead)
 
 
+def _disarm_next_boot(inactive: dict[str, str]) -> bool:
+    """Clear grub's one-time boot if it names ``inactive`` (#5967).
+
+    A staged image leaves ``next_entry`` armed for its slot until the reboot.
+    An apply that replaces it overwrites that very slot, so a restart during
+    the download would boot the superseded image and one during the write a
+    half-written root. set-next-boot arms it again once the new image is in.
+
+    False when grubenv could not be cleared; the caller must not write then.
+    """
+    entry = _slot_entry(inactive["partlabel"])
+    if not GRUBENV.exists() or _grubenv_value("next_entry") != entry:
+        return True
+    print(f"  grub's next boot is armed for {entry}, the slot about to be "
+          "overwritten: clearing it (#5967)")
+    try:
+        subprocess.run(["grub-editenv", str(GRUBENV), "unset", "next_entry"], check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"ERROR: grub-editenv unset next_entry failed: {exc}", file=sys.stderr)
+        return False
+    if _grubenv_value("next_entry") == entry:
+        return False
+    _sync_mirror_esp()
+    return True
+
+
+def _default_to_running_slot(active: dict[str, str], inactive: dict[str, str]) -> bool:
+    """Move grub's durable default off ``inactive``, the slot apply writes.
+
+    False when it named that slot and could not be set to the running one.
+    """
+    entry = _slot_entry(inactive["partlabel"])
+    if _read_grubenv_default() != entry:
+        return True
+    running = _slot_entry(active["partlabel"])
+    print(f"  grub's default is {entry}, the slot being written: setting it "
+          f"back to the running slot {running} (#5721)")
+    try:
+        subprocess.run(
+            ["grub-set-default", "--boot-directory=" + GRUB_BOOT_DIR, running],
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        msg = f"grub-set-default {running} failed: {exc}"
+        print(f"ERROR: {msg}", file=sys.stderr)
+        _write_progress("failed", None, msg)
+        return False
+    # Unreadable counts as not stored: grub's own fallback may be ``entry``.
+    if _grubenv_value("saved_entry") != running:
+        msg = f"grub-set-default {running} did not store it"
+        print(f"ERROR: {msg}", file=sys.stderr)
+        _write_progress("failed", None, msg)
+        return False
+    _sync_mirror_esp()
+    return True
+
+
 def cmd_apply(args) -> int:
     if os.geteuid() != 0:
         print("ERROR: must run as root (writes to a block device)", file=sys.stderr)
@@ -797,6 +904,12 @@ def cmd_apply(args) -> int:
         )
         return 2
 
+    if not _disarm_next_boot(inactive):
+        msg = "could not clear grub's one-time boot of the slot to be written; nothing written"
+        print(f"ERROR: {msg}", file=sys.stderr)
+        _write_progress("failed", None, msg)
+        return 3
+
     # #5721 — put grub's durable default back on the running slot before
     # anything is downloaded or written. After a "Set as default" / rollback
     # onto the inactive slot that has not been rebooted, saved_entry names the
@@ -804,21 +917,8 @@ def cmd_apply(args) -> int:
     # half-written slot, a failed fetch would leave the node set to reboot
     # into the old release, and the new release would get no trial boot
     # (next_entry == saved_entry, so firstboot sees a steady-state boot).
-    if _read_grubenv_default() == _slot_entry(inactive["partlabel"]):
-        running = _slot_entry(active["partlabel"])
-        print(f"  grub's default is {_slot_entry(inactive['partlabel'])}, the slot about to "
-              f"be overwritten: setting it back to the running slot {running} (#5721)")
-        try:
-            subprocess.run(
-                ["grub-set-default", "--boot-directory=" + GRUB_BOOT_DIR, running],
-                check=True,
-            )
-        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-            msg = f"grub-set-default {running} failed: {exc}; nothing written"
-            print(f"ERROR: {msg}", file=sys.stderr)
-            _write_progress("failed", None, msg)
-            return 3
-        _sync_mirror_esp()
+    if not _default_to_running_slot(active, inactive):
+        return 3
 
     workdir = _STAGING_DIR
     workdir.mkdir(parents=True, exist_ok=True)
@@ -855,6 +955,10 @@ def cmd_apply(args) -> int:
                 )
                 return 3
             print(f"  checksum OK: {actual}")
+
+        # #5971 — the download takes minutes: look again before the write.
+        if not _default_to_running_slot(active, inactive):
+            return 3
 
         # #3172 — on a mirrored install the target is an md array, which is
         # smaller than the image (see _SPILL_DM_NAME); write through a spill
@@ -904,6 +1008,26 @@ def cmd_apply(args) -> int:
         xz: subprocess.Popen | None = None
         dd: subprocess.Popen | None = None
         try:
+            # The running slot is the one known to boot, and the fallback of
+            # the trial that follows: a record left on it (picked by hand in
+            # the GRUB menu) would have GRUB skip it for the slot written here.
+            if (_slot_write_incomplete(active["partlabel"])
+                    and not _set_slot_incomplete(active["partlabel"], False)):
+                msg = ("could not clear grubenv's incomplete record of the running "
+                       "slot (is /boot/efi writable?); nothing written")
+                print(f"ERROR: {msg}", file=sys.stderr)
+                _write_progress("failed", None, msg)
+                return 3
+            # #6071 — from the first byte until the write is verified, the slot
+            # holds neither its old image nor the new one. Record that first.
+            if not _set_slot_incomplete(inactive["partlabel"], True):
+                msg = ("could not record in grubenv that the slot is being written "
+                       "(is /boot/efi writable?); nothing written")
+                print(f"ERROR: {msg}", file=sys.stderr)
+                _write_progress("failed", None, msg)
+                return 3
+            sync_slot_versions()  # Fleet and the console read the sidecar
+
             xz = subprocess.Popen(["xz", "--decompress", "--stdout", str(staged)],
                                   stdout=subprocess.PIPE)
             dd = subprocess.Popen(["dd", f"of={write_dev}", "bs=4M", "iflag=fullblock",
@@ -968,6 +1092,7 @@ def cmd_apply(args) -> int:
     finally:
         staged.unlink(missing_ok=True)
         (workdir / "slot.sha256").unlink(missing_ok=True)
+        _default_to_running_slot(active, inactive)  # #5971
 
     _write_progress("bootloader", None, "updating bootloader + slot versions")
     print("  flushing kernel buffers + re-reading filesystem metadata…")
@@ -1107,39 +1232,51 @@ def cmd_apply(args) -> int:
         _write_progress("failed", None, msg)
         return 4
 
-    # Sync the sidecar FIRST so the renderer reads correct per-slot labels
-    # when it re-renders grub.cfg below. (Previously sync_slot_versions was
-    # called last; it must now precede the render — #395.)
-    sync_slot_versions()
-
     # #395 — prefer the full renderer (one source of truth; can ship grub
     # STRUCTURE changes such as #393's spatium_verbose=2 branch, not just
     # UUID/label). Fall back to the surgical patches if the renderer is
     # missing or returns non-zero (pre-#395 ESP, or a render-path bug)
     # so apply never leaves grub.cfg unstamped.
-    rendered = False
-    # Pass the UUIDs we KNOW (probed via blkid directly off the devices) so
-    # the renderer doesn't re-discover them through the possibly-stale
-    # udev/lsblk cache after the tune2fs UUID randomisation (#551).
-    render_cmd = ["spatium-grub-render"]
-    slot_uuids = {
-        active.get("partlabel", ""): active.get("uuid", ""),
-        inactive.get("partlabel", ""): new_uuid or inactive.get("uuid", ""),
-    }
-    ra_uuid, rb_uuid = slot_uuids.get("root_a"), slot_uuids.get("root_b")
-    if ra_uuid and rb_uuid:
-        render_cmd += ["--root-a-uuid", ra_uuid, "--root-b-uuid", rb_uuid]
-    try:
-        rc = subprocess.run(render_cmd, check=False).returncode
-        rendered = (rc == 0)
-    except FileNotFoundError:
+    def stamp_grub_cfg() -> None:
         rendered = False
-    if not rendered:
-        print("  spatium-grub-render unavailable/failed — using surgical patches as fallback")
-        if new_uuid:
-            _patch_grub_cfg_slot_uuid(inactive["partlabel"], new_uuid)
-        if new_version and new_version not in ("unstamped", "unreadable", "unknown"):
-            _patch_grub_cfg_slot_label(inactive["partlabel"], new_version)
+        # Pass the UUIDs we KNOW (probed via blkid directly off the devices) so
+        # the renderer doesn't re-discover them through the possibly-stale
+        # udev/lsblk cache after the tune2fs UUID randomisation (#551).
+        render_cmd = ["spatium-grub-render"]
+        slot_uuids = {
+            active.get("partlabel", ""): active.get("uuid", ""),
+            inactive.get("partlabel", ""): new_uuid or inactive.get("uuid", ""),
+        }
+        ra_uuid, rb_uuid = slot_uuids.get("root_a"), slot_uuids.get("root_b")
+        if ra_uuid and rb_uuid:
+            render_cmd += ["--root-a-uuid", ra_uuid, "--root-b-uuid", rb_uuid]
+        try:
+            rc = subprocess.run(render_cmd, check=False).returncode
+            rendered = (rc == 0)
+        except FileNotFoundError:
+            rendered = False
+        if not rendered:
+            print("  spatium-grub-render unavailable/failed — using surgical patches as fallback")
+            if new_uuid:
+                _patch_grub_cfg_slot_uuid(inactive["partlabel"], new_uuid)
+            if new_version and new_version not in ("unstamped", "unreadable", "unknown"):
+                _patch_grub_cfg_slot_label(inactive["partlabel"], new_version)
+
+    # #6071 — the record goes last: the slot is bootable only once grub.cfg
+    # names its new filesystem. A cut before that leaves it incomplete.
+    stamp_grub_cfg()
+    _sync_mirror_esp()
+    os.sync()
+    if not _set_slot_incomplete(inactive["partlabel"], False):
+        msg = (f"the image is written but grubenv still records {inactive['partlabel']} "
+               "as incomplete (is /boot/efi writable?); re-run the upgrade")
+        print(f"ERROR: {msg}", file=sys.stderr)
+        _write_progress("failed", None, msg)
+        return 3
+    _SWITCH_FAILURE_FILE.unlink(missing_ok=True)  # about the slot's old content
+    # Now the slot can be read: its version goes to the sidecar and the menu.
+    sync_slot_versions()
+    stamp_grub_cfg()
 
     # Hostname continuity across the slot swap is handled by the STATE
     # partition + spatium-etc-render (#276): render sets the kernel
@@ -1166,6 +1303,15 @@ def cmd_apply(args) -> int:
     # #999 Part C2 — grub.cfg was just re-rendered (or patched) on the
     # PRIMARY ESP. Mirror it before reporting success.
     _sync_mirror_esp()
+
+    # #5971 — the steps above take minutes too, and the runner arms the next
+    # boot as soon as this returns: a default or a Boot once naming the new
+    # slot by now would start it with no trial.
+    if not (_default_to_running_slot(active, inactive) and _disarm_next_boot(inactive)):
+        msg = "grub still boots the slot just written without a trial; next boot not armed"
+        print(f"ERROR: {msg}", file=sys.stderr)
+        _write_progress("failed", None, msg)
+        return 3
 
     print()
     print("✓ Image written to inactive slot.")
@@ -1861,9 +2007,14 @@ def sync_slot_versions() -> dict[str, str]:
     versions: dict[str, str] = {}
     versions[slot_versions_key(active)] = _read_active_appliance_version()
     # One mount of the inactive slot yields its version label AND its baked
-    # image tag (#1202); a slot with no filesystem label is never mounted.
-    fields, inactive_tag = slot_probe(inactive) if inactive.get("fslabel") else (None, "")
-    versions[slot_versions_key(inactive)] = _version_label(inactive, fields)
+    # image tag (#1202); a slot with no filesystem label is never mounted, nor
+    # is one whose write did not complete (#6071): what it reads is not true.
+    if _slot_write_incomplete(inactive["partlabel"]):
+        inactive_tag = ""
+        versions[slot_versions_key(inactive)] = INCOMPLETE
+    else:
+        fields, inactive_tag = slot_probe(inactive) if inactive.get("fslabel") else (None, "")
+        versions[slot_versions_key(inactive)] = _version_label(inactive, fields)
 
     # #1202 — the image tag each slot runs, beside (not inside) the version
     # sidecar: spatiumddi-image-prune keeps a slot's images by the tag they
@@ -1990,6 +2141,20 @@ def _slot_entry(partlabel: str) -> str:
     return "slot_a" if partlabel == "root_a" else "slot_b"
 
 
+def _refuse_incomplete(entry: str) -> int | None:
+    """An error exit code when ``entry``'s image write did not complete, else
+    None. Asked BEFORE anything is copied from the slot (#6071)."""
+    if not _slot_write_incomplete(entry):
+        return None
+    print(
+        f"ERROR: the last image write to {entry} did not complete, so it cannot be "
+        "booted or made the default. Run the upgrade again to write it. "
+        "Nothing was changed.",
+        file=sys.stderr,
+    )
+    return 3
+
+
 def cmd_set_next_boot(args) -> int:
     """Set the inactive slot as the next boot's default — ONE SHOT.
 
@@ -2033,6 +2198,8 @@ def cmd_set_next_boot(args) -> int:
         target = "slot_a"
 
     refused = _refuse_without_esp()
+    if refused is None:
+        refused = _refuse_incomplete(target)
     if refused is not None:
         return refused
     # #3169 — booting the other slot: give k3s that slot's tarballs first.
@@ -2090,6 +2257,8 @@ def cmd_rollback(_args) -> int:
     active, inactive = pair
     target = "slot_a" if inactive["partlabel"] == "root_a" else "slot_b"
     refused = _refuse_without_esp()
+    if refused is None:
+        refused = _refuse_incomplete(target)
     if refused is not None:
         return refused
     _recopy_slot_images_for_switch(inactive)
@@ -2163,6 +2332,8 @@ def cmd_set_default(args) -> int:
         return 2
 
     refused = _refuse_without_esp()
+    if refused is None:
+        refused = _refuse_incomplete(target)
     if refused is not None:
         return refused
     # #3169 — a durable switch to the OTHER slot re-copies its tarballs.
@@ -2194,6 +2365,117 @@ def cmd_set_default(args) -> int:
         _clear_unstored_commit_record()
     print(f"  grubenv saved_entry = {_read_grubenv_default()}")
     return 0
+
+
+# An apply holds this for as long as it runs; the commands that move grub's
+# default or next boot share it. A switch that landed mid-write (a Fleet
+# request fired just before the api saw the apply, the console, a shell) would
+# have a power loss boot the half-written slot (#5971, #5967). flock dies with
+# its holder, so a killed apply leaves nothing to clean up.
+_OP_LOCK = Path("/run/spatium-upgrade-slot.lock")
+_OP_LOCK_WAIT_S = 900  # a switch copying the slot's image tarballs
+
+
+@contextlib.contextmanager
+def _slot_lock(*, exclusive: bool, wait_s: float = 0):
+    """Yield False when another operation holds the slots, else True. A lock
+    file that cannot be opened never blocks an upgrade or a rollback."""
+    try:
+        fh = open(_OP_LOCK, "a")
+    except OSError as exc:
+        print(f"WARN: cannot open {_OP_LOCK}: {exc}; continuing unlocked", file=sys.stderr)
+        yield True
+        return
+    with fh:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(fh, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(1)
+        yield True
+
+
+def _run_apply(args) -> int:
+    """``apply``, alone on the slots and with the ESP mounted.
+
+    Without the ESP neither the one-time boot nor the default of the slot to
+    be written can be seen or cleared, and set-next-boot would refuse anyway.
+    """
+    refused = _refuse_without_esp()
+    if refused is not None:
+        return refused
+    with _slot_lock(exclusive=True, wait_s=_OP_LOCK_WAIT_S) as free:
+        if not free:
+            print("ERROR: another slot operation is still running; nothing written",
+                  file=sys.stderr)
+            return 3
+        return cmd_apply(args)
+
+
+# #6074 — why the last switch of what boots failed, and when. The supervisor
+# ships it to the control plane (a 200 there only means the request was
+# stored) and the console shows it. Removed by the next switch that succeeds,
+# by a completed apply, and by firstboot at the next boot.
+_SWITCH_FAILURE_FILE = Path("/var/lib/spatiumddi/release-state/slot-action-failure.json")
+
+
+class _ErrorTee:
+    """stderr, remembering the last ``ERROR:`` line written through it."""
+
+    def __init__(self, stream) -> None:
+        self.stream = stream
+        self.last_error = ""
+
+    def write(self, text: str) -> int:
+        for line in text.splitlines():
+            if line.startswith("ERROR:"):
+                self.last_error = line[len("ERROR:"):].strip()
+        return self.stream.write(text)
+
+    def flush(self) -> None:
+        self.stream.flush()
+
+
+def _record_switch_result(args, rc: int, reason: str) -> None:
+    """Best-effort: the record never changes the command's own result."""
+    try:
+        if rc == 0:
+            _SWITCH_FAILURE_FILE.unlink(missing_ok=True)
+            return
+        if os.geteuid() != 0 or not _SWITCH_FAILURE_FILE.parent.is_dir():
+            return
+        raw = (getattr(args, "slot", None) or "").lower()
+        slot = {"a": "slot_a", "root_a": "slot_a", "slot_a": "slot_a",
+                "b": "slot_b", "root_b": "slot_b", "slot_b": "slot_b"}.get(raw, "")
+        _write_state_file(_SWITCH_FAILURE_FILE, json.dumps({
+            "action": args.cmd,
+            "slot": slot,
+            "at": datetime.now(timezone.utc).isoformat(),
+            "reason": reason or f"exit {rc}",
+        }) + "\n", durable=True)
+    except OSError as exc:
+        print(f"WARN: couldn't record the result: {exc}", file=sys.stderr)
+
+
+def _run_switch(command, args) -> int:
+    """A command that changes what boots, refused while an apply is running."""
+    tee = _ErrorTee(sys.stderr)
+    with contextlib.redirect_stderr(tee):
+        with _slot_lock(exclusive=False) as free:
+            if not free:
+                print("ERROR: a slot upgrade is running on this node; wait for it to finish. "
+                      "Nothing was changed.", file=sys.stderr)
+                rc = 3
+            else:
+                rc = command(args)
+    _record_switch_result(args, rc, tee.last_error)
+    return rc
 
 
 def main() -> int:
@@ -2253,12 +2535,16 @@ def main() -> int:
                         "spatiumddi-firstboot at every boot + at the end of apply.")
 
     args = parser.parse_args()
-    return {
-        "status": cmd_status,
-        "apply": cmd_apply,
+    switch = {
         "set-next-boot": cmd_set_next_boot,
         "rollback": cmd_rollback,
         "set-default": cmd_set_default,
+    }.get(args.cmd)
+    if switch is not None:
+        return _run_switch(switch, args)
+    return {
+        "status": cmd_status,
+        "apply": _run_apply,
         "sync-versions": cmd_sync_versions,
     }[args.cmd](args)
 

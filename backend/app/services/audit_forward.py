@@ -40,6 +40,7 @@ See ``docs/OBSERVABILITY.md`` for the operator-facing view.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import re
 import socket
@@ -62,7 +63,7 @@ from app.db import task_connect_args
 from app.models.audit import AuditLog
 from app.models.audit_forward import AuditForwardTarget
 from app.models.settings import PlatformSettings
-from app.services import dispatch_db
+from app.services import dispatch_db, forward_status
 from app.services.after_commit_dispatch import dispatch
 from app.services.audit_redact import redact_audit_payload, redact_audit_value
 from app.services.forward_secrets import redact, reveal, secret_url_in_flight, url_display
@@ -126,6 +127,10 @@ def _serialize(row: AuditLog) -> dict[str, Any]:
         "user_id": str(row.user_id) if row.user_id else None,
         "user_display_name": row.user_display_name,
         "auth_source": row.auth_source,
+        # The address the request came from, as the row holds it (#6069).
+        # ``None`` when the row records none: worker and beat changes, and
+        # rows written before #6076.
+        "source_ip": str(row.source_ip) if row.source_ip else None,
         "changed_fields": row.changed_fields or [],
         "old_value": row.old_value,
         "new_value": row.new_value,
@@ -263,6 +268,21 @@ def _payload_syslog_severity(payload: dict[str, Any]) -> int:
     return _SEVERITY_SUCCESS
 
 
+def _payload_source_address(
+    payload: dict[str, Any],
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The source address for the CEF / LEEF address keys, which a collector
+    types as an IP: ``None`` when there is none or it does not parse, so the
+    key is left out. An IPv6 zone id (``%eth0``) is dropped."""
+    value = payload.get("source_ip")
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return None
+
+
 def _hostname() -> str:
     return socket.gethostname() or "spatiumddi"
 
@@ -337,10 +357,19 @@ def _render_cef(payload: dict[str, Any]) -> str:
         ]
     )
 
+    # CEF types ``src`` as an IPv4 address. An IPv6 one goes in the labelled
+    # custom field the dictionary reserves for the source.
+    address = _payload_source_address(payload)
+    ipv4 = str(address) if address is not None and address.version == 4 else None
+    ipv6 = str(address) if address is not None and address.version == 6 else None
+
     ext_fields: list[tuple[str, Any]] = [
         ("act", payload.get("action")),
         ("outcome", payload.get("result")),
         ("suser", payload.get("user_display_name")),
+        ("src", ipv4),
+        ("c6a2Label", "Source IPv6 Address" if ipv6 else None),
+        ("c6a2", ipv6),
         ("duser", payload.get("resource_display")),
         ("cs1Label", "resource_type"),
         ("cs1", payload.get("resource_type")),
@@ -421,6 +450,9 @@ def _render_leef(payload: dict[str, Any]) -> str:
         + _LEEF_DELIMITER
     )
 
+    # LEEF's ``src`` takes IPv4 or IPv6.
+    address = _payload_source_address(payload)
+
     fields: list[tuple[str, Any]] = [
         ("devTime", _payload_timestamp(payload)),
         # NUMERIC. LEEF 2.0 defines ``sev`` as an integer 1-10, so a
@@ -434,6 +466,7 @@ def _render_leef(payload: dict[str, Any]) -> str:
         ("outcome", payload.get("result")),
         ("usrName", payload.get("user_display_name")),
         ("userId", payload.get("user_id")),
+        ("src", str(address) if address is not None else None),
         ("resourceType", payload.get("resource_type")),
         ("resourceId", payload.get("resource_id")),
         ("resource", payload.get("resource_display")),
@@ -677,6 +710,8 @@ def _payload_summary_lines(payload: dict[str, Any]) -> tuple[str, str]:
     result = payload.get("result") or "success"
     title = f"{action} · {rtype}".strip(" ·")
     body = f"{rid} ({result}) by {user}".strip()
+    if payload.get("source_ip"):
+        body = f"{body} from {payload['source_ip']}"
     return title, body
 
 
@@ -817,6 +852,62 @@ def _shape_webhook_body(flavor: str, payload: dict[str, Any]) -> dict[str, Any]:
 # ── SMTP transport ─────────────────────────────────────────────────────────
 
 
+class MailCertificateError(Exception):
+    """The mail server's certificate could not be checked. The message is
+    written for the operator: it says why and what to do."""
+
+
+def mail_tls_context(ca_cert_pem: str | None = None) -> ssl.SSLContext:
+    """The TLS context for every mail connection: certificate and host name
+    are checked, TLS 1.2 or newer. ``ca_cert_pem`` replaces the system CA
+    store, as it does for a TLS syslog target."""
+    ctx = ssl.create_default_context(cadata=ca_cert_pem or None)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+# OpenSSL ``X509_V_ERR_*`` codes.
+_CERT_NOT_YET_VALID = 9
+_CERT_EXPIRED = 10
+_CERT_UNKNOWN_CA = (2, 18, 19, 20, 21)
+_CERT_NAME_MISMATCH = 62
+_CERT_IP_MISMATCH = 64
+
+
+def _certificate_problem(exc: ssl.SSLCertVerificationError, host: str, has_ca: bool) -> str:
+    code = exc.verify_code
+    if code in _CERT_UNKNOWN_CA and has_ca:
+        why = (
+            "unknown CA: it is not signed by the CA in this target's CA Certificate field. "
+            "Paste the CA that signed it, with any intermediate certificates, or clear the "
+            "field if a public CA issued it (the field replaces the system CA store)."
+        )
+    elif code in _CERT_UNKNOWN_CA:
+        why = (
+            "unknown CA: it is self-signed or signed by a private CA. Paste that CA "
+            "certificate (for a self-signed certificate, the certificate itself) into "
+            "this target's CA Certificate field."
+        )
+    elif code == _CERT_NAME_MISMATCH:
+        why = (
+            f"name mismatch: it was not issued for {host!r}. Set SMTP Host to a name "
+            "listed in the certificate (Subject Alternative Name)."
+        )
+    elif code == _CERT_IP_MISMATCH:
+        why = (
+            f"name mismatch: SMTP Host is the IP address {host}, which the certificate "
+            "does not list. Use a name from the certificate, or a certificate that "
+            "lists this IP address."
+        )
+    elif code == _CERT_EXPIRED:
+        why = "it has expired. Renew the certificate on the mail server."
+    elif code == _CERT_NOT_YET_VALID:
+        why = "it is not valid yet. Check the clock on the mail server and on SpatiumDDI."
+    else:
+        why = f"{exc.verify_message or exc.reason}."
+    return f"The mail server's certificate could not be verified: {why}"
+
+
 async def _send_smtp(
     host: str,
     port: int,
@@ -828,6 +919,7 @@ async def _send_smtp(
     subject: str,
     body: str,
     reply_to: str | None = None,
+    ca_cert_pem: str | None = None,
 ) -> None:
     """Send a single text email via stdlib ``smtplib`` in a thread.
 
@@ -837,6 +929,10 @@ async def _send_smtp(
     ``ssl`` = implicit TLS on connect (port 465 typical),
     ``starttls`` = upgrade plain socket to TLS after EHLO (port 587),
     ``none`` = no encryption (trusted-network relays only).
+
+    Both TLS modes check the server's certificate and host name against the
+    system CA store, or ``ca_cert_pem`` when set (``mail_tls_context``).
+    A failed check raises :class:`MailCertificateError`.
     """
     if not to_addresses:
         return
@@ -853,8 +949,18 @@ async def _send_smtp(
             msg["Reply-To"] = reply_to
         msg.set_content(body)
 
+        context: ssl.SSLContext | None = None
+        if security != "none":
+            try:
+                context = mail_tls_context(ca_cert_pem)
+            except (ssl.SSLError, ValueError) as exc:
+                raise MailCertificateError(
+                    "The mail server's certificate could not be verified: this target's "
+                    "CA Certificate field is not a readable PEM certificate."
+                ) from exc
+
         if security == "ssl":
-            with smtplib.SMTP_SSL(host, port, timeout=10) as smtp:
+            with smtplib.SMTP_SSL(host, port, timeout=10, context=context) as smtp:
                 if username and password:
                     smtp.login(username, password)
                 smtp.send_message(msg)
@@ -863,13 +969,16 @@ async def _send_smtp(
         with smtplib.SMTP(host, port, timeout=10) as smtp:
             smtp.ehlo()
             if security == "starttls":
-                smtp.starttls()
+                smtp.starttls(context=context)
                 smtp.ehlo()
             if username and password:
                 smtp.login(username, password)
             smtp.send_message(msg)
 
-    await asyncio.to_thread(_sync_send)
+    try:
+        await asyncio.to_thread(_sync_send)
+    except ssl.SSLCertVerificationError as exc:
+        raise MailCertificateError(_certificate_problem(exc, host, bool(ca_cert_pem))) from exc
 
 
 def _smtp_subject_body(payload: dict[str, Any]) -> tuple[str, str]:
@@ -908,6 +1017,8 @@ def _smtp_subject_body(payload: dict[str, Any]) -> tuple[str, str]:
             f"Result: {payload.get('result', 'success')}",
             f"Timestamp: {payload.get('timestamp', '')}",
         ]
+        if payload.get("source_ip"):
+            body_lines.insert(3, f"Source IP: {payload['source_ip']}")
         if summary:
             body_lines.extend(["", summary])
     return subject, "\n".join(body_lines)
@@ -981,7 +1092,8 @@ def _scrub_urls(text: str) -> str:
 
 def _failure_reason(exc: Exception, *secrets: str) -> str:
     """A failure's own words for the operator (#3931), secrets redacted. An
-    exception with no message (a timeout) is named by its type."""
+    exception with no message (a timeout) is named by its type; a
+    :class:`MailCertificateError` already is a sentence and gets no type name."""
     extra: list[str] = []
     for secret in secrets:
         try:
@@ -990,6 +1102,8 @@ def _failure_reason(exc: Exception, *secrets: str) -> str:
         except ValueError:
             continue
     text = _scrub_urls(redact(str(exc), *secrets, *extra)).strip()
+    if isinstance(exc, MailCertificateError):
+        return text
     name = type(exc).__name__
     return f"{name}: {text}" if text else name
 
@@ -1001,7 +1115,9 @@ async def _deliver_to_target(
     FAILED. Never raises — a transport failure is a FAILED outcome,
     logged here exactly as it was when the exception was swallowed. When
     ``reasons`` is given, the failure's redacted reason is appended to it
-    (the "Test target" probe shows it, #3931).
+    (the "Test target" probe shows it, #3931). The outcome of a target that
+    has a row is stored on it through ``forward_status`` (#6036), with that
+    same reason.
 
     This is the ONE function every forwarded event reaches a transport
     through — audit rows, alert events, the AI digest and the "Test
@@ -1014,6 +1130,13 @@ async def _deliver_to_target(
     if not _target_accepts(target, payload):
         return FILTERED
     kind = target.get("kind")
+
+    def _failed(reason: str) -> str:
+        if reasons is not None:
+            reasons.append(reason)
+        forward_status.report(target, ok=False, error=reason)
+        return FAILED
+
     try:
         if kind == "syslog":
             message = render_for_target(
@@ -1045,9 +1168,7 @@ async def _deliver_to_target(
                     "audit_forward_smtp_missing_config",
                     target=target.get("name"),
                 )
-                if reasons is not None:
-                    reasons.append("SMTP host, sender address and recipients must all be set")
-                return FAILED
+                return _failed("SMTP host, sender address and recipients must all be set")
             subject, email_body = _smtp_subject_body(payload)
             await _send_smtp(
                 target["smtp_host"],
@@ -1060,6 +1181,7 @@ async def _deliver_to_target(
                 subject,
                 email_body,
                 reply_to=target.get("smtp_reply_to") or None,
+                ca_cert_pem=target.get("ca_cert_pem"),
             )
         else:
             logger.warning(
@@ -1067,19 +1189,14 @@ async def _deliver_to_target(
                 target=target.get("name"),
                 kind=kind,
             )
-            if reasons is not None:
-                reasons.append(f"unknown target kind {kind!r}")
-            return FAILED
+            return _failed(f"unknown target kind {kind!r}")
     except Exception as exc:  # noqa: BLE001
-        if reasons is not None:
-            reasons.append(
-                _failure_reason(
-                    exc,
-                    target.get("url") or "",
-                    target.get("auth_header") or "",
-                    target.get("smtp_password") or "",
-                )
-            )
+        reason = _failure_reason(
+            exc,
+            target.get("url") or "",
+            target.get("auth_header") or "",
+            target.get("smtp_password") or "",
+        )
         logger.warning(
             "audit_forward_target_failed",
             target=target.get("name"),
@@ -1088,7 +1205,8 @@ async def _deliver_to_target(
             # the credential (#1502).
             error=redact(str(exc), target.get("url") or "", target.get("auth_header") or ""),
         )
-        return FAILED
+        return _failed(reason)
+    forward_status.report(target, ok=True)
     return DELIVERED
 
 
@@ -1251,6 +1369,16 @@ async def _forward_config_from(
     return syslog_cfg, webhook_cfg
 
 
+def _report_unreadable(t: AuditForwardTarget, what: str) -> None:
+    """A target skipped because its stored secret will not decrypt delivers
+    nothing, so it is failing (#6036)."""
+    forward_status.report(
+        {"id": str(t.id), "rev": t.modified_at, "kind": t.kind},
+        ok=False,
+        error=f"The stored {what} cannot be decrypted. Enter it again and save.",
+    )
+
+
 async def _load_targets() -> list[dict[str, Any]]:
     """Return every enabled target as a dict. Includes a fallback from
     the legacy flat settings when the targets table is empty, so existing
@@ -1274,6 +1402,8 @@ async def _load_targets_held() -> list[dict[str, Any]]:
         if t.kind == "syslog" and t.host:
             out.append(
                 {
+                    "id": str(t.id),
+                    "rev": t.modified_at,
                     "name": t.name,
                     "kind": "syslog",
                     "format": t.format,
@@ -1291,9 +1421,12 @@ async def _load_targets_held() -> list[dict[str, Any]]:
             # like an SMTP password below.
             url = reveal(t.url_encrypted, field="url", target=t.name)
             if not url:
+                _report_unreadable(t, "webhook URL")
                 continue
             out.append(
                 {
+                    "id": str(t.id),
+                    "rev": t.modified_at,
                     "name": t.name,
                     "kind": "webhook",
                     "webhook_flavor": t.webhook_flavor or "generic",
@@ -1321,9 +1454,12 @@ async def _load_targets_held() -> list[dict[str, Any]]:
                         target=t.name,
                         error=str(exc),
                     )
+                    _report_unreadable(t, "SMTP password")
                     continue
             out.append(
                 {
+                    "id": str(t.id),
+                    "rev": t.modified_at,
                     "name": t.name,
                     "kind": "smtp",
                     "smtp_host": t.smtp_host,
@@ -1334,6 +1470,7 @@ async def _load_targets_held() -> list[dict[str, Any]]:
                     "smtp_from_address": t.smtp_from_address,
                     "smtp_to_addresses": list(t.smtp_to_addresses or []),
                     "smtp_reply_to": t.smtp_reply_to or None,
+                    "ca_cert_pem": t.ca_cert_pem,
                     "min_severity": t.min_severity,
                     "resource_types": t.resource_types,
                 }

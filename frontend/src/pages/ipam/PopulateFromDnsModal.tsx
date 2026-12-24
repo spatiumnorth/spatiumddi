@@ -17,6 +17,7 @@ import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
 } from "@/components/ui/use-draggable-modal";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
 
 type Scope = { space_id?: string; block_id?: string; subnet_id?: string };
 
@@ -323,7 +324,12 @@ export function PopulateFromDnsButton({
   onCommitted: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const gate = permissionGate(canWrite, "Requires write permission on subnets");
+  // The API refuses a tenant user the preview and the commit, as the DNS pages.
+  const tenantRefusal = useTenantRefusal();
+  const gate = permissionGate(
+    canWrite && !tenantRefusal,
+    tenantRefusal ?? "Requires write permission on subnets",
+  );
   return (
     <>
       <button

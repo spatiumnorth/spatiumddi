@@ -88,7 +88,10 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   stripped with a warning — re-sign post-import via the zone DNSSEC tab.
 - **Windows DNS live-pull** — pick a registered `windows_dns` server
   with WinRM credentials; the importer walks `Get-DnsServerZone` +
-  `Get-DnsServerResourceRecord`.
+  `Get-DnsServerResourceRecord`. Records of a type the read cannot carry
+  (LOC, HTTPS, SVCB, WINS, …) are named in the preview and counted as
+  skipped (#6160). A conditional forwarder is imported with its
+  forwarders, or left out and named if they cannot be read (#6161).
 - **PowerDNS REST** — paste an API URL + key (read once, never
   persisted); the importer walks `/api/v1/servers/{server}/zones`.
 - **Technitium REST** *(issue #744)* — paste a console URL + API token
@@ -256,6 +259,85 @@ scope on the matched subnet**: **skip** (default) or **overwrite**
 (delete the existing scope — cascading its pools + statics — and
 recreate). Client classes are group-scoped and created once, skipping
 any that already exist by name.
+
+### Reservations and IPAM addresses
+
+Each imported reservation gets the IPAM address the static reservation form
+would give it: status `static_dhcp`, the reservation's host name and MAC, a
+link to the reservation, an audit entry, and, for a named reservation in a
+subnet with a DNS zone, its A (or AAAA) and PTR records. These records are in
+SpatiumDDI's zones; a server you are migrating from is not touched. The
+preview says per scope how many addresses will be recorded and how many get
+DNS records, and the result says how many were.
+
+The import does not take over an address IPAM already records as something
+else: another host name or MAC, status `reserved` / `deprecated` / `orphan`,
+an address an integration manages, or the subnet's network or broadcast
+address. That address is left exactly as it is and named in the warnings. The
+reservation is still imported, and editing it later makes IPAM follow it. An
+address that agrees (same MAC or none, same host name or none) is marked as
+the reservation's and keeps its description, tags and custom fields.
+
+A live reservation holds its address with or without an IPAM row: Allocate IP,
+next-available, bulk allocate and the request portal will not give it out. A
+row for it can still be made by hand with the reservation's MAC. The subnet
+page may still draw such an address as free, and the utilisation count does
+not include it.
+
+**Imports made before this** stored the reservations without IPAM rows. No
+migration adds them. Editing a reservation and saving a change (its
+description is enough) creates its row and DNS records.
+
+**Large files** take time: each reservation costs some tens of queries, so
+thousands of them run for minutes (5,000 took about six on a busy
+development box). The bundled web server waits ten minutes for the commit; a
+proxy of your own in front of it may give up sooner, but the commit still
+runs to its end.
+
+**Overwrite** of a live scope decides for each IPAM address of the old
+scope's reservations (#6000, #6078). The preview lists, per scope, what will
+happen to each, and the commit decides again on the state it finds:
+
+- An address the file reserves again for the **same MAC** is **kept**: the row
+  itself stays, with its aliases, custom fields and links, and takes the
+  file's host name.
+- So is an address with a DNS alias, OT device, BACnet/IP device, multicast
+  membership, DICOM AE or E911 location binding. If the file reserves it for
+  another MAC, the new reservation takes it over, and its host name and MAC
+  come from the file. If only another scope reserves it, that reservation
+  takes it. Otherwise it stays as an `allocated` address with no reservation.
+- A kept address that takes a new host name from the file takes its DNS
+  records and CNAME aliases with it (#6028). A file that gives it no name
+  sends its CNAME aliases to the Trash. A file that names it after one of its
+  own aliases leaves its DNS as it was, and the result says so.
+- The exception: an address only an **E911 binding** names, which nothing
+  reserves any more, is **freed** and the binding deactivated (#3964).
+- Any other address is **deleted**, with the DNS records published for it,
+  and its custom fields and links. That includes an address you recorded by
+  hand that an earlier import took over, so check those before overwriting
+  with a trimmed file. If the file reserves it for another MAC, a new address
+  row is made for that reservation.
+
+A scope in the Trash cannot be overwritten (#5815).
+
+### Whether imported scopes are enabled (#6197)
+
+A Windows DHCP server is read live and is still serving its scopes, so a
+Windows import creates them **disabled**: nothing reaches Kea until a scope
+is enabled, and two servers never answer one subnet by accident. Enable each
+scope once Windows has stopped answering it, or let the
+[guided cutover](#windows--spatiumddi-cutover-756) do both: it expects the
+imported scope to be disabled.
+
+To enable them on commit instead, tick **Enable the imported scopes on
+commit**, or send `enable_scopes: true` to
+`POST /dhcp/import/windows/commit`; do that only if no client can reach both
+servers. A scope that is disabled on Windows stays disabled either way. A Kea
+or ISC file import keeps each scope's state from the file, as before;
+unticking the box (`enable_scopes: false`) imports them disabled.
+
+**Overwrite** never disables a scope that is already enabled here unless the
+scopes are being enabled from the source, whose state they then take.
 
 ### Not imported
 
@@ -487,7 +569,8 @@ live IPAM, DNS or DHCP, and never writes to the source (only `GET` is sent).
 Deleting a target deletes its mirror and nothing else.
 
 **Safe by default.** The password is Fernet-encrypted at rest and never
-returned; changing the URL or username requires re-entering it. TLS is verified
+returned; changing the URL or username, turning TLS verification off, or
+changing the CA bundle requires re-entering it. TLS is verified
 (optionally against a pasted CA bundle); turning verification off is an explicit
 per-source setting. Pulls are paged (`page_size` 50–1000), one request at a
 time with a short pause between pages, a 30 s request timeout, a per-kind object
@@ -633,7 +716,9 @@ as records. Those rows are counted into `not_compared` and surfaced as
 a warning instead of falling out as `intentionally_diverged` — a
 difference there says something about the reader, not about the two
 servers, and chasing it means "fixing" records that are already
-correct on both sides.
+correct on both sides. A record Windows serves that the read cannot
+carry, with nothing under that name and type in SpatiumDDI, is reported
+as a difference: it stops answering at cutover (#6160).
 
 **`unverified` — the pull returned, and the answer cannot be trusted.**
 `WindowsDNSDriver._parse_records` logs a warning and returns an **empty

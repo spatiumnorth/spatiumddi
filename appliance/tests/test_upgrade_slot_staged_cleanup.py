@@ -47,7 +47,12 @@ def slot(tmp_path, monkeypatch):
     staging = tmp_path / "slot-staging"
     monkeypatch.setattr(mod, "_STAGING_DIR", staging)
     monkeypatch.setattr(mod, "_PROGRESS_FILE", tmp_path / "progress.json")
+    # Not the host's: a CI runner has an ESP its test user cannot read.
+    monkeypatch.setattr(mod, "GRUBENV", tmp_path / "grubenv")
     monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
+    # #6071: the incomplete-write record has its own tests.
+    monkeypatch.setattr(mod, "_slot_write_incomplete", lambda slot: False)
+    monkeypatch.setattr(mod, "_set_slot_incomplete", lambda part, incomplete: True)
     monkeypatch.setattr(
         mod,
         "detect_active_inactive",

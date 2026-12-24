@@ -1,3 +1,4 @@
+import { poolCovering } from "@/lib/dhcpPools";
 import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -105,6 +106,8 @@ import {
   type VLAN,
   type DHCPLeaseSyncResult,
   type DnsSyncCommitResult,
+  type DnsSyncHeldBack,
+  type DnsSyncPreview,
   type MacHistoryEntry,
   type NATMapping,
   type NetworkContextEntry,
@@ -115,7 +118,7 @@ import {
   formatApiError,
   formatDialogError,
 } from "@/lib/api";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import {
   NEEDS_SUPERADMIN,
   disabledBecause,
@@ -173,6 +176,7 @@ import {
 } from "@/hooks/useUtilizationThresholds";
 import { FreshRowError } from "@/components/FreshRowError";
 import { useRowHighlight } from "@/lib/useRowHighlight";
+import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
@@ -190,6 +194,10 @@ import { BgpRouteMiniTable } from "@/components/network/bgp-route-table";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useTenantRefusal, useTenantUser } from "@/hooks/useTenantUser";
+import {
+  TenantRefusedNote,
+  TenantRefusedSelect,
+} from "@/components/tenant-refused";
 import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
@@ -218,6 +226,15 @@ import {
   SubnetImportExportButton,
 } from "./ImportExportModals";
 import { PopulateFromDnsButton } from "./PopulateFromDnsModal";
+import {
+  defaultTicks,
+  keptTicks,
+  missingKey,
+  previewChanges,
+  type DnsSyncChanges,
+  type DnsSyncRow,
+  type DnsSyncTicks,
+} from "./dns-sync-selection";
 import { ResizeBlockModal, ResizeSubnetModal } from "./ResizeModals";
 import { HoldsPanel } from "./HoldsPanel";
 import { MoveBlockModal } from "./MoveBlockModal";
@@ -862,6 +879,8 @@ function CustomFieldsSection({
    */
   inheritedLabels?: Record<string, string>;
 }) {
+  // The definitions read refuses a tenant user: not "no custom fields" (#6027).
+  if (useTenantUser()) return <TenantRefusedNote what="Custom fields are" />;
   if (definitions.length === 0) return null;
   return (
     <>
@@ -1074,6 +1093,7 @@ export function CreateSpaceModal({ onClose }: { onClose: () => void }) {
   const own = useOwnershipModules();
   const qc = useQueryClient();
   const canReadVrfs = usePermissions().can("read", "vrf");
+  const tenantUser = useTenantUser();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [color, setColor] = useState<string | null>(null);
@@ -1212,7 +1232,7 @@ export function CreateSpaceModal({ onClose }: { onClose: () => void }) {
           <Field label="VRF">
             <VrfPicker className={inputCls} value={vrfId} onChange={setVrfId} />
             {/* The VRFs page reads the same list the picker may not (#3451). */}
-            {canReadVrfs && (
+            {canReadVrfs && !tenantUser && (
               <p className="mt-1 text-[11px] text-muted-foreground">
                 Manage VRFs (RD + import / export RTs) under{" "}
                 <a
@@ -1265,6 +1285,48 @@ export function CreateSpaceModal({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** A tenant user's DNS or DHCP settings (#6027): no group or zone can be read
+ *  or named, but the server takes the inherit flag, so that box stays. */
+function TenantInheritOnly({
+  title,
+  what,
+  inherit,
+  onInheritChange,
+  holdsOwn,
+}: {
+  title: string;
+  what: string;
+  inherit: boolean;
+  /** Absent where there is no parent to inherit from (an IP space). */
+  onInheritChange?: (v: boolean) => void;
+  holdsOwn: boolean;
+}) {
+  if (!onInheritChange) return <TenantRefusedNote what={what} />;
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium">{title}</span>
+        <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={inherit}
+            onChange={(e) => onInheritChange(e.target.checked)}
+            className="h-3.5 w-3.5"
+          />
+          Inherit from parent
+        </label>
+      </div>
+      <TenantRefusedNote what={what} />
+      {holdsOwn && (
+        <p className="text-xs text-muted-foreground">
+          Saving with the box ticked clears what is set here, and a tenant user
+          cannot set it again.
+        </p>
+      )}
+    </div>
+  );
+}
+
 // ─── DNS Settings Section (reused in block & subnet modals) ──────────────────
 
 /**
@@ -1305,7 +1367,10 @@ function DnsSettingsSection({
   const primaryZoneSelectId = useId();
   // #1068 — mirror of the DHCP gate below; DNS can be switched off too.
   const { enabled: dnsFeature, ready: dnsFeatureReady } = useFeatureModules();
-  const dnsOn = dnsFeatureReady && dnsFeature("core.dns");
+  // The group, zone and effective-DNS reads refuse every tenant user, and so
+  // does a save that names one, so they get a note in place of the controls.
+  const tenantUser = useTenantUser();
+  const dnsOn = dnsFeatureReady && dnsFeature("core.dns") && !tenantUser;
   // The group list takes read on "dns_group" and a group's zone list read on
   // "dns_zone"; the IPAM Editor holds neither. Without them neither is asked
   // (#3466), and a stored group or zone reads as linked, never as "No groups
@@ -1333,7 +1398,7 @@ function DnsSettingsSection({
   const { data: blockDns, error: blockDnsError } = useQuery({
     queryKey: ["effective-dns-block", parentBlockId],
     queryFn: () => ipamApi.getEffectiveBlockDns(parentBlockId!),
-    enabled: !!parentBlockId,
+    enabled: !tenantUser && !!parentBlockId,
     staleTime: 30_000,
   });
 
@@ -1341,7 +1406,7 @@ function DnsSettingsSection({
   const { data: spaceDns, error: spaceDnsError } = useQuery({
     queryKey: ["effective-dns-space", fallbackSpaceId],
     queryFn: () => ipamApi.getEffectiveSpaceDns(fallbackSpaceId!),
-    enabled: !parentBlockId && !!fallbackSpaceId,
+    enabled: !tenantUser && !parentBlockId && !!fallbackSpaceId,
     staleTime: 30_000,
   });
 
@@ -1394,6 +1459,19 @@ function DnsSettingsSection({
   const inheritedFrom = effectiveDns?.inherited_from_block_id
     ? "a parent block"
     : null;
+
+  if (tenantUser)
+    return (
+      <TenantInheritOnly
+        title="DNS Settings"
+        what="DNS groups and zones are"
+        inherit={inherit}
+        onInheritChange={hideInheritToggle ? undefined : onInheritChange}
+        holdsOwn={
+          groupIds.length > 0 || !!zoneId || additionalZoneIds.length > 0
+        }
+      />
+    );
 
   return (
     <div className="space-y-2">
@@ -1630,7 +1708,9 @@ function DhcpSettingsSection({
   // still loading, so without it each of these fires once on a hard
   // reload before the real state is known.
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
-  const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
+  // As in DnsSettingsSection: every read here refuses a tenant user (#6027).
+  const tenantUser = useTenantUser();
+  const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp") && !tenantUser;
   // The server group list takes read on "dhcp_server", which the IPAM Editor
   // lacks: not asked without it (#3466), and a stored group reads as linked,
   // never as "No DHCP server groups configured.".
@@ -1672,6 +1752,17 @@ function DhcpSettingsSection({
     : effectiveDhcp?.inherited_from_space
       ? "the space"
       : null;
+
+  if (tenantUser)
+    return (
+      <TenantInheritOnly
+        title="DHCP Settings"
+        what="DHCP server groups are"
+        inherit={inherit}
+        onInheritChange={hideInheritToggle ? undefined : onInheritChange}
+        holdsOwn={!!serverGroupId}
+      />
+    );
 
   return (
     <div className="space-y-2">
@@ -1816,7 +1907,11 @@ function ProfilingSettingsSection({
   onEnabledChange,
   onPresetChange,
   onRefreshDaysChange,
+  stored,
 }: {
+  /** What the subnet holds now; absent for a new one. A tenant user may keep
+   *  or clear profiling, not turn it on or up (#6027). */
+  stored?: { enabled: boolean; refreshDays: number };
   enabled: boolean;
   preset: AutoProfilePreset;
   refreshDays: number;
@@ -1825,6 +1920,10 @@ function ProfilingSettingsSection({
   onRefreshDaysChange: (v: number) => void;
 }) {
   const disabled = !enabled;
+  const tenantRefusal = useTenantRefusal();
+  const refusal = stored?.enabled ? null : tenantRefusal;
+  const held = stored?.enabled ? tenantRefusal : null;
+  const refusalId = useId();
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
@@ -1838,12 +1937,20 @@ function ProfilingSettingsSection({
           <input
             type="checkbox"
             checked={enabled}
+            disabled={!!refusal}
+            title={refusal ?? undefined}
+            aria-describedby={refusal ? refusalId : undefined}
             onChange={(e) => onEnabledChange(e.target.checked)}
             className="h-3.5 w-3.5"
           />
           Enabled
         </label>
       </div>
+      {refusal && (
+        <p id={refusalId} className="text-xs text-muted-foreground">
+          {refusal}
+        </p>
+      )}
       {!enabled && (
         <p className="text-xs text-muted-foreground italic">
           When enabled, a fresh DHCP lease in this subnet kicks off an nmap scan
@@ -1862,7 +1969,8 @@ function ProfilingSettingsSection({
               onChange={(e) =>
                 onPresetChange(e.target.value as AutoProfilePreset)
               }
-              disabled={disabled}
+              disabled={disabled || !!held}
+              title={held ?? undefined}
               className="w-full rounded-md border bg-background px-2 py-1 text-sm disabled:opacity-60"
             >
               <option value="service_and_os">
@@ -1894,7 +2002,7 @@ function ProfilingSettingsSection({
             </span>
             <input
               type="number"
-              min={1}
+              min={held ? stored?.refreshDays : 1}
               max={365}
               value={refreshDays}
               onChange={(e) => {
@@ -1910,6 +2018,11 @@ function ProfilingSettingsSection({
               Same (IP, MAC) pair won't re-scan within this many days. 30 is a
               sane default — Wi-Fi roam churn won't re-trigger.
             </span>
+            {held && (
+              <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                A tenant user cannot change the preset or shorten this window.
+              </span>
+            )}
           </label>
         </div>
       )}
@@ -1927,15 +2040,25 @@ function ProfilingSettingsSection({
  */
 function DiscoverySettingsSection({
   enabled,
+  storedEnabled = false,
+  storedIntervalMinutes,
   intervalMinutes,
   onEnabledChange,
   onIntervalChange,
 }: {
   enabled: boolean;
+  /** What the subnet holds now. A tenant user may keep or clear it, but not
+   *  turn it on (#6027). */
+  storedEnabled?: boolean;
+  storedIntervalMinutes?: number;
   intervalMinutes: number;
   onEnabledChange: (v: boolean) => void;
   onIntervalChange: (v: number) => void;
 }) {
+  const tenantRefusal = useTenantRefusal();
+  const refusal = storedEnabled ? null : tenantRefusal;
+  const held = storedEnabled ? tenantRefusal : null;
+  const refusalId = useId();
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
@@ -1949,12 +2072,20 @@ function DiscoverySettingsSection({
           <input
             type="checkbox"
             checked={enabled}
+            disabled={!!refusal}
+            title={refusal ?? undefined}
+            aria-describedby={refusal ? refusalId : undefined}
             onChange={(e) => onEnabledChange(e.target.checked)}
             className="h-3.5 w-3.5"
           />
           Enabled
         </label>
       </div>
+      {refusal && (
+        <p id={refusalId} className="text-xs text-muted-foreground">
+          {refusal}
+        </p>
+      )}
       {!enabled && (
         <p className="text-xs text-muted-foreground italic">
           When enabled, SpatiumDDI periodically pings this subnet (and reads the
@@ -1971,7 +2102,7 @@ function DiscoverySettingsSection({
             </span>
             <input
               type="number"
-              min={5}
+              min={held ? storedIntervalMinutes : 5}
               max={10080}
               value={intervalMinutes}
               onChange={(e) => {
@@ -1986,6 +2117,11 @@ function DiscoverySettingsSection({
               How often to sweep. 360 (6h) is a sane default; 5-minute floor.
               Subnets larger than a /20 are skipped (too big to sweep safely).
             </span>
+            {held && (
+              <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                A tenant user cannot make the sweep run more often.
+              </span>
+            )}
           </label>
         </div>
       )}
@@ -2289,6 +2425,9 @@ export function DdnsSettingsSection({
   const inheriting = inherit === true && !!onInheritChange;
   const shown = inheriting && effective ? effective : null;
   const unknown = inheriting && !effective && effectiveUnreadable === true;
+  // The parent's settings and a domain override refuse a tenant user; the
+  // other fields are the subnet's own and the server takes them (#6027).
+  const tenantRefusal = useTenantRefusal();
   const shownEnabled = inheriting ? (effective?.enabled ?? false) : enabled;
   const shownPolicy = (shown?.hostname_policy as DdnsPolicy) ?? policy;
   const shownOverride = inheriting
@@ -2345,7 +2484,9 @@ export function DdnsSettingsSection({
           {effective
             ? `Inheriting from ${sourceText}: DDNS is ${effective.enabled ? "enabled" : "disabled"}.`
             : unknown
-              ? "The parent's DDNS settings are not visible to your role."
+              ? tenantRefusal
+                ? "The parent's DDNS settings are not available to tenant users."
+                : "The parent's DDNS settings are not visible to your role."
               : "Inheriting from the parent block or space."}
         </p>
       )}
@@ -2398,12 +2539,14 @@ export function DdnsSettingsSection({
                 onDomainOverrideChange(e.target.value.trim() || null)
               }
               placeholder="dhcp.corp.example.com"
-              disabled={disabled}
+              disabled={disabled || !!tenantRefusal}
+              title={tenantRefusal ?? undefined}
               className="w-full rounded-md border bg-background px-2 py-1 text-sm disabled:opacity-60"
             />
             <span className="mt-0.5 block text-[11px] text-muted-foreground">
-              Publish DDNS records into this zone instead of the subnet's
-              primary forward zone. Leave blank to use the subnet's zone.
+              {tenantRefusal
+                ? "A domain override is not available to tenant users."
+                : "Publish DDNS records into this zone instead of the subnet's primary forward zone. Leave blank to use the subnet's zone."}
             </span>
           </label>
           <label className="block text-xs">
@@ -2633,9 +2776,12 @@ function VlanPicker({
   current?: SubnetVLANRef | null;
 }) {
   const qc = useQueryClient();
+  // Every /vlans route refuses a tenant user (#6027).
+  const tenantUser = useTenantUser();
   const { data: routers = [] } = useQuery({
     queryKey: ["vlans", "routers"],
     queryFn: vlansApi.listRouters,
+    enabled: !tenantUser,
   });
 
   // Seed the router from the selected VLAN, if any (the record's own VLAN
@@ -2645,7 +2791,7 @@ function VlanPicker({
   const { data: selectedVlan } = useQuery({
     queryKey: ["vlans", "vlan", vlanRefId],
     queryFn: () => vlansApi.getVlan(vlanRefId as string),
-    enabled: !!vlanRefId && !routerId,
+    enabled: !tenantUser && !!vlanRefId && !routerId,
   });
   useEffect(() => {
     if (selectedVlan && !routerId) setRouterId(selectedVlan.router_id);
@@ -2654,7 +2800,7 @@ function VlanPicker({
   const { data: vlans = [] } = useQuery({
     queryKey: ["vlans", routerId],
     queryFn: () => vlansApi.listVlans(routerId),
-    enabled: !!routerId,
+    enabled: !tenantUser && !!routerId,
   });
 
   const [showInline, setShowInline] = useState(false);
@@ -2691,6 +2837,17 @@ function VlanPicker({
       setCreating(false);
     }
   }
+
+  if (tenantUser)
+    return (
+      <Field label="VLAN">
+        <TenantRefusedSelect
+          className={inputCls}
+          linked={!!vlanRefId}
+          linkedLabel={known ? `${known.vlan_id} — ${known.name}` : undefined}
+        />
+      </Field>
+    );
 
   return (
     <div className="space-y-2">
@@ -2941,10 +3098,11 @@ export function CreateSubnetModal({
   );
   // DDNS state — a new subnet inherits unless the operator opts out (#2475)
   const [ddnsInherit, setDdnsInherit] = useState(true);
+  const tenantUser = useTenantUser();
   const { data: effectiveDdns, isError: effectiveDdnsError } = useQuery({
     queryKey: ["effective-ddns-block", blockId],
     queryFn: () => ipamApi.getEffectiveBlockDdns(blockId),
-    enabled: !!blockId,
+    enabled: !tenantUser && !!blockId,
     staleTime: 30_000,
   });
   const [ddnsEnabled, setDdnsEnabled] = useState(false);
@@ -3004,6 +3162,7 @@ export function CreateSubnetModal({
   const { data: subnetTemplates, isFetching: templatesFetching } = useQuery({
     queryKey: ["ipam-templates", "subnet"],
     queryFn: () => ipamApi.listTemplates({ applies_to: "subnet" }),
+    enabled: !tenantUser,
     staleTime: 0,
     refetchOnMount: "always",
   });
@@ -3074,6 +3233,7 @@ export function CreateSubnetModal({
   } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
     // Defaults are pre-filled and sent: re-read them on open, so a default
     // another client changed is not sent as it was (#4308).
     staleTime: 0,
@@ -3099,6 +3259,7 @@ export function CreateSubnetModal({
   // the defaults, so the request then sends only what was typed.
   const cfPending = cfDefsFetching || parentFieldsFetching;
   const cfFailed = cfDefsFailed || parentFieldsFailed;
+  // A tenant user's definitions read is refused; the section says so (#6027).
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
@@ -3516,7 +3677,7 @@ export function CreateSubnetModal({
         <DdnsSettingsSection
           inherit={ddnsInherit}
           effective={effectiveDdns ?? null}
-          effectiveUnreadable={effectiveDdnsError}
+          effectiveUnreadable={effectiveDdnsError || tenantUser}
           onInheritChange={setDdnsInherit}
           enabled={ddnsEnabled}
           policy={ddnsPolicy}
@@ -3576,7 +3737,7 @@ export function CreateSubnetModal({
       )}
 
       <FormError className="mt-3">{error}</FormError>
-      {cfFailed && !cfPending && (
+      {cfFailed && !cfPending && !tenantUser && (
         <p
           role="alert"
           className="mt-3 text-xs text-amber-600 dark:text-amber-400"
@@ -3906,6 +4067,8 @@ export function AddAddressModal({
     { name: string; record_type: "CNAME" | "A" }[]
   >([]);
   const [error, setError] = useState<string | null>(null);
+  // #6120 — what the save also changed on a DHCP reservation.
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const [pendingWarnings, setPendingWarnings] = useState<
     CollisionWarning[] | null
   >(null);
@@ -3931,10 +4094,11 @@ export function AddAddressModal({
   // reload before the real state is known.
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
   const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
+  const tenantUser = useTenantUser();
   const { data: dhcpScopes = [], error: dhcpScopesError } = useQuery({
     queryKey: ["dhcp-scopes-subnet", subnetId],
     queryFn: () => dhcpApi.listScopesBySubnet(subnetId),
-    enabled: dhcpOn,
+    enabled: dhcpOn && !tenantUser,
   });
   const poolQueries = useQueries({
     queries: dhcpScopes.map((sc) => ({
@@ -3953,20 +4117,16 @@ export function AddAddressModal({
     if (mode !== "manual" || !address) return null;
     const ipInt = ipStringToInt(address);
     if (!Number.isFinite(ipInt)) return null;
-    for (const p of allPools) {
-      if (p.pool_type !== "dynamic") continue;
-      const s = ipStringToInt(p.start_ip);
-      const e = ipStringToInt(p.end_ip);
-      if (
-        Number.isFinite(s) &&
-        Number.isFinite(e) &&
-        ipInt >= s &&
-        ipInt <= e
-      ) {
-        return p;
-      }
-    }
-    return null;
+    const covering = poolCovering(
+      allPools.map((pool) => ({
+        pool,
+        type: pool.pool_type,
+        startInt: ipStringToInt(pool.start_ip),
+        endInt: ipStringToInt(pool.end_ip),
+      })),
+      ipInt,
+    );
+    return covering?.type === "dynamic" ? covering.pool : null;
   })();
 
   // Preview the IP the backend would hand out on "next available";
@@ -3996,6 +4156,7 @@ export function AddAddressModal({
   } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
     queryFn: () => customFieldsApi.list("ip_address"),
+    enabled: !tenantUser,
     // Defaults are pre-filled and sent: re-read them on open, so a default
     // another client changed is not sent as it was (#4308).
     staleTime: 0,
@@ -4018,11 +4179,12 @@ export function AddAddressModal({
   } = useQuery({
     queryKey: ["effective-dns-subnet", subnetId],
     queryFn: () => ipamApi.getEffectiveSubnetDns(subnetId),
+    // Refused to every tenant user (#6027).
+    enabled: !tenantUser,
     staleTime: 0,
     refetchOnMount: "always",
   });
   // The alias routes refuse every tenant user (#5977).
-  const tenantUser = useTenantUser();
   const tenantRefusal = useTenantRefusal();
   // Issue #25 — split-horizon mode flips the modal into multi-zone
   // picker rendering. Read straight off the subnet row.
@@ -4182,10 +4344,17 @@ export function AddAddressModal({
       // unmirrored reservation must NOT surface as "Failed to allocate
       // address" (the row exists, so re-submitting collides). Report it
       // as a partial success instead.
-      const staticError = created.dhcp_static_warning ?? null;
-      return { created, staticError };
+      // #6120 — the same field also says what the save changed on a
+      // reservation that was there already; that is not a failure.
+      const changed = created.dhcp_static_changed
+        ? (created.dhcp_static_warning ?? null)
+        : null;
+      const staticError = changed
+        ? null
+        : (created.dhcp_static_warning ?? null);
+      return { created, staticError, changed };
     },
-    onSuccess: ({ staticError }) => {
+    onSuccess: ({ staticError, changed }) => {
       qc.invalidateQueries({ queryKey: ["addresses", subnetId] });
       qc.invalidateQueries({ queryKey: ["dns-records"] });
       qc.invalidateQueries({ queryKey: ["dns-group-records"] });
@@ -4204,6 +4373,10 @@ export function AddAddressModal({
           `Address allocated, but the DHCP reservation was not created: ${staticError.replace(/\.\s*$/, "")}. ` +
             "The address row was created — close this and edit the row once the cause is fixed.",
         );
+        return;
+      }
+      if (changed) {
+        setSavedNote(changed);
         return;
       }
       onClose();
@@ -4250,6 +4423,15 @@ export function AddAddressModal({
     hostname && selectedZone
       ? `${hostname}.${selectedZone.name.replace(/\.$/, "")}`
       : null;
+
+  if (savedNote)
+    return (
+      <SavedNoticeModal
+        title="Address saved"
+        notes={[savedNote]}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal title="Allocate IP Address" onClose={onClose}>
@@ -4408,6 +4590,13 @@ export function AddAddressModal({
           {isDefaultGatewayHostnameInput(hostname) &&
             availableZones.length > 0 && <GatewayHostnameNote />}
         </Field>
+        {dnsOn && tenantUser && (
+          <Field label="DNS Zone">
+            <p className="py-1 text-xs text-muted-foreground">
+              DNS zones are not available to tenant users.
+            </p>
+          </Field>
+        )}
         {zoneListUnreadable && (
           <Field label="DNS Zone">
             <p className="py-1 text-xs text-muted-foreground">
@@ -4581,6 +4770,13 @@ export function AddAddressModal({
             <div />
           )}
         </div>
+        {dhcpOn && needsDhcpScope && tenantUser && (
+          <p className="text-xs text-muted-foreground">
+            DHCP scopes are not available to tenant users. Whether this subnet
+            has one is not known here; the server says if it cannot make the
+            reservation.
+          </p>
+        )}
         {dhcpOn && needsDhcpScope && dhcpScopesError && (
           <p className="text-xs text-muted-foreground">
             <ListReadError
@@ -4593,6 +4789,7 @@ export function AddAddressModal({
         )}
         {dhcpOn &&
           needsDhcpScope &&
+          !tenantUser &&
           !dhcpScopesError &&
           dhcpScopes.length === 0 && (
             <div className="rounded-md border bg-amber-500/10 border-amber-500/40 px-3 py-2 text-xs">
@@ -4980,7 +5177,7 @@ function ReconciliationModal({
     onSuccess: (r) =>
       setNote(
         r.status === "queued"
-          ? "Sweep queued — it runs in the background. Refresh in a few seconds to see results."
+          ? "Sweep queued — it runs in the background. Refresh to see results; a large subnet, or one queued behind others, takes a few minutes."
           : "Couldn't queue the sweep (task broker unreachable).",
       ),
     onError: (e) => setNote(formatApiError(e, "Failed to queue the sweep")),
@@ -5058,6 +5255,14 @@ function ReconciliationModal({
         )}
         {isLoading && (
           <p className="text-sm text-muted-foreground">Loading report…</p>
+        )}
+        {!!report?.not_probed && (
+          <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            {countNoun(report.not_probed, "address", "addresses")} could not be
+            pinged in the last sweep, so{" "}
+            {report.not_probed === 1 ? "it is" : "they are"} not listed under
+            Allocated but not seen.
+          </p>
         )}
         {report && (
           <div className="space-y-4">
@@ -5558,6 +5763,7 @@ export function SubnetDetail({
   onSubnetEdited: (updated: Subnet) => void;
   onSubnetDeleted?: () => void;
 }) {
+  const tenantUser = useTenantUser();
   const qc = useQueryClient();
   // #2135 — everything DNS on this panel (zone-name reads, the DNS column,
   // the Sync DNS entries, the Aliases tab) goes with core.dns.
@@ -5578,7 +5784,7 @@ export function SubnetDetail({
       );
       return lists.flat();
     },
-    enabled: dnsOn && subnetDnsGroupIds.length > 0,
+    enabled: dnsOn && !tenantUser && subnetDnsGroupIds.length > 0,
   });
   const zoneNameById = useMemo(() => {
     const m: Record<string, string> = {};
@@ -5632,7 +5838,7 @@ export function SubnetDetail({
     queryKey: ["dns-sync-summary", subnet.id],
     queryFn: () => ipamApi.dnsSyncSummary(subnet.id),
     refetchOnMount: "always",
-    enabled: dnsOn,
+    enabled: dnsOn && !tenantUser,
   });
   // Effective-permission self-introspection (#449). Drives gray-out of
   // edit affordances on addresses the operator can't write — the server
@@ -5650,7 +5856,7 @@ export function SubnetDetail({
   const { data: addressSetsData, error: addressSetsError } = useQuery({
     queryKey: ["address-sets", subnet.id],
     queryFn: () => addressSetsApi.list({ subnet_id: subnet.id }),
-    enabled: addressSetsOn,
+    enabled: addressSetsOn && !tenantUser,
   });
   const addressSets = useMemo(
     () => (addressSetsOn ? (addressSetsData ?? []) : []),
@@ -5764,9 +5970,10 @@ export function SubnetDetail({
   // grant itself opens the control and the server refuses an IP outside it.
   // Nothing readable maps the grant's set to its subnet, so this opens the
   // control in every subnet; the dialog then says which addresses it may take.
+  // A tenant user is refused the list too and is not asked for it (#6316).
   const setDelegateUnlisted =
     addressSetsOn &&
-    isRefused(addressSetsError) &&
+    (tenantUser || isRefused(addressSetsError)) &&
     perms.hasAnyGrantFor("write", "address_set");
   const canAllocate =
     subnetWritable || writableSets.length > 0 || setDelegateUnlisted;
@@ -5832,12 +6039,19 @@ export function SubnetDetail({
   // needs-MAC 422 / DHCP-lease 409 / RBAC 403) — without it the cell silently
   // reverts on refetch and the operator thinks the edit saved.
   const [inlineEditError, setInlineEditError] = useState<string | null>(null);
+  // #6120 — what an inline edit or a restore changed on the reservation.
+  const [reservationNote, setReservationNote] = useState<string | null>(null);
+  const noteReservationChange = (row: IPAddress) => {
+    if (row.dhcp_static_changed && row.dhcp_static_warning)
+      setReservationNote(row.dhcp_static_warning);
+  };
   // Inline (double-click) edits of hostname / description / status on the IP
   // table.
   const inlineEditMut = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Partial<IPAddress> }) =>
       ipamApi.updateAddress(id, data),
-    onSuccess: () => {
+    onSuccess: (row) => {
+      noteReservationChange(row);
       setInlineEditError(null);
       qc.invalidateQueries({ queryKey: ["addresses"] });
       // A status edit moves the subnet's and its blocks' counts (#3325).
@@ -5856,7 +6070,9 @@ export function SubnetDetail({
   const { enabled: featureEnabled } = useFeatureModules();
   // #2100 — NAT mappings are a feature module; while it is off the subnet's
   // NAT tab, the per-address NAT badges and the mappings modal all go.
-  const natOn = useModuleOn("ipam.nat");
+  // The DHCP Pools, Aliases, Address Sets, NAT and BGP tabs show only routes
+  // that refuse a tenant user, so they are not offered one (#6027).
+  const natOn = useModuleOn("ipam.nat") && !tenantUser;
   const [natModalIp, setNatModalIp] = useState<IPAddress | null>(null);
   const [selectedIpIds, setSelectedIpIds] = useState<Set<string>>(new Set());
   // Shift-click range select. ``onChange`` doesn't carry shiftKey, so we
@@ -5943,6 +6159,7 @@ export function SubnetDetail({
   const { data: subnetNetworkContext } = useQuery({
     queryKey: ["subnet-network-context", subnet.id],
     queryFn: () => networkApi.getSubnetNetworkContext(subnet.id),
+    enabled: !tenantUser,
     staleTime: 30_000,
   });
 
@@ -5980,7 +6197,7 @@ export function SubnetDetail({
   const { data: dhcpScopes = [] } = useQuery({
     queryKey: ["dhcp-scopes-subnet", subnet.id],
     queryFn: () => dhcpApi.listScopesBySubnet(subnet.id),
-    enabled: dhcpOn && canReadScopes,
+    enabled: dhcpOn && !tenantUser && canReadScopes,
   });
   const allPoolQueries = useQueries({
     queries: dhcpScopes.map((sc) => ({
@@ -6029,18 +6246,15 @@ export function SubnetDetail({
   function ipPoolInfo(addr: IPAddress): { type: string; name: string } | null {
     const ipInt = ipStringToInt(String(addr.address));
     if (!Number.isFinite(ipInt)) return null;
-    for (const p of poolBounds) {
-      if (ipInt >= p.startInt && ipInt <= p.endInt)
-        return { type: p.type, name: p.name };
-    }
-    return null;
+    const p = poolCovering(poolBounds, ipInt);
+    return p ? { type: p.type, name: p.name } : null;
   }
 
   const { data: dnsDrift } = useQuery({
     queryKey: ["dns-sync-preview", "subnet", subnet.id],
     queryFn: () => ipamApi.dnsSyncPreview(subnet.id),
     staleTime: 30_000,
-    enabled: dnsOn,
+    enabled: dnsOn && !tenantUser,
   });
   const outOfSyncIpIds = new Set<string>([
     ...(dnsDrift?.missing.map((m) => m.ip_id) ?? []),
@@ -6284,10 +6498,13 @@ export function SubnetDetail({
     // is suppressed because those slots belong to the DHCP server, not
     // to IPAM allocation. Reserved/excluded pools still surface gaps
     // since the operator can manually allocate inside them.
+    const gapBounds = sortedPools.map((p) => ({
+      type: p.pool_type,
+      startInt: p._start,
+      endInt: p._end,
+    }));
     const gapInsideDynamicPool = (s: number, e: number) =>
-      sortedPools.some(
-        (p) => p.pool_type === "dynamic" && p._start <= s && e <= p._end,
-      );
+      poolCovering(gapBounds, s, e)?.type === "dynamic";
 
     let prevIpInt: number | null = null;
     for (const addr of sortedAddresses) {
@@ -6416,7 +6633,8 @@ export function SubnetDetail({
   const restoreAddr = useMutation({
     mutationFn: (id: string) =>
       ipamApi.updateAddress(id, { status: "allocated" }),
-    onSuccess: () => {
+    onSuccess: (row) => {
+      noteReservationChange(row);
       qc.invalidateQueries({ queryKey: ["addresses", subnet.id] });
       qc.invalidateQueries({ queryKey: ["dns-records"] });
       qc.invalidateQueries({ queryKey: ["dns-group-records"] });
@@ -6800,7 +7018,7 @@ export function SubnetDetail({
             >
               IP Addresses
             </button>
-            {dhcpOn && (
+            {dhcpOn && !tenantUser && (
               <button
                 {...tabProps(subnetTabsId, "dhcp", activeSubnetTab === "dhcp")}
                 onClick={() => setActiveSubnetTab("dhcp")}
@@ -6814,7 +7032,7 @@ export function SubnetDetail({
                 DHCP Pools
               </button>
             )}
-            {dnsOn && (
+            {dnsOn && !tenantUser && (
               <button
                 {...tabProps(
                   subnetTabsId,
@@ -6832,7 +7050,7 @@ export function SubnetDetail({
                 Aliases
               </button>
             )}
-            {addressSetsOn && (
+            {addressSetsOn && !tenantUser && (
               <button
                 {...tabProps(
                   subnetTabsId,
@@ -6879,7 +7097,7 @@ export function SubnetDetail({
             >
               Trend
             </button>
-            {featureEnabled("network.looking_glass") && (
+            {featureEnabled("network.looking_glass") && !tenantUser && (
               <button
                 {...tabProps(subnetTabsId, "bgp", activeSubnetTab === "bgp")}
                 onClick={() => setActiveSubnetTab("bgp")}
@@ -7001,8 +7219,8 @@ export function SubnetDetail({
             </div>
           ) : (
             <>
-              <div className="mb-2 flex items-center gap-2 px-1">
-                <div className="min-w-0 flex-1">
+              <div className="mb-2 flex items-center gap-2 px-1 max-md:flex-wrap">
+                <div className="min-w-0 flex-1 max-md:basis-full">
                   <TagFilterChips
                     value={addressTagFilters}
                     onChange={setAddressTagFilters}
@@ -8172,6 +8390,13 @@ export function SubnetDetail({
           onClose={() => setShowOrphans(false)}
         />
       )}
+      {reservationNote && (
+        <SavedNoticeModal
+          title="Address saved"
+          notes={[reservationNote]}
+          onClose={() => setReservationNote(null)}
+        />
+      )}
       {editingAddress && (
         <EditAddressModal
           address={editingAddress}
@@ -8310,17 +8535,6 @@ const SUBNET_STATUSES = [
 
 // ─── DNS Sync Modal ──────────────────────────────────────────────────────────
 
-// One missing row per IP, record type AND zone: an address with extra zones
-// (#2107) can be missing its A in more than one zone, and a key without the
-// zone collapsed those rows into one selection and one React key.
-function missingKey(m: {
-  ip_id: string;
-  record_type: string;
-  zone_id: string;
-}): string {
-  return `${m.ip_id}:${m.record_type}:${m.zone_id}`;
-}
-
 type DnsSyncScope =
   | { kind: "subnet"; id: string; label: string }
   | { kind: "block"; id: string; label: string }
@@ -8373,11 +8587,21 @@ export function DnsSyncModal({
   } | null>(null);
   const [backfillError, setBackfillError] = useState<string | null>(null);
 
-  const { data, isLoading, error, refetch, isFetching } = useQuery({
+  const {
+    data: cachedOrRead,
+    error,
+    refetch,
+    isFetching,
+    isFetchedAfterMount,
+  } = useQuery({
     queryKey: ["dns-sync-preview", scope.kind, scope.id],
     queryFn: fetchPreview,
     refetchOnMount: "always",
   });
+  // The subnet page reads the same key, so the cache may hold an older report.
+  // The ticks are taken from the first one shown (#6070): show only one read
+  // since the dialog opened.
+  const data = isFetchedAfterMount ? cachedOrRead : undefined;
   // #1840 — a subnet wider than a /24 has a reverse zone per /24; an older
   // API sends only the first one.
   const reverseZoneNames: string[] = data?.reverse_zone_names?.length
@@ -8386,35 +8610,43 @@ export function DnsSyncModal({
       ? [data.reverse_zone_name]
       : [];
 
-  // Per-row selection. Empty Set = nothing chosen → Apply disabled.
+  // The report the operator has looked at, and what they ticked in it. A
+  // later read (tab switch, reconnect, Re-check) never changes a tick: rows
+  // that appeared, changed or went are named, and Apply waits until the
+  // operator has checked them (#6070). See ``dns-sync-selection.ts``.
+  const [reviewed, setReviewed] = useState<DnsSyncPreview | null>(null);
   const [selMissing, setSelMissing] = useState<Set<string>>(new Set());
   const [selMismatched, setSelMismatched] = useState<Set<string>>(new Set());
   const [selStale, setSelStale] = useState<Set<string>>(new Set());
   const [result, setResult] = useState<DnsSyncCommitResult | null>(null);
 
-  // Missing and mismatched rows start selected, so the common case (publish
-  // what IPAM expects) is one click; the operator can untick a row to skip a
-  // suspected manual edit. Stale rows start UNselected (#2577): each one is a
-  // permanent delete pushed to the DNS server, and a delete must be the
-  // operator's explicit choice, never the default a single Apply carries.
   useEffect(() => {
-    if (!data) return;
-    setSelMissing(new Set(data.missing.map((m) => missingKey(m))));
-    setSelMismatched(new Set(data.mismatched.map((m) => m.record_id)));
-    setSelStale(new Set());
-  }, [data]);
+    if (!data || reviewed) return;
+    const ticks = defaultTicks(data);
+    setReviewed(data);
+    setSelMissing(ticks.missing);
+    setSelMismatched(ticks.mismatched);
+    setSelStale(ticks.stale);
+  }, [data, reviewed]);
+
+  const ticked = keptTicks(data, {
+    missing: selMissing,
+    mismatched: selMismatched,
+    stale: selStale,
+  });
+  const changes = data && reviewed ? previewChanges(reviewed, data) : null;
 
   const commitMut = useMutation({
     // The selection is passed in at click time rather than read from this
     // render's closure: React Query refreshes ``mutationFn`` in an effect, so
     // a fast click could otherwise commit an earlier, emptier selection
     // (#2725). The Apply label reads the same state, so the two always agree.
-    mutationFn: async (sel: {
-      missing: Set<string>;
-      mismatched: Set<string>;
-      stale: Set<string>;
-    }) => {
-      if (!data) throw new Error("No preview");
+    // The report goes with it: ``skip_records`` must be taken from the rows
+    // the operator saw, not from one read while the backfill ran.
+    mutationFn: async ({
+      preview,
+      ...sel
+    }: DnsSyncTicks & { preview: DnsSyncPreview }) => {
       // #516 — ensure reverse (PTR) zones exist before creating PTRs.
       // Idempotent; runs here (on Apply) rather than on modal open. A
       // failure is surfaced but non-fatal — A records still commit and any
@@ -8434,14 +8666,14 @@ export function DnsSyncModal({
       // (#2471) and are not written; an existing record changes only when
       // its Mismatched row is in ``update_record_ids`` (#3081).
       const ipIds = new Set<string>();
-      for (const m of data.missing) {
+      for (const m of preview.missing) {
         if (sel.missing.has(missingKey(m))) ipIds.add(m.ip_id);
       }
       return commitFn({
         create_for_ip_ids: Array.from(ipIds),
         update_record_ids: Array.from(sel.mismatched),
         delete_stale_record_ids: Array.from(sel.stale),
-        skip_records: data.missing
+        skip_records: preview.missing
           .filter((m) => !sel.missing.has(missingKey(m)))
           .map((m) => ({
             ip_id: m.ip_id,
@@ -8471,7 +8703,10 @@ export function DnsSyncModal({
     },
   });
 
-  const totalSelected = selMissing.size + selMismatched.size + selStale.size;
+  const totalSelected =
+    ticked.missing.size + ticked.mismatched.size + ticked.stale.size;
+  // While Apply runs, and after it, the report moves because of this dialog.
+  const mustReview = !result && !commitMut.isPending && changes !== null;
 
   function toggle(
     set: Set<string>,
@@ -8554,13 +8789,25 @@ export function DnsSyncModal({
               Reverse-zone backfill skipped: {backfillError}
             </div>
           )}
-          {isLoading && (
+          {!isFetchedAfterMount && (
             <p className="text-sm text-muted-foreground">Computing drift…</p>
           )}
           {error && (
             <FormError className="text-sm">
               Failed to load preview. {formatApiError(error)}
             </FormError>
+          )}
+          {mustReview && changes && (
+            <DnsSyncChangeNotice
+              changes={changes}
+              ticked={ticked}
+              onChecked={() => {
+                setReviewed(data ?? null);
+                setSelMissing(ticked.missing);
+                setSelMismatched(ticked.mismatched);
+                setSelStale(ticked.stale);
+              }}
+            />
           )}
           {data && (
             <>
@@ -8641,11 +8888,43 @@ export function DnsSyncModal({
               {data.missing.length === 0 &&
                 data.mismatched.length === 0 &&
                 data.stale.length === 0 &&
-                !result && (
+                !data.blocked?.length &&
+                !result &&
+                (data.reverse_zone_skipped_reason || data.reverse_view_gap ? (
+                  // Not a green check while PTRs are not where they are
+                  // looked up (#5927).
+                  <p className="text-sm text-amber-700 dark:text-amber-400">
+                    No drift in the records checked, but see the reverse zone
+                    warning above.
+                  </p>
+                ) : data.held_back?.length ? null : (
+                  // Nor while addresses are held back: listed below (#6134).
                   <p className="text-sm text-emerald-600">
                     ✓ In sync — no drift detected.
                   </p>
-                )}
+                ))}
+
+              {/* #6090 — listed, never applied: a CNAME holds the name. */}
+              {(data.blocked?.length ?? 0) > 0 && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                  <p className="font-semibold">
+                    Name held by a CNAME ({data.blocked!.length})
+                  </p>
+                  <ul className="mt-1 space-y-1">
+                    {data.blocked!.map((b) => (
+                      <li key={`${b.ip_id}:${b.zone_id}`} className="break-all">
+                        <span className="font-mono">{b.ip_address}</span>{" "}
+                        {b.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* #6134 — said, not silently skipped. */}
+              {!!data.held_back?.length && (
+                <HeldBackSection items={data.held_back} />
+              )}
 
               {/* Missing */}
               {data.missing.length > 0 && (
@@ -8653,11 +8932,11 @@ export function DnsSyncModal({
                   title="Missing in DNS"
                   description="IPAM expects these records but they don't exist (or were deleted out-of-band). Selecting will re-create them via the agent."
                   count={data.missing.length}
-                  selected={selMissing.size}
+                  selected={ticked.missing.size}
                   onToggleAll={() =>
                     toggleAll(
                       data.missing.map((m) => missingKey(m)),
-                      selMissing,
+                      ticked.missing,
                       setSelMissing,
                     )
                   }
@@ -8667,7 +8946,7 @@ export function DnsSyncModal({
                     return (
                       <DriftRow
                         key={key}
-                        checked={selMissing.has(key)}
+                        checked={ticked.missing.has(key)}
                         onToggle={() => toggle(selMissing, setSelMissing, key)}
                         type={m.record_type}
                         zone={m.zone_name}
@@ -8685,11 +8964,11 @@ export function DnsSyncModal({
                   title="Mismatched"
                   description="The record exists but the name or value differs from what IPAM would create today. Selecting will overwrite the record."
                   count={data.mismatched.length}
-                  selected={selMismatched.size}
+                  selected={ticked.mismatched.size}
                   onToggleAll={() =>
                     toggleAll(
                       data.mismatched.map((m) => m.record_id),
-                      selMismatched,
+                      ticked.mismatched,
                       setSelMismatched,
                     )
                   }
@@ -8697,7 +8976,7 @@ export function DnsSyncModal({
                   {data.mismatched.map((m) => (
                     <DriftRow
                       key={m.record_id}
-                      checked={selMismatched.has(m.record_id)}
+                      checked={ticked.mismatched.has(m.record_id)}
                       onToggle={() =>
                         toggle(selMismatched, setSelMismatched, m.record_id)
                       }
@@ -8726,11 +9005,11 @@ export function DnsSyncModal({
                   title="Stale records"
                   description="Auto-generated records IPAM no longer wants (the reason is shown under each one). None are selected by default: selecting one will permanently delete it and push the delete to the DNS server."
                   count={data.stale.length}
-                  selected={selStale.size}
+                  selected={ticked.stale.size}
                   onToggleAll={() =>
                     toggleAll(
                       data.stale.map((s) => s.record_id),
-                      selStale,
+                      ticked.stale,
                       setSelStale,
                     )
                   }
@@ -8738,7 +9017,7 @@ export function DnsSyncModal({
                   {data.stale.map((s) => (
                     <DriftRow
                       key={s.record_id}
-                      checked={selStale.has(s.record_id)}
+                      checked={ticked.stale.has(s.record_id)}
                       onToggle={() =>
                         toggle(selStale, setSelStale, s.record_id)
                       }
@@ -8790,13 +9069,11 @@ export function DnsSyncModal({
                   {!closeOnly && data && (
                     <button
                       onClick={() =>
-                        commitMut.mutate({
-                          missing: selMissing,
-                          mismatched: selMismatched,
-                          stale: selStale,
-                        })
+                        commitMut.mutate({ ...ticked, preview: data })
                       }
-                      disabled={totalSelected === 0 || commitMut.isPending}
+                      disabled={
+                        totalSelected === 0 || commitMut.isPending || mustReview
+                      }
                       className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
                     >
                       {commitMut.isPending
@@ -8962,6 +9239,99 @@ export function OrphansModal({
         </div>
       </div>
     </Modal>
+  );
+}
+
+/** #6134 — free addresses whose name Sync DNS does not publish by itself. */
+function HeldBackSection({ items }: { items: DnsSyncHeldBack[] }) {
+  return (
+    <div>
+      <h3 className="text-sm font-semibold">
+        Free addresses not published{" "}
+        <span className="font-normal text-muted-foreground">
+          ({items.length})
+        </span>
+      </h3>
+      <p className="mb-1 text-xs text-muted-foreground">
+        These addresses are Available but still carry a client&apos;s MAC or
+        DUID, so Sync DNS neither creates nor deletes their records. To publish
+        a name, set the address to Allocated. If the host is gone, clear its
+        host name in Edit IP, which also withdraws its records.
+      </p>
+      <ul className="divide-y rounded-md border">
+        {items.map((h) => (
+          <li key={h.ip_id} className="px-3 py-2">
+            <div className="font-mono text-xs">
+              {h.ip_address} ({h.hostname})
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              {h.published ? "Records still answer" : "No records"}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+const DRIFT_BUCKET_LABEL: Record<DnsSyncRow["bucket"], string> = {
+  missing: "Missing",
+  mismatched: "Mismatched",
+  stale: "Stale",
+};
+
+function driftRowText({ bucket, row }: DnsSyncRow): string {
+  if (bucket === "missing")
+    return `${row.expected_name} → ${row.expected_value}`;
+  if (bucket === "mismatched")
+    return `${row.current_name} → ${row.current_value}, expected ${row.expected_name} → ${row.expected_value}`;
+  return `${row.name} → ${row.value}`;
+}
+
+/** The rows that moved since the operator last looked, by name (#6070). */
+function DnsSyncChangeNotice({
+  changes,
+  ticked,
+  onChecked,
+}: {
+  changes: DnsSyncChanges;
+  ticked: DnsSyncTicks;
+  onChecked: () => void;
+}) {
+  const state = (r: DnsSyncRow) =>
+    ticked[r.bucket].has(r.key) ? "still ticked" : "not ticked";
+  const rows = [
+    ...changes.added.map((r) => ["New", r, state(r)] as const),
+    ...changes.changed.map((r) => ["Changed", r, state(r)] as const),
+    ...changes.removed.map((r) => ["No longer listed", r, ""] as const),
+  ];
+  return (
+    <div
+      role="alert"
+      className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm"
+    >
+      <p className="font-medium">
+        This list changed while the dialog was open. Nothing was ticked for you:
+        check the list before you continue.
+      </p>
+      <ul className="space-y-1">
+        {rows.map(([what, r, note]) => (
+          <li key={`${r.bucket}:${r.key}`} className="break-words">
+            {what}: {DRIFT_BUCKET_LABEL[r.bucket]} {r.row.record_type}{" "}
+            <span className="break-all font-mono">{driftRowText(r)}</span> in{" "}
+            {r.row.zone_name}
+            {note && <span className="text-muted-foreground"> ({note})</span>}
+          </li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        className="rounded-md border bg-background px-3 py-1.5 text-sm hover:bg-muted"
+        onClick={onChecked}
+      >
+        I have checked the changes
+      </button>
+    </div>
   );
 }
 
@@ -9142,9 +9512,11 @@ function EditSubnetModalForm({
   const [ddnsInherit, setDdnsInherit] = useState(
     subnet.ddns_inherit_settings ?? true,
   );
+  const tenantUser = useTenantUser();
   const { data: effectiveDdns, isError: effectiveDdnsError } = useQuery({
     queryKey: ["effective-ddns-subnet", subnet.id],
     queryFn: () => ipamApi.getEffectiveSubnetDdns(subnet.id),
+    enabled: !tenantUser,
     staleTime: 30_000,
   });
   const [ddnsEnabled, setDdnsEnabled] = useState(subnet.ddns_enabled ?? false);
@@ -9257,6 +9629,7 @@ function EditSubnetModalForm({
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
   });
 
   // Effective (inherited) tags + custom_fields from the Block/Space ancestor
@@ -9799,7 +10172,7 @@ function EditSubnetModalForm({
         <DdnsSettingsSection
           inherit={ddnsInherit}
           effective={effectiveDdns ?? null}
-          effectiveUnreadable={effectiveDdnsError}
+          effectiveUnreadable={effectiveDdnsError || tenantUser}
           onInheritChange={setDdnsInherit}
           enabled={ddnsEnabled}
           policy={ddnsPolicy}
@@ -9817,6 +10190,10 @@ function EditSubnetModalForm({
         <div className="space-y-4">
           {dhcpOn && (
             <ProfilingSettingsSection
+              stored={{
+                enabled: subnet.auto_profile_on_dhcp_lease ?? false,
+                refreshDays: subnet.auto_profile_refresh_days ?? 30,
+              }}
               enabled={autoProfileEnabled}
               preset={autoProfilePreset}
               refreshDays={autoProfileRefreshDays}
@@ -9828,6 +10205,8 @@ function EditSubnetModalForm({
           <div className={dhcpOn ? "border-t pt-4" : ""}>
             <DiscoverySettingsSection
               enabled={discoveryEnabled}
+              storedEnabled={subnet.discovery_enabled ?? false}
+              storedIntervalMinutes={subnet.discovery_interval_minutes ?? 360}
               intervalMinutes={discoveryIntervalMinutes}
               onEnabledChange={setDiscoveryEnabled}
               onIntervalChange={setDiscoveryIntervalMinutes}
@@ -10275,7 +10654,7 @@ export function DhcpSyncModal({
 // per-row selection, so the modal just shows a drift summary and chains
 // into the full ``DnsSyncModal`` when the user clicks "Review DNS
 // changes…".
-function SyncAllModal({
+export function SyncAllModal({
   subnet,
   onOpenDnsDetails,
   onClose,
@@ -10318,9 +10697,32 @@ function SyncAllModal({
           {dnsLoading && (
             <p className="text-xs text-muted-foreground">Checking drift…</p>
           )}
-          {dnsSummary && !dnsSummary.has_drift && (
-            <p className="text-sm text-emerald-600 dark:text-emerald-400">
-              In sync — no DNS drift detected.
+          {dnsSummary &&
+            !dnsSummary.has_drift &&
+            (dnsSummary.reverse_zone_skipped_reason ||
+            dnsSummary.reverse_view_gap ? (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-400">
+                <p className="font-medium">
+                  No drift in the records checked, but:
+                </p>
+                <p className="mt-1">
+                  {dnsSummary.reverse_zone_skipped_reason}{" "}
+                  {dnsSummary.reverse_view_gap}
+                </p>
+              </div>
+            ) : dnsSummary.held_back ? null : (
+              // Nor while addresses are held back: the note below (#6134).
+              <p className="text-sm text-emerald-600 dark:text-emerald-400">
+                In sync — no DNS drift detected.
+              </p>
+            ))}
+          {!!dnsSummary?.held_back && (
+            <p className="mb-2 text-xs text-muted-foreground">
+              {dnsSummary.held_back === 1
+                ? "1 free address still carries a client's MAC or DUID and is"
+                : `${dnsSummary.held_back} free addresses still carry a client's MAC or DUID and are`}{" "}
+              not published automatically. Review DNS changes lists{" "}
+              {dnsSummary.held_back === 1 ? "it" : "them"}.
             </p>
           )}
           {dnsSummary && dnsSummary.has_drift && (
@@ -10350,11 +10752,13 @@ function SyncAllModal({
           </button>
           <button
             onClick={onOpenDnsDetails}
-            disabled={dhcpBusy || !dnsSummary?.has_drift}
+            disabled={
+              dhcpBusy || !(dnsSummary?.has_drift || dnsSummary?.held_back)
+            }
             title={
               dhcpBusy
                 ? "Wait for DHCP sync to finish"
-                : !dnsSummary?.has_drift
+                : !(dnsSummary?.has_drift || dnsSummary?.held_back)
                   ? "No DNS drift to apply"
                   : "Review and apply DNS changes"
             }
@@ -10453,6 +10857,8 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const [dnsZoneTouched, setDnsZoneTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showMacHistory, setShowMacHistory] = useState(false);
+  // #6120 — what the save also changed on a DHCP reservation.
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const [pendingWarnings, setPendingWarnings] = useState<
     CollisionWarning[] | null
   >(null);
@@ -10474,33 +10880,38 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   // reload before the real state is known.
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
   const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
+  const tenantUser = useTenantUser();
   const { data: dhcpScopes = [], error: dhcpScopesError } = useQuery({
     queryKey: ["dhcp-scopes-subnet", address.subnet_id],
     queryFn: () => dhcpApi.listScopesBySubnet(address.subnet_id),
-    enabled: needsDhcpScope && dhcpOn,
+    enabled: needsDhcpScope && dhcpOn && !tenantUser,
   });
 
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
     queryFn: () => customFieldsApi.list("ip_address"),
+    enabled: !tenantUser,
   });
 
   // Fetch effective DNS for the subnet this IP belongs to
   // Re-read on open: an Edit Block / Edit Subnet may have moved the zones
   // since the last read (#3368, as #3078).
+  // The DNS reads refuse every tenant user (#6027), as the alias routes do
+  // (#5977).
+  const tenantRefusal = useTenantRefusal();
   const { data: effectiveDns } = useQuery({
     queryKey: ["effective-dns-subnet", address.subnet_id],
     queryFn: () => ipamApi.getEffectiveSubnetDns(address.subnet_id),
+    enabled: !tenantRefusal,
     staleTime: 0,
     refetchOnMount: "always",
   });
 
-  // The alias routes refuse every tenant user (#5977).
-  const tenantRefusal = useTenantRefusal();
   // Aliases live in the DNS zone but are owned by this IP (auto-deleted on purge).
   const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
     queryFn: () => ipamApi.listAliases(address.id),
+    enabled: !tenantRefusal,
   });
   const [newAliasName, setNewAliasName] = useState("");
   const [newAliasType, setNewAliasType] = useState<"CNAME" | "A">("CNAME");
@@ -10576,6 +10987,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const storedZoneMissing =
     !!storedZoneId &&
     dnsOn &&
+    !tenantRefusal &&
     subnetZonesSettled &&
     !availableZones.some((z: DNSZone) => z.id === storedZoneId);
   const { data: lookupGroups = [], isLoading: lookupGroupsLoading } = useQuery({
@@ -10724,7 +11136,11 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       )
         diff.status = status;
       if (Object.keys(diff).length === 0) {
-        return { updated: address, staticError: null as string | null };
+        return {
+          updated: address,
+          staticError: null as string | null,
+          changed: null as string | null,
+        };
       }
       const updated = await ipamApi.updateAddress(address.id, {
         ...(diff as Partial<IPAddress>),
@@ -10737,10 +11153,16 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       // #867 — same partial-failure contract as AddAddressModal (#516):
       // the row update is idempotent, so an unmirrored reservation is
       // retried by simply saving again once the cause is fixed.
-      const staticError = updated.dhcp_static_warning ?? null;
-      return { updated, staticError };
+      // #6120 — or what the save changed on the reservation unasked.
+      const changed = updated.dhcp_static_changed
+        ? (updated.dhcp_static_warning ?? null)
+        : null;
+      const staticError = changed
+        ? null
+        : (updated.dhcp_static_warning ?? null);
+      return { updated, staticError, changed };
     },
-    onSuccess: ({ staticError }) => {
+    onSuccess: ({ staticError, changed }) => {
       qc.invalidateQueries({ queryKey: ["addresses", address.subnet_id] });
       // A status edit moves the subnet's and its blocks' counts (#3325).
       qc.invalidateQueries({ queryKey: ["subnets"] });
@@ -10761,6 +11183,10 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
           `Address saved, but the DHCP reservation was not created: ${staticError.replace(/\.\s*$/, "")}. ` +
             "Fix the cause and press Save again to retry the reservation.",
         );
+        return;
+      }
+      if (changed) {
+        setSavedNote(changed);
         return;
       }
       onClose();
@@ -10805,6 +11231,15 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const canNmap =
     nmapPerms.can("write", "manage_nmap_scans") &&
     nmapPerms.can("read", "manage_nmap_scans");
+
+  if (savedNote)
+    return (
+      <SavedNoticeModal
+        title="Address saved"
+        notes={[savedNote]}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal title={`Edit ${address.address}`} onClose={onClose}>
@@ -10882,6 +11317,13 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
           {isDefaultGatewayHostnameInput(hostname) &&
             availableZones.length > 0 && <GatewayHostnameNote />}
         </Field>
+        {dnsOn && tenantRefusal && (
+          <Field label="DNS Zone">
+            <p className="py-1 text-xs text-muted-foreground">
+              DNS zones are not available to tenant users.
+            </p>
+          </Field>
+        )}
         {/* DNS zone — only shown when zones are available */}
         {pickerZones.length > 0 && (
           <Field label="DNS Zone">
@@ -10976,6 +11418,13 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
             Mirrors AddAddressModal, incl. the #472 inline create-scope
             escape hatch. There is no scope picker (#1629): the server
             picks the subnet's sole matching scope itself. */}
+        {dhcpOn && needsDhcpScope && tenantUser && (
+          <p className="text-xs text-muted-foreground">
+            DHCP scopes are not available to tenant users. Whether this subnet
+            has one is not known here; the server says if it cannot make the
+            reservation.
+          </p>
+        )}
         {dhcpOn && needsDhcpScope && dhcpScopesError && (
           <p className="text-xs text-muted-foreground">
             <ListReadError
@@ -10988,6 +11437,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
         )}
         {dhcpOn &&
           needsDhcpScope &&
+          !tenantUser &&
           !dhcpScopesError &&
           dhcpScopes.length === 0 && (
             <div className="rounded-md border bg-amber-500/10 border-amber-500/40 px-3 py-2 text-xs">
@@ -11099,7 +11549,9 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                 while the IP is an orphan and come back when it is restored;
                 they are deleted when the IP is purged.
               </p>
-              {existingAliases.length === 0 ? (
+              {tenantRefusal ? (
+                <TenantRefusedNote what="DNS aliases are" />
+              ) : existingAliases.length === 0 ? (
                 existingAliasesError ? (
                   <p role="alert" className="text-xs">
                     <ListReadError
@@ -11250,10 +11702,10 @@ export function MacHistoryModal({
     <Modal title={`MAC history — ${address.address}`} onClose={onClose} wide>
       <div className="space-y-3">
         <p className="text-xs text-muted-foreground">
-          Every distinct MAC ever assigned to this IP, newest activity first.
-          <code className="font-mono">last_seen</code> bumps on every IP write
-          that carries the same MAC; a MAC change appends a new row instead of
-          overwriting the previous one.
+          Every distinct MAC seen on or written to this IP, newest activity
+          first. <code className="font-mono">Last seen</code> is the latest
+          sighting on the network, or the latest write for a MAC never seen
+          there. A MAC change adds a row and keeps the previous one.
         </p>
         {isLoading ? (
           <p className="text-sm text-muted-foreground">Loading…</p>
@@ -12209,10 +12661,15 @@ export function BulkEditAddressesModal({
   const [editIcon, setEditIcon] = useState(false);
   const [icon, setIcon] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // What the edit changed on DHCP reservations unasked (#6120), and the rows
+  // whose DNS could not follow it (#6090).
+  const [notes, setNotes] = useState<string[]>([]);
 
+  const tenantUser = useTenantUser();
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
     queryFn: () => customFieldsApi.list("ip_address"),
+    enabled: !tenantUser,
   });
 
   // Same shape the single-address modal uses: load the effective DNS config
@@ -12228,7 +12685,7 @@ export function BulkEditAddressesModal({
   } = useQuery({
     queryKey: ["effective-dns-subnet", subnetId ?? "none"],
     queryFn: () => ipamApi.getEffectiveSubnetDns(subnetId as string),
-    enabled: !!subnetId,
+    enabled: !tenantUser && !!subnetId,
     staleTime: 0,
     refetchOnMount: "always",
   });
@@ -12371,10 +12828,26 @@ export function BulkEditAddressesModal({
       qc.invalidateQueries({ queryKey: ["blocks"] });
       if (subnetId)
         qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
+      const skippedReasons = [
+        ...new Set(Object.values(res.skipped_reasons ?? {})),
+      ];
+      if (res.warnings?.length) {
+        // Stays open until read; the skipped rows are reported with it.
+        const skippedNote = res.skipped.length
+          ? [
+              [
+                `${res.updated_count} updated; ${res.skipped.length} skipped.`,
+                ...skippedReasons,
+              ].join(" "),
+            ]
+          : [];
+        setNotes([...res.warnings, ...skippedNote]);
+        return;
+      }
       if (res.skipped.length > 0) {
         // Say why (#3905): a delegate's rows outside its address set are not
         // "system/orphan rows". Older servers send no reasons.
-        const reasons = [...new Set(Object.values(res.skipped_reasons ?? {}))];
+        const reasons = skippedReasons;
         setError(
           `${res.updated_count} updated; ${res.skipped.length} skipped` +
             (reasons.length > 0 ? `. ${reasons.join(" ")}` : "."),
@@ -12405,6 +12878,15 @@ export function BulkEditAddressesModal({
     editRole ||
     editIcon ||
     editReservedUntil;
+
+  if (notes.length > 0)
+    return (
+      <SavedNoticeModal
+        title="Addresses saved"
+        notes={notes}
+        onClose={onDone}
+      />
+    );
 
   return (
     <Modal
@@ -12710,6 +13192,8 @@ export function BulkDeleteAddressesModal({
   const chosen = (addresses ?? []).filter((a) => ipIds.includes(a.id));
   const named = chosen.slice(0, RECORDS_SHOWN);
   const unnamed = ipIds.length - named.length;
+  // #6135 — the list above is capped, so the aliases are also totalled.
+  const aliasTotal = chosen.reduce((n, a) => n + (a.alias_count ?? 0), 0);
 
   const mutation = useMutation({
     mutationFn: () => ipamApi.bulkDeleteAddresses({ ip_ids: ipIds, permanent }),
@@ -12790,6 +13274,13 @@ export function BulkDeleteAddressesModal({
               <li className="text-muted-foreground">and {unnamed} more</li>
             )}
           </ul>
+        )}
+        {aliasTotal > 0 && (
+          <p className="text-xs">
+            {countNoun(aliasTotal, "DNS alias", "DNS aliases")} of these
+            addresses {aliasTotal === 1 ? "leaves" : "leave"} DNS with them
+            {permanent ? ", deleted for good" : ""}.
+          </p>
         )}
         <label className="flex items-center gap-2 text-xs">
           <input
@@ -13073,6 +13564,7 @@ function RecordsNote({
   extraZones = 0,
   loading,
   error,
+  withheld = false,
 }: {
   records: string[];
   // Additional zones the host record is also published into; the row
@@ -13080,12 +13572,18 @@ function RecordsNote({
   extraZones?: number;
   loading: boolean;
   error: unknown;
+  /** The aliases were not read because the API refuses a tenant user. */
+  withheld?: boolean;
 }) {
   if (loading) return null;
-  const refused = error ? (
+  const unread = withheld ? (
+    "This address's DNS aliases are not available to tenant users."
+  ) : error ? (
+    <ListReadError error={error} what="this address's DNS aliases" />
+  ) : null;
+  const refused = unread ? (
     <p className="mt-1 text-xs text-muted-foreground">
-      <ListReadError error={error} what="this address's DNS aliases" /> Its
-      records may still be removed with it.
+      {unread} Its records may still be removed with it.
     </p>
   ) : null;
   if (records.length === 0) return refused;
@@ -13143,10 +13641,11 @@ export function DeleteOrOrphanModal({
   // fail or be refused without the dialog losing its choices.
   const host = rowHost(address);
   const hasAliases = address.alias_count !== 0;
+  const tenantUser = useTenantUser();
   const aliasesQ = useQuery({
     queryKey: ["address-aliases", address.id],
     queryFn: () => ipamApi.listAliases(address.id),
-    enabled: hasAliases,
+    enabled: hasAliases && !tenantUser,
     retry: false,
   });
   const records: string[] = [];
@@ -13170,6 +13669,7 @@ export function DeleteOrOrphanModal({
       extraZones={extraZones}
       loading={hasAliases && aliasesQ.isLoading}
       error={hasAliases ? aliasesQ.error : null}
+      withheld={hasAliases && tenantUser}
     />
   );
   return (
@@ -13360,7 +13860,9 @@ export function SpaceVrfBadges({
   // and a space linked to a VRF says so rather than "not configured"
   // (#2704).
   const vrfPerms = usePermissions();
-  const canReadVrf = vrfPerms.can("read", "vrf");
+  // Refused to every tenant user, whatever their roles (#6027).
+  const tenantRefusal = useTenantRefusal();
+  const canReadVrf = !tenantRefusal && vrfPerms.can("read", "vrf");
   const { data: vrfs } = useQuery({
     queryKey: ["vrfs-picker"],
     queryFn: () => vrfsApi.list(),
@@ -13418,6 +13920,7 @@ export function SpaceVrfBadges({
         <span
           className="rounded border px-1.5 py-0.5"
           title={
+            tenantRefusal ??
             vrfPerms.unanswered ??
             "This space is linked to a VRF you may not read (vrf)"
           }
@@ -13456,7 +13959,8 @@ export function SpaceVrfBadges({
 
 function SpaceAsnBadge({ asnId }: { asnId: string }) {
   const perms = usePermissions();
-  const canRead = perms.can("read", "manage_asns");
+  const tenantRefusal = useTenantRefusal();
+  const canRead = !tenantRefusal && perms.can("read", "manage_asns");
   const { data } = useQuery({
     queryKey: ["asns-picker"],
     queryFn: () => asnsApi.list({ limit: 500 }),
@@ -13468,6 +13972,7 @@ function SpaceAsnBadge({ asnId }: { asnId: string }) {
       <span
         className="rounded border px-1.5 py-0.5"
         title={
+          tenantRefusal ??
           perms.unanswered ??
           "This space names an ASN you may not read (manage_asns)"
         }
@@ -13534,6 +14039,7 @@ function EditSpaceModalForm({
   const { can } = usePermissions();
   const canDeleteSpace = can("delete", "ip_space");
   const canReadVrfs = can("read", "vrf");
+  const tenantUser = useTenantUser();
   const qc = useQueryClient();
   const [name, setName] = useState(space.name);
   const [description, setDescription] = useState(space.description ?? "");
@@ -13862,7 +14368,7 @@ function EditSpaceModalForm({
           <Field label="VRF">
             <VrfPicker className={inputCls} value={vrfId} onChange={setVrfId} />
             {/* The VRFs page reads the same list the picker may not (#3451). */}
-            {canReadVrfs && (
+            {canReadVrfs && !tenantUser && (
               <p className="mt-1 text-[11px] text-muted-foreground">
                 Manage VRFs (RD + import / export RTs) under{" "}
                 <a
@@ -14084,6 +14590,7 @@ export function CreateBlockModal({
     queryFn: () => ipamApi.listBlocks(spaceId),
   });
 
+  const tenantUser = useTenantUser();
   const {
     data: cfDefs = [],
     isFetching: cfDefsFetching,
@@ -14092,6 +14599,7 @@ export function CreateBlockModal({
   } = useQuery({
     queryKey: ["custom-fields", "ip_block"],
     queryFn: () => customFieldsApi.list("ip_block"),
+    enabled: !tenantUser,
     // Defaults are pre-filled and sent: re-read them on open, so a default
     // another client changed is not sent as it was (#4308).
     staleTime: 0,
@@ -14117,6 +14625,7 @@ export function CreateBlockModal({
   // the defaults, so the request then sends only what was typed.
   const cfPending = cfDefsFetching || parentFieldsFetching;
   const cfFailed = cfDefsFailed || parentFieldsFailed;
+  // A tenant user's definitions read is refused; the section says so (#6027).
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
@@ -14131,6 +14640,7 @@ export function CreateBlockModal({
     {
       queryKey: ["ipam-templates", "block"],
       queryFn: () => ipamApi.listTemplates({ applies_to: "block" }),
+      enabled: !tenantUser,
       staleTime: 0,
       refetchOnMount: "always",
     },
@@ -14378,7 +14888,7 @@ export function CreateBlockModal({
       )}
 
       <FormError className="mt-3">{error}</FormError>
-      {cfFailed && !cfPending && (
+      {cfFailed && !cfPending && !tenantUser && (
         <p
           role="alert"
           className="mt-3 text-xs text-amber-600 dark:text-amber-400"
@@ -14523,9 +15033,11 @@ function EditBlockModalForm({
   >("general");
   const tab = tabChoice === "dns" && !dnsOn ? "general" : tabChoice;
 
+  const tenantUser = useTenantUser();
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "ip_block"],
     queryFn: () => customFieldsApi.list("ip_block"),
+    enabled: !tenantUser,
   });
 
   // Effective (inherited) custom_fields from parent block(s) + space.
@@ -15447,9 +15959,11 @@ export function BlockDetailView({
     if (listedBlock) setBlock(listedBlock);
   }, [listedBlock]);
 
+  const tenantUser = useTenantUser();
   const { data: subnetCfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
   });
 
   const directSubnets = allSubnets.filter((s) => s.block_id === block.id);
@@ -16663,7 +17177,8 @@ function isMulticastCidr(cidr: string): boolean {
 }
 
 function BgpBlockPanel({ block }: { block: IPBlock }) {
-  const canRead = usePermissions().can("read", "bgp_lg_peer");
+  const tenantUser = useTenantUser();
+  const canRead = usePermissions().can("read", "bgp_lg_peer") && !tenantUser;
   const { data, isLoading } = useQuery({
     queryKey: ["bgp-lg-routes-by-block", block.id],
     queryFn: () =>
@@ -16710,7 +17225,8 @@ function MulticastGroupsPanel({
   space: IPSpace;
   block: IPBlock;
 }) {
-  const canRead = usePermissions().can("read", "multicast");
+  const tenantUser = useTenantUser();
+  const canRead = usePermissions().can("read", "multicast") && !tenantUser;
   const { data, isLoading } = useQuery({
     queryKey: ["multicast-groups", "by-space", space.id],
     queryFn: () =>
@@ -16843,9 +17359,11 @@ export function SpaceTableView({
     queryFn: () => ipamApi.listSubnets({ space_id: space.id }),
   });
 
+  const tenantUser = useTenantUser();
   const { data: subnetCfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
   });
 
   // Selection holds either ``subnet:<id>`` or ``block:<id>`` so a single
@@ -17773,9 +18291,11 @@ export function BulkEditSubnetsModal({
   const [editCustomFields, setEditCustomFields] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const tenantUser = useTenantUser();
   const { data: cfDefs = [] } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
+    enabled: !tenantUser,
   });
 
   const mut = useMutation({
@@ -19256,6 +19776,14 @@ export function IPAMPage() {
     setSearchParams({ block: block.id }, { replace: true });
   }
 
+  // #6207 — below md the tree folds behind a button naming the selection.
+  const selectedNet = selectedSubnet ?? selectedBlock;
+  const fold = useFoldingPane(
+    selectedNet
+      ? [selectedNet.network, selectedNet.name].filter(Boolean).join(" · ")
+      : (selectedSpace?.name ?? null),
+  );
+
   const selectedSubnetBlock = detailBlocks?.find(
     (b) => b.id === selectedSubnet?.block_id,
   );
@@ -19269,9 +19797,13 @@ export function IPAMPage() {
       : [];
 
   return (
-    <div className="flex h-full">
+    <div className="flex h-full max-md:flex-col">
       {/* ── Left tree panel ── */}
       <ResizablePane
+        fold={fold}
+        foldName={
+          selectedSubnet ? "Subnet" : selectedBlock ? "Block" : "IP space"
+        }
         storageKey="ipam"
         defaultWidth={288}
         label="Resize IP spaces tree"
@@ -19401,7 +19933,10 @@ export function IPAMPage() {
                     key={b.id}
                     type="button"
                     role="listitem"
-                    onClick={() => selectBlock(b)}
+                    onClick={() => {
+                      selectBlock(b);
+                      fold.pick();
+                    }}
                     aria-current={selectedBlock?.id === b.id || undefined}
                     className={cn(
                       "flex w-full min-w-0 items-center gap-1.5 rounded px-2 py-1 text-left text-xs hover:bg-muted",
@@ -19422,7 +19957,10 @@ export function IPAMPage() {
                     key={sn.id}
                     type="button"
                     role="listitem"
-                    onClick={() => selectSubnet(sn)}
+                    onClick={() => {
+                      selectSubnet(sn);
+                      fold.pick();
+                    }}
                     aria-current={selectedSubnet?.id === sn.id || undefined}
                     className={cn(
                       "flex w-full min-w-0 items-center gap-1.5 rounded px-2 py-1 text-left text-xs hover:bg-muted",
@@ -19461,9 +19999,19 @@ export function IPAMPage() {
               selectedSubnetId={selectedSubnet?.id ?? null}
               selectedBlockId={selectedBlock?.id ?? null}
               isSpaceSelected={selectedSpace?.id === space.id}
-              onSelectSpace={() => selectSpace(space)}
-              onSelectSubnet={selectSubnet}
-              onSelectBlock={selectBlock}
+              onSelectSpace={() => {
+                selectSpace(space);
+                fold.pick();
+              }}
+              onSelectSubnet={(sn) => {
+                selectSubnet(sn);
+                // null: the tree deleted the selected subnet; stay open.
+                if (sn) fold.pick();
+              }}
+              onSelectBlock={(bl) => {
+                selectBlock(bl);
+                fold.pick();
+              }}
               filter={treeFilter}
               onHiddenChange={onSpaceHiddenChange}
             />
@@ -19499,7 +20047,13 @@ export function IPAMPage() {
       </ResizablePane>
 
       {/* ── Right detail panel ── */}
-      <div className="flex flex-1 flex-col overflow-hidden">
+      <div
+        {...fold.detailProps}
+        className={cn(
+          "flex flex-1 flex-col overflow-hidden",
+          fold.detailClassName,
+        )}
+      >
         {selectedSubnet ? (
           <SubnetDetail
             subnet={selectedSubnet}

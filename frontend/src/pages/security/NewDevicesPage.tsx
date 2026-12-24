@@ -29,6 +29,7 @@ import { errMsg, inputCls } from "@/pages/dhcp/_shared";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 const PAGE_SIZE = 100;
 
@@ -130,7 +131,7 @@ export function NewDevicesPage() {
   const summaryQ = useQuery({
     queryKey: ["new-devices", "summary"],
     queryFn: newDeviceApi.summary,
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
 
   // Subnets power the filter dropdown. Best-effort — if it fails the

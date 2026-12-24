@@ -58,6 +58,7 @@ import {
   hostUpgradeActivity,
   upgradeAlreadyStartedRefusal,
 } from "@/lib/upgrade-cancel";
+import { BlocklistCoverageWarning } from "@/components/dns/BlocklistCoverageWarning";
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -5469,6 +5470,10 @@ export function ApplianceRoleAssignmentSection({
 
   const dnsRoleActive = Array.from(roles).some((r) => DNS_ROLES.has(r));
   const dhcpRoleActive = roles.has("dhcp");
+  // Each DNS role is named after the driver it runs ("dns-powerdns").
+  const dnsDriver = Array.from(roles)
+    .find((r) => DNS_ROLES.has(r))
+    ?.slice("dns-".length);
   // ``dirty`` compares the live form state against the latest
   // server-side row (the row prop refreshes after save), not the
   // snapshot taken at first mount — otherwise the Save button would
@@ -5589,6 +5594,16 @@ export function ApplianceRoleAssignmentSection({
               </option>
             ))}
           </select>
+          {/* #6052 — the save moves this appliance's DNS server with it. */}
+          {dnsGroupId &&
+            dnsDriver &&
+            (dnsGroupId !== (row.assigned_dns_group_id ?? null) ||
+              !(row.assigned_roles ?? []).includes(`dns-${dnsDriver}`)) && (
+              <BlocklistCoverageWarning
+                groupId={dnsGroupId}
+                driver={dnsDriver}
+              />
+            )}
         </div>
       )}
       {dhcpRoleActive && !dhcpOn && (
@@ -5747,6 +5762,8 @@ function slotVersionLabel(version: string | null | undefined): string {
   ) {
     return "—";
   }
+  // #6071 — the last image write to the slot did not finish.
+  if (version === "incomplete") return "incomplete write";
   return version;
 }
 
@@ -5848,6 +5865,10 @@ function ApplianceSlotCard({
   const isTrial = isBooted && row.is_trial_boot;
   const desiredNext = row.desired_next_boot_slot === slot;
   const desiredDefault = row.desired_default_slot === slot;
+  // #6071 — a half-written slot is no boot target until it is written again.
+  const incomplete =
+    (slot === "slot_a" ? row.slot_a_version : row.slot_b_version) ===
+    "incomplete";
   const otherSlot = slot === "slot_a" ? "slot_b" : "slot_a";
 
   // Outer card colouring follows the most-relevant role so the pair
@@ -5860,7 +5881,10 @@ function ApplianceSlotCard({
 
   // One-line subtext explaining the slot's role in plain English.
   let subtext: string;
-  if (isTrial) {
+  if (incomplete && !isBooted) {
+    subtext =
+      "The image write to this slot is not complete · an OS upgrade writes it again.";
+  } else if (isTrial) {
     subtext = `Trial boot — reverts to slot ${slotLabel(row.durable_default)} on next reboot unless committed.`;
   } else if (isBooted && isDefault) {
     subtext = "Active · this is where the appliance boots.";
@@ -5915,12 +5939,15 @@ function ApplianceSlotCard({
               Boot-once requested · supervisor will arm on next heartbeat.
             </div>
           )}
-          {desiredDefault && (
-            <div>
-              Set-as-default requested · supervisor will commit on next
-              heartbeat.
-            </div>
-          )}
+          {desiredDefault &&
+            (isTrial ? (
+              <div>Approval pending until the node commits it.</div>
+            ) : (
+              <div>
+                Set-as-default requested · supervisor will commit on next
+                heartbeat.
+              </div>
+            ))}
         </div>
       )}
 
@@ -5934,7 +5961,7 @@ function ApplianceSlotCard({
           <button
             type="button"
             onClick={onSetNextBoot}
-            disabled={busyNextBoot || desiredNext}
+            disabled={busyNextBoot || desiredNext || incomplete}
             title={`Boot slot ${slotLabel(slot)} on the next reboot (one-shot — auto-reverts to slot ${slotLabel(otherSlot)} after that boot unless committed).`}
             className="inline-flex items-center gap-1 rounded-md border border-input bg-background px-2 py-1 text-[11px] hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -5950,7 +5977,9 @@ function ApplianceSlotCard({
           <button
             type="button"
             onClick={onSetDefault}
-            disabled={busyDefault || desiredDefault}
+            disabled={
+              busyDefault || desiredDefault || (incomplete && !isBooted)
+            }
             title={
               isTrial
                 ? `Commit this trial boot as durable (grub-set-default ${slot}).`
@@ -6527,6 +6556,24 @@ function ApplianceOsUpgradeSection({
           className="mt-1 text-xs text-rose-700 dark:text-rose-300"
         >
           {formatApiError(slotError)}
+        </p>
+      )}
+
+      {row.cluster_health?.slot_action_failure && (
+        <p
+          role="alert"
+          className="mt-1 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <span className="font-medium">
+            The node could not run{" "}
+            {row.cluster_health.slot_action_failure.action ?? "the slot change"}
+          </span>
+          {row.cluster_health.slot_action_failure.at &&
+            ` (${new Date(row.cluster_health.slot_action_failure.at).toLocaleString()})`}
+          : {row.cluster_health.slot_action_failure.reason}
+          {row.is_trial_boot &&
+            row.desired_default_slot === row.current_slot &&
+            " The approval stays pending until the node commits it or this trial boot ends."}
         </p>
       )}
 

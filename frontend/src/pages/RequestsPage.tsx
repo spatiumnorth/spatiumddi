@@ -161,6 +161,37 @@ function errMessage(e: unknown, fallback: string): string {
   return formatApiError(e, fallback);
 }
 
+/**
+ * What provisioning changed beyond what was asked (#6214), or could not do as
+ * asked (#6243), one sentence each. The server writes them on
+ * ``result.warnings``, where it leaves out what the requester may not read,
+ * and on ``result.dhcp_static_warning``.
+ */
+function resultWarnings(request: ProvisioningRequest): string[] {
+  const listed = request.result?.warnings;
+  const raw = [
+    ...(Array.isArray(listed) ? listed : []),
+    request.result?.dhcp_static_warning,
+  ];
+  return raw.filter(
+    (w): w is string => typeof w === "string" && w.trim() !== "",
+  );
+}
+
+function ResultWarnings({ warnings }: { warnings: string[] }) {
+  if (warnings.length === 0) return null;
+  return (
+    <ul
+      data-testid="result-warnings"
+      className="mt-1 space-y-1 break-words rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-1 text-xs text-amber-700 dark:text-amber-300"
+    >
+      {warnings.map((w, i) => (
+        <li key={i}>{plainText(w)}</li>
+      ))}
+    </ul>
+  );
+}
+
 // ── New-request modal ──────────────────────────────────────────────────────
 
 type FieldSpec = {
@@ -600,6 +631,8 @@ function DecisionModal({
   const [note, setNote] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  // Set when the approval provisioned and has something to say about it.
+  const [warnings, setWarnings] = useState<string[]>([]);
 
   const title =
     action === "approve"
@@ -630,6 +663,12 @@ function DecisionModal({
           } The request is now marked failed.`,
         );
         setFailed(true);
+        return;
+      }
+      // Stay open to say what else changed (#6214).
+      const said = action === "approve" ? resultWarnings(done) : [];
+      if (said.length > 0) {
+        setWarnings(said);
         return;
       }
       onClose();
@@ -675,6 +714,26 @@ function DecisionModal({
   const answered =
     action === "approve" && !recheckFailed ? current.data : undefined;
   const shownText = answered?.ok ? answered.preview_text : request.preview_text;
+
+  if (warnings.length > 0) {
+    return (
+      <Modal title="Approved and provisioned" onClose={onClose} wide>
+        <div className="space-y-3">
+          <p className="whitespace-pre-wrap break-words text-xs font-medium">
+            {plainText(request.preview_text)}
+          </p>
+          <div role="status">
+            <ResultWarnings warnings={warnings} />
+          </div>
+          <div className="flex justify-end">
+            <HeaderButton variant="secondary" onClick={onClose}>
+              Close
+            </HeaderButton>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
 
   return (
     <Modal title={title} onClose={onClose} wide>
@@ -945,6 +1004,7 @@ export default function RequestsPage() {
                         {plainText(r.error)}
                       </p>
                     ) : null}
+                    <ResultWarnings warnings={resultWarnings(r)} />
                   </td>
                   <td className="px-3 py-2">
                     <StateChip state={r.state} />

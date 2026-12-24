@@ -227,7 +227,8 @@ async def test_import_overwrite_races_creates_and_allocations(
     finally:
         await engine.dispose()
 
-    # The overwrite freed every mirror it found; only the allocations remain.
+    # The overwrite freed every mirror it found; only the allocations remain,
+    # beside the one the file's reservation got (#6078).
     for sn in subnets:
         mirrors = (
             await db_session.execute(
@@ -236,7 +237,7 @@ async def test_import_overwrite_races_creates_and_allocations(
                 .where(IPAddress.subnet_id == sn.id, IPAddress.status == "static_dhcp")
             )
         ).scalar_one()
-        assert mirrors == 0
+        assert mirrors == 1
     await _assert_counts(db_session, root, block)
 
 

@@ -9,7 +9,8 @@ of it — the spool can trim at its byte cap, and the CSV tailer only ever reads
 ``kea-leases4.csv.2``. A lease that has not changed since the last LFC is in no
 file the tailer reads.
 
-So after a start, and after every recovery from an outage, the agent walks
+So after a start, after every recovery from an outage, and when zero bytes
+damage a lease file (#6280), the agent walks
 Kea's whole in-memory lease table over the control socket
 (``lease4-get-page``, served by ``libdhcp_lease_cmds.so``, which
 ``render_kea`` always loads) and posts it to the SAME endpoint in the SAME
@@ -98,6 +99,8 @@ def kea_lease_to_event(lease: dict[str, Any]) -> dict[str, Any] | None:
         return None
     ip = str(lease.get("ip-address") or "").strip()
     mac = str(lease.get("hw-address") or "").strip()
+    if not mac and lease.get("state") == 1:
+        mac = "00:00:00:00:00:00"  # declined: Kea keeps no address (#6096)
     if not ip or not mac:
         return None
     try:
@@ -210,14 +213,20 @@ class LeaseSnapshot:
     def due(self) -> bool:
         return self._due
 
-    def request(self, reason: str) -> None:
+    def request(self, reason: str, *, immediate: bool = False) -> None:
         """Ask for a snapshot. Throttled in :meth:`step`, not here.
 
         Ignored while a walk is in progress: that walk is already reading the
         current table, and if the control plane dropped out under it the walk
         fails and re-arms itself.
+
+        ``immediate`` (a damaged lease file, #6280) skips the throttle, and
+        during a walk asks for another after it: the walk may be past the
+        address that was damaged.
         """
-        if self.running:
+        if immediate:
+            self._last_started = None
+        elif self.running:
             return
         if not self._due:
             log.info("lease_snapshot_requested", reason=reason, family=self.family)

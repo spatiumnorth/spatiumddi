@@ -17,9 +17,15 @@ spec:
     metadata:
       labels:
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
-      {{- with .Values.worker.podAnnotations }}
+      {{- $agentKeys := include "spatiumddi.agentKeysChecksum" . }}
+      {{- if or $agentKeys .Values.worker.podAnnotations }}
       annotations:
+        {{- with $agentKeys }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.worker.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
     spec:
       {{- include "spatiumddi.hostUsers" (dict "value" .Values.worker.hostUsers "conflict" (.Values.api.applianceHostMounts.enabled) "workload" "worker" "why" "the appliance host mounts are on, and the worker WRITES packet captures into the shared pcap hostPath") | nindent 6 }}

@@ -287,6 +287,16 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Boolean, nullable=False, default=False, server_default=sa_text("false")
     )
 
+    # #6180 — what the last MAC block sync saw on a Windows server's Deny
+    # list: ``{read_at, enabled, entries: [{mac, description}], error}``, with
+    # only the entries that are not SpatiumDDI's. NULL = never read.
+    deny_filter_state: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # #6180 — the MAC blocks that existed when this server was upgraded past
+    # the releases that wrote Deny entries without a marker, as
+    # ``[{mac, text}]``. Set by the migration only, and cleared once a sync has
+    # read the list (rows the server refused to change stay); NULL = none left.
+    deny_legacy_blocks: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+
     # Agent bookkeeping (mirrors DNSServer — see docs/deployment/DNS_AGENT.md)
     agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     agent_registered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -368,7 +378,8 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # #1067 — the agent's own word about the Kea daemon, reported on every
     # heartbeat (``daemon: {status, reason}``; sync.py sets ``degraded`` when a
     # control socket is unreachable or a config was rejected, ``ok`` after a
-    # good reload). Same shape and semantics as ``DNSServer`` — see there.
+    # good reload; kea_down.py for a Kea that keeps exiting, #6295). Same shape
+    # and semantics as ``DNSServer`` — see there.
     daemon_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     daemon_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     daemon_status_since: Mapped[datetime | None] = mapped_column(
@@ -1318,8 +1329,10 @@ DHCPRecordOp = DHCPConfigOp
 class DHCPLeaseHistory(UUIDPrimaryKeyMixin, Base):
     """Historical record of a DHCP lease that left the active set.
 
-    Written on absence-delete (pull_leases), time-based expiry sweep
-    (dhcp_lease_cleanup), and MAC-reassignment within pull_leases.
+    Written once per lease end: the agent's lease-events report
+    (released / expired / declined), the time-based expiry sweep
+    (dhcp_lease_cleanup), a teardown (``purge_lease``) and MAC-reassignment
+    within pull_leases. See ``services.dhcp.lease_history``.
     Retained for PlatformSettings.dhcp_lease_history_retention_days days
     (default 90).
     """

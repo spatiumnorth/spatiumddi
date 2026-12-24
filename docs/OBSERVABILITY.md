@@ -423,6 +423,27 @@ AuditLog
   error_detail: str (nullable)
 ```
 
+**Where a change came from (#6076).** Every row written while the API
+serves a request carries that request's `source_ip` and `user_agent`:
+
+- `source_ip` is the client of the request. Behind a trusted reverse
+  proxy it is the proxy's `X-Real-IP`; over the api pod's TLS listener it
+  is the address the listener accepted the connection from. A header from
+  any other peer is ignored, and a value that is not an IP address is not
+  recorded.
+- A request made with an API token, by an agent or a supervisor, over the
+  MCP endpoint, or by clicking **Apply** in the Operator Copilot records
+  the address of whoever made that call.
+- An **approved change request** is executed by the approver's request, so
+  the rows of the change carry the approver's address. The requester's
+  address is on the earlier `change_request` row.
+- A change made by a worker or the scheduler (including a scheduled change
+  applied later, and the expiry of a change request) has neither: both
+  are `null`. So do rows written before this was recorded; they are not
+  backfilled.
+
+Both columns are part of the row's hash, set before it is computed.
+
 ### Audit Log UI
 
 Available at `/admin/audit`:
@@ -465,6 +486,29 @@ the one function every target kind sends through, and on a copy: the
 stored audit row is unchanged. Typed-event webhook deliveries are
 redacted the same way.
 
+**Fields.** An audit event carries `id`, `timestamp`, `action`,
+`resource_type`, `resource_id`, `resource_display`, `result`,
+`user_id`, `user_display_name`, `auth_source`, `source_ip`,
+`changed_fields`, `old_value` and `new_value`. The JSON formats and a
+generic webhook send these names as they are.
+
+`source_ip` is the address the audit row holds: the client of the
+request (see *Where a change came from* above). It is `null` when the
+row has none: a change made by a worker or the scheduler, or a row
+written before addresses were recorded. **Test** sends your own address.
+
+| Output | Where the source address goes |
+|---|---|
+| `rfc5424_json`, `rfc3164`, `json_lines`, generic webhook | `source_ip` |
+| `rfc5424_cef` | `src` for IPv4; `c6a2` with `c6a2Label=Source IPv6 Address` for IPv6 |
+| `rfc5424_leef` | `src` (IPv4 or IPv6) |
+| Slack, Teams, Discord | `… by <user> from <address>` |
+| Email | a `Source IP:` line, and the summary line above |
+
+CEF, LEEF, chat and email leave it out when there is none. CEF and LEEF
+also leave out a value that is not an IP address. Alert and digest
+events have no source address.
+
 **Transports.**
 - **Syslog UDP** — `socket.sendto`, fire-and-forget, one syscall.
 - **Syslog TCP** — `asyncio.open_connection`, 5 s connect timeout.
@@ -504,7 +548,31 @@ redacted the same way.
 - **SMTP email** — stdlib `smtplib` driven through
   `asyncio.to_thread` (no extra dep). Supports `starttls` / `ssl` /
   plaintext, optional auth (Fernet-encrypted password at rest).
-  Subject + body rendered from the audit row.
+  Subject + body rendered from the audit row. Alerts, forwarded audit
+  rows, the daily digest and **Test** all send through this one path.
+- **Mail server certificate** — with `starttls` or `ssl`, the server's
+  certificate is checked every time: it must chain to a trusted CA, be
+  in date, and name the **SMTP Host** (Subject Alternative Name; an IP
+  address as host needs that IP in the certificate). TLS 1.2 is the
+  minimum. For a private CA or a self-signed certificate, paste the CA
+  (or the certificate itself) in the target's **CA Certificate** field
+  (`ca_cert_pem`). The field replaces the system CA store for that
+  target, as it does for TLS syslog. There is no option to skip the
+  check. Changing or clearing the field on a target with a stored
+  password needs the password in the same save. `none` sends
+  unencrypted, with no certificate to check.
+- **When the check fails**, the mail is not sent. **Test** says that the
+  certificate could not be verified, why (unknown CA, name mismatch,
+  expired) and what to do, and the API and worker logs carry the same
+  sentence in `audit_forward_target_failed`. Nothing else reports it:
+  a target has no stored delivery status, and an alert event only
+  records `delivered_smtp: false`. Run **Test** on every email target
+  after an upgrade or a certificate change.
+- **Upgrade note:** earlier releases did not check the certificate.
+  A relay with a self-signed or private-CA certificate, or one reached
+  by a name or IP address its certificate does not list, stops
+  receiving mail after the upgrade until the target has the CA, or the
+  matching host name.
 
 **Syslog output formats** (per-target). Webhook targets always
 deliver JSON and ignore this setting.
@@ -546,6 +614,43 @@ CEF and LEEF carry the same severity on their own **numeric** scales
 about how severe the same event was. LEEF's `sev` is new — LEEF 2.0
 defines it as an integer 1–10, and a word there is not something QRadar
 can map, so it would have left every alert at default severity.
+
+**Delivery status (#6036).** Each target keeps its last delivery result:
+`last_success_at`, `last_failure_at`, `failing_since` and `last_error` (the
+sentence **Test** shows, with secrets removed). The API returns them with a
+`delivery_state`, the Settings list shows them, and so does the copilot tool
+`find_audit_forward_targets`.
+
+| `delivery_state` | Meaning |
+|---|---|
+| `ok` | The latest known result is a delivery. |
+| `failing` | The latest known result is a failure; `failing_since` is when the run of failures began. |
+| `not_tried` | Nothing has been sent since the target was added or its connection settings changed. |
+| `unconfirmed` | UDP syslog. UDP cannot confirm arrival, so it is never reported as working. A send that fails locally (the name does not resolve, no route) still shows `failing`. |
+
+- **Console notice.** A superadmin (the only user who can read the targets)
+  sees a notice on every page while an **enabled** target has been failing for
+  a minute or more with no success, so one lost delivery that another makes
+  good within that minute is not announced. A target that succeeds again
+  within a minute of each failure is never announced; the list shows its
+  latest result. It can take about two minutes to appear or clear. It goes away after a successful delivery or **Test**, or when the
+  target is disabled or deleted. A target that fails and then has nothing more
+  to send stays failing until it next sends; use **Test**.
+- **Reset.** Changing how a target connects (kind, format, host, port,
+  protocol, TLS or SMTP settings, URL or a secret), or enabling it again,
+  clears the stored result. Renaming it or changing its filters does not.
+  Restoring a backup clears every stored result.
+- **Saving a target is itself an audit event**, sent to that target unless its
+  filters drop it, so a new result often appears right after a save.
+- **After an upgrade**, press **Test** on each email target (and any other you
+  rely on): a target that has sent nothing yet cannot be reported as failing.
+- **Limits.** Writes are merged and rate limited: a change of state is stored
+  within about five seconds, a time is refreshed at most once a minute, and a
+  process that stops in between can lose its last result. An event a target's
+  filters drop is not a delivery and changes nothing. The pre-multi-target
+  flat settings, used only when no target exists, keep no result. Events still
+  record `delivered_smtp: false` and the like, and the log line
+  `audit_forward_target_failed` is unchanged.
 
 **Per-target filters.**
 - `min_severity` — drop events below this bucket (info / warn /
@@ -693,7 +798,11 @@ delivers. Failures retry with exponential backoff
 operator review.
 
 **Wire format.**
-- Body: full audit-row JSON snapshot.
+- Body: full audit-row JSON snapshot: `event_id`, `event_type`,
+  `occurred_at`, `actor` (`user_id`, `display_name`, `auth_source`),
+  `resource` (`type`, `id`, `display`), `action`, `result`, `source_ip`
+  (the address the request came from, `null` when the row has none),
+  `old_value`, `new_value` and `changed_fields`.
 - Headers: `Content-Type: application/json`,
   `User-Agent: SpatiumDDI/<ver>`,
   `X-SpatiumDDI-Event: <event_type>`,
@@ -964,22 +1073,31 @@ and `d` the cumulative drops, so `r` close to `rb` during a burst is a buffer
 about to overflow.
 
 `queue_evicted` (#2889) is loss as well: DHCPv4 requests Kea read and then
-evicted from its full multi-threading packet queue during a burst. Kea keeps
-no statistic for it, so the agent derives it from DHCPv4 arrivals at Kea's
-intake (counted by a BPF-filtered `AF_PACKET` socket of its own), less the
-DHCPv4 share of `socket_drop`, less `pkt4-received`. The alert and the
-dashboard add it to `socket_drop`. See
+evicted from its full multi-threading packet queue during a burst. Where Kea
+publishes `pkt4-queue-full` (3.2.1, which the images ship) the agent reports
+that, and takes it out of `receive_drop`, where Kea counts it too (#6297). That
+statistic also counts requests Kea drops at its parked-packet limit, which an
+HA pair reaches when the partner stalls. A
+Kea without the statistic (3.0.x) keeps no count, so the agent derives one from
+DHCPv4 arrivals at Kea's intake (counted by a BPF-filtered `AF_PACKET` socket
+of its own), less the DHCPv4 share of `socket_drop`, less `pkt4-received`. The
+alert and the dashboard add it to `socket_drop`. Buckets stored by an agent
+older than #6297 on Kea 3.2.1 keep the evictions in `receive_drop`, with
+`queue_evicted` 0. DHCPv6 evictions (`pkt6-queue-full`) are not reported:
+kea-dhcp6's statistics are not polled. See
 [`DHCP.md` §4c](features/DHCP.md#counting-what-the-queue-evicts-2889).
 
 `receive_drop` is Kea's own `pkt4/6-receive-drop` — packets it read and then
-discarded — and is **context, not a fault**: it counts deliberate drops too.
+discarded — less any queue eviction, and is **context, not a fault**: it counts
+deliberate drops too.
 Verified against kea-dhcp4 3.0.3, a client matching a `DROP` client-class
 increments it once per packet, and a `DROP` class is exactly what the shipped
 DHCP MAC blocklist renders. See [`DHCP.md` §4c](features/DHCP.md).
 
 **All three are nullable, and NULL means UNMEASURED.** `queue_evicted` is
-also NULL when the agent cannot open a raw socket, on a DHCPv6-only server,
-and for the bucket in which its counting socket reopened. (The minute in
+also NULL on a DHCPv6-only server and, where it is derived, when the agent
+cannot open a raw socket and for the bucket in which its counting socket
+reopened. (The minute in
 which the agent starts or Kea restarts has no bucket at all, for any counter.) An agent older than #980,
 or one whose runtime cannot read `/proc/net/udp` (or, in raw mode, Kea's
 AF_PACKET sockets), reports no `socket_drop`.
@@ -1135,6 +1253,9 @@ All services expose:
 - Returns `200 {"status": "ok", "checks": {...}}` if ready to serve traffic
 - Returns `503` with failed check details if the database or the schema
   check fails
+- A failed check names the exception's class only (`error: ConnectionError`).
+  The message is in the api log (`readiness_check_failed`, or
+  `schema_check_failed` for a schema read).
 - **Redis is reported, not gated (#5634).** An unreachable Redis answers
   `200 {"status": "degraded", "checks": {"redis": "error: …", …}}`: the api
   serves without it (agent long-poll falls back to its 2 s database poll,
@@ -1287,6 +1408,16 @@ rule and subject); events resolve automatically when the subject
 clears. Delivery reuses the **Audit Event Forwarding** syslog +
 webhook targets — one SIEM destination for both audit and alerts.
 
+While an event stays open its `message` is kept current, without
+notifying again (delivery happens on open and on a severity raise).
+For a rule that judges a magnitude against a threshold or a score (subnet
+and pool occupancy, packet and query rates, node pressure, the DNS threat
+rules, the appliance disk and storage rules and the like) the message stays
+as it was when the event opened or last escalated, and ends in
+`[now: ...]` with what has changed since (#2839). For every other rule the
+message is the latest one in full, so a time such as "answered on the wire
+at ..." is the latest answer (#4720, #4934, #6124).
+
 A pass is built to fail safely (#2261). Each rule runs in its own
 savepoint, so a rule whose query errors or times out is logged as
 `alert_rule_eval_failed` and skipped while the rest of the pass
@@ -1325,7 +1456,7 @@ threat-analytics rules.
 | `rogue_ra` | Unexpected IPv6 Router Advertisement on a monitored segment (#524) — the passive RA sniffer observed an RA whose `(group, source_ip, source_mac)` identity isn't an allowlisted router. Seeded **disabled** (needs `DHCP_RA_SNIFFER_ENABLED` + the `ipv6.router_advertisements` module). |
 | `ip_blocklisted` | An IP in scope for DNSBL monitoring appears on a curated RBL (#528) — a **latch** rule that auto-resolves when the IP is delisted or de-scoped. Gated on the `security.dnsbl` module + the `dnsbl_monitoring_enabled` sweep switch. |
 | `wol_wake_failed` | A Wake-on-LAN schedule's latest **finalised** run (`verify_state='done'`, started within `threshold_days`, default 1) left SENT hosts unconfirmed, **and** a fresh passive re-check still can't see them (#596). Subject is the **schedule**, not the run — a 15-minute schedule would otherwise open ~96 events a day; the one event carries the blast-radius rollup. The re-check is what makes it recovery-aware: as stragglers boot and any subsystem stamps `IPAddress.last_seen_at`, the matcher stops matching and the shared loop auto-resolves — no bespoke resolve path. A clean next run, or the failing run ageing out of the window, resolves it too. Ad-hoc single-host wakes (`wol_run.schedule_id IS NULL`) never match: they have no schedule subject, and surface through History + the `find_wol_wake_failures` copilot tool instead. Per-schedule mute via `wol_schedule.verify_alert_enabled`. Seeded **disabled** (needs post-wake verify armed on a schedule). |
-| `domain_expiring` / `domain_nameserver_drift` / `domain_registrar_changed` / `domain_dnssec_status_changed` | Registry-side domain signals (#87). The two transition-once rules latch their value into `last_observed_value` JSONB so a single flip fires exactly one event auto-resolved after 7 d. |
+| `domain_expiring` / `domain_nameserver_drift` / `domain_registrar_changed` / `domain_dnssec_status_changed` | Registry-side domain signals (#87). The two transition-once rules latch their value into `last_observed_value` JSONB so a single flip fires exactly one event auto-resolved after 7 d. A domain no registry has answered for is neither a baseline nor a change. |
 | `circuit_term_expiring` / `circuit_status_changed` | WAN circuit alerts (#93). Status-changed only fires on `suspended` / `decom` transitions and auto-resolves after 7 d. |
 | `service_term_expiring` / `service_resource_orphaned` | Service-catalog alerts (#94). Orphan-sweep walks `network_service_resource` join rows whose target was deleted. |
 | `compliance_change` | Audit-log scanner rule type (#105). One event per mutation against a classification-flagged subnet (or descendant IP / DHCP scope). Params: `classification` (one of `pci_scope` / `hipaa_scope` / `internet_facing`) and `change_scope` (one of `any_change` / `create` / `delete`). Watermark column on the rule baselines to `now()` on first run so historical audit history doesn't retro-page operators. Resource resolution falls back to `audit_log.old_value.subnet_id` for delete actions where the live row no longer exists. Three disabled seed rules ship at first boot (PCI / HIPAA / internet-facing). Auto-resolves after 24 h. |
@@ -1544,6 +1675,7 @@ multi-target delivery with pluggable wire formats.
 - Multi-target syslog (UDP / TCP / TLS), HTTP webhook, SMTP email, Slack / Teams / Discord chat
 - Wire formats: RFC 5424 JSON, CEF, LEEF, RFC 3164, JSON lines
 - Per-target filters
+- Per-target delivery status, with a console notice while a target is failing
 
 ### Typed-event webhooks
 

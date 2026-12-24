@@ -414,7 +414,12 @@ async def update_target(
         raise HTTPException(status_code=409, detail="A mirror target with that name exists")
     require_secret_with_destination_change(
         t,
-        changes,
+        # An explicit null clears the CA bundle (below).
+        (
+            {**changes, "ca_bundle_pem": changes["ca_bundle_pem"] or ""}
+            if "ca_bundle_pem" in changes
+            else changes
+        ),
         destination=["base_url", "username"],
         secrets={"password": t.password_encrypted},
         blank_keeps=("password",),
@@ -491,7 +496,13 @@ async def test_connection(
         stored = await _get(db, body.target_id)
         require_secret_for_changed_connection(
             stored,
-            {"base_url": body.base_url, "username": body.username, "password": body.password},
+            {
+                "base_url": body.base_url,
+                "username": body.username,
+                "password": body.password,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("base_url", "username"),
             secrets={"password": stored.password_encrypted},
         )

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import structlog.testing
 
 from spatium_dns_agent import sync as sync_mod
 from spatium_dns_agent.cache import (
@@ -222,3 +223,19 @@ def test_ops_in_a_quarantined_bundle_are_nacked(tmp_path: Path, monkeypatch) -> 
 
     assert driver.applied == [] and driver.ops == []
     assert [a["result"] for a in loop.heartbeat.pending_acks] == ["error"]
+
+
+# ── the log says how many, not only the first five (#5924) ──────────────────
+
+
+def test_the_partial_apply_log_counts_every_refusal(tmp_path: Path, monkeypatch) -> None:
+    driver = _Driver(tmp_path)
+    loop = _loop(tmp_path, driver, monkeypatch)
+    driver.refuse = [f"z{i}.test.: refused" for i in range(7)]
+
+    with structlog.testing.capture_logs() as logs:
+        _poll(loop, monkeypatch, _bundle("e1"))
+
+    [line] = [e for e in logs if e["event"] == "sync_apply_partial"]
+    assert (len(line["refused"]), line["refused_count"], line["held_back_count"]) == (5, 7, 0)
+    assert "z6.test." in (loop.apply_status.error or "")

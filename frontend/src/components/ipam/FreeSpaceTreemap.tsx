@@ -9,9 +9,10 @@ import {
   type IPBlock,
   type Subnet,
 } from "@/lib/api";
-import { bigFraction, cidrSpan } from "@/lib/cidr";
+import { bigFraction, cidrContains, cidrSpan } from "@/lib/cidr";
+import { heldWithin, useSpaceHolds } from "./useSpaceHolds";
 
-type Kind = "block" | "subnet" | "free";
+type Kind = "block" | "subnet" | "free" | "held";
 
 interface Cell {
   name: string;
@@ -38,6 +39,10 @@ const COLORS: Record<Kind, { base: string; fill: string }> = {
   free: {
     base: "rgb(82 82 91 / 0.55)", // zinc-600 — clearly distinct from blocks/subnets
     fill: "rgb(82 82 91 / 0.55)",
+  },
+  held: {
+    base: "rgb(217 119 6 / 0.75)", // amber-600
+    fill: "rgb(217 119 6 / 0.75)",
   },
 };
 
@@ -67,6 +72,7 @@ export function FreeSpaceTreemap({
     ],
     queryFn: () => ipamApi.blockFreeSpace(block.id),
   });
+  const { data: holds } = useSpaceHolds(block.space_id);
 
   const cells = useMemo<Cell[]>(() => {
     const out: Cell[] = [];
@@ -109,6 +115,36 @@ export function FreeSpaceTreemap({
         network: f.network,
       });
     }
+    // Held space, less the children that already draw part of it.
+    const held = heldWithin(
+      holds ?? [],
+      block.network,
+      childBlocks.map((b) => b.network),
+    );
+    const children = [
+      ...childBlocks.map((b) => b.network),
+      ...directSubnets.map((x) => x.network),
+    ];
+    for (const h of held) {
+      const span = cidrSpan(h.network);
+      if (!span || !parent) continue;
+      let size = span.size;
+      for (const n of children) {
+        const sp = cidrSpan(n);
+        if (sp && sp.base >= span.base && sp.base < span.base + span.size)
+          size -= sp.size;
+      }
+      if (size > 0n) {
+        out.push({
+          name: h.network,
+          subName: h.reason || undefined,
+          size: Math.max(1, bigFraction(size, parent.size) * 2 ** 48),
+          addrs: size,
+          kind: "held",
+          network: h.network,
+        });
+      }
+    }
     // A capped answer names the rest on its last range (#3848): one cell for
     // the block's remainder, less what the children already draw inside it.
     const last = freeRanges[freeRanges.length - 1];
@@ -116,10 +152,14 @@ export function FreeSpaceTreemap({
     if (last?.more_after && lastSpan && parent) {
       const tailStart = lastSpan.base + lastSpan.size;
       let size = parent.base + parent.size - tailStart;
-      for (const n of [
-        ...childBlocks.map((b) => b.network),
-        ...directSubnets.map((x) => x.network),
-      ]) {
+      // The held cells draw their own space, children inside them included.
+      const drawn = [
+        ...held.map((h) => h.network),
+        ...children.filter(
+          (n) => !held.some((h) => cidrContains(h.network, n)),
+        ),
+      ];
+      for (const n of drawn) {
         const sp = cidrSpan(n);
         if (sp && sp.base >= tailStart) size -= sp.size;
       }
@@ -134,7 +174,7 @@ export function FreeSpaceTreemap({
       }
     }
     return out.filter((c) => c.size > 0);
-  }, [block.network, childBlocks, directSubnets, freeRanges]);
+  }, [block.network, childBlocks, directSubnets, freeRanges, holds]);
   const omitted = freeRanges[freeRanges.length - 1]?.more_after ?? 0;
 
   if (error != null) {
@@ -148,7 +188,7 @@ export function FreeSpaceTreemap({
   if (cells.length === 0) {
     return (
       <div className="flex h-32 items-center justify-center rounded-md border border-dashed text-xs text-muted-foreground">
-        No allocation data
+        No free space
       </div>
     );
   }
@@ -210,7 +250,7 @@ function TreemapCell(props: TreemapCellProps) {
 
   const showLabel = width > 60 && height > 28 && datum;
   const utilFrac =
-    datum && datum.kind !== "free" && typeof datum.utilization === "number"
+    datum && typeof datum.utilization === "number"
       ? Math.min(1, Math.max(0, datum.utilization / 100))
       : 0;
   const fillHeight = Math.round(height * utilFrac);
@@ -246,7 +286,7 @@ function TreemapCell(props: TreemapCellProps) {
           >
             {datum!.network}
           </text>
-          {datum!.kind !== "free" && typeof datum!.utilization === "number" && (
+          {typeof datum!.utilization === "number" && (
             <text
               x={x + 4}
               y={y + 26}
@@ -278,7 +318,7 @@ function TreemapTooltip({
       <div className="text-muted-foreground">
         {c.kind} · {c.addrs.toLocaleString()}{" "}
         {pluralize(Number(c.addrs), "addr")}
-        {c.kind !== "free" && typeof c.utilization === "number" && (
+        {typeof c.utilization === "number" && (
           <> · {Math.round(c.utilization)}% used</>
         )}
       </div>
