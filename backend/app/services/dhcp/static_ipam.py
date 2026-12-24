@@ -507,6 +507,51 @@ async def live_reservations_at(
     return found
 
 
+async def _lock_shared_addresses(
+    db: AsyncSession,
+    statics: Collection[DHCPStaticAssignment],
+    *,
+    removing_scopes: Collection[uuid.UUID] = (),
+) -> None:
+    """Lock the IPAM rows at the addresses of ``statics``, which are going, that
+    another live reservation also holds. Call it before reading which rows are
+    theirs and who takes them over.
+
+    Without it two deletes of the two reservations, side by side, each read the
+    other as live: the address was handed to a reservation the other delete
+    removed, and stayed ``static_dhcp`` with its records (#6079). Locked by
+    address, not by back-link: the reservation without the row has to wait too.
+    An address nothing else reserves is not locked here.
+    """
+    from app.services.lock_order import lock_address_rows  # noqa: PLC0415
+
+    if not statics:
+        return
+    res = await db.execute(
+        select(DHCPScope.id, DHCPScope.subnet_id)
+        .where(DHCPScope.id.in_({st.scope_id for st in statics}))
+        .execution_options(include_deleted=True)
+    )
+    subnets = dict(res.tuples().all())
+    shared = await live_reservations_at(
+        db,
+        {(subnets[st.scope_id], str(st.ip_address)) for st in statics if st.scope_id in subnets},
+        removing_statics={st.id for st in statics},
+        removing_scopes=removing_scopes,
+    )
+    if not shared:
+        return
+    found = await db.execute(
+        select(IPAddress.id, IPAddress.subnet_id, IPAddress.address).where(
+            IPAddress.subnet_id.in_({subnet_id for subnet_id, _ in shared}),
+            IPAddress.address.in_({address for _, address in shared}),
+        )
+    )
+    await lock_address_rows(
+        db, [row.id for row in found if (row.subnet_id, str(row.address)) in shared]
+    )
+
+
 async def _lock_hand_overs(
     db: AsyncSession,
     rows: list[IPAddress],
@@ -1150,6 +1195,7 @@ async def detach_ipam_for_static(
 
     handovers: list[LeaseHandover] = []
 
+    await _lock_shared_addresses(db, [st])
     # #2580 — row-locked before the lease table is asked; see lock_static_rows.
     rows = await lock_static_rows(db, st)
     # #2269 — one scope lookup for every row, not one per row.
@@ -1460,6 +1506,8 @@ async def remove_ipam_for_static(
     Overwrite, whose own reservation of an address comes before another
     scope's).
     """
+    if hand_over:
+        await _lock_shared_addresses(db, [st], removing_scopes={st.scope_id, *removing_scopes})
     res = await db.execute(select(IPAddress).where(IPAddress.static_assignment_id == str(st.id)))
     rows = [row for row in res.scalars().all() if row.id not in keep_rows]
     others = await live_reservations_at(
@@ -1827,6 +1875,8 @@ async def remove_ipam_for_scope_statics(
     )
     statics = [st for st in res.scalars().all() if st.id not in keep]
     going = {scope_id, *removing_scopes}
+    if hand_over:
+        await _lock_shared_addresses(db, statics, removing_scopes=going)
     # Locked for the whole scope at once: one reservation at a time would take
     # the hand-overs' rows and zones out of order.
     rows = [
@@ -2021,6 +2071,7 @@ async def remove_ipam_for_gone_statics(
     go into ``audits``, for the caller to add after its last DNS sync. Returns
     the addresses kept and the number freed.
     """
+    await _lock_shared_addresses(db, statics, removing_scopes={scope.id})
     plan = await _plan_mirror_rows(db, scope.id, [st.id for st in statics], set())
     by_id = {str(st.id): st for st in statics}
     for item in plan:

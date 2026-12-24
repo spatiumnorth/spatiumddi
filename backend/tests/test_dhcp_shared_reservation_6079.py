@@ -5,25 +5,33 @@ reservation), and IPAM handed it out again while a reservation still held it."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
 
+from app.api.v1.dhcp import statics as statics_api
 from app.models.audit import AuditLog
+from app.models.auth import User
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
-from app.models.ipam import IPAddress
+from app.models.ipam import IPAddress, IPBlock, Subnet
+from app.services.ai.operations import get_operation
+from app.services.dhcp import static_ipam
 from app.services.dhcp.static_ipam import (
     remove_ipam_for_gone_statics,
     sweep_orphaned_static_mirrors,
 )
+from app.tasks.trash_purge import _release_ipam_mirrors
 from tests.test_dhcp_static_readdress_live_lease import _group, _scope, _superadmin_token
 
 IP = "10.0.0.12"
@@ -377,3 +385,148 @@ async def test_the_orphan_sweep_hands_the_address_over(
     await db_session.commit()
 
     await _assert_with_two(db_session, ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("container", ["block", "space"])
+async def test_deleting_a_block_or_space_takes_the_shared_address(
+    client: AsyncClient, db_session: AsyncSession, container: str
+) -> None:
+    """Both scopes go with it, so neither takes the address over from the other."""
+    ids = await _setup(client, db_session)
+    subnet = await db_session.get(Subnet, ids["subnet"])
+    assert subnet is not None
+    block = await db_session.get(IPBlock, subnet.block_id)
+    assert block is not None
+    url = f"/api/v1/ipam/{container}s/{block.id if container == 'block' else ids['space']}"
+
+    r = await client.delete(url, headers=ids["h"], params={"force": True})
+
+    assert r.status_code == 204, r.text
+    assert not {"one-12", "two-12"} & await _names(db_session, ids)
+    res = await db_session.execute(
+        select(IPAddress.id)
+        .where(IPAddress.id == ids["row"])
+        .execution_options(include_deleted=True)
+    )
+    assert res.first() is None
+
+
+@pytest.mark.asyncio
+async def test_the_server_group_delete_leaves_the_handed_over_address(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    ids = await _setup(client, db_session)
+    await _delete_scope(client, ids, "one")
+
+    r = await client.delete(f"/api/v1/dhcp/server-groups/{ids['group_one']}", headers=ids["h"])
+
+    assert r.status_code == 204, r.text
+    await _assert_with_two(db_session, ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["purge", "sweep"])
+async def test_purging_from_the_trash_leaves_the_handed_over_address(
+    client: AsyncClient, db_session: AsyncSession, how: str
+) -> None:
+    ids = await _setup(client, db_session)
+    await _delete_scope(client, ids, "one")
+
+    if how == "purge":
+        r = await client.delete(f"/api/v1/admin/trash/dhcp_scope/{ids['one']}", headers=ids["h"])
+        assert r.status_code == 204, r.text
+    else:
+        cutoff = datetime.now(UTC) + timedelta(days=1)
+        assert await _release_ipam_mirrors(db_session, cutoff, set()) == 1
+        await db_session.commit()
+
+    await _assert_with_two(db_session, ids)
+
+
+async def _side_by_side(monkeypatch: pytest.MonkeyPatch, first: Any, second: Any) -> None:
+    """``first`` is held once it has decided who takes the address over, until
+    ``second`` is parked on one of its locks or has finished."""
+    engine = create_async_engine(os.environ["DATABASE_URL"], poolclass=NullPool)
+    reached, finished = asyncio.Event(), asyncio.Event()
+    holder: list[AsyncSession] = []
+    real = static_ipam._lock_hand_overs
+
+    async def held(db: AsyncSession, *args: Any, **kwargs: Any) -> None:
+        if holder and db is holder[0] and not reached.is_set():
+            pid = (await db.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+            reached.set()
+            for _ in range(400):
+                await db.execute(text("SELECT pg_stat_clear_snapshot()"))
+                blocked = await db.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE :pid = ANY(pg_blocking_pids(pid))"
+                    ),
+                    {"pid": pid},
+                )
+                if blocked or finished.is_set():
+                    break
+                await asyncio.sleep(0.05)
+        await real(db, *args, **kwargs)
+
+    monkeypatch.setattr(static_ipam, "_lock_hand_overs", held)
+
+    async def run(write: Any, *, is_first: bool) -> None:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            if is_first:
+                holder.append(db)
+            user = (await db.execute(select(User).limit(1))).scalar_one()
+            await write(db, user)
+
+    try:
+        one = asyncio.create_task(run(first, is_first=True))
+        await asyncio.wait_for(reached.wait(), timeout=30)
+        two = asyncio.create_task(run(second, is_first=False))
+        two.add_done_callback(lambda _task: finished.set())
+        await asyncio.wait_for(asyncio.gather(one, two), timeout=60)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", ["reservations", "scopes", "mixed"])
+@pytest.mark.parametrize("first", ["one", "two"])
+async def test_deletes_of_both_side_by_side_leave_nobody_holding_it(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    what: str,
+    first: str,
+) -> None:
+    """Each read the other's reservation as live, and the address was handed to
+    one the other delete removed."""
+    ids = await _setup(client, db_session)
+
+    def reservation(key: str) -> Any:
+        async def write(db: AsyncSession, user: User) -> None:
+            await statics_api.delete_static(ids[f"st_{key}"], db, user)
+            await db.commit()
+
+        return write
+
+    def scope(key: str) -> Any:
+        async def write(db: AsyncSession, user: User) -> None:
+            op = get_operation("delete_scope")
+            assert op is not None
+            await op.apply(db, user, op.args_model(scope_id=ids[key]))
+
+        return write
+
+    second = "two" if first == "one" else "one"
+    one, two = {
+        "reservations": (reservation, reservation),
+        "scopes": (scope, scope),
+        "mixed": (scope, reservation),
+    }[what]
+
+    await _side_by_side(monkeypatch, one(first), two(second))
+
+    row = await _row(db_session, ids)
+    assert row is None or (row.status, row.static_assignment_id) == ("available", None)
+    assert not {"one-12", "two-12"} & await _names(db_session, ids)
