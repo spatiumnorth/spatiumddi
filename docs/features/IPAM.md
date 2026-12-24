@@ -1045,7 +1045,8 @@ as `not_probed`. The sweep therefore never asks faster than the table can take:
   on the appliance, which raises its nodes' limits. A sweep books up to 256 at a
   time. With Redis unreachable each worker process keeps a quarter of it.
 - A silent address is charged for 3.5 s, one that answered for 50 s, which is
-  as long as Linux keeps its entry.
+  as long as Linux keeps its entry. An nmap scan charges 55 s, because it frees
+  a whole part at once and some entries are not reclaimable at 50 s.
 
 Time for one sweep with no other running, at a budget of 512:
 
@@ -1077,8 +1078,50 @@ one on the node's own network, so it limits both. As a guide, with 40 % of each
 A sweep stops before its next step when the subnet is marked do-not-probe or
 deleted, or, for a scheduled one, when its discovery is switched off.
 
-The nmap `subnet_sweep` preset paces itself and does not draw on this budget:
-on a flat /20 on the node's own network it can miss hosts.
+**Nmap subnet scans** (#6130) draw on the same budget, whatever the preset. A
+CIDR target is handed to nmap in parts of up to 256 addresses (a quarter of the
+budget where that is larger, so 1024 on the appliance), one part after another,
+and the results are merged into one scan. The live output says which addresses
+each part covers, and says when it is waiting for room. A scan of one address is
+not booked.
+
+Time for one scan with the `subnet_sweep` preset and nothing else running, at a
+budget of 512 (measured on Linux 6.12, the subnet on the node's own network):
+
+| Subnet | Nothing answers | Few answer | Every address answers |
+|---|---|---|---|
+| /24 | up to 100 s | 4 s | 1 s |
+| /22 | about 45 s | about 40 s | about 55 s |
+| /20 | about 3 minutes | about 3 minutes | about 6.5 minutes |
+
+A /24 is one part, and nmap runs as it always did.
+
+- A scan an operator started goes ahead of the scheduled sweeps, as **Discover
+  now** does.
+- A scan in several parts adds `--min-rate 100` unless the extra arguments set a
+  pace (`--min-rate`, `--max-rate`, `--scan-delay`, `--max-scan-delay`,
+  `--max-parallelism`, or `-T0` to `-T2`). A part in which nothing answers gives
+  nmap no round-trip time to go by, and it can take 100 s for each empty /24.
+  Nothing was lost to the floor on links down to 64 kbit/s; on a slower one,
+  add `--max-rate`.
+- One subnet scan that needs several parts runs at a time. It holds a worker
+  slot while it waits for room, so the others stay queued, and take their turn
+  in no fixed order. Single addresses, and subnets that fit one part, do not
+  queue.
+- nmap may run for 8 minutes in all; waiting for room is not counted, and the
+  whole scan ends after 30 minutes. A scan that runs out of time is marked
+  failed, lists the hosts from the parts it finished and names the addresses it
+  did not cover.
+- A /16 rarely fits: at 5 to 20 s for an empty /24 it needs 20 minutes of nmap
+  or more. Scan a subnet of more than about 8,000 addresses in smaller blocks;
+  the live output says so when such a scan starts.
+- A subnet behind a router takes no entry per address, but the worker cannot
+  tell, so it is paced the same way: a /20 where every address answers takes
+  minutes rather than seconds. Raise the budget (below) if every subnet you scan
+  is routed.
+- Cancelling a scan stops it within seconds. A subnet marked do-not-probe while
+  the scan runs is not probed by the parts that follow.
+- A killed worker's share of the budget is free again within a minute.
 
 **Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
 Compose, `worker.env` in the Helm chart) replaces the automatic value. Raise it
@@ -1915,15 +1958,31 @@ name, the Trash refuses to restore a CNAME alias by hand (409): it would carry
 the name given up. Naming the address in Edit IP is the way back, and answers
 409 itself when another record has taken an alias's name meanwhile.
 
-**An address cannot be named after its own alias.** A name that holds a CNAME
-holds nothing else, so Edit IP answers 409, and so does creating, renaming or
-moving a DHCP reservation onto such a name (REST and the Copilot), before
-anything is written. Delete the alias first, or pick another name. A sync that
-cannot ask (an import, a DHCP pull or cutover, a lease, a restore from Trash)
-changes nothing in DNS instead: the address's records, PTR and aliases stay on
-the old name, and an import reports it in its result. Delete the alias and the
+**An address cannot be named after a CNAME** (#1441, #6090), its own alias or
+anyone else's: a name that holds a CNAME holds nothing else. Creating an
+address, Next available, Edit IP, and creating, renaming or moving a DHCP
+reservation (REST and the Copilot) answer 409 before anything is written,
+naming the record that holds the name (only the rule, to a user who cannot read
+the zone). Bulk allocate counts such a name as a name collision.
+
+What cannot be asked (a bulk zone change, an import, a DHCP pull or cutover, a
+lease, a restore from Trash) keeps the address's records, PTR and aliases on
+the **old name** until the new one can be published, and reports it where it
+has a result to report it in. Delete the CNAME and the next Sync DNS,
+auto-sync or save publishes the new name and removes the old records. An
+address with nothing published yet publishes nothing, neither A / AAAA nor PTR.
+A lease whose client asks for a CNAME's name keeps the name the address is
+already published under.
+
+The address's own CNAME alias is treated the same way. Delete the alias and the
 next sync publishes the new name. A CNAME alias you pointed somewhere else is
-treated like anyone else's CNAME: no record is written at that name.
+treated like anyone else's CNAME.
+
+A CNAME in an **additional zone** holds that zone only: the record there stays
+on the old name, with the aliases that follow it, while the other zones move.
+While an address is held, an alias added to it points at the name still
+published, and removing an additional zone from it still removes the record
+there. A bulk edit that leaves addresses held stays open until you close it.
 
 **Deleting a DHCP reservation** sends all of the address's aliases, A / AAAA
 ones too, to the Trash, and frees the address without its name. They do not come
@@ -1932,11 +1991,15 @@ back by themselves; see [DHCP.md](DHCP.md) for when the Trash restores them
 published by Sync DNS or auto-sync, however it got that way (a released
 reservation, an expired `reserved` hold, a MAC that discovery filled in on a free
 address you had named). Sync DNS lists it under **Free addresses not published**
-instead of **Missing** (#6134).
+instead of **Missing** (#6134). No Sync DNS commit creates a record for it,
+whatever the request names: an API client that lists it in `create_for_ip_ids`
+gets the reason in `errors`, and the rest of the request is applied (#6306).
 
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
-points it at the current name.
+points it at the current name. It lists an address whose name a CNAME holds
+under **Name held by a CNAME**, with the reason, and offers nothing to create,
+change or remove for it.
 
 ### ✅ 15.7 IP Alias Refresh + Delete Confirmation
 
@@ -2726,6 +2789,7 @@ distinct from DNSZone (records SpatiumDDI serves vs. registry-side metadata).
 
 - Data model: `domain` table tracking registrar / registrant / expiry / DNSSEC status / nameservers
 - **RDAP refresh** — TLD → RDAP-base lookup driven by the IANA bootstrap registry (`data.iana.org/rdap/dns.json`), cached 6 h; routes `.com` → `rdap.verisign.com/com/v1/`, etc.
+- **Never looked up** — until a registry has answered, the list and the domain's page say *Not checked* rather than "Unsigned" (the Domains dashboard card counts such rows apart from the healthy ones). The API's `dnssec_status` is `signed`, `unsigned` or `unknown`; `dnssec_signed` stays a boolean and is `false` both for unsigned and for unknown, so read `dnssec_status`. A lookup that fails later keeps the earlier answer
 - **Nameserver drift** — operator-pinned expected list vs. registry-advertised list, with a side-by-side diff panel
 - **Alert rules** — `domain_expiring` (severity escalation around `threshold_days`), `domain_nameserver_drift`, `domain_registrar_changed`, `domain_dnssec_status_changed`
 - Per-row expiry countdown badges (green > 90 d / amber 30–90 d / red < 30 d / dark-red expired)
@@ -2788,6 +2852,8 @@ on-demand scans from the browser.
   in the IPAM Tools dropdown (pre-fills CIDR target +
   `subnet_sweep` preset) · standalone `/tools/nmap` page for
   ad-hoc targets
+- A subnet is scanned in parts, within the neighbour-table budget discovery
+  uses (see *Pacing: the neighbour table* above)
 - Presets: quick, service+version, **service+OS**, OS,
   default-scripts, **subnet_sweep** (-sn ping sweep capped at
   /16 worth of hosts), UDP top-100, aggressive, custom

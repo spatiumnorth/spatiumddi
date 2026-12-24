@@ -22,6 +22,10 @@ class KeaCtrlError(RuntimeError):
     pass
 
 
+class KeaCommandUnsupported(KeaCtrlError):
+    """The daemon does not know the command (result 2)."""
+
+
 def send_command(
     socket_path: Path,
     command: str,
@@ -62,7 +66,8 @@ def send_command(
         raise KeaCtrlError(f"non-JSON response from kea: {raw[:200]}") from e
     result = resp.get("result")
     if result is not None and result not in accept_results:
-        raise KeaCtrlError(
+        error = KeaCommandUnsupported if result == 2 else KeaCtrlError
+        raise error(
             f"kea command {command!r} failed: result={result} text={resp.get('text')!r}"
         )
     return resp
