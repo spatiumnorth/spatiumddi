@@ -693,7 +693,11 @@ async def describe_mirrors(
             cidr = _canonical_cidr(scope.subnet_cidr)
         except ValueError:
             continue
-        subnet = await _find_subnet(db, cidr, ipam_space_id)
+        try:
+            subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+        except _AmbiguousSubnet as exc:
+            out.append(f"{exc} Until then this scope is not imported.")
+            continue
         rows: dict[str, IPAddress] = {}
         replaces = False
         taken: set[uuid.UUID] = set()

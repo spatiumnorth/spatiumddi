@@ -19,7 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dhcp import DHCPScope, DHCPServer, DHCPServerGroup, DHCPStaticAssignment
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dhcp import pull_leases as pl
-from app.services.dhcp_import.commit import _AmbiguousSubnet, _find_subnet
+from app.services.dhcp_import.canonical import (
+    ImportedReservation,
+    ImportedScope,
+    ImportPreview,
+)
+from app.services.dhcp_import.commit import _AmbiguousSubnet, _find_subnet, describe_mirrors
 
 CIDR = "10.73.0.0/24"
 
@@ -215,3 +220,33 @@ async def test_the_importer_takes_the_groups_subnet_or_refuses(
     await _assign(db_session, theirs, group_id)
     found = await _find_subnet(db_session, CIDR, None, group_id)
     assert found is not None and found.id == theirs
+
+
+@pytest.mark.asyncio
+async def test_the_import_preview_says_the_scope_will_be_refused(
+    db_session: AsyncSession,
+) -> None:
+    group = await _group(db_session, "win")
+    await _subnet(db_session, "space-a")
+    await _subnet(db_session, "space-b")
+    host = ImportedReservation("10.73.0.50", "aa:bb:cc:00:73:50", hostname="p")
+    scope = ImportedScope(subnet_cidr=CIDR, address_family="ipv4", reservations=[host])
+
+    out = await describe_mirrors(
+        db_session,
+        ImportPreview(
+            source="windows_dhcp",
+            scopes=[scope],
+            client_classes=[],
+            conflicts=[],
+            warnings=[],
+            unsupported=[],
+            total_pools=0,
+            total_reservations=1,
+            address_family_histogram={"ipv4": 1},
+        ),
+        target_group_id=group.id,
+        ipam_space_id=None,
+    )
+
+    assert len(out) == 1 and "Pick an IP space" in out[0]
