@@ -289,6 +289,44 @@ on the wrong network.
 
 ---
 
+## The DHCP container keeps restarting over a damaged lease file
+
+A power cut can leave zero bytes in a file Kea was writing. Kea refuses to
+start when the first line of a lease file it reads is not the CSV header.
+
+**What the container does by itself.** Before every start of a daemon it
+checks `kea-leases4.csv` (or `6`) and the files Kea reads beside it (`.2`,
+`.1`, `.completed`, `.pid`). A lease file whose header Kea would refuse is
+kept as `<name>.damaged-<time>` (at most three per file) and rewritten from
+its whole rows. A file with a good header is not touched. The container log
+has `kea_lease_file_repaired` with the rows kept and dropped, and the audit log
+has `dhcp.agent.lease_file_repaired` for the server.
+
+**What can be lost.** Rows that stood in the damaged part are gone, unless an
+older copy (`.2`, `.1`) holds the lease. Clients keep their address and get it
+back when they renew, but until then Kea can offer it to another client. After
+a repair that kept few rows, or after `kea_lease_file_empty`, watch for address
+conflicts until the lease time has passed once. A static reservation is not
+affected: it comes from the configuration, not from the lease file.
+
+**If it still restarts.** The server shows as not serving (`kea_crash_loop` as
+the daemon reason, and the `agent_daemon_degraded` alert after five minutes).
+Read Kea's own error in the container log. To get a lease file out of the way
+by hand, stop the container and rename the file on its volume; the next start
+reads what is left:
+
+```bash
+# Docker Compose (the volume is <project>_dhcp_kea_leases)
+docker compose stop dhcp-kea
+docker run --rm -v <project>_dhcp_kea_leases:/l alpine mv /l/kea-leases4.csv /l/kea-leases4.csv.bad
+docker compose start dhcp-kea
+```
+
+On the appliance the directory is
+`/var/lib/spatiumddi/agents/dhcp-kea/leases` on the node. To bring rows back
+from a `.damaged-…` copy, stop the container first and append the rows (not
+the damaged lines) under the header of the live file.
+
 ## Resetting the admin password
 
 Documented inline in `CLAUDE.md` under *Development Commands → Reset
@@ -656,6 +694,18 @@ make this symptom permanent.)
 A `warn` reading `last tick Ns in the future (clock skew)` means the node
 that ran the tick and the node serving this endpoint disagree about the
 time — check NTP on both rather than looking at Celery.
+
+---
+
+## Restarting the appliance's firewall
+
+Appliance only. `systemctl reload nftables` reads `/etc/nftables.conf` and its drop-ins again, and
+is what you normally want. `systemctl restart nftables` is also safe for the cluster: a stop or a
+restart removes only the appliance's own table, `inet filter`, and leaves the Kubernetes rules in
+place (#6210). `systemctl stop nftables` therefore leaves the node without its inbound filter until
+the unit is started again, the node reboots, or a change to the appliance firewall loads
+`/etc/nftables.conf` again. Do not run `nft flush ruleset` on a node: that removes the Kubernetes
+rules too, and pods lose the network until kube-proxy and flannel write them again.
 
 ---
 

@@ -254,6 +254,8 @@ async def test_import_leaves_a_different_ipam_address_as_it_is(
     # A row that agrees becomes the reservation's, keeping what the operator wrote.
     assert after["10.71.5.4"]["status"] == "static_dhcp"
     assert after["10.71.5.4"]["description"] == "keep"
+    # Counted in the summary, not a note per address: an import can hold thousands.
+    assert not any("changed to match" in w for w in result["warnings"]), result["warnings"]
 
 
 async def test_move_between_groups_keeps_the_address(

@@ -294,7 +294,10 @@ export function ScheduledChangesPanel({
   );
 
   return (
-    <section className="rounded-lg border" aria-label="Scheduled changes">
+    <section
+      className="rounded-lg border max-md:overflow-x-auto"
+      aria-label="Scheduled changes"
+    >
       <div className="flex items-center justify-between px-5 py-3">
         <h3 className="text-sm font-semibold">
           Scheduled changes

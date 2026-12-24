@@ -671,9 +671,16 @@ async def _name_or_generated(
     if not reserved and holder is None:
         return hostname
 
-    published: str | None = fallback
-    if fallback == hostname or await _name_holder(db, ipam_row, zone_ids, fallback) is not None:
-        published = None
+    # #6090 — a CNAME took the name, and the address is already published
+    # under one: it keeps that until the client's name can be published, rather
+    # than move to a generated name.
+    published: str | None = None
+    if holder is not None and (holder.record_type or "").upper() == "CNAME":
+        published = await _published_name(db, ipam_row, hostname)
+    if published is None:
+        published = fallback
+        if fallback == hostname or await _name_holder(db, ipam_row, zone_ids, fallback) is not None:
+            published = None
 
     loud = _name_conflict_is_loud(subnet, ipam_row, hostname)
     detail: dict[str, Any] = {
@@ -713,6 +720,19 @@ async def _name_or_generated(
             )
         )
     return published
+
+
+async def _published_name(db: AsyncSession, ipam_row: IPAddress, wanted: str) -> str | None:
+    """The name the address's forward record carries now, when it is not
+    ``wanted``."""
+    from app.models.dns import DNSRecord  # noqa: PLC0415 — lazy, avoid cycle
+
+    if ipam_row.dns_record_id is None:
+        return None
+    record = await db.get(DNSRecord, ipam_row.dns_record_id)
+    if record is None or record.ip_address_id != ipam_row.id:
+        return None
+    return record.name if record.name.lower() != wanted.lower() else None
 
 
 async def apply_ddns_for_lease(

@@ -171,6 +171,17 @@ jobs:
             --entrypoint python3 \
             ghcr.io/spatiumnorth/dns-bind9:pr-scan /checks/live_signed_restart_check.py
 
+      # #6147 — a zone named refuses keeps its newest records, in the journal,
+      # over a restart of the real agent and named: with the control plane away,
+      # after starts killed part way through, signed and with a view.
+      - name: Refused-zone restart check (bind9)
+        if: matrix.flavor == 'bind9'
+        run: |
+          docker run --rm --user spatium \
+            -v "$PWD/agent/dns/tests:/checks:ro" \
+            --entrypoint python3 \
+            ghcr.io/spatiumnorth/dns-bind9:pr-scan /checks/live_refused_zone_restart_check.py
+
       # Issue #3551 — under split-horizon an identical zone is defined in
       # one view and referenced from the others with `in-view`, so it loads
       # once instead of once per view. Proves named accepts the result, that

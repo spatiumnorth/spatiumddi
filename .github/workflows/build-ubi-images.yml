@@ -33,6 +33,8 @@ on:
       - ".github/scripts/trivy-gate.sh"
       # #54 — the script the Kea config check step below runs.
       - "scripts/kea-config-check.sh"
+      # #6224 — and the one the link-down step runs.
+      - "scripts/kea-link-down-check.sh"
   schedule:
     - cron: "23 5 * * 1"
   workflow_dispatch:
@@ -114,6 +116,12 @@ jobs:
       - name: Kea config check (kea-dhcp4 -t on the golden render)
         if: matrix.image == 'dhcp-kea'
         run: bash scripts/kea-config-check.sh "ghcr.io/spatiumnorth/${{ matrix.image }}:pr-scan-ubi"
+
+      # #6224 — the same entrypoint, the same Kea event handler: take eth0 down
+      # in this image too and check kea-dhcp4 stays idle.
+      - name: Kea link-down check (no CPU spin on a down interface)
+        if: matrix.image == 'dhcp-kea'
+        run: bash scripts/kea-link-down-check.sh "ghcr.io/spatiumnorth/${{ matrix.image }}:pr-scan-ubi"
 
       - name: Install Trivy
         uses: ./.github/actions/install-trivy

@@ -340,10 +340,11 @@ def classify_serving(holders: Sequence[Holder], members: Sequence[Member]) -> Sc
             if drift:
                 detail += (
                     " The two partners' configuration of this scope currently "
-                    "differs — re-save it here to write SpatiumDDI's configuration to "
-                    "both, or replicate one partner's over the other (Replicate on the "
-                    "group's Windows failover panel, or "
-                    "Invoke-DhcpServerv4FailoverReplication on Windows)."
+                    "differs. Replicate one partner's configuration over the other "
+                    "(Replicate on the group's Windows failover panel, or "
+                    "Invoke-DhcpServerv4FailoverReplication on Windows). Saving the "
+                    "scope here writes its settings and options to both, but not its "
+                    "reservations or exclusions."
                 )
             return ScopeServing(
                 verdict=Verdict.FAILOVER,

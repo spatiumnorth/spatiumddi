@@ -215,6 +215,24 @@ class AgentRegisterResponse(BaseModel):
     pending_approval: bool
 
 
+class LeaseFileRepair(BaseModel):
+    """One lease file the DHCP container dealt with before Kea started (#6295).
+
+    ``problem``: ``bad_header`` (Kea would not have started; the file was
+    rewritten from its whole rows) or ``empty`` (the file had no content).
+    ``kept_as`` names the copy of the original beside the lease file.
+    """
+
+    family: Literal[4, 6]
+    file: str = Field(max_length=255)
+    problem: str = Field(max_length=32)
+    at: datetime | None = None
+    rows_kept: int = Field(default=0, ge=0)
+    rows_dropped: int = Field(default=0, ge=0)
+    zero_bytes: int = Field(default=0, ge=0)
+    kept_as: str | None = Field(default=None, max_length=255)
+
+
 class AgentHeartbeatRequest(BaseModel):
     # #482 — reject a wrong-envelope heartbeat loudly instead of validating
     # into an all-default body (ops_ack=[] → the ACK loop runs 0× → 200 → the
@@ -265,6 +283,10 @@ class AgentHeartbeatRequest(BaseModel):
     # and the agent's RSS). Loose dict, validated by ``apply_reported_memory``;
     # see the DNS heartbeat model. Absent on an older agent.
     memory: dict[str, Any] | None = None
+    # #6295 — lease files the DHCP container repaired (or found empty) before
+    # starting Kea. Sent until one heartbeat carrying them is answered, and
+    # written to the audit log. Absent from an older agent.
+    lease_repairs: list[LeaseFileRepair] = Field(default_factory=list, max_length=20)
     # Bound the ACK list so a malformed / hostile heartbeat can't pin memory.
     ops_ack: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
     failed_ops_count: int = 0
@@ -1415,6 +1437,23 @@ async def agent_heartbeat(
     server.status = "active"
     if not displaced:
         await _apply_heartbeat_reports(request, body, db, server)
+    # #6295 — whichever process sends it: the agent drops the report once this
+    # request is answered, and the repair happened on this server's volume.
+    for repair in body.lease_repairs:
+        logger.warning(
+            "dhcp_lease_file_repaired",
+            server_id=str(server.id),
+            **repair.model_dump(exclude={"at"}),
+        )
+        write_audit(
+            db,
+            user=None,
+            action="dhcp.agent.lease_file_repaired",
+            resource_type="dhcp_server",
+            resource_id=str(server.id),
+            resource_display=server.name,
+            new_value=repair.model_dump(mode="json"),
+        )
 
     for ack in body.ops_ack:
         op_id = ack.get("op_id")
