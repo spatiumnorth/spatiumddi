@@ -35,7 +35,12 @@ OTHER_EXIT = 'level=info msg="something unremarkable"'
 RETRIED = "member count is unequal): the join is retried by itself"
 
 
-def _join(tmp_path: Path, starts: list[tuple[int, str]], ready: int = 0) -> tuple[int, str, str, int]:
+def _join(
+    tmp_path: Path,
+    starts: list[tuple[int, str]],
+    ready: int = 0,
+    etcd_config: Path | None = None,
+) -> tuple[int, str, str, int]:
     """Run do_join. ``starts`` is (exit status, journal) per ``systemctl start
     k3s``. Returns (rc, state line, runner log, number of starts)."""
     rs = tmp_path / "release-state"
@@ -52,13 +57,15 @@ def _join(tmp_path: Path, starts: list[tuple[int, str]], ready: int = 0) -> tupl
         source "{SCRIPT}"
         n=0
         systemctl() {{
+            case "$1" in stop|start) echo "$1" >> "{tmp_path}/calls" ;; esac
+            [ "$1" != is-active ] || return 3
             [ "$1" = start ] || return 0
             n=$((n + 1))
             cp "{tmp_path}/start$n.log" "{tmp_path}/journal"
             return "$(cat "{tmp_path}/start$n.rc")"
         }}
         wait_ready() {{ return {ready}; }}
-        clean_k3s_runtime() {{ :; }}
+        clean_k3s_runtime() {{ echo clean >> "{tmp_path}/calls"; }}
         _k3s_log_since() {{ cat "{tmp_path}/journal" 2>/dev/null; }}
         trap 'echo "$n" > "{tmp_path}/count"' EXIT
         do_join
@@ -77,7 +84,7 @@ def _join(tmp_path: Path, starts: list[tuple[int, str]], ready: int = 0) -> tupl
         "SPATIUM_K3S_KUBECONFIG": str(tmp_path / "k3s.yaml"),
         "SPATIUM_FLANNEL_SUBNET_ENV": str(tmp_path / "subnet.env"),
         "SPATIUM_CNI_NETWORKS_DIR": str(tmp_path / "cni"),
-        "SPATIUM_ETCD_CONFIG_FILE": str(tmp_path / "no-etcd-config"),
+        "SPATIUM_ETCD_CONFIG_FILE": str(etcd_config or tmp_path / "no-etcd-config"),
         "SPATIUM_ETCD_MEMBER_SIDECAR": str(tmp_path / "no-member-marker"),
     }
     proc = subprocess.run(
@@ -131,3 +138,36 @@ def test_a_refusal_logged_by_a_k3s_that_did_start_changes_nothing(tmp_path: Path
     assert rc == 0, log
     assert starts == 1
     assert state.startswith("ready\t")
+
+
+def _assert_k3s_is_stopped_at_every_cleanup(tmp_path: Path) -> None:
+    """``clean_k3s_runtime`` is only safe on a stopped k3s: the last thing done
+    to the unit before every cleanup must be a stop."""
+    calls = (tmp_path / "calls").read_text().split()
+    assert "clean" in calls
+    last = None
+    for call in calls:
+        if call == "clean":
+            assert last != "start", calls
+            assert last == "stop", calls
+        else:
+            last = call
+
+
+def test_k3s_is_stopped_at_every_cleanup_of_a_twice_refused_join(tmp_path: Path) -> None:
+    _join(tmp_path, [(1, REFUSED), (1, REFUSED), (0, "")])
+    _assert_k3s_is_stopped_at_every_cleanup(tmp_path)
+
+
+def test_a_redriven_member_stops_an_activating_k3s_before_cleaning(tmp_path: Path) -> None:
+    """``is-active`` is false for a k3s that is starting or between two
+    restarts, not only for a stopped one."""
+    (tmp_path / "dropin").mkdir()
+    (tmp_path / "dropin" / "spatium-cluster.yaml").write_text("server: https://10.0.0.1:6443\n")
+    (tmp_path / "etcd-config").write_text("name: x\n")
+    rc, state, log, _ = _join(
+        tmp_path, [(0, "")], etcd_config=tmp_path / "etcd-config"
+    )
+    assert rc == 0, log
+    assert "re-driving without an identity wipe" in log
+    _assert_k3s_is_stopped_at_every_cleanup(tmp_path)

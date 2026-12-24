@@ -792,7 +792,9 @@ do_join() {
             && grep -qxF "server: $server_url" "$JOIN_DROPIN" 2>/dev/null \
             && [ -f "$ETCD_CONFIG_FILE" ]; then
         log "JOIN: this node already joined $server_url's etcd — re-driving without an identity wipe (#1052)"
-        systemctl is-active --quiet k3s || { clean_k3s_runtime; systemctl start k3s || true; }
+        # is-active is also false while k3s is "activating" (starting, or
+        # waiting for Restart=always), so stop it before the cleanup.
+        systemctl is-active --quiet k3s || { systemctl stop k3s || true; clean_k3s_runtime; systemctl start k3s || true; }
         if wait_ready "$JOINED_READY_TIMEOUT"; then
             log "JOIN ok — node is Ready as a control-plane member (re-drive, no wipe)"
             _drop_backup_image_stores
