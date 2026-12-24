@@ -923,12 +923,12 @@ function StatsTab({ serverId }: { serverId: string }) {
                 <span
                   className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-600"
                   title={
-                    "Packets the kernel discarded before the server could read them — its receive buffer filled — plus DHCPv4 requests the server read and then evicted from its full packet queue during a burst" +
+                    "Packets the kernel discarded before the server could read them — its receive buffer filled — plus DHCPv4 requests the server read and then evicted from its full packet queue during a burst (on an HA pair, also requests dropped while too many waited for the partner)" +
                     (loss.evicted > 0 ? ` (${loss.evicted} of these)` : "") +
-                    ". Most often the node is short of CPU for the load's bursts: Kea answers 100% of what it processes, so no other signal shows this. Does not count packets Kea read and dropped on purpose, such as a blocklisted MAC." +
+                    ". Most often the node is short of CPU for the load's bursts: Kea answers 100% of what it processes, so the server looks healthy. Does not count packets Kea read and dropped on purpose, such as a blocklisted MAC." +
                     (loss.evictionMeasured
                       ? ""
-                      : " Queue evictions are not measured on this server (its agent has no raw-socket capability, or predates the counter).")
+                      : " Queue evictions are not measured on this server (its agent predates the counter, or has no raw-socket capability and runs a Kea that does not count them).")
                   }
                 >
                   {loss.total} dropped
