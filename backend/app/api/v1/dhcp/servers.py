@@ -1983,7 +1983,7 @@ class DHCPRateBucket(BaseModel):
     # CPU; ``receive_drop`` stays at 0 through exactly that failure.
     socket_drop: int | None = None
     # #2889 — DHCPv4 requests Kea read and then evicted from its packet
-    # queue under a burst. Loss like ``socket_drop``; no Kea counter sees it.
+    # queue under a burst. Loss like ``socket_drop``.
     queue_evicted: int | None = None
 
 

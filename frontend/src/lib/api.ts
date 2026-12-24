@@ -615,6 +615,18 @@ export interface DnsSyncStale {
   ip_id?: string | null;
 }
 
+/** #6090 — an address whose name a CNAME holds: nothing is offered for it. */
+export interface DnsSyncBlocked {
+  ip_id: string;
+  ip_address: string;
+  hostname: string;
+  zone_id: string;
+  zone_name: string;
+  reason: string;
+  /** The name it is still published under, when there is one. */
+  published_name?: string | null;
+}
+
 export interface DnsSyncPreview {
   subnet_id: string;
   forward_zone_id: string | null;
@@ -635,6 +647,8 @@ export interface DnsSyncPreview {
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
+  /** #6090 — absent from an older server. */
+  blocked?: DnsSyncBlocked[];
   /** #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
    * the sync writes and deletes nothing for them. */
   held_back?: DnsSyncHeldBack[];
@@ -2231,7 +2245,8 @@ export const ipamApi = {
         dns_cleared: string[];
         /** Why each skipped row was skipped, keyed by id (#3905). */
         skipped_reasons?: Record<string, string>;
-        /** What the edit changed on DHCP reservations unasked (#6120). */
+        /** What the operator should read: updated rows whose DNS could not follow
+         *  (#6090), and what changed on DHCP reservations unasked (#6120). */
         warnings?: string[];
       }>(`/ipam/addresses/bulk-edit`, data)
       .then((r) => r.data),
@@ -10381,7 +10396,7 @@ export interface DHCPRateBucket {
   receive_drop: number | null;
   socket_drop: number | null;
   /** #2889 — DHCPv4 requests the server read and then evicted from its full
-   *  packet queue during a burst; no server counter records them. Same
+   *  packet queue during a burst; not part of `receive_drop`. Same
    *  `null` rule. Optional: a control plane older than #2889 omits it. */
   queue_evicted?: number | null;
 }
@@ -11641,7 +11656,7 @@ export const authApi = {
       .then((r) => r.data),
   /** #1354 — start the forced IdP re-login an OIDC / SAML account needs
    *  before `mfaEnrollBegin`. Navigate the browser to `authorize_url`; it
-   *  returns to /account?mfa_reauth=ok|failed. */
+   *  returns to /account?mfa_reauth=ok|failed|automatic. */
   mfaEnrollReauth: () =>
     api
       .post<{ authorize_url: string }>("/auth/mfa/enroll/reauth")
@@ -13000,6 +13015,9 @@ export interface Domain {
   actual_nameservers: string[];
   nameserver_drift: boolean;
   dnssec_signed: boolean;
+  /** #6255 — "unknown" until a registry has answered; ``dnssec_signed`` is
+   *  false then too, so read this. */
+  dnssec_status: "signed" | "unsigned" | "unknown";
   whois_last_checked_at: string | null;
   whois_state: DomainWhoisState;
   whois_data: Record<string, unknown> | null;
@@ -13534,7 +13552,7 @@ export interface DHCPMetricsPoint {
   receive_drop: number | null;
   socket_drop: number | null;
   /** #2889 — DHCPv4 requests the server read and then evicted from its full
-   *  packet queue during a burst; no server counter records them. Same
+   *  packet queue during a burst; not part of `receive_drop`. Same
    *  `null` rule. Optional: a control plane older than #2889 omits it. */
   queue_evicted?: number | null;
 }
@@ -13568,6 +13586,8 @@ export interface VersionInfo {
   // identity fields below are then withheld (null / false), and ``version`` is
   // the placeholder "restricted", which parseRelease reads as unknown. The
   // console only asks while signed in, so it always sees ``restricted: false``.
+  // A tenant user gets ``version`` alone: the release-check fields are null /
+  // false and the appliance fields are withheld from them too (#6317).
   restricted: boolean;
   version: string;
   latest_version: string | null;
@@ -14982,6 +15002,14 @@ export interface ApplianceRow {
       version?: string;
       at?: string;
       detail?: string;
+    };
+    // #6074 — the node's last slot switch failed. Absent once one succeeds or
+    // the node reboots.
+    slot_action_failure?: {
+      action?: string;
+      slot?: string;
+      at?: string;
+      reason?: string;
     };
     // #999 Part A — raw md / multipath reading, with NO verdict attached
     // (the appliance row carries that in `storage_findings` below). Typed

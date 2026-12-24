@@ -1350,10 +1350,11 @@ _TEE_TIMES_V6: dict[str, Any] = {
 # #1283 — Kea's multi-threading packet queue, between the thread that reads
 # the sockets and the worker pool. Left unset it holds 64 packets, and when a
 # burst outruns the workers Kea evicts the OLDEST queued packet to make room
-# for the newest. Nothing counts that: ``pkt4-received`` is incremented by the
-# worker that processes a packet, so an evicted packet reaches no statistic,
-# and the only trace is a debug-level log line. The server reports answering
-# everything it received while clients wait out a retransmit (4 s) each.
+# for the newest. On Kea 3.0.x nothing counts that: ``pkt4-received`` is
+# incremented by the worker that processes a packet, so an evicted packet
+# reaches no statistic, and the only trace is a debug-level log line. The
+# server reports answering everything it received while clients wait out a
+# retransmit (4 s) each. Kea 3.2.1 counts it as ``pkt4-queue-full`` (#6297).
 #
 # The size bounds how long a request can sit in the queue: size divided by the
 # rate the pool serves at. It must hold an arrival burst, and a full queue must
@@ -1421,6 +1422,19 @@ def _multi_threading(server: dict[str, Any]) -> dict[str, Any]:
         "thread-pool-size": 1 if size is None else int(size),
         "packet-queue-size": KEA_PACKET_QUEUE_SIZE,
     }
+
+
+#: #6330 — have kea-dhcp6 try again for a socket that did not open. It binds an
+#: interface's link-local address, which the kernel refuses while duplicate
+#: address detection runs (1-2 s after the link comes up, measured), and Kea
+#: by default tries once: a fresh container then answered no directly attached
+#: client until its next reload. Five tries 2 s apart. Kea retries on a timer,
+#: only for what is not open yet, and serves meanwhile; after the last try it
+#: logs DHCP6_OPEN_SOCKETS_FAILED and keeps running (``require-all`` stays off).
+_V6_SOCKET_RETRY = {
+    "service-sockets-max-retries": 5,
+    "service-sockets-retry-wait-time": 2000,
+}
 
 
 def _v6_interfaces(
@@ -1720,7 +1734,11 @@ def render(
     # addresses are detected live rather than configured.
     v6_interfaces = _v6_interfaces(interfaces, v6_unicast) if v6_scopes else []
     dhcp6: dict[str, Any] = {
-        "interfaces-config": {"interfaces": v6_interfaces},
+        "interfaces-config": {
+            "interfaces": v6_interfaces,
+            # #6330 — the idle skeleton opens nothing, so has nothing to retry.
+            **(_V6_SOCKET_RETRY if v6_scopes else {}),
+        },
         # Match host reservations on DUID (v6-native, issue #368) then
         # hw-address. Mirrors the backend Dhcp6 block.
         "host-reservation-identifiers": ["duid", "hw-address"],

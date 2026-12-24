@@ -21,7 +21,7 @@ part-way (``lock_timeout`` while it waits for older transactions, which
 ``IF NOT EXISTS`` would keep: it is dropped first.
 
 Revision ID: a7c3e9f1b624
-Revises: d1a6f4c8b2e9
+Revises: c4a8e1f7b2d9
 Create Date: 2026-12-23 21:00:00.000000
 """
 
@@ -30,7 +30,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "a7c3e9f1b624"
-down_revision = "d1a6f4c8b2e9"
+down_revision = "c4a8e1f7b2d9"
 branch_labels = None
 depends_on = None
 
