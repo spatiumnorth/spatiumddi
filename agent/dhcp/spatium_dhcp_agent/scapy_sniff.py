@@ -21,6 +21,7 @@ SNIFFER_SETTLE_SECONDS = 1.0
 
 _SIOCGIFFLAGS = 0x8913
 _IFF_UP = 0x1
+_IFF_RUNNING = 0x40
 
 
 def load_layers() -> None:
@@ -67,16 +68,33 @@ def bind_relay_source_ports() -> None:
     _relay_ports_bound = True
 
 
-def interface_is_up(name: str) -> bool:
-    """Is the interface administratively up? False when it cannot be asked."""
+def _interface_flags(name: str) -> int:
+    """The interface's ``IFF_*`` flags; 0 when they cannot be asked."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             reply = fcntl.ioctl(
                 sock.fileno(), _SIOCGIFFLAGS, struct.pack("256s", name.encode()[:15])
             )
     except OSError:
-        return False
-    return bool(struct.unpack_from("H", reply, 16)[0] & _IFF_UP)
+        return 0
+    return int(struct.unpack_from("H", reply, 16)[0])
+
+
+def interface_is_up(name: str) -> bool:
+    """Is the interface administratively up? False when it cannot be asked."""
+    return bool(_interface_flags(name) & _IFF_UP)
+
+
+def interface_is_usable(name: str) -> bool:
+    """Is the interface up with a carrier? False when it cannot be asked."""
+    return _interface_flags(name) & (_IFF_UP | _IFF_RUNNING) == _IFF_UP | _IFF_RUNNING
+
+
+def interface_names() -> dict[str, int]:
+    """``{name: ifindex}`` of every interface but loopback, from the kernel's
+    interface table (``/sys/class/net`` also holds the bonding driver's
+    ``bonding_masters`` file, #6146)."""
+    return {name: idx for idx, name in socket.if_nameindex() if name != "lo"}
 
 
 def sniff_interfaces(iface: str) -> list[str] | str | None:
