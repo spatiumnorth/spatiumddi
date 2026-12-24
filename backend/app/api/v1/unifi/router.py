@@ -981,6 +981,8 @@ async def test_connection(
                 "cloud_host_id": body.cloud_host_id,
                 "api_key": body.api_key,
                 "password": body.password,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
             },
             destination=("mode", "host", "port", "cloud_host_id"),
             secrets={"api_key": stored.api_key_encrypted, "password": stored.password_encrypted},

@@ -554,6 +554,8 @@ backend/alembic/versions/c9f4a71b8e35_restore_drills.py:drop_table:135
 backend/alembic/versions/cb279a6afd70_bgp_looking_glass_collector_peers_.py:drop_table:292
 backend/alembic/versions/cb279a6afd70_bgp_looking_glass_collector_peers_.py:drop_table:298
 backend/alembic/versions/cb279a6afd70_bgp_looking_glass_collector_peers_.py:drop_table:305
+backend/alembic/versions/d1a6f4c8b2e9_dhcp_server_deny_filter_state.py:drop_column:58
+backend/alembic/versions/d1a6f4c8b2e9_dhcp_server_deny_filter_state.py:drop_column:59
 backend/alembic/versions/d1a7c34e9b60_dns_client_window.py:drop_table:116
 backend/alembic/versions/d1a8f3c704e9_proxmox_integration.py:drop_column:107
 backend/alembic/versions/d1a8f3c704e9_proxmox_integration.py:drop_column:110
@@ -724,6 +726,10 @@ backend/alembic/versions/e2b6f81d4a37_dhcp_server_last_sync_error.py:drop_column
 backend/alembic/versions/e2b6f81d4a37_dhcp_server_last_sync_error.py:drop_column:28
 backend/alembic/versions/e2b9c4f1a7d6_address_sets.py:drop_table:102
 backend/alembic/versions/e2c91d5f7a48_appliance_pairing_codes.py:drop_table:126
+backend/alembic/versions/e3a7c5d91f24_audit_forward_delivery_status.py:drop_column:41
+backend/alembic/versions/e3a7c5d91f24_audit_forward_delivery_status.py:drop_column:42
+backend/alembic/versions/e3a7c5d91f24_audit_forward_delivery_status.py:drop_column:43
+backend/alembic/versions/e3a7c5d91f24_audit_forward_delivery_status.py:drop_column:44
 backend/alembic/versions/e3a81c5d07f2_appliance_evict_after_demote.py:drop_column:44
 backend/alembic/versions/e3a9c71f40d2_acme_order_activate_on_issue.py:drop_column:43
 backend/alembic/versions/e3b7a1c25d94_clear_upgrade_command.py:drop_column:58

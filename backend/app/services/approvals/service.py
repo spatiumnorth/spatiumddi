@@ -37,6 +37,7 @@ from app.models.audit import AuditLog
 from app.models.auth import Group, User
 from app.models.change_request import CHANGE_REQUEST_ORIGINS, ChangeRequest
 from app.services.api_token_scopes import enforce_operation_token_scope
+from app.services.dhcp import sync_notes
 
 logger = structlog.get_logger(__name__)
 
@@ -84,18 +85,23 @@ def _audit(
     """Append an ``audit_log`` row for a change-request transition.
 
     ``user`` is the actor (None only for the system-driven expiry sweep,
-    which records a synthetic ``system`` actor). ``request`` is None on
-    non-HTTP paths (the Celery sweep) — source_ip / user_agent stay NULL.
+    which records a synthetic ``system`` actor). ``request`` is None for the
+    Celery sweep and the AI apply path: source_ip / user_agent are then left
+    unset, so the flush fills them from the request being served (the
+    Copilot's Apply) and they stay NULL in the worker (#6076).
     """
+    origin: dict[str, Any] = {}
+    if request is not None:
+        origin = {
+            "source_ip": client_ip(request),
+            "user_agent": clean_user_agent(request.headers.get("user-agent")),
+        }
     db.add(
         AuditLog(
             user_id=user.id if user is not None else None,
             user_display_name=user.display_name if user is not None else "system",
             auth_source=user.auth_source if user is not None else "system",
-            source_ip=client_ip(request) if request is not None else None,
-            user_agent=(
-                clean_user_agent(request.headers.get("user-agent")) if request is not None else None
-            ),
+            **origin,
             action=action,
             resource_type="change_request",
             resource_id=str(cr.id),
@@ -634,8 +640,8 @@ async def mark_expired(db: AsyncSession, cr: ChangeRequest) -> ChangeRequest:
 #
 # The error subclasses carry an HTTP-ish ``status_code`` so the two call
 # sites translate them uniformly. ``request`` is optional — None on the
-# AI propose→apply path (no FastAPI Request there); audit source_ip /
-# user_agent stay NULL exactly like the Celery sweep.
+# AI propose→apply path (no FastAPI Request there); the audit source_ip /
+# user_agent then come from the request being served (#6076).
 
 
 class DecisionError(Exception):
@@ -1417,7 +1423,10 @@ async def approve_change_request(
             db, cr, approver=approver, request=request, note=note
         ) as approval_audit:
             async with collecting_wakes():
-                result = await op.apply(db, approver, args)
+                # #6120 - the requester reads the result too, and may not read
+                # what the approver can: a reservation note names no values.
+                with sync_notes.values_hidden(requester_id != approver.id):
+                    result = await op.apply(db, approver, args)
     except OperationPermissionError as exc:
         await _safe_rollback(db)
         raise DecisionForbidden(str(exc)) from exc

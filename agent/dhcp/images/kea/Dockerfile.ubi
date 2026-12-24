@@ -200,6 +200,11 @@ COPY --from=builder /stage/usr/local/bin/tini /usr/local/bin/tini
 COPY --from=builder /stage/etc /etc
 COPY --from=builder /licenses-src /licenses-src
 
+# #6224 — the entrypoint has Kea wait with poll() through this variable, which
+# Kea does not document. Fail the build if a Kea bump no longer reads it,
+# instead of shipping an image that can lose a CPU core to a down interface.
+RUN grep -q KEA_EVENT_HANDLER_TYPE /usr/lib/libkea-util.so.*
+
 # libkea lives in /usr/lib, which glibc does not search on RHEL-family x86_64.
 RUN echo /usr/lib > /etc/ld.so.conf.d/kea.conf && ldconfig \
  && ldd /usr/sbin/kea-dhcp4 | grep -q "not found" && { ldd /usr/sbin/kea-dhcp4; exit 1; } || true \

@@ -6300,12 +6300,6 @@ def _render_health_screen(
         subtitle="[dim]q return · r refresh · b slot · k restart-k3s · g diag[/dim]",
         subtitle_align="right",
     ))
-    failure = slot_switch_failure()
-    if failure:
-        console.print(Panel(
-            Text(slot_switch_failure_text(failure)), box=SQUARE, border_style="red",
-            title="[bold]Slot change failed[/bold]", title_align="left",
-        ))
 
     # Crashed / restarted pods, with last-exit reason+code.
     pods_tbl = Table.grid(padding=(0, 2))
@@ -6397,6 +6391,15 @@ def _render_health_screen(
         store_tbl, box=SQUARE, border_style="cyan",
         title="[bold]Storage[/bold] · disk / etcd / postgres", title_align="left",
     ))
+
+    # Last on purpose: the page is taller than most consoles and a terminal
+    # keeps the last rows, so anything printed above this scrolls off (#6073).
+    failure = slot_switch_failure()
+    if failure:
+        console.print(Panel(
+            Text(slot_switch_failure_text(failure)), box=SQUARE, border_style="red",
+            title="[bold]Slot change failed[/bold]", title_align="left",
+        ))
 
 
 def _health_cbreak_on() -> None:

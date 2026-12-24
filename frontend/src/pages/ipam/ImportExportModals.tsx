@@ -571,6 +571,16 @@ export function AddressImportModal({
                     {committed.errors[0]}
                   </li>
                 )}
+                {/* #6120 - each one can name a removed reservation, so all
+                    are listed, not only the first. */}
+                {committed.dhcp_warnings?.map((note, i) => (
+                  <li
+                    key={i}
+                    className="break-words text-amber-700 dark:text-amber-400"
+                  >
+                    {note}
+                  </li>
+                ))}
               </ul>
             </div>
           ) : (

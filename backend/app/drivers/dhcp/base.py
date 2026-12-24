@@ -170,6 +170,33 @@ class DevicePolicyClassDef:
 
 
 @dataclass(frozen=True)
+class MACSyncResult:
+    """What one :meth:`DHCPDriver.sync_mac_blocks` changed and saw."""
+
+    added: int = 0
+    removed: int = 0
+    #: Whether the server enforces its deny list now. ``None`` when the
+    #: driver has no such list, so nothing was read.
+    deny_enabled: bool | None = None
+    #: True when this sync switched the deny list on.
+    enabled_now: bool = False
+    #: Deny entries that are not SpatiumDDI's, as ``{"mac", "description"}``.
+    #: They are never removed.
+    others: tuple[dict[str, str], ...] = ()
+    #: Rows of ``DHCPServer.deny_legacy_blocks`` whose entry the server still
+    #: has to accept a change for; the caller keeps only these.
+    legacy_pending: tuple[dict[str, str], ...] = ()
+
+
+class MACSyncError(RuntimeError):
+    """A deny-list change the server refused; ``result`` is what did happen."""
+
+    def __init__(self, message: str, result: MACSyncResult) -> None:
+        super().__init__(message)
+        self.result = result
+
+
+@dataclass(frozen=True)
 class MACBlockDef:
     """A blocked MAC address — group-global deny entry.
 
@@ -598,7 +625,7 @@ class DHCPDriver(ABC):
 
     async def sync_mac_blocks(
         self, server: Any, *, desired: Sequence[MACBlockDef]
-    ) -> tuple[int, int]:
+    ) -> MACSyncResult:
         """Reconcile the server's MAC deny-list against ``desired``.
 
         Windows DHCP has a server-level deny filter list that we keep in
@@ -606,11 +633,11 @@ class DHCPDriver(ABC):
         drivers do NOT implement this: their blocklist ships via the
         ConfigBundle + rendered DROP class, not as a per-object write.
 
-        Returns ``(added, removed)``. Drivers that don't need to push
-        per-object MAC filters (everything except Windows) inherit this
-        default no-op — the bundle path covers them.
+        Drivers that don't need to push per-object MAC filters (everything
+        except Windows) inherit this default no-op — the bundle path covers
+        them.
         """
-        return (0, 0)
+        return MACSyncResult()
 
 
 __all__ = [
@@ -621,6 +648,8 @@ __all__ = [
     "ExclusionItem",
     "ExclusionResult",
     "MACBlockDef",
+    "MACSyncError",
+    "MACSyncResult",
     "PXEClassDef",
     "PhoneClassDef",
     "PoolDef",

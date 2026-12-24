@@ -39,7 +39,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
 from app.models.ipam import IPAddress, Subnet
-from app.services.dhcp.lease_history import record_lease_history
+from app.services.dhcp.lease_history import RecordedLeaseEnds
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import keep_row_if_bound
 from app.services.integration_ownership import INTEGRATION_OWNERSHIP_FKS
@@ -191,19 +191,50 @@ async def another_client_holds_address(
     return res.first() is not None
 
 
+async def another_lease_declined(db: AsyncSession, lease: DHCPLease, *, now: datetime) -> bool:
+    """Is ``lease``'s address held by a declined lease still in probation? (#6096)
+
+    On this server or a partner of its group: something else on the network
+    uses the address, so ending an older lease of it must not free it in IPAM.
+    """
+    group_id = (
+        select(DHCPServer.server_group_id).where(DHCPServer.id == lease.server_id).scalar_subquery()
+    )
+    res = await db.execute(
+        select(DHCPLease.id)
+        .join(DHCPServer, DHCPServer.id == DHCPLease.server_id)
+        .where(
+            DHCPLease.ip_address == lease.ip_address,
+            DHCPLease.id != lease.id,
+            DHCPLease.state == "declined",
+            DHCPLease.expires_at > now,
+            or_(
+                DHCPLease.server_id == lease.server_id,
+                DHCPServer.server_group_id == group_id,
+            ),
+        )
+        .limit(1)
+    )
+    return res.first() is not None
+
+
 async def address_still_held(db: AsyncSession, lease: DHCPLease, *, now: datetime) -> bool:
     """Does anything besides ``lease`` still hold its address?
 
     Either a partner server of the group (:func:`peer_holds_active_lease`,
     #1110) or another client on the same server
-    (:func:`another_client_holds_address`, #1318). The IPAM mirror and its
+    (:func:`another_client_holds_address`, #1318), or a declined lease in
+    probation (:func:`another_lease_declined`, #6096). The IPAM mirror and its
     DDNS records belong to the address, so every path that tears them down
     when a lease ends asks this one question: the lease-event release, the
     expiry sweep and :func:`purge_lease`.
     """
-    return await peer_holds_active_lease(db, lease, now=now) or await another_client_holds_address(
-        db, lease, now=now
-    )
+    if await peer_holds_active_lease(db, lease, now=now):
+        return True
+    if await another_client_holds_address(db, lease, now=now):
+        return True
+    # A declined lease's own decline is not held up by a partner's copy of it.
+    return lease.state != "declined" and await another_lease_declined(db, lease, now=now)
 
 
 async def purge_lease(
@@ -225,8 +256,8 @@ async def purge_lease(
       3. revoke any DDNS the mirror published (best-effort; a DNS hiccup must
          never block the delete) BEFORE deleting the mirror,
       4. delete the mirror,
-      5. stamp ``removed`` lease history (reads the lease's fields, so before
-         the delete),
+      5. stamp ``removed`` lease history, unless the lease's end is recorded
+         already (reads the lease's fields, so before the delete),
       6. delete the lease row.
 
     Steps 2–4 are skipped while anything else still holds an active lease on
@@ -307,7 +338,12 @@ async def purge_lease(
 
     # Stamp history before the row goes away. ``removed`` signals
     # "operator/server purged the lease" vs ``expired`` (time-based sweep).
-    record_lease_history(db, lease, lease_state="removed", expired_at=now)
+    # An end already recorded (the agent's report, the sweep) is not written
+    # again (#6051).
+    recorded = await RecordedLeaseEnds.load(
+        db, server_ids=[lease.server_id], leases=[(lease.ip_address, lease.starts_at)]
+    )
+    recorded.record(db, lease, lease_state="removed", expired_at=now)
     await db.delete(lease)
     if mirror_removed and touched_subnets is None and sid is not None:
         await recount_subnets_and_blocks(db, [sid])

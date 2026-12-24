@@ -7,6 +7,11 @@ modules each emit the same IR; this module is the only place that
 touches the DB so all three sources share IPAM linkage, conflict
 handling, audit logging, and the per-scope savepoint commit pattern.
 
+Each reservation also gets the IPAM address the static form would give it
+(``upsert_ipam_for_static``, #6078). Unlike the form, the import does not
+take over an address IPAM already records as something else: that row is
+left as it is and named in the warnings (``_row_refusal``).
+
 Per the issue spec, each scope commits independently — a failure on
 scope N doesn't roll back scopes 1..N-1. The commit ledger we return
 carries one row per attempted scope so the operator sees the
@@ -24,12 +29,13 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,8 +49,10 @@ from app.models.dhcp import (
     DHCPServerGroup,
     DHCPStaticAssignment,
 )
-from app.models.ipam import IPBlock, IPSpace, Subnet
+from app.models.dns import DNSRecord, DNSZone
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dhcp.class_refs import reserved_name_reason
+from app.services.dhcp.normalize import distinct_client_id, norm_mac
 from app.services.dhcp.option_spelling import group_raw_codes
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
@@ -53,11 +61,15 @@ from app.services.dhcp.option_validation import (
     validate_options,
 )
 from app.services.dhcp.static_ipam import (
+    PlannedRow,
     plan_scope_overwrite,
     remove_ipam_for_scope_statics,
-    settle_overwrite_rows,
+    settle_planned_rows,
+    upsert_ipam_for_static,
 )
 from app.services.import_savepoint import entity_savepoint
+from app.services.integration_ownership import owning_integration
+from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.utilization import recount_subnets_and_blocks
@@ -74,6 +86,17 @@ from .canonical import (
 )
 
 logger = structlog.get_logger(__name__)
+
+# Starts each preview line that says what a commit will do to IPAM. The commit
+# gets the preview's warnings back with the plan and drops these: it reports
+# what it did instead.
+_FORECAST_PREFIX = "On commit: "
+# Addresses named per scope before the rest are only counted.
+_MAX_NAMED = 50
+# Row statuses a reservation may take over, once its name and MAC agree.
+_TAKEABLE_STATUSES = frozenset({"allocated", "static_dhcp", "dhcp", "discovered"})
+# What recording a reservation may change on its address row (#6120).
+_MIRRORED_FIELDS = frozenset({"status", "MAC", "DUID", "host name"})
 
 
 @dataclass
@@ -92,6 +115,10 @@ class CommitScopeResult:
     # those it freed with their E911 binding deactivated (#3964).
     addresses_kept: list[str] = field(default_factory=list)
     addresses_freed: list[str] = field(default_factory=list)
+    # #6197 — whether the written scope is enabled; None when none was written.
+    is_active: bool | None = None
+    # What happened to the scope's IPAM addresses; joins the result's warnings.
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -418,6 +445,109 @@ def _stored_reservations(scope: ImportedScope) -> list[ImportedReservation]:
     return out
 
 
+def _reservation_key(address: Any, mac: Any) -> tuple[str, str]:
+    return str(address), norm_mac(str(mac))
+
+
+def _kept_statics(
+    reservations: list[ImportedReservation], old: list[DHCPStaticAssignment]
+) -> dict[tuple[str, str], uuid.UUID]:
+    """The reservations of a scope being overwritten that the file makes again
+    (same address and MAC). Their IPAM rows stay, so what hangs off them
+    (aliases, descriptors, custom fields, links) survives the Overwrite."""
+    again = {_reservation_key(r.ip_address, r.mac_address) for r in reservations}
+    return {
+        key: st.id
+        for st in old
+        if st.mac_address and (key := _reservation_key(st.ip_address, st.mac_address)) in again
+    }
+
+
+@dataclass
+class _OverwritePlan:
+    """What an Overwrite does with each IPAM row of the old reservations.
+
+    A row is in exactly one of: ``taken`` (the file's reservation takes it
+    over), ``to_settle`` (something hangs off it and the file has no
+    reservation for it, ``settle_planned_rows``) or neither (deleted).
+    """
+
+    kept_statics: dict[tuple[str, str], uuid.UUID]
+    plan: list[PlannedRow]
+    # Row id -> (address, MAC) of the reservation in the file that takes it.
+    taken: dict[uuid.UUID, tuple[str, str]]
+
+    @property
+    def to_settle(self) -> list[PlannedRow]:
+        return [p for p in self.plan if p.fate != "remove" and p.row.id not in self.taken]
+
+    @property
+    def removed(self) -> list[PlannedRow]:
+        return [p for p in self.plan if p.fate == "remove" and p.row.id not in self.taken]
+
+
+async def _plan_overwrite(
+    db: AsyncSession,
+    scope_id: uuid.UUID,
+    subnet_id: uuid.UUID,
+    reservations: list[ImportedReservation],
+) -> _OverwritePlan:
+    """Decide it for the preview and the commit alike, each on the state it
+    finds. Read-only.
+
+    The file's reservation takes a row over when it makes the old reservation
+    again (same address and MAC, #6078), or, under another MAC, when something
+    hangs off the address (#6000).
+    """
+    old = list(
+        await db.scalars(
+            select(DHCPStaticAssignment).where(DHCPStaticAssignment.scope_id == scope_id)
+        )
+    )
+    kept_statics = _kept_statics(reservations, old)
+    plan = await plan_scope_overwrite(db, scope_id, {r.ip_address for r in reservations})
+    again = {str(old_id): key for key, old_id in kept_statics.items()}
+    by_ip = {r.ip_address: _reservation_key(r.ip_address, r.mac_address) for r in reservations}
+    taken: dict[uuid.UUID, tuple[str, str]] = {}
+    for p in plan:
+        key = again.get(p.row.static_assignment_id or "")
+        if key is None and p.fate == "reserve" and p.row.subnet_id == subnet_id:
+            key = by_ip.get(str(p.row.address))
+        if key is not None:
+            taken[p.row.id] = key
+    return _OverwritePlan(kept_statics, plan, taken)
+
+
+async def _lock_overwrite(
+    db: AsyncSession,
+    subnet: Subnet,
+    overwrite: _OverwritePlan,
+    reservations: list[ImportedReservation],
+) -> None:
+    """Lock, before an Overwrite writes anything, its old address rows and then
+    every zone its removals, imported addresses and settled rows may write.
+
+    Each of the three locks its own zones as it goes, which is not id order
+    between them (``app.services.lock_order``)."""
+    from app.services.lock_order import (  # noqa: PLC0415
+        lock_address_rows,
+        lock_zones_for_addresses,
+    )
+
+    rows = [p.row for p in overwrite.plan]
+    await lock_address_rows(db, [row.id for row in rows])
+    # Never added to the session: built only to be read.
+    names = [(r.ip_address, r.hostname) for r in reservations]
+    names += [(str(p.other[1].ip_address), p.other[1].hostname) for p in overwrite.plan if p.other]
+    coming = [
+        IPAddress(subnet_id=subnet.id, address=address, hostname=name or "", extra_zone_ids=[])
+        for address, name in names
+    ]
+    await lock_zones_for_addresses(
+        db, publishing=[(subnet, row) for row in rows + coming], retracting=rows
+    )
+
+
 async def describe_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
     """Fill each live conflict with what an Overwrite of it would do to the
     addresses of the scope's reservations (#6000). The preview's account only:
@@ -425,22 +555,286 @@ async def describe_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
     checks, so only reservations the commit will store count as re-reserving.
 
     Both import routes and this take a superadmin, who reads every subnet."""
-    reserved: dict[str, set[str]] = {}
+    reserved: dict[str, list[ImportedReservation]] = {}
     for scope in preview.scopes:
         try:
             cidr = _canonical_cidr(scope.subnet_cidr)
         except ValueError:
             continue
-        reserved.setdefault(cidr, set()).update(r.ip_address for r in _stored_reservations(scope))
+        reserved.setdefault(cidr, []).extend(_stored_reservations(scope))
     for c in preview.conflicts:
-        if c.existing_scope_id is None or c.soft_deleted:
+        if c.existing_scope_id is None or c.existing_subnet_id is None or c.soft_deleted:
             continue
-        plan = await plan_scope_overwrite(
-            db, uuid.UUID(c.existing_scope_id), reserved.get(c.subnet_cidr, set())
+        overwrite = await _plan_overwrite(
+            db,
+            uuid.UUID(c.existing_scope_id),
+            uuid.UUID(c.existing_subnet_id),
+            reserved.get(c.subnet_cidr, []),
         )
-        c.overwrite_removes = [str(p.row.address) for p in plan if p.fate == "remove"]
-        c.overwrite_keeps = [str(p.row.address) for p in plan if p.fate not in ("remove", "free")]
-        c.overwrite_frees = [str(p.row.address) for p in plan if p.fate == "free"]
+        removed = {p.row.id for p in overwrite.removed}
+        freed = {p.row.id for p in overwrite.to_settle if p.fate == "free"}
+        c.overwrite_removes = [str(p.row.address) for p in overwrite.plan if p.row.id in removed]
+        c.overwrite_frees = [str(p.row.address) for p in overwrite.plan if p.row.id in freed]
+        c.overwrite_keeps = [
+            str(p.row.address) for p in overwrite.plan if p.row.id not in removed | freed
+        ]
+
+
+def _row_refusal(
+    subnet: Subnet, row: IPAddress | None, address: str, mac: str, hostname: str
+) -> str | None:
+    """Why the import leaves the IPAM address of a reservation alone, or None.
+
+    ``upsert_ipam_for_static`` writes the reservation's name, MAC and status
+    over whatever row is there. That is what an operator asks for when making
+    one reservation, but not when importing a file, so a row that says
+    something else about the address is kept.
+    """
+    boundary = boundary_address_refusal(subnet, address)
+    if boundary is not None:
+        return "it is the subnet's network or broadcast address"
+    if row is None or (row.status == "available" and not row.static_assignment_id):
+        return None
+    owner = owning_integration(row)
+    if owner is not None:
+        return f"the {owner} integration manages it"
+    # A lease mirror nobody has edited holds what a server reported.
+    machine_written = row.user_modified_at is None
+    if row.auto_from_lease and machine_written:
+        return None
+    if row.status not in _TAKEABLE_STATUSES:
+        return f"IPAM records it with status {row.status!r}"
+    if row.duid:
+        return "IPAM records a DHCPv6 DUID on it"
+    if row.mac_address and norm_mac(str(row.mac_address)) != norm_mac(mac):
+        return f"IPAM records MAC {row.mac_address} on it"
+    name = (row.hostname or "").strip().rstrip(".")
+    if name and name.lower() != hostname.lower():
+        # A discovery sweep's name is what it read off the wire.
+        if not (row.status == "discovered" and machine_written and hostname):
+            return f"IPAM records host name {name!r} on it"
+    return None
+
+
+async def _rows_by_address(db: AsyncSession, subnet_id: uuid.UUID) -> dict[str, IPAddress]:
+    res = await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet_id))
+    return {str(row.address): row for row in res.scalars().all()}
+
+
+def _left_warnings(cidr: str, left: list[tuple[str, str]], *, prefix: str = "") -> list[str]:
+    """Name each ``(address, reason)`` the import does not record in IPAM."""
+    out = [
+        f"{prefix}{cidr}: {address}: {reason}, so the IPAM address is left as it is. The "
+        "reservation is imported and holds the address; editing the reservation makes "
+        "IPAM follow it."
+        for address, reason in left[:_MAX_NAMED]
+    ]
+    if len(left) > _MAX_NAMED:
+        out.append(
+            f"{prefix}{cidr}: {len(left) - _MAX_NAMED} more IPAM addresses are left as they are."
+        )
+    return out
+
+
+def _duplicate_name_warnings(cidr: str, hostnames: list[str], *, prefix: str = "") -> list[str]:
+    counts = Counter(h.lower() for h in hostnames if h)
+    return [
+        f"{prefix}{cidr}: host name {name!r} is on {n} reservations; each address gets "
+        "a DNS record under that one name."
+        for name, n in counts.most_common(_MAX_NAMED)
+        if n > 1
+    ]
+
+
+async def describe_mirrors(
+    db: AsyncSession,
+    preview: ImportPreview,
+    *,
+    target_group_id: uuid.UUID,
+    ipam_space_id: uuid.UUID | None,
+) -> list[str]:
+    """What a commit of ``preview`` will do to IPAM and DNS, one scope at a
+    time, as preview warnings (#6078). Read-only. Call after the ``drop_*``
+    checks, so only reservations the commit stores are counted."""
+    from app.api.v1.ipam.router import _resolve_effective_zone  # noqa: PLC0415
+
+    out: list[str] = []
+    for scope in preview.scopes:
+        reservations = _stored_reservations(scope)
+        if not reservations:
+            continue
+        try:
+            cidr = _canonical_cidr(scope.subnet_cidr)
+        except ValueError:
+            continue
+        subnet = await _find_subnet(db, cidr, ipam_space_id)
+        rows: dict[str, IPAddress] = {}
+        replaces = False
+        taken: set[uuid.UUID] = set()
+        zone_name: str | None = None
+        if subnet is not None:
+            rows = await _rows_by_address(db, subnet.id)
+            existing = await _existing_scope(db, target_group_id, subnet.id, include_deleted=True)
+            if existing is not None and existing.deleted_at is not None:
+                continue  # the commit refuses to write over a scope in the Trash
+            if existing is not None:
+                # Overwrite removes some of the old reservations' rows before
+                # it writes, and hands others to the new ones.
+                replaces = True
+                overwrite = await _plan_overwrite(db, existing.id, subnet.id, reservations)
+                removed = {p.row.id for p in overwrite.removed}
+                taken = set(overwrite.taken)
+                rows = {a: r for a, r in rows.items() if r.id not in removed}
+            zone_id = await _resolve_effective_zone(db, subnet)
+            zone = await db.get(DNSZone, zone_id) if zone_id else None
+            if zone is not None and zone.deleted_at is None:
+                zone_name = zone.name.rstrip(".")
+        probe = subnet or Subnet(network=cidr, kind="unicast")
+        new = present = named = 0
+        left: list[tuple[str, str]] = []
+        for r in reservations:
+            row = rows.get(r.ip_address)
+            if row is not None and row.id in taken:
+                reason = None  # handed to this reservation
+            else:
+                reason = _row_refusal(probe, row, r.ip_address, r.mac_address, r.hostname)
+            if reason is not None:
+                left.append((r.ip_address, reason))
+                continue
+            new += row is None
+            present += row is not None
+            named += bool(r.hostname)
+        if zone_name:
+            dns = f"DNS records are published in {zone_name} for the {named} with a host name"
+        elif subnet is None:
+            dns = (
+                f"DNS records are published for the {named} with a host name if the new "
+                "subnet gets a DNS zone"
+            )
+        else:
+            dns = "the subnet has no DNS zone, so no DNS records are published"
+        line = (
+            f"{_FORECAST_PREFIX}{cidr}: {new + present} reservation address(es) recorded in "
+            f"IPAM ({new} new, {present} already there), {len(left)} left as they are; {dns}."
+        )
+        if replaces:
+            line += " This applies only if you overwrite the existing scope."
+        out.append(line)
+        out.extend(_left_warnings(cidr, left, prefix=_FORECAST_PREFIX))
+        out.extend(
+            _duplicate_name_warnings(
+                cidr, [r.hostname for r in reservations], prefix=_FORECAST_PREFIX
+            )
+        )
+    return out
+
+
+async def _mirror_statics(
+    db: AsyncSession,
+    scope: DHCPScope,
+    subnet: Subnet,
+    statics: list[DHCPStaticAssignment],
+    *,
+    cidr: str,
+    user: User,
+    audits: list[AuditLog],
+) -> tuple[dict[str, int], list[str]]:
+    """Give the imported reservations their IPAM addresses, as the static form
+    does (#6078). Returns the counts and the warnings that say what was done."""
+    from app.api.v1.ipam.router import (  # noqa: PLC0415
+        _batched_dns_ops,
+        _resolve_effective_zone,
+    )
+    from app.services.dns.reverse_zone import (  # noqa: PLC0415
+        ensure_reverse_zones_for_subnet,
+    )
+    from app.services.lock_order import (  # noqa: PLC0415
+        lock_zone_rows,
+        zone_ids_for_scope_statics,
+    )
+
+    counts = {"ipam_created": 0, "ipam_updated": 0, "ipam_left": 0, "dns_records": 0}
+    if not statics:
+        return counts, []
+    rows = await _rows_by_address(db, subnet.id)
+    left: list[tuple[str, str]] = []
+    written: list[DHCPStaticAssignment] = []
+    warnings: list[str] = []
+    # The first publish would create a missing reverse zone, and that zone's
+    # audit row would hold the chain lock for the rest of the scope. Create it
+    # here and add its row with the others. A subnet spanning several reverse
+    # zones takes the lock here all the same: each zone's flush writes the last row.
+    if any(st.hostname for st in statics) and await _resolve_effective_zone(db, subnet):
+        # The zones that exist are locked first: rows before the chain lock
+        # (app.services.lock_order), whichever way the reverse zones go.
+        await lock_zone_rows(db, await zone_ids_for_scope_statics(db, [statics[0].scope_id]))
+        with db.no_autoflush:
+            await ensure_reverse_zones_for_subnet(db, subnet, None)
+        for pending in [o for o in db.new if isinstance(o, AuditLog)]:
+            db.expunge(pending)
+            audits.append(pending)
+    # One op batch per zone, not one per address (#341).
+    async with _batched_dns_ops(db):
+        for st in statics:
+            address = str(st.ip_address)
+            row = rows.get(address)
+
+            def _guard(
+                found: IPAddress, st: DHCPStaticAssignment = st, address: str = address
+            ) -> str | None:
+                if found.static_assignment_id == str(st.id):
+                    return None  # an Overwrite handed this row to the reservation
+                return _row_refusal(subnet, found, address, str(st.mac_address), st.hostname or "")
+
+            # The boundary rule needs no row; the rest is judged on the row as it
+            # is now, which may be newer than ``rows``: a host recorded while a
+            # long import ran is left alone like any other.
+            reason = _row_refusal(subnet, None, address, str(st.mac_address), st.hostname or "")
+            if reason is None:
+                reason = await upsert_ipam_for_static(
+                    db,
+                    scope,
+                    st,
+                    action="create" if row is None else "update",
+                    user=user,
+                    warnings=warnings,
+                    # The summary below counts these; a note per address would be
+                    # thousands of lines on a large import.
+                    asked=_MIRRORED_FIELDS,
+                    audits=audits,
+                    guard=_guard,
+                )
+            if reason is not None:
+                left.append((address, reason))
+                continue
+            counts["ipam_created" if row is None else "ipam_updated"] += 1
+            written.append(st)
+    counts["ipam_left"] = len(left)
+    if written:
+        await db.flush()
+        counts["dns_records"] = (
+            await db.scalar(
+                select(func.count())
+                .select_from(DNSRecord)
+                .where(
+                    DNSRecord.ip_address_id.in_([st.ip_address_id for st in written]),
+                    DNSRecord.auto_generated.is_(True),
+                )
+            )
+            or 0
+        )
+    summary = (
+        f"{cidr}: {len(written)} reservation address(es) recorded in IPAM "
+        f"({counts['ipam_created']} new, {counts['ipam_updated']} already there), "
+        f"{len(left)} left as they are; {counts['dns_records']} DNS record(s) published."
+    )
+    warnings = [
+        summary,
+        *warnings,
+        *_left_warnings(cidr, left),
+        *_duplicate_name_warnings(cidr, [st.hostname or "" for st in statics]),
+    ]
+    return counts, warnings
 
 
 async def _create_subnet(
@@ -529,11 +923,12 @@ def _scope_kwargs(
     subnet_id: uuid.UUID,
     source: ImportSource,
     now: datetime,
+    is_active: bool,
 ) -> dict[str, Any]:
     return dict(
         group_id=group_id,
         subnet_id=subnet_id,
-        is_active=parsed.is_active,
+        is_active=is_active,
         name=parsed.name or "",
         description=parsed.description or "",
         address_family=parsed.address_family,
@@ -560,7 +955,7 @@ async def _commit_one_scope(
     action: ConflictAction,
     current_user: User,
     now: datetime,
-    touched_subnets: set[uuid.UUID],
+    enable: bool,
 ) -> CommitScopeResult:
     """Apply one parsed scope: resolve its IPAM subnet, honour the
     operator's skip/overwrite choice on an existing scope, then create
@@ -590,7 +985,17 @@ async def _commit_one_scope(
     # constraint at flush time.
     existing = await _existing_scope(db, target_group_id, subnet.id, include_deleted=True)
     overwrote = False
-    plan = []
+    # #6197 — asked to enable, a scope takes the source's state. Otherwise a
+    # new one is created disabled, and an overwritten one keeps the state it
+    # has here: a re-import never takes a serving scope out of service.
+    is_active = parsed.is_active if enable else False
+    overwrite: _OverwritePlan | None = None
+    # Subnets whose counters this scope moves (#3354).
+    touched_subnets: set[uuid.UUID] = set()
+    # The ``ip_address`` audit rows, added once every address is written:
+    # adding one takes the platform-wide audit-chain lock until commit, and
+    # every other audited write would wait out a large import.
+    ip_audits: list[AuditLog] = []
     if existing is not None:
         if action == "skip":
             return CommitScopeResult(
@@ -620,32 +1025,38 @@ async def _commit_one_scope(
         # IPAM mirrors have to be removed here or the addresses are stranded at
         # ``status="static_dhcp"`` pointing at rows Postgres has dropped (#618).
         # Delete the mirror rows (not just free them) so the IPs fold back into
-        # free gaps in the subnet view. A row something hangs off is kept, as
-        # Delete Scope keeps it (#6000), and settled once the new scope exists.
-        plan = await plan_scope_overwrite(
-            db, existing.id, {r.ip_address for r in _stored_reservations(parsed)}
-        )
+        # free gaps in the subnet view. The rows the new scope takes over, and
+        # those something hangs off, stay (``_plan_overwrite``).
+        reservations = _stored_reservations(parsed)
+        overwrite = await _plan_overwrite(db, existing.id, subnet.id, reservations)
+        await _lock_overwrite(db, subnet, overwrite, reservations)
         await remove_ipam_for_scope_statics(
             db,
             existing.id,
             touched_subnets=touched_subnets,
             keep_bound=True,
             user=current_user,
+            audits=ip_audits,
+            keep=set(overwrite.kept_statics.values()),
         )
+        if not enable:
+            is_active = existing.is_active
         await db.delete(existing)
         await db.flush()
         overwrote = True
 
     scope = DHCPScope(
         **_scope_kwargs(
-            parsed, group_id=target_group_id, subnet_id=subnet.id, source=source, now=now
+            parsed,
+            group_id=target_group_id,
+            subnet_id=subnet.id,
+            source=source,
+            now=now,
+            is_active=is_active,
         )
     )
     db.add(scope)
     await db.flush()
-
-    # Link the subnet to the group so IPAM reflects DHCP ownership.
-    subnet.dhcp_server_group_id = target_group_id
 
     pools_created = 0
     for p in parsed.pools:
@@ -663,29 +1074,58 @@ async def _commit_one_scope(
         )
         pools_created += 1
 
-    statics: list[DHCPStaticAssignment] = []
-    for r in _stored_reservations(parsed):
-        st = DHCPStaticAssignment(
+    statics = [
+        DHCPStaticAssignment(
             scope_id=scope.id,
             ip_address=r.ip_address,
             mac_address=r.mac_address,
             hostname=r.hostname or "",
-            client_id=r.client_id,
+            client_id=distinct_client_id(r.mac_address, r.client_id),
             options_override=canonical_domain_options(r.options) if r.options else None,
             import_source=source,
             imported_at=now,
         )
-        db.add(st)
-        statics.append(st)
+        for r in _stored_reservations(parsed)
+    ]
+    db.add_all(statics)
     res_created = len(statics)
-
+    await db.flush()
+    # Rows the Overwrite hands to the new reservations: linked here, written
+    # (and counted) with the rest by ``_mirror_statics``.
+    if overwrite is not None:
+        by_key = {_reservation_key(st.ip_address, st.mac_address): st for st in statics}
+        for ip_id, key in overwrite.taken.items():
+            row = await db.get(IPAddress, ip_id)
+            if row is not None:
+                row.static_assignment_id = str(by_key[key].id)
+    ipam_counts, ipam_warnings = await _mirror_statics(
+        db, scope, subnet, statics, cidr=cidr, user=current_user, audits=ip_audits
+    )
     addresses_kept: list[str] = []
     addresses_freed: list[str] = []
-    if plan:
-        await db.flush()
-        addresses_kept, addresses_freed = await settle_overwrite_rows(
-            db, plan, scope, statics, touched_subnets=touched_subnets, user=current_user
+    if overwrite is not None:
+        # After the imported addresses, so the scope's reverse zones exist
+        # before this writes DNS; before the audit rows are added.
+        settled, addresses_freed = await settle_planned_rows(
+            db,
+            overwrite.to_settle,
+            scope,
+            touched_subnets=touched_subnets,
+            user=current_user,
+            audits=ip_audits,
         )
+        kept = set(settled)
+        addresses_kept = [
+            str(p.row.address)
+            for p in overwrite.plan
+            if p.row.id in overwrite.taken or str(p.row.address) in kept
+        ]
+    db.add_all(ip_audits)
+    # Link the subnet to the group so IPAM reflects DHCP ownership. Written
+    # with the audit rows, so the chain lock is taken before the subnet row:
+    # the order every recount takes (#3345).
+    subnet.dhcp_server_group_id = target_group_id
+    touched_subnets.add(subnet.id)
 
     db.add(
         AuditLog(
@@ -704,11 +1144,17 @@ async def _commit_one_scope(
                 "pools_created": pools_created,
                 "reservations_created": res_created,
                 "overwrote_existing": overwrote,
+                "is_active": is_active,
                 "addresses_kept": addresses_kept,
                 "addresses_freed": addresses_freed,
+                **ipam_counts,
             },
         )
     )
+    # Recounted here, not after the commit: an allocation waiting on the subnet
+    # takes its row the moment this commits, and a second transaction locking
+    # it after the audit chain then deadlocks with that allocation.
+    await recount_subnets_and_blocks(db, touched_subnets)
     await db.commit()
     await db.refresh(scope)
 
@@ -718,10 +1164,12 @@ async def _commit_one_scope(
         scope_id=str(scope.id),
         subnet_id=str(subnet.id),
         subnet_created=subnet_created,
+        is_active=is_active,
         pools_created=pools_created,
         reservations_created=res_created,
         addresses_kept=addresses_kept,
         addresses_freed=addresses_freed,
+        warnings=ipam_warnings,
     )
 
 
@@ -809,12 +1257,18 @@ async def commit_import(
     ipam_block_id: uuid.UUID | None,
     conflict_actions: dict[str, ConflictAction],
     current_user: User,
+    enable_scopes: bool | None = None,
 ) -> CommitResult:
     """Apply ``preview`` to the DB inside per-scope savepoints.
 
     ``conflict_actions`` is keyed by the scope's canonical CIDR.
     Scopes the operator left untouched default to ``skip`` on conflict
-    (don't trample an existing scope) and plain-create otherwise."""
+    (don't trample an existing scope) and plain-create otherwise.
+
+    ``enable_scopes`` (#6197): whether imported scopes are enabled as the
+    source has them. None picks by source: a Windows DHCP server is read
+    live and is still serving, so its scopes are created disabled; a Kea or
+    ISC file keeps each scope's own state."""
     grp = (
         await db.execute(select(DHCPServerGroup).where(DHCPServerGroup.id == target_group_id))
     ).scalar_one_or_none()
@@ -834,7 +1288,7 @@ async def commit_import(
 
     now = datetime.now(UTC)
     results: list[CommitScopeResult] = []
-    warnings = list(preview.warnings)
+    warnings = [w for w in preview.warnings if not w.startswith(_FORECAST_PREFIX)]
     # Reservations first, so a dropped one is not also named for its hostname.
     warnings.extend(drop_invalid_reservations(preview.scopes))
     warnings.extend(drop_unservable_hostnames(preview.scopes))
@@ -889,10 +1343,8 @@ async def commit_import(
                 "which no server in the target group can serve"
             )
 
-    # Subnets whose reservation mirrors an overwrite removed; recounted once
-    # after every scope, not per scope (#3354). A scope whose savepoint rolled
-    # back may leave its subnet here: recounting an unchanged subnet is a no-op.
-    touched_subnets: set[uuid.UUID] = set()
+    enable = preview.source != "windows_dhcp" if enable_scopes is None else enable_scopes
+    held_back = 0
     for parsed in preview.scopes:
         try:
             cidr = _canonical_cidr(parsed.subnet_cidr)
@@ -918,7 +1370,7 @@ async def commit_import(
                     action=action,
                     current_user=current_user,
                     now=now,
-                    touched_subnets=touched_subnets,
+                    enable=enable,
                 )
         except Exception as exc:  # noqa: BLE001 — operator-facing error capture
             result = CommitScopeResult(
@@ -927,13 +1379,21 @@ async def commit_import(
                 error=_scope_error(exc),
             )
         results.append(result)
-    await recount_subnets_and_blocks(db, touched_subnets)
-    # Every scope above has already committed, so this commits only the recount.
-    # It must not ride on _commit_client_classes' commit: that one runs only
-    # when a class is created, and an import without one would otherwise close
-    # the session with the corrected counters rolled back.
-    await db.commit()
-
+        if result.is_active is False and parsed.is_active:
+            held_back += 1
+        warnings.extend(result.warnings)
+    if held_back:
+        # The guided cutover takes Windows servers only.
+        cutover = (
+            ", or move it with the guided Windows cutover, which does both"
+            if preview.source == "windows_dhcp"
+            else ""
+        )
+        warnings.append(
+            f"{held_back} scope(s) were imported disabled, so SpatiumDDI does not serve "
+            "them yet. Enable each one once the source server has stopped answering for "
+            f"it{cutover}."
+        )
     classes_created = await _commit_client_classes(
         db,
         preview=preview,

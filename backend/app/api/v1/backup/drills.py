@@ -28,6 +28,7 @@ from app.models.backup import BackupTarget, RestoreDrill
 from app.services.backup.drill import (
     compute_drill_readiness,
     drill_mutex_is_stale,
+    reap_dead_drill_rows,
     run_drill_for_target,
 )
 
@@ -167,6 +168,9 @@ async def run_drill_now(
     row = await db.get(BackupTarget, target_id)
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
+    # Close what a dead drill of this destination left behind (#6039).
+    await reap_dead_drill_rows(db, target_id=target_id, actor_display=current_user.username)
+    await db.refresh(row)
     # Same staleness escape the sweep applies. Without it, a mutex
     # stranded by an api restart or a client disconnect would 409 this
     # endpoint forever with no operator-reachable way to clear the flag

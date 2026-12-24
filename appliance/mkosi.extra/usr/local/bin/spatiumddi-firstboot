@@ -1232,6 +1232,12 @@ spec:
     # this render on the seed's new slot rolled the control plane mid-run, on
     # the held image, and the worker that drives the run with it.
     applianceVersion: "${APPLIANCE_VERSION_VAL:-}"
+    # #6218 — a key changed in /etc/spatiumddi/.env reaches the Secret only
+    # after the api has already started on this boot (the chart is released
+    # once the CNPG webhook answers), and env from a Secret is read at
+    # container start. This puts a checksum of the keys on the api's and the
+    # worker's pod templates, so the same apply restarts both.
+    restartOnAgentKeyChange: true
     # #1448 — SECRET_KEY lives in a Secret this chart does not own
     # (ensure_app_key_secret creates it), so no helm uninstall can delete it.
     # Both lines carry the marker: _strip_control_app_secret removes them if

@@ -41,6 +41,7 @@ from app.services.dhcp.option_validation import (
     validate_options,
 )
 from app.services.dhcp.radvd import validate_ra_interface
+from app.services.dhcp.static_ipam import scope_alias_count
 from app.services.dhcp.windows_failover_report import scope_serving_report
 from app.services.dhcp.windows_writethrough import (
     WindowsPlacement,
@@ -1091,6 +1092,18 @@ async def update_scope(
     await db.commit()
     await db.refresh(scope)
     return _scope_to_response(scope)
+
+
+class ScopeDeletePreview(BaseModel):
+    # DNS aliases of the addresses the scope's reservations hold (#6135).
+    alias_count: int
+
+
+@router.get("/scopes/{scope_id}/delete-preview", response_model=ScopeDeletePreview)
+async def preview_delete_scope(scope_id: uuid.UUID, db: DB, _: CurrentUser) -> ScopeDeletePreview:
+    if await db.get(DHCPScope, scope_id) is None:
+        raise HTTPException(status_code=404, detail="Scope not found")
+    return ScopeDeletePreview(alias_count=await scope_alias_count(db, [scope_id]))
 
 
 @router.delete("/scopes/{scope_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)

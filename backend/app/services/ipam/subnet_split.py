@@ -78,7 +78,10 @@ from app.services.ipam.subnet_dependents import (
     load_dependents,
     split_warnings,
 )
-from app.services.ipam.subnet_placeholders import registry_referenced_ip_ids
+from app.services.ipam.subnet_placeholders import (
+    address_delete_audit,
+    registry_referenced_ip_ids,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -676,6 +679,7 @@ async def commit_subnet_split(
     )
 
     deleted_default_count = 0
+    removed_address_audits: list[Any] = []  # #6149, added with the parent's delete
     moved_count = 0
     for row in addr_rows:
         addr_str = str(row.address)
@@ -684,6 +688,7 @@ async def commit_subnet_split(
             and row.id not in registry_kept
             and _is_default_placeholder(row)
         ):
+            removed_address_audits.append(address_delete_audit(current_user, row))
             await db.delete(row)
             deleted_default_count += 1
             continue
@@ -834,6 +839,7 @@ async def commit_subnet_split(
     # row that should survive has to be carried above.
     await db.delete(subnet)
     await db.flush()
+    db.add_all(removed_address_audits)
 
     summary = [
         f"Split {canonical_parent} into {len(new_children)} /{new_prefix_length} child(ren)",

@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import DB, CurrentUser, authenticate_bearer
 from app.api.pagination import MAX_PAGE
 from app.api.stream_auth import StreamAuthGuard
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.probe_guard import enforce_probe_target
 from app.core.celery_dispatch import dispatch
 from app.core.permissions import require_permission, user_has_permission
@@ -187,7 +188,8 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
     ip_address_id = body.ip_address_id
     if ip_address_id is not None:
         ip_row = await get_live_address(db, ip_address_id)
-        if ip_row is None:
+        # An address the caller cannot read answers as an unknown id.
+        if ip_row is None or not owner_may_know_address(current_user, ip_row):
             raise HTTPException(status_code=422, detail="ip_address_id not found")
         # If only ip_address_id was provided (target_ip is the IPAM
         # row's address), prefer the canonical INET form from the row.
@@ -331,7 +333,9 @@ async def cancel_scan(scan_id: uuid.UUID, db: DB, current_user: CurrentUser) -> 
     in any terminal state (completed / failed / cancelled / timeout)
     is removed entirely — that's the "delete old scan" path.
     """
-    row = await db.get(NmapScan, scan_id)
+    # Locked, as the runner locks it to write the result: whichever comes
+    # second sees what the first did.
+    row = await db.get(NmapScan, scan_id, with_for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="Scan not found")
     target = str(row.target_ip)
@@ -389,8 +393,9 @@ async def bulk_delete_scans(
     cancelled = 0
     deleted = 0
     now = datetime.now(UTC)
-    for sid in scan_ids:
-        row = await db.get(NmapScan, sid)
+    # In one order, so two bulk calls cannot lock each other out.
+    for sid in sorted(set(scan_ids)):
+        row = await db.get(NmapScan, sid, with_for_update=True)
         if row is None:
             continue
         target = str(row.target_ip)
@@ -696,13 +701,16 @@ async def stream_scan(
         # Re-import inside the coroutine so the streaming generator
         # owns its own engine — the request session is closed as soon
         # as FastAPI returns the StreamingResponse.
-        from app.services.nmap.runner import stream_scan_lines  # noqa: PLC0415
+        from app.services.nmap.runner import (  # noqa: PLC0415
+            STREAM_CAP_SECONDS,
+            stream_scan_lines,
+        )
 
         # Initial heartbeat so the browser knows the connection is open.
         yield ": connected\n\n"
-        deadline = time.monotonic() + 600.0
+        deadline = time.monotonic() + STREAM_CAP_SECONDS
         try:
-            async for line in stream_scan_lines(scan_id, poll_interval=0.5, cap_seconds=600.0):
+            async for line in stream_scan_lines(scan_id, poll_interval=0.5):
                 if not await guard.still_authorized():
                     return
                 if time.monotonic() > deadline:

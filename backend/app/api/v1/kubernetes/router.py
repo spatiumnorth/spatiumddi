@@ -757,7 +757,11 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Cluster not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_server_url": body.api_server_url, "token": body.token},
+            {
+                "api_server_url": body.api_server_url,
+                "token": body.token,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("api_server_url",),
             secrets={"token": stored.token_encrypted},
         )
@@ -823,7 +827,11 @@ async def detect_cidrs(body: DetectCIDRsRequest, db: DB, _: SuperAdmin) -> Detec
             raise HTTPException(status_code=404, detail="Cluster not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_server_url": body.api_server_url, "token": body.token},
+            {
+                "api_server_url": body.api_server_url,
+                "token": body.token,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("api_server_url",),
             secrets={"token": stored.token_encrypted},
         )
