@@ -9,6 +9,7 @@ call, and the window still starts at the first hit.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
@@ -84,20 +85,18 @@ async def test_e911_counter_repairs_a_ttl_less_key(redis_client) -> None:  # typ
 
 
 @pytest.mark.asyncio
-async def test_stepup_claim_and_failure_repair_a_ttl_less_key(redis_client) -> None:  # type: ignore[no-untyped-def]
+async def test_stepup_count_repairs_a_ttl_less_key(redis_client) -> None:  # type: ignore[no-untyped-def]
     r, keys = redis_client
     uid = uuid.uuid4()
     key = throttle._stepup_key(uid)
     keys.append(key)
 
     await r.set(key, 1)  # no TTL
-    assert await throttle.claim_stepup_attempt(uid) is True
+    claim_id = await throttle.claim_stepup_attempt(uid)
+    assert claim_id is not None
+    await throttle.settle_stepup_attempt(uid, claim_id, wrong=True)
     assert 0 < await r.ttl(key) <= throttle._STEPUP_FAIL_WINDOW_SECONDS
-
-    await r.persist(key)
-    await throttle.record_stepup_password_failure(uid)
-    assert 0 < await r.ttl(key) <= throttle._STEPUP_FAIL_WINDOW_SECONDS
-    assert int(await r.get(key)) == 3
+    assert int(await r.get(key)) == 2
 
 
 @pytest.mark.asyncio
@@ -105,8 +104,49 @@ async def test_stepup_claim_stays_within_budget_then_refuses(redis_client) -> No
     _r, keys = redis_client
     uid = uuid.uuid4()
     keys.append(throttle._stepup_key(uid))
-    got = [await throttle.claim_stepup_attempt(uid) for _ in range(throttle._STEPUP_FAIL_MAX + 1)]
+    got = []
+    for _ in range(throttle._STEPUP_FAIL_MAX + 1):
+        claim_id = await throttle.claim_stepup_attempt(uid)
+        got.append(claim_id is not None)
+        if claim_id is not None:
+            await throttle.settle_stepup_attempt(uid, claim_id, wrong=True)
     assert got == [True] * throttle._STEPUP_FAIL_MAX + [False]
+
+
+@pytest.mark.asyncio
+async def test_a_stepup_claim_never_closed_counts_once_it_lapses(
+    redis_client, monkeypatch: pytest.MonkeyPatch  # type: ignore[no-untyped-def]
+) -> None:
+    r, keys = redis_client
+    uid = uuid.uuid4()
+    keys.extend([throttle._stepup_key(uid), throttle._stepup_pending_key(uid)])
+    monkeypatch.setattr(throttle, "_STEPUP_CLAIM_LEASE_MS", 50)
+
+    lost = await throttle.claim_stepup_attempt(uid)
+    assert lost is not None
+    await asyncio.sleep(0.2)
+    second = await throttle.claim_stepup_attempt(uid)
+    assert second is not None
+    assert int(await r.get(throttle._stepup_key(uid))) == 1
+    # Closing the lapsed claim late does not count it again.
+    await throttle.settle_stepup_attempt(uid, lost, wrong=True)
+    await throttle.settle_stepup_attempt(uid, second, wrong=False)
+    assert int(await r.get(throttle._stepup_key(uid))) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stepup_claim_gives_up_waiting_on_checks_that_do_not_end(
+    redis_client, monkeypatch: pytest.MonkeyPatch  # type: ignore[no-untyped-def]
+) -> None:
+    _r, keys = redis_client
+    uid = uuid.uuid4()
+    keys.extend([throttle._stepup_key(uid), throttle._stepup_pending_key(uid)])
+    monkeypatch.setattr(throttle, "_STEPUP_CLAIM_WAIT_SECONDS", 0.2)
+
+    for _ in range(throttle._STEPUP_FAIL_MAX):
+        assert await throttle.claim_stepup_attempt(uid) is not None
+    with pytest.raises(throttle.StepupThrottleBusy):
+        await throttle.claim_stepup_attempt(uid)
 
 
 @pytest.mark.asyncio
@@ -133,4 +173,4 @@ async def test_fail_modes_on_redis_error_are_unchanged(monkeypatch: pytest.Monke
     assert await nettools_throttle.consume_budget("u", "default") is False  # open
     with pytest.raises(throttle.StepupThrottleUnavailable):  # closed
         await throttle.claim_stepup_attempt(uuid.uuid4())
-    await throttle.record_stepup_password_failure(uuid.uuid4())  # best effort, no raise
+    await throttle.settle_stepup_attempt(uuid.uuid4(), "c", wrong=True)  # best effort

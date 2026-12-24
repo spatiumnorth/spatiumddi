@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.api.deps import DB, SuperAdmin
+from app.api.stepup import require_local_password
 from app.config import settings
 from app.core.demo_mode import forbid_in_demo_mode
 from app.models.backup import BackupTarget
@@ -39,7 +40,6 @@ from app.services.factory_reset import (
 from app.services.factory_reset.runner import (
     FactoryResetBlockedError,
     FactoryResetCooldownError,
-    verify_user_password,
 )
 
 router = APIRouter()
@@ -231,12 +231,18 @@ async def execute(body: ExecuteRequest, db: DB, current_user: SuperAdmin) -> Exe
 
     # 3. Re-verify the calling user's password. Bearer-token check
     #    isn't enough — operator has to prove fresh knowledge of
-    #    the password.
-    if not verify_user_password(current_user, body.password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="password does not match this user's account",
-        )
+    #    the password. Same attempt limit and audit rule as a step-up.
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="factory_reset_denied",
+        resource_type="platform",
+        resource_id="factory_reset",
+        resource_display=",".join(sorted(set(body.section_keys))),
+        refusal_status=status.HTTP_401_UNAUTHORIZED,
+        refusal_detail="password does not match this user's account",
+    )
 
     # 4. Backup-warning gate. If no enabled backup target exists +
     #    the operator hasn't explicitly acknowledged, refuse with

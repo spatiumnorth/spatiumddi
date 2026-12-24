@@ -5,8 +5,9 @@ import asyncio
 import secrets as py_secrets
 import uuid
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Literal, NoReturn
 from urllib.parse import urlencode
 
 import structlog
@@ -17,7 +18,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
-from app.api.stepup import refuse_if_stepup_blocked
+from app.api.stepup import (
+    StepupAttempt,
+    audit_blocked_stepup,
+    denied_stepup_row,
+    refuse_if_stepup_blocked,
+    require_local_password,
+    stepup_attempt,
+)
 from app.api.token_binding import honours_token_binding
 from app.config import settings
 from app.core import jwt_compat
@@ -53,9 +61,7 @@ from app.core.auth_throttle import (
     mfa_challenge_consume,
     mfa_challenge_spent,
     record_mfa_challenge_failure,
-    record_stepup_password_failure,
     refund_login_attempt,
-    refund_stepup_attempt,
 )
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.denial_audit import note_denial_audited
@@ -96,6 +102,7 @@ from app.services.account_lockout import (
     MFA_FAIL_WINDOW_MINUTES,
     LockoutPolicy,
     is_locked,
+    lock_for_count,
     mfa_attempts_exhausted,
     mfa_retry_after_seconds,
     register_failure,
@@ -133,6 +140,7 @@ from app.services.password_policy import (
 from app.services.reauth import (
     MFA_ENROL_SIGN_IN_WINDOW,
     ReauthOutcome,
+    local_password_matches,
     sign_in_is_recent,
     uses_local_password,
 )
@@ -519,6 +527,14 @@ async def _audit_login_failure(
     )
 
 
+async def _refuse_locked_login(db: DB, request: Request, username: str, user: User) -> NoReturn:
+    await _audit_login_failure(db, request, username, reason="account_locked", user=user)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Account is temporarily locked due to repeated failed logins.",
+    )
+
+
 # Password-grant dispatch table. Each entry is the sync authenticate function
 # (invoked on a worker thread) plus the provider-type-specific ServiceError
 # it may raise. All three functions share the shape
@@ -691,18 +707,21 @@ async def login(body: LoginRequest, request: Request, response: Response, db: DB
         # row records ``account_locked`` so an admin walking the log
         # can tell brute-force attempts apart from real failed logins.
         if is_locked(user):
-            await _audit_login_failure(
-                db, request, body.username, reason="account_locked", user=user
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Account is temporarily locked due to repeated failed logins.",
-            )
+            await _refuse_locked_login(db, request, body.username, user)
         if not user.hashed_password:
             burn_password_check(body.password)
             password_ok = False
         else:
             password_ok = verify_password(body.password, user.hashed_password)
+        # With lockout on, the answer is acted on one attempt at a time: the
+        # row is locked and re-read after the password check (never across
+        # it), and an account locked meanwhile is refused whatever the answer
+        # was, so no more answers than the threshold are told apart.
+        lockout = LockoutPolicy.from_row(await db.get(PlatformSettings, 1))
+        if lockout.enabled:
+            await lock_for_count(db, user)
+            if is_locked(user):
+                await _refuse_locked_login(db, request, body.username, user)
         if not password_ok:
             await _audit_login_failure(db, request, body.username, reason="bad_password", user=user)
             raise HTTPException(
@@ -1155,12 +1174,23 @@ async def change_password(
     db: DB,
 ) -> ChangePasswordResponse:
     forbid_in_demo_mode("Password change is disabled")
-    if not current_user.hashed_password or not verify_password(
-        body.current_password, current_user.hashed_password
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect"
-        )
+    # The shared step-up limit: a right answer is given back before the new
+    # password is judged, so a policy refusal below costs nothing.
+    await require_local_password(
+        db,
+        current_user,
+        body.current_password,
+        action="change_password",
+        resource_type="user",
+        resource_id=str(current_user.id),
+        resource_display=current_user.username,
+        refusal_status=status.HTTP_400_BAD_REQUEST,
+        refusal_detail="Current password is incorrect",
+        unavailable_detail=(
+            "The password can't be changed right now because the attempt limiter "
+            "is unavailable. Try again in a minute."
+        ),
+    )
 
     settings_row = await db.get(PlatformSettings, 1)
     policy = PasswordPolicy.from_row(settings_row)
@@ -1426,18 +1456,50 @@ async def mfa_status(current_user: CurrentUser, request: Request, db: DB) -> Mfa
     )
 
 
-async def _refuse_if_stepup_blocked(user: User, *, claim: bool = False) -> None:
-    """The shared step-up budget gate (``app.api.stepup``), with the MFA
-    wording for its 503. Kept as a wrapper so every MFA endpoint keeps one
-    call site; the budget logic itself lives once, in the shared module."""
-    await refuse_if_stepup_blocked(
+_MFA_LIMITER_UNAVAILABLE = (
+    "Two-factor settings can't be changed right now because the "
+    "attempt limiter is unavailable. Try again in a minute."
+)
+
+
+async def _refuse_if_stepup_blocked(user: User) -> None:
+    """The budget gate (``app.api.stepup``) with the MFA wording for its 503,
+    for a step that checks no answer."""
+    await refuse_if_stepup_blocked(user, unavailable_detail=_MFA_LIMITER_UNAVAILABLE)
+
+
+def _mfa_attempt(
+    db: AsyncSession, user: User, action: str
+) -> AbstractAsyncContextManager[StepupAttempt]:
+    """``stepup_attempt`` for an MFA step-up, auditing its 429."""
+    return stepup_attempt(
         user,
-        claim=claim,
-        unavailable_detail=(
-            "Two-factor settings can't be changed right now because the "
-            "attempt limiter is unavailable. Try again in a minute."
+        on_blocked=audit_blocked_stepup(
+            db,
+            user,
+            action=action,
+            resource_type="user",
+            resource_id=str(user.id),
+            resource_display=user.username,
         ),
+        unavailable_detail=_MFA_LIMITER_UNAVAILABLE,
     )
+
+
+async def _refuse_mfa_answer(db: AsyncSession, user: User, action: str, detail: str) -> NoReturn:
+    """Audit and raise a wrong MFA step-up answer. Its attempt stays spent."""
+    db.add(
+        denied_stepup_row(
+            user,
+            action=action,
+            resource_type="user",
+            resource_id=str(user.id),
+            resource_display=user.username,
+            reason="bad_credential",
+        )
+    )
+    await db.commit()
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
 @router.post("/mfa/enroll/begin", response_model=MfaEnrolBeginResponse)
@@ -1470,14 +1532,21 @@ async def mfa_enroll_begin(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="MFA is already enabled — disable it first to re-enrol",
         )
-    await _refuse_if_stepup_blocked(current_user)
     try:
-        kind, outcome = await verify_enrol_stepup(
-            db,
-            current_user,
-            password=body.password if body else None,
-            signed_in_at=getattr(request.state, "signed_in_at", None),
-        )
+        async with _mfa_attempt(db, current_user, "mfa.enrol_begin") as attempt:
+            try:
+                kind, outcome = await verify_enrol_stepup(
+                    db,
+                    current_user,
+                    password=body.password if body else None,
+                    signed_in_at=getattr(request.state, "signed_in_at", None),
+                )
+            except ProofUnavailable:
+                attempt.passed()
+                raise
+            # Only a wrong answer stays counted against the budget.
+            if outcome is not ReauthOutcome.BAD_CREDENTIAL:
+                attempt.passed()
     except ProofUnavailable:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1487,8 +1556,6 @@ async def mfa_enroll_begin(
             ),
             headers={"Retry-After": "60"},
         ) from None
-    if outcome is ReauthOutcome.BAD_CREDENTIAL:
-        await record_stepup_password_failure(current_user.id)
     if outcome is not ReauthOutcome.OK:
         note_denial_audited()
         db.add(
@@ -1611,12 +1678,13 @@ async def mfa_enroll_verify(
             ),
         )
     # Claimed, not just checked: the attempt is spent before the code is
-    # compared and given back below only if the code was right.
-    await _refuse_if_stepup_blocked(current_user, claim=True)
-    secret = decrypt_secret(current_user.totp_secret_encrypted)
-    if not verify_totp(secret, body.code):
+    # compared and stays counted only if the code was wrong.
+    async with stepup_attempt(current_user, unavailable_detail=_MFA_LIMITER_UNAVAILABLE) as attempt:
+        matched = verify_totp(decrypt_secret(current_user.totp_secret_encrypted), body.code)
+        if matched:
+            attempt.passed()
+    if not matched:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid TOTP code")
-    await refund_stepup_attempt(current_user.id)
     current_user.totp_enabled = True
     db.add(
         AuditLog(
@@ -1633,6 +1701,16 @@ async def mfa_enroll_verify(
         )
     )
     await db.commit()
+
+
+def _wrong_mfa_answer(user: User, body: MfaPasswordCodeRequest) -> str | None:
+    """The refusal for disable / regenerate, or None when both factors pass."""
+    if uses_local_password(user) and not local_password_matches(user, body.password):
+        return "Invalid credentials"
+    assert user.totp_secret_encrypted is not None  # checked by the caller
+    if not verify_totp(decrypt_secret(user.totp_secret_encrypted), body.code):
+        return "Invalid TOTP code"
+    return None
 
 
 @router.post("/mfa/disable", status_code=status.HTTP_204_NO_CONTENT)
@@ -1653,16 +1731,12 @@ async def mfa_disable(
         )
     # Password is required + checked ONLY for local accounts (which have
     # one). External-auth accounts re-confirm with the TOTP code alone.
-    await _refuse_if_stepup_blocked(current_user)
-    if uses_local_password(current_user):
-        assert current_user.hashed_password is not None  # narrowed by uses_local_password
-        if not body.password or not verify_password(body.password, current_user.hashed_password):
-            await record_stepup_password_failure(current_user.id)
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid credentials")
-    secret = decrypt_secret(current_user.totp_secret_encrypted)
-    if not verify_totp(secret, body.code):
-        await record_stepup_password_failure(current_user.id)
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid TOTP code")
+    async with _mfa_attempt(db, current_user, "mfa.disable") as attempt:
+        wrong = _wrong_mfa_answer(current_user, body)
+        if wrong is None:
+            attempt.passed()
+    if wrong is not None:
+        await _refuse_mfa_answer(db, current_user, "mfa.disable", wrong)
     current_user.totp_enabled = False
     current_user.totp_secret_encrypted = None
     current_user.recovery_codes_encrypted = None
@@ -1701,16 +1775,12 @@ async def mfa_regenerate_recovery_codes(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not currently enabled"
         )
-    await _refuse_if_stepup_blocked(current_user)
-    if uses_local_password(current_user):
-        assert current_user.hashed_password is not None  # narrowed by uses_local_password
-        if not body.password or not verify_password(body.password, current_user.hashed_password):
-            await record_stepup_password_failure(current_user.id)
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid credentials")
-    secret = decrypt_secret(current_user.totp_secret_encrypted)
-    if not verify_totp(secret, body.code):
-        await record_stepup_password_failure(current_user.id)
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid TOTP code")
+    async with _mfa_attempt(db, current_user, "mfa.recovery_regenerate") as attempt:
+        wrong = _wrong_mfa_answer(current_user, body)
+        if wrong is None:
+            attempt.passed()
+    if wrong is not None:
+        await _refuse_mfa_answer(db, current_user, "mfa.recovery_regenerate", wrong)
     codes = generate_recovery_codes()
     current_user.recovery_codes_encrypted = encrypt_recovery_codes(codes)
     db.add(

@@ -27,13 +27,14 @@ Two complements to the per-account lockout (#71):
   budget on the user row (``account_lockout.MFA_FAIL_MAX``) is the bound
   that holds without Redis.
 
-* ``stepup_password_blocked`` / ``record_stepup_password_failure`` — a
-  per-ACCOUNT budget on wrong answers to an in-session step-up (MFA
-  enrolment, disable, recovery-code regeneration; #1241). Those checks run
-  for a caller who already holds a session, which is exactly the hijacked
-  session they exist to stop — unthrottled, each one is a password oracle.
-  Keyed by account, not IP: the session is the attacker's, the address is
-  whatever they like.
+* ``claim_stepup_attempt`` / ``settle_stepup_attempt`` — a per-ACCOUNT
+  budget on wrong answers to any password or step-up check inside a session
+  (#1241): change password, the step-ups, MFA changes, appliance delete,
+  factory reset. An attempt is claimed before the answer is checked, and
+  stays counted only if it was wrong. Those checks run for a caller who already
+  holds a session, so they need their own limit. Keyed by account, not IP.
+  ``stepup_password_blocked`` only reads the count, for a request that
+  brings no answer.
 
 Plus one that is not an auth throttle at all:
 
@@ -62,8 +63,11 @@ protection; behind it sits an endpoint with no authentication at all.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
+import time
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -530,8 +534,8 @@ def _stepup_key(user_id: object) -> str:
 
 
 async def stepup_password_blocked(user_id: object) -> bool:
-    """True once this account has used up its wrong-answer budget. Checked
-    BEFORE the credential, so a blocked caller learns nothing from a guess.
+    """True once this account has used up its wrong-answer budget, without
+    spending an attempt: for a request that brings no answer to check.
 
     Fails CLOSED: raises ``StepupThrottleUnavailable`` when Redis cannot
     answer, unlike the login throttle."""
@@ -547,58 +551,127 @@ async def stepup_password_blocked(user_id: object) -> bool:
         raise StepupThrottleUnavailable from exc
 
 
-# Give one claimed attempt back, but only while the window that counted it is
-# still open: a DECR on an expired key would recreate it at -1 with no TTL,
-# and every later INCR would then accumulate on a key that never expires.
-_STEPUP_REFUND_LUA = """
-if redis.call('EXISTS', KEYS[1]) == 1 then
-  return redis.call('DECR', KEYS[1])
+# The budget is two keys: the wrong answers counted in the current window, and
+# the checks in progress (a sorted set of claim ids, scored by when the claim
+# lapses). A claim is admitted only while the two together are under the
+# limit, so no more than the limit is ever checked, however many requests
+# arrive together. Right answers leave nothing behind, so a claim refused only
+# because others are in progress waits for them instead of being turned away.
+# A claim that was never settled (the process died) counts as a wrong answer
+# once it lapses. KEYS = {failures, in progress}; ARGV = {max, lease ms, id,
+# window s}. Returns 1 claimed, 0 wait, -1 blocked.
+_STEPUP_CLAIM_LUA = """
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+local lapsed = redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
+if lapsed > 0 then
+  redis.call('INCRBY', KEYS[1], lapsed)
+  if redis.call('TTL', KEYS[1]) < 0 then
+    redis.call('EXPIRE', KEYS[1], ARGV[4])
+  end
+end
+local max = tonumber(ARGV[1])
+local failed = tonumber(redis.call('GET', KEYS[1]) or '0')
+if failed >= max then
+  return -1
+end
+if failed + redis.call('ZCARD', KEYS[2]) >= max then
+  return 0
+end
+redis.call('ZADD', KEYS[2], now + tonumber(ARGV[2]), ARGV[3])
+-- The set outlives the lease, so a lapsed claim is still there to be counted.
+redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[2]) + tonumber(ARGV[4]) * 1000)
+return 1
+"""
+
+# Close one claim, and count it if the answer was wrong. A claim that already
+# lapsed was counted then, so it is not counted twice.
+_STEPUP_SETTLE_LUA = """
+if redis.call('ZREM', KEYS[2], ARGV[1]) == 1 and ARGV[2] == '1' then
+  redis.call('INCR', KEYS[1])
+  if redis.call('TTL', KEYS[1]) < 0 then
+    redis.call('EXPIRE', KEYS[1], ARGV[3])
+  end
 end
 return 0
 """
 
+# Longer than any check takes, a directory with fail-over included.
+_STEPUP_CLAIM_LEASE_MS = 120_000
+# How long a request waits for the checks ahead of it.
+_STEPUP_CLAIM_WAIT_SECONDS = 30.0
 
-async def claim_stepup_attempt(user_id: object) -> bool:
-    """Spend one attempt from the budget BEFORE the answer is checked, and say
-    whether it was within the budget (#1354).
 
-    ``stepup_password_blocked`` + ``record_stepup_password_failure`` is a
-    read-then-count: a burst of concurrent requests all read the same
-    under-budget count before any of them records, so the budget bounds
-    sequential guessing only. That matters little for a bcrypt-checked
-    password and a lot for a 6-digit code, so the enrolment verify claims
-    the attempt atomically instead, and refunds it on success
-    (``refund_stepup_attempt``) so only wrong answers stay counted.
+class StepupThrottleBusy(Exception):
+    """The checks already in progress did not finish in time."""
 
-    The count and its expiry are set by one script (``incr_with_window``), so
-    a key can never be left counting without an expiry.
 
-    Fails CLOSED, like ``stepup_password_blocked``."""
-    key = _stepup_key(user_id)
+def _stepup_pending_key(user_id: object) -> str:
+    return f"stepup_pending:{user_id}"
+
+
+async def claim_stepup_attempt(user_id: object) -> str | None:
+    """Claim one attempt from the budget BEFORE the answer is checked (#1354).
+
+    Returns the claim's id, to be closed by ``settle_stepup_attempt``, or None
+    when the budget is spent. Raises ``StepupThrottleBusy`` when the checks in
+    progress leave no room for too long, and fails CLOSED with
+    ``StepupThrottleUnavailable``, like ``stepup_password_blocked``."""
+    attempt_id = uuid.uuid4().hex
+    deadline = time.monotonic() + _STEPUP_CLAIM_WAIT_SECONDS
+    delay = 0.02
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        # ``Any``: redis-py types ``eval`` as sync-or-async.
+        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
         try:
-            count = await incr_with_window(r, key, _STEPUP_FAIL_WINDOW_SECONDS)
-            return int(count) <= _STEPUP_FAIL_MAX
+            while True:
+                answer = int(
+                    await r.eval(
+                        _STEPUP_CLAIM_LUA,
+                        2,
+                        _stepup_key(user_id),
+                        _stepup_pending_key(user_id),
+                        _STEPUP_FAIL_MAX,
+                        _STEPUP_CLAIM_LEASE_MS,
+                        attempt_id,
+                        _STEPUP_FAIL_WINDOW_SECONDS,
+                    )
+                )
+                if answer == 1:
+                    return attempt_id
+                if answer < 0:
+                    return None
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(delay)
+                delay = min(delay * 1.5, 0.25)
         finally:
             await r.aclose()
     except Exception as exc:  # noqa: BLE001 — any Redis failure means "no budget to spend"
         logger.warning("stepup_throttle_redis_unavailable", error=str(exc))
         raise StepupThrottleUnavailable from exc
+    raise StepupThrottleBusy
 
 
-async def refund_stepup_attempt(user_id: object) -> None:
-    """Give back an attempt ``claim_stepup_attempt`` spent on a right answer.
-    Best-effort: failing to refund costs the user one attempt, nothing more."""
+async def settle_stepup_attempt(user_id: object, attempt_id: str, *, wrong: bool) -> None:
+    """Close a claim: ``wrong`` leaves it counted, otherwise nothing remains.
+
+    Best-effort: a claim that cannot be closed lapses into a counted one."""
     try:
-        # ``Any``: redis-py types ``eval`` as sync-or-async (agent_bundles does
-        # the same).
         r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
         try:
-            await r.eval(_STEPUP_REFUND_LUA, 1, _stepup_key(user_id))
+            await r.eval(
+                _STEPUP_SETTLE_LUA,
+                2,
+                _stepup_key(user_id),
+                _stepup_pending_key(user_id),
+                attempt_id,
+                "1" if wrong else "0",
+                _STEPUP_FAIL_WINDOW_SECONDS,
+            )
         finally:
             await r.aclose()
-    except Exception as exc:  # noqa: BLE001 — a lost refund only costs one attempt
+    except Exception as exc:  # noqa: BLE001 — the lapse covers a lost settle
         logger.warning("stepup_throttle_redis_unavailable", error=str(exc))
 
 
@@ -618,23 +691,6 @@ async def stepup_block_seconds_left(user_id: object) -> int:
         logger.warning("stepup_throttle_redis_unavailable", error=str(exc))
         return _STEPUP_FAIL_WINDOW_SECONDS
     return retry_after_from_pttl_ms(pttl, _STEPUP_FAIL_WINDOW_SECONDS)
-
-
-async def record_stepup_password_failure(user_id: object) -> None:
-    """Count one wrong step-up answer. Only failures count, so a user who
-    gets it right is never slowed by their own successes.
-
-    Best-effort: a failure to count is logged, not raised. The answer has
-    already been refused, and the next attempt's ``stepup_password_blocked``
-    fails closed if Redis is still down."""
-    try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
-            await incr_with_window(r, _stepup_key(user_id), _STEPUP_FAIL_WINDOW_SECONDS)
-        finally:
-            await r.aclose()
-    except Exception as exc:  # noqa: BLE001 — throttle must never break the step-up
-        logger.warning("stepup_throttle_redis_unavailable", error=str(exc))
 
 
 class PairingThrottleUnavailable(Exception):
