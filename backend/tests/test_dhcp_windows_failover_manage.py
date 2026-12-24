@@ -506,23 +506,24 @@ async def test_a_share_change_must_name_its_side(db_session: AsyncSession, fake)
 
 
 @pytest.mark.asyncio
-async def test_switching_to_hot_standby_needs_a_role_but_staying_does_not(
-    db_session: AsyncSession, fake
-) -> None:
+async def test_switching_to_hot_standby_takes_no_role(db_session: AsyncSession, fake) -> None:
     w = await _world(db_session)
     r1, r2 = _rel("p", "dhcp2"), _rel("p", "dhcp1")
     await _observe(db_session, w["dhcp1"], [r1])
     await _observe(db_session, w["dhcp2"], [r2])
     await db_session.flush()
     drv = fake({"dhcp1": {"scopes": {SID}, "rels": [r1]}, "dhcp2": {"scopes": {SID}, "rels": [r2]}})
+    # Windows keeps the roles fixed at creation (#6175): one cannot be asked for.
     with pytest.raises(wt.WindowsServingRefused, match="server_role"):
         await fo_manage.update_relationship(
-            db_session, w["group"], "p", changes={"mode": "HotStandby"}
+            db_session,
+            w["group"],
+            "p",
+            changes={"mode": "HotStandby", "server_role": "Standby"},
+            server_id=w["dhcp1"].id,
         )
-    # An MCLT change touches no per-side value, so any drivable side will do.
-    await fo_manage.update_relationship(
-        db_session, w["group"], "p", changes={"max_client_lead_time_seconds": 7200}
-    )
+    assert drv.calls == []
+    await fo_manage.update_relationship(db_session, w["group"], "p", changes={"mode": "HotStandby"})
     assert [c[0] for c in drv.calls] == ["update"]
 
 

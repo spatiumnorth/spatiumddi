@@ -408,12 +408,13 @@ _PS_FAILOVER_OPS: dict[str, str] = {
         "if($null -ne $d.reserve_percent){$p.ReservePercent=[uint32]$d.reserve_percent}}\n"
         "elseif($null -ne $d.load_balance_percent){$p.LoadBalancePercent=[uint32]$d.load_balance_percent}\n"
         + _PS_FAILOVER_TUNING
-        + "Add-DhcpServerv4Failover @p -Confirm:$false|Out-Null"
+        # -Force: -Confirm:$false leaves a second prompt, which waits on the
+        # WinRM session's stdin until the command is killed (#6175).
+        + "Add-DhcpServerv4Failover @p -Force -Confirm:$false|Out-Null"
     ),
     "update": (
         "$p=@{Name=$d.name}\n"
         "if($null -ne $d.mode){$p.Mode=$d.mode}\n"
-        "if($null -ne $d.server_role){$p.ServerRole=$d.server_role}\n"
         "if($null -ne $d.load_balance_percent){$p.LoadBalancePercent=[uint32]$d.load_balance_percent}\n"
         "if($null -ne $d.reserve_percent){$p.ReservePercent=[uint32]$d.reserve_percent}\n"
         + _PS_FAILOVER_TUNING
@@ -538,6 +539,26 @@ def _pack_filter_chunks(ops: list[dict[str, str]], enable: bool) -> list[list[di
     return chunks
 
 
+# The last line of a state read: ``$o`` as base64 UTF-8 JSON, so no console
+# code page can alter a name that may be written back.
+_PS_EMIT = (
+    "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("
+    "(ConvertTo-Json -InputObject $o -Compress -Depth 5)))"
+)
+
+# Reservations per restore script; each row carries a name and a description.
+_RESTORE_CHUNK = 10
+
+
+def _ps_data(data: dict[str, Any]) -> str:
+    """A line binding ``$d`` to ``data``, so no value is ever script text."""
+    payload = base64.b64encode(json.dumps(data).encode("utf-8")).decode("ascii")
+    return (
+        "$d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("
+        f"'{payload}')) | ConvertFrom-Json"
+    )
+
+
 # Hard upper bound on ops per WinRM round-trip in the batch dispatchers.
 # This is a sanity cap only — the REAL gate is the encoded-command-line
 # budget (CMD.EXE ~8191 chars; see app/drivers/_winrm.py). #426 reworked
@@ -580,6 +601,8 @@ _LEASE_TIME_OPTION_ID = 51
 _DNS_SETTINGS_OPTION_ID = 81
 # Longest lease a scope row can hold. Windows' "Unlimited" reads far above it.
 _MAX_LEASE_SECONDS = 2**31 - 1
+# Option 51's value for "Unlimited".
+_UNLIMITED_LEASE_OPTION_VALUE = 2**32 - 1
 
 
 class WindowsDHCPReadOnlyDriver(DHCPDriver):
@@ -779,14 +802,14 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
     ) -> dict[str, Any]:
         """``Set-DhcpServerv4Failover`` — only the keys in ``changes`` are sent.
 
-        Accepts ``mode``, ``server_role``, ``load_balance_percent``,
+        Accepts ``mode``, ``load_balance_percent``,
         ``reserve_percent``, ``max_client_lead_time_seconds``,
         ``auto_state_transition``, ``state_switch_interval_seconds`` and
-        ``shared_secret``. None means "leave as it is".
+        ``shared_secret``. None means "leave as it is". There is no
+        ``server_role``: the cmdlet has no such parameter (#6175).
         """
         allowed = {
             "mode",
-            "server_role",
             "load_balance_percent",
             "reserve_percent",
             "max_client_lead_time_seconds",
@@ -1043,10 +1066,17 @@ if ($existing -and [string]$existing.IPAddress -eq $ip) {{
     async def remove_reservation(self, server: Any, *, scope_id: str, mac_address: str) -> None:
         """Delete a reservation by MAC (ClientId)."""
         client_id = mac_address.lower().replace(":", "-")
+        # Absent is checked for, not swallowed: under SilentlyContinue a
+        # stopped service or a refused account read as a removal that happened.
         script = f"""
 $ErrorActionPreference = 'Stop'
-Remove-DhcpServerv4Reservation -ScopeId {_ps_literal(scope_id)} `
-    -ClientId {_ps_literal(client_id)} -ErrorAction SilentlyContinue
+$scopeId = {_ps_literal(scope_id)}
+$clientId = {_ps_literal(client_id)}
+{_PS_SCOPE_PRESENT}
+if ($present -and @(Get-DhcpServerv4Reservation -ScopeId $scopeId |
+        Where-Object {{ $_.ClientId -eq $clientId }}).Count) {{
+    Remove-DhcpServerv4Reservation -ScopeId $scopeId -ClientId $clientId
+}}
 "OK"
 """
         creds = _load_credentials(server)
@@ -1093,12 +1123,172 @@ if (-not $exists) {{
         """Remove an exclusion range by its (start, end) pair."""
         script = f"""
 $ErrorActionPreference = 'Stop'
-Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
-    -StartRange {_ps_literal(start_ip)} -EndRange {_ps_literal(end_ip)} -ErrorAction SilentlyContinue
+$scopeId = {_ps_literal(scope_id)}
+$start = {_ps_literal(start_ip)}
+$end = {_ps_literal(end_ip)}
+{_PS_SCOPE_PRESENT}
+if ($present -and @(Get-DhcpServerv4ExclusionRange -ScopeId $scopeId |
+        Where-Object {{ [string]$_.StartRange -eq $start -and [string]$_.EndRange -eq $end }}).Count) {{
+    Remove-DhcpServerv4ExclusionRange -ScopeId $scopeId -StartRange $start -EndRange $end
+}}
 "OK"
 """
         creds = _load_credentials(server)
         await asyncio.to_thread(_run_ps, server, creds, script)
+
+    # ── state read / restore (#6182) ───────────────────────────────────
+    #
+    # What the write-through reads before a write that can stop partway, or
+    # that goes to several servers, so that a failure can be undone. A read
+    # raises when the server cannot answer. Every value crosses the wire as
+    # base64 UTF-8, so what is restored is what was read.
+
+    async def _read_json(self, server: Any, script: str) -> dict[str, Any]:
+        creds = _load_credentials(server)
+        out = await asyncio.to_thread(_run_ps, server, creds, script)
+        try:
+            text = base64.b64decode((out or "").strip(), validate=True).decode("utf-8")
+        except ValueError as exc:
+            raise RuntimeError("Windows DHCP state read returned no usable output") from exc
+        return _load_json_object(text, "state read")
+
+    async def read_scope_state(self, server: Any, scope_id: str) -> dict[str, Any]:
+        """The scope's settings and option values as they are now."""
+        script = f"""$ErrorActionPreference = 'Stop'
+$scopeId = {_ps_literal(scope_id)}
+$s = @(Get-DhcpServerv4Scope | Where-Object {{ $_.ScopeId.ToString() -eq $scopeId }})
+$o = @{{ present = $s.Count -gt 0 }}
+if ($o.present) {{
+    $s = $s[0]
+    $opts = @{{}}
+    foreach ($v in @(Get-DhcpServerv4OptionValue -ScopeId $scopeId)) {{
+        if (@({_LEASE_TIME_OPTION_ID}, {_DNS_SETTINGS_OPTION_ID}) -notcontains [int]$v.OptionId) {{
+            $opts["$($v.OptionId)"] = @($v.Value | ForEach-Object {{ [string]$_ }})
+        }}
+    }}
+    $o.mask = [string]$s.SubnetMask; $o.start = [string]$s.StartRange; $o.end = [string]$s.EndRange
+    $o.name = [string]$s.Name; $o.description = [string]$s.Description
+    $o.lease = [long]$s.LeaseDuration.TotalSeconds; $o.state = [string]$s.State
+    $o.options = $opts
+}}
+{_PS_EMIT}"""
+        return await self._read_json(server, script)
+
+    async def restore_scope_state(
+        self, server: Any, *, scope_id: str, state: dict[str, Any]
+    ) -> None:
+        """Put the scope back as :meth:`read_scope_state` reported it; a scope
+        that did not exist then is removed."""
+        if not state.get("present"):
+            await self.remove_scope(server, scope_id)
+            return
+        lease = int(state["lease"])
+        # "Unlimited" is past what ``New-TimeSpan -Seconds`` takes: write the
+        # scope, then set the lease option to the value Windows stores for it.
+        unlimited = lease > _MAX_LEASE_SECONDS
+        await self.apply_scope(
+            server,
+            scope_id=scope_id,
+            subnet_mask=state["mask"],
+            start_range=state["start"],
+            end_range=state["end"],
+            name=state["name"],
+            description=state["description"],
+            lease_seconds=86400 if unlimited else lease,
+            is_active=str(state["state"]).lower() == "active",
+            options={f"opt-{k}": v for k, v in (state.get("options") or {}).items()},
+            create_if_missing=False,
+        )
+        if unlimited:
+            creds = _load_credentials(server)
+            await asyncio.to_thread(
+                _run_ps,
+                server,
+                creds,
+                f"$ErrorActionPreference = 'Stop'\nSet-DhcpServerv4OptionValue "
+                f"-ScopeId {_ps_literal(scope_id)} -OptionId {_LEASE_TIME_OPTION_ID} "
+                f"-Value {_UNLIMITED_LEASE_OPTION_VALUE} -Force",
+            )
+
+    async def read_reservations(
+        self, server: Any, *, scope_id: str, mac_addresses: Sequence[str]
+    ) -> dict[str, Any]:
+        """The reservations these MACs hold in the scope now."""
+        ids = sorted({m.lower().replace(":", "-") for m in mac_addresses})
+        rows: list[Any] = []
+        for i in range(0, len(ids), _WINRM_MAX_BATCH_OPS):
+            data = _ps_data({"scope": scope_id, "ids": ids[i : i + _WINRM_MAX_BATCH_OPS]})
+            script = f"""$ErrorActionPreference = 'Stop'
+{data}
+$scopeId = $d.scope
+{_PS_SCOPE_PRESENT}
+$rows = @()
+if ($present) {{
+    foreach ($r in @(Get-DhcpServerv4Reservation -ScopeId $scopeId)) {{
+        if (@($d.ids) -contains $r.ClientId) {{
+            $rows += @{{ ip = [string]$r.IPAddress; client_id = [string]$r.ClientId; name = [string]$r.Name
+                description = [string]$r.Description; type = [string]$r.Type }}
+        }}
+    }}
+}}
+$o = @{{ rows = @($rows) }}
+{_PS_EMIT}"""
+            rows += _as_list((await self._read_json(server, script)).get("rows"))
+        return {"ids": ids, "rows": sorted(rows, key=lambda r: str(r.get("client_id")))}
+
+    async def restore_reservations(
+        self, server: Any, *, scope_id: str, state: dict[str, Any]
+    ) -> None:
+        """Make those MACs' reservations what :meth:`read_reservations` saw."""
+        ids, rows = state["ids"], state["rows"]
+        for i in range(0, len(ids), _RESTORE_CHUNK):
+            chunk = ids[i : i + _RESTORE_CHUNK]
+            wanted = [r for r in rows if str(r.get("client_id")).lower() in chunk]
+            data = _ps_data({"scope": scope_id, "ids": chunk, "rows": wanted})
+            script = f"""$ErrorActionPreference = 'Stop'
+{data}
+foreach ($r in @(Get-DhcpServerv4Reservation -ScopeId $d.scope)) {{
+    if (@($d.ids) -contains $r.ClientId) {{ Remove-DhcpServerv4Reservation -IPAddress $r.IPAddress }}
+}}
+foreach ($w in @($d.rows)) {{
+    if ($w) {{
+        Add-DhcpServerv4Reservation -ScopeId $d.scope -IPAddress $w.ip -ClientId $w.client_id `
+            -Name $w.name -Description $w.description -Type $w.type
+    }}
+}}
+"""
+            creds = _load_credentials(server)
+            await asyncio.to_thread(_run_ps, server, creds, script)
+
+    async def read_exclusions(
+        self, server: Any, *, scope_id: str, ranges: Sequence[tuple[str, str]]
+    ) -> dict[str, Any]:
+        """Which of these exclusion ranges the scope has now."""
+        data = _ps_data({"scope": scope_id})
+        script = f"""$ErrorActionPreference = 'Stop'
+{data}
+$scopeId = $d.scope
+{_PS_SCOPE_PRESENT}
+$have = @()
+if ($present) {{
+    foreach ($e in @(Get-DhcpServerv4ExclusionRange -ScopeId $scopeId)) {{
+        $have += "$($e.StartRange) $($e.EndRange)"
+    }}
+}}
+$o = @{{ have = @($have) }}
+{_PS_EMIT}"""
+        have = set(_as_list((await self._read_json(server, script)).get("have")))
+        involved = [[a, b] for a, b in ranges]
+        return {"involved": involved, "have": [r for r in involved if " ".join(r) in have]}
+
+    async def restore_exclusions(
+        self, server: Any, *, scope_id: str, state: dict[str, Any]
+    ) -> None:
+        """Make those exclusion ranges what :meth:`read_exclusions` saw."""
+        for start, end in [r for r in state["involved"] if r not in state["have"]]:
+            await self.remove_exclusion(server, scope_id=scope_id, start_ip=start, end_ip=end)
+        for start, end in state["have"]:
+            await self.apply_exclusion(server, scope_id=scope_id, start_ip=start, end_ip=end)
 
     # ── batch writes ───────────────────────────────────────────────────
     #
@@ -1957,8 +2147,12 @@ if ($existing -and [string]$existing.IPAddress -eq $op.ip) {
 """.strip()
 
 _PS_BODY_REMOVE_RESERVATION = """
-Remove-DhcpServerv4Reservation -ScopeId $op.scopeId -ClientId $op.clientId `
-    -ErrorAction SilentlyContinue
+if (@(Get-DhcpServerv4Scope -ErrorAction Stop |
+        Where-Object { $_.ScopeId.ToString() -eq $op.scopeId }).Count -and
+    @(Get-DhcpServerv4Reservation -ScopeId $op.scopeId -ErrorAction Stop |
+        Where-Object { $_.ClientId -eq $op.clientId }).Count) {
+    Remove-DhcpServerv4Reservation -ScopeId $op.scopeId -ClientId $op.clientId -ErrorAction Stop
+}
 """.strip()
 
 # apply_exclusion — #426: check-then-act on the (start, end) pair so a
