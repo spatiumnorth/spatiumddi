@@ -871,10 +871,16 @@ back from the client, and every entry is re-classified against live DB
 state on the way in.
 
 - `create` — becomes a reservation.
-- `skip` — outside the managed scope's subnet, already reserved with that
-  address, or carrying a client id that is not a MAC. A lease outside the
+- `skip` — outside the managed scope's subnet, or already reserved with that
+  address. A lease outside the
   subnet means the Windows scope is wider than the subnet: that client gets
   no reservation, and both the preview and the commit warn about it.
+  A lease whose client id is not a MAC gets no reservation either, and the
+  preview does not list it yet
+  ([#6194](https://github.com/spatiumnorth/spatiumddi/issues/6194)).
+
+  A scope with no live lease previews empty; committing that empty plan still
+  records the handover.
 - `conflict` — the MAC is already reserved to a *different* address on
   this scope, or the address is already reserved to a different MAC.
   Never overwritten; resolve those by hand.

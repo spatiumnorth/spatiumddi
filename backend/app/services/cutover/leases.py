@@ -21,8 +21,9 @@ churned.
 Three things are load-bearing here:
 
 * **Only the item's own scope is read** (#6193): Windows is asked for the
-  leases of the scope id on the item, never the whole server's. Every lease of
-  that scope gets an explicit disposition in the plan. One that lies outside
+  leases of the scope id on the item, never the whole server's. Every lease the
+  driver reports for that scope gets an explicit disposition in the plan (it
+  reports none whose client id is not a MAC, #6194). One that lies outside
   the managed scope's subnet (the Windows scope is wider than the subnet) gets
   no reservation and is named in a warning, on the preview and on the commit.
 * **Nothing is created that would contradict an existing reservation.** The

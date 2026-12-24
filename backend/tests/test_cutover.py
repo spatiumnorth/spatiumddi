@@ -1550,3 +1550,44 @@ async def test_lease_handover_says_why_a_scope_cannot_be_read(
     )
     assert res.status_code == 422, res.text
     assert source_ref in res.json()["detail"]
+
+
+async def test_lease_handover_of_a_quiet_scope_can_be_committed(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scope with no lease of its own previews no entry, whatever the other
+    scopes hold; committing that records the handover instead of a 422."""
+    windows = _TwoScopeWindows()
+    windows.SCOPES = {**windows.SCOPES, "10.20.0.0": []}
+    monkeypatch.setattr(windows_mod, "_run_ps", windows)
+    db_session.add(FeatureModule(id="migration.cutover", enabled=True))
+    user = await _user(db_session)
+    _group, source, scope, _subnet = await _dhcp_side(db_session)
+    source.credentials_encrypted = encrypt_dict({"username": "u", "password": "p"})
+    plan, item = await _plan_with_item(
+        db_session,
+        kind="dhcp_scope",
+        source_ref="10.20.0.0",
+        user=user,
+        source_dhcp=source,
+        scope=scope,
+    )
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    base = f"/api/v1/migration/cutover/plans/{plan.id}/items/{item.id}/lease-handover"
+
+    res = await client.post(f"{base}/preview", headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["entries"] == []
+
+    # A body that names no entries at all, or only unusable ones, is not a preview.
+    for body in ({}, {"entries": [{"ip_address": "10.20.0.5", "mac_address": "x"}]}):
+        refused = await client.post(f"{base}/commit", headers=headers, json=body)
+        assert refused.status_code == 422, refused.text
+
+    res = await client.post(f"{base}/commit", headers=headers, json={"entries": []})
+    assert res.status_code == 200, res.text
+    assert (res.json()["created"], res.json()["skipped"]) == (0, 0)
+    await db_session.refresh(item)
+    assert item.lease_handover["created"] == 0
+    assert item.stage == "preflight_done"

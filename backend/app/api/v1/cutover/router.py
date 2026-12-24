@@ -207,7 +207,10 @@ class LeaseHandoverCommitIn(BaseModel):
     # an unbounded body would hold that transaction open against every other
     # writer. 8192 is far above any real scope (a /19 of live leases) and far
     # below a body that could wedge the database.
-    entries: list[dict[str, Any]] = Field(default_factory=list, max_length=8192)
+    # Required, and may be empty: a scope with no live lease previews no entry,
+    # and committing that is how its handover gets recorded (#6193). A body
+    # without the key is still refused.
+    entries: list[dict[str, Any]] = Field(max_length=8192)
 
 
 class CutoverIn(BaseModel):
@@ -983,7 +986,7 @@ async def commit_leases(
                 reason=str(raw.get("reason") or ""),
             )
         )
-    if not entries:
+    if body.entries and not entries:
         raise HTTPException(
             status_code=422,
             detail="No usable lease entries in the request body. Re-run the preview.",

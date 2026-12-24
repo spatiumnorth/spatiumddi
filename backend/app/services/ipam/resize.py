@@ -1447,7 +1447,7 @@ async def _bump_dhcp_bundles_for_subnet(db: AsyncSession, subnet_id: uuid.UUID) 
     for server in servers:
         if server is None or server.id in seen:
             continue
-        # Agentless (Windows DHCP read-only) has no write path — skip.
+        # Agentless (Windows DHCP) servers poll for no bundle — skip.
         if is_agentless(server.driver):
             continue
         collect_wake(dhcp_server_channel(server.id))
