@@ -1380,6 +1380,14 @@ externalRedis:
   existingSecret: ""
   existingSecretPasswordKey: "password"
 
+# Restart the api and worker when an agent key given as `value` below
+# (lookingGlass, dnsAgents, dhcpAgents) changes, so they read the new one. Off
+# by default: a changed key then needs a restart of both by hand. The appliance
+# sets it. A key from an `existingSecret` is not watched either way.
+# The in-cluster agent pods (dnsAgents / dhcpAgents) are not restarted by it:
+# restart them too after changing a key.
+restartOnAgentKeyChange: false
+
 # Looking-glass collector pre-shared key (LG_AGENT_KEY). The api reads it from
 # a Secret, like the DNS / DHCP agent keys below: `existingSecret` (key
 # LG_AGENT_KEY) or, from `value`, the Secret the chart renders. Unset renders

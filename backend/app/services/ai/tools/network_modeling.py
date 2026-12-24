@@ -31,6 +31,9 @@ from app.models.overlay import (
 from app.models.ownership import Site
 from app.models.vrf import VRF
 from app.services.ai.tools.base import register_tool
+from app.services.dns.name_scope import classify_zone_name
+from app.services.dns.tld_registry import effective_registry
+from app.services.domain_refresh import whois_na_reason
 
 
 def _try_uuid(value: str) -> uuid.UUID | None:
@@ -209,7 +212,9 @@ class ListDomainsArgs(BaseModel):
         "List domain-registration rows. Distinct from DNS zones — "
         "this is the *registry* side of a name (registrar, expiry, "
         "DNSSEC, nameserver drift). Filterable by name / registrant "
-        "substring, expiring-soon window, or nameserver drift. Use "
+        "substring, expiring-soon window, or nameserver drift. "
+        "whois_state 'n/a' means no lookup is possible; whois_na_reason "
+        "says why (e.g. no_rdap_service for .edu). Use "
         "for questions about who registered example.com, when it "
         "expires, or which domains are about to lapse."
     ),
@@ -237,6 +242,7 @@ async def list_domains(db: AsyncSession, user: User, args: ListDomainsArgs) -> l
         stmt = stmt.where(Domain.nameserver_drift.is_(True))
     stmt = stmt.order_by(Domain.expires_at.asc().nullslast()).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
+    tlds = (await effective_registry(db)).tlds
     return [
         {
             "id": str(r.id),
@@ -251,6 +257,9 @@ async def list_domains(db: AsyncSession, user: User, args: ListDomainsArgs) -> l
             "expected_nameservers": list(r.expected_nameservers or []),
             "actual_nameservers": list(r.actual_nameservers or []),
             "whois_state": r.whois_state,
+            "whois_na_reason": whois_na_reason(
+                r.whois_state, classify_zone_name(r.name, tlds=tlds).scope
+            ),
             "customer_id": str(r.customer_id) if r.customer_id else None,
             "registrar_provider_id": (
                 str(r.registrar_provider_id) if r.registrar_provider_id else None

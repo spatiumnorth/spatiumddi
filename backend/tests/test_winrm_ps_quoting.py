@@ -18,6 +18,7 @@ import pytest
 
 from app.drivers import _winrm
 from app.drivers.dhcp import windows as dhcp_windows
+from app.drivers.dns import _windows_rrset
 from app.drivers.dns import windows as dns_windows
 from app.drivers.dns.base import RecordChange, RecordData
 
@@ -95,7 +96,12 @@ def test_dns_record_script_keeps_value_in_literal(value: str) -> None:
                 record=RecordData(name="h", record_type=rtype, value=value, ttl=60),
                 target_serial=1,
             )
-            script = dns_windows._ps_apply_record(change)
+            if rtype == "TXT":
+                script = _windows_rrset.rrset_block(
+                    0, "example.com", "h", rtype, [change.record], [change.record], 60
+                )
+            else:
+                script = dns_windows._ps_apply_record(change)
             _, rest = _literals(script)
             assert MARKER not in rest
 

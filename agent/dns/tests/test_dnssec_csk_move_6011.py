@@ -230,6 +230,13 @@ class Driver:
     moving: frozenset[str] = frozenset()
     retired = True
 
+    def __init__(self) -> None:
+        #: What the watch told it about each zone's signatures (#6139).
+        self.signatures: list[tuple[str, bool]] = []
+
+    def note_zone_signatures(self, zone: str, _view: str | None, present: bool) -> None:
+        self.signatures.append((zone, present))
+
     def has_retired_key(self, _zone_name: str) -> bool:
         return self.retired
 
@@ -262,6 +269,18 @@ def _run(g: guard_mod.DnssecGuard, clock: Clock, seconds: float, step: float = 5
     while clock.now < end:
         g.check()
         clock.now += step
+
+
+def test_a_start_is_told_which_zones_are_without_signatures() -> None:
+    """#6139: a start keeps a zone's signed copy, so it has to know which
+    copies have none."""
+    named, clock = Named(), Clock()
+    g, asked = _guard(named, clock)
+    _run(g, clock, 90)
+    assert asked and g.driver.signatures == [("ex.com", False)]
+    named.bare = False
+    g.check()
+    assert g.driver.signatures[-1] == ("ex.com", True)
 
 
 def test_a_signed_zone_is_left_alone() -> None:

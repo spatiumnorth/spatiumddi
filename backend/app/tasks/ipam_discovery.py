@@ -7,12 +7,13 @@ Three tasks:
   ``services.ipam.discovery.reconcile_subnet``, stamps
   ``Subnet.last_discovery_at``, and writes an audit row with the
   per-bucket counters.
-* ``dispatch_due_subnets`` — beat-fired every 60 s. Queues a
-  ``run_subnet_discovery`` per subnet whose ``discovery_enabled`` is
-  set and whose ``last_discovery_at`` is older than its per-subnet
-  ``discovery_interval_minutes`` (gating in the task, not in beat, so
-  interval changes in the UI take effect without restarting beat —
-  same pattern as the SNMP poller and the IPAM↔DNS auto-sync).
+* ``dispatch_due_subnets`` — beat-fired every 60 s, and again when a
+  scheduled sweep ends. Queues ``run_subnet_discovery`` for subnets whose
+  ``discovery_enabled`` is set and whose ``last_discovery_at`` is older than
+  its per-subnet ``discovery_interval_minutes`` (gating in the task, not in
+  beat, so interval changes in the UI take effect without restarting beat —
+  same pattern as the SNMP poller and the IPAM↔DNS auto-sync), oldest first
+  and only a few at a time (``sweep_queue``, #6123).
 * No janitor here — discovered rows are reclaimed by the stale-IP
   sweep (#45) / the existing trash + lease-cleanup paths.
 
@@ -23,13 +24,15 @@ refreshes ``last_seen_at``.
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.celery_app import celery_app
 from app.config import settings
@@ -37,8 +40,15 @@ from app.core.task_lock import single_flight
 from app.db import task_connect_args
 from app.models.audit import AuditLog
 from app.models.ipam import Subnet
-from app.services.ipam.discovery import pack_ranges, reconcile_subnet, sweep_subnet
-from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.discovery import (
+    SweepAborted,
+    pack_ranges,
+    reconcile_subnet,
+    sweep_subnet,
+)
+from app.services.ipam.probe_policy import ProbeVerdict, resolve_probe_policy
+from app.services.ipam.sweep_budget import SweepBusy
+from app.services.ipam.sweep_queue import SweepQueue
 
 logger = structlog.get_logger(__name__)
 
@@ -46,6 +56,45 @@ logger = structlog.get_logger(__name__)
 # is hashtext(subnet_id); this int just separates the keyspace from any other
 # two-int advisory lock in the app.
 _DISCOVERY_LOCK_NS = 0x1DA_D15C  # "IPAM DISC"
+
+
+# Longest an operator-asked sweep holds its worker slot waiting for other sweeps
+# before its first ping; past that it is queued again instead (#6123). Scheduled
+# sweeps wait where they are: only a few are ever out at once.
+_MAX_START_WAIT_S = 15.0
+_MAX_BUSY_DEFERS = 1000
+_STAMPED_SKIPS = frozenset({"do_not_probe", "unsweepable"})
+
+
+async def _skip_do_not_probe(
+    db: AsyncSession, subnet: Subnet, probe: ProbeVerdict
+) -> dict[str, Any]:
+    """Record a sweep withheld by the flag (#722)."""
+    subnet.last_discovery_at = datetime.now(UTC)
+    db.add(
+        AuditLog(
+            user_id=None,
+            user_display_name="system",
+            auth_source="system",
+            action="discover",
+            resource_type="subnet",
+            resource_id=str(subnet.id),
+            resource_display=str(subnet.network),
+            result="skipped",
+            new_value={"skipped": "do_not_probe", **probe.as_dict()},
+        )
+    )
+    await db.commit()
+    logger.info(
+        "ipam.discovery.skipped_do_not_probe",
+        subnet_id=str(subnet.id),
+        network=str(subnet.network),
+        source=probe.source,
+    )
+    # ``reason`` stays the machine-readable skip code, as on every other skip
+    # path here; the verdict rides in its own key so its free-text ``reason``
+    # cannot shadow it.
+    return {"status": "skipped", "reason": "do_not_probe", "do_not_probe": probe.as_dict()}
 
 
 async def _run_subnet_discovery_async(
@@ -59,8 +108,11 @@ async def _run_subnet_discovery_async(
         subnet_id = uuid.UUID(subnet_id_str)
     except (ValueError, TypeError):
         return {"status": "skipped", "reason": "bad_subnet_id"}
+    # The lock has a connection to itself, outside any transaction, so that the
+    # session can commit before a sweep that may run for minutes (#6123).
     try:
-        async with factory() as db:
+        async with engine.connect() as lock_conn, factory() as db:
+            await lock_conn.execution_options(isolation_level="AUTOCOMMIT")
             # Per-subnet session advisory lock: the dispatcher gates on
             # last_discovery_at, which is only stamped at completion, so a sweep
             # slower than the 60s beat tick gets re-dispatched while still
@@ -68,7 +120,7 @@ async def _run_subnet_discovery_async(
             # collide on uq_ip_address_subnet_address, aborting one whole commit.
             # try-lock and bow out if another run holds it (#515). Released when
             # engine.dispose() closes the connection in the finally below.
-            locked = await db.scalar(
+            locked = await lock_conn.scalar(
                 text("SELECT pg_try_advisory_lock(:ns, hashtext(:sid))"),
                 {"ns": _DISCOVERY_LOCK_NS, "sid": subnet_id_str},
             )
@@ -107,37 +159,54 @@ async def _run_subnet_discovery_async(
             # is being deliberately withheld rather than silently failing.
             probe = await resolve_probe_policy(db, subnet)
             if probe.blocked:
-                subnet.last_discovery_at = datetime.now(UTC)
-                db.add(
-                    AuditLog(
-                        user_id=None,
-                        user_display_name="system",
-                        auth_source="system",
-                        action="discover",
-                        resource_type="subnet",
-                        resource_id=str(subnet.id),
-                        resource_display=str(subnet.network),
-                        result="skipped",
-                        new_value={"skipped": "do_not_probe", **probe.as_dict()},
-                    )
-                )
-                await db.commit()
-                logger.info(
-                    "ipam.discovery.skipped_do_not_probe",
-                    subnet_id=subnet_id_str,
-                    network=str(subnet.network),
-                    source=probe.source,
-                )
-                # ``reason`` stays the machine-readable skip code, as on
-                # every other skip path here; the verdict rides in its own
-                # key so its free-text ``reason`` cannot shadow it.
-                return {
-                    "status": "skipped",
-                    "reason": "do_not_probe",
-                    "do_not_probe": probe.as_dict(),
-                }
+                return await _skip_do_not_probe(db, subnet, probe)
 
-            sweep = await sweep_subnet(str(subnet.network))
+            scheduled = dispatched_at is not None
+            stop: list[str | ProbeVerdict] = []
+            was_enabled = subnet.discovery_enabled
+
+            async def still_wanted() -> bool:
+                # A session of its own: this one would hand back the rows it
+                # already holds.
+                async with factory() as check:
+                    row = await check.get(Subnet, subnet_id)
+                    if row is None or row.deleted_at is not None:
+                        stop.append("subnet_missing")
+                    elif scheduled and was_enabled and not row.discovery_enabled:
+                        stop.append("discovery_disabled")
+                    else:
+                        verdict = await resolve_probe_policy(check, row)
+                        if verdict.blocked:
+                            stop.append(verdict)
+                return not stop
+
+            network = str(subnet.network)
+            # Nothing is held open in the database while the sweep runs.
+            await db.commit()
+            try:
+                sweep = await sweep_subnet(
+                    network,
+                    max_start_wait=None if scheduled else _MAX_START_WAIT_S,
+                    first_in_line=not scheduled,
+                    still_wanted=still_wanted,
+                )
+                if sweep is not None:
+                    await still_wanted()  # deleted since the last step?
+                    if "subnet_missing" in stop:
+                        raise SweepAborted
+            except SweepBusy as busy:
+                logger.info(
+                    "ipam.discovery.deferred", subnet_id=subnet_id_str, wait_s=round(busy.wait)
+                )
+                return {"status": "deferred", "reason": "sweeps_busy", "wait": busy.wait}
+            except SweepAborted:
+                why = stop[0]
+                if isinstance(why, ProbeVerdict):
+                    await db.refresh(subnet)
+                    return await _skip_do_not_probe(db, subnet, why)
+                logger.info("ipam.discovery.stopped", subnet_id=subnet_id_str, reason=why)
+                return {"status": "skipped", "reason": why}
+            await db.refresh(subnet)
             if sweep is None:
                 # IPv6 or larger than MAX_SWEEP_HOSTS — stamp the run so
                 # the dispatcher doesn't re-pick it every tick, but do no
@@ -199,13 +268,40 @@ async def _run_subnet_discovery_async(
 )
 @single_flight(lambda subnet_id_str, dispatched_at=None: subnet_id_str)
 def run_subnet_discovery(
-    self: Any, subnet_id_str: str, dispatched_at: str | None = None  # noqa: ARG001
+    self: Any, subnet_id_str: str, dispatched_at: str | None = None
 ) -> dict[str, Any]:
     """Sweep one subnet + reconcile. Invoked on-demand and by the beat
     dispatcher (which passes ``dispatched_at``, an ISO timestamp, so a copy
     queued behind a running sweep skips once that sweep has stamped the
     subnet — #4432)."""
-    return asyncio.run(_run_subnet_discovery_async(subnet_id_str, dispatched_at))
+    scheduled = dispatched_at is not None
+    queue = SweepQueue()
+    if scheduled and not queue.start(subnet_id_str):
+        # More were queued than there are places: the dispatcher will ask again.
+        queue.close()
+        logger.info("ipam.discovery.no_place", subnet_id=subnet_id_str)
+        return {"status": "skipped", "reason": "no_place"}
+    try:
+        with queue.renewing(subnet_id_str) if scheduled else nullcontext():
+            outcome = asyncio.run(_run_subnet_discovery_async(subnet_id_str, dispatched_at))
+    except Exception:
+        if scheduled:
+            queue.release(subnet_id_str, failed=True)
+            queue.close()
+        raise
+    if outcome.get("status") == "deferred":
+        raise self.retry(countdown=math.ceil(outcome["wait"]), max_retries=_MAX_BUSY_DEFERS)
+    if scheduled:
+        queue.release(subnet_id_str)
+        queue.close()
+        # The subnet was stamped, so the next due one can go now rather than at
+        # the next beat tick.
+        if outcome.get("status") == "ok" or outcome.get("reason") in _STAMPED_SKIPS:
+            try:
+                dispatch_due_subnets.delay()
+            except Exception as exc:  # noqa: BLE001 — the beat tick covers it
+                logger.warning("ipam.discovery.dispatch_enqueue_failed", error=str(exc))
+    return outcome
 
 
 async def _dispatch_due_async() -> int:
@@ -215,27 +311,35 @@ async def _dispatch_due_async() -> int:
     factory = async_sessionmaker(engine, expire_on_commit=False)
     queued = 0
     skipped_do_not_probe = 0
+    queue = SweepQueue()
     try:
+        room = queue.room()
+        if room == 0:
+            return 0
         async with factory() as db:
             now = datetime.now(UTC)
             rows = list(
                 (
                     await db.execute(
-                        select(Subnet).where(
+                        select(Subnet)
+                        .where(
                             Subnet.discovery_enabled.is_(True),
                             Subnet.deleted_at.is_(None),
                         )
+                        .order_by(Subnet.last_discovery_at.asc().nulls_first())
                     )
                 )
                 .scalars()
                 .all()
             )
             for s in rows:
+                if queued >= room:
+                    break
                 interval = max(5, s.discovery_interval_minutes)
                 due = s.last_discovery_at is None or s.last_discovery_at <= now - timedelta(
                     minutes=interval
                 )
-                if not due:
+                if not due or queue.waiting(str(s.id)):
                     continue
                 # Don't even queue a suppressed subnet (#722). The task
                 # re-checks and would bail anyway; skipping here keeps a
@@ -245,10 +349,13 @@ async def _dispatch_due_async() -> int:
                 if (await resolve_probe_policy(db, s)).blocked:
                     skipped_do_not_probe += 1
                     continue
+                if not queue.take(str(s.id)):
+                    continue  # another dispatcher got there first
                 try:
                     run_subnet_discovery.delay(str(s.id), now.isoformat())
                     queued += 1
                 except Exception as exc:  # noqa: BLE001 — broker down? give up quietly
+                    queue.release(str(s.id))
                     logger.warning("ipam.discovery.dispatch_enqueue_failed", error=str(exc))
                     break
         if skipped_do_not_probe:
@@ -258,12 +365,13 @@ async def _dispatch_due_async() -> int:
             )
         return queued
     finally:
+        queue.close()
         await engine.dispose()
 
 
 @celery_app.task(name="app.tasks.ipam_discovery.dispatch_due_subnets", bind=True)
 def dispatch_due_subnets(self: Any) -> int:  # noqa: ARG001
-    """Beat-fired sweep — queues ``run_subnet_discovery`` per due subnet."""
+    """Beat-fired sweep — queues ``run_subnet_discovery`` for due subnets."""
     return asyncio.run(_dispatch_due_async())
 
 

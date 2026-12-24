@@ -49,6 +49,7 @@ from app.api.v1.dns.router import ServerOptionsUpdate as _ServerOptionsUpdate
 from app.api.v1.dns.router import TrustAnchorCreate as _TrustAnchorCreate
 from app.core import maintenance_mode
 from app.core.config_text import has_control_chars, reject_control_chars
+from app.core.json_equality import json_equal
 from app.core.permissions import is_effective_superadmin
 from app.models.auth import User
 from app.services.ai.operations import (
@@ -276,7 +277,7 @@ async def _apply_update_conformity_policy(
 
     applied: dict[str, Any] = {}
     for key, value in changes.items():
-        if getattr(p, key) != value:
+        if not json_equal(getattr(p, key), value):
             setattr(p, key, value)
             applied[key] = value
     if "enabled" in applied and not p.enabled:
@@ -2426,7 +2427,10 @@ async def _dhcp_import_pull(db: AsyncSession, args: CommitDHCPImportArgs) -> Any
 def _dhcp_preview_text(preview: Any) -> str:
     return (
         f"Import {len(preview.scopes)} scope(s) / {preview.total_pools} pool(s) / "
-        f"{preview.total_reservations} reservation(s) from {preview.source}"
+        f"{preview.total_reservations} reservation(s) from {preview.source}. "
+        # #6197 — this path never enables them: Windows is still serving.
+        "New scopes are imported disabled; an operator enables each one once the "
+        "source server has stopped answering for it, or uses the guided Windows cutover."
     )
 
 
@@ -2474,6 +2478,9 @@ async def _apply_commit_dhcp_import(
         "subnets_created": result.total_subnets_created,
         "pools_created": result.total_pools_created,
         "reservations_created": result.total_reservations_created,
+        # #6197 — carries "imported disabled", so the answer does not read as
+        # a server that is now serving.
+        "warnings": list(result.warnings)[:20],
     }
 
 
