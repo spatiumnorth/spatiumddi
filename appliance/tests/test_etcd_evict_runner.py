@@ -21,10 +21,13 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 SCRIPT = (
     Path(__file__).parent.parent / "mkosi.extra" / "usr" / "local" / "bin" / "spatium-etcd-evict"
@@ -501,3 +504,32 @@ def test_an_old_confirmation_does_not_excuse_a_failure(tmp_path: Path) -> None:
     _run(tmp_path, [SEED, M1], _request(EVICT_M3, rid="much-later"), unreadable=True)
     assert _rc(tmp_path) == 1
     assert _kept(tmp_path) == {"failed": "much-later"}
+
+
+@pytest.mark.parametrize("plant", ["fifo", "symlink"])
+def test_a_planted_state_file_is_not_read(tmp_path: Path, plant: str) -> None:
+    """The api and the supervisor can create names in release-state. A FIFO there
+    must not hold the run, and a link must not be followed: here it would hand
+    the runner a confirmation that excuses the failure."""
+    rs = tmp_path / "release-state"
+    rs.mkdir()
+    state = rs / "etcd-evict.state"
+    if plant == "fifo":
+        os.mkfifo(state)
+    else:
+        planted = tmp_path / "planted"
+        planted.write_text(f"id x\ngone {int(time.time())} ddipg-member-3\n")
+        state.symlink_to(planted)
+
+    def hung(signum, frame):
+        raise AssertionError("the runner blocked on the planted state file")
+
+    before = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(20)
+    try:
+        _run(tmp_path, [SEED, M1], _request(EVICT_M3), unreadable=True)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    assert _rc(tmp_path) == 1
+    assert not state.is_symlink() and state.is_file()

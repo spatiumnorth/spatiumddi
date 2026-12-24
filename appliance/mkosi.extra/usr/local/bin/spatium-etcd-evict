@@ -74,6 +74,7 @@ import os
 import re
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -391,9 +392,9 @@ def refused_before_proposing(err: str) -> bool:
 
 
 def unhealthy_cluster(err: str) -> bool:
-    """True when etcd refused a member change as "unhealthy cluster": it has
-    not been connected to enough members for long enough, which is usual just
-    after the lead moved and clears by itself (#6374)."""
+    """True when etcd refused a member change as "unhealthy cluster": the member
+    asked has not been connected to enough voters for the last 5 s (etcd's
+    HealthInterval), which can clear by itself (#6374)."""
     m = re.match(r"grpc-status 14: (.*)", err, re.S)
     return bool(m) and m.group(1).strip() == "etcdserver: unhealthy cluster"
 
@@ -402,14 +403,23 @@ def unhealthy_cluster(err: str) -> bool:
 
 def confirmed_gone() -> dict[str, float]:
     """{hostname: when etcd last agreed it has no member}, from the state's
-    `gone` lines, without those older than RECHECK_S."""
+    `gone` lines, without those older than RECHECK_S.
+
+    The api and the supervisor can create names in release-state, so only a
+    regular file of this runner's own user is read: never through a link, and
+    a FIFO planted there before the first run must not hold the run."""
     try:
-        text = STATE.read_text(encoding="utf-8", errors="replace")
+        fd = os.open(STATE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(fd, encoding="utf-8", errors="replace") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                return {}
+            text = fh.read(65536)
     except OSError:
         return {}
     now = time.time()
     out = {}
-    for m in re.finditer(r"(?m)^gone (\d+) (\S+)$", text):
+    for m in re.finditer(r"(?m)^gone (\d{1,12}) (\S+)$", text):
         if abs(now - int(m.group(1))) <= RECHECK_S:
             out[m.group(2)] = float(m.group(1))
     return out
@@ -739,7 +749,7 @@ def leave_self() -> int:
     So only an error showing that etcd never acted on the call refuses, with
     k3s left running (refused_before_proposing: curl never sent it, or etcd
     refused it before proposing). It refuses at once, except for "unhealthy
-    cluster", which clears by itself: that removal is proposed again for
+    cluster", which can clear by itself: that removal is proposed again for
     LEAVE_RETRY_S first (#6374). After any other error k3s is
     stopped and the survivor is asked, as after an accepted one. A timeout is
     the exception to "stopped at once": two members leaving together can drop
@@ -789,7 +799,7 @@ def leave_self() -> int:
     for m in mine:
         err = remove_member(int(m["ID"]))
         if err and (dropped_or_timed_out(err) or unhealthy_cluster(err)):
-            why = ("etcd proposed nothing, and this usually clears within seconds (#6374)"
+            why = ("etcd proposed nothing, and this can clear within seconds (#6374)"
                    if unhealthy_cluster(err)
                    else "another member change may have dropped it (#5594)")
             log(f"leave-self: removing this node's etcd member {describe(m)} answered {err}; "

@@ -459,7 +459,7 @@ def test_a_removal_that_never_lands_with_no_survivor_is_not_wiped(tmp_path: Path
     assert "not wiping" in log
 
 
-# ---- "unhealthy cluster" just after the lead moved (#6374) ------------------------
+# ---- "unhealthy cluster" on a removal (#6374) --------------------------------------
 
 
 def test_an_unhealthy_cluster_that_clears_is_proposed_again_with_k3s_running(
