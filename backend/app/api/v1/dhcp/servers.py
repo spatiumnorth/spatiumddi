@@ -68,7 +68,11 @@ from app.services.appliance.ownership import owning_appliance_for_dhcp_server
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
-from app.services.dhcp.deny_filter import deny_state, other_entries_warning
+from app.services.dhcp.deny_filter import (
+    deny_state,
+    other_entries_warning,
+    try_lock_deny_sync,
+)
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.stats import (
@@ -1437,7 +1441,17 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     # job; mac-block reconciliation is a best-effort piggy-back.
     mac_added = 0
     mac_removed = 0
-    if s.server_group_id is not None:
+    # #6281 — one deny-list sync per server at a time, locked before the
+    # blocks are read. The lock lasts until this request commits.
+    sync_mac = s.server_group_id is not None
+    if sync_mac and not await try_lock_deny_sync(db, s.id):
+        result.warnings.append(
+            f"{s.name}: a MAC block sync is already running, so this Sync left the Deny list to it."
+        )
+        sync_mac = False
+    if sync_mac:
+        # The sync that held the lock may have written these since the row was read.
+        await db.refresh(s, ["mac_blocks_pushed", "deny_filter_state", "deny_legacy_blocks"])
         now = datetime.now(UTC)
         mb_rows = list(
             (

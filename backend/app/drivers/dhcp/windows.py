@@ -500,8 +500,11 @@ def _ps_apply_deny_filter(ops: Sequence[dict[str, str]], enable: bool) -> str:
     ``Remove-DhcpServerv4Filter`` has no ``-List`` parameter. ``adopt``
     rewrites an entry's description with ``Add ... -Force``, which replaces it
     in place, so the address is never unblocked in between. Each op is tried
-    on its own and counted only if Windows accepted it. Values travel as a
-    base64 JSON payload, never as script text.
+    on its own and counted only if Windows accepted it. A refused op is not an
+    error when the list already holds what it asked for (no entry after a
+    remove, the same description after an add): the list is read back rather
+    than matching the error text, which Windows localises (#6281). Values
+    travel as a base64 JSON payload, never as script text.
     """
     payload = base64.b64encode(json.dumps(list(ops)).encode("utf-8")).decode("ascii")
     turn_on = "Set-DhcpServerv4FilterList -Deny $true" if enable else ""
@@ -513,7 +516,16 @@ foreach ($o in $ops) {{
         if ($o.op -eq 'remove') {{ Remove-DhcpServerv4Filter -MacAddress $o.mac; $removed++ }}
         elseif ($o.op -eq 'adopt') {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc -Force }}
         else {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc; $added++ }}
-    }} catch {{ $errors += "$($o.op) $($o.mac): $($_.Exception.Message)" }}
+    }} catch {{
+        $why = "$($_.Exception.Message)"
+        $done = $false
+        try {{
+            $now = @(Get-DhcpServerv4Filter -List Deny | Where-Object {{ $_.MacAddress -eq $o.mac }})
+            if ($o.op -eq 'remove') {{ $done = $now.Count -eq 0 }}
+            else {{ $done = $now.Count -eq 1 -and [string]$now[0].Description -ceq $o.desc }}
+        }} catch {{ }}  # the list cannot be read: report the refusal itself
+        if (-not $done) {{ $errors += "$($o.op) $($o.mac): $why" }}
+    }}
 }}
 {turn_on}
 [PSCustomObject]@{{ added = $added; removed = $removed; errors = $errors }} | ConvertTo-Json -Compress
@@ -1193,6 +1205,10 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
         an entry gets the marker if the address is blocked now, and is removed
         if it is not. Once the list has been read, only the rows whose change
         was refused stay (``legacy_pending``): the others are settled.
+
+        Callers hold the server's deny-sync lock
+        (``services.dhcp.deny_filter``) from before they read ``desired``, so
+        two syncs never work from the same list (#6281).
 
         SpatiumDDI never turns the list off. Filters are server-global on Windows, so this
         covers every scope.
