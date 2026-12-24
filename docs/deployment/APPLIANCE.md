@@ -4030,7 +4030,9 @@ back to the older release that keeps the appliance:
    `POST /api/v1/backup/pre-upgrade-snapshot/put-back` as a superadmin
    from the console that is still serving, with
    `{"confirm_filename": "<the snapshot's filename>",
-   "acknowledge_changes_lost": true}`. Both are required.
+   "acknowledge_changes_lost": true}`. Both are required, and so is your
+   `stepup_password` (or `stepup_totp_code`) in the same body
+   ([what asks](../features/SYSTEM_ADMIN.md#what-asks-you-to-confirm-again)).
 4. The snapshot is replayed in one transaction under the restore lock.
    Nothing migrates afterwards. The older release's pods start on the
    finished schema within about a minute, and the console you called it

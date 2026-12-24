@@ -1,0 +1,3 @@
+### Fixed
+
+- Downloading a full backup, restoring, downloading a stored backup from a destination, and adding or changing a backup destination now ask for your password again (an authenticator code for an account without a local password). A backup made with **Exclude secrets**, scheduled backups, **Run now** and **Test** do not ask. **Scripts need a change:** send `stepup_password` or `stepup_totp_code` with `POST /backup/create-and-download`, `POST /backup/restore`, `POST /backup/targets`, `PATCH /backup/targets/{id}`, the restore-from-destination and pre-upgrade put-back calls; a stored archive is now downloaded with `POST` (a `GET` answers 403). See "What asks you to confirm again" in the system administration guide.

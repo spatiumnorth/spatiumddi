@@ -38,6 +38,9 @@ import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
 import { isSecretsExcluded } from "./secretsExcluded";
 import { FormError } from "@/components/ui/form-error";
+import { Modal } from "@/components/ui/modal";
+import { StepUpSection } from "@/components/StepUpSection";
+import { stepUpBody } from "@/lib/stepup";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { disabledBecause } from "@/hooks/usePermissions";
@@ -528,11 +531,9 @@ function ArchiveList({
   // Download streams the archive bytes through the api (which
   // proxies the destination's ``download(filename)``) so operators
   // never need direct credentials for the underlying S3 / SCP /
-  // Azure account.
-  const downloadMut = useMutation({
-    mutationFn: (filename: string) =>
-      backupTargetsApi.downloadArchive(targetId, filename),
-  });
+  // Azure account. The api asks for the operator step-up, so the button
+  // opens a small dialog for it.
+  const [downloading, setDownloading] = useState<string | null>(null);
   const [restoring, setRestoring] = useState<string | null>(null);
 
   return (
@@ -619,20 +620,11 @@ function ArchiveList({
                   </span>
                   <button
                     type="button"
-                    onClick={() => downloadMut.mutate(a.filename)}
-                    disabled={
-                      downloadMut.isPending &&
-                      downloadMut.variables === a.filename
-                    }
+                    onClick={() => setDownloading(a.filename)}
                     title="Download to your computer"
-                    className="rounded p-1 hover:bg-accent disabled:opacity-50"
+                    className="rounded p-1 hover:bg-accent"
                   >
-                    {downloadMut.isPending &&
-                    downloadMut.variables === a.filename ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Download className="h-3 w-3" />
-                    )}
+                    <Download className="h-3 w-3" />
                   </button>
                   <button
                     type="button"
@@ -661,15 +653,17 @@ function ArchiveList({
           )}
         </>
       )}
-      {downloadMut.isError && (
-        <FormError className="mt-1 break-words text-destructive">
-          {formatApiError(downloadMut.error, "download failed")}
-        </FormError>
-      )}
       {deleteMut.isError && (
         <FormError className="mt-1 break-words text-destructive">
           {formatApiError(deleteMut.error, "delete failed")}
         </FormError>
+      )}
+      {downloading && (
+        <DownloadArchiveModal
+          targetId={targetId}
+          filename={downloading}
+          onClose={() => setDownloading(null)}
+        />
       )}
       {restoring && (
         <RestoreFromArchiveModal
@@ -688,6 +682,79 @@ function ArchiveList({
   );
 }
 
+/** The step-up fields that were filled in; none leaves the server to ask. */
+function enteredStepUp(password: string, totp: string) {
+  return password || totp ? stepUpBody(password, totp) : {};
+}
+
+function DownloadArchiveModal({
+  targetId,
+  filename,
+  onClose,
+}: {
+  targetId: string;
+  filename: string;
+  onClose: () => void;
+}) {
+  const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
+  const downloadMut = useMutation({
+    mutationFn: () =>
+      backupTargetsApi.downloadArchive(
+        targetId,
+        filename,
+        stepUpBody(password, totp),
+      ),
+    onSuccess: onClose,
+  });
+  return (
+    <Modal title="Download archive" onClose={onClose}>
+      <form
+        className="space-y-3 text-sm"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!downloadMut.isPending) downloadMut.mutate();
+        }}
+      >
+        <p className="break-all font-mono text-xs">{filename}</p>
+        <StepUpSection
+          reason="A stored backup holds the whole install, its keys included. Confirm it is you."
+          password={password}
+          onPassword={setPassword}
+          totp={totp}
+          onTotp={setTotp}
+        />
+        {downloadMut.isError && (
+          <FormError className="break-words text-xs text-destructive">
+            {formatApiError(downloadMut.error, "download failed")}
+          </FormError>
+        )}
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={downloadMut.isPending}
+            className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+          >
+            {downloadMut.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {downloadMut.isPending ? "Downloading…" : "Download"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 function RestoreFromArchiveModal({
   targetId,
   filename,
@@ -701,6 +768,8 @@ function RestoreFromArchiveModal({
 }) {
   const [passphrase, setPassphrase] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
   const [mode, setMode] = useState<"full" | "selective">("full");
   const [sections, setSections] = useState<string[]>([]);
   // The archive's dump format, read once for the archive picked (#2222):
@@ -732,6 +801,7 @@ function RestoreFromArchiveModal({
         passphrase,
         confirmation_phrase: confirm,
         sections: mode === "selective" ? sections : null,
+        ...stepUpBody(password, totp),
       });
     },
     onSuccess: (data) => onSuccess(data.warnings ?? []),
@@ -874,6 +944,13 @@ function RestoreFromArchiveModal({
               autoComplete="off"
             />
           </Field>
+          <StepUpSection
+            reason="A restore replaces this install's data. Confirm it is you."
+            password={password}
+            onPassword={setPassword}
+            totp={totp}
+            onTotp={setTotp}
+          />
           {restoreMut.isError && (
             <FormError className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
               {formatApiError(restoreMut.error, "restore failed")}
@@ -987,6 +1064,8 @@ function TargetFormModal({
     staleTime: 60_000,
   });
 
+  const [stepUpPassword, setStepUpPassword] = useState("");
+  const [stepUpTotp, setStepUpTotp] = useState("");
   const [name, setName] = useState(existing?.name ?? "");
   const [description, setDescription] = useState(existing?.description ?? "");
   const [kind, setKind] = useState(existing?.kind ?? "local_volume");
@@ -1191,6 +1270,7 @@ function TargetFormModal({
           ...sharedFields,
           kind,
           passphrase,
+          ...enteredStepUp(stepUpPassword, stepUpTotp),
         } as BackupTargetCreate;
         return backupTargetsApi.create(body);
       }
@@ -1235,7 +1315,10 @@ function TargetFormModal({
         body.passphrase = passphrase;
       }
       if (Object.keys(body).length === 0) return null;
-      return backupTargetsApi.update(existing!.id, body);
+      return backupTargetsApi.update(existing!.id, {
+        ...body,
+        ...enteredStepUp(stepUpPassword, stepUpTotp),
+      });
     },
     onSuccess: onSaved,
     onError: (err: Error) => setError(formatApiError(err, "save failed")),
@@ -1403,6 +1486,7 @@ function TargetFormModal({
           >
             <input
               type="password"
+              autoComplete="new-password"
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
@@ -1564,6 +1648,14 @@ function TargetFormModal({
             />
             Enabled (the schedule fires)
           </label>
+
+          <StepUpSection
+            reason="A destination is where backups of the whole install are sent. Confirm it is you."
+            password={stepUpPassword}
+            onPassword={setStepUpPassword}
+            totp={stepUpTotp}
+            onTotp={setStepUpTotp}
+          />
 
           {error && (
             <FormError className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">

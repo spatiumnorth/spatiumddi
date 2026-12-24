@@ -486,6 +486,17 @@ annotate a handler, then re-record with
 See [`features/AUTH.md`](features/AUTH.md) for the full auth provider,
 MFA, and session model.
 
+### Calls that ask for the password again
+
+Some calls hand out something that outlives the session, or load it, so the
+bearer token alone is not enough: the request body also carries
+`stepup_password` (an account with a local password) or `stepup_totp_code` (an
+account without one). This applies to API tokens as to sessions, and it is the
+token owner's password or code. Without it the answer is `403` with
+`X-Stepup-Required: true`; a wrong one is `403` without the header, and five
+wrong ones in 15 minutes are answered `429`. The backup calls that need it are
+listed in [`features/SYSTEM_ADMIN.md`](features/SYSTEM_ADMIN.md#what-asks-you-to-confirm-again).
+
 ---
 
 ## 4. Authorization (RBAC)

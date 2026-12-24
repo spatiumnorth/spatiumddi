@@ -3352,6 +3352,20 @@ export interface BackupManifestPreviewResponse {
   secrets_excluded?: boolean;
 }
 
+/** The operator step-up: a local account's password, or an authenticator
+ *  code for an account with none (build it with ``stepUpBody``). */
+export interface StepUpFields {
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
+}
+
+function appendStepUp(fd: FormData, stepUp?: StepUpFields) {
+  if (stepUp?.stepup_password)
+    fd.append("stepup_password", stepUp.stepup_password);
+  if (stepUp?.stepup_totp_code)
+    fd.append("stepup_totp_code", stepUp.stepup_totp_code);
+}
+
 export const backupApi = {
   /**
    * Build a backup archive on the backend and download it as a zip.
@@ -3364,11 +3378,14 @@ export const backupApi = {
     passphrase: string,
     passphraseHint: string,
     excludeSecrets: boolean = false,
+    /** Needed unless ``excludeSecrets``: the archive carries the keys. */
+    stepUp?: StepUpFields,
   ): Promise<void> => {
     const fd = new FormData();
     fd.append("passphrase", passphrase);
     fd.append("passphrase_hint", passphraseHint);
     if (excludeSecrets) fd.append("exclude_secrets", "true");
+    else appendStepUp(fd, stepUp);
     let res;
     try {
       res = await api.post<Blob>("/backup/create-and-download", fd, {
@@ -3421,6 +3438,11 @@ export const backupApi = {
     return res.data;
   },
 
+  /** Check the step-up of a restore before uploading its archive. The
+   *  restore asks for the same answer again. */
+  restorePreflight: (stepUp: StepUpFields) =>
+    api.post<void>("/backup/restore/preflight", stepUp).then((r) => r.data),
+
   /** Apply a backup archive to the running install. Hard overwrite
    *  by default; pass a non-empty ``sections`` list for selective
    *  restore (Phase 2b). Operator must type
@@ -3430,6 +3452,7 @@ export const backupApi = {
     passphrase: string,
     confirmationPhrase: string,
     sections?: string[],
+    stepUp?: StepUpFields,
   ): Promise<BackupRestoreResponse> => {
     const fd = new FormData();
     fd.append("archive", file);
@@ -3438,6 +3461,7 @@ export const backupApi = {
     if (sections && sections.length > 0) {
       fd.append("sections", sections.join(","));
     }
+    appendStepUp(fd, stepUp);
     const res = await api.post<BackupRestoreResponse>("/backup/restore", fd, {
       headers: { "Content-Type": "multipart/form-data" },
     });
@@ -3551,7 +3575,7 @@ export interface BackupTarget {
   modified_at: string;
 }
 
-export interface BackupTargetCreate {
+export interface BackupTargetCreate extends StepUpFields {
   name: string;
   description?: string;
   kind: string;
@@ -3565,7 +3589,7 @@ export interface BackupTargetCreate {
   write_only?: boolean;
 }
 
-export interface BackupTargetUpdate {
+export interface BackupTargetUpdate extends StepUpFields {
   name?: string;
   description?: string;
   enabled?: boolean;
@@ -3753,11 +3777,16 @@ export const backupTargetsApi = {
    * ``Content-Disposition`` for the filename, synthetic anchor
    * click.
    */
-  downloadArchive: async (id: string, filename: string): Promise<void> => {
+  downloadArchive: async (
+    id: string,
+    filename: string,
+    stepUp: StepUpFields,
+  ): Promise<void> => {
     let res;
     try {
-      res = await api.get<Blob>(
+      res = await api.post<Blob>(
         `/backup/targets/${id}/archives/${encodeURIComponent(filename)}/download`,
+        stepUp,
         { responseType: "blob" },
       );
     } catch (err) {
@@ -3798,7 +3827,7 @@ export const backupTargetsApi = {
       passphrase: string;
       confirmation_phrase: string;
       sections?: string[] | null;
-    },
+    } & StepUpFields,
   ) =>
     api
       .post<{

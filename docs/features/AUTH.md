@@ -290,7 +290,7 @@ session alone doesn't prove and an SSO account has no local password.
   | Change password (`POST /auth/change-password`) | `400` | `change_password` |
   | Appliance delete and permanent delete | `403` | `appliance.delete_denied`, `appliance.permanent_delete_denied` |
   | Factory reset | `401` | `factory_reset_denied` |
-  | The operator step-up (secret reveals, API token mint and edit, superadmin grants) | `403` | the endpoint's own |
+  | The operator step-up (secret reveals, API token mint and edit, superadmin grants, [backup and restore](SYSTEM_ADMIN.md#what-asks-you-to-confirm-again)) | `403` | the endpoint's own |
   | Approval-control break-glass | `403` | the break-glass row |
   | MFA enrolment begin, disable, recovery-code regeneration | `403` | `mfa.enrol_begin`, `mfa.disable`, `mfa.recovery_regenerate` |
   | MFA enrolment verify (the first code) | `403` | none |

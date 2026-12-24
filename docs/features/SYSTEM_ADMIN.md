@@ -430,6 +430,47 @@ On Edit, an empty secret field keeps the stored secret while the destination sta
 
 **Factory Reset removes only what a section names.** A section never uses `TRUNCATE … CASCADE` (which would empty every table with a foreign key into the wiped one, whatever its `ON DELETE` rule — #1835). Tables nothing else references are truncated; the rest are deleted so `ON DELETE SET NULL` references are cleared and the referencing rows kept: a Tools reset leaves every IP address, DNS record and DHCP static in place. The one exception is a row that cannot exist without its parent (`ON DELETE CASCADE` — a DHCP scope without its subnet, a zone's DNSSEC keys): each section declares those, and the preview lists them as `<table> (cascade)` with the exact number of rows that go (an Integrations reset counts the records of integration-owned zones, not every record). The whole reset is one transaction, and a reset that a `RESTRICT` reference from a surviving row would break (IPAM while an integration, network device or multicast group still points at an IP space; Integrations while an operator's subnet sits under an integration-owned block) is refused with a 409 that names the referencing table and row count, and nothing is deleted.
 
+#### What asks you to confirm again
+
+These need the operator step-up as well as a superadmin: `stepup_password` (an
+account with a local password) or `stepup_totp_code` (an account without one,
+which must have enrolled two-factor). The console asks in the dialog.
+
+| Call | How the answer is sent |
+|---|---|
+| `POST /backup/create-and-download` without `exclude_secrets` | form fields |
+| `POST /backup/restore` (check it first with `POST /backup/restore/preflight`, JSON) | form fields |
+| `POST /backup/targets/{id}/archives/restore` | JSON body |
+| `POST /backup/targets/{id}/archives/{filename}/download` and `…/latest/download` | JSON body; a `GET` is refused |
+| `POST /backup/targets` | JSON body |
+| `PATCH /backup/targets/{id}` (except a change of only the drill schedule) | JSON body |
+| `POST /backup/pre-upgrade-snapshot/put-back` | JSON body |
+
+An **Exclude secrets** archive, scheduled backups, **Run now**, **Test**,
+listing, manifest previews, restore drills and deleting do not ask. A refusal
+is written to the audit log.
+
+A script reads the password from a file only it can read and hands it to
+`curl` on standard input, so it is in neither the command line nor the shell
+history:
+
+```bash
+# /etc/spatium/password, mode 0600, holds the password with no newline.
+# A JSON body:
+jq -Rn '{stepup_password: input}' < /etc/spatium/password |
+  curl -sS -f -o backup.zip \
+    -H "Authorization: Bearer $SPATIUM_TOKEN" \
+    -H "Content-Type: application/json" --data-binary @- \
+    https://spatium.example/api/v1/backup/targets/$TARGET_ID/archives/latest/download
+
+# A form (a new full backup):
+curl -sS -f -o backup.zip \
+  -H "Authorization: Bearer $SPATIUM_TOKEN" \
+  -F "passphrase=</etc/spatium/passphrase" \
+  -F "stepup_password=</etc/spatium/password" \
+  https://spatium.example/api/v1/backup/create-and-download
+```
+
 #### What's in the archive
 
 A single `.zip` per backup, named `spatiumddi-backup-{hostname}-{YYYYMMDD-HHMMSS}.zip`:
@@ -563,7 +604,7 @@ API can wipe the backups with the same key that made them. Marking a target
 |---|---|
 | Retention sweep | Skipped entirely — retention becomes the destination's own policy |
 | `DELETE /backup/targets/{id}/archives/{filename}` | 409, naming the reason |
-| `GET .../archives/latest/download` (pull mode) | 409 — there is nothing to list |
+| `POST .../archives/latest/download` (pull mode) | 409 — there is nothing to list |
 | Connection test | A refused delete is tolerated and reported as `probe_retained` |
 | Restore drill | `cannot_drill`, and recovery readiness reports the target **unverified** — never healthy |
 
@@ -749,15 +790,22 @@ Enterprise backup tooling (Veeam, Bacula, Commvault, a cron `curl`) wants to
 
 ```bash
 # One archive, conditionally. The second run returns 304 and transfers nothing.
-curl -sS -f -o backup.zip -D headers.txt \
+# /etc/spatium/password (mode 0600) is the token owner's password.
+jq -Rn '{stepup_password: input}' < /etc/spatium/password |
+  curl -sS -f -o backup.zip -D headers.txt \
      -H "Authorization: Bearer $SPATIUM_TOKEN" \
+     -H "Content-Type: application/json" --data-binary @- \
      -H "If-None-Match: $(cat etag.txt 2>/dev/null || echo '\"none\"')" \
      https://spatium.example/api/v1/backup/targets/$TARGET_ID/archives/latest/download
 grep -i '^etag:' headers.txt | cut -d' ' -f2- > etag.txt
 ```
 
-Three things to know about this pull:
+Four things to know about this pull:
 
+* **It is a `POST` carrying the token owner's password** (or an authenticator
+  code, which a scheduled job cannot produce, so use a local account). A `GET`
+  is refused with `403` and `X-Stepup-Required: true`
+  ([what asks](#what-asks-you-to-confirm-again)).
 * **The token must be unrestricted** (no scopes), and its owner a superadmin,
   which the route requires. A `read` token is refused: reading the destination
   is outbound, which `read` never does, and no write scope covers `/backup`.
@@ -815,7 +863,7 @@ A failed run also writes a `backup_target_run_failed` audit row, which audit for
 | Test a configured target's connection | `POST /backup/targets/{id}/test` |
 | List archives at a configured target | `GET /backup/targets/{id}/archives` |
 | Restore from any archive at a target | `POST /backup/targets/{id}/archives/restore` |
-| Download an archive from a target through the proxy | `GET /backup/targets/{id}/archives/{filename}/download` |
+| Download an archive from a target through the proxy | `POST /backup/targets/{id}/archives/{filename}/download` |
 
 The proxy-download endpoint streams `driver.download(filename)` straight back to the operator's browser, so SCP / S3 / Azure / SMB / FTP / GCS / WebDAV archives can be pulled to a laptop without giving the operator the destination credentials.
 
@@ -1798,11 +1846,11 @@ full-system snapshot with passphrase-wrapped secrets and 10 destination kinds.
 - **Cross-install secret rewrap** — restoring onto an install with a different `SECRET_KEY` rewraps every Fernet-encrypted column (22 columns across 16 tables + the `backup_target.config` JSONB blob). Same-install restores short-circuit. Closes the manual `SECRET_KEY` copy step that Phase 1 needed
 - **Alembic upgrade-on-restore + drift recovery** — restore detects schema-version skew and runs `alembic upgrade head` automatically when the source is on an older head. Drift-recovery branch handles the case where the dump's alembic_version row is stale relative to the dump's own schema (operator stamped head later, then restored an older backup): canonical "table already exists" error pattern is detected and recovered via `alembic stamp head`
 - **Exclude-secrets diagnostic mode** — checkbox on the build form switches to plain-format dump and post-processes the SQL text in memory to scrub every Fernet-encrypted column + `__enc__:`-prefixed JSONB field. Live database is never touched. For sharing snapshots with support / consultants without leaking integration credentials
-- **Restore from any archive at any destination** — pick destination → expand drawer → click Restore icon. Driver fetches the bytes via `download(filename)`; standard restore path takes over. Plus `GET /backup/targets/{id}/archives/{filename}/download` for proxy-download (operator pulls a remote archive without ever holding the destination's credentials) and `…/archives/latest/download` for one-shot "give me the newest" automation
+- **Restore from any archive at any destination** — pick destination → expand drawer → click Restore icon. Driver fetches the bytes via `download(filename)`; standard restore path takes over. Plus `POST /backup/targets/{id}/archives/{filename}/download` for proxy-download (operator pulls a remote archive without ever holding the destination's credentials) and `…/archives/latest/download` for one-shot "give me the newest" automation
 - **Audit + observability** — every backup creates / fails / restore-performed lands an audit row; `system.backup_completed` / `system.backup_failed` / `system.restore_performed` typed events fire via the existing webhook event-outbox + HMAC-signed POST + retry pipeline
 - **Restore drills** — scheduled proof that the archives are actually restorable, which is the failure nobody discovers until recovery day. A drill downloads a target's newest archive, replays it into a throwaway scratch database, runs a fixed assertion set (archive readable and a supported format version · the stored passphrase opens `secrets.enc` · the dump replays · the alembic head is one this build knows · core tables are populated · the audit chain verifies), then drops the scratch database. **The live database is never written to** — the scratch name is generated from a fixed prefix plus random hex, never from operator input, and is checked against the live database name before anything runs. Deliberately not built on the operator restore path, which takes a pre-restore safety dump and disposes the live engine's pool: correct for a deliberate restore, wrong for an unattended background check
   - Cadence is **separate from the backup schedule**, because replaying a full dump costs far more than taking a backup — weekly drills against nightly backups is the expected shape
   - Bounded and self-cleaning: a size ceiling (`SPATIUM_DRILL_MAX_DB_BYTES`, 20 GiB default) so a verification job can never fill the production volume, a stale-mutex escape so a killed worker can't stop a target drilling forever, and a reaper that drops orphaned scratch databases with no backend attached
   - `restore_drill_failed` alert fires only on a verdict *about the archive* — never on "the drill couldn't run at all", which would train operators to ignore the rule. A target with drills switched off reports as **unverified**, not healthy
   - Restore Drills tab on the Backup admin page, `GET/POST /backup/drills` (list · get · run-now · readiness), 2 Copilot tools
-- Endpoints: `POST /backup/create-and-download` · `POST /backup/restore` · `GET /backup/restore/last` · `POST /backup/targets` (CRUD + run-now + test) · `POST /backup/targets/{id}/archives/restore` · `GET /backup/targets/{id}/archives/{filename}/download` · `GET /backup/targets/{id}/archives/latest/download` · `GET /backup/drills`. UI lives at **Administration → Backup**
+- Endpoints: `POST /backup/create-and-download` · `POST /backup/restore` · `GET /backup/restore/last` · `POST /backup/targets` (CRUD + run-now + test) · `POST /backup/targets/{id}/archives/restore` · `POST /backup/targets/{id}/archives/{filename}/download` · `POST /backup/targets/{id}/archives/latest/download` · `GET /backup/drills`. UI lives at **Administration → Backup**

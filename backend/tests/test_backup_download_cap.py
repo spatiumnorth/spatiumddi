@@ -50,6 +50,9 @@ from app.services.backup.targets.scp import ScpDestination
 from app.services.backup.targets.smb import SmbDestination
 from app.services.backup.targets.webdav import WebDAVDestination
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 NAME = "spatiumddi-backup-20261023-120000.zip"
 CAP = 10
 CHUNK = 4
@@ -545,7 +548,7 @@ async def test_download_by_name_returns_the_archive(
     hdr = await _superadmin(db_session)
     target = await _target(db_session, tmp_path)
     (tmp_path / NAME).write_bytes(b"PK-archive")
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/{NAME}/download", headers=hdr
     )
     assert res.status_code == 200, res.text
@@ -565,7 +568,7 @@ async def test_download_by_name_past_the_cap_is_refused_before_reading(
     hdr = await _superadmin(db_session)
     target = await _target(db_session, tmp_path)
     (tmp_path / NAME).write_bytes(b"x" * (CAP + 1))
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/{NAME}/download", headers=hdr
     )
     assert res.status_code == 413, res.text
@@ -589,7 +592,7 @@ async def test_download_by_name_past_the_cap_without_a_listing_entry_is_413(
     hdr = await _superadmin(db_session)
     target = await _target(db_session, tmp_path)
     (tmp_path / NAME).write_bytes(b"x" * (CAP + 1))
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/{NAME}/download", headers=hdr
     )
     assert res.status_code == 413, res.text
@@ -602,7 +605,7 @@ async def test_latest_download_passes_the_cap(
     hdr = await _superadmin(db_session)
     target = await _target(db_session, tmp_path)
     (tmp_path / NAME).write_bytes(b"PK-latest")
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/latest/download", headers=hdr
     )
     assert res.status_code == 200, res.text

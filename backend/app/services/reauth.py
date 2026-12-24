@@ -56,12 +56,12 @@ class ReauthOutcome(Enum):
     PROVIDER_UNAVAILABLE = "provider_unavailable"  # directory could not answer (#1354)
 
 
-def _totp_ok(user: User, code: str | None) -> bool:
+def _totp_ok(user: User, code: str | None, *, at: datetime | None = None) -> bool:
     """True iff ``code`` is a currently-valid TOTP for an MFA-enrolled user."""
     if not code or not user.totp_enabled or user.totp_secret_encrypted is None:
         return False
     try:
-        return verify_totp(decrypt_secret(user.totp_secret_encrypted), code)
+        return verify_totp(decrypt_secret(user.totp_secret_encrypted), code, at=at)
     except Exception:  # noqa: BLE001 — a decrypt/parse failure is just "no"
         return False
 
@@ -88,8 +88,12 @@ def reverify_operator(
     *,
     password: str | None = None,
     totp_code: str | None = None,
+    totp_at: datetime | None = None,
 ) -> ReauthOutcome:
     """Re-confirm ``user`` for a sensitive action. See module docstring.
+
+    ``totp_at`` is when the request began to arrive, for a route whose answer
+    travels with a large upload: the code is judged at that moment.
 
     Never raises on a bad credential — returns an outcome so the caller keeps
     its own audit-on-denial + friction-sleep behaviour.
@@ -115,7 +119,7 @@ def reverify_operator(
     # the password check is never silently skipped for a credentialed account.
     if not user.totp_enabled:
         return ReauthOutcome.MFA_REQUIRED
-    if _totp_ok(user, totp_code):
+    if _totp_ok(user, totp_code, at=totp_at):
         return ReauthOutcome.OK
     return ReauthOutcome.BAD_CREDENTIAL
 

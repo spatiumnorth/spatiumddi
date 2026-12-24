@@ -24,6 +24,8 @@ import {
   clearRestoreInFlight,
 } from "@/lib/restoreInFlight";
 import { FormError } from "@/components/ui/form-error";
+import { StepUpSection } from "@/components/StepUpSection";
+import { stepUpBody } from "@/lib/stepup";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { BackupTargetsSection } from "./BackupTargetsSection";
 import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
@@ -153,10 +155,17 @@ function CreateBackupCard() {
   const [passphrase2, setPassphrase2] = useState("");
   const [hint, setHint] = useState("");
   const [excludeSecrets, setExcludeSecrets] = useState(false);
+  const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
 
   const downloadMut = useMutation({
     mutationFn: () =>
-      backupApi.createAndDownload(passphrase, hint, excludeSecrets),
+      backupApi.createAndDownload(
+        passphrase,
+        hint,
+        excludeSecrets,
+        excludeSecrets ? undefined : stepUpBody(password, totp),
+      ),
   });
 
   const passphraseTooShort = passphrase.length > 0 && passphrase.length < 8;
@@ -258,7 +267,16 @@ function CreateBackupCard() {
             or Helm, run it inside the api container or pod).
           </span>
         </label>
-        <div className="flex items-center gap-2">
+        {!excludeSecrets && (
+          <StepUpSection
+            reason="This archive holds the whole install, its keys included. Confirm it is you."
+            password={password}
+            onPassword={setPassword}
+            totp={totp}
+            onTotp={setTotp}
+          />
+        )}
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="submit"
             disabled={!canSubmit}
@@ -304,6 +322,8 @@ function RestoreBackupCard() {
   const [mode, setMode] = useState<"full" | "selective">("full");
   const [sections, setSections] = useState<string[]>([]);
   const [lockoutAck, setLockoutAck] = useState(false);
+  const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
 
   const previewMut = useMutation({
     mutationFn: (f: File) => backupApi.previewManifest(f),
@@ -327,14 +347,18 @@ function RestoreBackupCard() {
     retry: false,
   });
   const restoreMut = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       if (!file) throw new Error("no archive selected");
+      const stepUp = stepUpBody(password, totp);
+      // Before the archive is uploaded: a refusal here costs no upload.
+      await backupApi.restorePreflight(stepUp);
       markRestoreInFlight();
       return backupApi.restore(
         file,
         passphrase,
         confirm,
         mode === "selective" ? sections : undefined,
+        stepUp,
       );
     },
     onSuccess: (data) => {
@@ -522,7 +546,15 @@ function RestoreBackupCard() {
           />
         </Field>
 
-        <div className="flex items-center gap-2">
+        <StepUpSection
+          reason="A restore replaces this install's data. Confirm it is you."
+          password={password}
+          onPassword={setPassword}
+          totp={totp}
+          onTotp={setTotp}
+        />
+
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="submit"
             disabled={!canSubmit}

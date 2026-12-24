@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime
 from email.utils import format_datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -26,6 +26,7 @@ from sqlalchemy.orm import attributes
 
 from app.api.deps import DB, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthRoute
+from app.api.stepup import STEPUP_REQUIRED_HEADER, require_operator_stepup
 from app.core.content_disposition import content_disposition
 from app.core.crypto import decrypt_str, encrypt_str
 from app.core.demo_mode import forbid_in_demo_mode
@@ -34,7 +35,7 @@ from app.core.responses import ZipResponse
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget
-from app.services.api_token_scopes import token_outbound
+from app.services.api_token_scopes import token_outbound, token_write
 from app.services.backup import node_local
 from app.services.backup.archive import MAX_ARCHIVE_BYTES
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
@@ -227,6 +228,8 @@ class BackupTargetCreate(BaseModel):
     retention_keep_last_n: int | None = Field(default=None, ge=1, le=10_000)
     retention_keep_days: int | None = Field(default=None, ge=1, le=10_000)
     write_only: bool = False
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
 
     @field_validator("kind")
     @classmethod
@@ -260,6 +263,13 @@ class BackupTargetUpdate(BaseModel):
     write_only: bool | None = None
     drill_enabled: bool | None = None
     drill_cron: str | None = Field(default=None, max_length=120)
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+# A change of these alone cannot move an archive or a credential, so it does
+# not ask for the step-up: the restore-drill schedule of the target.
+_NO_STEPUP_UPDATE_KEYS = frozenset({"drill_enabled", "drill_cron"})
 
 
 class BackupTargetResponse(BaseModel):
@@ -383,6 +393,18 @@ async def create_target(
     body: BackupTargetCreate, db: DB, current_user: SuperAdmin
 ) -> BackupTargetResponse:
     forbid_in_demo_mode("Backup target creation is disabled")
+    # Before the destination is checked or contacted: a new destination is
+    # where every later backup, keys included, is sent.
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="create",
+        resource_type="backup_target",
+        resource_id="?",
+        resource_display=body.name,
+    )
     if body.retention_keep_last_n is not None and body.retention_keep_days is not None:
         raise HTTPException(
             status_code=422,
@@ -483,6 +505,7 @@ async def create_target(
                 "enabled": body.enabled,
                 "schedule_cron": body.schedule_cron,
                 "write_only": write_only,
+                "stepup_method": method,
             },
         )
     )
@@ -598,7 +621,19 @@ async def update_target(
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
 
-    payload = body.model_dump(exclude_unset=True)
+    payload = body.model_dump(exclude_unset=True, exclude={"stepup_password", "stepup_totp_code"})
+    method: str | None = None
+    if set(payload) - _NO_STEPUP_UPDATE_KEYS:
+        method = await require_operator_stepup(
+            db,
+            current_user,
+            password=body.stepup_password,
+            totp_code=body.stepup_totp_code,
+            action="update",
+            resource_type="backup_target",
+            resource_id=str(row.id),
+            resource_display=row.name,
+        )
     # What the row held before this edit, for the audit diff (#3697).
     before = {k: getattr(row, k, None) for k in payload if k not in ("passphrase", "config")}
     # A driver can force ``write_only`` whatever the form sent.
@@ -804,6 +839,8 @@ async def update_target(
             new_value["config_keys_changed"] = config_keys_changed
         if secrets_cleared:
             new_value["config_fields_cleared"] = secrets_cleared
+        if method:
+            new_value["stepup_method"] = method
         db.add(
             AuditLog(
                 action="update",
@@ -1027,7 +1064,81 @@ async def list_target_archives(
     ]
 
 
-@router.get(
+class ArchiveDownloadRequest(BaseModel):
+    """The operator step-up of an archive download."""
+
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+async def _confirm_download(
+    db: DB,
+    user: Any,
+    row: BackupTarget,
+    body: ArchiveDownloadRequest | None,
+    *,
+    filename: str,
+) -> str:
+    """The step-up in front of every read of a stored archive's bytes."""
+    body = body or ArchiveDownloadRequest()
+    return await require_operator_stepup(
+        db,
+        user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="backup_archive_downloaded",
+        resource_type="backup_target",
+        resource_id=str(row.id),
+        resource_display=f"{row.name}: {filename}",
+    )
+
+
+async def _audit_download(
+    db: DB, user: Any, row: BackupTarget, *, filename: str, method: str
+) -> None:
+    db.add(
+        AuditLog(
+            action="backup_archive_downloaded",
+            resource_type="backup_target",
+            resource_id=str(row.id),
+            resource_display=row.name,
+            user_id=user.id,
+            user_display_name=user.username,
+            result="success",
+            new_value={"filename": filename, "stepup_method": method},
+        )
+    )
+    await db.commit()
+
+
+async def _refuse_get_download(
+    db: DB, user: Any, target_id: uuid.UUID, *, filename: str
+) -> NoReturn:
+    """A GET carries no body, so it cannot carry the step-up: refuse it the
+    way an omitted step-up is refused, and say which method to use."""
+    row = await db.get(BackupTarget, target_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="backup target not found")
+    try:
+        await _confirm_download(db, user, row, None, filename=filename)
+    except HTTPException as exc:
+        if (exc.headers or {}).get(STEPUP_REQUIRED_HEADER):
+            exc.detail = f"{exc.detail} Send it in the body of a POST to this same address."
+        raise
+    raise RuntimeError("a step-up with no answer was accepted")  # pragma: no cover
+
+
+@router.get("/{target_id}/archives/latest/download", status_code=403, response_model=None)
+@token_outbound
+async def download_latest_target_archive_unconfirmed(
+    target_id: uuid.UUID, db: DB, current_user: SuperAdmin
+) -> None:
+    """Refused: downloading an archive needs the operator step-up, so use
+    ``POST`` on this path."""
+    await _refuse_get_download(db, current_user, target_id, filename="latest")
+
+
+@router.post(
     "/{target_id}/archives/latest/download",
     # ``response_class`` REPLACES the documented application/json (#921);
     # a ``responses={200: {"content": ...}}`` entry merges with it instead,
@@ -1035,12 +1146,13 @@ async def list_target_archives(
     response_class=ZipResponse,
     responses={200: {"description": "Backup archive"}},
 )
-@token_outbound
+@token_write("Hands out a whole stored archive; SuperAdmin only, behind the operator step-up")
 async def download_latest_target_archive(
     target_id: uuid.UUID,
     db: DB,
     current_user: SuperAdmin,
     request: Request,
+    body: ArchiveDownloadRequest | None = None,
 ):
     """One-shot 'give me the newest archive at this target'
     download (issue #117 Phase 3). Resolves to the same code path
@@ -1050,10 +1162,11 @@ async def download_latest_target_archive(
 
     This is the pull-mode entry point (#989 item 4): an external backup
     tool (Veeam, Bacula, a cron ``curl``) fetches from here with an API
-    token owned by a superadmin. The token must be unrestricted (no
-    scopes): reading the destination is outbound, which ``@token_outbound``
-    refuses to ``read``, and no write scope covers ``/backup`` (#3302).
-    ``allowed_paths`` cannot narrow it; that column is reserved.
+    token owned by a superadmin, sending that account's step-up
+    (``stepup_password`` / ``stepup_totp_code``) in the POST body. The token
+    must be unrestricted (no scopes): this is a write method to the scope
+    gate and no write scope covers ``/backup`` (#3302). ``allowed_paths``
+    cannot narrow it; that column is reserved.
 
     It is conditional. Archive filenames are timestamped and the bytes
     under a given name never change, so the filename *is* a strong
@@ -1067,6 +1180,7 @@ async def download_latest_target_archive(
     row = await db.get(BackupTarget, target_id)
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
+    method = await _confirm_download(db, current_user, row, body, filename="latest")
     if row.write_only:
         raise HTTPException(
             status_code=409,
@@ -1125,6 +1239,7 @@ async def download_latest_target_archive(
     except BackupDestinationError as exc:
         raise await _archive_miss(db, row, newest.filename, exc) from exc
     _enforce_download_size(len(archive_bytes), filename=newest.filename)
+    await _audit_download(db, current_user, row, filename=newest.filename, method=method)
 
     def _iter():
         yield archive_bytes
@@ -1144,7 +1259,17 @@ async def download_latest_target_archive(
     )
 
 
-@router.get(
+@router.get("/{target_id}/archives/{filename}/download", status_code=403, response_model=None)
+@token_outbound
+async def download_target_archive_unconfirmed(
+    target_id: uuid.UUID, filename: str, db: DB, current_user: SuperAdmin
+) -> None:
+    """Refused: downloading an archive needs the operator step-up, so use
+    ``POST`` on this path."""
+    await _refuse_get_download(db, current_user, target_id, filename=_archive_name(filename))
+
+
+@router.post(
     "/{target_id}/archives/{filename}/download",
     # ``response_class`` REPLACES the documented application/json (#921);
     # a ``responses={200: {"content": ...}}`` entry merges with it instead,
@@ -1152,13 +1277,14 @@ async def download_latest_target_archive(
     response_class=ZipResponse,
     responses={200: {"description": "Backup archive"}},
 )
-@token_outbound
+@token_write("Hands out a whole stored archive; SuperAdmin only, behind the operator step-up")
 async def download_target_archive(
     target_id: uuid.UUID,
     filename: str,
     db: DB,
     current_user: SuperAdmin,
     request: Request,
+    body: ArchiveDownloadRequest | None = None,
 ):
     """Stream a stored archive back to the operator's browser as a
     zip download. Works the same way for every destination kind —
@@ -1175,6 +1301,7 @@ async def download_target_archive(
         raise HTTPException(status_code=404, detail="backup target not found")
     driver = get_destination(row.kind)
     safe_name = _archive_name(filename)
+    method = await _confirm_download(db, current_user, row, body, filename=safe_name)
     etag = format_etag(safe_name)
     # **The conditional check has to come AFTER the archive is resolved.**
     #
@@ -1214,6 +1341,7 @@ async def download_target_archive(
             status_code=304,
             headers={"ETag": etag, "Cache-Control": "private, no-cache"},
         )
+    await _audit_download(db, current_user, row, filename=safe_name, method=method)
 
     def _iter():
         yield archive_bytes
@@ -1308,6 +1436,8 @@ class RestoreFromArchiveBody(BaseModel):
     #: for selective restore. Empty / None → full hard-overwrite
     #: restore (Phase 1 behaviour).
     sections: list[str] | None = None
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
     #: Override the refusal to restore an archive whose schema head this
     #: build doesn't know. Exists for the A/B-rollback case, where the
     #: operator rolled back *because* the newer build broke and would
@@ -1326,9 +1456,9 @@ async def restore_from_archive(
     """Pull ``filename`` from the destination, decrypt + replay
     via the same code path as ``POST /backup/restore`` (Phase 1a).
     Operator types the passphrase even though the target stores
-    one — symmetric with the upload-based restore + proves the
-    operator knows the key, so a stolen session token can't roll
-    back the install on a hunch.
+    one — symmetric with the upload-based restore. It needs the
+    operator step-up (``stepup_password`` / ``stepup_totp_code``), checked
+    before anything is fetched from the destination.
     """
     _archive_name(body.filename)
     # #4678 — same refusal as POST /backup/restore.
@@ -1340,6 +1470,16 @@ async def restore_from_archive(
     row = await db.get(BackupTarget, target_id)
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="backup_restored",
+        resource_type="backup_target",
+        resource_id=str(row.id),
+        resource_display=f"{row.name}: {body.filename}",
+    )
     driver = get_destination(row.kind)
     try:
         plain_config = decrypt_config_secrets(driver, row.config)
@@ -1404,6 +1544,7 @@ async def restore_from_archive(
                 result="success",
                 new_value={
                     "source": "destination",
+                    "stepup_method": method,
                     "target_kind": row.kind,
                     "filename": body.filename,
                     "manifest": outcome.manifest,
