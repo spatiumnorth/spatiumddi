@@ -11,13 +11,12 @@ import {
   type PlatformSettings,
   versionApi,
 } from "@/lib/api";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import {
   AlertCircle,
   ArrowRight,
   ArrowLeftRight,
   CheckCircle2,
-  ChevronDown,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -25,7 +24,6 @@ import {
   Search,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { Modal } from "@/components/ui/modal";
 import { Toggle } from "@/components/ui/toggle";
 import { AuditForwardTargets } from "@/components/AuditForwardTargets";
@@ -36,6 +34,7 @@ import { AgentBootstrapKeysSection } from "@/components/AgentBootstrapKeysSectio
 import { BrandLogo } from "@/components/BrandLogo";
 import { usePublicSettings } from "@/hooks/usePublicSettings";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { PERMISSIONS_UNREADABLE, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 
@@ -1422,7 +1421,10 @@ export function SettingsPage() {
     queryFn: settingsApi.get,
   });
 
+  // Refused to every tenant user, and each refusal is an audit row (#6316).
+  const tenantUser = useTenantUser();
   const { data: defaults } = useQuery({
+    enabled: !tenantUser,
     queryKey: ["settings-defaults"],
     queryFn: settingsApi.getDefaults,
     staleTime: Infinity,
@@ -1440,22 +1442,6 @@ export function SettingsPage() {
     staleTime: 60 * 60 * 1000,
   });
   const [search, setSearch] = useState("");
-  // #6063: below md (where the main sidebar becomes a drawer) the section
-  // list folds away behind a button above the content. The query is the
-  // exact complement of Tailwind's `md`, so it matches the classes here.
-  const narrow = useMediaQuery("not all and (min-width: 768px)");
-  const [listOpen, setListOpen] = useState(false);
-  const listId = useId();
-  const listToggleRef = useRef<HTMLButtonElement>(null);
-  const headingRef = useRef<HTMLHeadingElement>(null);
-  const focusHeading = useRef(false);
-  useEffect(() => {
-    // After a pick from the folded list: the content is showing again, so
-    // move focus to its heading, which names the section now open.
-    if (listOpen || !focusHeading.current) return;
-    focusHeading.current = false;
-    headingRef.current?.focus();
-  }, [listOpen]);
   // #2130 — sections that belong to a feature module exist only while it is
   // on. The agent bootstrap keys deliberately do NOT carry a module: agents
   // already deployed may still need them.
@@ -1463,6 +1449,11 @@ export function SettingsPage() {
   const visibleSections = SECTIONS.filter(
     (s) => !s.module || (modulesReady && moduleEnabled(s.module)),
   );
+  const active = visibleSections.find((s) => s.id === activeId) ?? SECTIONS[0];
+  // #6063: below md the section list folds away behind a button above the
+  // content, and a pick moves focus to the section's heading.
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const fold = useFoldingPane(active.title, headingRef);
   useEffect(() => {
     // The open section vanished (module switched off): fall back to the first.
     if (!visibleSections.some((s) => s.id === activeId))
@@ -1650,15 +1641,12 @@ export function SettingsPage() {
       )
     : visibleSections;
 
-  const active = visibleSections.find((s) => s.id === activeId) ?? SECTIONS[0];
   const inputCls =
     "rounded-md border bg-background px-3 py-1.5 text-sm disabled:opacity-60";
 
   function openSection(id: SectionId) {
     setActiveId(id);
-    if (!narrow) return;
-    focusHeading.current = true;
-    setListOpen(false);
+    fold.pick();
   }
 
   function sectionButton(s: SectionDef) {
@@ -1741,72 +1729,25 @@ export function SettingsPage() {
   );
 
   return (
-    <div className={cn("flex h-full overflow-hidden", narrow && "flex-col")}>
+    <div className="flex h-full overflow-hidden max-md:flex-col">
       {inRouter && <SectionFromUrl onSection={setActiveId} />}
       {/* ── Sidebar ── */}
-      {narrow ? (
-        <div
-          className={cn(
-            "flex flex-col border-b bg-card",
-            listOpen && "min-h-0 flex-1",
-          )}
-          onKeyDown={(e) => {
-            if (e.key !== "Escape" || !listOpen) return;
-            e.preventDefault();
-            setListOpen(false);
-            listToggleRef.current?.focus();
-          }}
-        >
-          {intro}
-          <div className={cn("px-4 py-2", listOpen && "border-b")}>
-            <button
-              ref={listToggleRef}
-              type="button"
-              aria-expanded={listOpen}
-              aria-controls={listOpen ? listId : undefined}
-              onClick={() => setListOpen((v) => !v)}
-              className="flex w-full items-center gap-2 rounded-md border bg-background px-3 py-2 text-left text-sm hover:bg-accent"
-            >
-              <span className="min-w-0 flex-1 break-words">
-                <span className="text-muted-foreground">Section: </span>
-                <span className="font-medium">{active.title}</span>
-              </span>
-              <ChevronDown
-                className={cn(
-                  "h-4 w-4 flex-shrink-0",
-                  listOpen && "rotate-180",
-                )}
-                aria-hidden="true"
-              />
-            </button>
-          </div>
-          {listOpen && (
-            <div id={listId} className="min-h-0 flex-1 overflow-y-auto">
-              {sectionList}
-            </div>
-          )}
-        </div>
-      ) : (
-        <ResizablePane
-          storageKey="settings"
-          defaultWidth={256}
-          label="Resize settings sections"
-          as="aside"
-          className="border-r bg-card overflow-y-auto"
-        >
-          {intro}
-          {sectionList}
-        </ResizablePane>
-      )}
+      <ResizablePane
+        fold={fold}
+        foldName="Section"
+        header={intro}
+        storageKey="settings"
+        defaultWidth={256}
+        label="Resize settings sections"
+        as="aside"
+        className="border-r bg-card overflow-y-auto"
+      >
+        {sectionList}
+      </ResizablePane>
 
       {/* ── Main pane ── */}
-      {/* Hidden rather than unmounted under the open list, so a section's
-          own unsaved input survives. */}
       <main
-        className={cn(
-          "min-w-0 flex-1 overflow-y-auto",
-          narrow && listOpen && "hidden",
-        )}
+        className={cn("min-w-0 flex-1 overflow-y-auto", fold.detailClassName)}
       >
         <div className="mx-auto max-w-2xl space-y-5 p-4 md:p-8">
           <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between md:gap-4">

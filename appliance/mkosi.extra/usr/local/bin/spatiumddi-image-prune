@@ -99,7 +99,8 @@ try:
         sv = json.load(fh)
     for k in ("slot_a", "slot_b"):
         v = (sv.get(k) or "").strip()
-        if v and v not in ("unknown", "unstamped"):
+        # "incomplete" (#6071) names no release: that slot cannot boot.
+        if v and v not in ("unknown", "unstamped", "incomplete"):
             keep_versions.add(v)
 except Exception:
     keep_versions = set()

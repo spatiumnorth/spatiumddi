@@ -45,7 +45,11 @@ import {
   type DHCPLease,
   formatApiError,
 } from "@/lib/api";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import {
+  ResizablePane,
+  useFoldingPane,
+  type FoldingPane,
+} from "@/components/ui/resizable-pane";
 import { useSessionState } from "@/lib/useSessionState";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn, zebraBodyCls } from "@/lib/utils";
@@ -155,7 +159,9 @@ function GroupSidebar({
   onSelect,
   onCreateGroup,
   autoExpandGroupId,
+  fold,
 }: {
+  fold: FoldingPane;
   selection: Selection;
   onSelect: (s: Selection) => void;
   onCreateGroup: () => void;
@@ -204,6 +210,8 @@ function GroupSidebar({
 
   return (
     <ResizablePane
+      fold={fold}
+      foldName={selection?.type === "server" ? "Server" : "Server group"}
       storageKey="dhcp"
       defaultWidth={288}
       label="Resize DHCP server groups tree"
@@ -543,9 +551,9 @@ function GroupDetailView({
   return (
     <div className="flex flex-col h-full overflow-hidden">
       <div className="border-b px-6 py-4 bg-card">
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex items-start justify-between gap-4 max-md:flex-wrap">
           <div>
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 max-md:flex-wrap">
               <h1 className="text-lg font-semibold">{group.name}</h1>
               <span className="rounded-full bg-muted px-2 py-0.5 text-xs">
                 {group.mode}
@@ -597,7 +605,7 @@ function GroupDetailView({
                 </p>
               )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 max-md:flex-wrap">
             <AskAIButton
               context={[
                 `DHCP server group ${group.name}`,
@@ -645,7 +653,10 @@ function GroupDetailView({
 
       {isKea && (
         <div className="border-b px-6 bg-card">
-          <div className="flex gap-1" {...tabListProps("Group sections")}>
+          <div
+            className="flex gap-1 max-md:flex-wrap"
+            {...tabListProps("Group sections")}
+          >
             <TabButton
               active={tab === "servers"}
               onClick={() => setTab("servers")}
@@ -2093,7 +2104,7 @@ export function ServerPoolsOrStaticsTab({
             )}
           </p>
         ) : kind === "pools" ? (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto max-md:relative">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b bg-muted/30 text-xs">
@@ -2171,7 +2182,7 @@ export function ServerPoolsOrStaticsTab({
             </table>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto max-md:relative">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b bg-muted/30 text-xs">
@@ -2417,7 +2428,7 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
             </ListEmpty>
           </p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto max-md:relative">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b bg-muted/30 text-xs">
@@ -2561,7 +2572,7 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
             </ListEmpty>
           </p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto max-md:relative">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b bg-muted/30 text-xs">
@@ -2719,7 +2730,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-3 max-md:flex-wrap">
         <input
           className="rounded-md border bg-background px-2 py-1 text-xs"
           placeholder="Search ip / mac / hostname…"
@@ -2770,7 +2781,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
             ))}
           </select>
         )}
-        <div className="ml-auto flex items-center gap-3">
+        <div className="ml-auto flex items-center gap-3 max-md:flex-wrap">
           <Pager
             page={page}
             total={total}
@@ -2789,7 +2800,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
           </button>
         </div>
       </div>
-      <div className="rounded-lg border overflow-auto">
+      <div className="rounded-lg border overflow-auto max-md:relative">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b bg-muted/30 text-xs">
@@ -3116,7 +3127,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
           Refresh
         </button>
       </div>
-      <div className="rounded-lg border overflow-auto">
+      <div className="rounded-lg border overflow-auto max-md:relative">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b bg-muted/30 text-xs">
@@ -3356,9 +3367,9 @@ export function ServerDetailView({
   return (
     <div className="flex flex-col h-full overflow-hidden">
       <div className="border-b px-6 py-4 bg-card">
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex items-start justify-between gap-4 max-md:flex-wrap">
           <div className="min-w-0">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 max-md:flex-wrap">
               <StatusDot status={server.status} />
               <h1 className="text-lg font-semibold truncate">{server.name}</h1>
               <span className="rounded-full bg-muted px-2 py-0.5 text-xs">
@@ -3397,7 +3408,7 @@ export function ServerDetailView({
               <span>{syncLabel(server)}</span>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 max-md:flex-wrap">
             {!server.agent_approved && !server.is_agentless && (
               <HeaderButton
                 onClick={() => approveMut.mutate()}
@@ -3520,7 +3531,10 @@ export function ServerDetailView({
       </div>
 
       <div className="border-b px-6 bg-card">
-        <div className="flex gap-1" {...tabListProps("Server sections")}>
+        <div
+          className="flex gap-1 max-md:flex-wrap"
+          {...tabListProps("Server sections")}
+        >
           {!groupOwnsConfig && (
             <>
               <TabButton
@@ -3985,16 +3999,32 @@ export function DHCPPage() {
     return allServers?.find((s) => s.id === modalServer.id) ?? modalServer;
   }, [modalServer, allServers]);
 
+  // #6207 — below md the tree folds behind a button naming the selection.
+  const fold = useFoldingPane(
+    selection?.type === "server"
+      ? (effectiveServer?.name ?? null)
+      : selection
+        ? (liveGroup?.name ?? selection.group.name)
+        : null,
+  );
+
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="flex h-full overflow-hidden max-md:flex-col">
       <GroupSidebar
+        fold={fold}
         selection={selection}
-        onSelect={setSelection}
+        onSelect={(sel) => {
+          setSelection(sel);
+          fold.pick();
+        }}
         onCreateGroup={() => setShowCreateGroup(true)}
         autoExpandGroupId={autoExpandGroupId}
       />
 
-      <div className="flex-1 overflow-hidden">
+      <div
+        {...fold.detailProps}
+        className={cn("flex-1 overflow-hidden", fold.detailClassName)}
+      >
         {!selection && (
           <div className="flex h-full items-center justify-center">
             <div className="text-center">

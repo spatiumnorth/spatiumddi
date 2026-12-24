@@ -81,8 +81,10 @@ const failed = () =>
 async function openAs(
   grants: [string, string, string | null][],
   setList: Answer = refused,
+  tenantUser = false,
 ) {
   answers.authApi = {
+    me: () => Promise.resolve({ is_tenant_user: tenantUser }),
     myPermissions: () =>
       Promise.resolve({
         is_superadmin: false,
@@ -133,6 +135,20 @@ describe("Allocate IP for an address-set delegate (#5207)", () => {
       ["read", "subnet", "sub-1"],
       ["write", "address_set", "set-1"],
     ]);
+    expect((btn as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("is enabled for a tenant delegate, whose set list is never refused", async () => {
+    // The console does not ask a tenant user's set list (#6316), so there is
+    // no 403 to tell the delegate by.
+    const btn = await openAs(
+      [
+        ["read", "subnet", "sub-1"],
+        ["write", "address_set", "set-1"],
+      ],
+      () => new Promise(() => {}),
+      true,
+    );
     expect((btn as HTMLButtonElement).disabled).toBe(false);
   });
 

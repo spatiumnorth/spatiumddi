@@ -816,6 +816,19 @@ so there is no private-key custody.
   serial may be lower than a secondary's until the primary's passes it; the log
   says so. A secondary in that state can be brought up to date with
   `rndc retransfer <zone>` on it.
+- **Views and unsigning do not take the serial back (#6215).** A signed zone
+  is served ahead of the serial SpatiumDDI holds, by each re-signing. When a
+  zone moves to other views (its first view, its last, a view added, removed or
+  renamed) BIND loads it from another file (or a view that shares a copy
+  through `in-view` takes up another), and when it is unsigned or signed
+  again BIND loads it anew. Before the swap the agent asks BIND what it serves
+  (or reads the zone's files where BIND does not answer, and at a start), and
+  renders the zone one past it unless the render's serial is already later. A
+  zone in several views goes past the latest of them. While the zone is still
+  signed, or in a group with views, SpatiumDDI's own serial can stay behind the
+  served one: each later change is served past what BIND held, and the drift
+  report does not count a server ahead of SpatiumDDI's serial as behind. After unsigning in a group
+  without views, SpatiumDDI takes the served serial as its own (#5297).
 - **Key cleanup (#2309).** When a zone stops being signed on a BIND9
   server — unsigned, deleted, or moved to another group — the agent removes
   its `K<zone>.+…` files from the key directory once the zone has stayed
@@ -1261,6 +1274,8 @@ The New Subnet and Edit Subnet DDNS tabs carry an "Inherit from parent" toggle l
 **Static assignment override:** if the lease IP matches a `DHCPStaticAssignment` that has a hostname set, that hostname always wins — regardless of policy, including `always_generate`. Rationale: a static hostname is an explicit admin choice.
 
 **Name conflicts (#3362):** DDNS publishes a name only when nothing else is at it in the zone it writes into, or the address already owns it (RFC 4703). Any record holds the name: an operator A / AAAA / CNAME of another value, an MX- or TXT-only name, an NS delegation, a record in any view, or a record generated for another address (a static host, another lease). Not holders: the address's own generated records (a renewal keeps its name) and an operator A / AAAA in no view with the address's own value, which is adopted as before (#1867). Another address's generated `dhcp-<tail>` name is reserved and never taken from a client. On a clash the lease is published under its own generated name; if that is held too, nothing is published and the IPAM row is left without a name. Each clash logs `ddns_name_conflict` and writes an audit row (`result=denied`, details in `new_value`), at most once per address every five minutes. Two leases that ask for the same new name at the same moment, through different requests, can both publish it; the first of them to renew then moves to its generated name. Windows DHCP's own dynamic updates straight to Windows DNS do not pass through SpatiumDDI and are not covered.
+
+**A client that moves keeps its name (#6294).** A client that gets another address can be refused its own name for a moment, because the record of its old address still stands: the agent's report was cut between the new lease and the end of the old one, or another client took the old address in the same report. So whenever a lease report makes DDNS remove or rename a record, the client that held that name is looked up on the lease records of that address (the latest granted one with that name, so an earlier device of the same name is not mistaken for it), and each active lease of the same client (MAC, or DUID for DHCPv6, in the same DHCP server group) that asks for the name is run through DDNS again. The same checks apply as at a renewal: a name anything else holds stays held, and another device that asked for the same name is not given it by this step. A client with two live leases keeps its name on the first one for as long as that one lasts. Not covered, and left to the client's next renewal: a name freed by the expiry sweep, by deleting a lease or an IPAM address, or by an operator removing the record that held it.
 
 **Sanitisation:** client-provided hostnames are folded to lower-case, and a static reservation's hostname keeps the case the operator typed (#5335; DNS names are compared case-insensitively, and every published record owner and PTR target is lower-case). Beyond the case, non-`[a-z0-9-]` characters collapse to `-`, leading/trailing hyphens strip, and the result truncates at RFC 1035's 63-character label limit.
 
@@ -2402,7 +2417,7 @@ Every DNS server group has a **Sync with Servers** button on its detail header. 
 
 1. **List zones on the wire** — only the drivers that can enumerate zones from the authoritative side do this: Windows DNS with WinRM credentials (`Get-DnsServerZone | Where { -not $_.IsAutoCreated }`) and the cloud drivers (the provider's hosted-zone API). The agent-based drivers (BIND9 / PowerDNS / Technitium) have no topology read here, so steps 1–3 are no-ops for them and only step 4 runs.
 2. **Auto-import server-only zones** — any zone present on the wire but missing from SpatiumDDI is created as `is_auto_generated=False`. System-only zones (TrustAnchors, RootHints, Cache, anything without a dot) are skipped.
-3. **Push DB-only zones back to the server** — any SpatiumDDI zone not present on the wire is created via the driver's `apply_zone_change`. For Windows Path B, this is `Add-DnsServerPrimaryZone -ReplicationScope Domain -DynamicUpdate Secure`.
+3. **Push DB-only zones back to the server** — any SpatiumDDI zone not present on the wire is created via the driver's `apply_zone_change`. For Windows Path B, this is a primary zone; other zone types are not created there (§13.3).
 4. **Per-zone record sync** — for each zone, `pull_zone_records` reads what the server actually serves, reconciles against DB records, and applies the delta. Additive-only — never deletes. Only the drivers that implement it participate: AXFR for BIND9 and Technitium, `Get-DnsServerResourceRecord` over WinRM for Windows Path B, the provider API for cloud. **PowerDNS does not implement `pull_zone_records` at all** — `_resolve_primary_and_driver` guards on `hasattr` and raises, so record sync and the record-level drift report are both unavailable on a PowerDNS group today.
 
 > **TSIG key names are unique the way BIND reads them (#2295).** `foo`, `Foo` and `foo.` are one key, and the group's own generated key is `spatium-<label>`, so creating or renaming an operator key to a name that clashes with another key or the generated one is refused (409 / 422 naming the key), and the `spatium-` prefix is reserved. A clashing key stored earlier renders once (the group key first, then operator keys by name) and the skip is logged.
@@ -2487,7 +2502,11 @@ Add-DnsServerPrimaryZone -Name "corp.example.com" -ReplicationScope Domain -Dyna
 Remove-DnsServerZone -Name "corp.example.com" -Force
 ```
 
-Both are idempotent — the driver guards with `Get-DnsServerZone -ErrorAction SilentlyContinue` before acting, so a missing zone on delete is a no-op.
+Both are idempotent: the driver probes for the zone first, so a missing zone on delete is a no-op.
+
+- Only **primary** zones are created on Windows; a forward, stub or secondary zone is refused ([#6170](https://github.com/spatiumnorth/spatiumddi/issues/6170)). On a server that is not a domain controller the zone is file-backed.
+- Only a primary zone is ever removed from Windows. Sync does not import Windows secondary, stub or forwarder zones ([#6164](https://github.com/spatiumnorth/spatiumddi/issues/6164)).
+- Moving a zone out of a Windows group deletes it there, so the move is refused while the server holds records SpatiumDDI does not: ones not synced yet, or types it cannot read ([#6171](https://github.com/spatiumnorth/spatiumddi/issues/6171)).
 
 **Zone record pull (AXFR-free):**
 
@@ -3228,6 +3247,17 @@ named cannot load it either, so the render replaces it, as it did before
 #2850, and `bind9_dynamic_records_lost` names the zone whose RFC 2136 records
 went with it. A zone whose live file is still exactly a render, with no
 journal, is not read back.
+
+**A refused zone keeps its journal too (#6147).** A zone whose new file
+`named-checkzone` refuses stays on its last good copy (#1403), and that copy is
+the zone file together with the journal beside it, where the newest records
+wait until named writes the file. On a running named the journal is linked
+next to the kept file. At a start the agent writes out the file with the
+journal applied, which is what named would have loaded. A journal that does not
+fit its file is left out, because named does not load a zone over one. With no
+room to stage the kept copy it goes in by hard link, and where that fails too
+the apply fails with nothing changed. This holds for every primary zone, dynamic
+or not.
 
 **A mirror the third party deleted stays deleted.** The reverse also happens
 inside that window: a third party deletes a record the ingest has already

@@ -434,3 +434,31 @@ def test_uppercase_file_checksum_line_is_not_dropped(tmp_path: Path) -> None:
         f'echo "$@" >> {argv}; exit 0',
     )
     assert "--checksum /var/lib/x.sha256" in argv.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "body,cap,expected,absent",
+    [
+        # #6072 — killed long before the cap: not a timeout.
+        ("kill -9 $$", "60", "the apply was killed after", "timed out"),
+        # The cap expired and the apply ignored SIGTERM, so `timeout -k`
+        # reports 137 too: elapsed time says it was the timeout.
+        ("trap '' TERM; sleep 40", "2", "apply timed out after 2s", "killed"),
+    ],
+    ids=["killed", "timeout-needing-sigkill"],
+)
+def test_a_137_is_named_by_how_long_the_apply_ran(
+    tmp_path: Path, body: str, cap: str, expected: str, absent: str
+) -> None:
+    stub = _write_stub(tmp_path, f'if [ "$1" = apply ]; then {body}; fi')
+    _seed_trigger(tmp_path)
+    subprocess.run(
+        ["bash", str(RUNNER)],
+        env=_env(tmp_path, stub, SPATIUM_SLOT_APPLY_TIMEOUT=cap),
+        capture_output=True,
+        timeout=90,
+    )
+    detail = json.loads((tmp_path / "slot-upgrade.progress").read_text())["detail"]
+    assert expected in detail
+    assert absent not in detail
+    assert _state(tmp_path).startswith("failed")

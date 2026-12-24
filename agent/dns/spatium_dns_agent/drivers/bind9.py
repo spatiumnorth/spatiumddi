@@ -22,8 +22,16 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -61,7 +69,7 @@ from ._process import (
 )
 from ._caa import caa_presentation
 from ._txt import quote_txt as _quote_txt
-from .base import RRSET_OP_KINDS, SERIAL_UNREAD, DriverBase, HeldZone
+from .base import RRSET_OP_KINDS, SERIAL_UNREAD, DriverBase, HeldZone, holds_render
 
 log = structlog.get_logger(__name__)
 
@@ -2707,6 +2715,9 @@ _SIGNED_COPY_SUFFIXES = (".signed", _NAMED_SIGNED_JOURNAL_SUFFIX)
 # Zones the signature watch found served without signatures (#6011): their
 # copy is not carried into a start.
 _UNSIGNED_ZONES_FILE = "dnssec-unsigned.json"
+#: #6215 — zone name → the serial it was served at, for a zone that changed
+#: views while no new file of it could be served.
+_SERIAL_FLOORS_FILE = "serial-floors.json"
 
 
 def _named_files_fit(path: Path, signed: bool) -> bool:
@@ -2794,6 +2805,21 @@ def _link_or_copy(src: Path, dst: Path) -> str:
         how = "copy"
     os.replace(tmp, dst)
     return how
+
+
+def _link_last_good(last_good: Path, staged: Path) -> None:
+    """A refused zone's last good file and journal in the new tree by name
+    alone, which takes no space (#6147): what staging does where it cannot
+    write (a full disk). No temp name, which may not fit (#3672)."""
+    for suffix in ("", _NAMED_JOURNAL_SUFFIX):
+        src = last_good.with_name(last_good.name + suffix)
+        dst = staged.with_name(staged.name + suffix)
+        for left in (dst, dst.with_name(dst.name + ".tmp")):
+            with contextlib.suppress(OSError):
+                left.unlink()
+        # ``os.path``: ``Path.is_file`` raises on a name past the limit.
+        if os.path.isfile(src):
+            os.link(src, dst)
 
 
 # ── Incremental RPZ apply (#4191) ───────────────────────────────────────────
@@ -3227,9 +3253,9 @@ def _named_zone_state(
     says nothing about the zone. :class:`_Unloadable` when the checker read
     it and refused it, which is a verdict on the file.
 
-    A journal that does not start at the file's serial is one named itself
-    would discard on load ("journal out of sync"), so the file is then read
-    alone, as named would."""
+    A journal that does not start at the file's serial is one named does not
+    load the zone over ("journal out of sync"), so the file is then read
+    alone."""
     try:
         with zone_file.open("rb") as fh:
             fh.read(1)
@@ -3259,7 +3285,7 @@ def _named_zone_state(
                         "bind9_zone_journal_unreadable",
                         zone=zname,
                         file=str(zone_file),
-                        detail="read the zone file without its journal, as named would",
+                        detail="the journal does not apply; read the zone file without it",
                     )
                 break
         else:
@@ -3645,19 +3671,28 @@ _RENDERED_SOA_SERIAL = re.compile(r"^(@ IN SOA \S+ \S+ \( )(\d+)( )", re.MULTILI
 _RENDERED_SOA_SERIAL_BYTES = re.compile(
     _RENDERED_SOA_SERIAL.pattern.encode(), re.MULTILINE
 )
+#: The same in ``named-compilezone -s full`` output.
+_FULL_SOA_SERIAL = re.compile(
+    r"^(\S+[ \t]+\d+[ \t]+IN[ \t]+SOA[ \t]+\S+[ \t]+\S+[ \t]+)(\d+)([ \t])",
+    re.MULTILINE,
+)
 
 
 def _set_rendered_serial(path: Path, serial: int) -> bool:
-    """Rewrite the SOA serial of a zone file ``_write_zone_file`` wrote.
+    """Rewrite the SOA serial of a staged zone file: one ``_write_zone_file``
+    wrote, or named's own copy written out by ``named-compilezone`` (a zone
+    held back, #2850, #6147).
 
-    Only the render's own one-line SOA is touched (the shape named writes back
-    on a freeze is never staged). False when the file does not carry it.
+    Only a one-line SOA is touched (the shape named writes back on a freeze is
+    never staged). False when the file does not carry one.
     """
     try:
         text = path.read_text()
     except OSError:
         return False
     new, count = _RENDERED_SOA_SERIAL.subn(rf"\g<1>{serial}\g<3>", text, count=1)
+    if count != 1:
+        new, count = _FULL_SOA_SERIAL.subn(rf"\g<1>{serial}\g<3>", text, count=1)
     if count != 1:
         return False
     _write_new_inode(path, new.encode("utf-8"))
@@ -4474,9 +4509,7 @@ class Bind9Driver(DriverBase):
             # The tree this render replaces: what named serves now. A pair of
             # copies whose live data differs beyond the render does not start
             # sharing (``_share_would_merge``).
-            live_tree = self.state_dir / self.rendered_dir_name
-            if not live_tree.exists():
-                live_tree = self.state_dir / "rendered.prev"
+            live_tree = self._last_tree()
             live_in_view = _in_view_map(live_tree)
             for view in views:
                 vname = view.get("name") or ""
@@ -5269,6 +5302,14 @@ class Bind9Driver(DriverBase):
         self._keep_live_serials(new_dir)
         self._check_zone_files(new_dir)
 
+    def _last_tree(self) -> Path:
+        """The newest rendered tree: the live one. An agent stopped between
+        the two renames of a swap, or in a startup hold (#2019), left none, and
+        it is then the one set aside (#6147)."""
+        names = (self.rendered_dir_name, "rendered.held", "rendered.prev")
+        trees = [self.state_dir / name for name in names]
+        return next((tree for tree in trees if holds_render(tree)), trees[0])
+
     def _keep_live_serials(self, new_dir: Path) -> None:
         """Give a zone the live file's serial where that is all the two differ
         in (#6140).
@@ -5326,7 +5367,8 @@ class Bind9Driver(DriverBase):
         refused zone is held back instead, which is what named itself does
         with a zone file it cannot load, and the rest of the bundle applies:
 
-        * a zone named already serves keeps that copy. The live file is
+        * a zone named already serves keeps that copy, journal included
+          (:meth:`_stage_last_good`). On a running named the live file is
           copied over the staged one, so after the swap the zone is
           byte-identical, and is neither reloaded nor verified;
         * a zone with no live copy (a new zone) has its staged file removed.
@@ -5361,6 +5403,7 @@ class Bind9Driver(DriverBase):
         """
         live = self.state_dir / self.rendered_dir_name
         changed = _zones_differing(new_dir, live)
+        last_tree = self._last_tree()
         targets = [
             zv for zv in _zone_views_under(new_dir) if changed is None or zv in changed
         ]
@@ -5397,7 +5440,7 @@ class Bind9Driver(DriverBase):
             if detail is None:
                 continue
             rel = _zone_rel(zname, view)
-            last_good = live / rel
+            last_good = last_tree / rel
             served = last_good.is_file()
             staged_sidecar = _rpz_sidecar(new_dir / rel)
             label = _zone_label(zname, view)
@@ -5405,16 +5448,23 @@ class Bind9Driver(DriverBase):
             # here escaped the driver and rejected the whole config, which is
             # the #1403 failure this hold-back exists to prevent. A sidecar
             # name past the file system's limit was the case met live.
+            rewritten = False
+            if served:
+                # Not inside the clean-up below: a staged file left as the
+                # refused render goes live, and the next swap deletes the last
+                # good copy. Where not even a link can be made (#6147), the
+                # apply fails and nothing is swapped.
+                try:
+                    rewritten = self._stage_last_good(zname, last_good, new_dir, rel)
+                except OSError as exc:
+                    log.warning("bind9_last_good_copy_linked", zone=label, error=str(exc))
+                    _link_last_good(last_good, new_dir / rel)
             try:
                 if served:
-                    # A copy as a new inode, never a write through the staged
-                    # name: that name can be a hard link into ``rendered.prev``
-                    # (#2157), whose bytes the #882 revert restores from.
-                    _copy_new_inode(last_good, new_dir / rel)
                     # The staged sidecar described the refused render; the
                     # file is now the live one, so it gets the live one's (or
-                    # none).
-                    if _rpz_sidecar(last_good).is_file():
+                    # none, as for a file written out anew).
+                    if not rewritten and _rpz_sidecar(last_good).is_file():
                         _copy_new_inode(_rpz_sidecar(last_good), staged_sidecar)
                     else:
                         _discard(staged_sidecar, label)
@@ -5454,6 +5504,42 @@ class Bind9Driver(DriverBase):
             )
         # After any zone the render could not write at all (#3672).
         self.held_back = (*self.held_back, *held)
+
+    def _stage_last_good(self, zname: str, last_good: Path, new_dir: Path, rel: str) -> bool:
+        """Stage a refused zone's last good copy: the file AND the journal
+        beside it (#6147). The newest records are in the journal until named
+        writes the file, up to 15 minutes after an update.
+
+        A running named answers from memory, so the file is copied as it is
+        (unchanged, so not loaded again) and the journal is linked next to it,
+        where named goes on appending. Set aside with the old tree, the next
+        start did not find it.
+
+        Otherwise named is about to load the zone, so the staged file is what
+        it would have loaded, the journal applied, with no journal beside it.
+        Its serial can then be moved like any staged file's (#2864). A
+        journal that does not fit the file is left out: named (9.20) does not
+        load a zone over one. Where nothing can be read at all the pair is
+        staged as it is: a full disk reads the same as a refusal.
+
+        True where the staged file was written out anew rather than copied."""
+        staged = new_dir / rel
+        journal = last_good.with_name(last_good.name + _NAMED_JOURNAL_SUFFIX)
+        # ``os.path``: a long zone's journal name may not fit, and then named
+        # has none, but ``Path.is_file`` raises (#3672).
+        keep = os.path.isfile(journal)
+        if keep and not self.daemon_running():
+            state = _named_zone_state(zname, last_good, new_dir)
+            if isinstance(state, _NamedZoneState):
+                _write_durable(staged, state.text.encode())
+                return True
+        # A copy as a new inode, never a write through the staged name: that
+        # name can be a hard link into ``rendered.prev`` (#2157), whose bytes
+        # the #882 revert restores from.
+        _copy_new_inode(last_good, staged)
+        if keep:
+            _link_or_copy(journal, staged.with_name(staged.name + _NAMED_JOURNAL_SUFFIX))
+        return False
 
     def _checkzone(self, new_dir: Path, zv: tuple[str, str | None]) -> str | None:
         """``named-checkzone`` one staged zone file: None if it loads, else the
@@ -5639,8 +5725,8 @@ class Bind9Driver(DriverBase):
         rndc = shutil.which("rndc")
         base = self._rndc_base() if rndc else []
         # What moved, against the tree being replaced: the live one, or (no live
-        # tree) whatever the last swap left as the backup.
-        prev_tree = current if current.exists() else backup
+        # tree) the newest one set aside.
+        prev_tree = self._last_tree()
         changed = self._changed_zones(new_dir, prev_tree)
         # Dynamic zones whose live copy may hold records no render put there
         # (#2850): frozen with the changed ones, so named writes them out
@@ -5661,6 +5747,12 @@ class Bind9Driver(DriverBase):
             }
         frozen: dict[tuple[str, str | None], int | None] = {}
         running = bool(rndc and current.exists() and self.daemon_running())
+        # #6215 — zones that change file (other views) or stop or start being
+        # signed. One that keeps its file is frozen, reloaded and verified like
+        # any changed zone, since its serial may be raised below.
+        moved = self._moved_zones(new_dir, prev_tree)
+        if changed is not None:
+            changed |= {zv for zv in moved if (prev_tree / _zone_rel(*zv)).is_file()}
         # RPZ zones whose small change named takes as RFC 2136 updates (#4191)
         # leave ``changed``: no freeze, no reload, no second copy in memory.
         rpz_updated: set[tuple[str, str | None]] = set()
@@ -5708,6 +5800,8 @@ class Bind9Driver(DriverBase):
                 self._settle_unfrozen_serials(new_dir, prev_tree, None)
             elif unfrozen:
                 self._settle_unfrozen_serials(new_dir, prev_tree, unfrozen - set(hold))
+            # After every other decision on a serial: this one only raises.
+            self._keep_moved_serials(base if running else None, new_dir, prev_tree, moved)
             # The serial each changed zone has to be served under: the
             # render's, read before the swap, so nothing written to the live
             # file afterwards can stand in for it.
@@ -5751,7 +5845,15 @@ class Bind9Driver(DriverBase):
                 self._thaw(base, still_frozen)
 
     def _swap_in(self, new_dir: Path, current: Path, backup: Path) -> None:
-        if current.exists():
+        # An empty ``current`` is replaced by the rename, and the backup, which
+        # may hold the only copy of a zone, is left alone (#6147).
+        if holds_render(current):
+            # A tree a startup hold set aside (#2019) is older than this one.
+            # Left by a start that died during the hold, it was taken over the
+            # newer backup when the two renames below were cut short (#6147).
+            held = self.state_dir / "rendered.held"
+            if held.exists():
+                shutil.rmtree(held)
             if backup.exists():
                 shutil.rmtree(backup)
             current.rename(backup)
@@ -5943,6 +6045,191 @@ class Bind9Driver(DriverBase):
                 ok=rc == 0,
                 detail=_first_line(err, out)[:200] if rc else "",
             )
+
+    def _moved_zones(
+        self, new_dir: Path, prev: Path
+    ) -> dict[tuple[str, str | None], list[tuple[str, str | None]]]:
+        """Each primary zone file of the render that named will not carry on
+        under the serial it serves, mapped to the files in ``prev`` it has to
+        stay ahead of (#6215).
+
+        The files are matched by zone name, since views change their path. A
+        file new to its view, or one kept while another view's copy goes, has
+        to stay ahead of every old copy: a secondary may have transferred from
+        any of them. A file that starts or stops being signed is loaded anew,
+        from the unsigned zone's serial, and has to stay ahead of itself."""
+        primary: set[str] = getattr(self, "_primary_rels", set())
+        old: dict[str, list[tuple[str, str | None]]] = {}
+        for zname, view in _zone_views_under(prev):
+            old.setdefault(zname, []).append((zname, view))
+        new: dict[str, list[tuple[str, str | None]]] = {}
+        for zname, view in _zone_views_under(new_dir):
+            if _zone_rel(zname, view) in primary:
+                new.setdefault(zname, []).append((zname, view))
+        was_signed = _signed_rels(prev)
+        out: dict[tuple[str, str | None], list[tuple[str, str | None]]] = {}
+        for zname, copies in new.items():
+            before = old.get(zname, [])
+            gone = set(before) - set(copies)
+            for zv in copies:
+                rel = _zone_rel(*zv)
+                if zv not in before or gone:
+                    # With no old copy, one noted earlier may still apply.
+                    out[zv] = before
+                elif (rel in was_signed) != (rel in self._signed_rels):
+                    out[zv] = [zv]
+        # A view that shared one copy (#3551) and now shares another one it
+        # did not load from: no file changes place, but the view's serial
+        # would be the other copy's.
+        shared = _in_view_map(prev)
+        for (zname, view), owner in _in_view_map(new_dir).items():
+            zv = (zname, owner)
+            if shared.get((zname, view), owner) != owner and zv in new.get(zname, []):
+                out[zv] = old.get(zname, [])
+        return out
+
+    def _keep_moved_serials(
+        self,
+        base: list[str] | None,
+        new_dir: Path,
+        prev: Path,
+        moved: Mapping[tuple[str, str | None], Sequence[tuple[str, str | None]]],
+    ) -> None:
+        """Raise the staged serial of each of ``moved`` past the one its zone
+        is served at, so that it never goes back (#6215, RFC 1982).
+
+        A signed zone's served serial runs ahead of the one rendered, by each
+        re-signing. Loaded from another file, or unsigned, it starts from the
+        rendered one, and a secondary holding the later serial transfers
+        nothing until the primary passes it.
+
+        ``base``: the rndc command of a running named, asked for what it
+        serves; None at a start, when the files of ``prev`` are read instead,
+        as they are for a zone it does not answer for. Must run before the
+        swap, while named still has the old zones.
+
+        A zone that left its views while its data was refused has no file to
+        put the serial in: it is noted on disk until one is served."""
+        path = self.state_dir / _SERIAL_FLOORS_FILE
+        try:
+            noted = json.loads(path.read_text())
+            floors = {str(k): int(v) for k, v in noted.items()}
+        except (OSError, ValueError, TypeError, AttributeError, ArithmeticError):
+            floors = {}
+        unserved = {h.zone.rstrip(".") for h in self.held_back if not h.served}
+        was_signed = _signed_rels(prev)
+        # The old copies to read: those of the moved zones, and those of a zone
+        # about to have no file at all.
+        sources = {src for copies in moved.values() for src in copies}
+        sources |= {zv for zv in _zone_views_under(prev) if zv[0] in unserved}
+
+        # A named that stopped answering costs one timeout, not one per zone:
+        # adding the first view asks about every zone there is.
+        silent = threading.Event()
+
+        def served(zv: tuple[str, str | None]) -> int | None:
+            zname, view = zv
+            if base is not None and not silent.is_set():
+                rc, out, err = _rndc_run(
+                    base, "zonestatus", zname, *(["in", view] if view else [])
+                )
+                if rc != 0 and "timed out" in err:
+                    silent.set()
+                if rc == 0:
+                    answer = _later_serial(
+                        _zonestatus_serial(out), _zonestatus_signed_serial(out)
+                    )
+                    if answer is not None:
+                        return answer
+            rel = _zone_rel(zname, view)
+            found = _later_serial(
+                _soa_serial(prev / rel),
+                _journal_end_serial(prev / (rel + _NAMED_JOURNAL_SUFFIX)),
+            )
+            if rel in was_signed:
+                journal = prev / (rel + _NAMED_SIGNED_JOURNAL_SUFFIX)
+                signed = _journal_end_serial(journal)
+                if signed is None and (prev / (rel + ".signed")).is_file():
+                    signed = _signed_serial(zname, prev / (rel + ".signed"), new_dir)
+                found = _later_serial(found, signed)
+            if found is None:
+                log.warning(
+                    "bind9_served_serial_unknown",
+                    zone=zname,
+                    view=view,
+                    detail="the serial served before could not be read, so it "
+                    "may go back",
+                )
+            return found
+
+        ordered = sorted(sources, key=lambda zv: (zv[0], zv[1] or ""))
+        serials = dict(zip(ordered, _parallel_map(served, ordered)))
+
+        def latest(copies: Iterable[tuple[str, str | None]], name: str) -> int | None:
+            found = floors.get(name)
+            for zv in copies:
+                found = _later_serial(found, serials.get(zv))
+            return found
+
+        held = {(h.zone, h.view) for h in self.held_back if h.served}
+        for zv, copies in moved.items():
+            zname, view = zv
+            rel = _zone_rel(zname, view)
+            staged = new_dir / rel
+            if zv in held and (prev / rel).is_file():
+                # A held zone's copy (#6147) was staged before named was
+                # frozen, and the freeze set its journal aside: read the copy
+                # again, file and journal in one.
+                state = _named_zone_state(zname, prev / rel, new_dir)
+                if isinstance(state, _NamedZoneState):
+                    journal = staged.with_name(staged.name + _NAMED_JOURNAL_SUFFIX)
+                    journal.unlink(missing_ok=True)
+                    _write_new_inode(staged, state.text.encode())
+            floor = latest(copies, zname)
+            if floor is None:
+                continue
+            # The same file, signed as before and already the latest: named
+            # carries it on under the serial it has.
+            if serials.get(zv) == floor and (rel in was_signed) == (
+                rel in self._signed_rels
+            ):
+                continue
+            rendered = _soa_serial(staged)
+            if rendered is None or _serial_later(rendered, floor):
+                continue
+            target = (floor + 1) % 2**32 or 1
+            # A journal staged beside a file takes its serial from the journal.
+            journal = staged.with_name(staged.name + _NAMED_JOURNAL_SUFFIX)
+            if not journal.exists() and _set_rendered_serial(staged, target):
+                log.info(
+                    "bind9_moved_zone_serial_kept_from_going_back",
+                    zone=zname,
+                    view=view,
+                    rendered=rendered,
+                    served=floor,
+                    serial=target,
+                )
+            else:
+                log.warning(
+                    "bind9_moved_zone_serial_not_kept",
+                    zone=zname,
+                    view=view,
+                    served=floor,
+                    detail="the staged zone file's serial could not be raised",
+                )
+
+        keep: dict[str, int] = {}
+        for name in {zv[0] for zv in serials} | set(floors):
+            floor = latest([zv for zv in serials if zv[0] == name], name)
+            if name in unserved and floor is not None:
+                keep[name] = floor
+        try:
+            if keep:
+                _write_durable(path, json.dumps(keep, sort_keys=True).encode())
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("bind9_serial_floors_not_saved", error=str(exc))
 
     def _unsigned_rels(self) -> set[str]:
         try:
@@ -6280,6 +6567,11 @@ class Bind9Driver(DriverBase):
         rel = _zone_rel(zname, view)
         staged = new_dir / rel
         live = prev / rel
+        if staged.with_name(staged.name + _NAMED_JOURNAL_SUFFIX).exists():
+            # A held zone's own file and journal (#6147): named takes the
+            # serial from the journal, and would skip it for a file numbered
+            # past its end.
+            return
         rendered = _soa_serial(staged)
         state: _NamedZoneState | None = None
         if live.with_name(live.name + ".jnl").exists():
@@ -6393,7 +6685,9 @@ class Bind9Driver(DriverBase):
     @staticmethod
     def _stage_named_copy(staged: Path, live: Path, state: _NamedZoneState) -> None:
         """Stage named's own copy of a zone, as a new inode, with the live
-        ownership sidecar: the zone serves exactly what it served."""
+        ownership sidecar: the zone serves exactly what it served. The text
+        holds the journal, so none stays beside it (#6147)."""
+        staged.with_name(staged.name + _NAMED_JOURNAL_SUFFIX).unlink(missing_ok=True)
         _write_new_inode(staged, state.text.encode())
         _restage_owned(live, staged)
 
@@ -6766,6 +7060,10 @@ class Bind9Driver(DriverBase):
             self._carry_dynamic_updates(new_dir, live, carried, frozen, sources=sources)
         for (zname, view), serving in frozen.items():
             staged = new_dir / _zone_rel(zname, view)
+            # A journal staged beside a held zone's copy (#6147) must not meet
+            # the serial moved below; named has just written the zone out.
+            journal = staged.with_name(staged.name + _NAMED_JOURNAL_SUFFIX)
+            journal.unlink(missing_ok=True)
             # An RPZ zone's serial is a hash of its content and nothing
             # transfers it (#2157): there is no secondary to keep ahead, and
             # comparing two 350k-name zones for it costs minutes (#4191).
@@ -7116,8 +7414,6 @@ class Bind9Driver(DriverBase):
             of=len(all_zones),
             selective=only is not None,
         )
-
-    # ── Incremental RPZ apply (#4191) ───────────────────────────────────────
 
     #: ``zone file rel -> (key name, secret, algorithm)`` for every RPZ zone
     #: the last render made dynamic: the key named is told may update it, and
