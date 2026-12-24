@@ -150,6 +150,17 @@ staged_identity_json() {
     printf '%s' "$out"
 }
 
+# #6072 — seconds of uptime, so the apply's age survives a stepped clock.
+UPTIME_FILE="${SPATIUM_UPTIME_FILE:-/proc/uptime}"
+uptime_secs() {
+    local up
+    if read -r up _ 2>/dev/null < "$UPTIME_FILE"; then
+        printf '%s' "${up%.*}"
+    else
+        date +%s
+    fi
+}
+
 # #421 — keep the coarse in-flight stamp fresh while we work. Best-effort:
 # a transient write hiccup must not kill the ticker subshell under set -e
 # (a dead ticker would let the supervisor falsely reap a live apply).
@@ -334,6 +345,7 @@ APPLY_ARGS=("apply" "$IMAGE_SRC")
 # later; capture the rc without tripping set -e so we can branch on it.
 echo "  → $UPGRADE_SLOT_BIN ${APPLY_ARGS[*]} (timeout ${APPLY_TIMEOUT_SECONDS}s)"
 apply_rc=0
+apply_from=$(uptime_secs)
 timeout --kill-after=30 "$APPLY_TIMEOUT_SECONDS" \
     "$UPGRADE_SLOT_BIN" "${APPLY_ARGS[@]}" || apply_rc=$?
 if [ "$apply_rc" -eq 0 ]; then
@@ -356,8 +368,13 @@ if [ "$apply_rc" -eq 0 ]; then
     else
         fail "set-next-boot failed (image is written but next-boot not armed)"
     fi
-elif [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -eq 137 ]; then
+elif { [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -eq 137 ]; } \
+        && [ $(($(uptime_secs) - apply_from)) -ge "$APPLY_TIMEOUT_SECONDS" ]; then
+    # 137 too: `timeout -k` reports it when the apply needed the SIGKILL.
     fail "apply timed out after ${APPLY_TIMEOUT_SECONDS}s (stalled download or dd) — see slot-upgrade.log"
+elif [ "$apply_rc" -gt 128 ]; then
+    # #6072 — killed by something else (kill, the OOM killer, a shutdown).
+    fail "the apply was killed after $(($(uptime_secs) - apply_from))s (signal $((apply_rc - 128))) — see slot-upgrade.log and the journal for what killed it"
 else
     # rc=5 is #1026's architecture refusal: the image was written to the
     # inactive slot and the bootloader deliberately NOT pointed at it.
