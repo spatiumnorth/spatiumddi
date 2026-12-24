@@ -1243,7 +1243,6 @@ async def test_a_row_filled_over_whois_moves_to_rdap(
         {"error": httpx.ConnectTimeout},
         {"error": httpx.ReadTimeout},
         {"status": 403},
-        {"status": 429},
         {"status": 500},
         {"status": 302, "headers": {"location": "https://elsewhere.example/domain/nic.io"}},
         {"status": 404, "media": "text/html", "body": b"<html>moved</html>"},
@@ -1258,7 +1257,6 @@ async def test_a_row_filled_over_whois_moves_to_rdap(
         "connect-timeout",
         "read-timeout",
         "403",
-        "429",
         "500",
         "redirect",
         "html-404",
@@ -1391,10 +1389,16 @@ async def test_rdap_is_held_to_the_per_name_floor_and_the_rate_back_off(
 
     monkeypatch.setattr(whois, "MIN_REPEAT_SECONDS", 0)
     registry.status = 429
-    await _refresh(client, h, d)
+    refused = await _refresh(client, h, d)
     await _refresh(client, h, d)
 
     assert len(registry.requests) == 2, "left alone after the refusal"
+    assert server.queries == [], "a rate refusal is not taken to WHOIS"
+    assert (refused["whois_state"], refused["lookup_error"]) == ("unreachable", "rate_limited")
+    assert (refused["registrar"], refused["expires_at"]) == (
+        first["registrar"],
+        first["expires_at"],
+    )
     assert await whois.backoff_seconds("rdap.identitydigital.services") > 0
 
 

@@ -223,7 +223,8 @@ async def lookup_domain(domain: str) -> dict[str, Any]:
 
     Returns what :func:`app.services.whois.lookup_domain` returns. Raises
     :class:`WhoisError`; ``not_found`` is the registry's definite answer that
-    there is no such domain, every other code means WHOIS may be asked.
+    there is no such domain, and ``rate_limited`` its refusal of more queries.
+    Any other code means WHOIS may be asked.
     """
     tld = whois.tld_of(domain)
     server = SERVERS[tld]

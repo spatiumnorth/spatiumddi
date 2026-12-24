@@ -164,8 +164,9 @@ class Outcome:
 
 
 # Answers of a registry's own RDAP server that WHOIS is not asked to better:
-# there is no such domain, or other lookups are queued for that server.
-_NO_WHOIS_AFTER = frozenset({"not_found", "deferred"})
+# there is no such domain, other lookups are queued for that server, or the
+# registry refused for rate reasons, which holds for its WHOIS server too.
+_NO_WHOIS_AFTER = frozenset({"not_found", "deferred", "rate_limited"})
 
 
 async def lookup_unlisted(name: str) -> Outcome:
