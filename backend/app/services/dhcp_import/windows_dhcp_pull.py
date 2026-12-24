@@ -67,6 +67,11 @@ def _scope_from_dict(raw: dict[str, Any]) -> ImportedScope | None:
                 client_id=s.get("client_id"),
             )
         )
+    if not raw.get("lease_time", 86400):
+        found = "an unlimited lease" if raw.get("lease_unlimited") else "no lease time"
+        parse_warnings.append(
+            f"The server has {found} for this scope; it is imported with 86400 seconds."
+        )
     return ImportedScope(
         subnet_cidr=str(cidr),
         address_family="ipv4",

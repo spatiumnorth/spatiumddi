@@ -417,5 +417,8 @@ def test_what_outlives_a_poll_does_not_keep_the_bundle_resident(tmp_path: Path) 
     kept = rss["after"] - rss["base"]
     # Parsed, this bundle is ~4x its file. Main kept ~3x resident after the
     # poll; what the agent actually keeps (the frozen zone list, the serial
-    # map, the driver's bookkeeping) is a small fraction of one.
-    assert kept < size, f"{kept / 1e6:.1f} MB kept resident after a {size / 1e6:.1f} MB bundle"
+    # map, the driver's bookkeeping) is a small fraction of one. The process
+    # still reads 0.88 to 0.96x, the same on 1.1.0 (allocator slack), and
+    # up to 1.02x in CI; without ``_freeze`` it reads 3.6x.
+    limit = 1.6 * size
+    assert kept < limit, f"{kept / 1e6:.1f} MB kept resident after a {size / 1e6:.1f} MB bundle"

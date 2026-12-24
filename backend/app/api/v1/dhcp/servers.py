@@ -39,7 +39,7 @@ from app.core.stored_secret_guard import (
 from app.core.update_nulls import changed_keys, snapshot
 from app.drivers._winrm import validate_transport, winrm_settings_diff
 from app.drivers.dhcp import is_agentless, is_cloud, is_read_only
-from app.drivers.dhcp.base import MACBlockDef
+from app.drivers.dhcp.base import MACBlockDef, MACSyncError
 from app.drivers.dhcp.fortigate import test_fortigate_credentials
 from app.drivers.dhcp.registry import _DRIVERS as _DHCP_DRIVERS
 from app.drivers.dhcp.registry import CLOUD_DHCP_DRIVERS, get_driver
@@ -58,12 +58,14 @@ from app.services.agents.memory_status import (
     fresh_memory_status,
     memory_history,
 )
+from app.services.agents.metric_samples import counted_minute
 from app.services.agents.spool_status import SpoolStatus
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
+from app.services.dhcp.deny_filter import deny_state, other_entries_warning
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.stats import (
@@ -1436,12 +1438,30 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             )
             for r in mb_rows
         ]
+        # Called with no blocks too, unlike the periodic task (#4759): it
+        # removes only what SpatiumDDI added, and reads the other entries for
+        # the MAC Blocks page.
+        if desired:
+            # Set before the call: a partly refused change has still pushed
+            # entries that a later unblock must remove.
+            s.mac_blocks_pushed = True
         try:
             driver = get_driver(s.driver)
-            mac_added, mac_removed = await driver.sync_mac_blocks(s, desired=desired)
-            s.mac_blocks_pushed = bool(desired)
+            outcome = await driver.sync_mac_blocks(s, desired=desired)
         except Exception as exc:  # noqa: BLE001 — don't fail the lease sync
             result.errors.append(f"sync_mac_blocks failed: {exc}")
+            seen = exc.result if isinstance(exc, MACSyncError) else None
+            s.deny_filter_state = deny_state(s.deny_filter_state, seen, str(exc))
+            if seen is not None:
+                s.deny_legacy_blocks = list(seen.legacy_pending) or None
+        else:
+            mac_added, mac_removed = outcome.added, outcome.removed
+            s.mac_blocks_pushed = bool(desired)
+            s.deny_filter_state = deny_state(s.deny_filter_state, outcome, None)
+            s.deny_legacy_blocks = list(outcome.legacy_pending) or None
+            warning = other_entries_warning(s.name, outcome)
+            if warning:
+                result.warnings.append(warning)
 
     write_audit(
         db,
@@ -2074,6 +2094,7 @@ async def get_server_stats(
         )
         .where(DHCPMetricSample.server_id == server_id)
         .where(DHCPMetricSample.bucket_at >= since)
+        .where(counted_minute(DHCPMetricSample))
         .group_by(bucket_col)
         .order_by(bucket_col)
     )

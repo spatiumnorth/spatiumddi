@@ -87,6 +87,7 @@ from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_ipam import audit_static_removed, sync_static_for_ipam_row
+from app.services.dhcp.sync_notes import address_state
 from app.services.dhcp.windows_writethrough import (
     push_statics_bulk_delete,
 )
@@ -5917,6 +5918,10 @@ class IPAddressResponse(BaseModel):
     # conflicting reservation). Not a column; ``None`` when the reservation
     # is in step (or the row is not a reservation at all).
     dhcp_static_warning: str | None = None
+    # #6120 — True when ``dhcp_static_warning`` is not a reservation the server
+    # could not write, but says what this save changed on the reservation (or
+    # through it on the address) beyond what was asked for.
+    dhcp_static_changed: bool = False
     # True when this IPAM row was auto-created by the DHCP lease-pull task
     # mirroring a dynamic lease. Surfaced so the UI can suppress the per-IP
     # edit/delete actions — the row reflects server state, not user intent,
@@ -6606,7 +6611,11 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
     block_payload.pop("template_id", None)
     block = IPBlock(**block_payload)
     if template_id is not None:
-        block.applied_template_id = template_id
+        from app.api.v1.ipam.templates_router import may_record_instance  # noqa: PLC0415
+
+        assert template is not None  # fetched, or 404, above
+        if await may_record_instance(db, current_user, template, block):
+            block.applied_template_id = template_id
     db.add(block)
     await db.flush()
 
@@ -7647,6 +7656,11 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
     _require_type_write(current_user, "subnet")
     if body.discovery_enabled or body.auto_profile_on_dhcp_lease:
         _refuse_tenant_probing(db)
+    # The token's zone grants come before the existence check, so the answer
+    # for a zone outside them does not depend on whether it exists.
+    await _enforce_zone_token_scope(
+        db, current_user, None, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])]
+    )
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     if await db.get(IPSpace, body.space_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
@@ -7804,7 +7818,13 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
         allocated_ips=0,
     )
     if template_id is not None:
-        subnet.applied_template_id = template_id
+        from app.api.v1.ipam.templates_router import may_record_instance  # noqa: PLC0415
+
+        # A value the request set over the template's is one a later reapply
+        # would replace, so the link needs the right to write the template's.
+        assert template is not None  # fetched, or 404, above
+        if await may_record_instance(db, current_user, template, subnet):
+            subnet.applied_template_id = template_id
     db.add(subnet)
     await db.flush()
 
@@ -11449,10 +11469,11 @@ async def _enrich_addresses(db: AsyncSession, rows: list[IPAddress]) -> None:
     """
     counts = await _alias_counts_for(db, rows)
     # #2100 — with NAT mappings switched off the count is neither shown nor
-    # worth a query; report 0 rather than leak a hidden surface's data.
-    nat_counts = (
-        await _nat_mapping_counts_for(db, rows) if await is_module_enabled(db, "ipam.nat") else {}
-    )
+    # worth a query; report 0 rather than leak a hidden surface's data. A tenant
+    # user is refused the NAT pages (one catalogue for the install), so the
+    # count follows them (#4263).
+    nat_shown = session_scope(db) is None and await is_module_enabled(db, "ipam.nat")
+    nat_counts = await _nat_mapping_counts_for(db, rows) if nat_shown else {}
     vendors = await bulk_lookup_vendors(
         db, [str(ip.mac_address) if ip.mac_address else None for ip in rows]
     )
@@ -11784,7 +11805,8 @@ async def create_address(
     await _update_block_utilization(db, subnet.block_id)
     await db.commit()
     await db.refresh(ip)
-    ip.dhcp_static_warning = dhcp_sync.warning
+    ip.dhcp_static_warning = dhcp_sync.warning or dhcp_sync.notice
+    ip.dhcp_static_changed = dhcp_sync.notice is not None
     logger.info(
         "ip_address_created", ip_id=str(ip.id), address=body.address, subnet_id=str(subnet_id)
     )
@@ -12100,6 +12122,7 @@ async def update_address(
         "duid": ip.duid,
     }
     old_status = ip.status
+    was = address_state(ip)
 
     # Collision check — only on fields the client actually touched. We use
     # ``exclude_unset`` rather than value-equality so an unchanged field
@@ -12369,7 +12392,7 @@ async def update_address(
     # the row into ``static_dhcp`` creates one (sole matching scope only),
     # and flipping it away removes it. Ambiguity warns instead of guessing.
     dhcp_sync = await sync_static_for_ipam_row(
-        db, ip, created_by_user_id=current_user.id, user=current_user
+        db, ip, created_by_user_id=current_user.id, user=current_user, was=was
     )
 
     db.add(
@@ -12395,7 +12418,8 @@ async def update_address(
 
     await db.commit()
     await db.refresh(ip)
-    ip.dhcp_static_warning = dhcp_sync.warning
+    ip.dhcp_static_warning = dhcp_sync.warning or dhcp_sync.notice
+    ip.dhcp_static_changed = dhcp_sync.notice is not None
     return ip
 
 
@@ -13876,7 +13900,8 @@ async def allocate_next_ip(
     await _update_block_utilization(db, subnet.block_id)
     await db.commit()
     await db.refresh(ip)
-    ip.dhcp_static_warning = dhcp_sync.warning
+    ip.dhcp_static_warning = dhcp_sync.warning or dhcp_sync.notice
+    ip.dhcp_static_changed = dhcp_sync.notice is not None
     logger.info(
         "ip_allocated",
         ip_id=str(ip.id),
@@ -14723,6 +14748,9 @@ class IPAddressBulkEditResponse(BaseModel):
     # delete does (#1714): a delegate must not be told its grant's gap is a
     # "system row".
     skipped_reasons: dict[str, str] = {}
+    # What the edit changed on the addresses' DHCP reservations beyond what was
+    # asked for, one sentence each (#6120).
+    warnings: list[str] = []
 
 
 @router.post("/addresses/bulk-edit", response_model=IPAddressBulkEditResponse)
@@ -14755,6 +14783,7 @@ async def bulk_edit_addresses(
         )
 
     batch_id = uuid.uuid4()
+    sync_notices: list[str] = []
     rows = list(
         (
             await db.execute(
@@ -14892,6 +14921,7 @@ async def bulk_edit_addresses(
                 )
                 continue
 
+            was = address_state(ip)
             old: dict[str, Any] = {}
             for k in scalar_changes:
                 old[k] = getattr(ip, k, None)
@@ -14963,13 +14993,15 @@ async def bulk_edit_addresses(
             # #1629 walk — bulk edit ran no reservation sync at all: rows
             # bulk-set to ``static_dhcp`` got no reservation, and a linked
             # row bulk-set away from it kept serving its reservation in
-            # Kea. Run the same per-row sync the single edit runs. The
-            # bulk response has no per-row warning field, so a sync
+            # Kea. Run the same per-row sync the single edit runs. A sync
             # warning (no grant / ambiguous scope / conflict) is logged
-            # with the address instead of surfaced.
+            # with the address; what the sync changed beyond the edit is
+            # returned in ``warnings`` (#6120).
             dhcp_sync = await sync_static_for_ipam_row(
-                db, ip, created_by_user_id=current_user.id, user=current_user
+                db, ip, created_by_user_id=current_user.id, user=current_user, was=was
             )
+            if dhcp_sync.notice:
+                sync_notices.append(dhcp_sync.notice)
             if dhcp_sync.warning:
                 logger.warning(
                     "ip_address_bulk_edit_dhcp_sync_warning",
@@ -15002,6 +15034,7 @@ async def bulk_edit_addresses(
         skipped=skipped,
         skipped_reasons=skipped_reasons,
         dns_cleared=dns_cleared,
+        warnings=sync_notices,
     )
 
 

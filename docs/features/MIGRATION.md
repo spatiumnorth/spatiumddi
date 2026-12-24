@@ -88,7 +88,10 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   stripped with a warning — re-sign post-import via the zone DNSSEC tab.
 - **Windows DNS live-pull** — pick a registered `windows_dns` server
   with WinRM credentials; the importer walks `Get-DnsServerZone` +
-  `Get-DnsServerResourceRecord`.
+  `Get-DnsServerResourceRecord`. Records of a type the read cannot carry
+  (LOC, HTTPS, SVCB, WINS, …) are named in the preview and counted as
+  skipped (#6160). A conditional forwarder is imported with its
+  forwarders, or left out and named if they cannot be read (#6161).
 - **PowerDNS REST** — paste an API URL + key (read once, never
   persisted); the importer walks `/api/v1/servers/{server}/zones`.
 - **Technitium REST** *(issue #744)* — paste a console URL + API token
@@ -694,7 +697,9 @@ as records. Those rows are counted into `not_compared` and surfaced as
 a warning instead of falling out as `intentionally_diverged` — a
 difference there says something about the reader, not about the two
 servers, and chasing it means "fixing" records that are already
-correct on both sides.
+correct on both sides. A record Windows serves that the read cannot
+carry, with nothing under that name and type in SpatiumDDI, is reported
+as a difference: it stops answering at cutover (#6160).
 
 **`unverified` — the pull returned, and the answer cannot be trusted.**
 `WindowsDNSDriver._parse_records` logs a warning and returns an **empty
