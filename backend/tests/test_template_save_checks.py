@@ -207,6 +207,10 @@ async def test_clearing_a_server_group_or_domain_is_a_change(
 REMOVAL_REFUSAL = (
     "Permission denied: need 'write' on every DNS zone this change removes from the template"
 )
+MAIN_ZONE_REFUSAL = (
+    "Permission denied: need 'write' on the DNS zone this change takes off the template "
+    "as its main zone"
+)
 
 
 @pytest.mark.parametrize(
@@ -258,17 +262,46 @@ async def test_replacing_a_zone_needs_write_on_the_one_removed(
     r = await client.put(f"{URL}/{t.id}", headers=new_only, json=body)
     assert r.status_code == 403, r.text
     assert r.json()["detail"] == REMOVAL_REFUSAL
-    # Another spelling of the stored zone, or moving it between the two
-    # columns, removes nothing.
+    # Another spelling of the stored zone is not a change.
     r = await client.put(
         f"{URL}/{t.id}", headers=new_only, json={"dns_zone_id": str(w["z1"].id).upper()}
     )
     assert r.status_code == 200, r.text
+    # Moving it from the main column to the additional one stops the subnets
+    # publishing into it.
     moved = {"clear_dns_zone_id": True, "dns_additional_zone_ids": [str(w["z1"].id)] * 2}
     r = await client.put(f"{URL}/{t.id}", headers=new_only, json=moved)
-    assert r.status_code == 200, r.text
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == MAIN_ZONE_REFUSAL
     r = await client.put(
         f"{URL}/{t.id}", headers=both, json=body | moved | {"clear_dns_zone_id": False}
+    )
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("held", ["z1", "z2"])
+async def test_swapping_main_and_additional_zones_needs_write_on_both(
+    client: AsyncClient, db_session: AsyncSession, held: str
+) -> None:
+    w = await _world(db_session)
+    z1, z2 = str(w["z1"].id), str(w["z2"].id)
+    t = IPAMTemplate(name="s", applies_to="subnet", dns_zone_id=z1, dns_additional_zone_ids=[z2])
+    db_session.add(t)
+    one = await _author(db_session, _zone_write(w[held].id))
+    both = await _author(db_session, _zone_write(w["z1"].id), _zone_write(w["z2"].id))
+    writer = await _author(db_session, {"action": "write", "resource_type": "subnet"})
+    await db_session.commit()
+    swap = {"dns_zone_id": z2, "dns_additional_zone_ids": [z1]}
+
+    r = await client.put(f"{URL}/{t.id}", headers=one, json=swap)
+    assert r.status_code == 403, r.text
+    assert (z2 in r.json()["detail"]) if held == "z1" else r.json()["detail"] == MAIN_ZONE_REFUSAL
+    r = await client.put(f"{URL}/{t.id}", headers=both, json=swap)
+    assert r.status_code == 200, r.text
+    r = await client.put(
+        f"{URL}/{t.id}",
+        headers=writer,
+        json={"dns_zone_id": z1, "dns_additional_zone_ids": [z2]},
     )
     assert r.status_code == 200, r.text
 

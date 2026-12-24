@@ -388,9 +388,13 @@ async def _require_authoring_rights(
 
     old, new = _as_carrier(stored or {}), _as_carrier(values)
     old_zones = {old.dns_zone_id, *old.dns_additional_zone_ids}
-    named = sorted(
-        {z for z in (new.dns_zone_id, *new.dns_additional_zone_ids) if z and z not in old_zones}
-    )
+    named_zones = {z for z in (new.dns_zone_id, *new.dns_additional_zone_ids) if z} - old_zones
+    # The main zone is the one a subnet publishes into, so it is compared on its
+    # own too: a zone that only moves between the two columns changes that.
+    main_changed = old.dns_zone_id != new.dns_zone_id
+    if main_changed and new.dns_zone_id:
+        named_zones.add(new.dns_zone_id)
+    named = sorted(named_zones)
     await _enforce_zone_token_scope(db, user, None, named)
 
     rtype = "ip_block" if applies_to == "block" else "subnet"
@@ -435,6 +439,16 @@ async def _require_authoring_rights(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Permission denied: need 'write' on every DNS zone this change "
             "removes from the template",
+        )
+    if (
+        main_changed
+        and old.dns_zone_id
+        and not user_has_permission(user, "write", "dns_zone", old.dns_zone_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: need 'write' on the DNS zone this change "
+            "takes off the template as its main zone",
         )
 
 
