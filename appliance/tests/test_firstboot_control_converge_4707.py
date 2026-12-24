@@ -61,7 +61,11 @@ if [ -f "$d/cost" ]; then echo $(( $(cat "$d/clock") + $(cat "$d/cost") )) > "$d
 case "$*" in
   *"get deployment"*) n=$(cat "$d/dcalls" 2>/dev/null || echo 0); echo $((n + 1)) > "$d/dcalls"
       if [ "$n" -ge "$(cat "$d/after")" ]; then cat "$d/img_new"; else cat "$d/img_old"; fi ;;
-  *"get pods"*"component=migrate"*) if [ -f "$d/migrate_log" ]; then echo "migrate-r2-x|$(cat "$d/img_new")"; fi ;;
+  *"get pods"*"component=migrate"*) if [ -f "$d/migrate_log" ]; then echo "migrate-r2-x|$(cat "$d/img_new")|Running"; fi
+      if [ -f "$d/newer_succeeded" ]; then echo "migrate-r3-y|$(cat "$d/img_new")|Succeeded"; fi ;;
+  *"component=api,"*"--field-selector=status.phase=Running"*) if [ -f "$d/verdict" ]; then printf 'api-newer'; fi ;;
+  *"component=worker,"*"--field-selector=status.phase=Running"*) ;;
+  *" exec api-newer -- python -m app.services.upgrades.schema_rollback "*) printf 'SCHEMA_CHECK {"verdict": "%s", "snapshot": null}\n' "$(cat "$d/verdict")" ;;
   *" logs migrate-r2-x --previous=false"*) if [ -f "$d/log_previous_only" ]; then echo "waiting for postgres"; elif [ ! -f "$d/log_gone" ]; then cat "$d/migrate_log"; if [ -f "$d/log_read_once" ]; then : > "$d/log_gone"; fi; fi ;;
   *" logs migrate-r2-x --previous=true"*) if [ ! -f "$d/log_gone" ]; then cat "$d/migrate_log"; fi ;;
   *"get pods"*) n=$(cat "$d/dcalls" 2>/dev/null || echo 0)
@@ -88,6 +92,8 @@ def _run(
     log_previous_only=False,
     look_every=60,
     log_read_once=False,
+    verdict=None,
+    newer_succeeded=False,
 ):
     """after: k3s calls before the api shows the new tag (99 = never)."""
     k3s = tmp_path / "k3s"
@@ -114,6 +120,10 @@ def _run(
         (tmp_path / "log_previous_only").touch()
     if log_read_once:
         (tmp_path / "log_read_once").touch()
+    if verdict is not None:
+        (tmp_path / "verdict").write_text(verdict)
+    if newer_succeeded:
+        (tmp_path / "newer_succeeded").touch()
     if jobs_gone_after is not None:
         (tmp_path / "jobs_gone_after").write_text(str(jobs_gone_after))
     flag = tmp_path / "flag"
@@ -128,6 +138,8 @@ def _run(
             "control_converge_budget",
             "control_chart_converged",
             "control_migrate_ran",
+            "control_schema_verdict",
+            "control_migrate_refused",
             "control_schema_ahead",
             "record_control_not_converged",
             "control_converged_allow_commit",
@@ -252,6 +264,47 @@ def test_a_migrate_step_that_is_still_running_commits_and_flags(tmp_path, shell)
     assert json.loads(flag.read_text())["reason"] == "chart-not-applied"
 
 
+@pytest.mark.parametrize("shell", SHELLS)
+def test_the_newer_releases_pod_answers_when_the_refused_job_is_gone(tmp_path, shell) -> None:
+    """Seen on an appliance: three retries take about three minutes, then the Job
+    takes its pod and log with it. The newer release's api still serves (#6321).
+    """
+    proc, flag, _ = _run(tmp_path, shell, after=99, migrate="active", verdict="incompatible")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert json.loads(flag.read_text())["reason"] == "release-cannot-run"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_pod_that_says_compatible_outweighs_an_old_refusal(tmp_path, shell) -> None:
+    """The snapshot was put back during the wait: the earlier log is stale."""
+    proc, flag, _ = _run(
+        tmp_path, shell, after=99, migrate="active",
+        migrate_log=CANT_LOCATE, verdict="compatible",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(flag.read_text())["reason"] == "chart-not-applied"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_an_unknown_answer_leaves_the_log_to_decide(tmp_path, shell) -> None:
+    proc, flag, _ = _run(
+        tmp_path, shell, after=99, migrate="active",
+        migrate_log=CANT_LOCATE, verdict="unknown",
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert json.loads(flag.read_text())["reason"] == "release-cannot-run"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_later_migrate_that_succeeded_outweighs_an_old_refusal(tmp_path, shell) -> None:
+    proc, flag, _ = _run(
+        tmp_path, shell, after=99, migrate="succeeded",
+        migrate_log=CANT_LOCATE, newer_succeeded=True, look_every=999,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(flag.read_text())["reason"] == "chart-not-applied"
+
+
 def test_the_appliance_render_keeps_the_migrate_job_for_an_hour() -> None:
     text = FIRSTBOOT.read_text(encoding="utf-8")
     assert "ttlSecondsAfterFinished: 3600" in text
@@ -315,9 +368,10 @@ def test_the_wait_is_measured_against_the_clock(tmp_path, shell, trial) -> None:
     proc, flag, d = _run(tmp_path, shell, after=99, trial=trial, record=True, cost=2)
     assert proc.returncode == (1 if trial else 0), proc.stderr
     assert int((d / "dcalls").read_text()) <= 2, "kept polling past the deadline"
-    # ...and, on a trial boot, one more call after it: the #6321 look for a
-    # migrate step that refused the database.
-    assert int((d / "clock").read_text()) <= 3 + 1 + 5 * 2
+    # ...and, on a trial boot, a few more after it: the #6321 looks for a
+    # release that cannot run on the database (in the loop, then asking the api
+    # and worker pods, then the migrate log).
+    assert int((d / "clock").read_text()) <= 3 + 1 + 8 * 2
 
 
 def test_the_wait_clock_is_monotonic_and_the_steady_wait_is_capped_by_the_unit() -> None:

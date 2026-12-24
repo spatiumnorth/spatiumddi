@@ -124,6 +124,7 @@ def test_a_release_that_cannot_run_is_named_and_made_the_default(tmp_path, monke
     asked, ran = _switch(tmp_path, monkeypatch, _answers("incompatible", SNAPSHOT))
     assert "Slot A (1.1.1) CANNOT run on this database" in asked[0]
     assert SNAPSHOT in asked[0] and "pre-upgrade-snapshot/put-back" in asked[0]
+    assert "acknowledge_changes_lost: true" in asked[0]  # the call 422s without it
     assert "DEFAULT" in asked[0]
     assert ran == [["spatium-upgrade-slot", "set-default", "slot_a"]]
 
