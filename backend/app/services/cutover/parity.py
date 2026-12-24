@@ -86,10 +86,9 @@ def _comparable_record(source_server: DNSServer, name: str, rtype: str) -> bool:
     different things:
 
     * **Path B** (WinRM ``Get-DnsServerResourceRecord``) maps only
-      ``_PULL_RECORD_TYPES``. Anything else reaches the parser as a raw
-      ``.ToString()`` it refuses to guess at, so a CAA / TLSA / SSHFP / NAPTR /
-      LOC row in the database would read as "Windows does not have it" purely
-      because the PowerShell walker cannot emit it.
+      ``_PULL_RECORD_TYPES`` and skips the rest, so a LOC / SVCB / HTTPS row in
+      the database would read as "Windows does not have it" purely because the
+      read does not return it.
     * **Path A** (AXFR) has no type allowlist but strips DNSSEC artefacts,
       which the signing daemon mints and rotates and which never exist as
       SpatiumDDI records anyway.

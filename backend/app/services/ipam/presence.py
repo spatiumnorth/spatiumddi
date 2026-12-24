@@ -9,8 +9,10 @@ lifetime after the device leaves. ``present`` is true only when the MAC has an
 *active, unexpired* lease **and** the freshest activity signal for it is within
 ``window_seconds``. The signals, freshest wins:
 
-* ``dhcp``  — the lease's own ``last_seen_at`` (agent / pull report) and a
-  ``dhcp`` stamp on an IPAM row;
+* ``dhcp``  — the lease's own ``last_seen_at`` and a ``dhcp`` stamp on an IPAM
+  row. For a Kea agent's lease that is the client's last grant or renewal; a
+  re-sent, unchanged lease does not move it (#6144). A polled (Windows) lease
+  is stamped on every poll that lists it;
 * ``arp`` / ``ping`` / ``snmp`` — ``IPAddress.last_seen_at`` /
   ``last_seen_method`` for an address carrying the MAC, and ``ip_mac_history``
   sightings (``l2_sniff`` -> ``arp``, ``sweep`` -> ``ping``).
@@ -18,6 +20,11 @@ lifetime after the device leaves. ``present`` is true only when the MAC has an
 ``manual`` stamps are an operator's edit, not activity, and are ignored. So are
 ``ip_mac_history`` rows no path has seen on the network, only written: an
 ``ipam`` edit, a ``dhcp_static`` reservation or the ``unifi`` / ``proxmox`` mirrors.
+
+An address's own stamp says that something answered at that address, not which
+MAC (#6100). It counts for the MAC the address carries now only when it is not
+older than that MAC's first history row there, and no other MAC has been recorded
+on the address since. A MAC with no history row on the address keeps the stamp.
 
 **Permission scoping (non-negotiable #3).** Every row is attributed to a
 subnet and only counted if the caller may ``read`` that subnet; a lease with
@@ -40,7 +47,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import null, or_, select
+from sqlalchemy import exists, null, or_, select
 
 from app.core.mac import canonicalize_mac
 from app.core.permissions import is_effective_superadmin, user_has_permission
@@ -176,13 +183,37 @@ async def lookup_presence(
         )
         res.observe(lease.last_seen_at, "dhcp")
 
-    # ── IPAM addresses carrying the MAC.
+    # ── IPAM addresses carrying the MAC. The stamp stays on the address when
+    # its MAC changes, so the history says whether it can be this MAC's (#6100).
+    given_at = (
+        select(IpMacHistory.first_seen)
+        .where(
+            IpMacHistory.ip_address_id == IPAddress.id,
+            IpMacHistory.mac_address == IPAddress.mac_address,
+        )
+        .correlate(IPAddress)
+        .scalar_subquery()
+    )
+    another_since = (
+        exists()
+        .where(
+            IpMacHistory.ip_address_id == IPAddress.id,
+            IpMacHistory.mac_address != IPAddress.mac_address,
+            IpMacHistory.last_seen > IPAddress.last_seen_at,
+        )
+        .correlate(IPAddress)
+    )
     addr_stmt = (
         select(IPAddress.mac_address, IPAddress.last_seen_at, IPAddress.last_seen_method)
         .add_columns(IPAddress.subnet_id)
         .join(Subnet, Subnet.id == IPAddress.subnet_id)
         .join(IPSpace, IPSpace.id == Subnet.space_id)
-        .where(IPAddress.mac_address.in_(macs), IPAddress.last_seen_at.is_not(None))
+        .where(
+            IPAddress.mac_address.in_(macs),
+            IPAddress.last_seen_at.is_not(None),
+            or_(given_at.is_(None), IPAddress.last_seen_at >= given_at),
+            ~another_since,
+        )
     )
     for mac, seen, method, subnet_id in (await db.execute(addr_stmt)).all():
         if method in _ADDRESS_METHODS and can_read(subnet_id):

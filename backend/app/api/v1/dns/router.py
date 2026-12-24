@@ -74,6 +74,7 @@ from app.core.dns_names import (
     validate_hostname,
     validate_record_owner,
 )
+from app.core.json_equality import json_equal
 from app.core.permissions import (
     _token_grants_for,
     is_effective_superadmin,
@@ -11947,7 +11948,7 @@ async def update_record(
     # An untouched Save sends every field the dialog shows; only a field whose
     # value differs is a change (#2463). Nothing changed → nothing to bump,
     # queue or audit.
-    changes = {k: v for k, v in changes.items() if getattr(record, k) != v}
+    changes = {k: v for k, v in changes.items() if not json_equal(getattr(record, k), v)}
     if not changes:
         record.provider_warning = None  # type: ignore[attr-defined]
         await attach_record_icons(db, [record])
@@ -12083,7 +12084,12 @@ async def update_record(
             "weight": record.weight,
             "port": record.port,
         }
-        if name_changed:
+        # #6156 — Windows never replaces its apex NS set, so an edited apex NS
+        # value has to be retracted by name, like a renamed record.
+        apex_ns_repoint = (
+            record.record_type == "NS" and record.name == "@" and record.value != before_value
+        )
+        if name_changed or apex_ns_repoint:
             # #1773 — a rename is delete-at-old-name + create-at-new-name: an
             # "update" replaces the RRset AT the new name and never touches
             # the old one, so the old name stayed served (#492 fixed only the

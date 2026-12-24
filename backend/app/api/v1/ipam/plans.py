@@ -19,6 +19,7 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
@@ -222,6 +223,16 @@ def _to_read(plan: SubnetPlan) -> SubnetPlanRead:
 
 # The node fields that name another resource by id.
 _PLAN_ID_FIELDS = ("dns_group_id", "dns_zone_id", "dhcp_server_group_id", "vlan_ref_id")
+
+
+async def _enforce_tree_zone_scope(db: AsyncSession, user: Any, tree: PlanNode) -> None:
+    """The token's zone grants, on every zone the tree names. Run before
+    :func:`_validate_tree`, which answers whether each one exists."""
+    from app.api.v1.ipam.router import _enforce_zone_token_scope  # noqa: PLC0415 — cycle
+
+    await _enforce_zone_token_scope(
+        db, user, None, [stored_zone_uuid(n.dns_zone_id) for n in _walk(tree)]
+    )
 
 
 async def _validate_tree(
@@ -696,6 +707,7 @@ async def validate_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Plan has no tree"
         )
     tree = PlanNode.model_validate(plan.tree)
+    await _enforce_tree_zone_scope(db, current_user, tree)
     conflicts = await _validate_tree(db, plan.space_id, tree)
     blocks, subnets = _node_count(tree)
     return ValidationResult(
@@ -722,6 +734,7 @@ async def validate_unsaved_tree(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="space_id is not a valid UUID",
         )
+    await _enforce_tree_zone_scope(db, current_user, body.tree)
     conflicts = await _validate_tree(db, space_id, body.tree)
     blocks, subnets = _node_count(body.tree)
     return ValidationResult(
@@ -834,6 +847,7 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
             from app.api.v1.ipam.router import require_target_block_write  # noqa: PLC0415
 
             require_target_block_write(current_user, anchor)
+    await _enforce_tree_zone_scope(db, current_user, tree)
     # #6273 — validation and the inserts below are one step for other writers.
     await lock_ipam_spaces(db, [plan.space_id])
     await db.refresh(plan)

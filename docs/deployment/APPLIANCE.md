@@ -1532,6 +1532,17 @@ PriorityClass order, and `dns-bind9` runs in `spatium-service`, the highest
 of the three (#983), so the control plane is evicted before it: the limit,
 not eviction, is what stops it.
 
+### Neighbour (ARP) table (#6123)
+
+A node has one neighbour table, shared with every pod, and the Linux default
+limit of 1024 entries (`gc_thresh3`) is reached on a flat /22. A full table
+drops packets to new neighbours without an error to the sender and logs
+`neighbor table overflow`. The image raises the three limits to 1024 / 4096 /
+8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep counts on it:
+on the appliance its budget is 4096 entries, elsewhere 512
+([IPAM.md](../features/IPAM.md#ip-discovery)). If you lower the limits on a node,
+set `IPAM_SWEEP_NEIGHBOUR_BUDGET` to half of the new `gc_thresh3` or less.
+
 ### What is deliberately not set
 
 `disable-network-policy: true` stays on. The old rationale ("single node,
@@ -3322,6 +3333,12 @@ existing `.env` — firstboot mints and persists one the first time it
 runs on a build that carries the Looking Glass, so an A/B slot upgrade
 picks it up rather than only fresh installs.
 
+To change an agent key (`DNS_AGENT_KEY`, `DHCP_AGENT_KEY`, `LG_AGENT_KEY`), edit it in
+`/etc/spatiumddi/.env` on the control-plane node the appliance was installed on first, then reboot
+that node. The boot writes the new key into the cluster, and the api and worker restart once by
+themselves to read it (#6218). An agent that registers with the key from its own settings needs the
+new key too.
+
 Recipe, schema table, and Azure / AWS / Proxmox / PXE examples:
 [`appliance/cloud-init/README.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/appliance/cloud-init/README.md)
 plus `spatium-preseed-control-plane.yaml.example` +
@@ -3931,6 +3948,26 @@ back to the older release that keeps the appliance:
 and the audit log. Sessions are ended: sign in again. The install's own
 keys and appliance identity are kept. DNS data on the servers follows the
 database within minutes, and Kea's own lease file is not rolled back.
+
+**Pending host requests are not restored (#6151).** The snapshot is taken
+while the upgrade is scheduled, so its appliance rows still ask for it. A
+put-back, and any other restore, drops the archive's one-time requests in the
+same transaction as the replay: the scheduled OS upgrade, Boot once / set
+default, a reboot, a "clear failed upgrade" and an etcd snapshot restore. A
+rolling upgrade the archive holds as running is marked aborted, so the worker
+does not drive it again. The restore's warnings name what was dropped and on
+which node, and say nothing when nothing was pending. The node stays on the
+release you rolled back to until somebody schedules an upgrade, which works as
+usual. A rolling upgrade stopped this way can leave a node cordoned, as an
+operator's Abort can; uncordon it by hand. If the drop itself fails, the restore
+still completes and its warnings say to check Fleet before you reboot.
+
+Cluster membership is **not** covered: an archive taken while a promote, a
+demote or a node replacement was under way still asks for it, so check Fleet
+after restoring such an archive. It is the release that
+**runs** the restore that does this, so after a put-back served by 1.1.1 or
+earlier, cancel the scheduled upgrade in Fleet and check the next boot slot
+before you reboot.
 
 The put-back answers 409 with a `code` unless every one of these holds:
 `no_pre_upgrade_snapshot`, `pre_upgrade_snapshot_incomplete`,
