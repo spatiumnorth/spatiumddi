@@ -221,11 +221,12 @@ spec:
          budget that counts another entry's pods. */}}
   {{- /* #6101 — a 0 is a budget, not "unset": ``maxUnavailable: 0`` allows no
          voluntary disruption, ``minAvailable: 0`` allows all of them. */}}
-  {{- $pdb := mergeOverwrite (dict "maxUnavailable" 1) (deepCopy ($server.podDisruptionBudget | default dict)) }}
-  {{- if not (or (kindIs "invalid" $pdb.minAvailable) (eq (toString $pdb.minAvailable) "")) }}
-  minAvailable: {{ $pdb.minAvailable }}
+  {{- $pdb := $server.podDisruptionBudget | default dict }}
+  {{- $minAvailable := include "spatiumddi.firstSet" (list $pdb.minAvailable) }}
+  {{- if ne $minAvailable "" }}
+  minAvailable: {{ $minAvailable }}
   {{- else }}
-  maxUnavailable: {{ $pdb.maxUnavailable }}
+  maxUnavailable: {{ include "spatiumddi.firstSet" (list $pdb.maxUnavailable 1) }}
   {{- end }}
   selector:
     matchLabels:

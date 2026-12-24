@@ -42,7 +42,7 @@ spec:
       # (WORKER_TERMINATION_GRACE_S in app/celery_app.py, pinned by
       # tests/test_celery_redis_transport.py) must stay under this value.
       {{- /* #6101 — merged, not ``default``, so 0 stays 0. */}}
-      terminationGracePeriodSeconds: {{ (mergeOverwrite (dict "terminationGracePeriodSeconds" 90) (deepCopy .Values.worker)).terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ include "spatiumddi.firstSet" (list .Values.worker.terminationGracePeriodSeconds 90) }}
       # #1754 — bound the resolver. Socket timeouts do not cover getaddrinfo,
       # and while a dead node's CoreDNS pod is still behind the cluster DNS
       # Service each lookup stalled ~20 s (glibc default timeout:5 attempts:2,

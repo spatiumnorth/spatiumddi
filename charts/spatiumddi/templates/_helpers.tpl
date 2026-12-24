@@ -1121,6 +1121,18 @@ topologySpreadConstraints:
 {{- end -}}
 
 {{/*
+#6101 — the first item of the list that is set. ``0`` and ``false`` are set;
+null and "" are not. ``default`` skips a 0, and ``mergeOverwrite`` keeps a
+null: Helm drops nulls from the values, but not inside a list such as
+``dnsAgents.servers``, and an empty ``maxUnavailable:`` allows no eviction.
+*/}}
+{{- define "spatiumddi.firstSet" -}}
+{{- range . -}}
+{{- if not (or (kindIs "invalid" .) (eq (toString .) "")) -}}{{- . -}}{{- break -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 #983 Phase 2 item 5 — user namespaces (``hostUsers: false``, GA in
 Kubernetes 1.36). Container root maps to an unprivileged host uid, so an
 escape from the pod is not root on the node.

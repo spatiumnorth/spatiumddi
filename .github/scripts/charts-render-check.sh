@@ -1845,6 +1845,58 @@ if got != want:
 print("   ok: umbrella values of 0 rendered as 0")
 PYEOF
 
+# ... and a null or "" is the default. An empty ``maxUnavailable:`` is a budget
+# that allows no eviction, so a node drain never ends.
+echo "── empty values take the default (umbrella, #6101)"
+cat > "$OUT/empty-values.yaml" <<'YAMLEOF'
+beat: {fastRescheduleSeconds: ""}
+worker: {terminationGracePeriodSeconds: ""}
+migrate: {ttlSecondsAfterFinished: ""}
+dnsAgents:
+  enabled: true
+  servers:
+    - name: ns
+      replicas: 2
+      podDisruptionBudget: {enabled: true, maxUnavailable: null}
+      startupProbe: {failureThreshold: null}
+YAMLEOF
+helm template empty "$UMBRELLA" --kube-version "$K8S_VERSION" -f "$OUT/empty-values.yaml" \
+    > "$OUT/umbrella-empty.yaml" || failures=$((failures + 1))
+python3 - "$OUT/umbrella-empty.yaml" <<'PYEOF' || failures=$((failures + 1))
+import sys, yaml
+got = {}
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if not d:
+        continue
+    kind, name, spec = d["kind"], d["metadata"]["name"], d.get("spec") or {}
+    if kind == "Job" and "-migrate-" in name:
+        got["migrate ttl"] = spec.get("ttlSecondsAfterFinished")
+    if kind == "Deployment" and name.endswith("-worker"):
+        got["worker grace"] = spec["template"]["spec"].get("terminationGracePeriodSeconds")
+    if kind == "Deployment" and name.endswith("-beat"):
+        got["beat tolerations"] = sorted(
+            str(t["tolerationSeconds"])
+            for t in spec["template"]["spec"]["tolerations"]
+            if "tolerationSeconds" in t
+        )
+    if kind == "PodDisruptionBudget" and name.endswith("-ns"):
+        got["pdb ns"] = spec.get("maxUnavailable")
+    if kind == "StatefulSet" and name.endswith("-ns"):
+        for c in spec["template"]["spec"]["containers"]:
+            if "startupProbe" in c:
+                got["startup"] = c["startupProbe"].get("failureThreshold")
+want = {
+    "migrate ttl": 600,
+    "worker grace": 90,
+    "beat tolerations": ["30", "30"],
+    "pdb ns": 1,
+    "startup": 360,
+}
+if got != want:
+    sys.exit(f"   FAIL: empty values rendered as {got}, wanted {want}")
+print("   ok: umbrella null and empty values rendered as the defaults")
+PYEOF
+
 # #992 — the two release shapes this chart is ACTUALLY installed as, on every
 # appliance. Rendering the chart once (as everything above does) can never see
 # the bug that shipped in #988: a cluster-scoped object rendered by both

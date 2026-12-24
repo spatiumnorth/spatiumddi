@@ -217,13 +217,14 @@ spec:
                  from the daemon; a bare tcp :53 check passed while named was
                  still SERVFAILing everything. spatium-dns-ready ships in
                  every agent image. */}}
-          {{- $ready := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 3 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.readinessProbe | default dict)) (deepCopy ($server.readinessProbe | default dict)) }}
+          {{- $ready := $server.readinessProbe | default dict }}
+          {{- $readyAll := $root.Values.dnsAgents.readinessProbe | default dict }}
           readinessProbe:
             exec:
               command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready ready; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
-            periodSeconds: {{ $ready.periodSeconds }}
-            failureThreshold: {{ $ready.failureThreshold }}
-            timeoutSeconds: {{ $ready.timeoutSeconds }}
+            periodSeconds: {{ include "spatiumddi.firstSet" (list $ready.periodSeconds $readyAll.periodSeconds 10) }}
+            failureThreshold: {{ include "spatiumddi.firstSet" (list $ready.failureThreshold $readyAll.failureThreshold 3) }}
+            timeoutSeconds: {{ include "spatiumddi.firstSet" (list $ready.timeoutSeconds $readyAll.timeoutSeconds 5) }}
           {{- /* #1056 — the agent now WAITS for its first bundle instead of
                  exiting 2 one second after "startup deferred". A readiness
                  probe never restarts a pod, so without a liveness probe a
@@ -245,21 +246,23 @@ spec:
                  (spatium-dns-ready), so a slow cold start is still bounded by
                  the same generous budget, and liveness stays the plain tcp
                  :53 check that restarts a daemon that never listens. */}}
-          {{- $startup := mergeOverwrite (dict "initialDelaySeconds" 5 "periodSeconds" 10 "failureThreshold" 360 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.startupProbe | default dict)) (deepCopy ($server.startupProbe | default dict)) }}
+          {{- $startup := $server.startupProbe | default dict }}
+          {{- $startupAll := $root.Values.dnsAgents.startupProbe | default dict }}
           startupProbe:
             exec:
               command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready startup; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
-            initialDelaySeconds: {{ $startup.initialDelaySeconds }}
-            periodSeconds: {{ $startup.periodSeconds }}
-            failureThreshold: {{ $startup.failureThreshold }}
-            timeoutSeconds: {{ $startup.timeoutSeconds }}
-          {{- $live := mergeOverwrite (dict "initialDelaySeconds" 30 "periodSeconds" 30 "failureThreshold" 3 "timeoutSeconds" 1) (deepCopy ($root.Values.dnsAgents.livenessProbe | default dict)) (deepCopy ($server.livenessProbe | default dict)) }}
+            initialDelaySeconds: {{ include "spatiumddi.firstSet" (list $startup.initialDelaySeconds $startupAll.initialDelaySeconds 5) }}
+            periodSeconds: {{ include "spatiumddi.firstSet" (list $startup.periodSeconds $startupAll.periodSeconds 10) }}
+            failureThreshold: {{ include "spatiumddi.firstSet" (list $startup.failureThreshold $startupAll.failureThreshold 360) }}
+            timeoutSeconds: {{ include "spatiumddi.firstSet" (list $startup.timeoutSeconds $startupAll.timeoutSeconds 5) }}
+          {{- $live := $server.livenessProbe | default dict }}
+          {{- $liveAll := $root.Values.dnsAgents.livenessProbe | default dict }}
           livenessProbe:
             tcpSocket: { port: 53 }
-            initialDelaySeconds: {{ $live.initialDelaySeconds }}
-            periodSeconds: {{ $live.periodSeconds }}
-            failureThreshold: {{ $live.failureThreshold }}
-            timeoutSeconds: {{ $live.timeoutSeconds }}
+            initialDelaySeconds: {{ include "spatiumddi.firstSet" (list $live.initialDelaySeconds $liveAll.initialDelaySeconds 30) }}
+            periodSeconds: {{ include "spatiumddi.firstSet" (list $live.periodSeconds $liveAll.periodSeconds 30) }}
+            failureThreshold: {{ include "spatiumddi.firstSet" (list $live.failureThreshold $liveAll.failureThreshold 3) }}
+            timeoutSeconds: {{ include "spatiumddi.firstSet" (list $live.timeoutSeconds $liveAll.timeoutSeconds 1) }}
           {{- /* #5596 — keep answering while the Service endpoint removal
                  propagates, then SIGTERM drains the daemon (the agent stops
                  it on SIGTERM). 0 disables the sleep. */}}
@@ -403,11 +406,12 @@ spec:
          budget that counts another entry's pods. */}}
   {{- /* #6101 — a 0 is a budget, not "unset": ``maxUnavailable: 0`` allows no
          voluntary disruption, ``minAvailable: 0`` allows all of them. */}}
-  {{- $pdb := mergeOverwrite (dict "maxUnavailable" 1) (deepCopy ($server.podDisruptionBudget | default dict)) }}
-  {{- if not (or (kindIs "invalid" $pdb.minAvailable) (eq (toString $pdb.minAvailable) "")) }}
-  minAvailable: {{ $pdb.minAvailable }}
+  {{- $pdb := $server.podDisruptionBudget | default dict }}
+  {{- $minAvailable := include "spatiumddi.firstSet" (list $pdb.minAvailable) }}
+  {{- if ne $minAvailable "" }}
+  minAvailable: {{ $minAvailable }}
   {{- else }}
-  maxUnavailable: {{ $pdb.maxUnavailable }}
+  maxUnavailable: {{ include "spatiumddi.firstSet" (list $pdb.maxUnavailable 1) }}
   {{- end }}
   selector:
     matchLabels:

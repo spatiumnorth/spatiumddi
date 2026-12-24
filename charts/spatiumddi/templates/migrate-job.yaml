@@ -38,7 +38,7 @@ spec:
   backoffLimit: {{ .Values.migrate.backoffLimit }}
   {{- /* #6101 — merged, not ``default``, so 0 (delete the finished Job at
          once) stays 0. */}}
-  ttlSecondsAfterFinished: {{ (mergeOverwrite (dict "ttlSecondsAfterFinished" 600) (deepCopy .Values.migrate)).ttlSecondsAfterFinished }}
+  ttlSecondsAfterFinished: {{ include "spatiumddi.firstSet" (list .Values.migrate.ttlSecondsAfterFinished 600) }}
   template:
     metadata:
       labels:
