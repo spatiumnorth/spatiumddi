@@ -610,24 +610,36 @@ kubectl -n spatium get jobs -l cnpg.io/cluster=spatium-control-spatiumddi-postgr
 # the ...-join Job shows Running (or Failed), 0/1
 ```
 
-On an appliance the supervisor repairs this by itself: once the primary has had
-no pod for five minutes and the join cannot finish without it, it deletes the Job
-(and the half-made volume claim of the joining instance), and logs
-`supervisor.heartbeat.postgres_primary_blocked_repaired`. To do it by hand, or
-on your own Kubernetes:
+On an appliance the supervisor repairs this by itself, in two steps:
+
+1. Once the primary has had no pod for five minutes and the join cannot finish
+   without it, it deletes the Job, and logs
+   `supervisor.heartbeat.postgres_primary_blocked_repaired`. No volume is
+   touched. The operator then creates the primary on its own volume.
+2. The half-made volume claim of the joining instance stays. Once the primary
+   has been Ready for five more minutes with that claim still unfinished, the
+   supervisor deletes it
+   (`supervisor.heartbeat.postgres_half_made_claim_deleted`), and the operator
+   builds the replica again.
+
+To do the same by hand, or on your own Kubernetes, delete the Job first:
 
 ```bash
-# <n> is the joining instance's number, the one in the Job's name. Never the primary's.
-kubectl -n spatium get pvc -l cnpg.io/instanceName=spatium-control-spatiumddi-postgresql-<n> \
-  -o custom-columns=NAME:.metadata.name,STATUS:.metadata.annotations.cnpg\\.io/pvcStatus
-# only if it reads "initializing" (an unfinished copy):
-kubectl -n spatium delete pvc spatium-control-spatiumddi-postgresql-<n> --wait=false
+# <n> is the joining instance's number, the one in the Job's name.
 kubectl -n spatium delete job spatium-control-spatiumddi-postgresql-<n>-join
 ```
 
-The operator then creates the primary on its own volume, and builds the replica
-again once the primary is up. A volume claim that reads `ready` holds data:
-leave it alone.
+Wait until the primary is Running and Ready. Only then, if the replica is not
+rebuilt, remove its unfinished claim:
+
+```bash
+kubectl -n spatium get pvc -l cnpg.io/instanceName=spatium-control-spatiumddi-postgresql-<n> \
+  -o custom-columns=NAME:.metadata.name,STATUS:.metadata.annotations.cnpg\\.io/pvcStatus
+# only if it reads "initializing" (an unfinished copy), and never the primary's:
+kubectl -n spatium delete pvc spatium-control-spatiumddi-postgresql-<n>
+```
+
+A volume claim that reads `ready` holds data: leave it alone.
 
 ---
 

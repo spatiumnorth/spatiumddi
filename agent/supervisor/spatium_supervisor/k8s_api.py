@@ -2103,6 +2103,11 @@ def reclone_stuck_postgres_instances(
 # available, will retry" with no limit, and runs for ever.
 # CNPG 1.31 drops the Job but keeps the same gate for a Pending instance pod
 # (``allInstancesAreActive``), so a bump does not cure it.
+#
+# Deleting the Job alone brings the primary back (the operator picks the claim
+# labelled primary first). The joining instance's claim then stays
+# ``initializing`` with no Job, which the operator waits on for ever, so it is
+# deleted too, but only once the primary is Ready.
 _CNPG_PVC_STATUS_ANNOTATION = "cnpg.io/pvcStatus"
 _CNPG_PVC_INITIALIZING = "initializing"
 _CNPG_PVC_READY = "ready"
@@ -2133,12 +2138,14 @@ class BlockingJoinSighting:
 class BlockingJoinRepair:
     """What one :func:`repair_join_blocked_primary` call saw and did.
 
-    ``job`` is the replica Job found keeping an absent primary away, and
-    ``seconds`` how long it has; ``held`` says why nothing is being done
-    about an unfinished Job that otherwise would qualify; ``deleted_claims``
-    and ``deleted_job`` are what was removed."""
+    ``job`` is the replica Job found keeping an absent primary away, or
+    ``orphan`` the instance whose half-made volume claim no Job owns any
+    more, and ``seconds`` how long it has been so; ``held`` says why nothing
+    is being done about it; ``deleted_job`` and ``deleted_claims`` are what
+    was removed (never both in one call)."""
 
     job: str = ""
+    orphan: str = ""
     primary: str = ""
     seconds: int = 0
     pod_state: str = ""
@@ -2251,6 +2258,53 @@ def _delete_exact(path: str, meta: dict, **extra: Any) -> None:
         raise RuntimeError(f"kubeapi DELETE {path}: status {status}: {resp[:200]!r}")
 
 
+def _claims_of_half_made_replicas(
+    claims: list[dict], jobs: list[dict], cluster_name: str
+) -> dict[str, list[dict]]:
+    """``{instance: claims}`` for every replica whose data claim is still
+    marked ``initializing`` with no Job left to finish it. Only claims that
+    carry that mark and that no Job mounts are listed, the data claim last,
+    so that a delete that fails part way leaves it to be found again."""
+    mounted: set[str] = set()
+    for job in jobs:
+        spec = ((job.get("spec") or {}).get("template") or {}).get("spec") or {}
+        for volume in spec.get("volumes") or []:
+            source = volume.get("persistentVolumeClaim") or {}
+            mounted.add(str(source.get("claimName")))
+
+    by_instance: dict[str, list[dict]] = {}
+    for claim in claims:
+        meta = claim.get("metadata") or {}
+        labels = meta.get("labels") or {}
+        instance = str(labels.get(_CNPG_INSTANCE_LABEL) or "")
+        if (
+            instance
+            and labels.get(_CNPG_CLUSTER_LABEL) == cluster_name
+            and labels.get(_CNPG_INSTANCE_ROLE_LABEL) != "primary"
+            and (meta.get("annotations") or {}).get(_CNPG_PVC_STATUS_ANNOTATION)
+            == _CNPG_PVC_INITIALIZING
+            and not meta.get("deletionTimestamp")
+            and str(meta.get("name")) not in mounted
+        ):
+            by_instance.setdefault(instance, []).append(claim)
+    return {
+        instance: sorted(found, key=lambda c: c["metadata"]["name"] == instance)
+        for instance, found in by_instance.items()
+        if any(c["metadata"]["name"] == instance for c in found)
+    }
+
+
+def _waited(tracker: dict[str, BlockingJoinSighting], key: str, now: float) -> int:
+    """Seconds ``key`` has been seen without a break; nothing else is kept."""
+    for gone in set(tracker) - {key}:
+        tracker.pop(gone)
+    seen = tracker.get(key)
+    if seen is None or now - seen.last > _BLOCKING_JOIN_MAX_GAP_S:
+        seen = tracker[key] = BlockingJoinSighting(now, now)
+    seen.last = now
+    return int(now - seen.since)
+
+
 def repair_join_blocked_primary(
     tracker: dict[str, BlockingJoinSighting],
     *,
@@ -2261,10 +2315,11 @@ def repair_join_blocked_primary(
     cluster_name: str = _CNPG_DEFAULT_CLUSTER,
 ) -> BlockingJoinRepair:
     """Delete the replica Job that keeps an absent primary from being
-    re-created. ``tracker`` is the caller's state across calls (mutated in
-    place, keyed by Job uid); ``now`` and ``last_action`` are monotonic.
+    re-created, and later the half-made claim it leaves behind. ``tracker``
+    is the caller's state across calls (mutated in place, keyed by uid);
+    ``now`` and ``last_action`` are monotonic.
 
-    Every one of these must hold, on every call for
+    **The Job** goes when all of this has held on every call for
     :data:`BLOCKING_JOIN_AFTER_S`:
 
     * the Cluster has an unfinished ``join`` / ``snapshot-recovery`` Job, and
@@ -2274,38 +2329,49 @@ def repair_join_blocked_primary(
       no switchover or failover under way (current and target primary agree);
     * no pod of that primary exists, so no primary is up and none is on its
       way, and no other instance is Ready;
-    * the primary's data claim is Bound and marked ``ready``: it has been a
-      working instance (not one still being installed or restored);
+    * the primary's data claim is Bound, marked ``ready`` (it has been a
+      working instance, not one still being installed or restored) and
+      labelled primary, which is what makes the operator pick it first;
     * no Job pod has succeeded, and none runs that could still finish: a
       running ``join`` streams from the primary that is not there, so it
       cannot; a running ``snapshot-recovery`` is left alone.
 
+    No volume is touched then: deleting the Job is all the primary needs.
+
+    **The claim** goes only once the current primary is Ready again, so the
+    copy it was being made from is known to be there: with no unfinished Job,
+    a replica whose data claim has stayed ``initializing``, with no Job and
+    no pod, for the same time. The operator never finishes such a claim by
+    itself ("Selected PVC is not ready yet") and builds no replica while it
+    exists. While the primary is not Ready the claim is kept: it may be a
+    finished copy the cluster was never told about (a join node cut off).
+
     A failed read neither counts nor starts the wait again: the apiserver of an
     overloaded host fails one now and then, and five clean minutes may never
     come. Two successful checks more than :data:`_BLOCKING_JOIN_MAX_GAP_S`
-    apart are not one wait. Then, on the one acting node and at most once per
-    :data:`BLOCKING_JOIN_MIN_INTERVAL_S`: the joining instance's claims still
-    that the Job mounts and that are still marked ``initializing`` are deleted,
-    then the Job. Such a claim holds an unfinished copy of the primary and
-    never served; left behind without its Job, the operator waits for it for
-    ever once the primary is back ("Selected PVC is not ready yet"), and the
-    replica is never built. A claim marked anything else is never touched. Claims go first, so a failure in
-    between leaves the Job, and the next call finishes both.
+    apart are not one wait. Only one node acts, and a Job is deleted at most
+    once per :data:`BLOCKING_JOIN_MIN_INTERVAL_S`.
     """
     base = f"/api/v1/namespaces/{quote(namespace)}"
     jobs_base = f"/apis/batch/v1/namespaces/{quote(namespace)}/jobs"
     selector = quote(f"{_CNPG_CLUSTER_LABEL}={cluster_name}", safe="")
     out = BlockingJoinRepair()
     try:
+        jobs = _get_items(f"{jobs_base}?labelSelector={selector}")
         unfinished = [
             job
-            for job in _get_items(f"{jobs_base}?labelSelector={selector}")
+            for job in jobs
             if not _job_finished(job)
             and not (job.get("metadata") or {}).get("deletionTimestamp")
         ]
+        claims: list[dict] = []
+        orphans: dict[str, list[dict]] = {}
         if not unfinished:
-            tracker.clear()
-            return BlockingJoinRepair()
+            claims = _get_items(f"{base}/persistentvolumeclaims")
+            orphans = _claims_of_half_made_replicas(claims, jobs, cluster_name)
+            if not orphans:
+                tracker.clear()
+                return out
         cr_path = (
             f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
             f"/clusters/{quote(cluster_name)}"
@@ -2313,7 +2379,7 @@ def repair_join_blocked_primary(
         status, resp = _request("GET", cr_path)
         if status == 404:
             tracker.clear()
-            return BlockingJoinRepair()
+            return out
         if status != 200:
             raise RuntimeError(
                 f"kubeapi GET {cr_path}: status {status}: {resp[:200]!r}"
@@ -2327,16 +2393,23 @@ def repair_join_blocked_primary(
         current = str(cr_status.get("currentPrimary") or "")
         target = str(cr_status.get("targetPrimary") or "")
         primaries = {current, target} - {"", _CNPG_PENDING_FAILOVER}
-        if any(str((p.get("metadata") or {}).get("name")) in primaries for p in pods):
+        primary_pods = [
+            p for p in pods if str((p.get("metadata") or {}).get("name")) in primaries
+        ]
+        if unfinished and primary_pods:
             tracker.clear()  # a primary is up, or its pod is on the way
-            return BlockingJoinRepair()
+            return out
 
-        job = min(unfinished, key=lambda j: str(j["metadata"].get("name")))
-        meta = job.get("metadata") or {}
-        name = str(meta.get("name") or "")
-        labels = meta.get("labels") or {}
-        instance = str(labels.get(_CNPG_INSTANCE_LABEL) or "")
-        out.job, out.primary = name, current
+        out.primary = current
+        if unfinished:
+            job = min(unfinished, key=lambda j: str(j["metadata"].get("name")))
+            meta = job.get("metadata") or {}
+            name = str(meta.get("name") or "")
+            instance = str((meta.get("labels") or {}).get(_CNPG_INSTANCE_LABEL) or "")
+            out.job = name
+        else:
+            instance = min(orphans)
+            out.orphan = instance
 
         def held(why: str) -> BlockingJoinRepair:
             tracker.clear()
@@ -2355,6 +2428,51 @@ def repair_join_blocked_primary(
             return held("the Cluster names no primary (being installed or restored)")
         if current != target:
             return held("a switchover or failover is under way")
+
+        def act_now(key: str) -> bool:
+            """Whether the wait is over and this is the node that acts."""
+            out.seconds = _waited(tracker, key, now)
+            if out.seconds < BLOCKING_JOIN_AFTER_S:
+                return False
+            if not is_blocking_join_actor(node_name):
+                out.held = "another control-plane node does the repair"
+                return False
+            return True
+
+        if not unfinished:
+            if instance in primaries:
+                return held("the unfinished volume claim is the primary's")
+            if any(
+                ((p.get("metadata") or {}).get("labels") or {}).get(
+                    _CNPG_INSTANCE_LABEL
+                )
+                == instance
+                for p in pods
+            ):
+                tracker.clear()  # the instance has a pod: not abandoned
+                out.orphan = ""
+                return out
+            if not any(
+                not (p.get("metadata") or {}).get("deletionTimestamp")
+                and _is_ready_instance(p)
+                for p in primary_pods
+            ):
+                return held(
+                    "the primary is not Ready; the unfinished volume claim is kept"
+                )
+            found = orphans[instance]
+            if not act_now(str(found[-1]["metadata"].get("uid") or instance)):
+                return out
+            for claim in found:
+                claim_name = str(claim["metadata"]["name"])
+                _delete_exact(
+                    f"{base}/persistentvolumeclaims/{quote(claim_name)}",
+                    claim["metadata"],
+                )
+                out.deleted_claims.append(claim_name)
+            tracker.clear()
+            return out
+
         if any(_is_ready_instance(p) for p in pods):
             return held("another instance is Ready")
         roles = {
@@ -2389,9 +2507,12 @@ def repair_join_blocked_primary(
                     _CNPG_PVC_STATUS_ANNOTATION
                 )
                 != _CNPG_PVC_READY
+                or (claim_meta.get("labels") or {}).get(_CNPG_INSTANCE_ROLE_LABEL)
+                != "primary"
             ):
                 return held(
-                    f"the primary's volume claim {primary} is not there and ready"
+                    f"the primary's volume claim {primary} is not there, ready and "
+                    "labelled primary"
                 )
 
         out.pod_state = _join_pod_state(
@@ -2401,52 +2522,14 @@ def repair_join_blocked_primary(
                 if p["metadata"]["labels"].get(_CNPG_INSTANCE_LABEL) == instance
             ]
         )
-        uid = str(meta.get("uid") or name)
-        for gone in set(tracker) - {uid}:
-            tracker.pop(gone)
-        seen = tracker.get(uid)
-        if seen is None or now - seen.last > _BLOCKING_JOIN_MAX_GAP_S:
-            seen = tracker[uid] = BlockingJoinSighting(now, now)
-        seen.last = now
-        out.seconds = int(now - seen.since)
-        if out.seconds < BLOCKING_JOIN_AFTER_S:
-            return out
-        if not is_blocking_join_actor(node_name):
-            out.held = "another control-plane node does the repair"
+        if not act_now(str(meta.get("uid") or name)):
             return out
         if last_action is not None and now - last_action < BLOCKING_JOIN_MIN_INTERVAL_S:
             out.held = "a Job was deleted less than 10 minutes ago"
             return out
-
-        spec = ((job.get("spec") or {}).get("template") or {}).get("spec") or {}
-        mounted = {
-            str((v.get("persistentVolumeClaim") or {}).get("claimName"))
-            for v in spec.get("volumes") or []
-        }
-        for claim in claims:
-            claim_meta = claim.get("metadata") or {}
-            claim_name = str(claim_meta.get("name") or "")
-            labels = claim_meta.get("labels") or {}
-            status_note = (claim_meta.get("annotations") or {}).get(
-                _CNPG_PVC_STATUS_ANNOTATION
-            )
-            if (
-                claim_name not in mounted
-                or labels.get(_CNPG_CLUSTER_LABEL) != cluster_name
-                or labels.get(_CNPG_INSTANCE_LABEL) != instance
-                or labels.get(_CNPG_INSTANCE_ROLE_LABEL) == "primary"
-                or status_note != _CNPG_PVC_INITIALIZING
-                or claim_meta.get("deletionTimestamp")
-            ):
-                continue
-            _delete_exact(
-                f"{base}/persistentvolumeclaims/{quote(claim_name)}", claim_meta
-            )
-            out.deleted_claims.append(claim_name)
+        # resourceVersion too: a Job that finished since the list is left alone.
         _delete_exact(
-            f"{jobs_base}/{quote(name)}",
-            {"uid": meta.get("uid")},
-            propagationPolicy="Background",
+            f"{jobs_base}/{quote(name)}", meta, propagationPolicy="Background"
         )
         out.deleted_job = name
         tracker.clear()

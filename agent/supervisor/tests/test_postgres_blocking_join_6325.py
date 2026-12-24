@@ -2,9 +2,10 @@
 evicted primary down for ever.
 
 While any Job is unfinished the operator creates no pod, and the join clones
-from the primary, so each waits for the other. The supervisor deletes the Job,
-with the joining instance's unfinished claim, and nothing else: only with no
-primary pod at all, only after minutes of the same state, only from one node.
+from the primary, so each waits for the other. The supervisor deletes the Job:
+only with no primary pod at all, only after minutes of the same state, only
+from one node. No volume is touched then. The joining instance's unfinished
+claim is deleted only once the primary is Ready again.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ def _job(
         "metadata": {
             "name": name,
             "uid": f"uid-{name}",
+            "resourceVersion": "3",
             "labels": {
                 "cnpg.io/cluster": CLUSTER,
                 "cnpg.io/instanceName": instance,
@@ -164,6 +166,12 @@ class Api:
                         claim["metadata"]["deletionTimestamp"] = "now"
             else:
                 self.jobs = [j for j in self.jobs if j["metadata"]["name"] != name]
+                # Background propagation: the Job's pod goes with it.
+                self.pods = [
+                    p
+                    for p in self.pods
+                    if "cnpg.io/jobRole" not in p["metadata"]["labels"]
+                ]
             return 200, b"{}"
         if path == CR_PATH:
             return 200, json.dumps(self.cr).encode()
@@ -187,6 +195,12 @@ def api(monkeypatch: pytest.MonkeyPatch) -> Api:
     return fake
 
 
+def _ready(name: str, **meta: Any) -> dict:
+    pod = _instance_pod(name, **meta)
+    pod["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+    return pod
+
+
 def _run(
     tracker: dict, seconds: int, start: int = 1000, node: str = "cp1", **kw: Any
 ) -> k8s_api.BlockingJoinRepair:
@@ -194,12 +208,12 @@ def _run(
     deleted something."""
     for at in range(start, start + seconds + 1, 30):
         out = k8s_api.repair_join_blocked_primary(tracker, now=at, node_name=node, **kw)
-        if out.deleted_job:
+        if out.deleted_job or out.deleted_claims:
             return out
     return out
 
 
-BOTH_DELETED = [f"{PVCS}/{JOINING}", f"{JOBS}/{JOB}"]
+JOB_ONLY = [f"{JOBS}/{JOB}"]
 
 
 @pytest.mark.parametrize("form", ["stuck", "unscheduled", "failed"])
@@ -212,15 +226,14 @@ def test_a_join_that_cannot_start_is_deleted_after_five_minutes(
     assert api.deleted == []
     out = _run(tracker, 30, start=1300)
     assert out.deleted_job == JOB
-    assert out.deleted_claims == [JOINING]
-    # claim first, then the Job; each only the object that was read
-    assert api.paths == BOTH_DELETED
+    # no volume while the primary is away, and only the Job that was read
+    assert out.deleted_claims == []
+    assert api.paths == JOB_ONLY
     assert api.deleted[0][1]["preconditions"] == {
-        "uid": f"uid-{JOINING}",
-        "resourceVersion": "7",
+        "uid": f"uid-{JOB}",
+        "resourceVersion": "3",
     }
-    assert api.deleted[1][1]["preconditions"] == {"uid": f"uid-{JOB}"}
-    assert api.deleted[1][1]["propagationPolicy"] == "Background"
+    assert api.deleted[0][1]["propagationPolicy"] == "Background"
 
 
 def test_a_job_without_a_claim_is_deleted_alone(api: Api) -> None:
@@ -228,7 +241,7 @@ def test_a_job_without_a_claim_is_deleted_alone(api: Api) -> None:
     api.pods = [_join_pod("unscheduled")]
     api.claims = [_claim(PRIMARY, "ready", "primary")]
     assert _run({}, 300).deleted_job == JOB
-    assert api.paths == [f"{JOBS}/{JOB}"]
+    assert api.paths == JOB_ONLY
 
 
 @pytest.mark.parametrize("form", ["running", "init-running"])
@@ -239,7 +252,7 @@ def test_a_join_running_with_no_primary_pod_is_deleted(api: Api, form: str) -> N
     assert not _run(tracker, 270).deleted_job
     out = _run(tracker, 30, start=1300)
     assert out.deleted_job == JOB
-    assert api.paths == BOTH_DELETED
+    assert api.paths == JOB_ONLY
 
 
 @pytest.mark.parametrize("form", ["running", "stuck", "unscheduled"])
@@ -287,23 +300,6 @@ def test_held_while_another_instance_is_ready(api: Api) -> None:
     assert api.deleted == []
 
 
-@pytest.mark.parametrize(
-    "claim",
-    [
-        _claim(f"{CLUSTER}-3", "initializing"),
-        _claim(JOINING, "initializing", "primary"),
-        {"metadata": {"name": JOINING, "annotations": {}}},
-    ],
-    ids=["another-instance", "labelled-primary", "unlabelled"],
-)
-def test_only_the_joining_instances_own_unfinished_claim_is_deleted(
-    api: Api, claim: dict
-) -> None:
-    api.claims[1] = claim
-    assert _run({}, 300).deleted_job == JOB
-    assert api.paths == [f"{JOBS}/{JOB}"]
-
-
 def test_a_failed_read_now_and_then_does_not_start_the_wait_again(api: Api) -> None:
     tracker: dict = {}
     _run(tracker, 270)
@@ -348,16 +344,17 @@ def test_nothing_happens_during_a_switchover(api: Api) -> None:
     assert api.deleted == []
 
 
-def test_no_unfinished_job_is_one_request(
+def test_a_quiet_cluster_is_two_requests(
     api: Api, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api.jobs = [_job(succeeded=1)]
+    api.claims[1] = _claim(JOINING, "ready", "replica")
     seen: list[str] = []
     monkeypatch.setattr(
         k8s_api, "_request", lambda m, p, **k: (seen.append(p), api(m, p, **k))[1]
     )
     _run({}, 0)
-    assert seen == [JOBS + SELECT]
+    assert seen == [JOBS + SELECT, PVCS]
 
 
 @pytest.mark.parametrize(
@@ -367,6 +364,9 @@ def test_no_unfinished_job_is_one_request(
         lambda a: a.claims.pop(0),
         lambda a: a.claims[0]["metadata"].__setitem__("deletionTimestamp", "now"),
         lambda a: a.claims[0]["status"].__setitem__("phase", "Pending"),
+        lambda a: a.claims[0]["metadata"]["labels"].__setitem__(
+            "cnpg.io/instanceRole", "replica"
+        ),
         lambda a: a.cr["status"].clear(),
         lambda a: a.cr["metadata"].__setitem__(
             "annotations", {"cnpg.io/hibernation": "on"}
@@ -387,6 +387,7 @@ def test_no_unfinished_job_is_one_request(
         "primary-claim-gone",
         "primary-claim-terminating",
         "primary-claim-unbound",
+        "primary-claim-not-labelled-primary",
         "no-primary-yet",
         "hibernated",
         "fenced",
@@ -400,13 +401,6 @@ def test_held_in_any_state_that_is_not_this_deadlock(api: Api, change) -> None:
     out = _run({}, 3600)
     assert out.held
     assert api.deleted == []
-
-
-def test_a_ready_claim_of_the_joining_instance_is_kept(api: Api) -> None:
-    api.claims[1] = _claim(JOINING, "ready")
-    out = _run({}, 300)
-    assert out.deleted_job == JOB
-    assert api.paths == [f"{JOBS}/{JOB}"]
 
 
 def test_only_the_first_ready_control_plane_node_acts(api: Api) -> None:
@@ -449,25 +443,128 @@ def test_a_failed_read_deletes_nothing(api: Api, call: tuple[str, str]) -> None:
     assert api.deleted == []
 
 
-def test_a_failed_claim_delete_leaves_the_job_for_the_next_tick(api: Api) -> None:
-    api.fail.add(("DELETE", f"{PVCS}/{JOINING}"))
-    tracker: dict = {}
-    out = _run(tracker, 300)
-    assert out.error and not out.deleted_job
-    assert api.deleted == []
-    api.fail.clear()
-    assert _run(tracker, 0, start=1330).deleted_job == JOB
-    assert api.paths == BOTH_DELETED
-
-
 def test_a_failed_job_delete_is_finished_on_the_next_tick(api: Api) -> None:
     api.fail.add(("DELETE", f"{JOBS}/{JOB}"))
     tracker: dict = {}
     out = _run(tracker, 300)
-    assert out.error and out.deleted_claims == [JOINING]
+    assert out.error and not out.deleted_job
     api.fail.clear()
     assert _run(tracker, 0, start=1330).deleted_job == JOB
-    assert api.paths == BOTH_DELETED  # the claim is not deleted twice
+    assert api.paths == JOB_ONLY
+
+
+# ── the half-made claim, once the primary is back ────────────────────────────
+
+WAL = f"{JOINING}-wal"
+
+
+def _abandoned(api: Api) -> None:
+    """After the Job went: the primary Ready again, the claim left behind."""
+    api.jobs = []
+    api.pods = [_ready(PRIMARY)]
+
+
+def test_the_abandoned_claim_is_deleted_once_the_primary_is_ready(api: Api) -> None:
+    _abandoned(api)
+    wal = _claim(JOINING, "initializing")
+    wal["metadata"] |= {"name": WAL, "uid": f"uid-{WAL}"}
+    api.claims.append(wal)
+    tracker: dict = {}
+    assert not _run(tracker, 270).deleted_claims
+    assert api.deleted == []
+    out = _run(tracker, 30, start=1300)
+    # the data claim last: a delete that fails part way is found again
+    assert out.deleted_claims == [WAL, JOINING]
+    assert api.paths == [f"{PVCS}/{WAL}", f"{PVCS}/{JOINING}"]
+    assert api.deleted[1][1]["preconditions"] == {
+        "uid": f"uid-{JOINING}",
+        "resourceVersion": "7",
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda a: a.pods.clear(),
+        lambda a: a.pods.__setitem__(0, _instance_pod(PRIMARY)),
+        lambda a: a.pods.__setitem__(0, _ready(PRIMARY, deletionTimestamp="now")),
+        lambda a: a.pods.append(_instance_pod(JOINING)),
+        lambda a: a.pods.append(_join_pod("running")),
+        lambda a: a.jobs.append(_job(succeeded=1)),
+        lambda a: a.jobs.append(_job(f"{CLUSTER}-3-join", f"{CLUSTER}-3")),
+        lambda a: a.claims.__setitem__(1, _claim(JOINING, "ready")),
+        lambda a: a.claims.__setitem__(1, _claim(JOINING, "initializing", "primary")),
+        lambda a: a.claims[1]["metadata"].__setitem__("deletionTimestamp", "now"),
+        lambda a: a.cr["status"].__setitem__("targetPrimary", f"{CLUSTER}-3"),
+        lambda a: a.cr["status"].__setitem__("currentPrimary", JOINING),
+        lambda a: a.cr["status"].clear(),
+        lambda a: a.cr["metadata"].__setitem__(
+            "annotations", {"cnpg.io/hibernation": "on"}
+        ),
+    ],
+    ids=[
+        "primary-gone",
+        "primary-not-ready",
+        "primary-terminating",
+        "instance-has-a-pod",
+        "job-pod-still-there",
+        "a-finished-job-mounts-it",
+        "a-job-is-unfinished",
+        "claim-ready",
+        "claim-labelled-primary",
+        "claim-being-deleted",
+        "switchover",
+        "claim-is-the-primarys",
+        "no-primary",
+        "hibernated",
+    ],
+)
+def test_a_claim_is_kept_unless_the_primary_is_ready_and_nobody_owns_it(
+    api: Api, change
+) -> None:
+    _abandoned(api)
+    change(api)
+    _run({}, 3600)
+    assert [p for p in api.paths if p.startswith(PVCS)] == []
+
+
+def test_a_wal_claim_added_to_a_working_replica_is_kept(api: Api) -> None:
+    """A new ``initializing`` claim beside a ``ready`` data claim is not a
+    half-made replica."""
+    _abandoned(api)
+    wal = _claim(JOINING, "initializing")
+    wal["metadata"] |= {"name": WAL, "uid": f"uid-{WAL}"}
+    api.claims[1] = _claim(JOINING, "ready", "replica")
+    api.claims.append(wal)
+    _run({}, 3600)
+    assert api.deleted == []
+
+
+def test_a_primary_lost_again_starts_the_claim_wait_again(api: Api) -> None:
+    _abandoned(api)
+    tracker: dict = {}
+    _run(tracker, 270)
+    api.pods.clear()
+    assert _run(tracker, 0, start=1300).held
+    api.pods = [_ready(PRIMARY)]
+    assert not _run(tracker, 270, start=1330).deleted_claims
+
+
+def test_only_one_node_deletes_the_claim(api: Api) -> None:
+    _abandoned(api)
+    assert _run({}, 600, node="cp2").held
+    assert api.deleted == []
+
+
+def test_the_tick_deletes_the_claim_after_the_primary_is_back(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _abandoned(api)
+    log = _tick(monkeypatch)
+    assert log.lines == [
+        ("info", "postgres_half_made_claim_seen"),
+        ("warning", "postgres_half_made_claim_deleted"),
+    ]
 
 
 class _Log:
@@ -503,8 +600,9 @@ def test_the_tick_says_what_it_saw_and_what_it_did_once(
     assert log.lines == [
         ("warning", "postgres_primary_blocked_by_join"),
         ("warning", "postgres_primary_blocked_repaired"),
+        ("info", "postgres_primary_blocked_held"),  # the claim is kept
     ]
-    assert api.paths == BOTH_DELETED
+    assert api.paths == JOB_ONLY
 
 
 def test_the_tick_does_nothing_off_the_control_plane(

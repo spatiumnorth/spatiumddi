@@ -537,8 +537,8 @@ _stuck_postgres_held: dict[str, str] = {}
 # verified read has been logged.
 _slot_state_logged: set[str] = set()
 
-# #6325 — the replica Job seen keeping an absent primary away, and when the
-# last one was deleted (``k8s_api.repair_join_blocked_primary``). Module
+# #6325 — the replica Job seen keeping an absent primary away (or the claim it
+# left), and when the last Job was deleted (``k8s_api.repair_join_blocked_primary``). Module
 # state: a supervisor restart starts the wait again.
 _blocking_join: dict[str, k8s_api.BlockingJoinSighting] = {}
 _blocking_join_deleted_at: float | None = None
@@ -644,10 +644,12 @@ def repair_join_blocked_primary(log: Any, now: float | None = None) -> None:
     Every control-plane member watches; only one acts.
 
     ``postgres_primary_blocked_by_join`` (warning) is logged once when the
-    state is first seen, ``postgres_primary_blocked_held`` (info) once per
-    reason it is left alone, ``postgres_primary_blocked_repaired`` (warning)
-    when a Job is deleted, and ``postgres_primary_blocked_check_failed``
-    (warning) once per failure."""
+    state is first seen, ``postgres_primary_blocked_repaired`` (warning) when
+    the Job is deleted, ``postgres_half_made_claim_seen`` (info) once when a
+    replica's claim is left with no Job, ``postgres_half_made_claim_deleted``
+    (warning) when it is deleted, ``postgres_primary_blocked_held`` (info)
+    once per reason either is left alone, and
+    ``postgres_primary_blocked_check_failed`` (warning) once per failure."""
     global _blocking_join_deleted_at, _blocking_join_logged
     if (
         appliance_state.detect_deployment_kind() != "appliance"
@@ -666,31 +668,43 @@ def repair_join_blocked_primary(log: Any, now: float | None = None) -> None:
         node_name=node_name,
         last_action=_blocking_join_deleted_at,
     )
-    if result.deleted_job or result.deleted_claims:
+    if result.deleted_job:
         log.warning(
             "supervisor.heartbeat.postgres_primary_blocked_repaired",
             job=result.deleted_job,
-            claims=result.deleted_claims,
             primary=result.primary,
             join_pod=result.pod_state,
             seconds=result.seconds,
             reason=(
                 "the primary had no pod and this unfinished replica Job kept the "
-                "operator from creating one; it builds the replica again"
+                "operator from creating one; no volume was touched"
             ),
         )
-    if result.deleted_job:
         _blocking_join_deleted_at = now
         _blocking_join_logged = ""
         return
+    if result.deleted_claims:
+        log.warning(
+            "supervisor.heartbeat.postgres_half_made_claim_deleted",
+            claims=result.deleted_claims,
+            primary=result.primary,
+            seconds=result.seconds,
+            reason=(
+                "a replica was never finished and no Job is left to finish it; the "
+                "primary is Ready, so the operator builds the replica again"
+            ),
+        )
     if result.error:
         state = f"error: {result.error}"
         event, level = "postgres_primary_blocked_check_failed", log.warning
         fields: dict[str, Any] = {"error": result.error}
+    elif result.deleted_claims:
+        _blocking_join_logged = ""
+        return
     elif result.held:
-        state = f"held: {result.job}: {result.held}"
+        state = f"held: {result.job or result.orphan}: {result.held}"
         event, level = "postgres_primary_blocked_held", log.info
-        fields = {"job": result.job, "reason": result.held}
+        fields = {"job": result.job, "instance": result.orphan, "reason": result.held}
     elif result.job:
         state = f"seen: {result.job}"
         event, level = "postgres_primary_blocked_by_join", log.warning
@@ -698,6 +712,14 @@ def repair_join_blocked_primary(log: Any, now: float | None = None) -> None:
             "job": result.job,
             "primary": result.primary,
             "join_pod": result.pod_state,
+            "delete_after_seconds": k8s_api.BLOCKING_JOIN_AFTER_S,
+        }
+    elif result.orphan:
+        state = f"orphan: {result.orphan}"
+        event, level = "postgres_half_made_claim_seen", log.info
+        fields = {
+            "instance": result.orphan,
+            "primary": result.primary,
             "delete_after_seconds": k8s_api.BLOCKING_JOIN_AFTER_S,
         }
     else:
