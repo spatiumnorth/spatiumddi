@@ -378,7 +378,8 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # #1067 — the agent's own word about the Kea daemon, reported on every
     # heartbeat (``daemon: {status, reason}``; sync.py sets ``degraded`` when a
     # control socket is unreachable or a config was rejected, ``ok`` after a
-    # good reload). Same shape and semantics as ``DNSServer`` — see there.
+    # good reload; kea_down.py for a Kea that keeps exiting, #6295). Same shape
+    # and semantics as ``DNSServer`` — see there.
     daemon_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     daemon_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     daemon_status_since: Mapped[datetime | None] = mapped_column(
