@@ -184,7 +184,7 @@ from app.services.ipam.zone_binding import (
 )
 from app.services.lock_order import (
     lock_address_rows,
-    lock_bulk_allocate,
+    lock_subnet_allocation,
     lock_zones_for_addresses,
 )
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
@@ -9220,6 +9220,7 @@ def _same_ip(a: str | None, b: str | None) -> bool:
 async def update_subnet(
     subnet_id: uuid.UUID, body: SubnetUpdate, current_user: CurrentUser, db: DB
 ) -> Subnet:
+    await lock_subnet_allocation(db, subnet_id)  # #6334: before any row lock
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -13705,14 +13706,15 @@ async def bulk_allocate_commit(
     so the operator gets a clean retry path. ``on_collision='skip'``
     quietly drops conflicts and creates the rest.
 
-    Concurrent allocations in the subnet wait: a second bulk allocate on the
-    subnet's allocation gate, a next-address allocate on the row lock. That
+    A second bulk allocate in the subnet, and a delete, split, merge or edit
+    of the subnet, wait on the subnet's allocation gate; a next-address
+    allocate waits on the row lock. That
     row lock is ``FOR KEY SHARE`` (#6334): the audit rows are written last, so
     a delete in this subnet takes the audit-chain lock and recounts the
     subnet while this request is still working, and a stronger lock here would
     deadlock with it.
     """
-    await lock_bulk_allocate(db, subnet_id)
+    await lock_subnet_allocation(db, subnet_id)
     result = await db.execute(
         select(Subnet)
         .where(Subnet.id == subnet_id)
@@ -14965,11 +14967,11 @@ async def bulk_delete_addresses(
             [
                 _audit(
                     current_user,
-                    "soft_delete",
+                    "update",
                     "ip_address",
                     str(ip.id),
                     str(ip.address),
-                    old_value={"address": str(ip.address), "status": old_status},
+                    old_value={"status": old_status},
                     new_value={"status": "orphan", "batch_id": str(batch_id)},
                 )
                 for ip, old_status in zip(to_delete, old_statuses, strict=True)

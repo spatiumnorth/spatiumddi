@@ -529,8 +529,11 @@ async def _apply_delete_subnet(
     from app.services.dhcp.lease_cleanup import delete_leases_for_scope
     from app.services.dhcp.windows_writethrough import push_scope_delete
     from app.services.dns.record_ops import retract_trashed_subnet_records
+    from app.services.lock_order import lock_subnet_allocation
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
+    # #6334: a bulk allocate in the subnet commits first. Before any row lock.
+    await lock_subnet_allocation(db, args.subnet_id)
     subnet = await db.get(Subnet, args.subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -902,6 +905,8 @@ async def _apply_delete_block(
         return {"block_id": str(args.block_id), "mode": "delete"}
 
     from app.core.agent_wake import collect_wake  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
+    from app.services.lock_order import lock_subnet_allocation  # noqa: PLC0415
 
     batch = await collect_soft_delete_batch(db, block)
     # A block cascade reaches DHCP scopes (via its subnets), so it owes the same
@@ -912,6 +917,8 @@ async def _apply_delete_block(
         retire_auto_reverse_zones_for_batch,
     )
 
+    # #6334: bulk allocates in the block's subnets commit first. Before any row lock.
+    await lock_subnet_allocation(db, *(r.obj.id for r in batch.rows if isinstance(r.obj, Subnet)))
     await _gate_batch_scopes(db, batch)  # #3748: before any row lock
     await _lock_scope_batch_rows(db, batch)  # #3617
     zone_wake_group_ids = await retire_auto_reverse_zones_for_batch(db, batch)
@@ -1138,6 +1145,8 @@ async def _apply_delete_space(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=held)
 
     from app.core.agent_wake import collect_wake  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
+    from app.services.lock_order import lock_subnet_allocation  # noqa: PLC0415
 
     batch = await collect_soft_delete_batch(db, space)
     # A space cascade reaches DHCP scopes (via its subnets), so it owes the same
@@ -1148,6 +1157,8 @@ async def _apply_delete_space(
         retire_auto_reverse_zones_for_batch,
     )
 
+    # #6334: bulk allocates in the space's subnets commit first. Before any row lock.
+    await lock_subnet_allocation(db, *(r.obj.id for r in batch.rows if isinstance(r.obj, Subnet)))
     await _gate_batch_scopes(db, batch)  # #3748: before any row lock
     await _lock_scope_batch_rows(db, batch)  # #3617
     zone_wake_group_ids = await retire_auto_reverse_zones_for_batch(db, batch)

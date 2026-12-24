@@ -92,6 +92,7 @@ from app.services.ipam.subnet_placeholders import (
     registry_referenced_ip_ids,
     untouched_gateway_row,
 )
+from app.services.lock_order import lock_subnet_allocation
 
 logger = structlog.get_logger(__name__)
 
@@ -619,6 +620,8 @@ async def commit_subnet_merge(
             "Another operation is already in progress for this subnet. " "Retry once it completes.",
             status_code=423,
         )
+    # #6334: bulk allocates in the sources commit first, so their rows move too.
+    await lock_subnet_allocation(db, target.id, *sibling_subnet_ids)
 
     preview = await preview_subnet_merge(db, target, sibling_subnet_ids)
     if preview.conflicts or preview.merged_cidr is None:

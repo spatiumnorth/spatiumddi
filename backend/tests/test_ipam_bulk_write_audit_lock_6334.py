@@ -20,6 +20,8 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import DNSRecord, DNSRecordOp
 from app.models.ipam import IPAddress, Subnet
+from app.services.ai import operations_risky
+from tests.test_dhcp_static_readdress_live_lease import _superadmin_token
 from tests.test_ipam_bulk_delete_set_based_6259 import _call, _first, _seed, _statements
 from tests.test_ipam_delete_beside_edit_6208 import (  # noqa: F401 — fixtures
     Net,
@@ -28,6 +30,7 @@ from tests.test_ipam_delete_beside_edit_6208 import (  # noqa: F401 — fixtures
     delete,
     engine,
     make_net,
+    make_subnet,
     race,
     succeeded,
 )
@@ -83,7 +86,7 @@ async def test_statements_do_not_grow_and_audit_comes_last(
                 select(AuditLog.action, AuditLog.old_value, AuditLog.new_value).where(
                     AuditLog.resource_type == "ip_address",
                     AuditLog.resource_id.in_(ids),
-                    AuditLog.action == ("create" if kind == "allocate" else "soft_delete"),
+                    AuditLog.action == ("create" if kind == "allocate" else "update"),
                 )
             )
         ).all()
@@ -315,3 +318,115 @@ async def test_subnet_trashed_during_a_bulk_allocate(
         )
         == 0
     )
+
+
+async def _live_rows_and_records(db: AsyncSession, net: Net) -> tuple[int, int, int]:
+    """The allocated rows, the live records that point at them, and the live
+    generated records that no address owns."""
+    db.expire_all()
+    rows = select(IPAddress.id).where(IPAddress.hostname.like("b%"))
+    live = select(func.count()).select_from(DNSRecord).where(DNSRecord.deleted_at.is_(None))
+    return (
+        await db.scalar(select(func.count()).select_from(rows.subquery())) or 0,
+        await db.scalar(live.where(DNSRecord.name.like("b%"))) or 0,
+        await db.scalar(live.where(DNSRecord.auto_generated, DNSRecord.ip_address_id.is_(None)))
+        or 0,
+    )
+
+
+def _rewrite(net: Net, how: str, sibling: uuid.UUID) -> Any:
+    async def _write(db: AsyncSession, user: User) -> Any:
+        cidr = f"10.{net.second}.1.0/24"
+        if how == "split":
+            body = router.SplitSubnetCommitRequest(new_prefix_length=25, confirm_cidr=cidr)
+            return await router.split_subnet_commit(net.subnet_id, body, user, db)
+        if how == "merge":
+            merge = router.MergeSubnetCommitRequest(
+                sibling_subnet_ids=[sibling], confirm_cidr=f"10.{net.second}.0.0/23"
+            )
+            return await router.merge_subnet_commit(net.subnet_id, merge, user, db)
+        if how == "edit":
+            return await router.update_subnet(
+                net.subnet_id, router.SubnetUpdate(gateway=net.address(254)), user, db
+            )
+        if how == "space":
+            space = operations_risky.DeleteSpaceArgs(space_id=uuid.UUID(net.space_id))
+            return await operations_risky._apply_delete_space(db, user, space)
+        if how == "block":
+            args = operations_risky.DeleteBlockArgs(block_id=uuid.UUID(net.block_id))
+            return await operations_risky._apply_delete_block(db, user, args)
+        gone = operations_risky.DeleteSubnetArgs(
+            subnet_id=net.subnet_id, force=True, permanent=how == "permanent"
+        )
+        return await operations_risky._apply_delete_subnet(db, user, gone)
+
+    return _write
+
+
+@pytest.mark.parametrize(
+    "second,how,held",
+    [
+        (160, "split", "_enqueue_dns_op"),
+        (161, "merge", "_enqueue_dns_op"),
+        (162, "edit", "_enqueue_dns_op"),
+        (163, "permanent", "validate_custom_field_values"),
+        (164, "block", "validate_custom_field_values"),
+        (168, "space", "validate_custom_field_values"),
+    ],
+)
+async def test_a_subnet_rewrite_waits_for_a_bulk_allocate(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,  # noqa: F811
+    race: Race,  # noqa: F811
+    second: int,
+    how: str,
+    held: str,
+) -> None:
+    """Without the allocation gate these deadlock on the audit-chain lock and
+    the subnet row, or split / merge drop the rows not yet committed."""
+    net = await make_net(client, db_session, second)
+    sibling = uuid.uuid4()
+    if how == "merge":
+        h = {"Authorization": f"Bearer {await _superadmin_token(db_session)}"}
+        await db_session.commit()
+        sibling = uuid.UUID(await make_subnet(client, h, net, f"10.{second}.0.0/24"))
+    race.hold(router, held, nth=3 if held == "_enqueue_dns_op" else 1)
+    allocated, rewritten = await race.run(
+        net.user_id, _allocate(net, 20, 3), _rewrite(net, how, sibling)
+    )
+    succeeded(allocated, rewritten)
+    assert allocated.created == 3
+    rows, records, ownerless = await _live_rows_and_records(db_session, net)
+    if how in ("split", "merge", "edit"):
+        assert (rows, records) == (3, 3)
+    else:
+        assert records == 0
+    if how != "merge":  # a merge's own gateway placeholder leaves one (not this)
+        assert ownerless == 0
+
+
+@pytest.mark.parametrize("second,how", [(165, "trash"), (166, "permanent"), (167, "block")])
+async def test_a_bulk_allocate_waits_for_a_subnet_delete(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,  # noqa: F811
+    race: Race,  # noqa: F811
+    second: int,
+    how: str,
+) -> None:
+    """The delete is held near its end: the allocate must not put live rows and
+    records under the subnet that is about to be gone."""
+    net = await make_net(client, db_session, second)
+    if how == "trash":
+        race.hold(router, "_update_block_utilization")
+    else:
+        race.hold(AsyncSession, "commit")
+    deleted, allocated = await race.run(
+        net.user_id, _rewrite(net, how, uuid.uuid4()), _allocate(net, 20, 3)
+    )
+    succeeded(deleted)
+    assert isinstance(allocated, HTTPException) and allocated.status_code in (404, 409), repr(
+        allocated
+    )
+    assert await _live_rows_and_records(db_session, net) == (0, 0, 0)

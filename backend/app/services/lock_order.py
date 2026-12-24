@@ -33,10 +33,15 @@ cycle; so a writer that deletes several zones one after another in one
 transaction (the trash sweep, a subnet purge's reverse zones) takes none.
 
 A bulk allocate also holds a per-subnet **allocation gate** (#6334,
-:func:`lock_bulk_allocate`), taken before its first row lock: two of them in one
-subnet run one after the other, while its lock on the subnet row is only
-``FOR KEY SHARE``, so a delete that recounts the subnet under the audit-chain
-lock does not wait for it.
+:func:`lock_subnet_allocation`), taken before its first row lock: its lock on
+the subnet row is only ``FOR KEY SHARE``, so that a delete of an address, which
+recounts the subnet under the audit-chain lock, does not wait for it. A request
+that deletes or rewrites the subnet itself (delete, block delete, space delete,
+split, merge, edit) takes
+the gate too, also before its first row lock: without it it holds the
+audit-chain lock while it waits for the subnet row, which deadlocks, or (split,
+merge) does not see the rows the allocate has not committed and drops them with
+the old subnet.
 
 Why this order: it is the one the hottest writer already had. A lease-events
 batch upserts its lease rows first (one flush, which writes the rows of one
@@ -227,19 +232,20 @@ async def lock_zone_gate(db: AsyncSession, zone_ids: Iterable[Any], *, exclusive
         await db.execute(text(f"SELECT {fn}(:ns, :key)"), {"ns": ZONE_SYNC_GATE_NS, "key": key})
 
 
-#: Advisory-lock namespace of the per-subnet bulk-allocate gate (#6334), "BALC".
-BULK_ALLOCATE_NS = 0x42414C43
+#: Advisory-lock namespace of the per-subnet allocation gate (#6334), "BALC".
+SUBNET_ALLOCATION_NS = 0x42414C43
 
 
-async def lock_bulk_allocate(db: AsyncSession, subnet_id: Any) -> None:
-    """One bulk allocate at a time per subnet, to the end of the transaction
-    (#6334). Its subnet row lock is ``FOR KEY SHARE``, which two of them would
-    both hold. Call it before any row lock."""
-    key = zlib.crc32(str(subnet_id).encode("utf-8"))
-    await db.execute(
-        text("SELECT pg_advisory_xact_lock(:ns, :key)"),
-        {"ns": BULK_ALLOCATE_NS, "key": key - 2**32 if key >= 2**31 else key},
-    )
+async def lock_subnet_allocation(db: AsyncSession, *subnet_ids: Any) -> None:
+    """Take the allocation gate of each subnet (#6334), in ascending key order,
+    to the end of the transaction. Call it before any row lock. Two subnets
+    whose ids collide on the crc32 share a gate, which only costs a wait."""
+    keys = {zlib.crc32(str(s).encode("utf-8")) for s in subnet_ids}
+    for key in sorted(k - 2**32 if k >= 2**31 else k for k in keys):
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(:ns, :key)"),
+            {"ns": SUBNET_ALLOCATION_NS, "key": key},
+        )
 
 
 #: Advisory-lock namespace of the provider zone-name gate (#3888), "DPZN".
