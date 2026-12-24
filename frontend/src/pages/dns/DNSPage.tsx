@@ -6682,13 +6682,16 @@ export function ZoneDetailView({
           onClose={() => setShowMoveZone(false)}
           onMoved={(targetGroupId) => {
             setShowMoveZone(false);
-            // Both groups' zone lists changed, and the zone's own URL is
-            // keyed on the group it is in — so navigate to it under the new
-            // group rather than leaving the page on a 404.
+            // Both groups' zone lists changed, and the page's selection holds
+            // the old group — so select the zone under the new one rather
+            // than leaving the page on a 404. Router state, not `?group=`:
+            // the page reads the address once, on open, but follows this
+            // link every time (#6437).
             qc.invalidateQueries({ queryKey: ["dns-zones"] });
             qc.invalidateQueries({ queryKey: ["dns-groups"] });
-            navigate(`/dns?group=${targetGroupId}&zone=${zone.id}`, {
+            navigate("/dns", {
               replace: true,
+              state: { selectGroup: targetGroupId, selectZone: zone.id },
             });
           }}
         />
