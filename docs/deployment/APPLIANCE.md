@@ -848,7 +848,9 @@ the row. A promoted node's row reads `joining` the same way, ignoring a
 A demoted node leaves etcd **before** it resets itself (#1541). Its leave
 runner removes its own etcd member while the node still votes, stops k3s,
 and asks the node it joined whether the member is gone; only then does it
-wipe and come back as a standalone appliance. If etcd refuses the removal,
+wipe and come back as a standalone appliance. A removal etcd answers with
+"unhealthy cluster", usual just after the lead has moved, is asked again for
+up to a minute first (#6374). If etcd refuses the removal,
 or the node it joined answers and still lists the member, the leave fails
 and the node is left as it was, still a member; a survivor that cannot be
 reached does not fail it, since etcd accepting the removal is the removal.

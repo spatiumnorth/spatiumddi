@@ -120,7 +120,8 @@ LEAVE_POLL_S = float(os.environ.get("SPATIUM_LEAVE_POLL_S", "3"))
 # raft takes one membership change at a time and drops a second one proposed
 # while the first is pending, so two members leaving at once can each lose a
 # removal to the other (#5594). A removal that timed out is proposed again for
-# at most this long, while its member still shows in the list.
+# at most this long, while its member still shows in the list. So is one etcd
+# refused as "unhealthy cluster" (#6374).
 LEAVE_RETRY_S = float(os.environ.get("SPATIUM_LEAVE_RETRY_S", "60"))
 # k3s writes this, then closes etcd, when a peer rejects its etcd as a removed
 # member, which a peer does only once it has applied that member's removal. The
@@ -375,7 +376,7 @@ def refused_before_proposing(err: str) -> bool:
     at all (see grpc_error), or a refusal etcd gives before it proposes the
     change. For MemberRemove those are FailedPrecondition (9, from its gRPC
     interceptor or its strict reconfiguration check) and that check's
-    "unhealthy cluster" (14). Any other error does not show it: "server
+    "unhealthy cluster" (14, unhealthy_cluster). Any other error does not show it: "server
     stopped" comes after the change was proposed, and a timeout or a
     connection lost mid-call can, so it may have been applied (#2394)."""
     curl = re.match(r"curl exit (\d+):", err)
@@ -386,8 +387,15 @@ def refused_before_proposing(err: str) -> bool:
     m = re.match(r"grpc-status (\d+): (.*)", err, re.S)
     if not m:
         return False
-    return m.group(1) == "9" or (
-        m.group(1) == "14" and m.group(2).strip() == "etcdserver: unhealthy cluster")
+    return m.group(1) == "9" or unhealthy_cluster(err)
+
+
+def unhealthy_cluster(err: str) -> bool:
+    """True when etcd refused a member change as "unhealthy cluster": it has
+    not been connected to enough members for long enough, which is usual just
+    after the lead moved and clears by itself (#6374)."""
+    m = re.match(r"grpc-status 14: (.*)", err, re.S)
+    return bool(m) and m.group(1).strip() == "etcdserver: unhealthy cluster"
 
 
 # ---- the run -----------------------------------------------------------------------
@@ -685,21 +693,25 @@ def still_listed(m: dict, server: str) -> bool | None:
     return None
 
 
-def retry_removal(m: dict, server: str) -> str:
-    """Propose this node's member removal again after a timeout, with k3s still
-    running, for at most LEAVE_RETRY_S (#5594). A dropped removal is safe to
-    propose again once the change that displaced it is applied, and k3s must
-    not stop meanwhile: this member still votes, and with the other leaver gone
-    it is half the quorum. '' once the member is gone from the list or etcd
-    accepted the call; else the last error (a non-empty reason also when the
-    list cannot be read, which leaves the verdict to the survivor, #2394)."""
+def retry_removal(m: dict, server: str, err: str) -> str:
+    """Propose this node's member removal again, with k3s still running, for at
+    most LEAVE_RETRY_S, after ``err``: a timeout (#5594) or etcd's "unhealthy
+    cluster" (#6374). A dropped removal is safe to propose again once the change
+    that displaced it is applied, and k3s must not stop meanwhile: this member
+    still votes, and with the other leaver gone it is half the quorum.
+    "unhealthy cluster" is answered before anything is proposed, so asking again
+    is safe too. '' once the member is gone from the list or etcd accepted the
+    call, else the last error. When the list cannot be read it stops: after a
+    timeout with a reason that leaves the verdict to the survivor (#2394),
+    otherwise with ``err``, as nothing was proposed."""
     deadline = time.monotonic() + LEAVE_RETRY_S
-    err = ""
     delay = LEAVE_POLL_S
+    timed_out = False  # a call that may have left a removal proposed
     while time.monotonic() < deadline:
+        timed_out = timed_out or dropped_or_timed_out(err)
         listed = still_listed(m, server)
         if listed is None:
-            return "its member list is unreadable"
+            return "its member list is unreadable" if timed_out else err
         if not listed:
             return ""
         time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
@@ -707,10 +719,10 @@ def retry_removal(m: dict, server: str) -> str:
         if not err:
             return ""
         log(f"leave-self: removing this node's etcd member {describe(m)} again answered {err}")
-        if not dropped_or_timed_out(err):
+        if not (dropped_or_timed_out(err) or unhealthy_cluster(err)):
             return err
         delay = min(delay * 2, 10 * LEAVE_POLL_S)
-    return err or "still listed after retrying"
+    return err
 
 
 def leave_self() -> int:
@@ -724,9 +736,11 @@ def leave_self() -> int:
     agreement. An error answer is not proof either way (#2394): this node's
     etcd can apply its own removal and shut down while the call waits, and
     the call then answers `etcdserver: server stopped` with the member gone.
-    So only an error showing that etcd never acted on the call refuses at
-    once, with k3s left running (refused_before_proposing: curl never sent
-    it, or etcd refused it before proposing). After any other error k3s is
+    So only an error showing that etcd never acted on the call refuses, with
+    k3s left running (refused_before_proposing: curl never sent it, or etcd
+    refused it before proposing). It refuses at once, except for "unhealthy
+    cluster", which clears by itself: that removal is proposed again for
+    LEAVE_RETRY_S first (#6374). After any other error k3s is
     stopped and the survivor is asked, as after an accepted one. A timeout is
     the exception to "stopped at once": two members leaving together can drop
     each other's removal in raft (#5594), and stopping k3s on a member that
@@ -774,11 +788,13 @@ def leave_self() -> int:
     unsure: list[dict] = []  # members whose removal etcd answered with an error
     for m in mine:
         err = remove_member(int(m["ID"]))
-        if err and dropped_or_timed_out(err):
+        if err and (dropped_or_timed_out(err) or unhealthy_cluster(err)):
+            why = ("etcd proposed nothing, and this usually clears within seconds (#6374)"
+                   if unhealthy_cluster(err)
+                   else "another member change may have dropped it (#5594)")
             log(f"leave-self: removing this node's etcd member {describe(m)} answered {err}; "
-                "another member change may have dropped it, so it is proposed again while "
-                "k3s keeps running (#5594)")
-            err = retry_removal(m, server)
+                f"{why}, so it is proposed again while k3s keeps running")
+            err = retry_removal(m, server, err)
         if not err:
             log(f"leave-self: removed this node's etcd member {describe(m)}")
         elif refused_before_proposing(err):
