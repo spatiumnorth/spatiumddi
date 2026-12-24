@@ -25,13 +25,13 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
         {{- /* #5582: above one replica the api's pods keep to one per node among
                themselves by this label, so the one a demote leaves can serve
                until the one-node pod beside it is ready. */}}
         {{- with (include "spatiumddi.onePerNodePodLabels" (dict "mode" .Values.api.podAntiAffinity "replicas" .Values.api.replicas)) }}
         {{- . | nindent 8 }}
         {{- end }}
+        {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
       {{- with .Values.api.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
