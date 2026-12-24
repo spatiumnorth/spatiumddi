@@ -1681,10 +1681,11 @@ untouched. A socket that does not open (UDP 67 held by another process) is
 logged as `dhcp_interface_socket_not_added` and tried again, ever more slowly,
 at most five minutes apart. A changed address set still draws a reload (#4428).
 
-Kea 3.2.1 itself uses a full CPU core once an interface it has a socket on is
-set administratively down or removed, and goes on doing so after the interface
-is up again, until a DHCP packet arrives there or Kea reloads. A lost carrier
-(cable out) does not cause it.
+With its default event handler, Kea 3.2.1 uses a full CPU core once an
+interface it has a socket on is set administratively down or removed. The Kea
+image starts Kea with `KEA_EVENT_HANDLER_TYPE=poll` so that it does not (#6224):
+it logs one socket error for the interface and stays idle (see
+[Socket event handler](../drivers/DHCP_DRIVERS.md#socket-event-handler-6224)).
 
 ## 4e. DISCOVER-flood detection (#4737)
 
