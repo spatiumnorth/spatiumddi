@@ -43,6 +43,7 @@ import structlog
 from app.services.appliance.firewall import (
     _dhcp_ha_rule,
     _emit_family_rule,
+    _emit_pod_rule,
     _profile_name,
     _split_families,
 )
@@ -406,6 +407,10 @@ class MergeContext:
     # inherit it.
     kubelet_v4: tuple[str, ...]
     kubelet_v6: tuple[str, ...]
+    # The part of the 6443 sources that may arrive on any interface: peers and
+    # the operator's allowlist.
+    kubeapi_any_v4: tuple[str, ...]
+    kubeapi_any_v6: tuple[str, ...]
     mgmt_v4: tuple[str, ...]
     mgmt_v6: tuple[str, ...]
     vip_v4: tuple[str, ...]
@@ -446,6 +451,7 @@ class MergeContext:
         )
         # #993 — pod ∪ svc only; see the note on MergeContext.kubelet_v4.
         kubelet_v4, kubelet_v6 = _split_families(list(pod_cidrs or []) + list(service_cidrs or []))
+        any_v4, any_v6 = _split_families(list(cluster_peer_cidrs or []) + list(kubeapi_cidrs))
         mgmt_v4, mgmt_v6 = _split_families(list(mgmt_cidrs or []))
         vv4, vv6 = _split_families(list(vip_cidrs or []))
         return cls(
@@ -464,6 +470,8 @@ class MergeContext:
             kubeapi_v6=tuple(api_v6),
             kubelet_v4=tuple(kubelet_v4),
             kubelet_v6=tuple(kubelet_v6),
+            kubeapi_any_v4=tuple(any_v4),
+            kubeapi_any_v6=tuple(any_v6),
             mgmt_v4=tuple(mgmt_v4),
             mgmt_v6=tuple(mgmt_v6),
             vip_v4=tuple(vv4),
@@ -692,7 +700,29 @@ def compile_firewall_from_policies(
                     continue
                 v4, v6 = ctx.resolve_source(r)
                 suffix = f"{r.protocol} dport {_portset(r.ports)} {r.action}"
-                _emit_family_rule(lines, v4, v6, suffix, r.comment or r.source_kind)
+                comment = r.comment or r.source_kind
+                if r.action != "accept" or r.source_kind not in ("kubeapi", "kubelet"):
+                    _emit_family_rule(lines, v4, v6, suffix, comment)
+                    continue
+                # Pod and Service sources are tied to the pod bridge
+                # (``_emit_pod_rule``); peers and the allowlist are not.
+                if r.source_kind == "kubeapi":
+                    _emit_family_rule(
+                        lines,
+                        [c for c in v4 if c in ctx.kubeapi_any_v4],
+                        [c for c in v6 if c in ctx.kubeapi_any_v6],
+                        suffix,
+                        comment,
+                    )
+                    comment = f"{comment}-pods"
+                _emit_pod_rule(
+                    lines,
+                    [c for c in v4 if c in ctx.kubelet_v4],
+                    [c for c in v6 if c in ctx.kubelet_v6],
+                    suffix,
+                    comment,
+                    has_peers=bool(ctx.peer_v4 or ctx.peer_v6),
+                )
 
     # ── Operator overlay (fleet + appliance) — generic pipeline. ──
     # Empty in the default fleet (preserves byte-identity); when an operator

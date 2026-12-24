@@ -88,6 +88,8 @@ from app.drivers.dhcp.base import (
     ExclusionItem,
     ExclusionResult,
     MACBlockDef,
+    MACSyncError,
+    MACSyncResult,
     RemoveReservationItem,
     ReservationItem,
     ReservationResult,
@@ -163,6 +165,9 @@ _ACTIVE_STATES: frozenset[str] = frozenset(
 # whole run. Subnet mask is emitted as dotted-quad; the service layer
 # converts to CIDR prefix-length via Python's ipaddress module (cleaner
 # than doing the bitcount in PowerShell).
+# The lease seconds are [long]: an unlimited lease reads as TimeSpan.MaxValue,
+# and a failed [int] cast aborts the read of every scope on the server. Kept out
+# of the script, which is close to the command-line budget.
 _PS_LIST_TOPOLOGY = r"""
 $ErrorActionPreference = 'Stop'
 $scopes = Get-DhcpServerv4Scope
@@ -220,7 +225,7 @@ foreach ($s in $scopes) {
         subnet_mask            = $s.SubnetMask.ToString()
         start_range            = $s.StartRange.ToString()
         end_range              = $s.EndRange.ToString()
-        lease_duration_seconds = [int]$s.LeaseDuration.TotalSeconds
+        lease_duration_seconds = [long]$s.LeaseDuration.TotalSeconds
         state                  = $s.State.ToString()
         options                = $options
         exclusions             = $exclusions
@@ -468,6 +473,91 @@ def _ps_failover_op(data: dict[str, Any]) -> str:
     )
 
 
+# The deny filter list and whether Windows applies it (#6180).
+# Starts the description of every Deny entry SpatiumDDI adds. Only an entry
+# that still starts with it is ever removed; anything else, including what
+# releases before 1.1.2 wrote, is somebody else's and stays (#6180). The one
+# exception is ``DHCPServer.deny_legacy_blocks``: see ``sync_mac_blocks``.
+MAC_BLOCK_MARKER = "[SpatiumDDI] "
+# Windows keeps this many UTF-16 units of a filter's description and silently
+# drops the rest.
+_FILTER_DESCRIPTION_MAX = 127
+
+
+def _deny_description(block: MACBlockDef) -> str:
+    text = " ".join((block.description or block.reason or "").split())
+    return _as_windows_keeps(MAC_BLOCK_MARKER + text)
+
+
+def _as_windows_keeps(description: str) -> str:
+    units = description.encode("utf-16-le", "replace")[: _FILTER_DESCRIPTION_MAX * 2]
+    # A cut through a surrogate pair reads back as U+FFFD.
+    return units.decode("utf-16-le", "replace")
+
+
+# Base64 of UTF-8, so a description outside the console code page reads back as
+# written and can be compared.
+_PS_READ_DENY_FILTER = """
+$ErrorActionPreference = 'Stop'
+$entries = @(Get-DhcpServerv4Filter -List Deny |
+    ForEach-Object { [PSCustomObject]@{ mac = [string]$_.MacAddress; description = [string]$_.Description } })
+$json = [PSCustomObject]@{ enabled = [bool](Get-DhcpServerv4FilterList).Deny; entries = $entries } |
+    ConvertTo-Json -Compress -Depth 3
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+"""
+
+
+def _decode_filter_read(output: str) -> str:
+    try:
+        return base64.b64decode((output or "").strip(), validate=True).decode("utf-8")
+    except ValueError as exc:
+        raise RuntimeError("deny filter read returned no usable output") from exc
+
+
+def _ps_apply_deny_filter(ops: Sequence[dict[str, str]], enable: bool) -> str:
+    """One script applying ``ops`` to the deny filter, then enabling the list.
+
+    ``Remove-DhcpServerv4Filter`` has no ``-List`` parameter. ``adopt``
+    rewrites an entry's description with ``Add ... -Force``, which replaces it
+    in place, so the address is never unblocked in between. Each op is tried
+    on its own and counted only if Windows accepted it. Values travel as a
+    base64 JSON payload, never as script text.
+    """
+    payload = base64.b64encode(json.dumps(list(ops)).encode("utf-8")).decode("ascii")
+    turn_on = "Set-DhcpServerv4FilterList -Deny $true" if enable else ""
+    return f"""$ErrorActionPreference = 'Stop'
+$ops = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}')) | ConvertFrom-Json
+$added = 0; $removed = 0; $errors = @()
+foreach ($o in $ops) {{
+    try {{
+        if ($o.op -eq 'remove') {{ Remove-DhcpServerv4Filter -MacAddress $o.mac; $removed++ }}
+        elseif ($o.op -eq 'adopt') {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc -Force }}
+        else {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc; $added++ }}
+    }} catch {{ $errors += "$($o.op) $($o.mac): $($_.Exception.Message)" }}
+}}
+{turn_on}
+[PSCustomObject]@{{ added = $added; removed = $removed; errors = $errors }} | ConvertTo-Json -Compress
+"""
+
+
+def _pack_filter_chunks(ops: list[dict[str, str]], enable: bool) -> list[list[dict[str, str]]]:
+    """Split ``ops`` so each script fits the encoded-command budget (#426).
+
+    Always at least one chunk, so enabling the list runs with nothing to add.
+    """
+    chunks: list[list[dict[str, str]]] = [[]]
+    for op in ops:
+        trial = chunks[-1] + [op]
+        if chunks[-1] and (
+            len(trial) > _WINRM_MAX_BATCH_OPS
+            or encoded_command_len(_ps_apply_deny_filter(trial, enable)) > MAX_ENCODED_COMMAND
+        ):
+            chunks.append([op])
+        else:
+            chunks[-1] = trial
+    return chunks
+
+
 # Hard upper bound on ops per WinRM round-trip in the batch dispatchers.
 # This is a sanity cap only — the REAL gate is the encoded-command-line
 # budget (CMD.EXE ~8191 chars; see app/drivers/_winrm.py). #426 reworked
@@ -497,6 +587,19 @@ _OPTION_ID_TO_NAME: dict[int, str] = {
     119: "domain-search",
     150: "tftp-server-address",
 }
+
+
+# Option 51 (lease time) is how Windows STORES a scope's ``-LeaseDuration``
+# (#6178): removing it leaves the scope with a lease time of 0, and writing a
+# value to it overrides the one just set. The scope's lease time field owns it,
+# so it is never imported, written or removed as an option.
+_LEASE_TIME_OPTION_ID = 51
+# Option 81 holds the scope's DNS dynamic-update settings
+# (``Set-DhcpServerv4DnsSetting``). SpatiumDDI has no field for them, so a
+# scope save must not remove the option and reset them to the server's default.
+_DNS_SETTINGS_OPTION_ID = 81
+# Longest lease a scope row can hold. Windows' "Unlimited" reads far above it.
+_MAX_LEASE_SECONDS = 2**31 - 1
 
 
 class WindowsDHCPReadOnlyDriver(DHCPDriver):
@@ -812,6 +915,11 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
         )
         state = "Active" if is_active else "InActive"
         create = "$true" if create_if_missing else "$false"
+        # Comments for the script stay out here: it is one command line with a
+        # fixed budget, and each character in it is room the options lose.
+        # ``-Force`` on the option values: without it Windows queries every DNS
+        # server address and refuses one that does not answer (#6173). The prune
+        # skips option 51 (the lease time set above) and 81 (the DNS settings).
         script = f"""
 $ErrorActionPreference = 'Stop'
 $scopeId    = {_ps_literal(scope_id)}
@@ -852,11 +960,11 @@ if ($data.options) {{
         $value = $_.Value
         if ($value -isnot [array]) {{ $value = @($value) }}
         # Set-DhcpServerv4OptionValue is upsert semantics.
-        Set-DhcpServerv4OptionValue -ScopeId $scopeId -OptionId $optId -Value $value
+        Set-DhcpServerv4OptionValue -ScopeId $scopeId -OptionId $optId -Value $value -Force
     }}
 }}
 Get-DhcpServerv4OptionValue -ScopeId $scopeId -ErrorAction SilentlyContinue | ForEach-Object {{
-    if ($desiredIds -notcontains [int]$_.OptionId) {{
+    if (@($desiredIds + {_LEASE_TIME_OPTION_ID}, {_DNS_SETTINGS_OPTION_ID}) -notcontains [int]$_.OptionId) {{
         Remove-DhcpServerv4OptionValue -ScopeId $scopeId -OptionId $_.OptionId -ErrorAction SilentlyContinue
     }}
 }}
@@ -948,10 +1056,12 @@ if (-not $present) {{
 }} else {{
 $existing = Get-DhcpServerv4Reservation -ScopeId $scopeId -ErrorAction SilentlyContinue |
     Where-Object {{ $_.ClientId -eq $clientId }}
-if ($existing) {{
-    Set-DhcpServerv4Reservation -ClientId $clientId -ScopeId $scopeId `
-        -IPAddress $ip -Name $name -Description $desc
+# Set- finds the reservation by -IPAddress and takes no -ScopeId (#6183). One
+# held at another address is moved, which Set- cannot do.
+if ($existing -and [string]$existing.IPAddress -eq $ip) {{
+    Set-DhcpServerv4Reservation -IPAddress $ip -Name $name -Description $desc
 }} else {{
+    if ($existing) {{ Remove-DhcpServerv4Reservation -IPAddress $existing.IPAddress }}
     Add-DhcpServerv4Reservation -ScopeId $scopeId -IPAddress $ip `
         -ClientId $clientId -Name $name -Description $desc
 }}
@@ -1097,84 +1207,128 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
 
     async def sync_mac_blocks(
         self, server: Any, *, desired: Sequence[MACBlockDef]
-    ) -> tuple[int, int]:
-        """Reconcile this server's Windows DHCP deny filter list.
+    ) -> MACSyncResult:
+        """Reconcile SpatiumDDI's entries on this server's Deny filter list.
 
-        Pulls the current deny-list via ``Get-DhcpServerv4Filter -List
-        Deny``, diffs against ``desired``, and issues one batched PS
-        script that adds missing entries and removes extras. Filters are
-        server-global on Windows — this one PS script covers every scope.
+        Reads the deny list and whether it is enabled, removes the entries
+        SpatiumDDI added (``MAC_BLOCK_MARKER``) that are no longer in
+        ``desired``, adds the missing ones and, when there is anything to
+        block, turns the Deny list on — Windows ignores the entries of a
+        disabled list (#6180). That also enforces entries somebody else
+        added; those are never changed or removed, a desired MAC that has one
+        is not added again, and they come back in ``others``.
 
-        Returns ``(added, removed)``. Whole-batch errors raise so the
-        caller can surface the failure in audit + health rather than
-        silently drift.
+        One kind of unmarked entry is ours: what a release before 1.1.2 wrote
+        for a block that existed at the upgrade (``server.deny_legacy_blocks``,
+        each ``{mac, text}``, disabled and expired blocks included). Its
+        description must be exactly that block's text, as Windows cut it. Such
+        an entry gets the marker if the address is blocked now, and is removed
+        if it is not. Once the list has been read, only the rows whose change
+        was refused stay (``legacy_pending``): the others are settled.
+
+        SpatiumDDI never turns the list off. Filters are server-global on Windows, so this
+        covers every scope.
+
+        Counts only what Windows accepted. Raises :class:`MACSyncError` when
+        any change was refused (after trying all of them) so the caller
+        surfaces it instead of drifting silently.
         """
         creds = _load_credentials(server)
 
         # Windows wants dash-separated MACs (``AA-BB-CC-DD-EE-FF``) on
-        # both write and read. We canonicalize inputs to that form and
-        # keep a mapping back to the original (colon-separated) so the
-        # audit log references the shape operators typed.
-        dash_by_colon: dict[str, str] = {}
-        desired_set: set[str] = set()
+        # both write and read.
         desc_by_dash: dict[str, str] = {}
         for mb in desired:
-            colon = mb.mac_address.lower()
-            dash = colon.replace(":", "-").upper()
-            desired_set.add(dash)
-            dash_by_colon[colon] = dash
-            desc_by_dash[dash] = mb.description or mb.reason or ""
+            dash = mb.mac_address.lower().replace(":", "-").upper()
+            desc_by_dash[dash] = _deny_description(mb)
 
-        existing_raw = await asyncio.to_thread(
+        state_raw = await asyncio.to_thread(
             _run_ps,
             server,
             creds,
-            "Get-DhcpServerv4Filter -List Deny | "
-            "Select-Object @{N='mac';E={$_.MacAddress}}, Description | "
-            "ConvertTo-Json -Compress",
+            _PS_READ_DENY_FILTER,
             connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC,
         )
-        existing_set: set[str] = set()
-        text = (existing_raw or "").strip()
-        if text:
-            parsed = json.loads(text)
-            rows = parsed if isinstance(parsed, list) else [parsed]
-            for row in rows:
-                mac = str(row.get("mac", "")).upper()
-                if mac:
-                    existing_set.add(mac)
+        state = _load_json_object(_decode_filter_read(state_raw), "deny filter read")
+        existing: dict[str, str] = {}
+        for row in _as_list(state.get("entries")):
+            mac = str(row.get("mac") or "").upper()
+            if mac:
+                existing[mac] = str(row.get("description") or "")
 
-        to_add = sorted(desired_set - existing_set)
-        to_remove = sorted(existing_set - desired_set)
-        if not to_add and not to_remove:
-            return (0, 0)
+        to_add = sorted(set(desc_by_dash) - set(existing))
+        ours = {m for m, d in existing.items() if d.startswith(MAC_BLOCK_MARKER)}
+        to_adopt: list[str] = []
+        stale: list[str] = []
+        matched: dict[str, dict[str, str]] = {}
+        for row in getattr(server, "deny_legacy_blocks", None) or []:
+            mac = str(row.get("mac") or "").replace(":", "-").upper()
+            text = str(row.get("text") or "")
+            if mac in ours or not text or existing.get(mac) != _as_windows_keeps(text):
+                continue
+            matched[mac] = row
+            (to_adopt if mac in desc_by_dash else stale).append(mac)
+        to_remove = sorted((ours - set(desc_by_dash)) | set(stale))
+        others = tuple(
+            {"mac": m, "description": d}
+            for m, d in sorted(existing.items())
+            if m not in ours and m not in to_adopt and m not in stale
+        )
+        enabled = state.get("enabled") is True
+        enable = bool(desc_by_dash) and not enabled
+        if not to_add and not to_remove and not to_adopt and not enable:
+            return MACSyncResult(deny_enabled=enabled, others=others)
 
-        # One round trip for both adds and removes. ``-ErrorAction
-        # SilentlyContinue`` on each swallows the "already exists" /
-        # "not found" races that naturally occur when multiple agents
-        # converge on the same state.
-        lines: list[str] = ["$ErrorActionPreference = 'Continue'"]
-        for mac in to_add:
-            desc = desc_by_dash.get(mac, "")
-            lines.append(
-                f"Add-DhcpServerv4Filter -List Deny -MacAddress {_ps_literal(mac)} "
-                f"-Description {_ps_literal(desc)} -ErrorAction SilentlyContinue"
+        ops: list[dict[str, str]] = [{"op": "remove", "mac": mac} for mac in to_remove]
+        ops += [{"op": "add", "mac": mac, "desc": desc_by_dash[mac]} for mac in to_add]
+        ops += [
+            {
+                "op": "adopt",
+                "mac": mac,
+                "desc": _as_windows_keeps(MAC_BLOCK_MARKER + existing[mac]),
+            }
+            for mac in sorted(to_adopt)
+        ]
+        added = removed = 0
+        errors: list[str] = []
+        chunks = _pack_filter_chunks(ops, enable)
+        for index, chunk in enumerate(chunks):
+            # The list is enabled by the last chunk, after every removal.
+            script = _ps_apply_deny_filter(chunk, enable and index == len(chunks) - 1)
+            result = _load_json_object(
+                await asyncio.to_thread(_run_ps, server, creds, script), "deny filter change"
             )
-        for mac in to_remove:
-            lines.append(
-                f"Remove-DhcpServerv4Filter -List Deny -MacAddress {_ps_literal(mac)} "
-                "-ErrorAction SilentlyContinue"
-            )
-        lines.append('"OK"')
-        await asyncio.to_thread(_run_ps, server, creds, "\n".join(lines))
+            added += int(result.get("added") or 0)
+            removed += int(result.get("removed") or 0)
+            errors += [str(e) for e in _as_list(result.get("errors"))]
 
         logger.info(
             "dhcp_mac_blocks_sync",
             server=str(getattr(server, "id", "")),
-            added=len(to_add),
-            removed=len(to_remove),
+            added=added,
+            removed=removed,
+            enabled_deny_list=enable,
+            removed_entries=[{"mac": m, "description": existing[m]} for m in to_remove],
+            other_entries=len(others),
+            # Written by an earlier release; each shows here once.
+            adopted_entries=sorted(to_adopt),
         )
-        return (len(to_add), len(to_remove))
+        outcome = MACSyncResult(
+            added=added,
+            removed=removed,
+            deny_enabled=enabled or enable,
+            enabled_now=enable,
+            others=others,
+            legacy_pending=tuple(
+                row
+                for mac, row in matched.items()
+                if any(e.startswith((f"adopt {mac}:", f"remove {mac}:")) for e in errors)
+            ),
+        )
+        if errors:
+            more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""
+            raise MACSyncError(f"deny filter change refused: {errors[0]}{more}", outcome)
+        return outcome
 
     # ── reads ──────────────────────────────────────────────────────────
     # (health_check continues below.)
@@ -1187,10 +1341,10 @@ Remove-DhcpServerv4ExclusionRange -ScopeId {_ps_literal(scope_id)} `
                 _run_ps,
                 server,
                 creds,
-                "(Get-DhcpServerVersion).ToString()",
+                _PS_VERSION,
                 connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC,
             )
-            return True, f"windows_dhcp reachable ({out.strip()})"
+            return True, _reachable(out)
         except Exception as exc:  # noqa: BLE001 — surface any WinRM error
             return False, f"windows_dhcp health-check failed: {exc}"
 
@@ -1466,13 +1620,21 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
                 }
             )
 
+        lease_seconds = int(item.get("lease_duration_seconds", 86400) or 0)
+        unlimited = lease_seconds > _MAX_LEASE_SECONDS
+
         out.append(
             {
                 "scope_id": scope_id,
                 "subnet_cidr": cidr,
                 "name": item.get("name") or "",
                 "description": item.get("description") or "",
-                "lease_time": int(item.get("lease_duration_seconds") or 86400),
+                # 0 = Windows has no lease time SpatiumDDI can hold: no
+                # option 51 (#6178), or an unlimited lease. Passed through, so
+                # the reconciler can keep the stored value instead of replacing
+                # it with a default.
+                "lease_time": 0 if unlimited else lease_seconds,
+                "lease_unlimited": unlimited,
                 "is_active": (item.get("state") or "").lower() == "active",
                 "options": options,
                 "pools": pools,
@@ -1656,13 +1818,16 @@ def _translate_options(raw_options: dict[str, Any]) -> dict[str, Any]:
 
     Single-value options unwrap from the PS-always-emits-array form.
     Unmapped option IDs fall through as ``opt-<id>`` so they survive the
-    round-trip; the UI can still show them as raw.
+    round-trip; the UI can still show them as raw. Option 51 is left out: it
+    is the scope's lease time, reported as ``lease_time`` (#6178).
     """
     result: dict[str, Any] = {}
     for key, payload in raw_options.items():
         try:
             opt_id = int(key)
         except (ValueError, TypeError):
+            continue
+        if opt_id == _LEASE_TIME_OPTION_ID:
             continue
         name = _OPTION_ID_TO_NAME.get(opt_id, f"opt-{opt_id}")
         value = payload.get("value") if isinstance(payload, dict) else payload
@@ -1745,6 +1910,8 @@ def _options_by_id(options: dict[str, Any]) -> dict[int, Any]:
     Names that don't map to a known ID are silently dropped — Windows
     DHCP only accepts registered option IDs, and ``opt-<id>`` keys from
     the import path carry the id in the suffix so they round-trip fine.
+    ``opt-51`` rows stored by earlier imports are dropped: the lease time
+    field sets that option (#6178).
     """
     out: dict[int, Any] = {}
     for name, value in (options or {}).items():
@@ -1758,7 +1925,21 @@ def _options_by_id(options: dict[str, Any]) -> dict[int, Any]:
                 out[int(name[4:])] = value
             except ValueError:
                 pass
+    out.pop(_LEASE_TIME_OPTION_ID, None)
     return out
+
+
+# ``Get-DhcpServerVersion`` returns an object whose ``ToString()`` is its type
+# name (#6184); the numbers are in these two properties.
+_PS_VERSION = '$v = Get-DhcpServerVersion; "$($v.MajorVersion).$($v.MinorVersion)"'
+
+
+def _reachable(raw: str) -> str:
+    """The health / Test Connection success message for ``_PS_VERSION`` output."""
+    version = (raw or "").strip()
+    if not re.fullmatch(r"\d+\.\d+", version):
+        return "windows_dhcp reachable"
+    return f"windows_dhcp reachable (version {version})"
 
 
 async def test_winrm_credentials(host: str, credentials: dict[str, Any]) -> tuple[bool, str]:
@@ -1773,10 +1954,8 @@ async def test_winrm_credentials(host: str, credentials: dict[str, Any]) -> tupl
 
     fake = SimpleNamespace(name="<test>", host=host)
     try:
-        raw = await asyncio.to_thread(
-            _run_ps, fake, credentials, "(Get-DhcpServerVersion).ToString()"
-        )
-        return True, f"windows_dhcp reachable ({raw.strip()})"
+        raw = await asyncio.to_thread(_run_ps, fake, credentials, _PS_VERSION)
+        return True, _reachable(raw)
     except Exception as exc:  # noqa: BLE001 — surface any transport/PS error verbatim
         return False, str(exc)
 
@@ -1797,10 +1976,13 @@ async def test_winrm_credentials(host: str, credentials: dict[str, Any]) -> tupl
 _PS_BODY_APPLY_RESERVATION = """
 $existing = Get-DhcpServerv4Reservation -ScopeId $op.scopeId -ErrorAction SilentlyContinue |
     Where-Object { $_.ClientId -eq $op.clientId }
-if ($existing) {
-    Set-DhcpServerv4Reservation -ClientId $op.clientId -ScopeId $op.scopeId `
-        -IPAddress $op.ip -Name $op.name -Description $op.desc -ErrorAction Stop
+if ($existing -and [string]$existing.IPAddress -eq $op.ip) {
+    Set-DhcpServerv4Reservation -IPAddress $op.ip -Name $op.name -Description $op.desc `
+        -ErrorAction Stop
 } else {
+    if ($existing) {
+        Remove-DhcpServerv4Reservation -IPAddress $existing.IPAddress -ErrorAction Stop
+    }
     Add-DhcpServerv4Reservation -ScopeId $op.scopeId -IPAddress $op.ip `
         -ClientId $op.clientId -Name $op.name -Description $op.desc -ErrorAction Stop
 }

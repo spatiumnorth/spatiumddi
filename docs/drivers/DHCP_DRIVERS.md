@@ -334,6 +334,8 @@ Located at [`app/drivers/dhcp/windows.py`](https://github.com/spatiumnorth/spati
 | `render_config` | ❌ | Raises `NotImplementedError`. Windows DHCP is cmdlet-driven, not config-file-driven. |
 | `apply_config` / `reload` / `restart` / `validate_config` | ❌ | Raise `NotImplementedError`. |
 
+**Scope options Windows keeps for itself.** Option 51 is how Windows stores `-LeaseDuration`: it is written only through the scope's lease time, and is never imported, set or removed as an option (#6178; an `opt-51` row from an earlier import is ignored and dropped by the next save or sync). Option 81 holds the scope's DNS dynamic-update settings and is never removed by a save. A scope Windows reports with a lease time of 0, or with an unlimited lease (which the lease time field cannot hold), keeps its stored value on sync, with a warning; saving it writes the stored value to Windows. A scope imported in that state gets 86400 seconds, with a warning. Option values are written with `-Force`, so Windows does not query DNS server addresses before accepting them (#6173).
+
 The `/sync` endpoint (bundle push) rejects this driver (it is listed in `READ_ONLY_DRIVERS`, which means "no config push"; the API reports it as `is_read_only`); the `/{server_id}/sync-leases` endpoint and per-object CRUD drive all writes instead.
 
 ### Credentials

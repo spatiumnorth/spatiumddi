@@ -14,6 +14,10 @@ after the commit. ``app.core.restore_gate`` makes the older pods wait on that
 lock, so none of them starts on a half-written schema. ``put_back`` skips the
 migrate-up and the key rewrap.
 
+The snapshot is taken as the upgrade runs, so its appliance rows still ask for
+that upgrade. The replay drops such requests (:mod:`.host_intents`, #6151), or
+the older release's supervisor would run the upgrade again.
+
 It is the one restore that is allowed in the mixed-release state, and it is
 only allowed there. :func:`check_preconditions` refuses everything else with a
 machine-readable code, so it cannot run on an install that was not rolled back
