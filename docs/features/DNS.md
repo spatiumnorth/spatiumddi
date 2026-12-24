@@ -3259,6 +3259,26 @@ room to stage the kept copy it goes in by hard link, and where that fails too
 the apply fails with nothing changed. This holds for every primary zone, dynamic
 or not.
 
+**An apex NS with no address (#6242).** BIND will not load a zone whose apex NS
+names a host inside it with no A or AAAA record (a CNAME does not count; a
+wildcard or a delegation does, as in named), and refuses a dynamic update that
+would leave one, including the removal of the last address. The control plane
+accepts the write, since the address may be the next record added, and says so:
+`zone_warning` on record create, update, bulk create, bulk delete, template
+apply and zone-file / spreadsheet import, a warning on a server-import preview
+and on a Copilot apply. A single record delete answers 204 with no body, so it
+is reported on the zone page. The zone page says whether the zone is served from
+its last good copy, was never loaded, or is served as before the refused
+change, and lists the changes each server has not taken (the zone's
+`server-state`, `refused_changes` and `held`). `refused_changes` names records,
+so it is empty for a caller without `read` on `dns_record`, and `held` is
+`unknown` where a server's report was cut short before naming the zone. Adding
+the address queues an apex NS that was answered with an error again, so it is
+published without another edit. A refused removal of an address is not queued
+again if the NS record is removed instead, and once it has failed for good the
+zone page does not list it: the server answers the old address until its next
+full render. Only BIND9 groups: other engines accept the zone.
+
 **A mirror the third party deleted stays deleted.** The reverse also happens
 inside that window: a third party deletes a record the ingest has already
 mirrored, and the mirror row stays in the bundle until the next sweep reports

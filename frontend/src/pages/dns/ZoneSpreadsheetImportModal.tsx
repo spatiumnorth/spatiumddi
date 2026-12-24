@@ -12,6 +12,7 @@ import {
   type DNSZone,
 } from "@/lib/api";
 import { FormError } from "@/components/ui/form-error";
+import { ZoneWarning } from "./ZoneWarnings";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -115,6 +116,8 @@ export function ZoneSpreadsheetImportModal({
   const [preview, setPreview] = useState<DNSSheetImportPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [providerWarning, setProviderWarning] = useState<string | null>(null);
+  // #6242 — imported, but an apex NS has no address yet.
+  const [zoneWarning, setZoneWarning] = useState<string | null>(null);
 
   const previewMut = useMutation({
     mutationFn: () =>
@@ -144,8 +147,9 @@ export function ZoneSpreadsheetImportModal({
       // #1538 / #1539 — on an agentless group the provider is called after
       // the commit; a change it refused is retried in the background, and
       // until then it is not served. Say so rather than close as if clean.
-      if (res.provider_warning) {
+      if (res.provider_warning || res.zone_warning) {
         setProviderWarning(res.provider_warning);
+        setZoneWarning(res.zone_warning ?? null);
         setPreview(null);
         return;
       }
@@ -234,6 +238,7 @@ export function ZoneSpreadsheetImportModal({
           </div>
         )}
 
+        {zoneWarning && <ZoneWarning text={zoneWarning} />}
         {providerWarning && (
           <div
             role="status"
@@ -297,7 +302,7 @@ export function ZoneSpreadsheetImportModal({
             onClick={onClose}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-accent"
           >
-            {providerWarning ? "Close" : "Cancel"}
+            {providerWarning || zoneWarning ? "Close" : "Cancel"}
           </button>
           <button
             onClick={() => previewMut.mutate()}
@@ -311,6 +316,7 @@ export function ZoneSpreadsheetImportModal({
             disabled={
               !preview ||
               providerWarning != null ||
+              zoneWarning != null ||
               hasErrors ||
               nothingToDo ||
               !confirmed ||
