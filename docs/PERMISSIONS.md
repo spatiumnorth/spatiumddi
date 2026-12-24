@@ -410,8 +410,8 @@ role and nothing for the role to name when a subnet is added later.
 | Who is a tenant user? | A user, not an effective superadmin, with at least one group whose `tenant_id` is set. Users of several tenant groups are confined to the union of those tenants; one tenant group plus an ordinary group still makes a tenant user. |
 | Who is never confined? | An effective superadmin (the legacy flag or a `*` / `*` role). A group bound to a tenant therefore cannot carry a `*` / `*` role: the API refuses that combination (422). |
 | How do tenant and role combine? | The role decides *what* the user may do, the tenant decides *where*. Both must allow: a refusal by either wins. |
-| What do they see? | Spaces whose `tenant_id` is theirs, and every block, subnet and address under them. Anything else is **absent**: a guessed id answers `404`, never `403`, so existence is not revealed. This holds for lists, detail, address search, free space, the planner, imports and exports, utilization history and the IPAM reports, global search (IPAM types only) and the Copilot / MCP tools that declare themselves tenant-aware. |
-| What if the route is not tenant-aware? | It answers `403` ("This endpoint is not available to tenant users"). The default is closed, so a feature added later starts closed for tenants until someone decides how it behaves. DNS, DHCP, audit, alerts, dashboards, settings, integrations, users and groups are all in this state in phase 1. |
+| What do they see? | Spaces whose `tenant_id` is theirs, and every block, subnet and address under them. Anything else is **absent**: a guessed id answers `404`, never `403`, so existence is not revealed. This holds for lists, detail, address search, free space, the planner, imports and exports, utilization history and the IPAM reports, global search (IPAM types only) and the Copilot / MCP tools that declare themselves tenant-aware. Populate from DNS is refused (`403`), and the NAT mapping count on an address reads 0, as the DNS and NAT pages are refused. |
+| What if the route is not tenant-aware? | It answers `403` ("This endpoint is not available to tenant users"). The default is closed, so a feature added later starts closed for tenants until someone decides how it behaves. DNS, DHCP, audit, alerts, dashboards, settings, integrations, users and groups are all in this state in phase 1. The refusal is audited ([below](#refusals-are-audited)). The console does not send the requests it knows will be refused, sends a tenant user who reaches the dashboard on to IPAM, and on the About page shows the version without the licence, NOTICE and library files. `GET /api/v1/version` answers a tenant user with the version alone. |
 | Can a tenant user write outside the tenant? | No. A new space lands in the user's own tenant (a user of several tenants must name one), moving a space to another tenant or assigning a DNS / DHCP server group to an IPAM row is refused, and a block or subnet under another tenant's space is not found. |
 | API tokens | A token may be pinned to a tenant (`tenant_id` on create). A pin only narrows: for a tenant user it intersects with their own tenants, so a token pinned to a tenant its owner does not belong to sees nothing. The existing resource-bound tokens (#374) are unaffected, and combine with tenancy as an intersection. |
 | An install with no tenants | Behaves exactly as before: nothing is bound, nothing is filtered. |
@@ -538,7 +538,16 @@ a `denied` row (`endpoint` as the resource, the method and path as the display)
 when the caller was authenticated and no gate already wrote one. Prefer a gate,
 or `SuperAdmin` for a superadmin-only handler, because the row then names the
 permission refused. A refusal with no request to attribute (the approval engine)
-leaves no row.
+leaves no row. Where a route needs `action` on several types at once, the row
+names the first of them the caller does not hold (#6126); the 403 itself lists
+all of them.
+
+Two refusals are made while the request is being authenticated, before any gate,
+and leave the same `endpoint` row (#6316): a tenant user on a route that is not
+tenant-aware, and an API token bound to subnets or zones on a route that cannot
+be limited to them. The other 403s made there write no row: a disabled account,
+a password change required, and a token scope that does not cover the request.
+Each refused request is one row; nothing folds or caps them.
 
 ## The console mirrors the server, it does not enforce
 

@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import User
 from app.services.ai.tools.base import register_tool
-from app.services.rdap import lookup_domain
+from app.services.rdap import lookup_domain, rdap_service_state
 from app.services.rdap_asn import lookup_asn
 from app.services.rdap_ip import lookup_ip
 
@@ -174,13 +174,21 @@ async def lookup_whois_domain(
     args: LookupWhoisDomainArgs,
 ) -> dict[str, Any]:
     result = await lookup_domain(args.name)
+    if result is None and await rdap_service_state(args.name) == "absent":
+        tld = args.name.strip().rstrip(".").rsplit(".", 1)[-1].lower()
+        return {
+            "name": args.name,
+            "error": (
+                f"IANA names no RDAP server for .{tld}, so registrar and expiry "
+                "are not available from here. Nothing is down."
+            ),
+        }
     if result is None:
         return {
             "name": args.name,
             "error": (
-                "RDAP lookup failed — the TLD may not have an RDAP server, "
-                "the domain may not exist, or the registry returned a non-2xx. "
-                "Some legacy ccTLDs still only support port-43 WHOIS."
+                "RDAP lookup failed — the domain may not exist, the registry "
+                "returned a non-2xx, or IANA's RDAP registry could not be loaded."
             ),
         }
 

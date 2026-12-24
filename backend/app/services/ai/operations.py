@@ -61,6 +61,7 @@ from app.services.dns.zone_synthesis import unauthored_zone_error
 from app.services.ipam.address_create_rules import (
     boundary_address_refusal,
     holds_address,
+    reservation_hold_refusal,
     take_address_row,
 )
 from app.services.ipam.probe_policy import check_probe_target
@@ -707,6 +708,11 @@ async def _preview_create_ip_address(
             f" — note: address is already recorded with status "
             f"{existing.status!r}; apply will fail unless you delete it first"
         )
+    elif await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid):
+        suffix = (
+            " — note: a DHCP reservation holds this address; apply will fail unless "
+            "the MAC (or DUID) is the reservation's"
+        )
 
     parts = [
         f"Create IP {args.address}",
@@ -959,7 +965,9 @@ async def _validate_submit_create_ip_address(
     assert_subnet_takes_addresses(subnet)
     assert_static_dhcp_has_mac(args.status, args.mac_address, args.duid, args.address)
     assert_not_boundary_address(subnet, args.address)
-    await assert_address_unallocated(db, subnet.id, args.address)
+    await assert_address_unallocated(
+        db, subnet.id, args.address, mac_address=args.mac_address, duid=args.duid
+    )
     reason = await _static_dhcp_scope_error(db, subnet, args)
     if reason is not None:
         raise HTTPException(status_code=422, detail=reason)
@@ -1040,6 +1048,9 @@ async def _apply_create_ip_address(
             f"Address {args.address} is already allocated in subnet {subnet.network} "
             f"(status={existing.status})"
         )
+    held = await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid)
+    if held is not None:
+        raise ValueError(held)
 
     if args.duid and ":" not in args.address:
         raise ValueError("duid is only valid on an IPv6 address")
@@ -1124,6 +1135,7 @@ async def _apply_create_ip_address(
         # (#3250), but ``create_address`` commits, so a reservation lost to a
         # DHCP-side change in between cannot be rolled back here: keep the
         # sync's reason on the executed request / proposal instead.
+        # Or what saving it changed on a reservation already there (#6120).
         warning = getattr(created, "dhcp_static_warning", None)
         if warning:
             named["dhcp_static_warning"] = warning
@@ -1197,8 +1209,8 @@ async def _apply_create_ip_address(
         "status": args.status,
         "hostname": args.hostname,
     }
-    if dhcp_sync.warning:
-        result["dhcp_static_warning"] = dhcp_sync.warning
+    if dhcp_sync.warning or dhcp_sync.notice:
+        result["dhcp_static_warning"] = dhcp_sync.warning or dhcp_sync.notice
     return result
 
 
@@ -4211,13 +4223,13 @@ async def _assert_static_hostname_fits_zone(
     db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
 ) -> None:
     """422 for a hostname the reservation's zone cannot hold, as REST create (#5258),
-    and its 409 for a name that is one of the address's own aliases (#6028).
+    and its 409 for a name a CNAME holds (#6028, #6090).
 
     The refusal names the zone only to a user who can read it."""
     from fastapi import HTTPException  # noqa: PLC0415
 
     from app.services.dhcp.static_ipam import (  # noqa: PLC0415
-        static_hostname_alias_error,
+        static_hostname_cname_error,
         static_hostname_zone_error,
     )
 
@@ -4226,11 +4238,21 @@ async def _assert_static_hostname_fits_zone(
     )
     if name_err is not None:
         raise HTTPException(status_code=422, detail=name_err)
-    alias_err = await static_hostname_alias_error(
+    cname_err = await static_hostname_cname_error(
         db, scope, args.hostname, args.ip_address, user=user
     )
-    if alias_err is not None:
-        raise HTTPException(status_code=409, detail=alias_err)
+    if cname_err is not None:
+        from app.services.refusal import HTTPRefusal  # noqa: PLC0415
+
+        # A failed portal request is read by its requester: no zone, no target.
+        raise HTTPRefusal(
+            409,
+            cname_err,
+            requester_text=(
+                f"{args.hostname} is taken by a CNAME record, so the reservation cannot "
+                "use that name. Pick another hostname."
+            ),
+        )
 
 
 async def _apply_create_dhcp_static(
@@ -4243,6 +4265,7 @@ async def _apply_create_dhcp_static(
     from app.models.ipam import Subnet
     from app.services.dhcp.static_conflicts import check_static_conflicts  # noqa: PLC0415
     from app.services.dhcp.static_ipam import upsert_ipam_for_static  # noqa: PLC0415
+    from app.services.dhcp.sync_notes import requested_of_new  # noqa: PLC0415
     from app.services.dhcp.windows_writethrough import push_static_change  # noqa: PLC0415
 
     # SECURITY (#400, C2): RBAC backstop — matches the DHCP statics
@@ -4288,7 +4311,10 @@ async def _apply_create_dhcp_static(
     # counts. All in this one transaction, committed below.
     await push_static_change(db, row, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, row, user=user)
+    notes: list[str] = []
+    await upsert_ipam_for_static(
+        db, scope, row, user=user, warnings=notes, asked=requested_of_new(row)
+    )
     await _recount_subnet(db, scope.subnet_id)
 
     write_audit(
@@ -4310,13 +4336,16 @@ async def _apply_create_dhcp_static(
     )
     await db.commit()
     await db.refresh(row)
-    return {
+    applied: dict[str, Any] = {
         "id": str(row.id),
         "scope_id": str(scope.id),
         "ip_address": args.ip_address,
         "mac_address": mac,
         "duid": duid,
     }
+    if notes:
+        applied["warnings"] = notes
+    return applied
 
 
 register(

@@ -30,7 +30,15 @@ import structlog
 
 from .config import AgentConfig
 from .push import CPPoster, disabled_spool, late_bound
-from .scapy_sniff import load_layers, sniff_interfaces
+from .scapy_sniff import (
+    SNIFFER_SETTLE_SECONDS,
+    close_sniffer,
+    load_layers,
+    open_sniffer,
+    report_sniffer_died,
+    report_sniffer_failure,
+    sniffer_alive,
+)
 from .spool import Shipper, Spool
 
 log = structlog.get_logger(__name__)
@@ -196,15 +204,22 @@ class RASnifferShipper:
             # BPF: ICMPv6 (next-header 58) where the ICMPv6 type byte is 134
             # (Router Advertisement). ip6[40] is the first byte past the fixed
             # 40-byte IPv6 header = the ICMPv6 type.
-            self._sniffer = AsyncSniffer(
-                iface=sniff_interfaces(self.iface),
-                filter="icmp6 and ip6[40] == 134",
-                prn=self._on_packet,
-                store=False,
+            self._sniffer = open_sniffer(
+                AsyncSniffer,
+                self.iface,
+                "icmp6 and ip6[40] == 134",
+                self._on_packet,
             )
             self._sniffer.start()
         except Exception as exc:  # noqa: BLE001
-            log.warning("ra_sniffer_start_failed", iface=self.iface, error=str(exc))
+            report_sniffer_failure(log, "ra_sniffer_start_failed", exc, self.iface)
+            self._sniffer = None
+            return False
+        # ``start()`` returns before the socket is open (see ``sniffer_alive``).
+        if not sniffer_alive(self._sniffer, settle=SNIFFER_SETTLE_SECONDS):
+            report_sniffer_died(
+                log, "ra_sniffer_start_failed", self._sniffer, self.iface
+            )
             self._sniffer = None
             return False
         log.info("ra_sniffer_started", iface=self.iface)
@@ -260,6 +275,11 @@ class RASnifferShipper:
                 self._stop.wait(timeout=30.0)
             return
         while not self._stop.is_set():
+            if self._sniffer is not None and not sniffer_alive(self._sniffer):
+                # Nothing is being read any more. Say so once; what is already
+                # buffered or spooled still ships.
+                report_sniffer_died(log, "ra_sniffer_died", self._sniffer, self.iface)
+                self._sniffer = None
             if self._should_flush():
                 self._flush()
             elif len(self._shipper.spool):
@@ -269,7 +289,7 @@ class RASnifferShipper:
             self._stop.wait(timeout=1.0)
         if self._sniffer is not None:
             try:
-                self._sniffer.stop()
+                close_sniffer(self._sniffer)
             except Exception:  # noqa: BLE001
                 pass
         self._flush()

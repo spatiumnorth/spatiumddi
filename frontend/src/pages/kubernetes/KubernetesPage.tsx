@@ -457,6 +457,7 @@ function ClusterModal({
     { apiServerUrl },
     cluster && { apiServerUrl: cluster.api_server_url },
     () => setToken(""),
+    cluster && { stored: {}, caBundle: caBundlePem },
   );
   const mustEnter = reask.asks(cluster?.token_present);
   const [spaceId, setSpaceId] = useState(cluster?.ipam_space_id ?? "");

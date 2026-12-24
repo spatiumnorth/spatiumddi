@@ -615,6 +615,18 @@ export interface DnsSyncStale {
   ip_id?: string | null;
 }
 
+/** #6090 — an address whose name a CNAME holds: nothing is offered for it. */
+export interface DnsSyncBlocked {
+  ip_id: string;
+  ip_address: string;
+  hostname: string;
+  zone_id: string;
+  zone_name: string;
+  reason: string;
+  /** The name it is still published under, when there is one. */
+  published_name?: string | null;
+}
+
 export interface DnsSyncPreview {
   subnet_id: string;
   forward_zone_id: string | null;
@@ -635,6 +647,19 @@ export interface DnsSyncPreview {
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
+  /** #6090 — absent from an older server. */
+  blocked?: DnsSyncBlocked[];
+  /** #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+   * the sync writes and deletes nothing for them. */
+  held_back?: DnsSyncHeldBack[];
+}
+
+export interface DnsSyncHeldBack {
+  ip_id: string;
+  ip_address: string;
+  hostname: string;
+  /** Its host records exist and keep answering; false: they are not there. */
+  published: boolean;
 }
 
 export interface DnsSyncCommitResult {
@@ -654,6 +679,8 @@ export interface DnsSyncSummary {
   stale: number;
   total: number;
   has_drift: boolean;
+  /** #6134 — not part of ``total``; see ``DnsSyncPreview.held_back``. */
+  held_back?: number;
   /** Why the counts say nothing about some PTRs, as on the preview. */
   reverse_zone_skipped_reason?: string | null;
   reverse_view_gap?: string | null;
@@ -990,6 +1017,9 @@ export interface IPAddress {
   // ``static_dhcp`` row could not be mirrored into a DHCP reservation
   // server-side (no scope, several scopes, or a conflict).
   dhcp_static_warning?: string | null;
+  // #6120 — true when ``dhcp_static_warning`` says what the save also changed
+  // on the reservation, rather than why none was written.
+  dhcp_static_changed?: boolean;
   // True when this row is a dynamic-lease mirror created by the DHCP
   // lease-pull task. Such rows are read-only in the UI — the DHCP server
   // owns their state and any edit would get overwritten on the next pull.
@@ -2215,6 +2245,9 @@ export const ipamApi = {
         dns_cleared: string[];
         /** Why each skipped row was skipped, keyed by id (#3905). */
         skipped_reasons?: Record<string, string>;
+        /** What the operator should read: updated rows whose DNS could not follow
+         *  (#6090), and what changed on DHCP reservations unasked (#6120). */
+        warnings?: string[];
       }>(`/ipam/addresses/bulk-edit`, data)
       .then((r) => r.data),
   backfillReverseZonesSpace: (spaceId: string) =>
@@ -2458,6 +2491,8 @@ export interface AddressImportCommitResponse {
   skipped: number;
   dns_synced: number;
   errors: string[];
+  /** Reservation sync refusals, and what it changed unasked (#6120). */
+  dhcp_warnings?: string[];
 }
 
 export type ImportStrategy = "skip" | "overwrite" | "fail";
@@ -6282,6 +6317,8 @@ export interface DNSServer {
   has_credentials: boolean;
   /** Stored WinRM settings (windows_dns with credentials), else null. */
   winrm_settings?: WinRMSettings | null;
+  /** Stored certificate check (technitium_api with credentials), else null. */
+  verify_tls?: boolean | null;
   /** True when the driver runs from the control plane (no agent). Used
    * by the UI to hide approval / agent-registration affordances. */
   is_agentless: boolean;
@@ -8654,6 +8691,8 @@ export interface DHCPImportPreview {
   total_pools: number;
   total_reservations: number;
   address_family_histogram: Record<string, number>;
+  /** What commit does to the scopes' enabled state unless told (#6197). */
+  activation_note?: string | null;
 }
 
 export interface DHCPImportConflictDecision {
@@ -8671,6 +8710,7 @@ export interface DHCPImportCommitScope {
   error: string | null;
   addresses_kept?: string[];
   addresses_freed?: string[];
+  is_active?: boolean | null;
 }
 
 export interface DHCPImportCommitResult {
@@ -8702,6 +8742,8 @@ interface DHCPImportCommitBody {
   ipam_block_id?: string | null;
   plan: DHCPImportPreview;
   conflict_actions: Record<string, DHCPImportConflictDecision>;
+  /** Enable the scopes as the source has them; see MIGRATION.md (#6197). */
+  enable_scopes?: boolean;
 }
 
 export const dhcpImportApi = {
@@ -10354,7 +10396,7 @@ export interface DHCPRateBucket {
   receive_drop: number | null;
   socket_drop: number | null;
   /** #2889 — DHCPv4 requests the server read and then evicted from its full
-   *  packet queue during a burst; no server counter records them. Same
+   *  packet queue during a burst; not part of `receive_drop`. Same
    *  `null` rule. Optional: a control plane older than #2889 omits it. */
   queue_evicted?: number | null;
 }
@@ -10644,6 +10686,10 @@ export const dhcpApi = {
   // #62: returns the full axios response (may be 202 queued-for-approval —
   // see ipamApi.deleteSpace). Do NOT add ``.then((r) => r.data)``.
   deleteScope: (id: string) => api.delete(`/dhcp/scopes/${id}`),
+  previewDeleteScope: (id: string) =>
+    api
+      .get<{ alias_count: number }>(`/dhcp/scopes/${id}/delete-preview`)
+      .then((r) => r.data),
 
   listPools: (scopeId: string) =>
     api.get<DHCPPool[]>(`/dhcp/scopes/${scopeId}/pools`).then((r) => r.data),
@@ -10753,6 +10799,14 @@ export const dhcpApi = {
       .then((r) => r.data),
   deleteStatic: (_scopeId: string, staticId: string) =>
     api.delete(`/dhcp/statics/${staticId}`),
+  // #6135 — the DNS aliases that go to the Trash with the reservation.
+  previewDeleteStatic: (staticId: string) =>
+    api
+      .get<{
+        alias_count: number;
+        aliases: { fqdn: string; record_type: string; value: string }[];
+      }>(`/dhcp/statics/${staticId}/delete-preview`)
+      .then((r) => r.data),
 
   listClientClasses: (groupId: string) =>
     api
@@ -10914,6 +10968,12 @@ export const dhcpApi = {
   listMacBlocks: (groupId: string) =>
     api
       .get<DHCPMACBlock[]>(`/dhcp/server-groups/${groupId}/mac-blocks`)
+      .then((r) => r.data),
+  listServerDenyEntries: (groupId: string) =>
+    api
+      .get<
+        DHCPServerDenyEntries[]
+      >(`/dhcp/server-groups/${groupId}/mac-blocks/server-entries`)
       .then((r) => r.data),
   createMacBlock: (groupId: string, data: DHCPMACBlockWrite) =>
     api
@@ -11192,6 +11252,9 @@ export interface DHCPStaticAssignment {
   ip_address_id: string | null;
   created_at: string;
   modified_at: string;
+  // #6120 — on a create / update: what the save changed on the reservation's
+  // IPAM address beyond what was asked for.
+  warnings?: string[];
 }
 
 /** A DHCP server observed answering on a managed segment (#370). */
@@ -11403,6 +11466,22 @@ export interface DHCPMACBlock {
   ipam_matches: DHCPMACBlockIPAMMatch[];
 }
 
+/** What a Windows server's Deny list holds that is not SpatiumDDI's. */
+export interface DHCPServerDenyEntries {
+  server_id: string;
+  server_name: string;
+  // Null = the list has never been read.
+  read_at: string | null;
+  enabled: boolean | null;
+  // Why the last sync failed; `entries` is then what was read before it.
+  error: string | null;
+  entries: {
+    mac_address: string;
+    description: string;
+    also_blocked: boolean;
+  }[];
+}
+
 export interface DHCPMACBlockWrite {
   mac_address?: string;
   reason?: string;
@@ -11577,7 +11656,7 @@ export const authApi = {
       .then((r) => r.data),
   /** #1354 — start the forced IdP re-login an OIDC / SAML account needs
    *  before `mfaEnrollBegin`. Navigate the browser to `authorize_url`; it
-   *  returns to /account?mfa_reauth=ok|failed. */
+   *  returns to /account?mfa_reauth=ok|failed|automatic. */
   mfaEnrollReauth: () =>
     api
       .post<{ authorize_url: string }>("/auth/mfa/enroll/reauth")
@@ -12911,10 +12990,17 @@ export const reportsApi = {
 
 // ── Domain registration (RDAP / WHOIS tracking) ─────────────────────────────
 
+/** #6189 — why a domain's state is "n/a". */
+export type DomainWhoisNaReason =
+  | "reserved"
+  | "reverse"
+  | "undelegated"
+  | "no_rdap_service";
+
 export type DomainWhoisState =
-  // "n/a" (#986) — the name is not under a delegated TLD, so there is no
-  // registry to query and the refresh skips it rather than reporting the
-  // registry as unreachable.
+  // "n/a" (#986, #6189) — there is no server to ask (no registry, or a
+  // registry without RDAP), so the refresh skips it rather than reporting
+  // the registry as unreachable.
   "n/a" | "ok" | "drift" | "expiring" | "expired" | "unreachable" | "unknown";
 
 export interface Domain {
@@ -12929,6 +13015,9 @@ export interface Domain {
   actual_nameservers: string[];
   nameserver_drift: boolean;
   dnssec_signed: boolean;
+  /** #6255 — "unknown" until a registry has answered; ``dnssec_signed`` is
+   *  false then too, so read this. */
+  dnssec_status: "signed" | "unsigned" | "unknown";
   whois_last_checked_at: string | null;
   whois_state: DomainWhoisState;
   whois_data: Record<string, unknown> | null;
@@ -12939,6 +13028,7 @@ export interface Domain {
   registrar_provider_id: string | null;
   /** #986 — TLD scope of the name; non-public means RDAP is skipped. */
   name_scope?: ZoneNameScope;
+  whois_na_reason?: DomainWhoisNaReason | null;
   created_at: string;
   modified_at: string;
 }
@@ -13462,7 +13552,7 @@ export interface DHCPMetricsPoint {
   receive_drop: number | null;
   socket_drop: number | null;
   /** #2889 — DHCPv4 requests the server read and then evicted from its full
-   *  packet queue during a burst; no server counter records them. Same
+   *  packet queue during a burst; not part of `receive_drop`. Same
    *  `null` rule. Optional: a control plane older than #2889 omits it. */
   queue_evicted?: number | null;
 }
@@ -13496,6 +13586,8 @@ export interface VersionInfo {
   // identity fields below are then withheld (null / false), and ``version`` is
   // the placeholder "restricted", which parseRelease reads as unknown. The
   // console only asks while signed in, so it always sees ``restricted: false``.
+  // A tenant user gets ``version`` alone: the release-check fields are null /
+  // false and the appliance fields are withheld from them too (#6317).
   restricted: boolean;
   version: string;
   latest_version: string | null;

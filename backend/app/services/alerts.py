@@ -580,9 +580,9 @@ RULE_TYPE_DNS_RATE_LIMIT_DROPPING = "dns_rate_limit_dropping"
 # #2889 — it also fires on ``queue_evicted``: DHCPv4 requests Kea read and
 # then evicted from its full multi-threading packet queue during a burst.
 # That is the same failure one stage later (a worker that cannot keep up
-# instead of a receive thread), it is never deliberate either, and no other
-# counter records it — ``socket_drop`` is before Kea reads, and
-# ``receive_drop`` is counted by the worker, after the queue.
+# instead of a receive thread), and it is never deliberate either. Kea 3.2.1
+# counts it in ``pkt4-receive-drop`` too, which the agent takes out of
+# ``receive_drop`` before shipping (#6297), so it is counted once.
 RULE_TYPE_DHCP_PACKETS_DROPPED = "dhcp_packets_dropped"
 
 # Issue #4737 — one client MAC sending DHCPDISCOVERs at a rate no real client
@@ -2458,10 +2458,12 @@ async def _matching_dhcp_packets_dropped_subjects(
     Kea's receive buffer was full, so Kea never read them, and requests Kea
     read and then evicted from its full packet queue before its worker got
     to them. Both are loss nobody asked for, which is why a floor of one
-    packet is reasonable. ``queue_evicted`` is derived by the agent from
-    three counters (see ``spatium_dhcp_agent.intake``), reporting only an
-    eviction a second sample has confirmed, so a backlog merely in flight
-    at one read does not fire it.
+    packet is reasonable. ``queue_evicted`` is Kea's ``pkt4-queue-full``
+    where it has one, which also counts requests over Kea's parked-packet
+    limit (an HA pair with a stalled partner). On a Kea without it, the agent derives it from three
+    counters (see ``spatium_dhcp_agent.intake``), reporting only an eviction
+    a second sample has confirmed, so a backlog merely in flight at one read
+    does not fire it.
 
     **``receive_drop`` is deliberately not part of the test**, though the
     message reports it when present. Kea's ``pkt4-receive-drop`` counts
@@ -2555,17 +2557,22 @@ async def _matching_dhcp_packets_dropped_subjects(
                     f"{sock} discarded by the kernel because the server's receive "
                     "buffer was full, so it never read them"
                 )
+            # #6297 — ``pkt4-queue-full`` also counts Kea's parked-packet
+            # limit, which an HA pair reaches when its partner stalls, so the
+            # message must not name the queue and the CPU as the only cause.
             parts.append(
                 f"{evicted} read and then evicted from the server's full packet "
-                "queue during a burst, before its worker reached them"
+                "queue during a burst, before its worker reached them (on an HA "
+                "pair this can also be requests thrown away because too many were "
+                "already waiting for the partner to take a lease update)"
             )
             message = (
                 f"DHCP server {name} lost {sock + evicted} packet(s) in the last "
                 f"{win_min} min: {'; '.join(parts)}. Usually means the node is short "
-                f"of CPU for the load's bursts. It answered {disc} DISCOVER(s) over "
-                "the same window, so every server-side counter reads healthy — the "
-                "loss is upstream of them and costs each affected client a full "
-                "retransmit round."
+                "of CPU for the load's bursts, or that an HA partner is slow to "
+                f"answer. It answered {disc} DISCOVER(s) over "
+                "the same window, so the server looks healthy by its other checks, "
+                "while each affected client pays a full retransmit round."
             )
         if recv:
             # Reported, never alerted on: this number legitimately includes
@@ -3005,25 +3012,38 @@ _SEVERITY_ORDER = ("info", "warning", "critical")
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 
-# #4720 — rules whose message is a running total plus a timestamp. The
-# peak-and-now suffix reads as "[now: 480 / 22]" there (the diff is the
-# changed digits), so the open event's message follows the current reading
-# instead. Severity escalation and delivery are unaffected. #4934 — the same
-# holds for every expiry countdown ("expires in N day(s)", a date): a closer
-# date has no peak worth keeping, and "[now: 3 / 11 / 29]" is unreadable.
-# #43's capacity forecast is a countdown too, re-projected every day.
-_MESSAGE_FOLLOWS_READING_RULES = frozenset(
+# #6124 — the rules whose open event keeps the message it fired (or last
+# escalated) with and appends "[now: ...]" (#2839): their numbers are a
+# magnitude judged against a threshold or a score, where "what it was" and
+# "what it is now" are both worth reading. Every other rule's open message
+# follows the latest reading. Such a message holds a time, an elapsed age, a
+# running total or an identifier, and the suffix joins the digits that changed
+# with no words ("[now: 58.986019]", #4720, #4934). Following is the default so
+# a new rule cannot do that by omission; a rule added here must not print a
+# time in its message (test_alert_message_follows_reading_6124). Text only:
+# delivery is by severity and dedup / closing by subject.
+_PEAK_READING_RULES = frozenset(
     {
-        RULE_TYPE_LOG_FORWARD_DROPPING,
-        RULE_TYPE_DECOM_EXPIRING,
-        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
-        RULE_TYPE_DOMAIN_EXPIRING,
-        RULE_TYPE_TLS_CERT_EXPIRING,
-        RULE_TYPE_CIRCUIT_TERM_EXPIRING,
-        RULE_TYPE_SERVICE_TERM_EXPIRING,
-        RULE_TYPE_K3S_API_CERT_EXPIRING,
-        RULE_TYPE_SECRET_EXPIRING,
-        RULE_TYPE_RPKI_ROA_EXPIRING,
+        RULE_TYPE_SUBNET_UTILIZATION,
+        RULE_TYPE_VOICE_LEASE_COUNT_BELOW,
+        RULE_TYPE_DHCP_POOL_EXHAUSTION,
+        RULE_TYPE_STALE_IP_COUNT,
+        RULE_TYPE_DNS_NXDOMAIN_SPIKE,
+        RULE_TYPE_DNS_QUERY_RATE_SPIKE,
+        RULE_TYPE_DNS_RATE_LIMIT_DROPPING,
+        RULE_TYPE_DNS_TUNNELING,
+        RULE_TYPE_DNS_BEACONING,
+        RULE_TYPE_DNS_DGA,
+        RULE_TYPE_DHCP_DISCOVER_FLOOD,
+        RULE_TYPE_DHCP_PACKETS_DROPPED,
+        RULE_TYPE_DNS_MEMORY_PRESSURE,
+        RULE_TYPE_NODE_PRESSURE,
+        # Also: what these print while a reading is missing ("can no longer be
+        # read") names no finding, so the finding has to stay beside it.
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
     }
 )
 
@@ -3563,6 +3583,10 @@ async def _evaluate_domain_transition_rule(
     for d in rows:
         subject_id = str(d.id)
         current_value = getattr(d, field_name)
+        # #6255 — NULL dnssec_signed is "no registry has answered": neither a
+        # baseline nor, against an earlier value, a change.
+        if field_name == "dnssec_signed" and current_value is None:
+            continue
         # Bool / nullable string both serialise into JSON cleanly.
         if open_by_subject.get(subject_id) is not None:
             # Already an open transition for this domain — wait it
@@ -5339,7 +5363,8 @@ async def _matching_postgres_instance_subjects(
     The duration clock lives in Redis (``postgres_instances``), per instance:
     a pod's own Ready transition time is used when it is earlier, and an
     instance with an open event keeps matching even if the clock was lost,
-    so a Redis restart cannot resolve and re-open an event.
+    so a Redis restart cannot resolve and re-open an event. It then counts
+    from no later than the event's ``fired_at``.
     """
     from app.services.appliance import postgres_instances as pgi  # noqa: PLC0415
 
@@ -5366,18 +5391,17 @@ async def _matching_postgres_instance_subjects(
     except Exception as exc:  # noqa: BLE001 - an unreadable clock is "unknown"
         raise AlertDataUnavailable(f"postgres instance clock unreadable: {exc}") from exc
 
-    open_ids = set(
-        (
+    open_since: dict[str, datetime] = {
+        subject_id: fired_at
+        for subject_id, fired_at in (
             await db.execute(
-                select(AlertEvent.subject_id).where(
+                select(AlertEvent.subject_id, AlertEvent.fired_at).where(
                     AlertEvent.rule_id == rule.id,
                     AlertEvent.resolved_at.is_(None),
                 )
             )
-        )
-        .scalars()
-        .all()
-    )
+        ).all()
+    }
 
     new_clocks: dict[str, datetime] = {}
     out: list[tuple[str, str, str, str]] = []
@@ -5389,9 +5413,14 @@ async def _matching_postgres_instance_subjects(
                 since = min(since, pgi.parse_ts(f["since"]))
             except (TypeError, ValueError):
                 pass  # an unparseable kube timestamp just leaves our own clock
+        # An open event is a floor on the age: without it a lost clock would
+        # rewrite the event's message as "for 0 min (since now)" (#6124).
+        fired_at = open_since.get(name[:128])
+        if fired_at is not None:
+            since = min(since, fired_at)
         new_clocks[name] = since
         held = now - since
-        if held < _POSTGRES_INSTANCE_WARN_AFTER and name not in open_ids:
+        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None:
             continue
         sev = "critical" if held >= _POSTGRES_INSTANCE_CRITICAL_AFTER else "warning"
         node = f.get("node") or "an unknown node"
@@ -7651,12 +7680,12 @@ async def seed_dhcp_packets_dropped_alert_rule() -> None:
     non-zero ``socket_drop`` is not an inference from a threshold, it is the
     kernel saying it threw a packet away.
 
-    #2889 added ``queue_evicted``, which IS an inference: arrivals less
-    the two counters that account for them. It joins the test anyway because
-    it is the same loss one stage later and nothing else reports it, and the
-    agent reports only an eviction a second sample has confirmed, so a backlog
-    in flight at one read does not reach this rule. Its residual false
-    positives are documented in ``docs/features/DHCP.md``.
+    #2889 added ``queue_evicted``, the same loss one stage later. Kea 3.2.1
+    counts it itself (#6297). On a Kea that does not, it IS an inference:
+    arrivals less the two counters that account for them, reported only once
+    a second sample has confirmed it, so a backlog in flight at one read does
+    not reach this rule. Its residual false positives are documented in
+    ``docs/features/DHCP.md``.
 
     "Cannot false-fire" is only true because the evaluator never reads
     ``receive_drop``. Counting ``receive_drop`` as well would make a
@@ -7695,7 +7724,9 @@ async def seed_dhcp_packets_dropped_alert_rule() -> None:
                     "Fires when the kernel discarded DHCP packets before the server "
                     "could read them — its receive buffer filled, usually because the "
                     "node is short of CPU — or when the server read DHCPv4 requests and "
-                    "then evicted them from its full packet queue during a burst. "
+                    "then evicted them from its full packet queue during a burst, "
+                    "or, on an HA pair, dropped them while too many waited for the "
+                    "partner. "
                     "Invisible to every other signal: the server "
                     "stays reachable and healthy and answers 100% of what reaches it, "
                     "while clients wait out retransmit rounds. Does NOT fire on packets "
@@ -9752,11 +9783,12 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                         existing.severity = new_severity
                         # The peak stays clean; the stored (and delivered)
                         # message still says the subject is held (#3542).
-                        existing.message = f"{message} — {held}" if held else message
-                        existing.last_observed_value = {
-                            **(existing.last_observed_value or {}),
-                            "peak_message": message,
-                        }
+                        if message:  # empty: a hold, nothing new to say
+                            existing.message = f"{message} — {held}" if held else message
+                            existing.last_observed_value = {
+                                **(existing.last_observed_value or {}),
+                                "peak_message": message,
+                            }
                         ds, dw, dm = await _deliver_or_defer(rule, existing, targets)
                         # OR-in: a channel that delivered on open should
                         # stay flagged even if a later escalation skips it.
@@ -9769,7 +9801,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                             delivered_webhook += 1
                         if dm:
                             delivered_smtp += 1
-                    else:
+                    elif message:
+                        # An empty message is a hold (a backup run in progress):
+                        # the event keeps the text it has.
+                        #
                         # #2839 — severity did not rise, but the reading may
                         # have moved. The peak is the message stored when the
                         # event fired or last escalated (severity is the only
@@ -9782,9 +9817,9 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                         # #3233 — a threshold edit leaves the open event alone,
                         # so restate the threshold in the peak first.
                         peak = _restate_edited_thresholds(peak, message, threshold_idx)
-                        if rule.rule_type in _MESSAGE_FOLLOWS_READING_RULES:
-                            # #4720 — a running total has no "peak" worth
-                            # keeping; the open event just shows the latest.
+                        if rule.rule_type not in _PEAK_READING_RULES:
+                            # #4720 / #6124 — no "peak" worth keeping; the
+                            # open event just shows the latest.
                             peak = message
                         composed = _compose_peak_and_now(peak, message)
                         if held:
