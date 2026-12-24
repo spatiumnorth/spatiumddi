@@ -8,7 +8,8 @@ Drift buckets:
                   (either ``ip.dns_record_id`` is NULL, or it points to a row
                   that was deleted out-of-band). Not an ``available`` address
                   still carrying a released client's MAC or DUID, which is
-                  listed in ``held_back`` instead (#6134).
+                  listed in ``held_back`` instead (#6134); the commit creates no
+                  record for it either (#6306).
 - **mismatched**: A record exists for the IP but its name/value differs from
                   what IPAM would create today (e.g. hostname was renamed but
                   the record didn't update, or someone edited the record
@@ -143,6 +144,10 @@ class DriftReport:
     # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
     # nothing is created or deleted for them, and the operator is told.
     held_back: list[HeldBackItem] = field(default_factory=list)
+    # #6306 — the records of those addresses taken out of ``missing``, as
+    # (ip_id, record_type, zone_id): the commit writes none of them. Not part
+    # of any API response.
+    held_back_records: list[tuple[uuid.UUID, str, uuid.UUID]] = field(default_factory=list)
 
 
 # ── Effective DNS resolution (duplicated minimally to avoid a router import) ─
@@ -1586,6 +1591,12 @@ def is_released_address(ip: IPAddress) -> bool:
     return bool(ip.status == "available" and (ip.mac_address or ip.duid) and not ip.auto_from_lease)
 
 
+def is_held_back(ip: IPAddress) -> bool:
+    """An address whose name Sync DNS does not publish: released, and still
+    named. The report and the commit both ask this (#6306)."""
+    return is_released_address(ip) and bool((ip.hostname or "").strip())
+
+
 def _hold_back_released(
     report: DriftReport,
     ips: Sequence[IPAddress],
@@ -1597,9 +1608,12 @@ def _hold_back_released(
     (an earlier sync republished it, or an operator typed the MAC and the name)
     is listed too: the two cannot be told apart, so it is not called stale.
     """
-    released = {ip.id: ip for ip in ips if is_released_address(ip) and (ip.hostname or "").strip()}
+    released = {ip.id: ip for ip in ips if is_held_back(ip)}
     if not released:
         return
+    report.held_back_records = [
+        (m.ip_id, m.record_type, m.zone_id) for m in report.missing if m.ip_id in released
+    ]
     unpublished = {m.ip_id for m in report.missing if m.ip_id in released}
     report.missing = [m for m in report.missing if m.ip_id not in released]
     for ip_id, ip in released.items():

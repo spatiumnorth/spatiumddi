@@ -1975,7 +1975,9 @@ back by themselves; see [DHCP.md](DHCP.md) for when the Trash restores them
 published by Sync DNS or auto-sync, however it got that way (a released
 reservation, an expired `reserved` hold, a MAC that discovery filled in on a free
 address you had named). Sync DNS lists it under **Free addresses not published**
-instead of **Missing** (#6134).
+instead of **Missing** (#6134). No Sync DNS commit creates a record for it,
+whatever the request names: an API client that lists it in `create_for_ip_ids`
+gets the reason in `errors`, and the rest of the request is applied (#6306).
 
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
