@@ -1338,6 +1338,9 @@ def _maybe_apply_firewall(
                 profile=profile.name,
                 body_hash=body_hash[:12],
             )
+        else:
+            # #6298 — nothing to write over one an earlier boot left.
+            appliance_state.drop_leftover_trigger(_NFT_TRIGGER_PATH)
         return body_hash
 
     try:
@@ -1349,6 +1352,7 @@ def _maybe_apply_firewall(
         # rename ensures the runner sees a complete trigger file
         # rather than a half-written one.
         tmp.replace(_NFT_TRIGGER_PATH)
+        appliance_state.record_trigger_boot(_NFT_TRIGGER_PATH)
         # #593 — a body we were willing to write is, by construction, one that
         # doesn't partition us. Drop any refusal marker so a healed node stops
         # reporting a divergence it no longer has.
@@ -2450,6 +2454,9 @@ def heartbeat_once(
         #      clear the next promote's desired-state before its join fired.
         appliance_state.reset_cluster_join_attempts()
         appliance_state.mark_cluster_join_state_consumed()
+    # #6298 — last: a wanted join or leave was just renamed over an earlier
+    # boot's, so what is still left from one is not wanted, or is held.
+    appliance_state.drop_leftover_cluster_triggers()
 
     # #272 Phase 9b — guided etcd restore. The backend stamps
     # ``desired_restore_snapshot`` only on the seed row (after a superadmin
