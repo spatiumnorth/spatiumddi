@@ -1763,6 +1763,38 @@ MAC-to-port mapping is a later step.
 (empty for a server whose agent does not run the watch, which is not the same
 as "no flood").
 
+## 4f. Lease files and power cuts (#6347)
+
+Kea's memfile backend writes its CSV files and never syncs them to disk, so a
+power cut could lose the last half minute of leases, and one just after the
+hourly lease-file cleanup could leave both the live file and its `.2` empty.
+The DHCP agent syncs them: the cleanup's new files as soon as it sees them
+(it looks five times a second), the live file at most every 5 seconds while it
+grows. A cleanup deletes the old files before any sync can happen, so the agent
+also keeps a second name (a hard link, not a copy) for the live file and
+`.2`, `<file>.kept`, and moves it only once the new file is on disk. If a cut
+leaves `.2` or `.completed` empty or all zeros, the container puts the kept
+files back before it starts Kea and logs
+`kea_lease_file_restored`.
+
+The syncing runs in a thread of its own, so a slow or hung disk does not delay
+Kea or the agent's other work; `kea_lease_file_sync_failed` is logged once when
+a sync fails, and `kea_lease_file_keep_failed` once when the filesystem refuses
+the hard link.
+
+**What a power cut can still take:** the leases granted or renewed in about the
+last 5 seconds, longer on a disk that takes longer than that to sync. The kept
+copies are as new as the agent's last sync, so after a restore a lease that was
+released or deleted since then can show again until it expires. On a volume
+without hard links (some network filesystems) there are no kept copies: the
+files are still synced, but a cut in the moments around a cleanup can lose
+every lease. The kept names use extra space only while a new file is not yet on
+disk, or for as long as syncing fails. Damaged files are repaired at the next
+start (see
+[Troubleshooting](../TROUBLESHOOTING.md#the-dhcp-container-keeps-restarting-over-a-damaged-lease-file)).
+
+---
+
 ## 5. DHCP Lease Tracking
 
 Leases are **read-only** in SpatiumDDI — they are pulled from the DHCP server, not managed directly.
