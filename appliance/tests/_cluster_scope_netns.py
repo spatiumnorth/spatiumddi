@@ -5,7 +5,8 @@ creates lives in that throwaway user namespace and goes away with it. Prints
 one JSON object, ``{check name: true if the connection worked}``.
 
 A LAN host, three appliances (two cluster members and one that joins later)
-and their pods, each in its own namespace, on a bridge. The members run the
+and their pods, each in its own namespace, on a bridge. Member "a" also has a
+second interface into another network, with a host there. The members run the
 real /etc/nftables.conf with its baked drop-ins and the supervisor's rendered
 role drop-in, stand-ins for the kube-proxy and flannel iptables rules, and the
 routes flannel's host-gw backend installs.
@@ -35,7 +36,7 @@ SVC = ["10.63.0.0/16", "fd00:63::/112"]
 
 NODES = {"a": (10, 0), "b": (11, 1), "c": (12, 2)}  # LAN host byte, pod subnet
 
-TCP_PORTS = (22, 80, 443, 53, 6443, 8080)
+TCP_PORTS = (22, 80, 443, 53, 6443, 8080, 10250)
 UDP_PORTS = (53, 67)
 
 
@@ -52,6 +53,28 @@ def pod_ip(node: str, n: int, v6: bool = False) -> str:
 def pod_net(node: str, v6: bool = False) -> str:
     sub = NODES[node][1]
     return f"fd00:62:0:{sub}::/64" if v6 else f"10.62.{sub}.0/24"
+
+
+def net2(host: int, v6: bool = False) -> str:
+    """An address on the second network behind "a"."""
+    return f"fd00:60::{host}" if v6 else f"192.168.60.{host}"
+
+
+def claimed(v6: bool) -> dict[str, str]:
+    """Pod and Service addresses that a LAN host sends from: one in "a"'s own
+    pod subnet (it routes it back to the sender), one no node holds, and one
+    Service address."""
+    if v6:
+        return {
+            "own pod subnet": "fd00:62::c8",
+            "unused pod subnet": "fd00:62:0:9::9",
+            "Service network": "fd00:63::c8",
+        }
+    return {
+        "own pod subnet": "10.62.0.200",
+        "unused pod subnet": "10.62.9.9",
+        "Service network": "10.63.0.200",
+    }
 
 
 def sh(*cmd: str, ns: str | None = None, check: bool = True, **kw):
@@ -193,6 +216,56 @@ def build_network() -> None:
             sh("ip", "addr", "add", f"{pod_ip(node, n, True)}/64", "dev", "eth0", "nodad", ns=pod)
             sh("ip", "route", "add", "default", "via", pod_ip(node, 1), ns=pod)
             sh("ip", "-6", "route", "add", "default", "via", pod_ip(node, 1, True), ns=pod)
+    # The second network, on "a"'s second interface.
+    sh("ip", "netns", "add", "lan2")
+    sh("ip", "link", "set", "lo", "up", ns="lan2")
+    sh(
+        "ip",
+        "link",
+        "add",
+        "eth1",
+        "netns",
+        "a",
+        "type",
+        "veth",
+        "peer",
+        "name",
+        "eth0",
+        "netns",
+        "lan2",
+    )
+    sh("ip", "link", "set", "eth1", "up", ns="a")
+    sh("ip", "link", "set", "eth0", "up", ns="lan2")
+    for ns, dev, host in (("a", "eth1", 10), ("lan2", "eth0", 100)):
+        sh("ip", "addr", "add", f"{net2(host)}/24", "dev", dev, ns=ns)
+        sh("ip", "addr", "add", f"{net2(host, True)}/64", "dev", dev, "nodad", ns=ns)
+    sh("ip", "route", "add", "default", "via", net2(10), ns="lan2")
+    sh("ip", "-6", "route", "add", "default", "via", net2(10, True), ns="lan2")
+    # Hosts that reach the other network by way of "a": the LAN host and a peer.
+    for ns in ("lan", "b"):
+        sh("ip", "route", "add", "192.168.60.0/24", "via", node_ip("a"), ns=ns)
+        sh("ip", "-6", "route", "add", "fd00:60::/64", "via", node_ip("a", True), ns=ns)
+    for v6 in (False, True):
+        for address in claimed(v6).values():
+            # Deprecated, so that the LAN host never picks it on its own.
+            extra = ["nodad", "preferred_lft", "0"] if v6 else []
+            sh(
+                "ip",
+                "addr",
+                "add",
+                f"{address}/{128 if v6 else 32}",
+                "dev",
+                "eth0",
+                *extra,
+                ns="lan",
+            )
+        # "a" answers an address of its own pod subnet to the LAN only when
+        # something routes it there, as a sender on the return path would.
+        own = claimed(v6)["own pod subnet"]
+        lan = "fd00:50::100" if v6 else "192.168.50.100"
+        # "proto static": not one of flannel's routes, which name the peers.
+        for dst in (own, claimed(v6)["Service network"]):
+            sh("ip", "route", "add", dst, "via", lan, "proto", "static", ns="a")
     # The LAN host's static route by way of appliance "a".
     for net in (POD[0], SVC[0]):
         sh("ip", "route", "add", net, "via", node_ip("a"), ns="lan")
@@ -241,12 +314,13 @@ def iptables_rules(node: str) -> None:
             (svc_ip(12, v6), 443, target(node_ip("b", v6), 6443)),  # host process on b
         ]
         if node == "a":
-            local = node_ip("a", v6)
-            services += [
-                (local, 30080, target(pod_ip("a", 5, v6), 8080)),  # NodePort
-                (local, 30081, target(pod_ip("b", 5, v6), 8080)),  # NodePort, other node
-                (local, 8888, target(pod_ip("a", 6, v6), 8080)),  # hostPort
-            ]
+            for local in (node_ip("a", v6), net2(10, v6)):
+                services += [
+                    (local, 30080, target(pod_ip("a", 5, v6), 8080)),  # NodePort
+                    (local, 30081, target(pod_ip("b", 5, v6), 8080)),  # NodePort, other node
+                    (local, 30082, target(node_ip("b", v6), 80)),  # other node's process
+                    (local, 8888, target(pod_ip("a", 6, v6), 8080)),  # hostPort
+                ]
             if not v6:
                 services += [
                     ("192.168.50.200", 80, target(pod_ip("a", 5), 8080)),
@@ -369,6 +443,13 @@ def published_checks() -> dict[str, tuple]:
         out |= {f"{tag} node tcp {p}": ("lan", "tcp", a, p) for p in (22, 80, 443, 53, 6443)}
         out |= {f"{tag} node udp {p}": ("lan", "udp", a, p) for p in UDP_PORTS}
         out |= {
+            f"{tag} NodePort to a process on the other node": ("lan", "tcp", a, 30082),
+            f"{tag} second network node tcp 80": ("lan2", "tcp", net2(10, v6), 80),
+            f"{tag} second network node udp 53": ("lan2", "udp", net2(10, v6), 53),
+            f"{tag} second network NodePort": ("lan2", "tcp", net2(10, v6), 30080),
+            f"{tag} second network NodePort across nodes": ("lan2", "tcp", net2(10, v6), 30081),
+            f"{tag} second network NodePort to a process": ("lan2", "tcp", net2(10, v6), 30082),
+            f"{tag} second network hostPort": ("lan2", "tcp", net2(10, v6), 8888),
             f"{tag} NodePort to a pod": ("lan", "tcp", a, 30080),
             f"{tag} NodePort to a pod on the other node": ("lan", "tcp", a, 30081),
             f"{tag} hostPort": ("lan", "tcp", a, 8888),
@@ -399,7 +480,44 @@ def cluster_checks() -> dict[str, tuple]:
             f"{tag} other node to pod": ("b", "tcp", pod_ip("a", 5, v6), 8080),
             f"{tag} other node to ClusterIP": ("b", "tcp", svc_ip(10, v6), 80),
             f"{tag} pod egress to the LAN": ("a5", "tcp", lan, 8080),
+            f"{tag} pod egress to the second network": ("a5", "tcp", net2(100, v6), 8080),
+            f"{tag} node to the second network": ("a", "tcp", net2(100, v6), 8080),
+            f"{tag} pod to its node's kubelet": ("a5", "tcp", node_ip("a", v6), 10250),
+            f"{tag} pod to its node's apiserver": ("a5", "tcp", node_ip("a", v6), 6443),
+            f"{tag} pod to the other node's kubelet": ("a5", "tcp", node_ip("b", v6), 10250),
+            f"{tag} other node's pod to the kubelet here": (
+                "b5",
+                "tcp",
+                node_ip("a", v6),
+                10250,
+            ),
+            f"{tag} other node to the kubelet here": ("b", "tcp", node_ip("a", v6), 10250),
         }
+    return out
+
+
+def forwarded_checks() -> dict[str, tuple]:
+    """Through "a" from one network to the other: nothing of the cluster's."""
+    out = {}
+    for v6, tag in ((False, "v4"), (True, "v6")):
+        lan = "fd00:50::100" if v6 else "192.168.50.100"
+        out |= {
+            f"{tag} LAN to the second network": ("lan", "tcp", net2(100, v6), 8080),
+            f"{tag} LAN to the second network, udp": ("lan", "udp", net2(100, v6), 53),
+            f"{tag} second network to the LAN": ("lan2", "tcp", lan, 8080),
+            f"{tag} second network to the LAN, udp": ("lan2", "udp", lan, 53),
+            f"{tag} second network to another node": ("lan2", "tcp", node_ip("b", v6), 80),
+            f"{tag} another node to the second network": ("b", "tcp", net2(100, v6), 8080),
+        }
+    return out
+
+
+def claimed_checks(port: int) -> dict[str, tuple]:
+    """A LAN host opening a port of "a" from a pod or Service address."""
+    out = {}
+    for v6, tag in ((False, "v4"), (True, "v6")):
+        for name, source in claimed(v6).items():
+            out[f"{tag} {name} to {port}"] = ("lan", "tcp", node_ip("a", v6), port, source)
     return out
 
 
@@ -410,6 +528,27 @@ def wait_for(check: tuple, want: bool, limit: float) -> float | None:
             return time.monotonic() - start
         time.sleep(0.2)
     return None
+
+
+def hold(host: str, port: int) -> None:
+    """One UDP flow, kept open: a datagram for every line on stdin."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1)
+        sock.connect((host, port))
+        for _ in sys.stdin:
+            try:
+                sock.send(b"ping")
+                sock.recv(64)
+                print("yes", flush=True)
+            except OSError:
+                print("no", flush=True)
+
+
+def ask(held: subprocess.Popen) -> bool:
+    assert held.stdin is not None and held.stdout is not None
+    held.stdin.write("\n")
+    held.stdin.flush()
+    return held.stdout.readline() == "yes\n"
 
 
 def main(work: Path) -> None:
@@ -427,7 +566,7 @@ def main(work: Path) -> None:
             stdout=subprocess.PIPE,
             text=True,
         )
-        for ns in ("lan", "a", "b", "c", "a5", "a6", "b5", "b6", "c5")
+        for ns in ("lan", "lan2", "a", "b", "c", "a5", "a6", "b5", "b6", "c5")
     ]
     watcher = None
     results: dict[str, bool] = {}
@@ -438,16 +577,25 @@ def main(work: Path) -> None:
         # Twice: the first pass also resolves every neighbour on the way.
         run(outside_checks(), "before", results)
         run(outside_checks(), "before", results)
+        run(forwarded_checks(), "forwarded before", results)
+        run(forwarded_checks(), "forwarded before", results)
+        # The role drop-in alone, without the table.
+        run(claimed_checks(10250), "claimed before", results)
+        run(claimed_checks(6443), "claimed before", results)
 
         for node in ("a", "b"):
             sh(sys.executable, str(SCRIPT), "apply", ns=node, env=envs[node])
         run(outside_checks(), "after", results)
         run(published_checks(), "published", results)
         run(cluster_checks(), "cluster", results)
+        run(forwarded_checks(), "forwarded after", results)
+        run(claimed_checks(10250), "claimed after", results)
+        run(claimed_checks(6443), "claimed after", results)
 
         # The appliance firewall's own reload replaces inet filter only.
         sh("nft", "-f", str(confs["a"]), ns="a")
         run(outside_checks(), "after reload", results)
+        run(forwarded_checks(), "forwarded after reload", results)
 
         # A peer's process sending from another of its addresses.
         sh("ip", "addr", "add", "fd00:50::1:11/64", "dev", "eth0", "nodad", ns="b")
@@ -478,8 +626,28 @@ def main(work: Path) -> None:
         lan_check = ("lan", "tcp", "10.63.0.1", 443)
         off.touch()
         results["turned off: reachable within 15s"] = wait_for(lan_check, True, 15) is not None
+        run(forwarded_checks(), "turned off", results)
+        held = subprocess.Popen(
+            [
+                "ip",
+                "netns",
+                "exec",
+                "lan",
+                sys.executable,
+                str(Path(__file__)),
+                "hold",
+                net2(100, False),
+                "53",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        results["flow opened while off: answered"] = ask(held)
         off.unlink()
         results["turned on again: dropped within 15s"] = wait_for(lan_check, False, 15) is not None
+        results["flow opened while off: still answered once on"] = ask(held)
+        held.kill()
 
         sh("nft", "delete", "table", "inet", "spatium_cluster_scope", ns="a")
         results["table removed: restored within 15s"] = (
@@ -496,6 +664,8 @@ def main(work: Path) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
         serve()
+    elif sys.argv[1] == "hold":
+        hold(sys.argv[2], int(sys.argv[3]))
     elif sys.argv[1] == "probe":
         probe(sys.argv[2], sys.argv[3], int(sys.argv[4]), *sys.argv[5:])
     else:

@@ -71,7 +71,10 @@ describe("Settings at phone width (#6063)", () => {
     expect(toggle().textContent).toBe("Section: Branding & URL");
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByRole("navigation")).toBeNull();
-    expect(screen.queryByPlaceholderText("Filter…")).toBeNull();
+    // Kept mounted since #6207 (the pane is shared with the tree pages).
+    expect(
+      screen.getByPlaceholderText("Filter…").closest("[hidden]"),
+    ).not.toBeNull();
 
     fireEvent.click(toggle());
     expect(toggle().getAttribute("aria-expanded")).toBe("true");

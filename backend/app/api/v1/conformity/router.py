@@ -31,6 +31,7 @@ from sqlalchemy import delete, desc, func, select
 
 from app.api.deps import DB, CurrentUser
 from app.core.content_disposition import content_disposition
+from app.core.json_equality import json_equal
 from app.core.permissions import user_has_permission
 from app.core.responses import PdfResponse
 from app.core.update_nulls import resolve_update_changes
@@ -417,7 +418,7 @@ async def update_policy(
     changed: dict[str, Any] = {}
     for key, value in payload.items():
         old = getattr(p, key)
-        if old != value:
+        if not json_equal(old, value):
             changed[key] = {"old": str(old)[:200], "new": str(value)[:200]}
             setattr(p, key, value)
     if "enabled" in changed and not p.enabled:

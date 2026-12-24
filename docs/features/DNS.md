@@ -816,6 +816,19 @@ so there is no private-key custody.
   serial may be lower than a secondary's until the primary's passes it; the log
   says so. A secondary in that state can be brought up to date with
   `rndc retransfer <zone>` on it.
+- **Views and unsigning do not take the serial back (#6215).** A signed zone
+  is served ahead of the serial SpatiumDDI holds, by each re-signing. When a
+  zone moves to other views (its first view, its last, a view added, removed or
+  renamed) BIND loads it from another file (or a view that shares a copy
+  through `in-view` takes up another), and when it is unsigned or signed
+  again BIND loads it anew. Before the swap the agent asks BIND what it serves
+  (or reads the zone's files where BIND does not answer, and at a start), and
+  renders the zone one past it unless the render's serial is already later. A
+  zone in several views goes past the latest of them. While the zone is still
+  signed, or in a group with views, SpatiumDDI's own serial can stay behind the
+  served one: each later change is served past what BIND held, and the drift
+  report does not count a server ahead of SpatiumDDI's serial as behind. After unsigning in a group
+  without views, SpatiumDDI takes the served serial as its own (#5297).
 - **Key cleanup (#2309).** When a zone stops being signed on a BIND9
   server — unsigned, deleted, or moved to another group — the agent removes
   its `K<zone>.+…` files from the key directory once the zone has stayed
@@ -3229,6 +3242,17 @@ named cannot load it either, so the render replaces it, as it did before
 went with it. A zone whose live file is still exactly a render, with no
 journal, is not read back.
 
+**A refused zone keeps its journal too (#6147).** A zone whose new file
+`named-checkzone` refuses stays on its last good copy (#1403), and that copy is
+the zone file together with the journal beside it, where the newest records
+wait until named writes the file. On a running named the journal is linked
+next to the kept file. At a start the agent writes out the file with the
+journal applied, which is what named would have loaded. A journal that does not
+fit its file is left out, because named does not load a zone over one. With no
+room to stage the kept copy it goes in by hard link, and where that fails too
+the apply fails with nothing changed. This holds for every primary zone, dynamic
+or not.
+
 **A mirror the third party deleted stays deleted.** The reverse also happens
 inside that window: a third party deletes a record the ingest has already
 mirrored, and the mirror row stays in the bundle until the next sweep reports
@@ -3976,7 +4000,7 @@ table verbatim and refuses to run if it is missing.
 > source function — two validators meant to agree is the bug class §8.1
 > catalogues.
 
-### 22.4 Domains (#85) with no registry
+### 22.4 Domains (#85) with no registry or no RDAP service
 
 A Domain with no registry behind it can never have RDAP data. Rather than
 querying anyway and reporting "no RDAP server" as an outage, the refresh
@@ -4002,9 +4026,29 @@ would freeze `expires_at` forever, leaving `domain_expiring` alerts
 sitting on data that never updates and no hint on the Domains page that a
 TLD-registry refresh is the cure. So the decision is handed to IANA's
 **live** RDAP bootstrap, which is authoritative and self-heals. An
-unreachable bootstrap is deliberately distinct from "no registry": it
-falls through to the lookup, because reading an IANA outage as "no
-registry exists" would mark every domain in the estate `n/a` in one tick.
+unreachable bootstrap is deliberately distinct from "no registry": the row
+goes to `unreachable`, because reading an IANA outage as "no registry
+exists" would mark every domain in the estate `n/a` in one tick.
+
+**Delegated TLDs without RDAP ([#6189](https://github.com/spatiumnorth/spatiumddi/issues/6189)).**
+Many registries run no RDAP service (`.edu`, `.io`, `.co`, `.us`, `.de`,
+`.eu`, among others). When the bootstrap loaded and names no server for a
+`public` name's TLD, the row is `n/a` as well, not `unreachable`, and is
+picked up by itself if the TLD later gains RDAP. A row that had data from
+before (its TLD left the bootstrap) keeps its registrar, expiry and name
+servers, the page says they are no longer updated, and `domain_expiring`
+still evaluates the last known expiry date. Expiry for these TLDs needs
+port-43 WHOIS, which is not built
+([#6190](https://github.com/spatiumnorth/spatiumddi/issues/6190)).
+
+`whois_na_reason` on every domain read says which case an `n/a` row is:
+`reserved`, `reverse`, `undelegated` or `no_rdap_service`. It is null in
+every other state. `undelegated` means the TLD is not in SpatiumDDI's
+own list, so the page says that and not that the TLD is undelegated: a TLD
+delegated since the list was cut, with no RDAP server, reads the same way.
+
+An IDN TLD typed in its own script is matched in its `xn--` form, which is
+the only form IANA lists, both for the scope and for the RDAP lookup.
 
 The privacy improvement survives that: an internal-only name like
 `corp.lan` still reaches no registry. The bootstrap is a cached GET of one
@@ -4020,7 +4064,7 @@ domain name.
 | Zone detail | Pill beside the name, reason in the tooltip |
 | Create / edit zone | Live hint under the name field, classified server-side (`GET /dns/tld-registry/classify`) so there is exactly one implementation of the rules |
 | Importer previews (#128 / #744) | Scope column per zone row — a bulk import is where an estate full of `.lan` zones first becomes visible, and the last point before it is committed |
-| Domains (#85) | Same pill; non-public rows sit at `whois_state = n/a` |
+| Domains (#85) | Same pill; non-public rows, and public ones whose TLD has no RDAP service, sit at `whois_state = n/a` with `whois_na_reason` |
 | Copilot | `list_dns_zones` reports `name_scope` and accepts it as a filter |
 
 No new MCP tool (non-negotiable #13 — one field on an existing read), and

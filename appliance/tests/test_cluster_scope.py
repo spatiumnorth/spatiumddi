@@ -1,5 +1,6 @@
-"""The appliance forwards packets for the cluster's internal networks only
-between its own nodes and pods (spatium-cluster-scope).
+"""The appliance forwards only what the cluster needs, and packets for the
+cluster's internal networks only between its own nodes and pods
+(spatium-cluster-scope).
 
 The first tests run the script's own functions on files and canned ``ip``
 output, so they run anywhere. The last one sends real packets through network
@@ -145,7 +146,7 @@ def test_the_rules_and_their_order(scope) -> None:
         ["192.168.50.11", "fd00:50::11"],
         ["52:54:00:00:00:0b"],
     )
-    chain = text[text.index("  chain prerouting {") :]
+    chain = text[text.index("  chain prerouting {") : text.index("  chain forward {")]
     assert [line.strip() for line in chain.splitlines()] == [
         "chain prerouting {",
         "type filter hook prerouting priority mangle; policy accept;",
@@ -156,8 +157,26 @@ def test_the_rules_and_their_order(scope) -> None:
         "ip saddr @peers4 accept",
         "ip6 saddr @peers6 accept",
         "ether saddr @peer_macs accept",
+        "ip saddr @cluster4 fib daddr type local tcp dport { 6443, 10250 } counter drop",
+        "ip6 saddr @cluster6 fib daddr type local tcp dport { 6443, 10250 } counter drop",
         "ip daddr @cluster4 fib daddr type != { local, broadcast, multicast } counter drop",
         "ip6 daddr @cluster6 fib daddr type != { local, multicast } counter drop",
+        "}",
+    ]
+    forward = text[text.index("  chain forward {") :]
+    assert [line.strip() for line in forward.splitlines()] == [
+        "chain forward {",
+        "type filter hook forward priority filter + 10; policy drop;",
+        'iifname "cni0" accept',
+        'iifname "flannel*" accept',
+        "ct direction reply accept",
+        "ct state related accept",
+        "ct status dnat accept",
+        "ip saddr @peers4 ip daddr @cluster4 accept",
+        "ip6 saddr @peers6 ip6 daddr @cluster6 accept",
+        "ether saddr @peer_macs ip daddr @cluster4 accept",
+        "ether saddr @peer_macs ip6 daddr @cluster6 accept",
+        "counter",
         "}",
         "}",
     ]
@@ -182,6 +201,20 @@ def test_the_disabled_file_takes_the_table_out(scope, monkeypatch: pytest.Monkey
     assert loaded == [
         "add table inet spatium_cluster_scope\ndelete table inet spatium_cluster_scope\n"
     ]
+
+
+def test_a_boot_with_the_disabled_file_says_the_table_is_off(
+    scope, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Nothing to remove at boot: the journal is all that says why a node is open."""
+    loaded: list[str] = []
+    monkeypatch.setattr(scope, "apply", lambda text: loaded.append(text) or True)
+    monkeypatch.setattr(scope, "_loaded", lambda: False)
+    scope.STATE_FILE.parent.mkdir()
+    (scope.STATE_FILE.parent / "disabled").touch()
+    assert scope.main(["apply"]) == 0
+    assert loaded == []
+    assert "disabled: the table is not loaded" in caplog.text
 
 
 def test_the_ruleset_replaces_only_its_own_table_before_dnat(scope) -> None:
@@ -290,6 +323,28 @@ def test_every_other_path_still_works(packets, prefix: str) -> None:
     assert [k for k, v in _named(packets, prefix).items() if not v] == []
 
 
+def test_the_rig_routes_between_the_two_networks_without_the_table(packets) -> None:
+    assert [k for k, v in _named(packets, "forwarded before").items() if not v] == []
+    assert [k for k, v in _named(packets, "turned off").items() if not v] == []
+
+
+@pytest.mark.parametrize("prefix", ["forwarded after", "forwarded after reload"])
+def test_nothing_else_is_forwarded(packets, prefix: str) -> None:
+    assert [k for k, v in _named(packets, prefix).items() if v] == []
+
+
+def test_the_role_drop_in_takes_ipv4_pod_sources_from_the_pod_bridge_only(packets) -> None:
+    before = _named(packets, "claimed before")
+    assert [k for k, v in before.items() if v and k.endswith("to 10250") and " v4 " in k] == []
+    # A multi-node IPv6 rule names no interface, and 6443 is open to the LAN:
+    # those are the table's to refuse. Without this the rig could be broken.
+    assert [k for k, v in before.items() if not v and (" v6 " in k or k.endswith("to 6443"))] == []
+
+
+def test_a_lan_host_cannot_use_a_cluster_address_for_the_api_ports(packets) -> None:
+    assert [k for k, v in _named(packets, "claimed after").items() if v] == []
+
+
 def test_peers_follow_cluster_membership(packets) -> None:
     assert packets["peer's second address to pod"]
     assert not packets["joining node before its route: pod to pod"]
@@ -298,3 +353,10 @@ def test_peers_follow_cluster_membership(packets) -> None:
     assert packets["turned off: reachable within 15s"]
     assert packets["turned on again: dropped within 15s"]
     assert packets["table removed: restored within 15s"]
+
+
+def test_a_flow_opened_without_the_table_does_not_outlive_it(packets) -> None:
+    """``systemctl restart nftables`` leaves the node without the table for a
+    moment. A flow that starts then must not be carried on afterwards."""
+    assert packets["flow opened while off: answered"]
+    assert not packets["flow opened while off: still answered once on"]
