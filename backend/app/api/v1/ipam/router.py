@@ -182,7 +182,12 @@ from app.services.ipam.zone_binding import (
     stored_uuid_list,
     stored_zone_uuid,
 )
-from app.services.lock_order import lock_address_rows, lock_zones_for_addresses
+from app.services.lock_order import (
+    lock_address_rows,
+    lock_ipam_spaces,
+    lock_zones_for_addresses,
+    require_live_target,
+)
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.search.providers import IP_MAC_NORMALIZED_SQL
 from app.services.search.ranking import escape_like, like_pattern
@@ -6744,6 +6749,9 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
     # returned for reparenting — treat the new block as their parent
     # instead of rejecting the create.
     canonical = str(_parse_network(body.network))
+    # #6273 — held to commit, so a concurrent create sees this row.
+    await lock_ipam_spaces(db, [body.space_id])
+    await require_live_target(db, body.space_id, body.parent_block_id)
     reparent_ids = await _assert_no_block_overlap(
         db, body.space_id, canonical, body.parent_block_id
     )
@@ -6968,6 +6976,8 @@ async def update_block(
                 cursor = await db.get(IPBlock, cursor.parent_block_id)
         # Reject overlap with future siblings under the new parent (or with
         # top-level blocks when moving to the root).
+        await lock_ipam_spaces(db, [block.space_id])  # #6273
+        await require_live_target(db, block.space_id, new_parent_id)
         await _assert_no_block_overlap(
             db,
             block.space_id,
@@ -7866,6 +7876,9 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
         is_multicast_subnet = net.subnet_of(ipaddress.IPv6Network("ff00::/8"))
     subnet_kind = "multicast" if is_multicast_subnet else "unicast"
 
+    # #6273 — held to commit: without it two requests both pass the check.
+    await lock_ipam_spaces(db, [body.space_id])
+    await require_live_target(db, body.space_id, body.block_id)
     await _assert_no_overlap(db, body.space_id, canonical)
 
     # Validate an explicit gateway: inside the subnet, and not on the network
@@ -8086,8 +8099,8 @@ async def allocate_subnet(
     The automation-facing analog of ``POST /subnets/{id}/next`` for IPs: a
     single locked call picks a free CIDR and persists the subnet (full
     ``create_subnet`` side effects — placeholder rows, kind detection, template
-    pre-fill, DNS/DHCP inheritance, audit row). Concurrency-safe — the parent
-    block row is locked ``FOR UPDATE``.
+    pre-fill, DNS/DHCP inheritance, audit row). Concurrency-safe: the space's
+    write lock (#6273), then the parent block row ``FOR UPDATE``.
 
     If the caller passes a specific ``network`` (the operator clicked a
     candidate in the "Find by size" picker), that exact CIDR is allocated after
@@ -8101,13 +8114,21 @@ async def allocate_subnet(
     ``network`` that isn't an in-block, correctly-sized child.
     """
     _require_type_write(current_user, "subnet")
-    # Lock the parent block row so concurrent allocate-subnet calls on the
-    # same block serialize: the second waits until the first commits, then
-    # recomputes free space and picks the next free CIDR.
+    # Concurrent allocate-subnet calls serialize on the space's write lock
+    # (#6273): the second waits until the first commits, then recomputes free
+    # space and picks the next free CIDR. It comes before the block row lock,
+    # which a block delete or resize also takes.
+    space_id = await db.scalar(select(IPBlock.space_id).where(IPBlock.id == block_id))
+    await lock_ipam_spaces(db, [space_id])
     locked = await db.execute(select(IPBlock).where(IPBlock.id == block_id).with_for_update())
     block = locked.scalar_one_or_none()
     if block is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Block not found")
+    if block.space_id != space_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The block was moved to another IP space; try again",
+        )
     # Before the answers below, which name the block's CIDR and what is free
     # in it (#3425); create_subnet re-checks.
     require_target_block_write(current_user, block)
@@ -8156,8 +8177,7 @@ async def allocate_subnet(
     if body.network:
         # Operator picked a specific candidate (the "Find by size" list is
         # clickable). Validate it's an in-block, correctly-sized, free child;
-        # the block lock + create_subnet's overlap re-check make a concurrent
-        # claim of the same CIDR a clean 409.
+        # the space lock makes a concurrent claim of the same CIDR a clean 409.
         try:
             picked = ipaddress.ip_network(body.network, strict=False)
         except ValueError as exc:
@@ -8198,8 +8218,8 @@ async def allocate_subnet(
             )
 
     # Delegate to create_subnet for the full side-effect set + the overlap
-    # re-check inside this still-open transaction (the block row lock is held
-    # through create_subnet's commit, which releases it).
+    # re-check inside this still-open transaction (the space and block locks are
+    # held through create_subnet's commit, which releases them).
     create_body = SubnetCreate(
         **{
             # exclude_unset: the rebuilt body's ``model_fields_set`` must hold

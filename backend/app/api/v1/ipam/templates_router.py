@@ -41,6 +41,7 @@ from app.services.ipam.zone_binding import (
     check_zone_uuid,
     check_zone_uuid_list,
 )
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 
 router = APIRouter(
     prefix="/templates",
@@ -626,6 +627,10 @@ async def apply_template(
         if body.carve_children and template.child_layout is not None:
             _require_target_write(current_user, "subnet")
         await _require_apply_rules(db, current_user, template, block, force=body.force)
+        if body.carve_children and template.child_layout is not None:
+            # #6273 — before the template writes the block row.
+            await lock_ipam_spaces(db, [block.space_id])
+            await require_live_target(db, block.space_id, block.id)
         record = await may_record_instance(db, current_user, template, block)
         try:
             written = apply_template_to_block(template, block, force=body.force, record=record)
@@ -737,6 +742,19 @@ async def reapply_all(
     else:
         instances.extend(await find_subnet_instances(db, template.id))
     total = len(instances)
+    if template.child_layout is not None:
+        # #6273 — every space a carve can write in, before the first row lock.
+        await lock_ipam_spaces(db, [i.space_id for i in instances if isinstance(i, IPBlock)])
+        # A block trashed while this waited must not be carved into.
+        live = set(
+            await db.scalars(
+                select(IPBlock.id).where(
+                    IPBlock.id.in_([i.id for i in instances]), IPBlock.deleted_at.is_(None)
+                )
+            )
+        )
+        instances = [i for i in instances if not isinstance(i, IPBlock) or i.id in live]
+        total = len(instances)
 
     async def _stamp_one(target: IPBlock | Subnet) -> bool:
         """Stamp one instance; True when that changed anything."""

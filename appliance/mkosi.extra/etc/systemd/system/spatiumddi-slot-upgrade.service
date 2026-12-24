@@ -17,5 +17,9 @@ ExecStart=/usr/local/bin/spatiumddi-slot-upgrade
 # "failed" so the upgrade never sticks at in-flight. KillMode default
 # (control-group) also reaps the in-flight ticker child on any stop.
 TimeoutStartSec=3000
+# #6216 — however the run ended (time limit, stop, kill), a download the
+# apply could not remove itself must not stay on /var: it is counted against
+# the free space the retry needs. Does nothing while an apply holds the slots.
+ExecStopPost=-/usr/local/bin/spatium-upgrade-slot clean-staging
 # No Install section — only invoked by the matching .path unit, never
 # directly enabled at boot.
