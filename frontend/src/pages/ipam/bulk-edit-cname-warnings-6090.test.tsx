@@ -58,7 +58,7 @@ function answer(api: string, method: string, fn: Answer) {
 }
 
 describe("Bulk edit DNS warnings (#6090)", () => {
-  it("shows them, counts the rest and waits to be closed", async () => {
+  it("lists them all and waits to be closed", async () => {
     answer("customFieldsApi", "list", () => Promise.resolve([]));
     answer("ipamApi", "getEffectiveSubnetDns", () =>
       Promise.resolve({
@@ -99,14 +99,12 @@ describe("Bulk edit DNS warnings (#6090)", () => {
     );
     vi.useFakeTimers({ shouldAdvanceTime: true });
     fireEvent.click(apply);
-    const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("6 updated.");
-    expect(alert.textContent).toContain("10.0.0.5: held holds a CNAME.");
-    expect(alert.textContent).not.toContain("10.0.0.6");
-    expect(alert.textContent).toContain("And 1 more address;");
+    const notes = await screen.findByRole("status");
+    expect(notes.textContent).toContain("10.0.0.1: held holds a CNAME.");
+    expect(notes.textContent).toContain("10.0.0.6: held holds a CNAME.");
     vi.advanceTimersByTime(60_000);
     expect(onDone).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: "OK" }));
     expect(onDone).toHaveBeenCalled();
   });
 });

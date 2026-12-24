@@ -134,13 +134,14 @@ const SUBNET = {
   modified_at: STAMP,
 } as unknown as Subnet;
 
-async function openReport(grants: Grants) {
+async function openReport(grants: Grants, notProbed = 0) {
   signInAs(grants);
   answers.ipamApi = {
     listAddresses: () => Promise.resolve([]),
     getReconciliation: () =>
       Promise.resolve({
         last_discovery_at: null,
+        not_probed: notProbed,
         counts: {
           in_ipam_not_seen: 0,
           discovered_not_allocated: 0,
@@ -189,5 +190,20 @@ describe("Reconcile > Discover now (#4117)", () => {
       await screen.findByText(/Permission denied: need 'write' on 'subnet'/),
     ).toBeTruthy();
     expect(screen.queryByText("Failed to queue the sweep.")).toBeNull();
+  });
+});
+
+describe("Reconcile, hosts the sweep could not ping (#6038)", () => {
+  it("says how many, since they are missing from the first bucket", async () => {
+    await openReport(VIEWER, 254);
+    expect(
+      await screen.findByText(/254 addresses could not be pinged/),
+    ).toBeTruthy();
+  });
+
+  it("says nothing when every host was pinged", async () => {
+    await openReport(VIEWER);
+    await screen.findByText("Allocated but not seen");
+    expect(screen.queryByText(/could not be pinged/)).toBeNull();
   });
 });

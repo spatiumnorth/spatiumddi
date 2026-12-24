@@ -1,3 +1,4 @@
+import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -75,6 +76,8 @@ function StaticModalForm({
   const [warnings, setWarnings] = useState<CollisionWarning[] | null>(null);
   // A warning belongs to the name and address it was given for.
   useEffect(() => setWarnings(null), [hostname, ip]);
+  // #6120 — what the save also changed on the reservation's address.
+  const [notes, setNotes] = useState<string[]>([]);
   // Hostname is optional here — only validate (and block submit) when non-empty.
   const hostnameErr = hostname.trim() ? hostnameError(hostname) : null;
 
@@ -120,7 +123,7 @@ function StaticModalForm({
       if (Object.keys(diff).length === 0) return Promise.resolve(st);
       return dhcpApi.updateStatic(scope.id, st.id, { ...diff, ...force });
     },
-    onSuccess: () => {
+    onSuccess: (saved) => {
       qc.invalidateQueries({ queryKey: ["dhcp-statics", scope.id] });
       // Static upserts an IPAM row (status=static_dhcp) — refresh IPAM views.
       qc.invalidateQueries({ queryKey: ["addresses", scope.subnet_id] });
@@ -128,6 +131,10 @@ function StaticModalForm({
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
       qc.invalidateQueries({ queryKey: ["subnet-dns-sync", scope.subnet_id] });
+      if (saved?.warnings?.length) {
+        setNotes(saved.warnings);
+        return;
+      }
       onClose();
     },
     onError: (e) => {
@@ -136,6 +143,15 @@ function StaticModalForm({
       setError(found ? "" : errMsg(e, "Conflict or validation error"));
     },
   });
+
+  if (notes.length > 0)
+    return (
+      <SavedNoticeModal
+        title="Reservation saved"
+        notes={notes}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal
@@ -204,7 +220,7 @@ function StaticModalForm({
           </Field>
           <Field
             label="Client ID"
-            hint="Optional DHCP client identifier override"
+            hint="Optional, kept for reference. Kea matches on the MAC address (or the DUID on IPv6)."
           >
             <input
               className={inputCls}

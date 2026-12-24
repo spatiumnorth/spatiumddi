@@ -100,6 +100,7 @@ from app.services.ipam.subnet_boundary import (
 )
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
+    address_delete_audit,
     find_untouched_gateway_row,
     gateway_target_problem,
     registry_referenced_ip_ids,
@@ -1287,8 +1288,11 @@ async def commit_subnet_resize(
     _registry_kept = await registry_referenced_ip_ids(db, [r.id for r in default_named])
     default_named = [r for r in default_named if r.id not in _registry_kept]
     placeholders_deleted = 0
+    # #6149 — added once every zone write is done (#3503).
+    removed_address_audits: list[Any] = []
     if replace_default_placeholders:
         for row in default_named:
+            removed_address_audits.append(address_delete_audit(current_user, row))
             await db.delete(row)
             placeholders_deleted += 1
         await db.flush()
@@ -1336,6 +1340,7 @@ async def commit_subnet_resize(
                 # move does (#3709): a bare delete leaves the PTR served.
                 # The sync takes the zones it writes in id order (#3617).
                 await _sync_dns_record(db, old_row, subnet, action="delete")
+                removed_address_audits.append(address_delete_audit(current_user, old_row))
                 await db.delete(old_row)
         # None when a reserved row already holds the address: kept as the
         # gateway's. An available row is taken over (#3709).
@@ -1371,6 +1376,8 @@ async def commit_subnet_resize(
 
     # 6. Notify agent-based DHCP servers with a scope on this subnet.
     dhcp_servers_notified = await _bump_dhcp_bundles_for_subnet(db, subnet.id)
+
+    db.add_all(removed_address_audits)
 
     summary = [
         f"Grew {canonical_old} → {canonical_new}",

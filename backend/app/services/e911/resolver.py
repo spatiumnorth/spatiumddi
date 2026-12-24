@@ -64,6 +64,7 @@ from app.models.network import (
     NetworkInterface,
     NetworkNeighbour,
 )
+from app.services.ipam.new_device import TYPED_SOURCES
 
 #: One missed poll is tolerated; two is not.
 FRESHNESS_POLL_MULTIPLIER = 2
@@ -243,6 +244,8 @@ async def _mac_from_ip(
         # query of the feature.
         .join(IPAddress, IPAddress.id == IpMacHistory.ip_address_id)
         .where(IPAddress.address == ip)
+        # A typed MAC is not one "observed" at this address (#6037).
+        .where(IpMacHistory.source.not_in(TYPED_SOURCES))
         .order_by(IpMacHistory.last_seen.desc())
     )
     if subnet is not None:

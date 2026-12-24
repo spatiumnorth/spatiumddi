@@ -1,6 +1,8 @@
 import { useId } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Plus, X } from "lucide-react";
+import { TenantRefusedNote } from "@/components/tenant-refused";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { tagsApi } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { TagRow } from "./tag-rows";
@@ -26,10 +28,11 @@ function ValueInput({
   listId: string;
 } & React.InputHTMLAttributes<HTMLInputElement>) {
   const key = tagKey.trim();
+  const tenantUser = useTenantUser();
   const { data } = useQuery({
     queryKey: ["tag-values", key, ""],
     queryFn: () => tagsApi.listValues(key, undefined, 50),
-    enabled: key !== "",
+    enabled: !tenantUser && key !== "",
     staleTime: 30_000,
   });
   return (
@@ -62,9 +65,12 @@ export function TagRows({
 }) {
   const uid = useId();
   const keysListId = `${uid}-keys`;
+  // The suggestion routes refuse every tenant user (#6027).
+  const tenantUser = useTenantUser();
   const { data: keyData } = useQuery({
     queryKey: ["tag-keys", ""],
     queryFn: () => tagsApi.listKeys(undefined, 50),
+    enabled: !tenantUser,
     staleTime: 30_000,
   });
   const set = (i: number, patch: Partial<TagRow>) =>
@@ -77,6 +83,7 @@ export function TagRows({
 
   return (
     <div className="space-y-2">
+      {tenantUser && <TenantRefusedNote what="Tag suggestions are" />}
       <datalist id={keysListId}>
         {(keyData?.keys ?? []).map((k) => (
           <option key={k} value={k} />

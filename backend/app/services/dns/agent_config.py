@@ -1654,6 +1654,14 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             if opts
             else "auto"
         ),
+        # #5976 — present only when opted in; the BIND9 agent renders
+        # ``trust-anchor-telemetry no`` without it, so an upgrade leaves
+        # every group off and no other group's bundle changes.
+        **(
+            {"trust_anchor_telemetry": True}
+            if opts and getattr(opts, "trust_anchor_telemetry", False)
+            else {}
+        ),
         "allow_query": getattr(opts, "allow_query", ["any"]) if opts else ["any"],
         "allow_transfer": (getattr(opts, "allow_transfer", ["none"]) if opts else ["none"]),
         # #3568 — present only when on, so every other group's bundle is
@@ -2091,8 +2099,11 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 )
     # With views, only a view that got no zone of its own needs the group's
     # (the agent loads it into that view alone). Without views it is the one
-    # global RPZ, as before.
-    if not views or views_with_own_zone < len(views):
+    # global RPZ, as before. The synthesized geo views and their catch-all
+    # never get a zone of their own, so under geo steering they need it even
+    # when every operator view has one (#6081). A view's own lists stay out of
+    # them, as its own records do (``records_for_view``).
+    if not views or geo.active or views_with_own_zone < len(views):
         if stream:
             await _streamed_zone(
                 await effective_lists_for_group(db, server.group_id),

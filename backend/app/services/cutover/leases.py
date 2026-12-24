@@ -326,13 +326,9 @@ async def commit_lease_handover(
             mac_address=entry.mac_address,
             hostname=entry.hostname or "",
             description=description,
-            # ``client_id`` deliberately left NULL. The Kea driver renders it as
-            # the DHCP option-61 client-identifier a client must present for the
-            # reservation to match; Windows' ClientId is just the hardware
-            # address in dash form, so copying it across would narrow the match
-            # to clients sending an option 61 they mostly do not send — the
-            # precise failure this handover exists to prevent. hw-address alone
-            # is the reliable key.
+            # ``client_id`` deliberately left NULL. Windows' ClientId is just
+            # the hardware address in dash form, which says nothing the MAC
+            # does not, and Kea takes one identifier per reservation (#6199).
             import_source=CUTOVER_IMPORT_SOURCE,
             imported_at=now,
             created_by_user_id=current_user.id,

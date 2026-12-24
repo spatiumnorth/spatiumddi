@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 
+import { TenantRefusedSelect } from "@/components/tenant-refused";
 import { useFieldControl } from "@/components/ui/field";
 import {
   customersApi,
@@ -9,6 +10,7 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { missingCustomerLabel, useReadsEveryCustomer } from "./missingCustomer";
 
 interface PickerProps {
@@ -55,13 +57,17 @@ export function CustomerPicker({
 }: PickerProps) {
   const fieldControl = useFieldControl();
   const show = useOwnershipModules().customer;
+  // The list refuses every tenant user (#6027).
+  const tenantUser = useTenantUser();
   const list = useQuery({
     queryKey: ["customers-picker"],
     queryFn: () => customersApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show,
+    enabled: show && !tenantUser,
   });
   if (!show) return null;
+  if (tenantUser)
+    return <TenantRefusedSelect className={className} linked={!!value} />;
   const items = list.data?.items ?? [];
   return (
     <select
@@ -91,13 +97,16 @@ export function SitePicker({
 }: PickerProps) {
   const fieldControl = useFieldControl();
   const show = useOwnershipModules().site;
+  const tenantUser = useTenantUser();
   const { data, isLoading } = useQuery({
     queryKey: ["sites-picker"],
     queryFn: () => sitesApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show,
+    enabled: show && !tenantUser,
   });
   if (!show) return null;
+  if (tenantUser)
+    return <TenantRefusedSelect className={className} linked={!!value} />;
   const items = data?.items ?? [];
   // A site the list cannot hold (the caller may not read sites, #3904, or it
   // sits past the first page) keeps its value, named as the current site,
@@ -133,13 +142,16 @@ export function ProviderPicker({
 }: PickerProps) {
   const fieldControl = useFieldControl();
   const show = useOwnershipModules().provider;
+  const tenantUser = useTenantUser();
   const { data } = useQuery({
     queryKey: ["providers-picker"],
     queryFn: () => providersApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show,
+    enabled: show && !tenantUser,
   });
   if (!show) return null;
+  if (tenantUser)
+    return <TenantRefusedSelect className={className} linked={!!value} />;
   const items = (data?.items ?? []).filter((p) => !kind || p.kind === kind);
   return (
     <select

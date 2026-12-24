@@ -35,6 +35,15 @@ RRSET_OP_KINDS = frozenset({"create", "update", "delete"})
 SERIAL_UNREAD: object = object()
 
 
+def holds_render(tree: Path) -> bool:
+    """Whether ``tree`` is a rendered tree, not the empty ``rendered`` that
+    ``ensure_layout`` makes at every start (#6147)."""
+    try:
+        return any(tree.iterdir())
+    except OSError:
+        return False
+
+
 class HeldZone(NamedTuple):
     """A zone the last apply left off the new config, and why (#1403)."""
 

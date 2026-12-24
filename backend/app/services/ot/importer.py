@@ -30,7 +30,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -49,6 +49,7 @@ from app.models.ot import (
     OTDevice,
 )
 from app.services.csv_text import CSVReadError, read_csv_table
+from app.services.ipam.live_address import live_subnet_clause
 
 logger = structlog.get_logger(__name__)
 
@@ -464,13 +465,16 @@ async def _resolve_ipam_addresses(
     telling the operator to scope the import with ``space_id`` rather
     than guessing which occupant they meant.
 
+    An address whose subnet is in the Trash is not a match (#6060): it reads
+    like one IPAM does not hold, until the subnet is restored.
+
     Casting the bind parameters to ``INET`` keeps the ``ix_ip_address_address``
     index usable; comparing ``host(address)`` as text would not.
     """
     if not addresses:
         return {}
     stmt = select(IPAddress.id, IPAddress.address).where(
-        IPAddress.address.in_([cast(a, INET) for a in addresses])
+        IPAddress.address.in_([cast(a, INET) for a in addresses]), live_subnet_clause()
     )
     if space_id is not None:
         stmt = stmt.join(Subnet, Subnet.id == IPAddress.subnet_id).where(
@@ -486,6 +490,8 @@ async def plan_import(
     db: AsyncSession,
     parsed: Sequence[ParsedRow],
     *,
+    may_see: Callable[[IPAddress], bool],
+    keep_linked: bool = False,
     overwrite_existing: bool = False,
     space_id: uuid.UUID | None = None,
 ) -> list[PlannedRow]:
@@ -500,21 +506,31 @@ async def plan_import(
       ``space_id``;
     * the address already carries an OT descriptor — ``skip`` unless
       ``overwrite_existing`` flips it to ``update``.
+
+    An address ``may_see`` refuses is not a match: it reads like one IPAM
+    does not hold. ``keep_linked`` (the caller reads this registry) still
+    matches an address that already carries a descriptor.
     """
     wanted = sorted({r.address for r in parsed if r.address})
     resolved = await _resolve_ipam_addresses(db, wanted, space_id=space_id)
 
-    ip_ids = [ids[0] for ids in resolved.values() if len(ids) == 1]
+    candidates = [i for ids in resolved.values() for i in ids]
     existing_ids: set[uuid.UUID] = set()
-    if ip_ids:
+    readable: set[uuid.UUID] = set()
+    if wanted:
         existing_ids = {
             row_id
             for (row_id,) in (
                 await db.execute(
-                    select(OTDevice.ip_address_id).where(OTDevice.ip_address_id.in_(ip_ids))
+                    select(OTDevice.ip_address_id).where(OTDevice.ip_address_id.in_(candidates))
                 )
             ).all()
         }
+        rows = await db.execute(select(IPAddress).where(IPAddress.id.in_(candidates)))
+        readable = {ip.id for ip in rows.scalars() if may_see(ip)}
+    if keep_linked:
+        readable |= existing_ids
+    resolved = {a: [i for i in ids if i in readable] for a, ids in resolved.items()}
 
     plan: list[PlannedRow] = []
     seen: set[str] = set()
