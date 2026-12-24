@@ -479,6 +479,30 @@ def is_apply_in_flight() -> bool:
     return state == "in-flight"
 
 
+def apply_running() -> bool | None:
+    """:func:`is_apply_in_flight` for a caller that must not take an unread
+    state as "no" (#6238, the reboot question): None when it could not be read.
+
+    ``_upgrade_state_now`` answers ``ready`` for a release-state directory or
+    ``.state`` file it cannot read, so those are ruled out first. No ``.state``
+    at all is a readable "no": no upgrade has run.
+    """
+    if not settings.appliance_mode:
+        return False
+    try:
+        if not _STATE_FILE.parent.is_dir():
+            return None
+        if _pending_trigger_mtime() is None:
+            words = _STATE_FILE.read_text(encoding="utf-8", errors="replace").split()
+            if words[:1] not in (["ready"], ["in-flight"], ["done"], ["failed"]):
+                return None
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    return is_apply_in_flight()
+
+
 def schedule_rollback(target_slot: SlotName | None = None) -> None:
     """Drop the rollback trigger file the host-side slot-rollback runner
     watches. When ``target_slot`` is None the runner picks the inactive

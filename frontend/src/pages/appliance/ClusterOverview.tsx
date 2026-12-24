@@ -77,6 +77,7 @@ import {
 } from "@/hooks/useApplianceAdmin";
 import { VarDiskWarning } from "./VarDiskWarning";
 import { FormError } from "@/components/ui/form-error";
+import { LocalRebootUpgradeNotice } from "./RebootUpgradeNotice";
 
 /**
  * Cluster → Overview (#402 / #416) — one cohesive, near-real-time dashboard
@@ -1715,6 +1716,7 @@ export function ClusterOverview({
             The host will power-cycle in ~10 seconds. Existing DHCP leases keep
             their state (DB-backed); DNS zones reload from the served config;
             the web UI will be unreachable for ~1 minute.
+            <LocalRebootUpgradeNotice />
           </span>
         }
         error={rebootError}
