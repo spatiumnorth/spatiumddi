@@ -30,18 +30,25 @@ _MAX_QUEUE_DEFERS = 10_000
 
 
 @celery_app.task(name="app.tasks.nmap.run_scan", bind=True, max_retries=8)
-@single_flight(lambda scan_id_str: scan_id_str)
-def run_scan_task(self: Any, scan_id_str: str) -> dict[str, str]:
+@single_flight(lambda scan_id_str, **_: scan_id_str)
+def run_scan_task(
+    self: Any, scan_id_str: str, override_do_not_probe: bool = False
+) -> dict[str, str]:
     """Drive one nmap scan from start to finish.
 
     The runner persists everything it needs into the row as it goes,
     so this wrapper has no return payload of its own — we just echo
     the scan id back.
+
+    ``override_do_not_probe`` travels with the message, retries included: it is
+    how the runner knows a mark was there when the scan was asked for (#6363).
     """
     scan_id = uuid.UUID(scan_id_str)
     logger.info("nmap_run_scan_task_started", scan_id=scan_id_str)
     try:
-        outcome = asyncio.run(run_scan(scan_id))
+        # Passed only when set, as the dispatchers do.
+        override = {"override_do_not_probe": True} if override_do_not_probe else {}
+        outcome = asyncio.run(run_scan(scan_id, **override))
     except NmapScanRowMissing as exc:
         # The dispatcher flushed the row but hadn't committed when we picked up
         # the task. Retry with capped exponential backoff — a lease-event
@@ -49,12 +56,14 @@ def run_scan_task(self: Any, scan_id_str: str) -> dict[str, str]:
         # can legitimately be invisible for >10s (Copilot review of #510). 8
         # retries at 1,2,4,8,16,30,30,30s cover ~2min before we conclude the
         # caller's transaction rolled back (nothing, and no stuck row, to run).
-        countdown = min(2**self.request.retries, 30)
-        try:
-            raise self.retry(exc=exc, countdown=countdown) from exc
-        except self.MaxRetriesExceededError:
+        # Looked at here: retry(exc=exc) raises ``exc`` itself once the retries
+        # are used up, so no MaxRetriesExceededError would arrive (#6363). The
+        # count includes the turns a subnet scan waited.
+        if self.request.retries >= self.max_retries:
             logger.warning("nmap_run_scan_never_appeared", scan_id=scan_id_str)
             return {"scan_id": scan_id_str, "status": "missing"}
+        countdown = min(2**self.request.retries, 30)
+        raise self.retry(exc=exc, countdown=countdown) from exc
     if outcome == "deferred":
         raise self.retry(countdown=QUEUE_RETRY_SECONDS, max_retries=_MAX_QUEUE_DEFERS)
     return {"scan_id": scan_id_str}

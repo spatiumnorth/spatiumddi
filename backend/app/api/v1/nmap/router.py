@@ -203,7 +203,8 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
     # do-not-probe scope before anything is persisted or dispatched.
     # nmap targets can be a CIDR, so the check covers overlap in both
     # directions (see services/ipam/probe_policy).
-    await enforce_probe_target(
+    # A blocked verdict that comes back is an override that was accepted.
+    probe = await enforce_probe_target(
         db,
         target=target_ip,
         tool="nmap",
@@ -253,7 +254,8 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
     try:
         from app.tasks.nmap import run_scan_task  # noqa: PLC0415
 
-        await dispatch(run_scan_task, str(scan.id))
+        override = {"override_do_not_probe": True} if probe.blocked else {}
+        await dispatch(run_scan_task, str(scan.id), **override)
     except Exception as exc:  # noqa: BLE001 — broker down
         logger.warning("nmap_scan_dispatch_failed", scan_id=str(scan.id), error=str(exc))
 

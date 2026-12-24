@@ -122,6 +122,9 @@ _QUEUE_NAME = "nmap-subnet-scan"
 QUEUE_RETRY_SECONDS = 10
 _QUEUED_NOTICE = "# Waiting for another subnet scan to finish\n"
 _CANCEL_CHECK_SECONDS = 1.0
+# How often a running scan looks for a do-not-probe mark (#6363). Less often
+# than for a cancel: the check walks every subnet under the target.
+_MARK_CHECK_SECONDS = 5.0
 # Past this a subnet may not fit: an empty part of 256 addresses takes 5 to 20 s
 # of nmap, so 8,192 addresses already take up to 11 of the 8 minutes.
 _LARGE_SUBNET_ADDRESSES = 1 << 13
@@ -785,8 +788,11 @@ class _SpawnError(Exception):
 class _ScanRun:
     """The nmap runs of one scan: one, or one per part of a subnet."""
 
-    def __init__(self, db: AsyncSession, scan_id: uuid.UUID) -> None:
+    def __init__(self, db: AsyncSession, scan_id: uuid.UUID, guard: str | None) -> None:
         self.db = db
+        # The target a do-not-probe mark is looked up for; None for a scan that
+        # was asked for over one.
+        self.guard = guard
         self.scan_id = scan_id
         self.buffer: list[str] = []
         self.started = time.monotonic()
@@ -799,6 +805,8 @@ class _ScanRun:
         self.coverage = ""  # which part of a subnet was scanned, when not all
         self._last_flush = time.monotonic()
         self._last_check = 0.0
+        # The scan starts right after the check in run_scan.
+        self._last_mark_check = time.monotonic()
 
     def failure(self) -> str:
         """The row's error message for a scan that did not complete."""
@@ -822,13 +830,27 @@ class _ScanRun:
             await _flush_stdout(self.db, self.scan_id, self.buffer)
             self._last_flush = time.monotonic()
 
-    async def _cancelled(self) -> bool:
-        if time.monotonic() - self._last_check >= _CANCEL_CHECK_SECONDS:
+    async def _marked(self, target: str) -> bool:
+        """Stop the scan when ``target`` has been marked do-not-probe."""
+        verdict = await check_probe_target(self.db, target)
+        await self.db.commit()
+        if verdict.blocked:
+            self.stopped = "do_not_probe"
+            self.detail = verdict.message(action="Port scanning")
+        return verdict.blocked
+
+    async def _interrupted(self) -> bool:
+        """True once the scan is to end early: cancelled, marked do-not-probe,
+        or stopped for a reason found earlier."""
+        if self.stopped is None and time.monotonic() - self._last_check >= _CANCEL_CHECK_SECONDS:
             self._last_check = time.monotonic()
             # No row: a second cancel deletes a cancelled scan.
             if await _scan_status(self.db, self.scan_id) in ("cancelled", None):
                 self.stopped = "cancelled"
-        return self.stopped == "cancelled"
+            elif self.guard and self._last_check - self._last_mark_check >= _MARK_CHECK_SECONDS:
+                self._last_mark_check = self._last_check
+                await self._marked(self.guard)
+        return self.stopped is not None
 
     async def nmap(
         self,
@@ -858,8 +880,8 @@ class _ScanRun:
                     self.stopped = "timeout"
                 elif deadline is not None and time.monotonic() > deadline:
                     self.stopped = "wall"
-                if self.stopped or await self._cancelled():
-                    if self.stopped != "cancelled":
+                if self.stopped or await self._interrupted():
+                    if self.stopped in ("timeout", "wall"):
                         logger.warning("nmap_scan_timeout", scan_id=str(self.scan_id))
                     await _stop_process(proc)
                     break
@@ -903,9 +925,6 @@ class _ScanRun:
         merged = pacing.MergedXml()
         budget = sweep_budget.get_budget()
         deadline = self.started + _SCAN_WALL_SECONDS
-        # A flag already there was overridden by whoever queued the scan; one
-        # set while it runs stops it (#722).
-        overridden = (await check_probe_target(self.db, argv[-1])).blocked
         in_one = False
         xml: str | None = None
         open_only = "--open" in argv
@@ -925,12 +944,10 @@ class _ScanRun:
                 answered: int | None = None
                 try:
                     targets = pacing.part_targets(net, offset, booking.count)
-                    if not overridden:
+                    if self.guard:
+                        # Each part, however recently the whole was looked at.
                         for target in targets:
-                            verdict = await check_probe_target(self.db, target)
-                            if verdict.blocked:
-                                self.stopped = "do_not_probe"
-                                self.detail = verdict.message(action="Port scanning")
+                            if await self._marked(target):
                                 answered = 0
                                 break
                         if self.stopped:
@@ -988,9 +1005,9 @@ class _ScanRun:
         deadline: float,
     ) -> sweep_budget.Booking | None:
         """Wait for room for ``want`` addresses. None when the scan was
-        cancelled or ran out of time first."""
+        cancelled, marked do-not-probe or ran out of time first."""
         told = 0.0
-        while not await self._cancelled():
+        while not await self._interrupted():
             if time.monotonic() > deadline:
                 self.stopped = "wall"
                 return None
@@ -1025,7 +1042,7 @@ class _Renewal:
             self._budget.renew(self._booking, pacing.answered_hold())
 
 
-async def run_scan(scan_id: uuid.UUID) -> str | None:
+async def run_scan(scan_id: uuid.UUID, *, override_do_not_probe: bool = False) -> str | None:
     """Drive one scan to completion.
 
     Loads the scan row, marks it ``running``, spawns nmap, line-buffers
@@ -1036,6 +1053,10 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
 
     Returns ``"deferred"``, leaving the row queued, when a subnet scan has to
     wait for another one; the caller asks again later.
+
+    A target marked do-not-probe by the time the scan starts, or while it runs,
+    fails the scan (#6363). ``override_do_not_probe`` says the scan was asked
+    for over an existing mark, and then neither is looked at.
 
     Safe to invoke from a Celery task body via ``asyncio.run``. Owns
     its own engine + session — does not share with the calling
@@ -1108,6 +1129,22 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
                 await db.commit()
                 return None
             scan = locked
+            # The mark may have been set since the scan was asked for, which
+            # for a subnet scan waiting its turn can be a long time ago (#6363).
+            guard = None if override_do_not_probe else str(scan.target_ip)
+            if guard is not None:
+                verdict = await check_probe_target(db, guard)
+                if verdict.blocked:
+                    scan.status = "failed"
+                    scan.error_message = (
+                        f"Scan not started. {verdict.message(action='Port scanning')}"
+                    )
+                    scan.finished_at = datetime.now(UTC)
+                    await db.commit()
+                    logger.warning(
+                        "nmap_scan_do_not_probe", scan_id=str(scan_id), source=verdict.source
+                    )
+                    return None
             scan.status = "running"
             scan.started_at = datetime.now(UTC)
             scan.command_line = " ".join(shlex.quote(a) for a in argv)
@@ -1121,7 +1158,7 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
                 argv=argv,
             )
 
-            run = _ScanRun(db, scan_id)
+            run = _ScanRun(db, scan_id, guard)
             try:
                 if net is None:
                     await run.nmap(argv, xml_path)

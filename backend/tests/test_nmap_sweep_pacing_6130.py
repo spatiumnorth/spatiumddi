@@ -323,7 +323,7 @@ async def test_a_subnet_flagged_mid_scan_is_not_probed_further(
 
 
 @pytest.mark.asyncio
-async def test_a_flag_set_before_the_scan_was_overridden_and_is_not_asked_again(
+async def test_a_scan_asked_for_over_a_flag_runs_and_is_not_asked_again(
     db_session: AsyncSession, nmap: _Nmap
 ) -> None:
     subnet = await _subnet(db_session, "10.67.3.0/24")
@@ -331,7 +331,7 @@ async def test_a_flag_set_before_the_scan_was_overridden_and_is_not_asked_again(
     await db_session.commit()
     scan_id = await _queue(db_session, "10.67.0.0/22")
 
-    await runner.run_scan(scan_id)
+    await runner.run_scan(scan_id, override_do_not_probe=True)
 
     assert (await _scan(db_session, scan_id)).status == "completed"
     assert {a for run in nmap.data["runs"] for a in run} == _all("10.67.0.0/22")

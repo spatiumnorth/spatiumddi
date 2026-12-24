@@ -983,7 +983,9 @@ range import above. See `docs/features/MIGRATION.md` § "NetBox → IPAM importe
 > un-set it — deliberately unlike the DDNS fields it otherwise mirrors,
 > because a safety constraint must not be overridable from below. A
 > superadmin can proceed per-request with `override_do_not_probe`,
-> which is audited. Passive collection (PCAP, DHCP fingerprinting, ARP
+> which is audited. An nmap scan looks again when it starts and while it runs,
+> so a mark set after it was asked for, also while it waited its turn, fails it
+> with the reason (#6363). Passive collection (PCAP, DHCP fingerprinting, ARP
 > reads) is unaffected. Resolve the effective verdict with
 > `GET /api/v1/ipam/subnets/{id}/probe-policy`; the full design is in
 > `docs/features/VERTICALS.md` § "Fragile-device probe suppression".
@@ -1120,7 +1122,8 @@ A /24 is one part, and nmap runs as it always did.
   minutes rather than seconds. Raise the budget (below) if every subnet you scan
   is routed.
 - Cancelling a scan stops it within seconds. A subnet marked do-not-probe while
-  the scan runs is not probed by the parts that follow.
+  the scan runs ends it within seconds too, and the scan is marked failed with
+  the reason.
 - A killed worker's share of the budget is free again within a minute.
 
 **Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
