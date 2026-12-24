@@ -15,6 +15,13 @@ in-memory copy, and returns the users who are superadmins afterwards and
 were not before. A role edit that reaches fifty users needs one step-up, and
 an edit that only touches people who are already superadmins needs none.
 
+A group that an auth provider maps external accounts into counts as populated,
+with or without a member yet: the next sign-in from the directory puts an
+account in it. Every mapping counts, a disabled provider's too, because
+enabling a provider asks for no confirmation. So giving such a group ``*`` /
+``*`` needs the step-up, just as writing a mapping into a group that already
+grants it does (the auth provider routes, #1476).
+
 ``is_active`` is deliberately ignored. ``is_effective_superadmin`` answers
 False for a disabled account whose superadmin comes from a role, because the
 role path goes through ``user_has_permission``, which requires an active
@@ -36,14 +43,18 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import is_full_grant
 from app.models.auth import Role, User, group_role, user_group
+from app.models.auth_provider import AuthGroupMapping
 from app.models.time_bound_grant import TimeBoundGrant
 
 
 def permissions_grant_superadmin(permissions: list[dict[str, Any]] | None) -> bool:
-    """True when a permission list carries the unscoped ``*`` / ``*`` grant."""
+    """True when a permission list carries ``*`` / ``*`` on every instance,
+    as the permission gate reads it (``is_full_grant``)."""
     return any(
-        p.get("action") == "*" and p.get("resource_type") == "*" and not p.get("resource_id")
+        isinstance(p, dict)
+        and is_full_grant(p.get("action", ""), p.get("resource_type", ""), p.get("resource_id"))
         for p in permissions or []
     )
 
@@ -57,6 +68,8 @@ class SuperadminModel:
     group_roles: dict[uuid.UUID, set[uuid.UUID]] = field(default_factory=lambda: defaultdict(set))
     role_wildcard: dict[uuid.UUID, bool] = field(default_factory=dict)
     granted_groups: set[uuid.UUID] = field(default_factory=set)
+    # Groups that some provider mapping puts external accounts into.
+    mapped_groups: set[uuid.UUID] = field(default_factory=set)
     # Accounts with ``is_active`` set. Only :meth:`durable_active_superadmins` reads
     # it: "who would become a superadmin" deliberately ignores it (see the
     # module docstring), but "is anyone left who can administer the install"
@@ -102,41 +115,99 @@ async def load_model(db: AsyncSession) -> SuperadminModel:
     model.active = set(
         (await db.execute(select(User.id).where(User.is_active.is_(True)))).scalars()
     )
-    model.granted_groups = set(
-        (
-            await db.execute(
-                select(TimeBoundGrant.group_id).where(
-                    TimeBoundGrant.revoked_at.is_(None),
-                    TimeBoundGrant.expires_at > datetime.now(UTC),
-                    TimeBoundGrant.action == "*",
-                    TimeBoundGrant.resource_type == "*",
-                    TimeBoundGrant.resource_id.is_(None),
-                )
-            )
-        ).scalars()
+    live = await db.execute(
+        select(
+            TimeBoundGrant.group_id,
+            TimeBoundGrant.action,
+            TimeBoundGrant.resource_type,
+            TimeBoundGrant.resource_id,
+        ).where(
+            TimeBoundGrant.revoked_at.is_(None),
+            TimeBoundGrant.expires_at > datetime.now(UTC),
+        )
+    )
+    model.granted_groups = {
+        group_id
+        for group_id, action, resource_type, resource_id in live.tuples()
+        if is_full_grant(action, resource_type, resource_id)
+    }
+    model.mapped_groups = set(
+        (await db.execute(select(AuthGroupMapping.internal_group_id))).scalars()
     )
     return model
 
 
+async def provider_reaches_superadmin(db: AsyncSession, provider_id: uuid.UUID) -> bool:
+    """Whether who signs in through this provider decides who is a superadmin:
+    one of its mappings feeds a group that grants ``*`` / ``*``, or an account
+    linked to it holds superadmin."""
+    model = await load_model(db)
+    groups = await db.execute(
+        select(AuthGroupMapping.internal_group_id).where(
+            AuthGroupMapping.provider_id == provider_id
+        )
+    )
+    if any(model.group_grants_superadmin(g) for g in groups.scalars()):
+        return True
+    accounts = await db.execute(select(User.id).where(User.auth_provider_id == provider_id))
+    return not model.superadmins().isdisjoint(accounts.scalars())
+
+
+# Serialises a decision about who is a superadmin with the write it guards.
+# Without it, two concurrent requests (each removing a different one of the
+# last two superadmins) both see the other one remaining and both commit; or
+# one maps a directory group into a group while another gives that group
+# ``*`` / ``*``, each sees the state before the other, and neither asks for
+# the step-up. A transaction-scoped advisory lock, held until the caller
+# commits or rolls back.
+_LAST_SUPERADMIN_LOCK_KEY = 0x5D_D1_5A_01
+
+
+async def lock_superadmin_changes(db: AsyncSession) -> None:
+    """Hold the lock above until the current transaction ends. Taking it
+    twice in one transaction is harmless."""
+    await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LAST_SUPERADMIN_LOCK_KEY})
+
+
+class NewSuperadmins(set[uuid.UUID]):
+    """What :func:`newly_superadmin` found.
+
+    The set holds the accounts that exist now, so ``len`` counts those.
+    ``directory_groups`` holds the mapped groups that start granting
+    superadmin: the accounts they will make superadmins are not known yet.
+    It is true when either is non-empty, so test it for truth, never by
+    ``len``."""
+
+    def __init__(self, users: set[uuid.UUID], directory_groups: set[uuid.UUID]) -> None:
+        super().__init__(users)
+        self.directory_groups = directory_groups
+
+    def __bool__(self) -> bool:
+        return len(self) > 0 or bool(self.directory_groups)
+
+
 async def newly_superadmin(
     db: AsyncSession, change: Callable[[SuperadminModel], None]
-) -> set[uuid.UUID]:
-    """Users the change would make effective superadmins who are not now.
+) -> NewSuperadmins:
+    """Who the change would make an effective superadmin who is not now.
 
     ``change`` mutates an in-memory copy, so call this BEFORE writing
-    anything: a refused step-up then has nothing to roll back."""
+    anything: a refused step-up then has nothing to roll back.
+
+    Takes :func:`lock_superadmin_changes`, so the caller must commit (or roll
+    back) its change in the same transaction."""
+    await lock_superadmin_changes(db)
     before = await load_model(db)
     after = copy.deepcopy(before)
     change(after)
-    return after.superadmins() - before.superadmins()
-
-
-# Serialises the "would this leave no superadmin" decision with the write it
-# guards. Without it, two concurrent requests (each removing a different one
-# of the last two superadmins) both see the other one remaining and both
-# commit. A transaction-scoped advisory lock, held until the caller commits
-# or rolls back; only the handlers that can shrink the set take it.
-_LAST_SUPERADMIN_LOCK_KEY = 0x5D_D1_5A_01
+    return NewSuperadmins(
+        after.superadmins() - before.superadmins(),
+        {
+            g
+            for g in after.mapped_groups
+            if after.group_grants_superadmin(g) and not before.group_grants_superadmin(g)
+        },
+    )
 
 
 async def leaves_no_active_superadmin(
@@ -153,7 +224,7 @@ async def leaves_no_active_superadmin(
 
     Takes a transaction-scoped advisory lock first, so the caller must
     commit (or roll back) the change it guards in the same transaction."""
-    await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LAST_SUPERADMIN_LOCK_KEY})
+    await lock_superadmin_changes(db)
     before = await load_model(db)
     if not before.durable_active_superadmins():
         return False
@@ -186,11 +257,14 @@ async def holds_superadmin(db: AsyncSession, user_id: uuid.UUID) -> bool:
 
 
 __all__ = [
+    "NewSuperadmins",
     "SuperadminModel",
     "holds_superadmin",
     "leaves_no_active_superadmin",
     "load_model",
+    "lock_superadmin_changes",
     "loaded_user_holds_superadmin",
     "newly_superadmin",
     "permissions_grant_superadmin",
+    "provider_reaches_superadmin",
 ]

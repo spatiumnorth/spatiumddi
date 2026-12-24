@@ -371,7 +371,22 @@ session alone doesn't prove and an SSO account has no local password.
   and who that is cannot be known when the mapping is saved. So the check
   there is on the target group: creating such a mapping, re-pointing one at
   such a group, or renaming the external group of one that targets it. A
-  priority change needs none, since every matching mapping applies.
+  priority change needs none, since every matching mapping applies. The other
+  order asks too: a group that any provider mapping targets, a disabled
+  provider's included, counts as populated, so giving it `*` / `*` needs the
+  step-up before anyone has signed in to it.
+
+  Two more changes decide who holds superadmin and ask as well. Editing a
+  provider asks when one of its mappings feeds a group granting `*` / `*`, or
+  an account linked to it holds superadmin, and the edit changes who signs in
+  through it: its connection or attribute settings, its secrets, turning it on,
+  or letting it create accounts (`app.services.provider_sign_in` lists the
+  fields; name, priority, timeouts, retries and profile fields ask nothing).
+  Linking a superadmin account to a provider asks, as resetting its password
+  does. An administrator without a local password needs an enrolled
+  authenticator for these; turning a provider off asks nothing. If no
+  superadmin can confirm while a directory is broken, sign in with a local
+  superadmin ([recovery](../TROUBLESHOOTING.md#resetting-the-admin-password)).
 
 ## External identity providers
 

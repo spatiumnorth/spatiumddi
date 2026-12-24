@@ -18,7 +18,12 @@ from sqlalchemy import select
 
 from app.api.deps import DB, CurrentUser
 from app.api.stepup import require_stepup_if_granting_superadmin
-from app.core.permissions import caller_can_grant, refuse_and_audit, require_permission
+from app.core.permissions import (
+    caller_can_grant,
+    is_any_instance,
+    refuse_and_audit,
+    require_permission,
+)
 from app.models.audit import AuditLog
 from app.models.auth import Group, Role, User, group_role
 from app.services.superadmin_grant import (
@@ -139,7 +144,8 @@ def _perm_list_to_dicts(perms: list[PermissionEntry]) -> list[dict[str, Any]]:
             "action": p.action,
             "resource_type": p.resource_type,
         }
-        if p.resource_id:
+        # "Any instance" is stored as no id, whichever way it was written.
+        if not is_any_instance(p.resource_id):
             entry["resource_id"] = p.resource_id
         out.append(entry)
     return out
@@ -232,10 +238,13 @@ def _audit(
         resource_type="role",
         resource_id=str(role.id),
         resource_display=summary,
-        # #1412 — an edit that made users superadmins records how many, and
+        # #1412 — an edit that needed the step-up records how many users it
+        # made superadmins (none yet for a group only a directory fills), and
         # the step-up that allowed it.
         new_value=(
-            {"granted_superadmin": granted, "stepup_method": stepup_method} if granted else None
+            {"granted_superadmin": granted, "stepup_method": stepup_method}
+            if stepup_method
+            else None
         ),
     )
 

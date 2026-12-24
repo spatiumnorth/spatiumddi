@@ -256,7 +256,7 @@ function RoleForm({
         </fieldset>
         {needsStepUp && (
           <StepUpSection
-            reason="This change makes members of the groups holding this role superadmins. Confirm it's you to save it."
+            reason="This change makes accounts superadmins: members of the groups holding this role, or directory accounts that a group mapping brings into those groups when they sign in. Confirm it's you to save it."
             password={stepPassword}
             onPassword={setStepPassword}
             totp={stepTotp}

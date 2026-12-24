@@ -2902,11 +2902,17 @@ export const usersApi = {
   /** Link an external account to its provider (#1235). Clears the stored
    *  external id; the next sign-in through that provider with the
    *  account's username claims it. */
-  linkProvider: (id: string, authProviderId: string, revokeApiTokens = false) =>
+  linkProvider: (
+    id: string,
+    authProviderId: string,
+    revokeApiTokens = false,
+    stepUp?: StepUp,
+  ) =>
     api
       .post<AppUser>(`/users/${id}/link-provider`, {
         auth_provider_id: authProviderId,
         revoke_api_tokens: revokeApiTokens,
+        ...stepUp,
       })
       .then((r) => r.data),
   delete: (id: string) => api.delete(`/users/${id}`),
@@ -4961,6 +4967,10 @@ export interface AuthProviderUpdate {
   secrets?: Record<string, unknown> | null;
   auto_create_users?: boolean;
   auto_update_users?: boolean;
+  // The caller's step-up, asked for when the edit changes who signs in
+  // through a provider that reaches superadmin.
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
 }
 
 export interface AuthGroupMapping {

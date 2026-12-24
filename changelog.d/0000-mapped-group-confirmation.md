@@ -1,0 +1,3 @@
+### Fixed
+
+- **Changes that decide who becomes a superadmin ask for the confirmation.** That now includes giving a group full rights when a directory group is mapped into it (the group dialog, a role edit or a time-bound grant), even while the group has no member yet; changing where or how a provider signs people in, or turning it on, when it reaches a superadmin group or account; linking a superadmin account to a provider; and a full-rights permission or time-bound grant written with a resource id of `*`, which the permission check already reads as every instance (rows already stored that way count too). An administrator whose account has no local password confirms with an authenticator code, so enrol two-factor for those accounts before a directory needs repair.
