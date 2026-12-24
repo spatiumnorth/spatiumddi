@@ -152,7 +152,8 @@ export function PhoneProfilesTab({ groupId }: { groupId: string }) {
                     <td
                       className="px-3 py-2 font-mono text-xs text-muted-foreground"
                       title={
-                        p.vendor_class_match ?? "Every client of the attached scopes"
+                        p.vendor_class_match ??
+                        "Every client of the attached scopes"
                       }
                     >
                       {p.vendor_class_match ? (
@@ -315,14 +316,27 @@ function PhoneProfileEditorForm({
   );
   const [scopeIds, setScopeIds] = useState<string[]>(profile?.scope_ids ?? []);
   const [error, setError] = useState<string | null>(null);
+  // #6430: who filled the fields, as long as nobody has edited them since. A
+  // value a preset or a curated vendor filled follows the next one; a value
+  // the operator typed (or the profile already had) stays.
+  const [matchFrom, setMatchFrom] = useState<"preset" | "vendor" | null>(null);
+  const [vendorFromPreset, setVendorFromPreset] = useState(false);
+  // The last preset taken in this dialog, to say when the match is not its own.
+  const [preset, setPreset] = useState<{
+    vendor: string;
+    vendorClassMatch: string | null;
+  } | null>(null);
 
   // When the operator picks a vendor from the curated catalog, pre-fill
   // the vendor-class-match + option_set if they're empty (don't clobber
-  // operator edits silently).
+  // operator edits silently). A match an earlier curated vendor filled follows
+  // the new one; a preset's stays with the preset's option 43 (#6430).
   function applyVendorRecipe(v: VoIPVendor) {
     setVendor(v.vendor);
-    if (!vendorClassMatch) {
+    setVendorFromPreset(false);
+    if (matchFrom === "vendor" || (!vendorClassMatch && !matchFrom)) {
       setVendorClassMatch(v.match_hint || "");
+      setMatchFrom("vendor");
     }
     if (optionSet.length === 0) {
       setOptionSet(
@@ -466,8 +480,10 @@ function PhoneProfileEditorForm({
       prev.map((o, k) => (k === i ? { ...o, ...patch } : o)),
     );
   }
-  // #4490: a vendor preset's encoded option 43 replaces any existing 43 row;
-  // the option-60 fence is filled only when empty (never clobbers an edit).
+  // #4490: a vendor preset's encoded option 43 replaces any existing 43 row.
+  // #6430: the option-60 fence goes with those bytes. An empty one, or one an
+  // earlier preset or curated vendor filled, becomes this preset's (or empty,
+  // when its vendor documents none). One the operator typed stays.
   function applyPreset(r: {
     value: string;
     vendor: string;
@@ -477,9 +493,15 @@ function PhoneProfileEditorForm({
       ...prev.filter((o) => o.code !== 43),
       { code: 43, name: "vendor-encapsulated-options", value: r.value },
     ]);
-    if (!vendor) setVendor(r.vendor);
-    if (!vendorClassMatch && r.vendorClassMatch)
-      setVendorClassMatch(r.vendorClassMatch);
+    if (!vendor || vendorFromPreset) {
+      setVendor(r.vendor);
+      setVendorFromPreset(true);
+    }
+    if (!vendorClassMatch || matchFrom) {
+      setVendorClassMatch(r.vendorClassMatch ?? "");
+      setMatchFrom("preset");
+    }
+    setPreset(r);
   }
   function removeOption(i: number) {
     setOptionSet((prev) => prev.filter((_, k) => k !== i));
@@ -531,6 +553,7 @@ function PhoneProfileEditorForm({
               onChange={(e) => {
                 const v = e.target.value;
                 setVendor(v);
+                setVendorFromPreset(false);
                 const recipe = vendors.find((rec) => rec.vendor === v);
                 if (recipe) applyVendorRecipe(recipe);
               }}
@@ -562,12 +585,24 @@ function PhoneProfileEditorForm({
           <input
             className={inputCls}
             value={vendorClassMatch}
-            onChange={(e) => setVendorClassMatch(e.target.value)}
+            onChange={(e) => {
+              setVendorClassMatch(e.target.value);
+              setMatchFrom(null);
+              setPreset(null);
+            }}
             placeholder="Polycom"
           />
         </Field>
 
         <VendorPresetPicker onApply={applyPreset} />
+        {preset &&
+          vendorClassMatch &&
+          vendorClassMatch !== preset.vendorClassMatch && (
+            <p role="status" className="text-xs text-amber-600">
+              Option 60 match is still "{vendorClassMatch}": the {preset.vendor}{" "}
+              option 43 will be sent only to devices that match it.
+            </p>
+          )}
 
         <div>
           <div className="mb-2 flex items-center justify-between">
