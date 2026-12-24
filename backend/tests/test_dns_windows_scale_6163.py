@@ -59,7 +59,8 @@ class _Host:
         class _Session:
             protocol = _Protocol()
 
-            def run_ps(self, script: str) -> Any:
+            def run_cmd(self, command: str) -> Any:
+                script = base64.b64decode(command.split()[-1]).decode("utf-16-le")
                 host.command_line.append(script)
                 return SimpleNamespace(status_code=0, std_out=_reply(script), std_err=b"")
 

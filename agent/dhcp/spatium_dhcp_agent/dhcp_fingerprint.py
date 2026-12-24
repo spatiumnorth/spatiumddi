@@ -34,9 +34,11 @@ from .config import AgentConfig
 from .push import CPPoster, disabled_spool, late_bound
 from .scapy_sniff import (
     SNIFFER_SETTLE_SECONDS,
+    close_sniffer,
     load_layers,
+    open_sniffer,
     report_sniffer_died,
-    sniff_interfaces,
+    report_sniffer_failure,
     sniffer_alive,
 )
 from .spool import Shipper, Spool
@@ -222,10 +224,10 @@ class DhcpFingerprintShipper:
     ) -> None:
         self.cfg = cfg
         self.token_ref = token_ref
-        # Default interface "any" listens on every non-loopback interface that
-        # is up (see scapy_sniff.sniff_interfaces), so it works on host
-        # networking too. Operators on bridge networks should set
-        # DHCP_FINGERPRINT_IFACE explicitly.
+        # Default interface "any" listens on every non-loopback interface,
+        # including one that appears or comes back later (see scapy_sniff), so
+        # it works on host networking too. Operators on bridge networks should
+        # set DHCP_FINGERPRINT_IFACE explicitly.
         self.iface = iface or os.environ.get("DHCP_FINGERPRINT_IFACE") or "any"
         self._stop = threading.Event()
         self._state = _ShipperState()
@@ -287,18 +289,18 @@ class DhcpFingerprintShipper:
             log.warning("dhcp_fingerprint_scapy_missing", error=str(exc))
             return False
         try:
-            self._sniffer = AsyncSniffer(
-                iface=sniff_interfaces(self.iface),
-                filter="udp and (port 67 or port 68)",
-                prn=self._on_packet,
-                store=False,
+            self._sniffer = open_sniffer(
+                AsyncSniffer,
+                self.iface,
+                "udp and (port 67 or port 68)",
+                self._on_packet,
+                # Clients arrive; a frame going out is a bridge repeating it.
+                inbound_only=True,
             )
             self._sniffer.start()
         except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "dhcp_fingerprint_sniffer_start_failed",
-                iface=self.iface,
-                error=str(exc),
+            report_sniffer_failure(
+                log, "dhcp_fingerprint_sniffer_start_failed", exc, self.iface
             )
             self._sniffer = None
             return False
@@ -400,7 +402,7 @@ class DhcpFingerprintShipper:
             self._stop.wait(timeout=1.0)
         if self._sniffer is not None:
             try:
-                self._sniffer.stop()
+                close_sniffer(self._sniffer)
             except Exception:  # noqa: BLE001
                 pass
         # Final flush on shutdown so we don't drop the last bucket.

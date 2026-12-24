@@ -399,6 +399,8 @@ DHCPPool
 > reservation state, and is served by the endpoints below (#913, corrected
 > in #917).
 
+**Ranges inside a dynamic pool (#6198).** A Windows DHCP import or topology pull stores a Windows scope as it is there: one `dynamic` range with its exclusions as `excluded` pools inside it. Kea has no exclusion ranges, so the control plane cuts every `excluded` and `reserved` range of the scope out of its dynamic pools before it sends them to an agent (an agent that has not been upgraded yet gets the same pools), and the Kea renderers do the same; each remaining part keeps the pool's class and options, and a pool that is covered completely is not rendered. Next-free-address allocation, the discovery sweep and pool occupancy count the same way. A reservation inside an excluded range is still served. A client that already holds a lease on an excluded address is not moved at once. Kea does not answer its renewals, because the address is in none of its pools any more, so the client keeps the address until the lease ends and then gets a free one; a client that restarts gets a free one within seconds. To move a client sooner, restart it. The pools API itself keeps refusing to create overlapping pools.
+
 **Range validation (#2500).** `start_ip` / `end_ip` must be valid IPs of the subnet's address family, `start_ip <= end_ip`, and both must lie inside the scope's subnet, for every range type (`dynamic`, `reserved`, `excluded`); otherwise the API answers 422 naming the subnet. Kea rejects a pool outside its subnet's prefix and the whole group stops converging. On update the merged range (stored row under the patch) is checked, but only when `start_ip` / `end_ip` is edited, so pools stored by the importers or the Windows topology pull (which write rows directly, not through this endpoint) stay editable for other fields.
 
 ### Pool occupancy over REST (issue #913)
@@ -418,7 +420,10 @@ GET /api/v1/dhcp/scopes/{scope_id}/pools/occupancy    # every pool, one call
 }
 ```
 
-`assigned` is the count of distinct in-range addresses **unavailable to
+`total` is the number of addresses the pool serves: its range less the
+scope's `excluded` / `reserved` ranges (#6198).
+
+`assigned` is the count of distinct served addresses **unavailable to
 a dynamic client**: active leases *unioned* with in-pool static
 reservations. Both halves matter and neither is obvious from outside:
 
@@ -546,7 +551,7 @@ DHCPStaticAssignment
   ip_address: inet              -- must fall inside the scope's subnet (422 if not — issue #619)
   mac_address: macaddr (nullable) -- primary identifier; required on a v4 scope, optional on a v6 one that has a duid (#3900)
   duid: str (nullable)          -- DHCPv6 DUID, canonical colon-hex; v6 scopes only (#368, #3900)
-  client_id: str (nullable)     -- DHCP client identifier (alternative to MAC)
+  client_id: str (nullable)     -- DHCP client identifier, kept for reference; Kea matches on the MAC (#6199)
   hostname: str
   description: str
   options_override: JSONB (nullable)  -- host-specific options
@@ -565,7 +570,7 @@ re-create it under the target scope.
 
 | Scope | Accepted identifiers | Kea renders |
 |---|---|---|
-| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` (+ `client-id` when set) |
+| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` only. Kea takes one identifier per reservation, so a stored `client_id` is not rendered |
 | IPv6 | a `duid`, a MAC, or both | `duid` when set, otherwise `hw-address` (Kea matches it via `host-reservation-identifiers`) |
 
 A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.
@@ -1133,7 +1138,13 @@ DHCPMACBlock
 
 **What a MAC block can and cannot catch on DHCPv6.** A DHCPv6 packet has no hardware address field (Kea has no `pkt6.mac`), so the Dhcp6 `DROP` class derives the MAC from what the client sends: the link-layer address inside an Ethernet DUID-LL (type 3) or DUID-LLT (type 1) client-id, and the client link-layer address option (79, RFC 6939) that a first-hop relay may add (checked on both the innermost relay, which is the first hop, and the outermost, so a chain of relays is covered). It does **not** catch a client using DUID-EN or DUID-UUID, a DUID it randomised (many OSes generate a stable but non-MAC-derived DUID), a client that changes DUID, or a relayed packet whose relay adds no option 79. Treat the v6 block as a partial control: for a hard guarantee also block the device at the switch or router. Windows DHCP's deny filter is IPv4-only and does not apply to DHCPv6 scopes.
 
-**Windows DHCP deny list is authoritative once SpatiumDDI manages it.** The sync diffs the server's whole `Get-DhcpServerv4Filter -List Deny` list against the group's active blocks and removes every entry that is not desired, including entries an operator added by hand on the server. A server that has never been pushed a block (`dhcp_server.mac_blocks_pushed` false, with no active block in its group) is skipped entirely since #4759, so its hand-added deny entries are left alone until the first block applies to it. From then on the list is reconciled to exactly the desired set, and removing the last block clears it once. Servers that existed before the upgrade start with the flag set, so their first sync after upgrading still reconciles (and, with no blocks, clears) the list once. Manage deny entries for a SpatiumDDI-managed Windows server through MAC Blocks, not on the server.
+**On Windows, SpatiumDDI removes only the Deny entries it added.** Each one's description starts with `[SpatiumDDI] `. Unblocking, disabling or expiring a block removes that entry and nothing else. An entry without the marker is never changed or removed, with the one exception below. If a block's MAC already has such an entry, the sync adds nothing and keeps its description, and deleting the block leaves the device blocked on that server until the entry is removed on Windows. Editing a marked entry's description so that it no longer starts with the marker makes it yours. The MAC Blocks tab lists these entries per Windows server, read-only, as the last sync read them (`GET /dhcp/server-groups/{id}/mac-blocks/server-entries`); **Sync leases** on a server reads its list even with nothing blocked. A server whose list could not be read says so.
+
+**Entries written before 1.1.2 are recognised once, by their exact text.** Releases 1.0.0 to 1.1.1 wrote no marker. Their description was the block's description, or its reason when that was empty, of which Windows keeps the first 127 characters. The upgrade records that text for every MAC block that exists at that moment, disabled and expired ones included, and the first successful sync of each Windows server compares it with the server's list. An entry for the same MAC with exactly that text is SpatiumDDI's: it gets the marker (rewritten in place, so the device is never unblocked in between) when the address is blocked then, and is removed when it is not (the block is disabled or expired, or was deleted after the upgrade). A change Windows refuses is tried again at the next sync. The log line `dhcp_mac_blocks_sync` names the MACs in `adopted_entries`. Everything else stays untouched and counts as an entry SpatiumDDI does not recognise, including an entry for a block whose description or reason was edited after it was pushed, and one with other or no text. A hand-added entry whose text is exactly a block's text for that MAC cannot be told from SpatiumDDI's.
+
+**Blocks deleted before the upgrade stay on the server, and take effect.** Releases 1.0.0 to 1.1.1 never managed to remove an entry, so a Windows server can still hold entries for blocks that were deleted long ago. These cannot be recognised: a deleted block leaves nothing to match. Because those releases also left the Deny list disabled, such an entry did nothing until now; once the sync switches the list on for any active block of the group, the device it names is refused a lease again. Check before upgrading with `Get-DhcpServerv4Filter -List Deny`. Afterwards they are listed under **Other entries on the server** on the MAC Blocks tab (after a sync; **Sync leases** reads the list even with nothing blocked). Remove one on the Windows server with `Remove-DhcpServerv4Filter -MacAddress AA-BB-CC-DD-EE-FF`, or in the DHCP console under IPv4 > Filters > Deny.
+
+**The Deny list is switched on for you, and that enforces the other entries too.** Windows ignores the entries of a disabled filter list, and the Deny list is disabled on a new server. When the group has at least one active block, the sync enables it (`Set-DhcpServerv4FilterList -Deny $true`), so every entry already in the list takes effect, not only the new block. Check the list on the server before adding the first block. **Sync leases** warns when the list holds entries SpatiumDDI does not recognise as its own. SpatiumDDI never disables the list again, and never touches the Allow list. Windows does not let one MAC be in both lists, so blocking a MAC that is in the Allow list is refused: the block is not enforced on that server and each sync reports the error until the Allow entry is removed. A change Windows refuses is reported as a sync error.
 
 Group-global is deliberate. Kea supports per-subnet via class/pool pinning; Windows doesn't support per-scope deny at all. A single "this device is bad, nowhere gets to serve it" rule is the usage pattern — per-scope precision is deferred until a concrete need surfaces.
 
@@ -1214,15 +1225,16 @@ Three counters, and only one of them moves:
 | Counter | What it means | Moves here? |
 |---|---|---|
 | per-socket `sk_drops` of the sockets Kea serves from (`/proc/net/udp`; with `dhcp-socket-type: raw`, kea-dhcp4's AF_PACKET sockets, #1283) | the kernel found the receive buffer full and discarded the datagram | **yes** |
-| `pkt4-receive-drop` / `pkt6-receive-drop` | Kea read the packet and discarded it (unparseable, `DROP` class, no subnet) | no |
+| `pkt4-receive-drop` / `pkt6-receive-drop` | Kea read the packet and discarded it (unparseable, `DROP` class, no subnet; on 3.2.1 also a queue eviction) | no |
 | `pkt4-discover-received` vs `pkt4-offer-sent` | Kea answering what it read | always equal |
-| DHCPv4 arrivals − `socket_drop` − `pkt4-received` (#2889) | Kea read the request and then evicted it from its full packet queue | under bursts deeper than the queue — see [the queue below](#keas-packet-queue) |
+| `pkt4-queue-full` (#6297), or on Kea 3.0.x DHCPv4 arrivals − `socket_drop` − `pkt4-received` (#2889) | Kea read the request and then evicted it from its full packet queue | under bursts deeper than the queue — see [the queue below](#keas-packet-queue) |
 
 Verified against kea-dhcp4 3.0.3: a run that lost **9,700** datagrams to
 buffer overflow reported `pkt4-receive-drop = 0` for its entire duration.
 All three are reported per 60 s bucket on `dhcp_metric_sample` as
 `socket_drop`, `queue_evicted` and `receive_drop`. The first two are
-treated as loss; `receive_drop` is not.
+treated as loss; `receive_drop` is not, and the agent takes queue evictions
+out of it, so nothing is counted twice.
 
 > **`receive_drop` is context, not a fault.** Kea counts a packet there when
 > it reads one and throws it away — *including on purpose*. Verified against
@@ -1396,9 +1408,10 @@ you whether you are at the knee where it is worth it.
 *What the queue does.* Under multi-threading, Kea's receive thread puts
 each packet on a queue that the workers take from. When a burst fills the
 queue, Kea evicts the oldest packet to make room. The only trace is a
-debug-level log line. `pkt4-received` is counted by the worker, so an
-evicted request appears in no statistic and no drop counter, and its client
-simply retransmits 4 s later.
+debug-level log line, and the client simply retransmits 4 s later. On Kea
+3.0.x `pkt4-received` is counted by the worker, so an evicted request appears
+in no statistic and no drop counter. Kea 3.2.1 counts it, as `pkt4-queue-full`
+(see below).
 
 *What we measured.* A three-node cluster's relayed load ramp: kea-dhcp4
 3.0.3, a pool of 1, arrival bursts of 2-4 s. Only the queue size changed
@@ -1434,7 +1447,32 @@ burst of 2,521 devices lost 690 requests that way, with `socket_drop`,
 `receive_drop` and `pkt4-received` all silent about them. The size of the
 queue, the worker count and Kea's per-packet logging were left as they
 are (#980 made those calls); the loss is **counted** instead, as
-`queue_evicted`:
+`queue_evicted`.
+
+**Where Kea has `pkt4-queue-full`** (3.2.1, which the images ship) that is
+the number (#6297). Kea counts each evicted packet in `pkt4-received` and in
+`pkt4-receive-drop` as well, so the agent subtracts it from `receive_drop`
+before storing the bucket. Measured: 8,000 DISCOVERs in a burst, 3,119
+answered, `pkt4-queue-full` 4,881, `pkt4-receive-drop` 4,881. A Kea restart or
+`statistic-reset-all` drops that minute's bucket, as for every counter. An
+agent older than this stored those evictions in `receive_drop` and reported
+`queue_evicted` 0; those buckets are not rewritten. kea-dhcp6 has
+`pkt6-queue-full` and behaves the same way, but its statistics are not polled,
+so DHCPv6 evictions are not reported.
+
+`pkt4-queue-full` is not only the queue. Kea 3.2.1 counts there, too, a
+request it throws away because `parked-packet-limit` (default 256, which
+SpatiumDDI does not change) requests are already parked, and an HA pair parks
+a request while the partner takes its lease update. Measured on a
+hot-standby pair: 2,000 REQUESTs with the standby paused,
+`pkt4-queue-full` 1,744 (2,000 less 256), although the 1,024-packet queue is
+not what ran out; the same 2,000 with the standby running added nothing.
+Those are lost requests and the alert fires on them, but the cause is the
+partner, not the CPU.
+
+**On a Kea without the statistic** (3.0.x) it is derived, and the rest of
+this section describes that. The agent decides by whether the statistic is
+there, not by Kea's version.
 
 ```
 queue_evicted = DHCPv4 arrivals − DHCPv4 socket_drop − pkt4-received
@@ -1468,6 +1506,20 @@ fingerprint sniffer, so nothing new is granted. The filter counts:
   evicted;
 - in `udp` mode (`dhcp_socket_mode: relay`) unicast only, because Kea's
   UDP sockets are bound to interface addresses and never see a broadcast.
+
+*Only where Kea has a socket* (#6282). The configuration says which
+interfaces Kea was asked to serve, not which it opened. An interface that
+was down when Kea loaded its configuration, and came up with its addresses
+unchanged, has no socket until something opens one: nothing reads the
+requests that arrive there, and the subtraction counted them as evicted, with
+an alert that blamed the CPU. (A Kea with `pkt4-queue-full` cannot count
+them: it never read them.) An interface is counted only while Kea holds a UDP socket on its address
+and port 67 (`/proc/net/udp`, sockets of the agent's own user; Kea has one
+in both socket modes). Requests on any other interface are not counted as
+loss, and the agent logs `kea_not_listening` with the interface names when
+that set changes. Kea's own log says why it has no socket
+(`DHCPSRV_OPEN_SOCKET_FAIL`). The packet-loss alert does not cover this: an
+operator whose clients on one interface get no address should look there.
 
 > **Why not an nftables counter.** The issue proposed one on the
 > appliance. Reading it needs `CAP_NET_ADMIN`, which neither the DHCP pod
@@ -1532,8 +1584,8 @@ quiet between them, like the gate load) an eviction is counted exactly,
 one bucket after it happened. A delivery path on which Kea
 receives packets the filter does not count can only lower the estimate.
 
-*NULL is unmeasured, as everywhere above.* `queue_evicted` is NULL when
-the agent cannot open the raw socket (no `CAP_NET_RAW`), on a DHCPv6-only
+*NULL is unmeasured, as everywhere above.* A derived `queue_evicted` is NULL
+when the agent cannot open the raw socket (no `CAP_NET_RAW`), on a DHCPv6-only
 server (it counts DHCPv4 only), when `socket_drop` was not measured, and for
 the bucket in which the counting socket was (re)opened because Kea's interfaces, their addresses or the socket mode
 changed. It is also NULL when Kea's interfaces resolve to more than 200
@@ -1612,6 +1664,28 @@ How the kill is seen depends on the deployment:
 > two halves read as one time-ordered stream. See
 > [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
 
+### Interfaces that come and go (#6154)
+
+The agent's passive listeners (new-device watch, DHCP fingerprints, Router
+Advertisements, DISCOVER watch) set to `any` hear every interface but
+loopback, including one added later or one that was down and returns; a named
+interface is heard again when it comes back. A lost interface is logged once
+(`dhcp_listen_interface_lost`, then `dhcp_listen_interface_back`).
+
+Kea opens its own sockets only when it loads a configuration, and skips an
+interface that is down or has no carrier at that moment. Once the interface
+has been usable for 10 seconds, the agent has Kea retry its skipped sockets
+(`interface-add`, sent Kea's own interface list, so the configuration does not
+change), without a reload, so the other sockets, the leases and the HA state are
+untouched. A socket that does not open (UDP 67 held by another process) is
+logged as `dhcp_interface_socket_not_added` and tried again, ever more slowly,
+at most five minutes apart. A changed address set still draws a reload (#4428).
+
+Kea 3.2.1 itself uses a full CPU core once an interface it has a socket on is
+set administratively down or removed, and goes on doing so after the interface
+is up again, until a DHCP packet arrives there or Kea reloads. A lost carrier
+(cable out) does not cause it.
+
 ## 4e. DISCOVER-flood detection (#4737)
 
 One misbehaving device, or a client rotating its MAC, can drain a pool in
@@ -1688,6 +1762,38 @@ MAC-to-port mapping is a later step.
 `find_dhcp_discover_sources` copilot tool list the readings the rule evaluates
 (empty for a server whose agent does not run the watch, which is not the same
 as "no flood").
+
+## 4f. Lease files and power cuts (#6347)
+
+Kea's memfile backend writes its CSV files and never syncs them to disk, so a
+power cut could lose the last half minute of leases, and one just after the
+hourly lease-file cleanup could leave both the live file and its `.2` empty.
+The DHCP agent syncs them: the cleanup's new files as soon as it sees them
+(it looks five times a second), the live file at most every 5 seconds while it
+grows. A cleanup deletes the old files before any sync can happen, so the agent
+also keeps a second name (a hard link, not a copy) for the live file and
+`.2`, `<file>.kept`, and moves it only once the new file is on disk. If a cut
+leaves `.2` or `.completed` empty or all zeros, the container puts the kept
+files back before it starts Kea and logs
+`kea_lease_file_restored`.
+
+The syncing runs in a thread of its own, so a slow or hung disk does not delay
+Kea or the agent's other work; `kea_lease_file_sync_failed` is logged once when
+a sync fails, and `kea_lease_file_keep_failed` once when the filesystem refuses
+the hard link.
+
+**What a power cut can still take:** the leases granted or renewed in about the
+last 5 seconds, longer on a disk that takes longer than that to sync. The kept
+copies are as new as the agent's last sync, so after a restore a lease that was
+released or deleted since then can show again until it expires. On a volume
+without hard links (some network filesystems) there are no kept copies: the
+files are still synced, but a cut in the moments around a cleanup can lose
+every lease. The kept names use extra space only while a new file is not yet on
+disk, or for as long as syncing fails. Damaged files are repaired at the next
+start (see
+[Troubleshooting](../TROUBLESHOOTING.md#the-dhcp-container-keeps-restarting-over-a-damaged-lease-file)).
+
+---
 
 ## 5. DHCP Lease Tracking
 
@@ -1780,6 +1886,20 @@ Each DHCP server is managed by an **SpatiumDDI Agent** — a lightweight sidecar
 2. On config change: agent validates new config, writes to local cache, applies to DHCP daemon
 3. Agent reports lease events back to SpatiumDDI API in real time
 4. Agent writes a "last successful sync" timestamp to local disk
+
+**When the container starts
+([#6308](https://github.com/spatiumnorth/spatiumddi/issues/6308)):**
+Kea comes up on the image's idle configuration, which listens on no
+interface, and answers nobody until the agent has applied the cached bundle
+(or, on a server with no cache, the first one from the control plane). A
+client that renews in that moment hears nothing and asks again. A daemon
+whose control socket does not answer at that moment is asked again after each
+poll of the control plane until it takes the configuration. Before #6308 the
+idle DHCPv4 configuration listened on every interface with no subnet, so
+such a client was refused with a DHCPNAK and dropped its address. A server
+with no usable configuration (never configured, cache lost or refused with no
+previous good one) stays silent, and on the appliance its Kea pod stays not
+Ready.
 
 **When control plane is unreachable:**
 1. Agent detects connectivity failure after 3 consecutive failed polls
@@ -1874,7 +1994,11 @@ the agent's bookkeeping. The `-t` check rejects *without* disturbing the
 running daemon, so Kea itself is fine either way — but the refused document
 has already been written to those paths, and that file is what Kea reads on
 its next start. Leaving it turns a rejected apply into a crash loop the next
-time the container restarts.
+time the container restarts. When there is no previous bundle to re-render
+(or Kea refuses that one too), the file of every daemon that refused the
+render, or that it could not be checked for, is put back as it was: on a
+fresh server the idle configuration that answers nobody
+([#6308](https://github.com/spatiumnorth/spatiumddi/issues/6308)).
 
 Before #882 a refused config was reported as a **success**: the loop advanced
 its etag, called `_record_success()`, logged `dhcp_config_applied` and stamped
@@ -2121,13 +2245,49 @@ When two DHCP server containers serve the same pool, they must not hand the same
 - **Scope changes do not reload Kea (#3790).** Creating, deleting, restoring or editing a scope's pools and reservations on a `hot-standby` pair (or a standalone Kea) is applied in memory through Kea's `subnet_cmds` / `host_cmds` hooks, so the HA state does not move. The two members take a change one after the other (an added subnet reaches the standby first, a deleted one the primary first), so a scope change appears on the primary a poll or two later than on the standby. Any other change still reloads, as does a load-balancing group; see [DHCP_DRIVERS.md](../drivers/DHCP_DRIVERS.md#ha-coordination).
 - **`heartbeat_delay_ms` defaults to 2000** (it was 10000, #3779). Every Kea `config-reload` restarts the HA hook's state machine, and each transition is paced by the heartbeat: measured on a live Kea 3.0.3 pair, a joint reload takes about 4 s out of hot-standby at 2 s and about 21 s at 10 s. The cost is a little more traffic between the members (one small HTTPS request every 2 s, answered by the HA hook's dedicated listener threads rather than the packet workers). Failover does not get more eager: Kea declares communication interrupted only after `max_response_delay_ms` (60000) without any successful exchange with the partner, so a busy member missing a heartbeat or two does not leave hot-standby. Keep `max_response_delay_ms` several times larger than the heartbeat if you tune either. On upgrade, migration `ede3bcd2aff4` moves groups still at exactly 10000 to 2000 (a deliberate 10000 cannot be told apart from the old default); any other value is kept. The agent also reloads only the daemon (dhcp4 / dhcp6) whose document changed, so a v6-only scope change no longer resets v4 HA.
 - Each `DHCPServer` has its own `ha_peer_url` — the listener endpoint the partner calls for heartbeats + lease updates. Empty string for standalone servers.
+- A server's name is its peer name in Kea, except where Kea cannot take it (#6272): a space, tab or newline at either end, a character outside Latin-1 (Chinese, Cyrillic, emoji, a combining accent, a zero-width space) or a newline. The pair then runs under a name derived from it (ends trimmed, those characters left out, part of the server id appended where needed, e.g. `server-1a2b3c4d`), which is what Kea's own logs show. Nothing needs renaming; SpatiumDDI keeps showing the name you typed. The API trims the ends of a name on create and rename and refuses a blank one.
 - A group with **one Kea member** is standalone; HA fields are ignored. A group whose `mode` is `hot-standby` or `load-balancing` with **two Kea members + non-empty `ha_peer_url` on both** renders HA into their configs. A `standalone` group never does, whatever URLs its members carry (#2969): Kea refuses `"mode": "standalone"` and would reject the whole config. The HA listener firewall rule and the `kea_ha_version_skew` pre-flight follow the same rule. A standalone group with two or more Kea members and an active scope has every member serving that scope uncoordinated, and raises the `dhcp_scope_uncoordinated` alert naming the group. A third or later Kea member renders as a `backup` peer (#332): it takes no part in the heartbeat but receives lease updates. **Only members with a URL take part (#3151):** HA renders between the Kea members that have a non-empty `ha_peer_url`, once there are at least two of them. A Kea member without one, in a group where two or more others have one, is **sidelined**: it gets no HA hook and serves none of the group's scopes (no pools, reservations or router advertisements), because serving the group's pools beside a running pair with no lease sync would hand one address to two clients. So assigning a third node to a working pair's group leaves the pair as it was, and the third node serves nothing until you give it a URL (it then joins as a `backup`, or by server order as a partner — see the autofill note below) or move it out. The group API lists it in `ha_sidelined_members` and the group page says "More than two Kea members", naming it. With fewer than two URLs, HA does not render and every member serves the scopes, as before; so if a pair member later leaves a group whose third member has no URL, the remaining two serve uncoordinated until the URL is set (the page then shows "HA is not running").
 - Mixed groups (Kea + Windows DHCP) are **refused** (#1110): creating or moving a server into a group that already has the other kind is a `422`. Kea serves every active scope of its group and cannot coordinate with Windows failover, so a scope both serve would be two uncoordinated DHCP servers. A mixed group that predates the refusal is flagged on the group's Windows failover panel, and each shared scope is reported uncoordinated. Two or more *Windows* members are handled by §15.8.
 
 ### Modes
 
 - **`hot-standby`** — one active peer + one passive standby. The primary serves all clients; the standby takes over on `partner-down`. Secondary peer's role is rendered as `standby` in the HA hook.
-- **`load-balancing`** — both peers active; Kea splits traffic by hash of client identifier. Secondary peer's role is rendered as `secondary`.
+- **`load-balancing`** — both peers active; Kea splits traffic by hash of client identifier. Secondary peer's role is rendered as `secondary`. Every dynamic pool is shared out between the two (below).
+
+#### Load-balancing: each pool is shared out in slices (#6262)
+
+Kea's load balancing decides which server *answers* a client. It does not decide which addresses that server may offer: with one shared pool, two new clients that arrive together can be offered the same address, and Kea's own manual requires the pool to be divided. The agent does this when it renders the config, so the pool in SpatiumDDI stays one pool, with one occupancy figure:
+
+- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address.
+- Why slices and not two halves: a server with one shared pool hands addresses out from the low end, so a pair that has been running has its leases there. Cut in two, the lower half would be full and the upper one empty right after the upgrade. With slices both servers keep about the same number of free addresses however full the pool is.
+- A server only chooses from its own slices when it answers a **DHCPDISCOVER**. A **DHCPREQUEST** (renew, rebind, or a client rebooting with the address it remembers) may use any of them, so a lease taken before the upgrade keeps its address.
+- In `partner-down` or maintenance the surviving server serves both shares and renews every lease.
+
+In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
+
+What this costs, compared with one shared pool:
+
+- **One server's share can run out while the other's is free.** Which share a new client is offered from depends on its identifier, so a client whose share is full gets no offer, in normal operation and in `partner-down` alike. The other server does not take it over, however often it retries (the `secs` field, `max-ack-delay` and `max-unacked-clients` only count while the two servers have lost contact): it is served once an address in its own share frees up. Leave spare room in a load-balancing pool. In a pool of two or three addresses, a given client can use only one or two of them.
+
+  How full a pool can get before a device is refused (chance that at least one device is turned away, with random client identifiers):
+
+  | Pool size | Under 1 % up to | 10 % at | With as many devices as addresses, turned away on average |
+  |---|---|---|---|
+  | 20 | 60 % | 75 % | 2 |
+  | 100 | 75 % | 86 % | 4 |
+  | 250 | 85 % | 91 % | 6 |
+  | 1,000 | 90 % | 95 % | 13 |
+- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool you resize past one of the sizes above. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
+
+Pools that are **not** split:
+
+- A pool of one address. Both servers can offer it.
+- A pool you already divided by hand with a client class that is `HA_<server name>`, or that tests `member('HA_<server name>')`. It is rendered as you wrote it.
+- A pool restricted to a class SpatiumDDI cannot combine with the server's: a class with no match expression (assigned only by reservations), or a name that is not one of the group's classes or a Kea built-in. The agent logs `kea_ha_pool_not_split`, and two clients of that class can still be offered one address.
+
+A restricted pool that is split shows up in Kea as two classes, `SPATIUM_HA1_<class>` and `SPATIUM_HA2_<class>`, each requiring your class and the server's share.
+
+Both members have to run an agent that splits. During an upgrade of the pair, while one member still offers from the whole pool, the same address can still be given twice. `hot-standby` and standalone servers are rendered as before.
 
 ### What the agent ships
 
@@ -2269,6 +2429,10 @@ While the scheduled pull (or another Sync) is reconciling the same server, `sync
 ### 15.5 Scope auto-import
 
 The first lease pull against a Windows DHCP server also imports its scopes — scopes found on the server but not in SpatiumDDI are created with their options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
+
+### 15.5a When a write fails
+
+A scope, reservation or exclusion save that Windows refuses changes nothing: SpatiumDDI reads each target before writing and puts back what a failed write had already changed, on every server of the group. The error says if a server could not be put back or checked (#6182). An IP address import works row by row: a row whose reservation Windows refuses is not stored as Static DHCP (a new address is stored as `allocated`, an existing one keeps its earlier status and MAC), and the row is listed in the result's errors (#6177).
 
 ### 15.6 Not yet (Path B full CRUD)
 
@@ -2425,6 +2589,9 @@ rule here has been surfaced to an operator, not just silently logged.
   more Kea members is served by every member independently, with no
   lease coordination; the UI flags an enabled stateful one `v6: no HA`. DHCPv6 HA is
   [#1258](https://github.com/spatiumnorth/spatiumddi/issues/1258).
+- **Load-balancing shares out every dynamic pool** between the two
+  partners (#6262, see §14). One server's share can fill while the
+  other's is free.
 - **Two HA partners.** `libdhcp_ha.so` pairs two servers; a third or
   later Kea member renders as a `backup` peer (#332), which receives
   lease updates but takes no part in the heartbeat.

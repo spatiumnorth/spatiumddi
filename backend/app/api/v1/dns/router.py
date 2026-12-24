@@ -91,10 +91,13 @@ from app.core.responses import CsvResponse, DnsZoneResponse, ZipResponse
 from app.core.stored_secret_guard import (
     VERIFY_TLS_DEFAULTS,
     WINRM_TLS_DEFAULTS,
+    checked_credential_block,
     require_secret_for_changed_connection,
+    require_secret_for_new_winrm_port,
     require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
+    winrm_port,
 )
 from app.core.update_nulls import apply_clear_list, changed_keys, resolve_update_changes
 from app.drivers._winrm import validate_transport, winrm_settings_diff
@@ -145,6 +148,7 @@ from app.models.dns import (
     dnssec_algorithm_name,
 )
 from app.models.metrics import DNSMetricSample
+from app.services.agents.config_apply import held_zone_state
 from app.services.agents.container_oom import daemon_reported_by
 from app.services.agents.daemon_state import is_not_serving
 from app.services.agents.memory_status import (
@@ -230,6 +234,7 @@ from app.services.dns.new_object_defaults import (
     default_zone_ttl,
     load_dns_defaults,
 )
+from app.services.dns.ns_address import apex_ns_warning
 from app.services.dns.powerdns_alias import (
     ALIAS_NO_FORWARDER_MESSAGE,
     alias_resolver,
@@ -244,6 +249,7 @@ from app.services.dns.record_ops import (
     enqueue_record_ops_bulk,
     queued_op_counts,
     record_op_payload,
+    refused_zone_changes,
 )
 from app.services.dns.resolver_presets import (
     all_presets,
@@ -1103,6 +1109,11 @@ class ServerUpdate(BaseModel):
     # Cloud DNS driver credentials (issue #37). Same contract as the
     # windows block: None = leave alone, {} = clear, dict = replace.
     cloud_credentials: dict[str, Any] | None = None
+
+    @field_validator("windows_credentials")
+    @classmethod
+    def _well_formed_block(cls, v: Any) -> Any:
+        return checked_credential_block(WindowsCredentialsInput, v)
 
     @field_validator("driver")
     @classmethod
@@ -2456,6 +2467,10 @@ class RecordResponse(BaseModel):
     # Always None for agent-based groups (their ops apply asynchronously
     # by design) and on a clean agentless apply.
     provider_warning: str | None = None
+    # #6242 — set on a create / update that leaves an apex NS record of a
+    # BIND9 zone with no address inside the zone. The record is saved, but
+    # BIND does not serve it until the address exists.
+    zone_warning: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -3486,6 +3501,17 @@ async def update_server(
                 changes["status"] = "syncing"
         else:
             changes["status"] = "disabled"
+    # The stored credential belongs to the driver it was entered for (a WinRM
+    # login or an API token), so a driver switch drops it instead of keeping it
+    # to be sent wherever a later edit points; the new driver's is entered as
+    # on create (as for DHCP servers, #5136, #5137).
+    target_driver = body.driver or server.driver
+    driver_switched = target_driver != server.driver
+    # A credential block of a driver the server does not have is ignored: it
+    # must neither count as sending the stored credential again nor change the
+    # stored blob's settings. ``{}`` (clear) is honoured for any driver.
+    if target_driver != "windows_dns" and body.windows_credentials not in (None, {}):
+        body = body.model_copy(update={"windows_credentials": None})
     require_secret_with_destination_change(
         server,
         {
@@ -3495,7 +3521,7 @@ async def update_server(
         },
         destination=("host", "port"),
         secrets={
-            "credentials": server.credentials_encrypted,
+            "credentials": None if driver_switched else server.credentials_encrypted,
             "api_key": server.api_key_encrypted,
         },
     )
@@ -3513,6 +3539,10 @@ async def update_server(
         # A re-render still owed from an earlier re-enable is owed again,
         # from the next one; nothing is done for a disabled server.
         server.zone_resync_pending_since = None
+
+    if driver_switched and server.credentials_encrypted:
+        server.credentials_encrypted = None
+        changes["credentials_cleared_on_driver_switch"] = True
 
     # Credentials contract matches DHCP:
     #   None → leave alone, {} → clear, partial dict → decrypt-merge-reencrypt
@@ -3533,6 +3563,7 @@ async def update_server(
                     secret="password",
                     defaults=WINRM_TLS_DEFAULTS,
                 )
+                require_secret_for_new_winrm_port(existing, patch)
                 before_creds = dict(existing)
                 existing.update(patch)
                 server.credentials_encrypted = encrypt_dict(existing)
@@ -3967,9 +3998,16 @@ async def test_windows_credentials_endpoint(
                 )
             existing = decrypt_dict(srv.credentials_encrypted)
             require_secret_for_changed_connection(
-                SimpleNamespace(**{**WINRM_TLS_DEFAULTS, **existing, "host": srv.host}),
-                {**creds, "host": body.host},
-                destination=("host",),
+                SimpleNamespace(
+                    **{
+                        **WINRM_TLS_DEFAULTS,
+                        **existing,
+                        "host": srv.host,
+                        "winrm_port": winrm_port(existing),
+                    }
+                ),
+                {**creds, "host": body.host, "winrm_port": winrm_port({**existing, **creds})},
+                destination=("host", "winrm_port"),
                 secrets={"password": existing.get("password")},
             )
             existing.update(creds)
@@ -4224,6 +4262,14 @@ def _infer_zone_kind(name: str, is_reverse: bool | None) -> str:
     return "forward"
 
 
+def _skipped_zone_label(server: DNSServer, name: str, meta: dict[str, Any]) -> str:
+    """A zone Sync leaves alone, with why for the Windows zone kinds (#6164)."""
+    if server.driver != "windows_dns":
+        return name
+    kind = str(meta.get("zone_type") or "non-primary").lower()
+    return f"{name} ({kind} zone on the server)"
+
+
 async def _sync_single_server(
     db: DB,
     server: DNSServer,
@@ -4311,7 +4357,7 @@ async def _sync_single_server(
             # server only transfers or forwards. Absent key = adoptable, so
             # every other driver is unaffected.
             if meta.get("manageable") is False:
-                zones_skipped_system.append(name)
+                zones_skipped_system.append(_skipped_zone_label(server, name, meta))
                 continue
             is_reverse = bool(meta.get("is_reverse_lookup"))
             kind = _infer_zone_kind(name, is_reverse)
@@ -4435,6 +4481,15 @@ async def _sync_single_server(
                 continue
             # #3758 — forward / stub zones aren't held authoritatively; skip.
             if non_authoritative_reason(zone) is not None:
+                continue
+            # #6164 — an earlier version imported Windows secondary, stub and
+            # forwarder zones as primary. Nothing is written to or read from
+            # one; deleting it here leaves it on the server.
+            meta = zone_meta_by_name.get(zone.name.rstrip("."), {})
+            if server.driver == "windows_dns" and meta.get("manageable") is False:
+                zones_skipped_system.append(
+                    _skipped_zone_label(server, zone.name.rstrip("."), meta)
+                )
                 continue
             result = await sync_zone_with_server(db, zone, apply=True, server=server)
             await db.commit()
@@ -7326,6 +7381,17 @@ async def get_zone(
     return await _zone_out(db, await _require_zone(group_id, zone_id, db, current_user))
 
 
+class RefusedChange(BaseModel):
+    """A record change a server has not taken: it answered with an error and
+    the change is retried, or (the apex NS only) gave up (#6242)."""
+
+    name: str
+    record_type: str
+    op: str
+    error: str
+    state: str
+
+
 class ServerZoneStateEntry(BaseModel):
     server_id: uuid.UUID
     server_name: str
@@ -7349,6 +7415,11 @@ class ServerZoneStateEntry(BaseModel):
     # secondary / stub zone holds a copy (its serial is its primary's, not
     # ours) and no op is pending. False when it has not reported.
     in_sync: bool = False
+    # #6242 — ``last_good`` / ``not_served`` when the server's last apply held
+    # this zone back (BIND9), ``unknown`` when its report was cut short before
+    # it could say, else null.
+    held: Literal["last_good", "not_served", "unknown"] | None = None
+    refused_changes: list[RefusedChange] = []
 
 
 class ServerZoneStateResponse(BaseModel):
@@ -7397,6 +7468,13 @@ async def get_zone_server_state(
     }
 
     queued = await queued_op_counts(db, server_ids=[s.id for s in servers], zone_names=[zone.name])
+    # These name records, so they also need ``read`` on ``dns_record``, which
+    # the route's own types (zone, group) do not ask for.
+    refused = (
+        await refused_zone_changes(db, [s.id for s in servers], zone.name)
+        if type_level_allows(current_user, "read", "dns_record")
+        else {}
+    )
 
     entries: list[ServerZoneStateEntry] = []
     all_in_sync = True
@@ -7434,6 +7512,17 @@ async def get_zone_server_state(
                 freshness=freshness,
                 counted=freshness == "ok",
                 in_sync=entry_in_sync,
+                held=held_zone_state(srv.config_apply_status, srv.config_apply_error, zone.name),
+                refused_changes=[
+                    RefusedChange(
+                        name=(op.record or {}).get("name") or "@",
+                        record_type=(op.record or {}).get("type") or "",
+                        op=op.op,
+                        error=op.last_error or "",
+                        state=op.state,
+                    )
+                    for op in refused.get(srv.id, [])
+                ],
             )
         )
         if freshness in ("paused", "disabled"):
@@ -10397,6 +10486,8 @@ class ApplyTemplateResult(BaseModel):
     present: int
     skipped: list[ApplyTemplateItem]
     target_serial: int | None
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 async def _classify_template_for_zone(
@@ -10645,6 +10736,7 @@ async def apply_template(
         present=present,
         skipped=skipped,
         target_serial=result.target_serial,
+        zone_warning=result.zone_warning,
     )
 
 
@@ -10877,6 +10969,7 @@ async def _push_zone_to_agentless_servers(
         CloudDNSDriverBase,
     )
     from app.drivers.dns.base import RecordData  # noqa: PLC0415
+    from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
 
     # ``group_id`` overrides the zone's own when the caller needs to drive
     # a group the zone is not (yet / no longer) in — the #935 move pushes a
@@ -10911,6 +11004,12 @@ async def _push_zone_to_agentless_servers(
     targets = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
     if not targets:
         return []
+    # #6170 — refused here with a 422; the driver refuses it again for the
+    # paths that do not come through this function.
+    if op == "create" and any(s.driver == "windows_dns" for s in targets):
+        refusal = zone_type_refusal(zone.zone_type)
+        if refusal:
+            raise HTTPException(status_code=422, detail=refusal)
 
     # On delete, cloud providers that must empty a zone before deleting
     # it scope that emptying to the records SpatiumDDI manages — the
@@ -11891,6 +11990,7 @@ async def create_record(
     # itself is rescheduled with backoff; see record_ops).
     provider_warning = _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    zone_warning = await apex_ns_warning(db, zone, [(record.name, record.record_type)])
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -11910,6 +12010,7 @@ async def create_record(
     # outcome is only known now.
     provider_warning = provider_warning or _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    record.zone_warning = zone_warning  # type: ignore[attr-defined]
     await attach_record_icons(db, [record])
     return record
 
@@ -12121,6 +12222,13 @@ async def update_record(
     # silently audited as success.
     provider_warning = _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    zone_warning = (
+        await apex_ns_warning(
+            db, zone, [(before_name, record.record_type), (record.name, record.record_type)]
+        )
+        if zone is not None
+        else None
+    )
 
     db.add(
         AuditLog(
@@ -12145,6 +12253,7 @@ async def update_record(
         next((o for o in rename_ops if o.last_error), None) or op
     )
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    record.zone_warning = zone_warning  # type: ignore[attr-defined]
     await attach_record_icons(db, [record])
     return record
 
@@ -12734,6 +12843,9 @@ class BulkDeleteRecordsResponse(BaseModel):
     # its op row with backoff; until it lands the provider keeps serving
     # them. Always None for agent-based groups.
     provider_warning: str | None = None
+    # #6242 — see ``RecordResponse.zone_warning``: the delete took the last
+    # address an apex NS record needs.
+    zone_warning: str | None = None
 
 
 @router.post(
@@ -12907,10 +13019,15 @@ async def bulk_delete_records(
             await db.delete(rec)
         if render_guard is not None:
             await render_guard.check(db, f"delete these view-scoped records in {zone.name!r}")
+        await db.flush()
+        zone_warning = await apex_ns_warning(
+            db, zone, [(r.name, r.record_type) for r in dispatched]
+        )
         await db.commit()
         return BulkDeleteRecordsResponse(
             deleted=len(dispatched),
             skipped=skipped,
+            zone_warning=zone_warning,
             provider_warning=_agentless_batch_warning([o for o in op_rows if o is not None]),
         )
 
@@ -12937,10 +13054,13 @@ async def bulk_delete_records(
         )
     if render_guard is not None:
         await render_guard.check(db, f"delete these view-scoped records in {zone.name!r}")
+    await db.flush()
+    zone_warning = await apex_ns_warning(db, zone, [(r.name, r.record_type) for r in dispatched])
     await db.commit()
     return BulkDeleteRecordsResponse(
         deleted=len(dispatched),
         skipped=skipped,
+        zone_warning=zone_warning,
         deletion_batch_id=batch.batch_id if dispatched else None,
         provider_warning=_agentless_batch_warning([o for o in op_rows if o is not None]),
     )
@@ -12991,6 +13111,8 @@ class BulkCreateRecordsResponse(BaseModel):
     created: int
     skipped: list[dict[str, str]]  # each: {name, record_type, value, reason}
     target_serial: int | None
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 @router.post(
@@ -13174,6 +13296,7 @@ async def _bulk_create_records(
         for rec in records
     ]
     await enqueue_record_ops_bulk(db, zone, ops)
+    zone_warning = await apex_ns_warning(db, zone, [(r.name, r.record_type) for r in records])
 
     db.add(
         AuditLog(
@@ -13198,7 +13321,10 @@ async def _bulk_create_records(
     )
     await db.commit()
     return BulkCreateRecordsResponse(
-        created=len(records), skipped=skipped, target_serial=target_serial
+        created=len(records),
+        skipped=skipped,
+        target_serial=target_serial,
+        zone_warning=zone_warning,
     )
 
 
@@ -13280,6 +13406,8 @@ class ImportCommitResponse(BaseModel):
     # ops apply asynchronously by design.
     provider_warning: str | None = None
     skipped: list[str] = Field(default_factory=list)
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 def _resolve_zone_name(body: ImportPreviewRequest, existing_zone: DNSZone | None) -> str:
@@ -13671,6 +13799,8 @@ async def import_zone_commit(
     target_serial, op_rows, provider_warning = await _queue_import_ops(
         db, zone, deletes=delete_payloads, updates=update_rows, creates=create_rows
     )
+    await db.flush()
+    zone_warning = await apex_ns_warning(db, zone)
 
     db.add(
         AuditLog(
@@ -13745,6 +13875,7 @@ async def import_zone_commit(
         conflict_strategy=body.conflict_strategy,
         provider_warning=provider_warning,
         skipped=diff.skipped,
+        zone_warning=zone_warning,
     )
 
 
@@ -13999,6 +14130,8 @@ class SheetImportCommitResponse(BaseModel):
     skipped: list[SheetRowIssue] = Field(default_factory=list)
     target_serial: int | None = None
     provider_warning: str | None = None
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 def _validation_message(exc: ValidationError) -> str:
@@ -14427,6 +14560,8 @@ async def import_zone_spreadsheet_commit(
     target_serial, op_rows, provider_warning = await _queue_import_ops(
         db, zone, deletes=delete_payloads, updates=update_rows, creates=create_rows
     )
+    await db.flush()
+    zone_warning = await apex_ns_warning(db, zone)
 
     db.add(
         AuditLog(
@@ -14480,6 +14615,7 @@ async def import_zone_spreadsheet_commit(
         skipped=[_sheet_issue(i) for i in plan.skipped],
         target_serial=target_serial,
         provider_warning=provider_warning,
+        zone_warning=zone_warning,
     )
 
 

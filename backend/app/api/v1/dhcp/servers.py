@@ -31,15 +31,18 @@ from app.core.ssrf import assert_safe_target
 from app.core.stored_secret_guard import (
     VERIFY_TLS_DEFAULTS,
     WINRM_TLS_DEFAULTS,
+    checked_credential_block,
     require_secret_for_changed_connection,
+    require_secret_for_new_winrm_port,
     require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
+    winrm_port,
 )
 from app.core.update_nulls import changed_keys, snapshot
 from app.drivers._winrm import validate_transport, winrm_settings_diff
 from app.drivers.dhcp import is_agentless, is_cloud, is_read_only
-from app.drivers.dhcp.base import MACBlockDef
+from app.drivers.dhcp.base import MACBlockDef, MACSyncError
 from app.drivers.dhcp.fortigate import test_fortigate_credentials
 from app.drivers.dhcp.registry import _DRIVERS as _DHCP_DRIVERS
 from app.drivers.dhcp.registry import CLOUD_DHCP_DRIVERS, get_driver
@@ -65,6 +68,7 @@ from app.services.appliance.ownership import owning_appliance_for_dhcp_server
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
+from app.services.dhcp.deny_filter import deny_state, other_entries_warning
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.stats import (
@@ -191,6 +195,11 @@ class ServerUpdate(BaseModel):
     # leave, ``{}`` = clear, dict = decrypt-merge-reencrypt (so vdom /
     # verify_tls can change without re-typing the token).
     cloud_credentials: dict[str, Any] | None = None
+
+    @field_validator("windows_credentials")
+    @classmethod
+    def _well_formed_block(cls, v: Any) -> Any:
+        return checked_credential_block(WindowsCredentialsInput, v)
 
     @field_validator("driver")
     @classmethod
@@ -636,11 +645,24 @@ async def list_servers(db: DB, _: CurrentUser) -> list[ServerResponse]:
     return [ServerResponse.from_model(s) for s in res.scalars().all()]
 
 
-@router.post("", response_model=ServerResponse, status_code=status.HTTP_201_CREATED)
-async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerResponse:
-    existing = await db.execute(select(DHCPServer).where(DHCPServer.name == body.name))
+async def _checked_server_name(db: DB, name: str) -> str:
+    """A name typed for a server, trimmed: 422 when blank, 409 when taken.
+
+    #6272: a space left at either end is never meant, and Kea cannot take one in
+    a failover pair's peer names.
+    """
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="A DHCP server needs a name")
+    existing = await db.execute(select(DHCPServer).where(DHCPServer.name == name))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="A DHCP server with that name exists")
+    return name
+
+
+@router.post("", response_model=ServerResponse, status_code=status.HTTP_201_CREATED)
+async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerResponse:
+    body = body.model_copy(update={"name": await _checked_server_name(db, body.name)})
 
     await _assert_driver_mix_allowed(db, body.server_group_id, body.driver)
     await _assert_group_options_servable(db, body.server_group_id, body.driver)
@@ -728,9 +750,9 @@ def _queue_first_health_check(server_id: uuid.UUID) -> None:
         logger.warning("dhcp_first_health_check_not_queued", server_id=str(server_id))
 
 
-def _require_secret_for_weaker_server_tls(server: DHCPServer, body: Any) -> None:
+def _require_secret_for_blob_change(server: DHCPServer, body: Any) -> None:
     """422 when an edit keeps the stored WinRM password or FortiGate token but
-    checks the connection less strictly."""
+    moves the WinRM port or checks the connection less strictly."""
     from app.core.crypto import decrypt_dict  # noqa: PLC0415
 
     windows = body.windows_credentials
@@ -751,6 +773,7 @@ def _require_secret_for_weaker_server_tls(server: DHCPServer, body: Any) -> None
             secret="password",
             defaults=WINRM_TLS_DEFAULTS,
         )
+        require_secret_for_new_winrm_port(stored, windows.model_dump(exclude_none=True))
     if body.cloud_credentials:
         require_secret_for_weaker_tls(
             stored,
@@ -790,6 +813,13 @@ async def update_server(
     clear_group = "server_group_id" in body.model_fields_set and body.server_group_id is None
     if clear_group:
         changes["server_group_id"] = None
+    # #6272 — only a name that changes is checked, so an edit of another field
+    # sends a stored name back as it is, whatever it holds.
+    if body.name is not None and body.name != s.name:
+        if body.name.strip() == s.name:
+            del changes["name"]
+        else:
+            changes["name"] = await _checked_server_name(db, body.name)
     target_group = changes.get("server_group_id", s.server_group_id)
     target_driver = changes.get("driver", s.driver)
     if target_group != s.server_group_id or target_driver != s.driver:
@@ -811,6 +841,15 @@ async def update_server(
     # chosen driver's fields, so a driver switch drops it instead of asking for
     # it on a move (#5136, #5137); the new driver's are entered as on create.
     driver_switched = target_driver != s.driver
+    # A credential block of a driver the server does not have is ignored: it
+    # must neither count as sending the stored credential again nor change the
+    # stored blob's settings. ``{}`` (clear) is honoured for any driver.
+    if target_driver != "windows_dhcp" and isinstance(
+        body.windows_credentials, WindowsCredentialsInput
+    ):
+        body = body.model_copy(update={"windows_credentials": None})
+    if target_driver not in CLOUD_DHCP_DRIVERS and body.cloud_credentials:
+        body = body.model_copy(update={"cloud_credentials": None})
     require_secret_with_destination_change(
         s,
         {
@@ -821,7 +860,7 @@ async def update_server(
         secrets={"credentials": None if driver_switched else s.credentials_encrypted},
     )
     if not driver_switched:
-        _require_secret_for_weaker_server_tls(s, body)
+        _require_secret_for_blob_change(s, body)
     before = snapshot(s, changes)
     for k, v in changes.items():
         setattr(s, k, v)
@@ -941,6 +980,8 @@ async def update_server(
     )
     if clear_group:
         audit_payload["server_group_id"] = None
+    if "name" in changes:
+        audit_payload["name"] = changes["name"]
     if appliance_repointed_id is not None:
         audit_payload["appliance_repointed_id"] = str(appliance_repointed_id)
     if "windows_credentials_set" in changes:
@@ -1146,9 +1187,16 @@ async def test_windows_credentials_endpoint(
                 )
             existing = decrypt_dict(s.credentials_encrypted)
             require_secret_for_changed_connection(
-                SimpleNamespace(**{**WINRM_TLS_DEFAULTS, **existing, "host": s.host}),
-                {**creds, "host": body.host},
-                destination=("host",),
+                SimpleNamespace(
+                    **{
+                        **WINRM_TLS_DEFAULTS,
+                        **existing,
+                        "host": s.host,
+                        "winrm_port": winrm_port(existing),
+                    }
+                ),
+                {**creds, "host": body.host, "winrm_port": winrm_port({**existing, **creds})},
+                destination=("host", "winrm_port"),
                 secrets={"password": existing.get("password")},
             )
             existing.update(creds)
@@ -1437,12 +1485,30 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             )
             for r in mb_rows
         ]
+        # Called with no blocks too, unlike the periodic task (#4759): it
+        # removes only what SpatiumDDI added, and reads the other entries for
+        # the MAC Blocks page.
+        if desired:
+            # Set before the call: a partly refused change has still pushed
+            # entries that a later unblock must remove.
+            s.mac_blocks_pushed = True
         try:
             driver = get_driver(s.driver)
-            mac_added, mac_removed = await driver.sync_mac_blocks(s, desired=desired)
-            s.mac_blocks_pushed = bool(desired)
+            outcome = await driver.sync_mac_blocks(s, desired=desired)
         except Exception as exc:  # noqa: BLE001 — don't fail the lease sync
             result.errors.append(f"sync_mac_blocks failed: {exc}")
+            seen = exc.result if isinstance(exc, MACSyncError) else None
+            s.deny_filter_state = deny_state(s.deny_filter_state, seen, str(exc))
+            if seen is not None:
+                s.deny_legacy_blocks = list(seen.legacy_pending) or None
+        else:
+            mac_added, mac_removed = outcome.added, outcome.removed
+            s.mac_blocks_pushed = bool(desired)
+            s.deny_filter_state = deny_state(s.deny_filter_state, outcome, None)
+            s.deny_legacy_blocks = list(outcome.legacy_pending) or None
+            warning = other_entries_warning(s.name, outcome)
+            if warning:
+                result.warnings.append(warning)
 
     write_audit(
         db,
@@ -1939,7 +2005,7 @@ class DHCPRateBucket(BaseModel):
     # CPU; ``receive_drop`` stays at 0 through exactly that failure.
     socket_drop: int | None = None
     # #2889 — DHCPv4 requests Kea read and then evicted from its packet
-    # queue under a burst. Loss like ``socket_drop``; no Kea counter sees it.
+    # queue under a burst. Loss like ``socket_drop``.
     queue_evicted: int | None = None
 
 
