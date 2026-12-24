@@ -30,6 +30,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
@@ -106,16 +107,20 @@ class AlertRule(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # on Subnet to watch (``pci_scope`` | ``hipaa_scope`` |
     # ``internet_facing``). ``change_scope`` filters which audit-log
     # actions count (``any_change`` | ``create`` | ``delete``).
-    # ``last_scanned_audit_at`` is the high-water mark; the evaluator
-    # only fires for audit rows whose ``timestamp`` is strictly greater.
-    # NULL on a fresh rule means "never scanned" — the evaluator
-    # initialises it to NOW() on its first pass so historical audit
-    # rows don't retroactively page the operator.
+    # ``last_scanned_audit_seq`` is the high-water mark; the evaluator
+    # only reads audit rows whose ``seq`` is greater (#6409: ``seq``
+    # follows commit order, ``timestamp`` does not).
+    # ``last_scanned_audit_at`` says when the evaluator got that far. NULL
+    # on a fresh rule means "never scanned": the first pass marks the
+    # newest row as read so historical audit rows don't retroactively page
+    # the operator. A rule with a time and no ``seq`` was last evaluated by
+    # an earlier release, and the evaluator derives the ``seq`` from the time.
     classification: Mapped[str | None] = mapped_column(String(30), nullable=True)
     change_scope: Mapped[str | None] = mapped_column(String(20), nullable=True)
     last_scanned_audit_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    last_scanned_audit_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     # Severity (info | warning | critical). Maps to a syslog severity on
     # delivery and drives UI colour.

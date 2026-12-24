@@ -1002,8 +1002,8 @@ _COMPLIANCE_CHANGE_AUTO_RESOLVE_HOURS = 24
 
 # Cap the audit-row scan per pass — guards against a runaway backfill
 # if a rule sat disabled for a long time then got flipped on. The
-# watermark advances by however many rows we processed, so the next
-# tick picks up where this one left off.
+# watermark stops at the last row of a full batch, so the next tick
+# picks up where this one left off.
 _COMPLIANCE_CHANGE_SCAN_LIMIT = 1000
 
 # Rule ids already warned about for a missing/unknown classification
@@ -6380,6 +6380,25 @@ async def _resolve_compliance_subnet(
     return None
 
 
+async def _compliance_cursor(db: AsyncSession, rule: AlertRule, newest_seq: int) -> int:
+    """The ``audit_log.seq`` the rule has read up to (#6409).
+
+    Stored on the rule. It is worked out from the older timestamp marker
+    when there is none yet (a rule last evaluated by an earlier release),
+    or when it lies past the newest row (an ``audit_log`` restored from an
+    older backup).
+    """
+    cursor = rule.last_scanned_audit_seq
+    if cursor is not None and cursor <= newest_seq:
+        return cursor
+    first_unread = (
+        await db.execute(
+            select(func.min(AuditLog.seq)).where(AuditLog.timestamp > rule.last_scanned_audit_at)
+        )
+    ).scalar()
+    return newest_seq if first_unread is None else first_unread - 1
+
+
 async def _evaluate_compliance_change_rule(
     db: AsyncSession,
     rule: AlertRule,
@@ -6391,10 +6410,15 @@ async def _evaluate_compliance_change_rule(
 
     State model:
 
-    * ``rule.last_scanned_audit_at`` is the high-water mark. NULL on
-      a fresh rule means "never scanned" — we stamp it to ``now()``
-      on the first pass so historical rows don't retro-fire when an
-      operator first enables the rule.
+    * ``rule.last_scanned_audit_seq`` is the high-water mark: the
+      ``audit_log.seq`` read up to. ``seq`` is drawn under the audit
+      chain's lock, which a writer holds until it commits, so rows become
+      visible in ``seq`` order and none can appear behind the mark. Their
+      ``timestamp`` has no such order (#6409).
+    * ``rule.last_scanned_audit_at`` is NULL on a fresh rule, meaning
+      "never scanned": the first pass marks the newest row as read, so
+      historical rows don't retro-fire when an operator first enables the
+      rule.
     * Each audit row that matches opens one ``AlertEvent`` keyed by
       the audit row's UUID, so re-running the evaluator is idempotent.
     * Open events auto-resolve after
@@ -6449,23 +6473,28 @@ async def _evaluate_compliance_change_rule(
             ev.resolved_at = now
             resolved += 1
 
-    # Watermark — first run baselines to ``now`` and exits without
-    # firing on history.
+    # Read before the scan and used as its upper bound: everything up to it
+    # is committed, so the mark can move there when the scan finds nothing.
+    newest_seq = (await db.execute(select(func.max(AuditLog.seq)))).scalar() or 0
+
+    # First run baselines to the newest row and exits without firing on
+    # history.
     if rule.last_scanned_audit_at is None:
+        rule.last_scanned_audit_seq = newest_seq
         rule.last_scanned_audit_at = now
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
-    watermark = rule.last_scanned_audit_at
+    cursor = await _compliance_cursor(db, rule, newest_seq)
 
     audit_rows = (
         (
             await db.execute(
                 select(AuditLog)
-                .where(AuditLog.timestamp > watermark)
+                .where(AuditLog.seq > cursor, AuditLog.seq <= newest_seq)
                 .where(AuditLog.action.in_(actions))
                 .where(AuditLog.resource_type.in_(_COMPLIANCE_RESOURCE_TYPES))
                 .where(AuditLog.result == "success")
-                .order_by(AuditLog.timestamp)
+                .order_by(AuditLog.seq)
                 .limit(_COMPLIANCE_CHANGE_SCAN_LIMIT)
             )
         )
@@ -6473,26 +6502,38 @@ async def _evaluate_compliance_change_rule(
         .all()
     )
 
+    # A full batch stops at its last row; anything less has read everything.
+    # ``last_scanned_audit_at`` moves along for the API, and for an earlier
+    # release, which reads only that.
+    if len(audit_rows) == _COMPLIANCE_CHANGE_SCAN_LIMIT:
+        rule.last_scanned_audit_seq = audit_rows[-1].seq
+        rule.last_scanned_audit_at = audit_rows[-1].timestamp
+    else:
+        rule.last_scanned_audit_seq = newest_seq
+        rule.last_scanned_audit_at = now
+
     if not audit_rows:
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
     label = _CLASSIFICATION_LABEL.get(classification, classification)
 
-    # Index existing events for this rule keyed by audit row UUID so
-    # repeated passes don't double-fire. Compliance events use the
-    # audit row's UUID as the subject_id, so the open-event index is
-    # also the dedup index.
-    existing_event_subjects = {
-        ev.subject_id
-        for ev in (await db.execute(select(AlertEvent).where(AlertEvent.rule_id == rule.id)))
+    # Compliance events use the audit row's UUID as the subject_id, so a row
+    # read a second time (the first pass after an upgrade) doesn't fire
+    # again, resolved events included.
+    existing_event_subjects = set(
+        (
+            await db.execute(
+                select(AlertEvent.subject_id).where(
+                    AlertEvent.rule_id == rule.id,
+                    AlertEvent.subject_id.in_([str(row.id) for row in audit_rows]),
+                )
+            )
+        )
         .scalars()
         .all()
-    }
+    )
 
-    last_seen_ts = watermark
     for row in audit_rows:
-        last_seen_ts = row.timestamp
-
         if str(row.id) in existing_event_subjects:
             continue
 
@@ -6559,11 +6600,6 @@ async def _evaluate_compliance_change_rule(
             delivered_webhook += 1
         if dm:
             delivered_smtp += 1
-
-    # Advance watermark past the last row we examined regardless of
-    # whether it matched — we don't want to re-scan the same window
-    # next pass.
-    rule.last_scanned_audit_at = last_seen_ts
 
     return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
