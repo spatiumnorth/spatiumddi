@@ -615,6 +615,18 @@ export interface DnsSyncStale {
   ip_id?: string | null;
 }
 
+/** #6090 — an address whose name a CNAME holds: nothing is offered for it. */
+export interface DnsSyncBlocked {
+  ip_id: string;
+  ip_address: string;
+  hostname: string;
+  zone_id: string;
+  zone_name: string;
+  reason: string;
+  /** The name it is still published under, when there is one. */
+  published_name?: string | null;
+}
+
 export interface DnsSyncPreview {
   subnet_id: string;
   forward_zone_id: string | null;
@@ -635,6 +647,8 @@ export interface DnsSyncPreview {
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
+  /** #6090 — absent from an older server. */
+  blocked?: DnsSyncBlocked[];
   /** #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
    * the sync writes and deletes nothing for them. */
   held_back?: DnsSyncHeldBack[];
@@ -2231,7 +2245,8 @@ export const ipamApi = {
         dns_cleared: string[];
         /** Why each skipped row was skipped, keyed by id (#3905). */
         skipped_reasons?: Record<string, string>;
-        /** What the edit changed on DHCP reservations unasked (#6120). */
+        /** What the operator should read: updated rows whose DNS could not follow
+         *  (#6090), and what changed on DHCP reservations unasked (#6120). */
         warnings?: string[];
       }>(`/ipam/addresses/bulk-edit`, data)
       .then((r) => r.data),

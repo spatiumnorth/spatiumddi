@@ -109,6 +109,21 @@ class StaleItem:
 
 
 @dataclass
+class BlockedItem:
+    """An address whose name a CNAME holds (#6090): no record can be written
+    there, so the sync offers nothing for it and removes nothing."""
+
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    zone_id: uuid.UUID
+    zone_name: str
+    reason: str
+    # The name the address is still published under, when there is one.
+    published_name: str | None = None
+
+
+@dataclass
 class HeldBackItem:
     """A released address whose name is not published automatically (#6134)."""
 
@@ -129,6 +144,7 @@ class DriftReport:
     missing: list[MissingItem] = field(default_factory=list)
     mismatched: list[MismatchItem] = field(default_factory=list)
     stale: list[StaleItem] = field(default_factory=list)
+    blocked: list[BlockedItem] = field(default_factory=list)
     # Every reverse zone the subnet's addresses resolve to, in address order
     # (spatiumddi#1840: a /23 spans two, a /17 128). ``reverse_zone_id`` /
     # ``reverse_zone_name`` are the first of them, kept for older clients.
@@ -837,6 +853,7 @@ async def _aggregate(db: AsyncSession, subnet_ids: Sequence[uuid.UUID]) -> Drift
         agg.missing.extend(sub_report.missing)
         agg.mismatched.extend(sub_report.mismatched)
         agg.stale.extend(sub_report.stale)
+        agg.blocked.extend(sub_report.blocked)
         agg.held_back.extend(sub_report.held_back)
     return agg
 
@@ -1293,13 +1310,72 @@ async def compute_subnet_dns_drift(
         # ``_sync_dns_record``. Renaming the IP turns forward sync back on.
         is_default_gateway = ip.hostname == "gateway"
 
+        # ── A CNAME at the name (#6090) ──────────────────────────────────────
+        # ``_sync_dns_record`` writes no host record beside one. An address
+        # that is published keeps all it has, so nothing else is offered for
+        # it; one with nothing published just has no A / AAAA and no PTR.
+        blocked_primary = False
+        # Names an additional zone still serves, which its aliases stay on.
+        kept_here: set[str] = set()
+        for name_zone in [ip_zone, *extra_zones]:
+            if (
+                name_zone is None
+                or unpublishable
+                or is_default_gateway
+                or not ipam_authors_zone(name_zone)
+                or ip.hostname.lower() not in await _cname_names(name_zone.id)
+                or any(
+                    r.zone_id == name_zone.id and r.name.lower() == ip.hostname.lower()
+                    for r in ip_forward_records
+                )
+            ):
+                continue
+            primary = ip_zone is not None and name_zone.id == ip_zone.id
+            held = [r for r in ip_forward_records if primary or r.zone_id == name_zone.id]
+            published = (
+                f"{held[0].name}.{_fwd_zone_name(held[0].zone_id).rstrip('.')}" if held else None
+            )
+            reason = (
+                f"{ip.hostname.lower()}.{name_zone.name.rstrip('.')} holds a CNAME, so no "
+                f"{forward_rtype} record can be published there. "
+            )
+            reason += (
+                f"{published} keeps its records until the CNAME is deleted or the address "
+                "is renamed."
+                if published
+                else "Delete the CNAME, or rename the address."
+            )
+            report.blocked.append(
+                BlockedItem(
+                    ip_id=ip.id,
+                    ip_address=str(ip.address),
+                    hostname=ip.hostname,
+                    zone_id=name_zone.id,
+                    zone_name=name_zone.name,
+                    reason=reason,
+                    published_name=published,
+                )
+            )
+            if primary:
+                blocked_primary = True
+            else:
+                kept_here |= {fqdn_key(r.fqdn) for r in held}
+                extra_zones = [z for z in extra_zones if z.id != name_zone.id]
+                primary_forward_records = [
+                    r for r in primary_forward_records if r.zone_id != name_zone.id
+                ]
+        if blocked_primary and ip_forward_records:
+            continue
+
         # ── Forward A / AAAA ─────────────────────────────────────────────────
         # Only in a zone IPAM authors (spatiumddi#1633). A forwarder, a
         # secondary or a stub as the subnet's zone still names its hosts (the
         # PTR below points into it), but takes no A/AAAA from IPAM, so none is
         # expected; a row an earlier release wrote there leaves, with no op,
         # the next time IPAM syncs the address.
-        if (
+        if blocked_primary:
+            pass  # reported above; nothing of it can be written
+        elif (
             ip_zone
             and not primary_unpublishable
             and ipam_authors_zone(ip_zone)
@@ -1431,7 +1507,7 @@ async def compute_subnet_dns_drift(
         # ── CNAME aliases (#6028) ────────────────────────────────────────────
         if ip_zone and not unpublishable:
             host_zones = [ip_zone.name, *(z.name for z in extra_zones)]
-            current = host_names(ip.hostname.lower(), host_zones)
+            current = host_names(ip.hostname.lower(), host_zones) | kept_here
             for r in recs_by_ip.get(ip.id, []):
                 if not (r.ip_alias and r.record_type == "CNAME") or fqdn_key(r.value) in current:
                     continue
@@ -1460,7 +1536,7 @@ async def compute_subnet_dns_drift(
             )
         except ValueError:
             continue
-        if rz and ip_zone and primary_unpublishable:
+        if rz and ip_zone and (primary_unpublishable or blocked_primary):
             # Nothing the commit could write; see ``primary_unpublishable``.
             pass
         elif rz and ip_zone:
@@ -1616,6 +1692,10 @@ def _hold_back_released(
     ]
     unpublished = {m.ip_id for m in report.missing if m.ip_id in released}
     report.missing = [m for m in report.missing if m.ip_id not in released]
+    # One whose name a CNAME holds as well (#6090) is said here only: deleting
+    # the CNAME, as the other list advises, would not publish it.
+    unpublished |= {b.ip_id for b in report.blocked if b.ip_id in released}
+    report.blocked = [b for b in report.blocked if b.ip_id not in released]
     for ip_id, ip in released.items():
         published = any(
             not r.ip_alias and r.record_type in ("A", "AAAA", "PTR")

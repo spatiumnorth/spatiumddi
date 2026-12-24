@@ -8875,6 +8875,7 @@ export function DnsSyncModal({
               {data.missing.length === 0 &&
                 data.mismatched.length === 0 &&
                 data.stale.length === 0 &&
+                !data.blocked?.length &&
                 !result &&
                 (data.reverse_zone_skipped_reason || data.reverse_view_gap ? (
                   // Not a green check while PTRs are not where they are
@@ -8889,6 +8890,23 @@ export function DnsSyncModal({
                     ✓ In sync — no drift detected.
                   </p>
                 ))}
+
+              {/* #6090 — listed, never applied: a CNAME holds the name. */}
+              {(data.blocked?.length ?? 0) > 0 && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                  <p className="font-semibold">
+                    Name held by a CNAME ({data.blocked!.length})
+                  </p>
+                  <ul className="mt-1 space-y-1">
+                    {data.blocked!.map((b) => (
+                      <li key={`${b.ip_id}:${b.zone_id}`} className="break-all">
+                        <span className="font-mono">{b.ip_address}</span>{" "}
+                        {b.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {/* #6134 — said, not silently skipped. */}
               {!!data.held_back?.length && (
@@ -12614,7 +12632,8 @@ export function BulkEditAddressesModal({
   const [editIcon, setEditIcon] = useState(false);
   const [icon, setIcon] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // #6120 — what the edit changed on DHCP reservations unasked.
+  // What the edit changed on DHCP reservations unasked (#6120), and the rows
+  // whose DNS could not follow it (#6090).
   const [notes, setNotes] = useState<string[]>([]);
 
   const { data: cfDefs = [] } = useQuery({
