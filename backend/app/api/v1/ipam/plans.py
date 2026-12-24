@@ -40,6 +40,7 @@ from app.services.ipam.gateway_rules import gateway_problem
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.subnet_placeholders import create_placeholder_rows, has_boundary_rows
 from app.services.ipam.zone_binding import stored_zone_uuid
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 
 _V4_MULTICAST = ipaddress.ip_network("224.0.0.0/4")
 _V6_MULTICAST = ipaddress.ip_network("ff00::/8")
@@ -836,6 +837,7 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
     tree = PlanNode.model_validate(plan.tree)
     # A plan anchored on an existing block places everything under it, so the
     # caller needs write on that block (#3425), as for a direct create.
+    anchor = None
     if tree.existing_block_id:
         try:
             anchor = await db.get(IPBlock, uuid.UUID(tree.existing_block_id))
@@ -846,6 +848,15 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
 
             require_target_block_write(current_user, anchor)
     await _enforce_tree_zone_scope(db, current_user, tree)
+    # #6273 — validation and the inserts below are one step for other writers.
+    await lock_ipam_spaces(db, [plan.space_id])
+    await db.refresh(plan)
+    if plan.applied_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Plan has already been applied",
+        )
+    await require_live_target(db, plan.space_id, anchor.id if anchor else None)
     conflicts = await _validate_tree(db, plan.space_id, tree)
     if conflicts:
         raise HTTPException(
