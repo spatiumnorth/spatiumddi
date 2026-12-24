@@ -426,18 +426,20 @@ async def static_hostname_zone_error(
     )
 
 
-async def static_hostname_alias_error(
+async def static_hostname_cname_error(
     db: AsyncSession, scope: DHCPScope, hostname: str | None, ip_address: str, *, user: User
 ) -> str | None:
-    """Why a reservation may not name its address ``hostname``, or None (#6028).
+    """Why a reservation may not name its address ``hostname``, or None (#6028,
+    #6090).
 
-    The name is one of the address's own aliases: Edit IP refuses that, and the
-    mirror's best-effort sync cannot, so every door that creates, renames or
-    moves a reservation asks here before writing anything.
+    The name holds a CNAME (one of the address's own aliases, or anyone's):
+    Edit IP refuses that, and the mirror's best-effort sync cannot, so every
+    door that creates, renames or moves a reservation asks here before writing
+    anything.
     """
     if not (hostname or "").strip():
         return None
-    from app.api.v1.ipam.router import own_alias_rename_refusal  # noqa: PLC0415
+    from app.api.v1.ipam.router import hostname_cname_refusal  # noqa: PLC0415
 
     row = await db.scalar(
         select(IPAddress).where(
@@ -445,9 +447,11 @@ async def static_hostname_alias_error(
         )
     )
     subnet = await db.get(Subnet, scope.subnet_id)
-    if row is None or subnet is None:
+    if subnet is None:
         return None
-    return await own_alias_rename_refusal(db, row, subnet, (hostname or "").strip(), user=user)
+    return await hostname_cname_refusal(
+        db, subnet, (hostname or "").strip(), user=user, address=str(ip_address), ip=row
+    )
 
 
 async def upsert_ipam_for_static(
@@ -640,9 +644,9 @@ async def upsert_ipam_for_static(
             )
         except Exception:  # noqa: BLE001 — DNS sync is best-effort
             pass
-        note = getattr(row, "_dns_alias_note", None)
-        if note and warnings is not None:
-            warnings.append(f"{ip_str}: {note}")
+        held = getattr(row, "_dns_cname_hold", None)
+        if held and warnings is not None:
+            warnings.append(f"{ip_str}: {held}")
     # Last, with the reservation already at its new address: DDNS lets a
     # reservation's hostname win, and none sits at the address handed over.
     await publish_handover_ddns(db, handovers)

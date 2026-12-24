@@ -13,6 +13,8 @@ become authoritative once #285 Phase 1b removes the LAN-wide base accept.
 
 from __future__ import annotations
 
+import pytest
+
 from spatium_supervisor.firewall_renderer import render_drop_in
 
 _PEERS_V4 = ["192.168.0.133", "192.168.0.125/32"]
@@ -49,7 +51,6 @@ def test_role_ports() -> None:
     assert 547 in p.expected_udp_ports
 
 
-
 def test_kea_ha_listener_opens_to_the_pair_only() -> None:
     """#1167 — the HA hook's listener, scoped to the other Kea members."""
     p = render_drop_in(
@@ -60,7 +61,9 @@ def test_kea_ha_listener_opens_to_the_pair_only() -> None:
         }
     )
     assert 'ip saddr { 192.168.0.12/32 } tcp dport 8000 accept comment "role:dhcp-ha-v4"' in p.body
-    assert 'ip6 saddr { 2001:db8::12/128 } tcp dport 8000 accept comment "role:dhcp-ha-v6"' in p.body
+    assert (
+        'ip6 saddr { 2001:db8::12/128 } tcp dport 8000 accept comment "role:dhcp-ha-v6"' in p.body
+    )
     # Every line opening the port is source-scoped — never ``any``.
     assert all("saddr" in line for line in p.body.splitlines() if "dport 8000" in line)
     assert 8000 in p.expected_tcp_ports
@@ -93,10 +96,14 @@ def test_6443_widens_to_peers_pod_service_kubeapi() -> None:
         pod_cidrs=["10.42.0.0/16"],
         service_cidrs=["10.43.0.0/16"],
     )
-    # All four sources land in the 6443 saddr set, sorted + deduped.
-    line = next(ln for ln in p.body.splitlines() if "kubeapi-v4" in ln and "dport 6443" in ln)
-    for cidr in ("10.42.0.0/16", "10.43.0.0/16", "10.9.0.0/24", "192.168.0.133/32"):
+    # All four sources are admitted on 6443: peers and the allowlist in one
+    # rule, the pod and Service networks in the one tied to the pod bridge.
+    line = next(ln for ln in p.body.splitlines() if '"kubeapi-v4"' in ln and "dport 6443" in ln)
+    for cidr in ("10.9.0.0/24", "192.168.0.133/32"):
         assert cidr in line
+    pods = next(ln for ln in p.body.splitlines() if "kubeapi-pods-v4" in ln and "dport 6443" in ln)
+    for cidr in ("10.42.0.0/16", "10.43.0.0/16"):
+        assert cidr in pods
 
 
 def test_single_node_cp_opens_6443_to_pod_only_no_etcd() -> None:
@@ -165,7 +172,7 @@ def test_v6_peers_use_ip6_saddr_and_128() -> None:
     )
     assert "ip saddr { 192.168.0.10/32 } tcp dport { 2379, 2380, 10250 }" in p.body
     # v6 pod CIDR lands in the v6 6443 set.
-    assert "2001:cafe:42::/56" in next(ln for ln in p.body.splitlines() if "kubeapi-v6" in ln)
+    assert "2001:cafe:42::/56" in next(ln for ln in p.body.splitlines() if "kubeapi-pods-v6" in ln)
 
 
 # ── MetalLB memberlist gating ────────────────────────────────────────
@@ -352,7 +359,44 @@ def test_ha_reaches_both_peer_and_own_node_kubelets() -> None:
         cp_member_count=3,
     )
     assert 'tcp dport { 2379, 2380, 10250 } accept comment "k3s-peer-v4"' in p.body
-    assert 'ip saddr { 10.42.0.0/16, 10.43.0.0/16 } tcp dport 10250 accept' in p.body
+    assert "ip saddr { 10.42.0.0/16, 10.43.0.0/16 } tcp dport 10250 accept" in p.body
+
+
+@pytest.mark.parametrize("peers", [[], _PEERS_V4])
+def test_pod_sources_are_accepted_from_the_pod_bridge_only(peers: list[str]) -> None:
+    """A pod or Service address is a source only the pod bridge can bring;
+    on another interface it is not a pod of this node. Peers and the
+    operator's allowlist arrive on the node's own networks, so their rule
+    names no interface."""
+    body = render_drop_in(
+        {"roles": [], "kubeapi_expose_cidrs": ["10.9.0.0/24"]},
+        cluster_peer_cidrs=peers,
+        pod_cidrs=["10.42.0.0/16"],
+        service_cidrs=["10.43.0.0/16"],
+    ).body
+    rules = [ln for ln in body.splitlines() if "accept" in ln]
+    from_pods = [ln for ln in rules if "10.42.0.0/16" in ln or "10.43.0.0/16" in ln]
+    assert [ln.split('comment "')[1] for ln in from_pods] == [
+        'kubeapi-pods-v4"',
+        'kubelet-v4"',
+    ]
+    assert all(ln.startswith('iifname "cni0" ip saddr ') for ln in from_pods)
+    outside = next(ln for ln in rules if ln.endswith('comment "kubeapi-v4"'))
+    assert outside.startswith("ip saddr ") and "10.9.0.0/24" in outside
+
+
+@pytest.mark.parametrize(("peers", "tie"), [([], 'iifname "cni0" '), (["2001:db8::11/128"], "")])
+def test_ipv6_pod_sources_name_no_interface_once_there_are_peers(
+    peers: list[str], tie: str
+) -> None:
+    """k3s does not masquerade IPv6: another node's pod arrives on the LAN
+    from its own address."""
+    body = render_drop_in(
+        {"roles": []}, cluster_peer_cidrs=peers, pod_cidrs=["2001:cafe:42::/56"]
+    ).body
+    for comment in ("kubeapi-pods-v6", "kubelet-v6"):
+        line = next(ln for ln in body.splitlines() if comment in ln)
+        assert line.startswith(f"{tie}ip6 saddr "), line
 
 
 def test_no_kubelet_rule_without_an_in_cluster_source() -> None:

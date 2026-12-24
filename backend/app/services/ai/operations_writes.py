@@ -2427,7 +2427,10 @@ async def _dhcp_import_pull(db: AsyncSession, args: CommitDHCPImportArgs) -> Any
 def _dhcp_preview_text(preview: Any) -> str:
     return (
         f"Import {len(preview.scopes)} scope(s) / {preview.total_pools} pool(s) / "
-        f"{preview.total_reservations} reservation(s) from {preview.source}"
+        f"{preview.total_reservations} reservation(s) from {preview.source}. "
+        # #6197 — this path never enables them: Windows is still serving.
+        "New scopes are imported disabled; an operator enables each one once the "
+        "source server has stopped answering for it, or uses the guided Windows cutover."
     )
 
 
@@ -2475,6 +2478,9 @@ async def _apply_commit_dhcp_import(
         "subnets_created": result.total_subnets_created,
         "pools_created": result.total_pools_created,
         "reservations_created": result.total_reservations_created,
+        # #6197 — carries "imported disabled", so the answer does not read as
+        # a server that is now serving.
+        "warnings": list(result.warnings)[:20],
     }
 
 

@@ -83,6 +83,18 @@ def test_sync_falls_back_when_the_log_cannot_be_written(tmp_path: Path) -> None:
     assert (tmp_path / "rsync.calls").exists()
 
 
+def test_a_same_size_change_still_reaches_the_second_esp(tmp_path: Path) -> None:
+    """#6071: grubenv never changes size and FAT keeps mtimes to 2 s, so both
+    the copy and the check have to compare content."""
+    assert _run_sync(tmp_path).returncode == 0
+    assert "--checksum" in (tmp_path / "rsync.calls").read_text().split()
+    shutil.rmtree(tmp_path / "bin")
+    shutil.rmtree(tmp_path / "root")
+    (tmp_path / "rsync.calls").unlink()
+    assert _run_sync(tmp_path, "--check").returncode == 0
+    assert "--checksum" in (tmp_path / "rsync.calls").read_text().split()
+
+
 def test_installer_unmounts_esp2_exactly_once_before_the_sync() -> None:
     i = CODE.index("Installing bootloader on the mirror member")
     blk = CODE[i : CODE.index("Cloning root_A", i)]

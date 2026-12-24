@@ -114,6 +114,7 @@ import {
   type IntegrationsDashboardPanel,
   type SecurityDashboardSummary,
 } from "@/lib/api";
+import { registryAnswered } from "@/lib/domainWhois";
 import { cn } from "@/lib/utils";
 import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { countNoun } from "@/lib/count-noun";
@@ -1207,7 +1208,9 @@ export function DomainsSummaryCard() {
       const exp = new Date(d.expires_at).getTime();
       return exp >= now && exp - now < thirtyDaysMs;
     }).length;
-    const healthy = domains.length - expired - expiringSoon;
+    // #6255 — a domain no registry has answered for is not "healthy".
+    const notChecked = domains.filter((d) => !registryAnswered(d)).length;
+    const healthy = domains.length - expired - expiringSoon - notChecked;
     const driftCount = domains.filter((d) => d.nameserver_drift).length;
 
     return (
@@ -1225,6 +1228,9 @@ export function DomainsSummaryCard() {
             )}
             {healthy > 0 && (
               <StatusChip tone="green" label={`${healthy} healthy`} />
+            )}
+            {notChecked > 0 && (
+              <StatusChip tone="gray" label={`${notChecked} not checked`} />
             )}
           </div>
           {driftCount > 0 && (

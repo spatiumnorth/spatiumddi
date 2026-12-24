@@ -33,6 +33,7 @@ from app.models.metrics import DHCPMetricSample
 from app.services.agents.instance_ownership import duplicate_active as duplicate_agent_active
 from app.services.agents.memory_status import fresh_memory_status
 from app.services.ai.tools.base import register_tool
+from app.services.dhcp.deny_filter import server_deny_entries
 from app.services.dhcp.device_policy import compile_device_policy
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.stats import STATS_WINDOW_SECONDS, active_lease_count
@@ -759,7 +760,11 @@ class ListDHCPMACBlocksArgs(BaseModel):
         "mac_address, reason, description, enabled flag, and "
         "expires_at (when timed). Use for 'is the rogue MAC "
         "blocked?', 'list lost/stolen entries', or 'when does the "
-        "quarantine expire?'."
+        "quarantine expire?'. With group_id (and no enabled / reason "
+        "filter) it also lists, as source 'added_on_server', the Deny "
+        "entries a Windows server holds that SpatiumDDI does not recognise "
+        "as its own (added there, or left by a release before 1.1.2): "
+        "read-only, as of the last sync."
     ),
     args_model=ListDHCPMACBlocksArgs,
     category="dhcp",
@@ -779,7 +784,7 @@ async def list_dhcp_mac_blocks(
         stmt = stmt.where(DHCPMACBlock.reason == args.reason.lower())
     stmt = stmt.order_by(DHCPMACBlock.mac_address.asc()).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
-    return [
+    out: list[dict[str, Any]] = [
         {
             "id": str(b.id),
             "group_id": str(b.group_id),
@@ -788,9 +793,34 @@ async def list_dhcp_mac_blocks(
             "description": b.description,
             "enabled": b.enabled,
             "expires_at": b.expires_at.isoformat() if b.expires_at else None,
+            "source": "spatiumddi",
         }
         for b in rows
     ]
+    if args.group_id and args.enabled is None and not args.reason:
+        wanted = args.mac_address.lower() if args.mac_address else None
+        for server in await server_deny_entries(db, uuid.UUID(args.group_id)):
+            if server["error"] or server["read_at"] is None:
+                out.append(
+                    {
+                        "source": "added_on_server",
+                        "server_name": server["server_name"],
+                        "unreadable": server["error"] or "the list has not been read yet",
+                    }
+                )
+            out += [
+                {
+                    "source": "added_on_server",
+                    "server_name": server["server_name"],
+                    "mac_address": e["mac_address"],
+                    "description": e["description"],
+                    "read_at": server["read_at"],
+                    "enforced": server["enabled"],
+                }
+                for e in server["entries"]
+                if wanted is None or e["mac_address"] == wanted
+            ]
+    return out[: args.limit]
 
 
 class FindDHCPPoolOccupancyArgs(BaseModel):
@@ -1125,9 +1155,10 @@ class FindDHCPServerStatsArgs(BaseModel):
         "packets?'. socket_drop counts packets the kernel dropped before the "
         "server could read them (its receive buffer filled — the node is "
         "short of CPU); queue_evicted counts DHCPv4 requests the server read "
-        "and then discarded from its full packet queue during a burst, which "
-        "no server-side counter records; receive_drop counts packets the "
-        "server read and then discarded. Any may be null, meaning the agent "
+        "and then discarded from its full packet queue during a burst; "
+        "receive_drop counts packets the "
+        "server read and then discarded for other reasons. Any may be null, "
+        "meaning the agent "
         "did not measure it (too old, no raw-socket capability, a v6-only "
         "server) — null is NOT zero, and must not be reported as 'no packets "
         "were dropped'."

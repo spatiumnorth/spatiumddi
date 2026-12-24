@@ -400,7 +400,7 @@ async def test_lease_event_replay_is_a_duplicate(
     assert r1.json()["duplicate"] is False
     r2 = await _post(client, "dhcp", srv, "lease-events", body)
     assert r2.status_code == 200, r2.text
-    assert r2.json() == {"status": "ok", "duplicate": True, "upserted": 0}
+    assert r2.json() == {"status": "ok", "duplicate": True, "upserted": 0, "skipped": 0}
     assert await _count(db_session, DHCPLease, srv.id) == 1
 
 
