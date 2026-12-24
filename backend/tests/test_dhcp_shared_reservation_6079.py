@@ -444,13 +444,16 @@ async def test_purging_from_the_trash_leaves_the_handed_over_address(
     await _assert_with_two(db_session, ids)
 
 
-async def _side_by_side(monkeypatch: pytest.MonkeyPatch, first: Any, second: Any) -> None:
-    """``first`` is held once it has decided who takes the address over, until
-    ``second`` is parked on one of its locks or has finished."""
+async def _side_by_side(
+    monkeypatch: pytest.MonkeyPatch, step: str, first: Any, second: Any
+) -> None:
+    """``first`` is held before ``step`` of ``static_ipam``, once it has decided
+    who takes the address over, until ``second`` is parked on one of its locks
+    or has finished."""
     engine = create_async_engine(os.environ["DATABASE_URL"], poolclass=NullPool)
     reached, finished = asyncio.Event(), asyncio.Event()
     holder: list[AsyncSession] = []
-    real = static_ipam._lock_hand_overs
+    real = getattr(static_ipam, step)
 
     async def held(db: AsyncSession, *args: Any, **kwargs: Any) -> None:
         if holder and db is holder[0] and not reached.is_set():
@@ -470,7 +473,7 @@ async def _side_by_side(monkeypatch: pytest.MonkeyPatch, first: Any, second: Any
                 await asyncio.sleep(0.05)
         await real(db, *args, **kwargs)
 
-    monkeypatch.setattr(static_ipam, "_lock_hand_overs", held)
+    monkeypatch.setattr(static_ipam, step, held)
 
     async def run(write: Any, *, is_first: bool) -> None:
         async with AsyncSession(engine, expire_on_commit=False) as db:
@@ -525,7 +528,10 @@ async def test_deletes_of_both_side_by_side_leave_nobody_holding_it(
         "mixed": (scope, reservation),
     }[what]
 
-    await _side_by_side(monkeypatch, one(first), two(second))
+    # Only the reservation that holds the row hands it over.
+    step = "_hand_over_row" if first == "one" else "_lock_hand_overs"
+
+    await _side_by_side(monkeypatch, step, one(first), two(second))
 
     row = await _row(db_session, ids)
     assert row is None or (row.status, row.static_assignment_id) == ("available", None)
