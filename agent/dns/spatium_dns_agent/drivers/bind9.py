@@ -7988,11 +7988,16 @@ class Bind9Driver(DriverBase):
             # or the key is an operator's (no group key, so no ``ANY``). The
             # records still land; named numbers them itself, as before #2835.
             # Not tried again for this zone until the next render.
-            log.info("bind9_record_op_soa_refused", zone=zone)
-            refused.add(key)
             upd.update.remove(soa_rrset)
             resp = dns.query.tcp(upd, "127.0.0.1", timeout=10)
             rcode = resp.rcode()
+            # #6387 — only when the message is taken without the SOA was the
+            # SOA the reason. named also refuses a change for itself (an apex
+            # NS left without an address), and remembering the zone then
+            # would leave its serial behind the control plane's.
+            if rcode == 0:
+                log.info("bind9_record_op_soa_refused", zone=zone)
+                refused.add(key)
         if rcode != 0:  # NOERROR
             raise RuntimeError(
                 f"nsupdate returned rcode={rcode} "

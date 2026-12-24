@@ -917,3 +917,29 @@ def test_a_transferred_serial_is_reported_without_a_config_change_4065(
     served["late.test"] = 2026111305  # first transfer, long after the apply
     loop._report_served_serials()
     assert cp.zone_state[-1] == [{"zone_name": "late.test", "serial": 2026111305}]
+
+
+def test_a_change_named_refuses_for_itself_keeps_the_serial_going_6387(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An apex NS left without an address is refused with or without the SOA,
+    so the SOA was not the reason: the next change must still carry it."""
+    named = _FakeNamed(3)
+
+    def refusing(q: Any, where: str, **kw: Any) -> Any:
+        if not isinstance(q, dns.update.UpdateMessage):
+            return named(q, where, **kw)
+        named.sent_soas.append(_soa_serials(q))
+        resp = dns.message.make_response(q)
+        resp.set_rcode(dns.rcode.REFUSED)
+        return resp
+
+    monkeypatch.setattr(dns.query, "tcp", refusing)
+    with pytest.raises(RuntimeError, match="rcode=5"):
+        driver.apply_record_op(_op(2026102601))
+
+    monkeypatch.setattr(dns.query, "tcp", named)
+    driver.apply_record_op(_op(2026102602, name="mail"))
+
+    assert named.sent_soas[-1] == [2026102602]
+    assert named.serial == 2026102602
