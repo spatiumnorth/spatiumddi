@@ -128,6 +128,11 @@ beforeEach(() => {
   calls.length = 0;
   localStorage.clear();
   sessionStorage.clear();
+  // The reads wait for the permissions (#6365): answered in every case, or
+  // "asks nothing while off" would hold for the wrong reason.
+  answer("authApi", "myPermissions", () =>
+    Promise.resolve({ is_superadmin: true, grants: [] }),
+  );
 });
 
 afterEach(() => {
@@ -427,9 +432,6 @@ describe("Dashboard on a hard reload with the DNS tab persisted", () => {
   });
 
   it("reads the DNS groups while DNS is on (control)", async () => {
-    answer("authApi", "myPermissions", () =>
-      Promise.resolve({ is_superadmin: true, grants: [] }),
-    );
     open(<DashboardPage />);
     await waitFor(() => expect(calls).toContain("dnsApi.listGroups"));
   });
@@ -601,9 +603,6 @@ describe("Subnet detail", () => {
   function subnetDetail() {
     // #2571 — Sync > DNS is gated on permissions; this control is about the
     // module being on, so sign in as a superadmin.
-    answer("authApi", "myPermissions", () =>
-      Promise.resolve({ is_superadmin: true, grants: [] }),
-    );
     answer("ipamApi", "listAddresses", () =>
       Promise.resolve([address({ id: "ip-1" })]),
     );

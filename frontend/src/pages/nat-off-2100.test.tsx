@@ -89,6 +89,11 @@ beforeEach(() => {
   calls.length = 0;
   localStorage.clear();
   sessionStorage.clear();
+  // The reads wait for the permissions (#6365): answered in every case, or
+  // "asks nothing while off" would hold for the wrong reason.
+  answer("authApi", "myPermissions", () =>
+    Promise.resolve({ is_superadmin: true, grants: [] }),
+  );
 });
 
 afterEach(() => {
@@ -124,9 +129,6 @@ describe("Dashboard NAT card", () => {
   beforeEach(() => localStorage.setItem("dashboard-tab", "ipam"));
 
   it("reads the NAT count and shows the card while NAT is on (control)", async () => {
-    answer("authApi", "myPermissions", () =>
-      Promise.resolve({ is_superadmin: true, grants: [] }),
-    );
     answer("natApi", "list", () =>
       Promise.resolve({ total: 3, page: 1, per_page: 1, items: [] }),
     );

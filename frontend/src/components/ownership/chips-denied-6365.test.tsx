@@ -1,21 +1,30 @@
 /**
  * @vitest-environment jsdom
  *
- * The customer, site and BGP chips ask for nothing as a tenant user, whom the
- * API refuses whatever their roles grant (#6365).
+ * The customer, site, provider and BGP chips and the ownership pickers ask for
+ * nothing the API would refuse: nothing as a tenant user, whom it refuses
+ * whatever their roles grant, and no list the role has no read on (#6365).
  */
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BgpAdvertisedChip } from "@/components/network/bgp-lg-chips";
 
-import { CustomerChip, SiteChip } from "./pickers";
+import {
+  CustomerChip,
+  CustomerPicker,
+  ProviderChip,
+  ProviderPicker,
+  SiteChip,
+  SitePicker,
+} from "./pickers";
 
 let grants: unknown[] = [];
 let tenant = false;
 const customers = vi.fn();
 const sites = vi.fn();
+const providers = vi.fn();
 const routes = vi.fn();
 
 vi.mock("@/lib/api", async () => {
@@ -29,6 +38,7 @@ vi.mock("@/lib/api", async () => {
     },
     customersApi: { ...actual.customersApi, list: () => customers() },
     sitesApi: { ...actual.sitesApi, list: () => sites() },
+    providersApi: { ...actual.providersApi, list: () => providers() },
     lookingGlassApi: {
       ...actual.lookingGlassApi,
       searchRoutes: () => routes(),
@@ -42,7 +52,7 @@ vi.mock("@/hooks/useFeatureModules", () => ({
 
 beforeEach(() => {
   tenant = false;
-  for (const f of [customers, sites, routes])
+  for (const f of [customers, sites, providers, routes])
     f.mockReset().mockResolvedValue({ items: [], total: 0 });
 });
 afterEach(cleanup);
@@ -53,46 +63,87 @@ const read = (resource_type: string, resource_id: string | null = null) => ({
   resource_id,
 });
 
-async function show() {
+const chips = (
+  <>
+    <CustomerChip customerId="c1" />
+    <SiteChip siteId="s1" />
+    <ProviderChip providerId="p1" />
+    <BgpAdvertisedChip spaceId="sp" subnetId="n" />
+  </>
+);
+
+async function show(ui: React.ReactElement = chips) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   // The app has the caller's identity before it draws a page.
   const { authApi } = await import("@/lib/api");
   qc.setQueryData(["auth-me"], await authApi.me());
-  render(
-    <QueryClientProvider client={qc}>
-      <CustomerChip customerId="c1" />
-      <SiteChip siteId="s1" />
-      <BgpAdvertisedChip spaceId="sp" subnetId="n" />
-    </QueryClientProvider>,
-  );
+  render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
   await act(async () => {
     await new Promise((r) => setTimeout(r, 100));
   });
 }
 
-const all = [read("customer"), read("site"), read("bgp_lg_peer")];
+const all = [
+  read("customer"),
+  read("site"),
+  read("provider"),
+  read("bgp_lg_peer"),
+];
 
 describe("chips", () => {
   it("ask for nothing as a tenant user whose roles grant the reads", async () => {
     tenant = true;
     grants = all;
     await show();
-    expect(customers).not.toHaveBeenCalled();
-    expect(sites).not.toHaveBeenCalled();
-    expect(routes).not.toHaveBeenCalled();
+    for (const f of [customers, sites, providers, routes])
+      expect(f).not.toHaveBeenCalled();
   });
 
-  it("the BGP chip asks for nothing without the grant", async () => {
-    grants = [read("subnet")];
+  it("ask for nothing as a role with no read on them", async () => {
+    grants = [read("dns_zone"), read("subnet")];
     await show();
-    expect(routes).not.toHaveBeenCalled();
+    for (const f of [customers, sites, providers, routes])
+      expect(f).not.toHaveBeenCalled();
   });
 
   it("ask with the grants", async () => {
     grants = all;
     await show();
-    expect(customers).toHaveBeenCalled();
-    expect(sites).toHaveBeenCalled();
-    expect(routes).toHaveBeenCalled();
+    for (const f of [customers, sites, providers, routes])
+      expect(f).toHaveBeenCalled();
+  });
+
+  it("ask with a grant on a single row, which the list answers", async () => {
+    grants = [
+      read("customer", "c1"),
+      read("site", "s1"),
+      read("provider", "p1"),
+    ];
+    await show();
+    for (const f of [customers, sites, providers]) expect(f).toHaveBeenCalled();
+  });
+});
+
+describe("pickers", () => {
+  const pickers = (
+    <>
+      <CustomerPicker value="c1" onChange={() => {}} />
+      <SitePicker value="s1" onChange={() => {}} />
+      <ProviderPicker value={null} onChange={() => {}} />
+    </>
+  );
+
+  it("name a stored row they may not ask about, not None", async () => {
+    grants = [read("dns_zone")];
+    await show(pickers);
+    for (const f of [customers, sites, providers])
+      expect(f).not.toHaveBeenCalled();
+    const [customer, site] = screen.getAllByRole(
+      "combobox",
+    ) as HTMLSelectElement[];
+    expect(customer.value).toBe("c1");
+    expect(customer.selectedOptions[0].textContent).toBe("(current customer)");
+    expect(site.value).toBe("s1");
+    expect(site.selectedOptions[0].textContent).toBe("(current site)");
   });
 });

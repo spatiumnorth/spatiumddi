@@ -143,7 +143,12 @@ export function DNSQueryRateCard({
   // says nothing about the role, so then the server is asked.
   const perms = usePermissions();
   const may = perms.isError || perms.can("read", "dns_group");
-  const { data, isLoading, isError, error } = useQuery({
+  const {
+    data,
+    isLoading: reading,
+    isError,
+    error,
+  } = useQuery({
     queryKey: ["metrics", "dns", win, scopedId ?? ""],
     queryFn: () =>
       metricsApi.dnsTimeseries({ window: win, server_id: scopedId }),
@@ -151,6 +156,8 @@ export function DNSQueryRateCard({
     enabled: may,
   });
   const withheld = !may && !perms.isLoading;
+  // Still "Loading…", not "no data", until the permissions answer.
+  const isLoading = reading || (!may && perms.isLoading);
 
   const points = (data?.points ?? []).map((p) => ({
     t: formatT(p.t, win),
@@ -308,7 +315,12 @@ export function DHCPTrafficCard({
   // says nothing about the role, so then the server is asked.
   const perms = usePermissions();
   const may = perms.isError || perms.can("read", "dhcp_server");
-  const { data, isLoading, isError, error } = useQuery({
+  const {
+    data,
+    isLoading: reading,
+    isError,
+    error,
+  } = useQuery({
     queryKey: ["metrics", "dhcp", win, scopedId ?? ""],
     queryFn: () =>
       metricsApi.dhcpTimeseries({ window: win, server_id: scopedId }),
@@ -316,6 +328,8 @@ export function DHCPTrafficCard({
     enabled: may,
   });
   const withheld = !may && !perms.isLoading;
+  // Still "Loading…", not "no data", until the permissions answer.
+  const isLoading = reading || (!may && perms.isLoading);
 
   const points = (data?.points ?? []).map((p) => ({
     t: formatT(p.t, win),

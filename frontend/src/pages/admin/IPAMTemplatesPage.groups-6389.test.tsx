@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IPAMTemplate } from "@/lib/api";
 
 let grants: unknown[] = [];
+let tenant = false;
 const dnsGroups = vi.fn();
 const dhcpGroups = vi.fn();
 const update = vi.fn();
@@ -49,6 +50,7 @@ vi.mock("@/lib/api", async () => {
     authApi: {
       ...actual.authApi,
       myPermissions: () => Promise.resolve({ is_superadmin: false, grants }),
+      me: () => Promise.resolve({ is_tenant_user: tenant }),
     },
     dnsApi: { ...actual.dnsApi, listGroups: () => dnsGroups() },
     dhcpApi: { ...actual.dhcpApi, listGroups: () => dhcpGroups() },
@@ -71,6 +73,7 @@ vi.mock("@/hooks/useFeatureModules", () => ({
 const { IPAMTemplatesPage } = await import("./IPAMTemplatesPage");
 
 beforeEach(() => {
+  tenant = false;
   dnsGroups.mockReset().mockResolvedValue([{ id: "dns-1", name: "Inside" }]);
   dhcpGroups.mockReset().mockResolvedValue([{ id: "dhcp-1", name: "Office" }]);
   update.mockReset();
@@ -154,5 +157,46 @@ describe("template editor server group pickers", () => {
     await waitFor(() => expect(shown("DNS server group")).toBe("Inside"));
     await waitFor(() => expect(shown("DHCP server group")).toBe("Office"));
     expect(document.body.textContent).not.toContain("(current group)");
+  });
+
+  it("names the groups in the list, or says there is one", async () => {
+    grants = [
+      writer,
+      { action: "read", resource_type: "dns_group", resource_id: null },
+    ];
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <IPAMTemplatesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole("cell", { name: "Inside" })).toBeTruthy();
+    expect(screen.getByRole("cell", { name: "(current group)" })).toBeTruthy();
+    expect(dhcpGroups).not.toHaveBeenCalled();
+  });
+
+  it("asks for neither list as a tenant user whose role grants both", async () => {
+    tenant = true;
+    grants = [{ action: "read", resource_type: "*", resource_id: null }];
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // The app has the caller's identity before it draws a page.
+    qc.setQueryData(["auth-me"], { is_tenant_user: true });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <IPAMTemplatesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findByRole("cell", { name: "tpl" });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(dnsGroups).not.toHaveBeenCalled();
+    expect(dhcpGroups).not.toHaveBeenCalled();
   });
 });
