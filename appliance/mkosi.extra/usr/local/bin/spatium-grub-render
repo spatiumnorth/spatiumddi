@@ -87,7 +87,7 @@ MACHINE_ID_PATHS = ("/var/lib/spatium-state/machine-id", "/etc/machine-id")
 # no version chunk. Mirrors slot_version_label()/_read_active_appliance_version()
 # in spatium-upgrade-slot, which return these for an empty/staging/unreadable
 # slot.
-_VERSION_SENTINELS = {"", "unknown", "unstamped", "unreadable"}
+_VERSION_SENTINELS = {"", "unknown", "unstamped", "unreadable", "incomplete"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -279,6 +279,19 @@ def render_verbose_block() -> str:
     )
 
 
+def _skip_incomplete(var: str) -> list[str]:
+    """#6071 — grub syntax moving ``var`` off a slot whose image write did not
+    complete (``spatium_incomplete_a`` / ``_b`` in grubenv, spatium-upgrade-slot),
+    when the other slot is not recorded so too. A manual menu pick still works.
+    """
+    return [
+        f'if [ "${{{var}}}" = "slot_a" -a "${{spatium_incomplete_a}}" = "1" '
+        f'-a "${{spatium_incomplete_b}}" != "1" ]; then set {var}=slot_b; fi',
+        f'if [ "${{{var}}}" = "slot_b" -a "${{spatium_incomplete_b}}" = "1" '
+        f'-a "${{spatium_incomplete_a}}" != "1" ]; then set {var}=slot_a; fi',
+    ]
+
+
 def render_text(uuid_a: str, uuid_b: str,
                 ver_a: str | None, ver_b: str | None,
                 machine_id: str | None = None) -> str:
@@ -340,6 +353,9 @@ def render_text(uuid_a: str, uuid_b: str,
         "fi",
         'if [ -z "${default}" ]; then set default=slot_a; fi',
         "",
+        "# #6071: never boot a half-written slot by default.",
+        *_skip_incomplete("default"),
+        "",
         "# #4961: slot the verbose + recovery entries boot = the ACTIVE slot: the",
         "# durable saved_entry, overridden only when the one-shot next_entry is itself",
         "# a slot (a trial boot). A one-shot `grub-reboot verbose|rescue` leaves",
@@ -349,6 +365,7 @@ def render_text(uuid_a: str, uuid_b: str,
         'if [ "${saved_entry}" = "slot_b" ]; then set sp_act=slot_b; fi',
         'if [ "${default}" = "slot_a" ]; then set sp_act=slot_a; fi',
         'if [ "${default}" = "slot_b" ]; then set sp_act=slot_b; fi',
+        *_skip_incomplete("sp_act"),
         'if [ "${sp_act}" = "slot_b" ]; then',
         f"    set sp_act_uuid={uuid_b}",
         f'    set sp_act_title_verbose="{title_verbose_b}"',

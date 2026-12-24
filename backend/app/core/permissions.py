@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Annotated, NoReturn
+from typing import Annotated, Any, NoReturn
 from uuid import UUID
 
 import structlog
@@ -739,18 +739,21 @@ async def refuse_and_audit(
     :func:`_record_denial` is — the refusal never depends on it.
     """
     note_denial_audited()
+    # Without a request at hand the two are left unset, so the flush fills
+    # them from the request being served (#6076).
+    origin: dict[str, Any] = {}
+    if request is not None:
+        origin = {
+            "source_ip": get_trusted_client_ip(request),
+            "user_agent": clean_user_agent(request.headers.get("user-agent")),
+        }
     try:
         db.add(
             AuditLog(
                 user_id=user.id,
                 user_display_name=user.display_name,
                 auth_source=getattr(user, "auth_source", "local") or "local",
-                source_ip=get_trusted_client_ip(request) if request is not None else None,
-                user_agent=(
-                    clean_user_agent(request.headers.get("user-agent"))
-                    if request is not None
-                    else None
-                ),
+                **origin,
                 action=action,
                 resource_type=resource_type,
                 resource_id=resource_id,
@@ -1252,6 +1255,17 @@ def _has_any_read_grant(user: User, resource_type: str) -> bool:
     return not grants or _token_grants_allow(grants, "read", resource_type, None)
 
 
+def _first_missing_type(user: User, actions: tuple[str, ...], needed: tuple[str, ...]) -> str:
+    """The type a refusal by an every-type gate is recorded against: the first
+    of ``needed`` that no action in ``actions`` is allowed on (#6126), so the
+    audit row names what the caller lacks and not what they hold. ``*`` for a
+    route the gate has no types for. Only called once a request is refused."""
+    return next(
+        (rt for rt in needed if not any(type_level_allows(user, a, rt) for a in actions)),
+        "*",
+    )
+
+
 def require_any_resource_or_scoped(
     unscoped_types: tuple[str, ...],
     scoped_routes: dict[str, frozenset[str]],
@@ -1337,13 +1351,13 @@ def require_any_resource_or_scoped(
                 if key in routes and _has_any_read_grant(current_user, rt):
                     return current_user
         if route_types is not None:
-            first = needed[0] if needed else "*"
+            missing = _first_missing_type(current_user, actions, needed)
             await _record_denial(
                 db,
                 current_user,
                 request,
                 action,
-                first,
+                missing,
                 None,
                 audit_resource_type=(audit_types or {}).get(key),
             )
@@ -1413,13 +1427,13 @@ def require_route_types(
             any(type_level_allows(current_user, a, rt) for a in actions) for rt in needed
         ):
             return current_user
-        first = needed[0] if needed else "*"
+        missing = _first_missing_type(current_user, actions, needed)
         await _record_denial(
             db,
             current_user,
             request,
             action,
-            first,
+            missing,
             None,
             audit_resource_type=(audit_types or {}).get(key),
         )

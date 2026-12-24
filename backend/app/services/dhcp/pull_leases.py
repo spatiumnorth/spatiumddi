@@ -72,6 +72,7 @@ from app.config import settings
 from app.core.dns_names import sanitize_hostname, sanitize_hostname_keep_case
 from app.core.redis_client import make_async_redis
 from app.drivers.dhcp import get_driver, is_agentless
+from app.models.audit import AuditLog
 from app.models.dhcp import (
     DHCPLease,
     DHCPPool,
@@ -85,9 +86,13 @@ from app.services.dhcp.ipam_mirror import (
     lease_hostname_suppressed_subnets,
 )
 from app.services.dhcp.lease_cleanup import purge_lease
-from app.services.dhcp.lease_history import record_lease_history
+from app.services.dhcp.lease_history import RecordedLeaseEnds
 from app.services.dhcp.normalize import norm_ip, norm_mac
-from app.services.dhcp.static_ipam import remove_ipam_for_static, upsert_ipam_for_static
+from app.services.dhcp.static_ipam import (
+    exchange_mirror_rows,
+    remove_ipam_for_gone_statics,
+    upsert_ipam_for_static,
+)
 from app.services.dhcp.windows_failover import (
     GroupObservations,
     Verdict,
@@ -151,6 +156,9 @@ class PullLeasesResult:
     statics_synced: int = 0  # DHCPStaticAssignment rows created or changed
     pools_removed: int = 0  # DHCPPool rows gone from the wire
     statics_removed: int = 0  # DHCPStaticAssignment rows gone from the wire
+    # #6025 — addresses of gone (or moved) reservations kept because something
+    # hangs off them: DNS aliases, device records.
+    addresses_kept: list[str] = field(default_factory=list)
     # #1110 — scopes this server also holds but whose import belongs to
     # another member of the group (see ``windows_failover.reconcile_owner``).
     scopes_deferred: int = 0
@@ -803,7 +811,10 @@ async def _pull_leases_core(
                 # but the wire format from the driver may not.
                 old_mac = str(existing.mac_address) if existing.mac_address else None
                 if old_mac and mac and old_mac.lower() != str(mac).lower():
-                    record_lease_history(
+                    recorded = await RecordedLeaseEnds.load(
+                        db, server_ids=[server.id], leases=[(ip, existing.starts_at)]
+                    )
+                    recorded.record(
                         db,
                         existing,
                         lease_state="superseded",
@@ -1350,6 +1361,18 @@ async def _upsert_scope(
         "address_family": "ipv4",
     }
 
+    if not wscope.get("lease_time", 86400):
+        # #6178 — 0 is a scope with no option 51 (damage) or an unlimited
+        # lease, which the lease field cannot hold. Keep the stored value (the
+        # next save writes it to Windows) and say which it is.
+        if existing_scope is not None:
+            scope_fields["lease_time"] = existing_scope.lease_time
+        found = "an unlimited lease" if wscope.get("lease_unlimited") else "no lease time"
+        result.warnings.append(
+            f"scope {cidr}: it has {found} on {server.name}. SpatiumDDI keeps "
+            f"{scope_fields['lease_time']} seconds; saving the scope writes that to Windows."
+        )
+
     if existing_scope is None:
         if apply:
             existing_scope = DHCPScope(
@@ -1484,6 +1507,14 @@ async def _merge_pools(
         result.pools_removed += 1
 
 
+def _note_kept(result: PullLeasesResult, cidr: str, kept: list[str]) -> None:
+    """Record the addresses a pull kept for what hangs off them (#6025)."""
+    if not kept:
+        return
+    result.addresses_kept.extend(kept)
+    logger.info("dhcp_pull_reservation_addresses_kept", scope=cidr, addresses=kept)
+
+
 async def _merge_statics(
     db: AsyncSession,
     scope: DHCPScope,
@@ -1522,6 +1553,9 @@ async def _merge_statics(
     existing = [st for st in existing if st.mac_address is not None]
     by_mac = {norm_mac(str(st.mac_address)): st for st in existing}
     cidr = str(wscope.get("subnet_cidr") or "")
+    # The removals' audit rows, added after the last DNS sync: adding them takes
+    # the audit-chain lock, which ``lock_order`` wants after every zone lock.
+    audits: list[AuditLog] = []
 
     # ── 1. absence-delete, first — it frees addresses the wire may be reusing ──
     stale = [
@@ -1539,17 +1573,20 @@ async def _merge_statics(
         enumeration_ok=bool(wscope.get("statics_ok", True)),
         result=result,
     ):
+        # Gone from the server ⇒ the address is not reserved for anyone.
+        # Delete the mirror rather than freeing it to ``available``: this is
+        # a machine reconcile, and a persisted freed row still renders as a
+        # line in the subnet table and still counts toward utilization
+        # (#618). Tears the reservation's DNS records down first. A mirror
+        # something hangs off is kept instead (#6025): nobody is asked here,
+        # and a deleted alias or device record does not reach the Trash.
         for st in stale:
-            # Gone from the server ⇒ the address is not reserved for anyone.
-            # Delete the mirror rather than freeing it to ``available``: this is
-            # a machine reconcile, and a persisted freed row still renders as a
-            # line in the subnet table and still counts toward utilization
-            # (#618). Tears the reservation's DNS records down first.
-            await remove_ipam_for_static(db, st, touched_subnets=result.touched_subnet_ids)
-            await db.delete(st)
             by_mac.pop(norm_mac(str(st.mac_address)), None)
-            result.statics_removed += 1
-        await db.flush()
+        result.statics_removed += len(stale)
+        kept, _freed = await remove_ipam_for_gone_statics(
+            db, scope, stale, touched_subnets=result.touched_subnet_ids, audits=audits
+        )
+        _note_kept(result, cidr, kept)
 
     # ── 2. classify what the wire wants against what survived ──
     creates: list[dict[str, Any]] = []
@@ -1577,6 +1614,7 @@ async def _merge_statics(
     # ``db.get`` here would be N round-trips per scope per poll, forever, to
     # establish that there is nothing to do.
     mirrors = await _load_mirrors(db, [st for st, _ in in_place])
+    kept_vacated: list[str] = []
     for st, wstatic in in_place:
         changed, mirrored = _apply_wire_fields(st, wstatic)
         if changed:
@@ -1587,7 +1625,8 @@ async def _merge_statics(
         # the next poll, with no operator action and no migration. A steady-state
         # poll hits neither, and so writes nothing at all.
         if mirrored or not _mirror_is_current(scope, st, mirrors.get(st.ip_address_id)):
-            await upsert_ipam_for_static(db, scope, st, action="update")
+            await upsert_ipam_for_static(db, scope, st, action="update", kept=kept_vacated)
+    _note_kept(result, cidr, kept_vacated)
 
     # ``by_mac`` now holds every surviving reservation at its final address, so
     # it is the occupancy map a new one has to fit into. A new reservation can
@@ -1618,6 +1657,7 @@ async def _merge_statics(
         await upsert_ipam_for_static(db, scope, st, action="create")
         occupied[ip_key] = st
         result.statics_synced += 1
+    db.add_all(audits)
 
     # Mirrors were created, moved or deleted above; the caller recounts the
     # subnet and its blocks once, with every other scope's (#3354).
@@ -1723,6 +1763,10 @@ async def _apply_moves(
     if not landable:
         return
 
+    # A renumber chain (A takes B's address while B moves on) is mirrored from
+    # its far end: B's row must hand what hangs off it to B's new address
+    # before A takes the row over (#6025).
+    sources = {id(st): norm_ip(str(st.ip_address)) for st, _ in landable}
     lifted_at = datetime.now(UTC)
     for st, _ in landable:
         st.deleted_at = lifted_at
@@ -1738,8 +1782,34 @@ async def _apply_moves(
     # Mirrors last, once every row is back in the index at its final address:
     # upsert_ipam_for_static re-points the mirror and re-syncs DNS, which is
     # right for a move — the record really did change address.
-    for st, _ in landable:
-        await upsert_ipam_for_static(db, scope, st, action="update")
+    # A swap has no far end: its rows change address themselves.
+    exchanged: list[AuditLog] = []
+    await exchange_mirror_rows(db, scope, [st for st, _ in landable], sources, audits=exchanged)
+    kept: list[str] = []
+    for st in _far_end_first([st for st, _ in landable], sources):
+        await upsert_ipam_for_static(db, scope, st, action="update", kept=kept)
+    db.add_all(exchanged)
+    _note_kept(result, cidr, kept)
+
+
+def _far_end_first(
+    movers: list[DHCPStaticAssignment], sources: dict[int, str]
+) -> list[DHCPStaticAssignment]:
+    """``movers`` (already at their new addresses) ordered so one whose new
+    address another is leaving comes after that other. A swap has no such
+    order and keeps the one given (``exchange_mirror_rows`` has settled it)."""
+    leaving = {sources[id(st)]: st for st in movers}
+    out: list[DHCPStaticAssignment] = []
+    seen: set[int] = set()
+    for first in movers:
+        chain: list[DHCPStaticAssignment] = []
+        st: DHCPStaticAssignment | None = first
+        while st is not None and id(st) not in seen:
+            seen.add(id(st))
+            chain.append(st)
+            st = leaving.get(norm_ip(str(st.ip_address)))
+        out.extend(reversed(chain))
+    return out
 
 
 async def _load_mirrors(

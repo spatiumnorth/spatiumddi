@@ -236,7 +236,11 @@ async def test_an_address_with_nothing_hanging_off_it_is_still_deleted(
     assert conflict["overwrite_removes"] == [OLD]
     assert conflict["overwrite_keeps"] == [] and conflict["overwrite_frees"] == []
     assert result["scopes"][0]["addresses_kept"] == []
-    assert await _addr(db_session, ids) is None
+    # The old row and its records are gone; the file's reservation gets its own (#6078).
+    row = await _addr(db_session, ids)
+    assert row is not None and row.id != ids["row_id"]
+    st = await _new_static(db_session, ids)
+    assert row.static_assignment_id == str(st.id)
     assert await _records(db_session, ids["row_id"]) == set()
 
 

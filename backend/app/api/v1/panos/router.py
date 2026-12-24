@@ -621,7 +621,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Palo Alto firewall not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "api_key": body.api_key},
+            {
+                "host": body.host,
+                "port": body.port,
+                "api_key": body.api_key,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"api_key": stored.api_key_encrypted},
         )

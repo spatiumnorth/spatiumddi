@@ -434,14 +434,15 @@ function StatusDot({ status }: { status: string }) {
 // ── Sync tab ──────────────────────────────────────────────────────────────
 
 function SyncTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dhcp-server-pending-ops", serverId],
     queryFn: () => dhcpApi.getServerPendingOps(serverId),
     refetchInterval: 15_000,
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's pending changes" />;
 
   // Kea ops use ``status`` for state ("pending" / "in_flight" /
   // "applied" / "failed") — same vocabulary as DNS so the counts grid
@@ -528,14 +529,15 @@ function OpRow({ op }: { op: DHCPPendingOpEntry }) {
 // ── Events tab ────────────────────────────────────────────────────────────
 
 function EventsTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dhcp-server-recent-events", serverId],
     queryFn: () => dhcpApi.getServerRecentEvents(serverId),
     refetchInterval: 60_000,
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's events" />;
 
   if (data.items.length === 0) {
     return (
@@ -748,7 +750,7 @@ function LogRow({ row }: { row: DHCPActivityLogRow }) {
 // ── Config tab ────────────────────────────────────────────────────────────
 
 function ConfigTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dhcp-server-rendered-config", serverId],
     queryFn: () => dhcpApi.getServerRenderedConfig(serverId),
     refetchInterval: 60_000,
@@ -756,7 +758,8 @@ function ConfigTab({ serverId }: { serverId: string }) {
   const [copied, setCopied] = useState(false);
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="the rendered configuration" />;
 
   if (!data.config) {
     return (
@@ -832,7 +835,7 @@ const STATS_SERIES: Array<{ key: string; name: string; color: string }> = [
 function StatsTab({ serverId }: { serverId: string }) {
   const [range, setRange] = useState<DHCPStatsRange>("1h");
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dhcp-server-stats", serverId, range],
     queryFn: () => dhcpApi.serverStats(serverId, range),
     refetchInterval: 60_000,
@@ -920,12 +923,12 @@ function StatsTab({ serverId }: { serverId: string }) {
                 <span
                   className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-600"
                   title={
-                    "Packets the kernel discarded before the server could read them — its receive buffer filled — plus DHCPv4 requests the server read and then evicted from its full packet queue during a burst" +
+                    "Packets the kernel discarded before the server could read them — its receive buffer filled — plus DHCPv4 requests the server read and then evicted from its full packet queue during a burst (on an HA pair, also requests dropped while too many waited for the partner)" +
                     (loss.evicted > 0 ? ` (${loss.evicted} of these)` : "") +
-                    ". Most often the node is short of CPU for the load's bursts: Kea answers 100% of what it processes, so no other signal shows this. Does not count packets Kea read and dropped on purpose, such as a blocklisted MAC." +
+                    ". Most often the node is short of CPU for the load's bursts: Kea answers 100% of what it processes, so the server looks healthy. Does not count packets Kea read and dropped on purpose, such as a blocklisted MAC." +
                     (loss.evictionMeasured
                       ? ""
-                      : " Queue evictions are not measured on this server (its agent has no raw-socket capability, or predates the counter).")
+                      : " Queue evictions are not measured on this server (its agent predates the counter, or has no raw-socket capability and runs a Kea that does not count them).")
                   }
                 >
                   {loss.total} dropped
@@ -947,7 +950,7 @@ function StatsTab({ serverId }: { serverId: string }) {
           {isLoading ? (
             <LoadingBlock />
           ) : isError ? (
-            <ErrorBlock />
+            <ErrorBlock error={error} what="this server's statistics" />
           ) : !hasActivity ? (
             <p className="flex h-full flex-col items-center justify-center gap-1 text-center text-xs text-muted-foreground">
               <span>No activity in the last {range}.</span>
@@ -1058,10 +1061,10 @@ function LoadingBlock() {
   );
 }
 
-function ErrorBlock({ error, what }: { error?: unknown; what?: string }) {
+function ErrorBlock({ error, what }: { error: unknown; what: string }) {
   // A refusal is the reader's permissions, not a fault: say so, with the
   // server's reason, rather than "Failed to load — try again" (#2700).
-  if (error && what && isRefused(error)) {
+  if (isRefused(error)) {
     return (
       <p
         role="alert"
@@ -1077,7 +1080,11 @@ function ErrorBlock({ error, what }: { error?: unknown; what?: string }) {
       className="flex items-center justify-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 py-8 text-sm text-destructive"
     >
       <Activity className="h-4 w-4" />
-      Failed to load — try again
+      {error ? (
+        <ListReadError error={error} what={what} />
+      ) : (
+        "Failed to load — try again"
+      )}
     </div>
   );
 }

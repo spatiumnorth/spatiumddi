@@ -519,6 +519,7 @@ export function RoutesTab({
       {viewingPrefix && (
         <RouteDetailModal
           prefix={viewingPrefix}
+          withdrawn={applied.withdrawn}
           onClose={() => setViewingPrefix(null)}
         />
       )}

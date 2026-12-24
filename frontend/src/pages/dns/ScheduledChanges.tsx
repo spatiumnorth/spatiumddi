@@ -19,6 +19,7 @@ import {
   type ScheduleForm,
   type ScheduleKind,
 } from "./scheduledChangesForm";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 const KIND_LABEL: Record<ScheduleKind, string> = {
   create: "Activate (create the record)",
@@ -256,7 +257,7 @@ export function ScheduledChangesPanel({
       }
       return { ...first, items };
     },
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
   // The rest, latest first; the pending rows in it are dropped below.
   const recentQ = useQuery({
@@ -266,7 +267,7 @@ export function ScheduledChangesPanel({
         newest_first: true,
         page_size: Math.min(limit, 1000),
       }),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
   const data = pendingQ.data && recentQ.data ? recentQ.data : undefined;
   const isError = pendingQ.isError || recentQ.isError;
@@ -293,7 +294,10 @@ export function ScheduledChangesPanel({
   );
 
   return (
-    <section className="rounded-lg border" aria-label="Scheduled changes">
+    <section
+      className="rounded-lg border max-md:overflow-x-auto"
+      aria-label="Scheduled changes"
+    >
       <div className="flex items-center justify-between px-5 py-3">
         <h3 className="text-sm font-semibold">
           Scheduled changes

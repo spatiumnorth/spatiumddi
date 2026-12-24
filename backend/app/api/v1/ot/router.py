@@ -53,8 +53,13 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ownership._audit import write_audit
-from app.core.permissions import require_permission, require_resource_permission
+from app.core.permissions import (
+    require_permission,
+    require_resource_permission,
+    user_has_permission,
+)
 from app.core.update_nulls import resolve_update_changes
 from app.models.ipam import IPAddress, IPSpace, Subnet
 from app.models.ot import (
@@ -515,7 +520,8 @@ async def _load_address_for_write(
     address outside its subnet.
     """
     ip = await get_live_address(db, ip_address_id)
-    if ip is None:
+    # An address the caller cannot read answers as an unknown id.
+    if ip is None or not owner_may_know_address(user, ip):
         raise HTTPException(status_code=422, detail="ip_address_id not found")
     _enforce_subnet_scope(user, ip.subnet_id)
     return ip
@@ -1009,6 +1015,8 @@ async def _build_plan(db: AsyncSession, user: Any, body: OTDeviceImportRequest) 
     return await plan_import(
         db,
         parsed,
+        may_see=lambda row: owner_may_know_address(user, row),
+        keep_linked=user_has_permission(user, "read", "ot_device"),
         overwrite_existing=body.overwrite_existing,
         space_id=body.space_id,
     )

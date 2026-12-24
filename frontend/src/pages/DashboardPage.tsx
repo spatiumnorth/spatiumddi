@@ -82,6 +82,7 @@ import {
   type IPSpace,
   type Subnet,
   type DNSServer,
+  formatApiError,
   type DHCPServer,
   type DHCPServerGroup,
   type DNSServerGroup,
@@ -113,6 +114,7 @@ import {
   type IntegrationsDashboardPanel,
   type SecurityDashboardSummary,
 } from "@/lib/api";
+import { registryAnswered } from "@/lib/domainWhois";
 import { cn } from "@/lib/utils";
 import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { countNoun } from "@/lib/count-noun";
@@ -1206,7 +1208,9 @@ export function DomainsSummaryCard() {
       const exp = new Date(d.expires_at).getTime();
       return exp >= now && exp - now < thirtyDaysMs;
     }).length;
-    const healthy = domains.length - expired - expiringSoon;
+    // #6255 — a domain no registry has answered for is not "healthy".
+    const notChecked = domains.filter((d) => !registryAnswered(d)).length;
+    const healthy = domains.length - expired - expiringSoon - notChecked;
     const driftCount = domains.filter((d) => d.nameserver_drift).length;
 
     return (
@@ -1224,6 +1228,9 @@ export function DomainsSummaryCard() {
             )}
             {healthy > 0 && (
               <StatusChip tone="green" label={`${healthy} healthy`} />
+            )}
+            {notChecked > 0 && (
+              <StatusChip tone="gray" label={`${notChecked} not checked`} />
             )}
           </div>
           {driftCount > 0 && (
@@ -1270,7 +1277,7 @@ export function DomainsSummaryCard() {
  * subnet list so it works on any dashboard tab that renders it.
  */
 function SubnetDecomCard() {
-  const { data, isLoading, isError } = useQuery<Subnet[]>({
+  const { data, isLoading, isError, error } = useQuery<Subnet[]>({
     queryKey: ["subnets"],
     queryFn: () => ipamApi.listSubnets(),
     staleTime: 30_000,
@@ -1292,8 +1299,8 @@ function SubnetDecomCard() {
     }
     if (isError) {
       return (
-        <p className="mt-3 text-xs text-red-600 dark:text-red-400">
-          Failed to load subnet data.
+        <p className="mt-3 text-xs">
+          <ListReadError error={error} what="subnet data" />
         </p>
       );
     }
@@ -3479,7 +3486,7 @@ export function DhcpPoolPressure({ dhcpOn }: { dhcpOn: boolean }) {
     return (
       <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-400">
         Could not load pool occupancy — allocation pressure is unknown, not
-        clear.
+        clear: {formatApiError(error, "the request failed")}
       </div>
     );
   }

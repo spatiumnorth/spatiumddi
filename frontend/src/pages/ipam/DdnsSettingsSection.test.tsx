@@ -8,22 +8,30 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { parseTtlInput } from "@/lib/dnsNames";
 
 const { DdnsSettingsSection } = await import("./IPAMPage");
 
 function open(ttlText: string, onTtlTextChange = vi.fn()) {
+  // The section asks who is signed in (#6027); answer it up front.
+  const qc = new QueryClient({
+    defaultOptions: { queries: { staleTime: Infinity } },
+  });
+  qc.setQueryData(["auth-me"], { is_tenant_user: false });
   render(
-    <DdnsSettingsSection
-      enabled
-      policy="client_or_generated"
-      domainOverride={null}
-      ttlText={ttlText}
-      onEnabledChange={() => {}}
-      onPolicyChange={() => {}}
-      onDomainOverrideChange={() => {}}
-      onTtlTextChange={onTtlTextChange}
-    />,
+    <QueryClientProvider client={qc}>
+      <DdnsSettingsSection
+        enabled
+        policy="client_or_generated"
+        domainOverride={null}
+        ttlText={ttlText}
+        onEnabledChange={() => {}}
+        onPolicyChange={() => {}}
+        onDomainOverrideChange={() => {}}
+        onTtlTextChange={onTtlTextChange}
+      />
+    </QueryClientProvider>,
   );
   return onTtlTextChange;
 }

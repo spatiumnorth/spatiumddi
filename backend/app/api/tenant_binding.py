@@ -31,11 +31,15 @@ from starlette.requests import Request
 
 _MARK = "_spatium_tenant_aware"
 
+#: The detail of the 403 a tenant user gets for what their tenancy refuses.
+TENANT_REFUSED_DETAIL = "This endpoint is not available to tenant users"
+
 
 def tenant_aware[F: Callable[..., Any]](endpoint: F) -> F:
     """Declare that ``endpoint`` may serve a tenant user: every row it reads or
-    writes is IPAM data narrowed by the session filter, or it returns nothing
-    about the install. Apply it below the route decorator."""
+    writes is IPAM data narrowed by the session filter, it narrows its own
+    answer to what a tenant user may know, or it returns nothing about the
+    install. Apply it below the route decorator."""
     setattr(endpoint, _MARK, True)
     return endpoint
 

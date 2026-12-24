@@ -49,6 +49,11 @@ zone or DHCP scope.
   reach a hold (their CIDRs are inside or exactly the union of existing
   subnets, which a hold cannot overlap); the check covers a hold that predates
   the guard.
+- **Block moves.** Moving a block to another space moves the active holds inside
+  its CIDR with it, and the move preview counts them. The move is refused if a
+  moved subnet or hold would overlap an active hold, or a moved hold a subnet,
+  in the target space. A hold wider than the moved block stays behind, with a
+  warning in the preview.
 - **Expiry.** An expired hold keeps holding and is flagged `expired`. Nothing
   frees it automatically: release it, convert it, or extend `expires_at`.
 - **Convert.** `POST /api/v1/ipam/holds/{id}/convert` ends the hold and runs
@@ -1000,7 +1005,16 @@ Methods (run together per pass):
   worker's uid is outside `net.ipv4.ping_group_range`), it falls back
   to a TCP-connect probe across a small set of common ports — a
   connect success **or** a connection-refused (RST) both prove the host
-  is up. No raw sockets / CAP_NET_RAW required.
+  is up. No raw sockets / CAP_NET_RAW required. When the worker sits on the
+  swept network, a ping to an address nobody holds waits for ARP and keeps its
+  share of the socket's send buffer. The sweep waits for room and sends to the
+  same host again (for each step at most 30 s plus 50 ms per host).
+  A host that could not be pinged, for that or for any other send error, is
+  logged (`ipam.discovery.hosts_not_pinged`), listed on the sweep's audit row
+  as `not_probed`, and not reported as `in_ipam_not_seen` while that sweep is
+  the latest one. The report gives their number as `not_probed`, and the
+  Reconciliation panel says it. The TCP fallback does the same for a connect
+  that never left the host (no route, for example).
 - **ARP scan** — reads the worker's own ARP cache (`/proc/net/arp`).
   Only useful for subnets the worker is L2-adjacent to, but it catches
   hosts that drop ICMP and enriches `mac_address`.
@@ -1017,6 +1031,113 @@ Reconciliation writes (`services/ipam/discovery.reconcile_subnet`):
 Operator-locked rows (`user_modified_at` set) keep their status; a
 sweep only refreshes their `last_seen_at`. Subnets larger than a /20
 (`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped.
+
+#### Pacing: the neighbour table (#6123)
+
+To ping an address on its own network, a host asks ARP for it and holds a
+neighbour table entry. Where the worker reaches the LAN through its node
+(appliance, Kubernetes, Compose) that is the node's table: 1024 entries by
+default (`gc_thresh3`), shared by the node and all its containers. A full table
+drops further pings **without telling the sender**, so nothing could be listed
+as `not_probed`. The sweep therefore never asks faster than the table can take:
+
+- All sweeps share one budget of addresses, kept in Redis: **512**, or **4096**
+  on the appliance, which raises its nodes' limits. A sweep books up to 256 at a
+  time. With Redis unreachable each worker process keeps a quarter of it.
+- A silent address is charged for 3.5 s, one that answered for 50 s, which is
+  as long as Linux keeps its entry. An nmap scan charges 55 s, because it frees
+  a whole part at once and some entries are not reclaimable at 50 s.
+
+Time for one sweep with no other running, at a budget of 512:
+
+| Subnet | Few addresses answer | Every address answers |
+|---|---|---|
+| /24 | 2 s | 2 s |
+| /23 | 2 s | 2 s |
+| /22 | 6.5 s | about 55 s |
+| /20 | 30 s | about 6 minutes |
+
+A larger subnet (/16 included) is not swept. On the appliance's budget a fully
+answering /20 takes under half a minute.
+
+**Many subnets.** The dispatcher keeps at most two scheduled sweeps queued or
+running, longest-unswept first, so a backlog never fills the queue or the
+worker. When there are more subnets than the budget can cover in the interval,
+each is simply swept less often. A killed worker's places are free again within
+about two minutes, and one held for a lost queue message within five. **Discover now** is not counted in the two and
+gets the next free part of the budget, so it does not wait behind the schedule.
+The budget cannot tell a subnet behind a router (which takes no entries) from
+one on the node's own network, so it limits both. As a guide, with 40 % of each
+/24 answering:
+
+| Routed or flat /24s | Every one swept once, budget 512 | Budget 4096 |
+|---|---|---|
+| 300 | about 1 hour | about 7 minutes |
+| 1000 | about 3 hours | about 25 minutes |
+
+A sweep stops before its next step when the subnet is marked do-not-probe or
+deleted, or, for a scheduled one, when its discovery is switched off.
+
+**Nmap subnet scans** (#6130) draw on the same budget, whatever the preset. A
+CIDR target is handed to nmap in parts of up to 256 addresses (a quarter of the
+budget where that is larger, so 1024 on the appliance), one part after another,
+and the results are merged into one scan. The live output says which addresses
+each part covers, and says when it is waiting for room. A scan of one address is
+not booked.
+
+Time for one scan with the `subnet_sweep` preset and nothing else running, at a
+budget of 512 (measured on Linux 6.12, the subnet on the node's own network):
+
+| Subnet | Nothing answers | Few answer | Every address answers |
+|---|---|---|---|
+| /24 | up to 100 s | 4 s | 1 s |
+| /22 | about 45 s | about 40 s | about 55 s |
+| /20 | about 3 minutes | about 3 minutes | about 6.5 minutes |
+
+A /24 is one part, and nmap runs as it always did.
+
+- A scan an operator started goes ahead of the scheduled sweeps, as **Discover
+  now** does.
+- A scan in several parts adds `--min-rate 100` unless the extra arguments set a
+  pace (`--min-rate`, `--max-rate`, `--scan-delay`, `--max-scan-delay`,
+  `--max-parallelism`, or `-T0` to `-T2`). A part in which nothing answers gives
+  nmap no round-trip time to go by, and it can take 100 s for each empty /24.
+  Nothing was lost to the floor on links down to 64 kbit/s; on a slower one,
+  add `--max-rate`.
+- One subnet scan that needs several parts runs at a time. It holds a worker
+  slot while it waits for room, so the others stay queued, and take their turn
+  in no fixed order. Single addresses, and subnets that fit one part, do not
+  queue.
+- nmap may run for 8 minutes in all; waiting for room is not counted, and the
+  whole scan ends after 30 minutes. A scan that runs out of time is marked
+  failed, lists the hosts from the parts it finished and names the addresses it
+  did not cover.
+- A /16 rarely fits: at 5 to 20 s for an empty /24 it needs 20 minutes of nmap
+  or more. Scan a subnet of more than about 8,000 addresses in smaller blocks;
+  the live output says so when such a scan starts.
+- A subnet behind a router takes no entry per address, but the worker cannot
+  tell, so it is paced the same way: a /20 where every address answers takes
+  minutes rather than seconds. Raise the budget (below) if every subnet you scan
+  is routed.
+- Cancelling a scan stops it within seconds. A subnet marked do-not-probe while
+  the scan runs is not probed by the parts that follow.
+- A killed worker's share of the budget is free again within a minute.
+
+**Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
+Compose, `worker.env` in the Helm chart) replaces the automatic value. Raise it
+when every swept subnet is behind a router, or when every node that runs a
+worker has `gc_thresh3` at least twice the value:
+
+```
+net.ipv4.neigh.default.gc_thresh1 = 1024
+net.ipv4.neigh.default.gc_thresh2 = 4096
+net.ipv4.neigh.default.gc_thresh3 = 8192
+```
+
+A value larger than the nodes can hold brings the silent misses back. The budget
+is one for the whole installation, and it cannot see what else fills the table:
+a host with much else to talk to on a flat network wants the higher limits above
+whatever the budget.
 
 ### Reconciliation Report
 
@@ -1048,7 +1169,7 @@ classification layer:
 | Column | Meaning |
 |---|---|
 | `classification` | `new` (never seen — raises the alert) · `acknowledged` (operator dismissed this `(ip, mac)`) · `known` (allowlisted, or on an allocated/reserved/static IP) |
-| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting |
+| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting, nor moves its `last_seen`, and a typed write (`ipam`, `dhcp_static`) never replaces `unifi` or `proxmox` either. A MAC only typed (`ipam`, `dhcp_static`) is not in the `new` queue, its counts or the alert; when it is first seen its `first_seen` restarts |
 | `is_randomized` | the MAC's locally-administered (privacy-randomised) bit is set — flagged, and skipped by the default alert so reconnecting phones don't storm |
 
 **Detection sources** (all route through
@@ -1378,6 +1499,10 @@ signals:
   MAC differs from the recorded one. Operator-set `mac_address` is never
   overwritten by discovery, so a differing recent observation is a genuine
   "someone else is answering on this IP".
+  Only MACs seen on the network count (`sweep`, `snmp`, `dhcp_lease`,
+  `l2_sniff`): correcting a mistyped MAC on a reservation does not report the
+  old one. History rows written before the source was recorded all say `sweep`,
+  so an old correction can still show until it falls out of the rule's window.
 
 These have existed as **alert rules** since #369, which answers "tell me when
 this becomes true". The report answers "is it true right now", without
@@ -1437,14 +1562,23 @@ subnet) and `freshness_s`.
 
 - **A lease alone is not presence.** `present` needs an active, unexpired lease
   **and** the freshest activity signal within `window_seconds`. Signals, freshest
-  wins: the lease's own last report (`dhcp`), an address's discovery stamp
+  wins: the lease's last grant or renewal (`dhcp`), an address's discovery stamp
   (`arp` / `ping` / `snmp`) and `ip_mac_history` sightings. A MAC with no lease is
   not present, whatever else saw it.
+- **A sighting belongs to the MAC that was there.** An address's discovery stamp
+  stays when its MAC changes. It counts for the current MAC only if it is not
+  older than the first time that MAC was recorded on the address, and no other
+  MAC has been recorded there since. Saving an address does not move the time of
+  a sighting.
 - **Randomized MACs** (locally-administered bit set) carry `randomized: true`:
   the identity may rotate per network.
 - **Polled DHCP.** Leases from a Windows DHCP server arrive by polling, so their
   state can lag; `freshness_s` is then the lease-pull interval, and null for
   agent-reported leases.
+- **Grant or renewal (Kea).** A DHCP agent re-sends every lease after a
+  restart or a control-plane outage; an unchanged lease is not a new sighting.
+  A device that renews less often than the window needs another signal (ARP,
+  ping, L2 sniffing) to read present in between.
 - **Permissions.** Needs `read` on `subnet`; a caller whose grant is scoped to
   particular subnets is admitted and only ever sees leases and activity in
   subnets they may read. A MAC seen only elsewhere reads exactly like an
@@ -1856,6 +1990,17 @@ While an address is held, an alias added to it points at the name still
 published, and removing an additional zone from it still removes the record
 there. A bulk edit that leaves addresses held stays open until you close it.
 
+**Deleting a DHCP reservation** sends all of the address's aliases, A / AAAA
+ones too, to the Trash, and frees the address without its name. They do not come
+back by themselves; see [DHCP.md](DHCP.md) for when the Trash restores them
+(#6135). An `available` address that still carries a client's MAC or DUID is not
+published by Sync DNS or auto-sync, however it got that way (a released
+reservation, an expired `reserved` hold, a MAC that discovery filled in on a free
+address you had named). Sync DNS lists it under **Free addresses not published**
+instead of **Missing** (#6134). No Sync DNS commit creates a record for it,
+whatever the request names: an API client that lists it in `create_for_ip_ids`
+gets the reason in `errors`, and the rest of the request is applied (#6306).
+
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
 points it at the current name. It lists an address whose name a CNAME holds
@@ -2194,7 +2339,7 @@ Three IP enrichment columns landed in `2026.04.26-1` via migration
   2 days") on the row + a datetime picker in the edit modal.
 
 - **`ip_mac_history`** table — append-only record of every distinct
-  MAC ever observed against an IP, keyed
+  MAC seen on or written to an IP (`source` says which), keyed
   `(ip_address_id, mac_address)` with `first_seen` + `last_seen`
   timestamps. Written on every IP create/update where a MAC is
   present; surfaced via `GET /ipam/addresses/{id}/mac-history`
@@ -2380,6 +2525,10 @@ rerun reaches the rest and ``instances_remaining`` says how many,
 ``SubnetCreate.template_id`` add optional pre-fill on the create
 paths; carrier rows now carry an ``applied_template_id`` SET-NULL
 FK so a "reapply across instances" sweep can find every row touched.
+A carrier gets that link only when the caller could make the forced
+stamp themselves (and, for a block layout, the carve); otherwise the
+apply or create still writes what it was allowed to and the apply
+response says ``instance_recorded: false``.
 Block templates with ``child_layout`` carve sub-subnets sequentially
 on apply (and on create); idempotent — sub-subnets already at a
 target CIDR are skipped. Admin → Platform → IPAM Templates page
@@ -2649,6 +2798,7 @@ distinct from DNSZone (records SpatiumDDI serves vs. registry-side metadata).
 
 - Data model: `domain` table tracking registrar / registrant / expiry / DNSSEC status / nameservers
 - **RDAP refresh** — TLD → RDAP-base lookup driven by the IANA bootstrap registry (`data.iana.org/rdap/dns.json`), cached 6 h; routes `.com` → `rdap.verisign.com/com/v1/`, etc.
+- **Never looked up** — until a registry has answered, the list and the domain's page say *Not checked* rather than "Unsigned" (the Domains dashboard card counts such rows apart from the healthy ones). The API's `dnssec_status` is `signed`, `unsigned` or `unknown`; `dnssec_signed` stays a boolean and is `false` both for unsigned and for unknown, so read `dnssec_status`. A lookup that fails later keeps the earlier answer
 - **Nameserver drift** — operator-pinned expected list vs. registry-advertised list, with a side-by-side diff panel
 - **Alert rules** — `domain_expiring` (severity escalation around `threshold_days`), `domain_nameserver_drift`, `domain_registrar_changed`, `domain_dnssec_status_changed`
 - Per-row expiry countdown badges (green > 90 d / amber 30–90 d / red < 30 d / dark-red expired)
@@ -2711,6 +2861,8 @@ on-demand scans from the browser.
   in the IPAM Tools dropdown (pre-fills CIDR target +
   `subnet_sweep` preset) · standalone `/tools/nmap` page for
   ad-hoc targets
+- A subnet is scanned in parts, within the neighbour-table budget discovery
+  uses (see *Pacing: the neighbour table* above)
 - Presets: quick, service+version, **service+OS**, OS,
   default-scripts, **subnet_sweep** (-sn ping sweep capped at
   /16 worth of hosts), UDP top-100, aggressive, custom

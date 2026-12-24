@@ -50,12 +50,19 @@ from app.services.dns.record_ops import (
 from app.services.dns.rrset import stamp_rrsets_for_ops
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.tsig import (
+    is_view_transfer_key,
     pull_zone_records_signed,
     resolve_group_transfer_key,
     resolve_transfer_vip,
     resolve_view_transfer_key,
     transfer_fallback_kwargs,
     transfer_needs_tsig,
+)
+from app.services.dns.view_expectation import (
+    ViewExpectation,
+    read_first_view,
+    read_other_views,
+    view_expectation,
 )
 from app.services.technitium.rdata import (
     canonical_ip,
@@ -179,9 +186,8 @@ def _syncable_types(driver: Any, fallback: frozenset[str] | set[str]) -> frozens
 
     The old hardcoded sets omitted CAA entirely, so CAA drift could never
     be repaired through sync even though every cloud driver advertises
-    CAA. Deriving the set per driver also keeps the push phase honest:
-    the Windows driver's advertised set is exactly the old push set, so
-    Windows pushes gain nothing it cannot serve.
+    CAA. Deriving the set per driver also keeps the push phase honest: a
+    driver is only sent the types it advertises.
     """
     advertised = _driver_record_types(driver)
     if advertised is None:
@@ -214,7 +220,9 @@ def targets_are_relative(server: Any) -> bool:
 
     False for the drivers whose API takes the name as given, so a dot-less
     name holding a dot is already absolute: the cloud providers, and Windows
-    Path B (``-HostNameAlias 'a.b'``). A single label stays relative on both.
+    Path B (``-HostNameAlias 'a.b'``). A single label stays relative on both:
+    the Windows cmdlets would publish it at the root, so that driver qualifies
+    it against the zone before writing (#6162).
 
     Both sides of a comparison are read the same way: the wire side is
     absolute (trailing dot) on every driver but the cloud ones, whose
@@ -648,7 +656,9 @@ def _additive_import(
 
     for rec in on_wire:
         rtype = rec.record_type.upper()
-        if rtype not in importable_types:
+        # #6098: no write path stores an NS record at a wildcard name, so a
+        # server that serves one must not bring it in through a pull.
+        if rtype not in importable_types or (rtype == "NS" and rec.name.split(".")[0] == "*"):
             skipped_unsupported += 1
             continue
         key = _key(rec, zone_name, relative_targets=relative_targets)
@@ -728,10 +738,40 @@ async def _send_imports_to_peers(
     )
 
 
+def _root_published_target_keys(
+    db_rows: list[DNSRecord], zone_name: str, *, relative_targets: bool
+) -> set[RecordKey]:
+    """What a Windows server holds for each DB row whose single-label target
+    was written before #6162: ``host1`` published as ``host1.``, at the root.
+
+    Such a record is the DB row served wrong, so Sync must not import it as a
+    second value; the push then writes the row's own RRset, which replaces it.
+    """
+    out: set[RecordKey] = set()
+    for row in db_rows:
+        rtype = row.record_type.upper()
+        target = (row.value or "").strip()
+        if rtype not in _NAME_VALUED_TYPES or not target or target == "@" or "." in target:
+            continue
+        wrong = RecordData(
+            name=row.name,
+            record_type=rtype,
+            value=f"{target}.",
+            priority=row.priority,
+            weight=row.weight,
+            port=row.port,
+        )
+        out.add(_key(wrong, zone_name, relative_targets=relative_targets))
+    return out
+
+
 def _not_importable(primary: Any, db_rows: list[DNSRecord], zone_name: str) -> set[RecordKey]:
-    """On-wire keys the import must skip for ``primary``'s driver. Only the
-    agentless Technitium driver ever wrote the pre-#1760 TXT form."""
-    if getattr(primary, "driver", None) != "technitium_api":
+    """On-wire keys the import must skip for ``primary``'s driver: what an
+    earlier version of that driver wrote wrong for a row the DB still holds."""
+    driver = getattr(primary, "driver", None)
+    if driver == "windows_dns" and getattr(primary, "credentials_encrypted", None):
+        return _root_published_target_keys(db_rows, zone_name, relative_targets=False)
+    if driver != "technitium_api":
         return set()
     return _legacy_technitium_txt_keys(
         db_rows, zone_name, relative_targets=targets_are_relative(primary)
@@ -749,16 +789,20 @@ async def pull_zone_from_server(
     task when the admin wants read-only sync; for the UI "Sync with server"
     button see ``sync_zone_with_server``.
     """
-    primary, driver, keys, view_name = await _resolve_primary_and_driver(db, zone)
-
-    on_wire, _key_used = await pull_zone_records_signed(
+    wire = await prepare_wire_read(db, zone)
+    primary, driver = wire.primary, wire.driver
+    on_wire, _key_used = await read_first_view(
+        wire.expect,
         driver,
         primary,
         zone.name,
-        keys,
-        view_name=view_name,
-        **await _fallback_kwargs(db, primary),
+        wire.keys,
+        wire.view_name,
+        pull=pull_zone_records_signed,
+        **wire.fallback,
     )
+    if on_wire is None:
+        raise _first_view_unread(zone.name, wire.view_name)
 
     db_rows_res = await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
     db_rows = list(db_rows_res.scalars().all())
@@ -799,9 +843,8 @@ async def pull_zone_from_server(
 # Record types the push phase will send to the server via apply_record_change.
 # Legacy fallback only (#1533): the live filter is derived per server from
 # the driver's advertised ``capabilities()["record_types"]`` — see
-# ``_syncable_types``. This set mirrors the Windows driver's
-# _SUPPORTED_RECORD_TYPES, which is what the derivation yields for Windows
-# anyway; it survives solely for a driver that publishes no record_types.
+# ``_syncable_types``. This set survives solely for a driver that publishes no
+# record_types.
 _PUSHABLE_TYPES = frozenset({"A", "AAAA", "CNAME", "MX", "TXT", "PTR", "SRV", "NS", "TLSA"})
 
 
@@ -919,6 +962,7 @@ async def _additive_push(
     skip_apex_ns: bool = False,
     inline_only: bool = False,
     before_send: Callable[[], Awaitable[None]] | None = None,
+    wire: WireRead | None = None,
 ) -> PushResult:
     """For every DB row whose key isn't on the wire, send a create op via
     the driver. Errors are collected, not raised, so one bad record
@@ -933,9 +977,35 @@ async def _additive_push(
     ``before_send`` (#4808) is awaited right before the batch goes to the
     driver, once the serial bump and everything above it is written: the
     scheduled sync commits there, so the provider call holds no transaction.
+
+    A row is missing only from a copy that is meant to hold it (#6024): with
+    ``wire``, ``on_wire`` is the copy of ``wire.read_view`` when that is known
+    and ``wire.other_wires`` are the other views read, and a pool member that
+    must answer nobody (#2292) is never pushed.
     """
     rel = targets_are_relative(primary)
     on_wire_keys = {_key(r, zone.name, relative_targets=rel) for r in on_wire}
+
+    # row id -> the keys of each copy read that is meant to hold the row.
+    copies: dict[Any, list[set[RecordKey]]] = {}
+    if wire is None:
+        copies = {row.id: [on_wire_keys] for row in db_rows}
+    elif wire.read_view is None:
+        # Which view answered is not known, so a member limited to client
+        # networks cannot be judged missing. On a server with no views every
+        # record belongs in the one copy.
+        geo_views = primary.driver == "bind9" and getattr(primary, "agent_id", None) is not None
+        for row in wire.expect.served_somewhere(db_rows):
+            if not (geo_views and str(row.pool_member_id) in wire.expect.geo.member_view):
+                copies[row.id] = [on_wire_keys]
+    else:
+        served = wire.expect.served_somewhere(db_rows)
+        for row in wire.expect.held_by(served, wire.read_view):
+            copies[row.id] = [on_wire_keys]
+        for name, records in wire.other_wires.items():
+            keys = {_key(r, zone.name, relative_targets=rel) for r in records}
+            for row in wire.expect.held_by(served, name):
+                copies.setdefault(row.id, []).append(keys)
 
     pushed_records: list[dict[str, Any]] = []
     push_errors: list[str] = []
@@ -955,7 +1025,10 @@ async def _additive_push(
         # ``sync_zone_with_server``.
         if skip_apex_ns and is_apex_ns(row, zone.name):
             continue
-        if _key(row, zone.name, relative_targets=rel) in on_wire_keys:
+        if row.id not in copies:
+            continue
+        key = _key(row, zone.name, relative_targets=rel)
+        if all(key in keys for keys in copies[row.id]):
             already_matched += 1
             continue
         candidate_rows.append(row)
@@ -1137,6 +1210,8 @@ async def restore_zone_records_to_server(
             include_deleted=True
         )
     rows = list((await db.execute(stmt)).scalars().all())
+    # A member scoped to a site with no subnets answers nobody (#2292).
+    rows = (await view_expectation(db, zone, rows, None)).served_somewhere(rows)
 
     on_wire: list[RecordData] = []
     if hasattr(driver, "pull_zone_records"):
@@ -1166,7 +1241,11 @@ class WireRead:
     view_name: str | None
     zone_name: str
     fallback: dict[str, Any]
+    expect: ViewExpectation
     on_wire: list[RecordData] | None = None
+    #: The view ``on_wire`` is known to be, or None.
+    read_view: str | None = None
+    other_wires: dict[str, list[RecordData]] = field(default_factory=dict)
 
 
 async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None = None) -> WireRead:
@@ -1174,6 +1253,9 @@ async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None 
     TSIG key(s) and the fallback address. Raises ``ValueError`` as
     :func:`_resolve_primary_and_driver` does."""
     primary, driver, keys, view_name = await _resolve_primary_and_driver(db, zone, server)
+    rows = list(
+        (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalars().all()
+    )
     return WireRead(
         primary=primary,
         driver=driver,
@@ -1181,20 +1263,43 @@ async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None 
         view_name=view_name,
         zone_name=zone.name,
         fallback=await _fallback_kwargs(db, primary),
+        expect=await view_expectation(db, zone, rows, view_name),
+    )
+
+
+def _first_view_unread(zone_name: str, view_name: str | None) -> RuntimeError:
+    return RuntimeError(
+        f"The copy of {zone_name} in the DNS view {view_name!r} could not be read: the "
+        "server does not know that view's transfer key, though it knows another view's. "
+        "Nothing was imported or pushed. Check that the server's agent has applied its "
+        "current configuration."
     )
 
 
 async def fetch_wire(wire: WireRead) -> None:
     """The network half: transfer the zone. Uses no session, so the caller can
     (and the scheduled task does) run it with none open."""
-    wire.on_wire, _key_used = await pull_zone_records_signed(
+    wire.on_wire, key_used = await read_first_view(
+        wire.expect,
         wire.driver,
         wire.primary,
         wire.zone_name,
         wire.keys,
-        view_name=wire.view_name,
+        wire.view_name,
+        pull=pull_zone_records_signed,
         **wire.fallback,
     )
+    if wire.on_wire is None:
+        # #6024 — another view's copy is nothing to import from or push by.
+        raise _first_view_unread(wire.zone_name, wire.view_name)
+    if is_view_transfer_key(key_used):
+        wire.read_view = wire.expect.addressed_view(wire.primary, wire.view_name)
+    if wire.read_view is not None:
+        # #6024 — records the first view does not hold are looked for where
+        # they are served. A view that cannot be read gets nothing pushed.
+        wire.other_wires, _errors = await read_other_views(
+            wire.expect, wire.driver, wire.primary, wire.zone_name, **wire.fallback
+        )
 
 
 async def sync_zone_with_server(
@@ -1282,6 +1387,7 @@ async def sync_zone_with_server(
         apply=apply,
         skip_apex_ns=not read_sees_apex_ns,
         before_send=before_send,
+        wire=wire,
     )
 
     logger.info(

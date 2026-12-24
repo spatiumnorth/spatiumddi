@@ -218,8 +218,29 @@ session alone doesn't prove and an SSO account has no local password.
   |---|---|
   | Local | The local password |
   | LDAP / RADIUS / TACACS+ | The password, re-verified against **that account's own provider** (`user.auth_provider_id`). The provider's own authenticate function runs, so its backup servers and fail-over apply; the answer must resolve to the same external id the account is linked on, so the same password for a different directory account proves nothing. A wrong password spends the step-up budget below. A directory that does not answer is `503` and spends nothing |
-  | OIDC / SAML | A **forced re-authentication at its own IdP**: `POST /auth/mfa/enroll/reauth` returns the IdP URL (`prompt=login` + `max_age=0` for OIDC, `ForceAuthn="true"` for SAML) and the Account page navigates there. The callback is the provider's ordinary callback URL, so nothing changes at the IdP, and tells itself apart by a `purpose` in the signed flow token. The OIDC ID token must carry an `auth_time` no earlier than the flow's start (30 s of skew allowed) and not in the future, and a token with no `auth_time` is refused; the SAML Assertion's `AuthnInstant` gets the same test and is spent once like a login's. The IdP's subject must be the account's own. The result is a **single-use proof** in Redis (5 minutes, `GETDEL`) bound to the user and the sign-in, and `enroll/begin` takes it. A callback signs nobody in |
+  | OIDC / SAML | A **forced re-authentication at its own IdP**: `POST /auth/mfa/enroll/reauth` returns the IdP URL (`prompt=login` + `max_age=0` for OIDC, `ForceAuthn="true"` for SAML) and the Account page navigates there. The callback is the provider's ordinary callback URL, so nothing changes at the IdP, and tells itself apart by a `purpose` in the signed flow token. The OIDC ID token must carry an `auth_time` no earlier than the flow's start (30 s of skew allowed) and not in the future, and a token with no `auth_time` is refused; the SAML Assertion's `AuthnInstant` gets the same test and is spent once like a login's, and must not name an automatic sign-in (below). The IdP's subject must be the account's own. The result is a **single-use proof** in Redis (5 minutes, `GETDEL`) bound to the user and the sign-in, and `enroll/begin` takes it. A callback signs nobody in |
   | An external account whose provider is deleted, disabled, or of a type that can do neither | A sign-in within the last 10 minutes (`MFA_ENROL_SIGN_IN_WINDOW`): the session's `created_at`, which a token refresh carries forward rather than restamps, so a stolen session cannot refresh its way into looking recent; a request with no session (an API token) fails closed. This is the only place the window survives, because such an account cannot sign in again either |
+
+  **A SAML re-authentication must be one the user took part in.** The step-up
+  refuses a Response whose authentication context class (in the signed
+  Assertion) says the IdP signed them in without their doing anything:
+
+  | `AuthnContextClassRef` | What it says |
+  |---|---|
+  | `urn:oasis:names:tc:SAML:2.0:ac:classes:Kerberos` | A Kerberos ticket from signing in to the machine (also [Entra ID's Windows integrated authentication](https://learn.microsoft.com/en-us/entra/identity-platform/single-sign-on-saml-protocol), and Shibboleth's SPNEGO default) |
+  | `urn:federation:authentication:windows` | Windows integrated authentication ([AD FS](https://learn.microsoft.com/en-us/previous-versions/adfs-2.0/hh599318(v=msdn.10)), Entra ID) |
+  | `urn:oasis:names:tc:SAML:2.0:ac:classes:PreviousSession` | A session from earlier |
+  | `urn:oasis:names:tc:SAML:2.0:ac:classes:InternetProtocol` | The client's address alone |
+
+  Every other class is accepted, as is a Response that names none: `Password`
+  and `PasswordProtectedTransport`, the MFA classes, `unspecified`, an IdP's
+  own URI, and the certificate and smart-card classes (`X509`, `TLSClient`,
+  `Smartcard`, `SmartcardPKI`, `SoftwarePKI`), which may take a PIN. An IdP
+  that picks a certificate without asking is therefore accepted too. A refusal
+  shows on the Account page and audits `mfa.enrol_reauth` / `denied` with
+  `automatic_sign_in` and the class. To let such a user enrol, require a
+  password or another step they perform for this application at the IdP.
+  Signing in is not affected: it takes whatever class the IdP names.
 
   The proof is bound to the sign-in (its `created_at`), not to the
   `UserSession` row, because the return trip reloads the SPA and its
@@ -1024,14 +1045,19 @@ Group names, like IP space names, are unique per tenant, so two customers can bo
 an `Admins` group and a `Corporate` space. Names outside any tenant stay unique install
 wide.
 
-A tenant user sees the IPAM surface (the console hides navigation they have no use for,
-and hides or disables the DHCP, address set, DNS alias, Sync DNS, hold, discovery, nmap,
-Wake and blocklist-check controls inside IPAM); every route that has not been made
-tenant-aware answers `403`. See
-[PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263) for how tenant and role combine and
-what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes and leases,
-audit history, alerts, dashboards and reports per tenant, a Tenant Admin role, per-tenant
-quotas and webhooks, and rules for server groups shared between tenants.
+A tenant user sees the IPAM surface (the console hides navigation they have no use for, and
+hides or disables the DHCP, address set, DNS alias, Sync DNS, hold, discovery, nmap, Wake
+and blocklist-check controls inside IPAM, along with the DNS and DHCP settings, the
+customer, site, provider, VRF, ASN, VLAN and custom field pickers, the subnet tabs and the
+address panels that read refused routes; the "Inherit from parent" box stays). Populate from
+DNS and the NAT count on an address follow the DNS and NAT pages, so a tenant user has
+neither. A tenant user cannot turn a subnet's scheduled discovery or its profiling of new
+leases on, nor, where one is on, make it run more often or change the scan preset; turning
+either off or slowing it is allowed. Every route that has not been made tenant-aware answers
+`403`. See [PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263) for how tenant and role
+combine and what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes
+and leases, audit history, alerts, dashboards and reports per tenant, a Tenant Admin role,
+per-tenant quotas and webhooks, and rules for server groups shared between tenants.
 
 ## Open items
 

@@ -157,8 +157,10 @@ The screens, in order:
 
 The install itself takes a few minutes with a progress bar. The **Done**
 screen then shows where the web UI will be and asks you to **remove the
-install media before the reboot** — an eject is sent, but a VM with the ISO
-still attached boots straight back into the installer.
+install media**. **OK** restarts the machine at once, with no further prompt:
+unplug a USB stick as the screen goes blank. A DVD drive is told to eject,
+but a VM with the ISO still attached can boot straight back into the
+installer.
 
 ---
 
@@ -222,6 +224,28 @@ not a DNS or DHCP outage.
 
 ---
 
+## What each node is
+
+Three separate choices decide what a node does:
+
+| Choice | Values | When it can change |
+|---|---|---|
+| What was installed | **First node** or **Additional node** | Only by installing again |
+| Member of the control-plane cluster | yes or no | Any time, with **Manage control plane cluster…** in Fleet. The first node is always a member |
+| The services it runs | one DNS engine, DHCP, Looking Glass | Any time, per node in Fleet |
+
+- An additional node is not a Kubernetes worker of the control plane. It
+  runs its own small k3s and talks to the control plane over HTTPS, so it
+  can stand at another site.
+- When it is promoted, it joins the control-plane cluster and gets a full
+  copy of it: api, worker, web tier, PostgreSQL and Redis. Its DNS and DHCP
+  services stay. Size it like the first node.
+- A cluster has 1, 3, 5 or 7 members, so members are added two at a time. A
+  fourth node by itself stays outside the cluster: it can serve DNS and
+  DHCP, but it adds nothing to the control plane.
+
+---
+
 ## 6. Grow to a high-availability control plane
 
 A single first node is a one-node control plane. To survive a node loss,
@@ -257,7 +281,8 @@ from GitHub.
 
 - **It booted back into the installer.** The install media is still
   attached. Detach it (Proxmox: *Hardware → CD/DVD → Do not use*) and
-  reboot.
+  reboot. An unattended install says *STOPPED - nothing written* here: it
+  found the appliance it had installed and left it alone.
 - **The web UI never appears.** Give it five minutes on the first boot.
   Then, on the console, `F3` lists the pods; or SSH in as the admin user
   and run `kubectl get pods -A` — `kubectl` is on the PATH. The first-boot
@@ -278,7 +303,11 @@ The wizard's answers can be supplied as a YAML answer file — on the kernel
 command line as a URL, on the ISO, or as a cloud-init `CIDATA` volume — and
 the installer runs without a console. `spatium-install --check-preseed
 <file>` lints an answer file on any machine before you commit a box to it.
-See [APPLIANCE.md](APPLIANCE.md#4-appliance-first-boot-setup).
+
+Put the **disk before the DVD or USB stick** in the boot order, or remove the
+media once the install is done. An unattended install does not overwrite an
+existing SpatiumDDI install: `confirm_wipe: true` is not enough on such a
+disk, the answer file also needs `replace_existing: true`. See [APPLIANCE.md](APPLIANCE.md#4-appliance-first-boot-setup).
 
 ---
 

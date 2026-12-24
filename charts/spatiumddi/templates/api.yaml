@@ -26,9 +26,15 @@ spec:
     metadata:
       labels:
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
-      {{- with .Values.api.podAnnotations }}
+      {{- $agentKeys := include "spatiumddi.agentKeysChecksum" . }}
+      {{- if or $agentKeys .Values.api.podAnnotations }}
       annotations:
+        {{- with $agentKeys }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.api.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
     spec:
       {{- include "spatiumddi.hostUsers" (dict "value" .Values.api.hostUsers "conflict" (.Values.api.applianceHostMounts.enabled) "workload" "api" "why" "the appliance host mounts are on, and the api WRITES the slot-upgrade triggers and maintenance flag into /var/lib/spatiumddi/release-state") | nindent 6 }}

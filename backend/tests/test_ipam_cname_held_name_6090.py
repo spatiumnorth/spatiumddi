@@ -278,8 +278,9 @@ async def test_a_reservation_mirrored_without_asking_keeps_the_old_name(
     await db_session.commit()
 
     assert await _served(db_session, ip_id) == before
-    (warning,) = warnings
-    assert "holds a CNAME" in warning
+    # The other line says what the reservation changed on the address (#6120).
+    assert len([w for w in warnings if "holds a CNAME" in w]) == 1, warnings
+    assert len(warnings) == 2, warnings
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
+from app.core.auth.backup_list import split_backup_list
 from app.core.auth.ldap import test_connection as ldap_test_connection
 from app.core.auth.oidc import invalidate_caches as oidc_invalidate_caches
 from app.core.auth.oidc import probe_discovery as oidc_probe_discovery
@@ -264,6 +265,30 @@ async def get_provider(provider_id: uuid.UUID, db: DB, _: SuperAdmin) -> Provide
     return _to_response(p, await _mapping_count(db, provider_id))
 
 
+_BACKUP_LIST_KEYS = ("backup_hosts", "backup_servers")
+
+
+def _destination_value(key: str, value: Any) -> Any:
+    """A destination setting as sign-in reads it, for comparing old with new.
+
+    Absent, ``""`` and ``[]`` are one value, and a backup list written as text
+    is its entries (#6136). Entry order, letter case, duplicates and a port in
+    an entry still count. A value of any other shape is left as it is, so it
+    only matches itself and the secret is asked for.
+    """
+    if key in _BACKUP_LIST_KEYS:
+        if value is None:
+            return []
+        if isinstance(value, str) or (
+            isinstance(value, list) and all(isinstance(h, str) for h in value)
+        ):
+            return split_backup_list(value)
+        return value
+    if value is None:
+        return ""
+    return value.strip() if isinstance(value, str) else value
+
+
 # Config keys that decide where a provider's stored secret is sent.
 _SECRET_DESTINATION_KEYS = (
     "host",
@@ -272,6 +297,43 @@ _SECRET_DESTINATION_KEYS = (
     "backup_servers",
     "discovery_url",
 )
+
+
+def _secret_port(provider_type: str, config: dict[str, Any]) -> Any:
+    """The port sign-in sends the stored secret to: the configured one, else
+    the type's default (as ``core/auth`` reads it). ``None`` for a type whose
+    config has no port of its own."""
+    defaults = {
+        "ldap": 636 if config.get("use_ssl", True) else 389,
+        "radius": 1812,
+        "tacacs": 49,
+    }
+    if provider_type not in defaults:
+        return None
+    raw = config.get("port")
+    if raw is None:
+        return defaults[provider_type]
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
+#: The LDAP config keys behind each TLS setting, for the refusal text.
+_LDAP_TLS_KEYS = {
+    "use_tls": "use_ssl / start_tls",
+    "verify_tls": "tls_insecure",
+    "ca_bundle_pem": "tls_ca_cert_file",
+}
+
+
+def _ldap_tls(config: dict[str, Any]) -> dict[str, Any]:
+    """An LDAP config's TLS settings under the names the guard reads."""
+    return {
+        "use_tls": bool(config.get("use_ssl", True) or config.get("start_tls", False)),
+        "verify_tls": not config.get("tls_insecure", False),
+        "ca_bundle_pem": str(config.get("tls_ca_cert_file") or ""),
+    }
 
 
 @router.put("/{provider_id}", response_model=ProviderResponse)
@@ -285,12 +347,30 @@ async def update_provider(
         # shared secret goes with the server it was entered for.
         old_cfg = provider.config or {}
         require_secret_with_destination_change(
-            SimpleNamespace(**{k: old_cfg.get(k) for k in _SECRET_DESTINATION_KEYS}),
+            SimpleNamespace(
+                **{k: _destination_value(k, old_cfg.get(k)) for k in _SECRET_DESTINATION_KEYS}
+            ),
             {
-                **{k: body.config.get(k) for k in _SECRET_DESTINATION_KEYS},
+                **{k: _destination_value(k, body.config.get(k)) for k in _SECRET_DESTINATION_KEYS},
                 "secrets": body.secrets,
             },
             destination=_SECRET_DESTINATION_KEYS,
+            secrets={"secrets": provider.secrets_encrypted},
+        )
+        if provider.type == "ldap":
+            require_secret_with_destination_change(
+                SimpleNamespace(**_ldap_tls(old_cfg)),
+                {**_ldap_tls(body.config), "secrets": body.secrets},
+                destination=(),
+                secrets={"secrets": provider.secrets_encrypted},
+                labels=_LDAP_TLS_KEYS,
+            )
+        # After the TLS rule, so turning TLS off is named as that even where
+        # it also moves the default port.
+        require_secret_with_destination_change(
+            SimpleNamespace(port=_secret_port(provider.type, old_cfg)),
+            {"port": _secret_port(provider.type, body.config), "secrets": body.secrets},
+            destination=("port",),
             secrets={"secrets": provider.secrets_encrypted},
         )
 

@@ -331,13 +331,20 @@ Settings → Audit Event Forwarding; see [OBSERVABILITY.md §5.1](../OBSERVABILI
 A target is a syslog collector (UDP / TCP / TLS, RFC 5424 JSON / CEF / LEEF,
 RFC 3164 or JSON lines), a webhook (generic, Slack, Teams, Discord) or an SMTP
 relay, and several can run at once (for example a local Loki and a remote
-SIEM). Every target carries the audit log and alert events, filtered by
+SIEM). An email target with STARTTLS or SSL checks the relay's certificate and
+host name; give it a private CA in **CA Certificate** (OBSERVABILITY.md §5.1,
+including the upgrade note). Every target carries the audit log and alert events, filtered by
 minimum severity and resource type. A syslog target can additionally opt into:
 
 - the **DNS query log** (`stream_dns_query_log`), filtered by server group,
   server, response code and query type, with optional sampling;
 - the **DHCP activity log** (`stream_dhcp_activity_log`), filtered by server
   group, server and Kea message code.
+
+Each target shows its last delivery result (delivered, failing since when and
+why, not tried yet, or, for UDP syslog, cannot tell), and superadmins see a
+notice while an enabled target is failing. After an upgrade, press **Test** on
+each email target. Details: OBSERVABILITY.md §5.1, "Delivery status".
 
 Both streams are off by default. They forward the entries the DNS and DHCP
 agents already ship to the control plane, so they work the same on every
@@ -838,6 +845,7 @@ Same code path is hit whether the archive comes from an upload or a destination 
      The closure matters because `CASCADE` empties every table holding a foreign key into a truncated one, transitively — catalogued or not, ticked or not. Restoring only the ticked tables therefore *deleted* the difference: measured against the shipped catalog, selecting `auth` cascaded into 130 tables and refilled 11 (#781). `cascade_closure()` in `app/services/backup/sections.py` derives that reach from mapped metadata (the FK graph is what Postgres actually walks; a hand-maintained copy is one migration away from being wrong), and everything it reaches is restored from the same archive so the operation ends consistent. This is deliberately *wider* than what the operator ticked — the alternative was never "narrower", it was "emptied". The response's `cascade_widened_tables` lists exactly which tables were pulled in, and a warning repeats it in prose.
 
      Worth knowing for anyone revisiting this: classifying the unclassified tables — the fix originally sketched on #781 — would **not** have solved it, because `CASCADE` reaches them regardless of whether a section claims them. Classification only decides what an operator can *tick*.
+   The same transaction **drops the archive's one-time host requests** (#6151, `services/backup/host_intents.py`): a pending appliance OS upgrade, Boot once / set default, reboot, "clear failed upgrade" or etcd snapshot restore, and it marks a rolling upgrade held as `running` aborted. An archive records what was, not what to do now: without this, the pre-upgrade snapshot's put-back started the upgrade again. A selective restore does it only for the tables it reloads. The restore's `warnings` name what was dropped; if the drop fails, the restore still completes and the warning says so. Pending cluster promote / demote / eviction requests are not dropped.
 5. **Alembic upgrade-on-restore.** If the archive's `schema_version` is older than this install's expected head, `alembic upgrade head` runs against the freshly-restored database. Same head → no-op. An archive whose head is **not in this install's chain** — i.e. taken on a newer build — is **refused up front, before any data is replayed**, so a database this build cannot migrate is never written (#781); the operator is told to upgrade SpatiumDDI here first.
 
    That refusal is overridable with `allow_newer_schema=true`. It exists for the A/B-rollback case: an operator who rolled back *because* the newer build broke would otherwise be told to upgrade into the build they just escaped. The override also covers a subtler trap — `_is_ancestor` returns False on **any** exception, so a forked, squashed or renamed revision is indistinguishable from a genuinely newer one. It is superadmin-only (like every restore), recorded on the audit row, and the response leads with a warning that `alembic_version` may now be ahead of the running code: an api pod that starts or restarts on it stays unready, and one already serving keeps serving only while every table and column the build uses is still in the database (#2777). The head is taken from the manifest, falling back to the copy inside `secrets.enc`, so an archive that never recorded one in its manifest is still checked. The restore returns a `migration` block with `state` (`up_to_date` / `upgraded` / `auto_recovered` / `incompatible_newer` / `unknown` / `failed`), `source_head`, `local_head`, `migrations_applied`.
@@ -925,6 +933,8 @@ Two things a drill needs that a backup doesn't, both checked up front so a drill
 
 - **`CREATEDB` on the database role.** The scratch database has to be created. On Kubernetes and appliance installs the umbrella chart grants this via CloudNativePG's `managed.roles` (`postgresql.cnpg.appRoleCreateDb`, default `true`), which reconciles onto existing clusters as well as new ones — the role CNPG's `initdb` creates has no `CREATEDB` and superuser access is switched off, so without the grant drills cannot run at all. On docker-compose the default `POSTGRES_USER` is a superuser and nothing is needed; if you run SpatiumDDI as a restricted role, grant it with `ALTER ROLE <user> CREATEDB;`.
 - **Room for a second copy of the database.** The scratch database lands on the *same* Postgres instance, so a drill temporarily doubles the space the database occupies. Postgres offers no portable way to query the free space on its own data volume, so the risk is bounded from the other side: a drill refuses to run when the live database exceeds **20 GiB**. Raise `SPATIUM_DRILL_MAX_DB_BYTES` (bytes; `0` disables the guard) once you have confirmed the volume has room. Sizing this wrong is the one way a read-only verification job can cause a real outage — on the appliance's default 8Gi volume, a 6 GB install would fill it.
+
+A drill whose worker was killed leaves its history row `running`. Once the row is older than a drill can legitimately take (85 minutes) and nothing holds the row's liveness lock, which a running drill keeps for its whole life, the drill sweep (or **Run now** on that destination) stamps it `error` with the reason, writes an audit entry and releases the destination's claim (#6039). This covers disabled and unscheduled destinations too. It is an `error`, so it says nothing about the archive and opens no alert.
 
 Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections on its next tick, once it is more than five minutes old (a drill's database is left alone while it is being set up).
 

@@ -6,6 +6,7 @@ export function scopeDeleteCopy(
   scopeName: string,
   poolCount: number,
   staticCount: number,
+  aliasCount = 0,
 ) {
   const references: string[] = [];
   if (poolCount)
@@ -13,6 +14,13 @@ export function scopeDeleteCopy(
   if (staticCount)
     references.push(
       `${staticCount} reservation${staticCount === 1 ? "" : "s"}`,
+    );
+  // #6135 — a soft delete leaves them as they are; the purge takes them.
+  if (aliasCount)
+    references.push(
+      `${aliasCount} DNS alias${aliasCount === 1 ? "" : "es"} on reserved ` +
+        "addresses: kept while the scope is in the Trash, deleted for good " +
+        "when it is purged",
     );
   return {
     description:

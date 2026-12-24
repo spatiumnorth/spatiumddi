@@ -125,6 +125,8 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "is_recursive": _PDNS_AUTH,
     "allow_recursion": _PDNS_AUTH,
     "dnssec_validation": "PowerDNS authoritative does not validate (it does not resolve)",
+    "trust_anchor_telemetry": "PowerDNS authoritative does not validate, so it sends no "
+    "trust-anchor telemetry",
     "allow_notify": "PowerDNS has no allow-notify list rendered from the group",
     "allow_query": "PowerDNS authoritative has no client query ACL",
     "allow_query_cache": "PowerDNS has no cache-access ACL",
@@ -224,6 +226,7 @@ _BIND9_APPLIED = frozenset(
         "is_recursive",
         "allow_recursion",
         "dnssec_validation",
+        "trust_anchor_telemetry",
         "notify_enabled",
         "also_notify",
         "allow_notify",

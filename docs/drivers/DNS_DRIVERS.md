@@ -123,6 +123,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `recursion_enabled` | yes | no | yes |
 | `allow_recursion` | yes | no | yes |
 | `dnssec_validation` | yes | no | yes |
+| `trust_anchor_telemetry` | yes | no | no |
 | `notify_enabled` | yes | yes | yes |
 | `also_notify` | yes | yes | partial: Technitium notifies bare IP addresses only |
 | `allow_notify` | yes | no | no |
@@ -372,7 +373,9 @@ builders (`app.services.dns.pool_geo`), so the driver itself needs no
 special-casing. A catch-all `spatium-geo-default` view (`match-clients
 { any; }`) renders last so non-matching clients get the default member
 set. v1 steers on **resolver source IP**; ECS (RFC 7871) is a
-documented future improvement. See DNS.md §17.
+documented future improvement. A geo view and the catch-all have no RPZ
+zone of their own: the driver gives them the group's (`view_name` null,
+#6081). See DNS.md §17.
 
 ### Serial Number Management
 
@@ -544,20 +547,30 @@ Located at [`app/drivers/dns/windows.py`](https://github.com/spatiumnorth/spatiu
 | Rendering (`render_server_config`, etc.) | Returns empty string | SpatiumDDI does not write named.conf-style config for Windows DNS. |
 | `reload_*` | No-op | AD replication handles zone propagation across DCs. |
 
-Supported record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `PTR`, `SRV`, `NS`, `TLSA`.
+Supported record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `PTR`, `SRV`, `NS`, `TLSA`, `CAA`, `SSHFP`, `NAPTR`.
 
 ### 3.2 Path B — WinRM + PowerShell (credentials required)
 
-Activated when `DNSServer.credentials_encrypted` is set. Does **not** replace Path A for record writes; it complements it.
+Activated when `DNSServer.credentials_encrypted` is set. Record writes then go over WinRM instead of Path A.
 
 | Operation | Mechanism | Notes |
 |---|---|---|
 | List zones | `Get-DnsServerZone \| Where { -not $_.IsAutoCreated }` | Feeds the group-level "Sync with Servers" step 1. |
-| Create zone | `Add-DnsServerPrimaryZone -Name <n> -ReplicationScope Domain -DynamicUpdate Secure` | Guarded by a strict `Get-DnsServerZone -ErrorAction Stop` probe: only Win32 9601 (zone does not exist) reads as absent, so access-denied and other probe failures fail the op instead of passing as converged (#1537). An existing zone, or a lost create race (Win32 9609), is success. |
-| Delete zone | `Remove-DnsServerZone -Name <n> -Force` | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
+| Create zone | `Add-DnsServerPrimaryZone -Name <n> -ReplicationScope Domain -DynamicUpdate Secure`; `-ZoneFile` when that reports 9901 (not a domain controller). Primary only: other types are refused (#6170). | Guarded by a strict `Get-DnsServerZone -ErrorAction Stop` probe: only Win32 9601 (zone does not exist) reads as absent, so access-denied and other probe failures fail the op instead of passing as converged (#1537). An existing zone, or a lost create race (Win32 9609), is success. |
+| Delete zone | `Remove-DnsServerZone -Name <n> -Force`, only if the server holds it as Primary (#6164) | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
 | Pull records | `Get-DnsServerResourceRecord -ZoneName <n>` | Sidesteps AXFR ACLs on AD-integrated zones. Returns JSON that the driver normalises into `RecordData`. |
 | Test connection | `(Get-DnsServerSetting -All).BuildNumber` | Cheap probe used by the `POST /dns/test-windows-credentials` endpoint and the UI's Test button. |
-| Record writes | **Still RFC 2136** | PowerShell-per-record would be too slow for hot writes. |
+| Record writes | `Add-` / `Remove-DnsServerResourceRecord`, batched per zone | See below for TXT, NAPTR, CAA, SSHFP, TLSA and the apex NS. |
+
+**Writes never leave less than they found (#6163).** A write reads the records at `(name, type)`, removes them and adds the new set; if an add is refused it removes what it added and puts the old records back, then reports the failure.
+
+**Types the cmdlets cannot carry** live in [`drivers/dns/_windows_rrset.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/_windows_rrset.py), verified on Windows Server 2025:
+
+* `Get-DnsServerResourceRecord` returns only the **first string** of a TXT record, so TXT is read with `Resolve-DnsName` against the server itself; if the answer count does not match, the names are marked partial and never overwritten (#6166).
+* `-DescriptiveText` takes one string of at most 254 bytes. Longer TXT and NAPTR are added with `dnscmd /RecordAdd` and removed with `Remove-DnsServerResourceRecord -Name -RRType` (piping the records into `Remove-` silently does nothing for them).
+* CAA, SSHFP and TLSA are added with `-Type <n> -RecordData <hex>` and read back from the raw record data (#6167).
+* The apex NS set is only added to, and a deleted value removed, never the last one (#6156).
+* A single-label target is qualified against the zone before writing (#6162).
 
 ### 3.3 Credentials
 
@@ -633,9 +646,7 @@ class DNSDriver(ABC):
 
 BIND9 + any future driver gets the plural interface for free via the default loop.
 
-**Windows batch sizing — length-measured chunks (issue #426).** The real constraint isn't WinRM's envelope cap (`MaxEnvelopeSize` defaults to 500 KB) but the way `pywinrm.run_ps` ships the script: UTF-16-LE → base64 → `powershell.exe -EncodedCommand <b64>` → **single CMD.EXE command line, hard-capped at ~8191 chars by Windows**. Base64 costs ×1.33, UTF-16-LE costs ×2, so each raw script char eats ~2.67 chars of command-line budget.
-
-Rather than a fixed op count, `_pack_record_chunks` greedily packs each chunk and measures the **actual built script** against `MAX_ENCODED_COMMAND` (7800, in [`drivers/_winrm.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/_winrm.py)) via `encoded_command_len`, so a chunk of large TXT (DKIM/SPF/DMARC) records can't silently overflow the cmdline. `_WINRM_MAX_BATCH_OPS = 25` is a coarse sanity cap on top of the length check. A single op that won't fit even alone still ships as a one-op chunk; the dispatcher catches the resulting too-long error and fails just that op. (The previous fixed count of 6 had no length check — a few big TXT records would blow the cap and fail the whole chunk.)
+**Windows batch sizing.** `pywinrm.run_ps` ships a script as UTF-16-LE → base64 → `powershell.exe -EncodedCommand <b64>`, a **single CMD.EXE command line capped at ~8191 chars by Windows**, about 2 900 characters of script (#426). The DNS driver packs `_WINRM_MAX_BATCH_OPS = 25` record sets into each script whatever its size, and a script over `MAX_ENCODED_COMMAND` (7800, in [`drivers/_winrm.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/_winrm.py)) is handed to PowerShell on **stdin** instead (`stdin_if_too_long`), so a long zone name, a name with many values or a long TXT is never refused for its size. Windows DHCP still packs its batches under the command-line budget.
 
 **Script layout.** One invocation carries data-only JSON with short keys (`i/op/z/n/t/v/ttl/pr/w/p`) and a single dispatch wrapper:
 
@@ -1082,6 +1093,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic and the b
 | `dnssec_validation` | **applied**: `settings/set dnssecValidation` (boolean, default `true`). `no` sends `false`; `yes` and `auto` send `true`. A bundle without the key leaves the daemon alone. |
 | `allow_query` | **applied per zone**: `zones/options/set queryAccess` + `queryAccessNetworkACL` on Primary, Secondary, Stub and Forwarder zones (BIND's options-level `allow-query` covers a conditional-forward zone too). `any` (or empty) is `Allow`, `none` is `Deny`, a list of addresses / CIDRs (optionally `!`-negated, in order) is `UseSpecifiedNetworkACL`, with `any` inside a list becoming `0.0.0.0/0,::/0`. `Allow` and an empty ACL are sent too (Technitium reads an empty `queryAccessNetworkACL` as "clear"), so widening a list back to `any` un-restricts the zones. `localhost`, `localnets`, `key X` and ACL names have no equivalent: the API refuses them for a Technitium group, and a row stored earlier is reported once per apply as a partial apply and left as the daemon has it. It does not restrict recursion for names outside every zone; that is Technitium's own recursion setting. A Primary, Secondary or Stub zone's own `allow_query` replaces the group's for that zone, as a zone-level `allow-query` does in BIND (#2263); unset or empty inherits the group's, and a Forwarder zone always uses the group's. A zone list Technitium cannot express is refused by the API too (zone create, update and a move into the group), and one stored earlier leaves an existing zone as the daemon has it; a primary the agent has just created, which it holds at `Deny` until its records land, is released to the group's list in that case rather than to `Allow`. |
 | `blackhole` | **refused** (#2263): Technitium has no setting to drop a client's queries by address, so the API answers 422 for a non-empty list on a group with a Technitium server. |
+| `trust_anchor_telemetry` | **not supported** (#5976): Technitium sends no RFC 8145 trust-anchor queries, so there is nothing to turn on. A change to `true` is refused. |
 | `minimal_responses`, `tcp_clients`, `clients_per_query`, `max_clients_per_query`, `recursive_clients`, `serve_stale_enabled`, `stale_answer_ttl`, `max_stale_ttl` | **not supported**: Technitium has no setting for them. The API answers 422 to a change to a non-default value for a group holding a Technitium server (`services/dns/technitium_options.py`); re-posting the stored value, or the default, stays allowed because the form sends every field. The Options tab disables these controls with the reason, except one holding a stored value, which stays enabled so it can be cleared. |
 | `forward_policy` | **`only` is the one true value** (#1764). With forwarders set, Technitium resolves through them and never falls back to recursing from the root when they fail (BIND's `forward only`). `first` is the stored default for every group, so the API tolerates `first` over a stored `first`, accepts `only`, and answers 422 to a change *to* `first` once the group holds `only`. A group with forwarders and a stored `first` is listed in `technitium_warnings`. |
 | `forward_tls_verify` | **not supported** (#1764): Technitium always validates an encrypted upstream's certificate. The API refuses a change to `false` on a Technitium group; the default `true`, and a stored `false`, stay allowed. |
