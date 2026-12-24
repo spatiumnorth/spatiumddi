@@ -82,7 +82,10 @@ const ALLOWED: Record<string, Entry> = {
     why: "string-checked before use; falls back to fixed copy",
     reads: 1,
   },
-  "/src/pages/ipam/IPAMPage.tsx": structured(1, " (409 collision warnings)"),
+  "/src/components/CollisionWarnings.tsx": structured(
+    1,
+    " (409 collision warnings)",
+  ),
   "/src/pages/ipam/SubnetPlannerEditorPage.tsx": structured(),
   "/src/pages/admin/TrashPage.tsx": structured(),
   "/src/pages/admin/CutoverPage.tsx": structured(),

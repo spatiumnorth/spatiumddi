@@ -74,49 +74,76 @@ function mount(node: ReactNode) {
   );
 }
 
+/** The dialog with a zone change pressed once, which lists ``line``. */
+async function pressApplyOnSharedName(
+  line: string,
+  bulkEdit: Answer,
+  onDone: () => void,
+) {
+  answer("customFieldsApi", "list", () => Promise.resolve([]));
+  answer("ipamApi", "listAddresses", () => Promise.resolve([]));
+  answer("ipamApi", "getEffectiveSubnetDns", () =>
+    Promise.resolve({
+      dns_group_ids: ["g1"],
+      dns_zone_id: "z1",
+      dns_additional_zone_ids: [],
+    }),
+  );
+  answer("dnsApi", "listZones", () =>
+    Promise.resolve([
+      { id: "z1", name: "z.example.", group_id: "g1", kind: "forward" },
+    ]),
+  );
+  answer("ipamApi", "previewBulkEditAddresses", () =>
+    Promise.resolve({ name_warnings: [line] }),
+  );
+  answer("ipamApi", "bulkEditAddresses", bulkEdit);
+  mount(
+    <BulkEditAddressesModal
+      ipIds={["i1", "i2"]}
+      subnetId="s1"
+      onClose={() => {}}
+      onDone={onDone}
+    />,
+  );
+  fireEvent.click(await screen.findByLabelText("DNS Zone"));
+  const apply = screen.getByRole("button", { name: "Apply to all" });
+  await waitFor(() =>
+    expect((apply as HTMLButtonElement).disabled).toBe(false),
+  );
+  fireEvent.click(apply);
+}
+
 describe("shared DNS names (#6229)", () => {
   it("bulk edit lists them and applies on the second press", async () => {
     const line = "10.0.0.2: the name a.z.example is already used by 10.0.0.1";
-    answer("customFieldsApi", "list", () => Promise.resolve([]));
-    answer("ipamApi", "listAddresses", () => Promise.resolve([]));
-    answer("ipamApi", "getEffectiveSubnetDns", () =>
-      Promise.resolve({
-        dns_group_ids: ["g1"],
-        dns_zone_id: "z1",
-        dns_additional_zone_ids: [],
-      }),
-    );
-    answer("dnsApi", "listZones", () =>
-      Promise.resolve([
-        { id: "z1", name: "z.example.", group_id: "g1", kind: "forward" },
-      ]),
-    );
-    answer("ipamApi", "previewBulkEditAddresses", () =>
-      Promise.resolve({ name_warnings: [line] }),
-    );
     const bulkEdit = vi.fn(() =>
       Promise.resolve({ updated_count: 2, skipped: [] }),
     );
-    answer("ipamApi", "bulkEditAddresses", bulkEdit);
-    mount(
-      <BulkEditAddressesModal
-        ipIds={["i1", "i2"]}
-        subnetId="s1"
-        onClose={() => {}}
-        onDone={() => {}}
-      />,
-    );
-    fireEvent.click(await screen.findByLabelText("DNS Zone"));
-    const apply = screen.getByRole("button", { name: "Apply to all" });
-    await waitFor(() =>
-      expect((apply as HTMLButtonElement).disabled).toBe(false),
-    );
-    fireEvent.click(apply);
+    await pressApplyOnSharedName(line, bulkEdit, () => {});
 
     expect((await screen.findByRole("alert")).textContent).toContain(line);
     expect(bulkEdit).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Apply anyway" }));
     await waitFor(() => expect(bulkEdit).toHaveBeenCalledTimes(1));
+  });
+
+  // The edit's own warnings (#6090, #6120) still follow the question.
+  it("bulk edit then shows what the edit warns about", async () => {
+    const held = "10.0.0.2: a CNAME holds the name b.z.example";
+    const onDone = vi.fn();
+    await pressApplyOnSharedName(
+      "10.0.0.2: the name a.z.example is already used by 10.0.0.1",
+      () =>
+        Promise.resolve({ updated_count: 2, skipped: [], warnings: [held] }),
+      onDone,
+    );
+    await screen.findByRole("alert");
+    fireEvent.click(screen.getByRole("button", { name: "Apply anyway" }));
+
+    expect(await screen.findByText(held)).toBeTruthy();
+    expect(screen.getByText("Addresses saved")).toBeTruthy();
+    expect(onDone).not.toHaveBeenCalled();
   });
 
   it("a reservation can be saved anyway", async () => {
