@@ -178,10 +178,17 @@ class MergedXml:
 
     def hosts_up(self) -> int:
         """nmap's own count: with ``--open`` not every host up is listed."""
+        return self._hosts("up")
+
+    def hosts_total(self) -> int:
+        """The addresses nmap says it scanned: 0 when it could use no target."""
+        return self._hosts("total")
+
+    def _hosts(self, key: str) -> int:
         if self._root is None:
             return 0
         stats = self._root.find("runstats/hosts")
-        return int(stats.get("up", "0")) if stats is not None else 0
+        return int(stats.get(key, "0")) if stats is not None else 0
 
 
 __all__ = [

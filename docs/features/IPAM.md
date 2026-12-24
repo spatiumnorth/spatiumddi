@@ -2862,6 +2862,11 @@ on-demand scans from the browser.
   /16 worth of hosts), UDP top-1000, aggressive, custom
 - Live SSE output streams while the scan runs; results render
   single-host or multi-host (CIDR) summaries
+- An IPv6 address or range gets `-6` by itself (a name that resolves
+  to IPv6 too). A scan in which nmap scanned no address is marked
+  failed (#6371): an IPv6 target on a worker with no IPv6 route, as on
+  the default Compose network, or `-6` against an IPv4 target
+- A single address that does not answer reads host state **down**
 - A multi-host summary shows nmap's own count of addresses probed,
   up and down. Only the hosts that answered are listed. A scan that
   did not complete says what its counts cover, or that they are not

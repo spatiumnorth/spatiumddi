@@ -182,13 +182,14 @@ def _refuse_blocked(value: str) -> None:
         raise NmapArgError(_BLOCKED_TARGET_MESSAGE)
 
 
-async def resolve_target(target: str) -> str:
+async def resolve_target(target: str, *, ipv6: bool = False) -> str:
     """Resolve a hostname target once, refuse a blocked answer, and return the
     address to scan.
 
     A literal address or a CIDR passes through unchanged. For a name, every
     address of the one lookup is checked against the blocked ranges and the
-    first is returned, so the address that was checked is the address nmap
+    first is returned (the first IPv6 one with ``ipv6``, for a scan asked for
+    with ``-6``), so the address that was checked is the address nmap
     scans: handing nmap the name would make it resolve a second time, and the
     two answers can differ. Runs on the loop's resolver, not a blocking call.
     """
@@ -210,6 +211,8 @@ async def resolve_target(target: str) -> str:
         raise NmapArgError(f"target {target!r} does not resolve")
     for addr in addrs:
         _refuse_blocked(addr)
+    if ipv6:
+        return next((a for a in addrs if ":" in a), addrs[0])
     return addrs[0]
 
 
@@ -249,7 +252,8 @@ def _validate_target(target: str) -> str:
         if net.num_addresses > MAX_CIDR_HOST_COUNT:
             raise NmapArgError(
                 f"CIDR is too large ({net.num_addresses} hosts) — limit is "
-                f"{MAX_CIDR_HOST_COUNT} (≤ /{net.max_prefixlen - MAX_CIDR_HOST_BITS} for IPv4)"
+                f"{MAX_CIDR_HOST_COUNT} "
+                f"(≤ /{net.max_prefixlen - MAX_CIDR_HOST_BITS} for IPv{net.version})"
             )
         _refuse_blocked(str(net.network_address))
         _refuse_blocked(str(net.broadcast_address))
@@ -552,7 +556,9 @@ def build_argv(
     parseable XML artefact lands on disk in parallel to the streamed
     human output. Returns the list in the order: base args, ``-oX``
     pair (optional), preset args, ``-p <spec>`` (when given), extra
-    args, then the target IP last.
+    args, ``-6`` for an IPv6 target that did not ask for it, then the
+    target IP last. Without it nmap scans nothing of an IPv6 target, and
+    exits 0.
 
     Raises :class:`NmapArgError` on any validation failure.
     """
@@ -569,6 +575,9 @@ def build_argv(
     if pspec is not None:
         argv.extend(["-p", pspec])
     argv.extend(extra)
+    # Only an IPv6 address or CIDR has a colon.
+    if ":" in target and "-6" not in extra:
+        argv.append("-6")
     argv.append(target)
     return argv
 
@@ -710,6 +719,11 @@ def parse_nmap_xml(xml_str: str, *, sweep: bool = False) -> dict:
 
     host_elems = root.findall("host")
     if not host_elems:
+        counts = out["host_counts"]
+        if not sweep and counts and counts["total"] == 1:
+            # nmap writes no element for a silent address, nor, with --open,
+            # for one with no open port; its count still says which (#6371).
+            out["host_state"] = "up" if counts["up"] else "down"
         return out
 
     parsed = [_parse_host(h) for h in host_elems]
@@ -994,7 +1008,7 @@ class _ScanRun:
                 if offset
                 else "no part of the subnet was scanned in full"
             )
-        else:
+        elif merged.hosts_total():
             self.buffer.append(f"# Scanned all {total} addresses; {merged.hosts_up()} hosts up\n")
         return merged.text(shlex.join(argv), self.coverage or None)
 
@@ -1094,7 +1108,9 @@ async def run_scan(scan_id: uuid.UUID, *, override_do_not_probe: bool = False) -
             xml_path = xml_tmp.name
 
             try:
-                scan_target = await resolve_target(str(scan.target_ip))
+                scan_target = await resolve_target(
+                    str(scan.target_ip), ipv6="-6" in _validate_extra_args(scan.extra_args)
+                )
                 argv = build_argv(
                     scan_target,
                     scan.preset,
@@ -1205,7 +1221,13 @@ async def run_scan(scan_id: uuid.UUID, *, override_do_not_probe: bool = False) -
             if run.stopped == "cancelled" or scan_row.status == "cancelled":
                 scan_row.status = "cancelled"
             elif run.stopped is None and run.returncode == 0:
-                scan_row.status = "completed"
+                counts = (scan_row.summary_json or {}).get("host_counts")
+                if counts and counts["total"] == 0:
+                    # nmap exits 0 when it could use none of its targets.
+                    scan_row.status = "failed"
+                    scan_row.error_message = "nmap scanned no address; the scan output says why"
+                else:
+                    scan_row.status = "completed"
             else:
                 scan_row.status = "failed"
                 scan_row.error_message = scan_row.error_message or run.failure()

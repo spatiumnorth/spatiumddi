@@ -489,7 +489,7 @@ async def test_a_cancel_while_the_target_is_resolved_wins(
 ) -> None:
     scan_id = await _queue(db_session, "192.0.2.9")
 
-    async def cancelled_meanwhile(target: str) -> str:
+    async def cancelled_meanwhile(target: str, **_: bool) -> str:
         await _set_status(db_session, scan_id, "cancelled")
         await db_session.commit()
         return target
