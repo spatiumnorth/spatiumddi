@@ -14,6 +14,7 @@ Subcommands:
   set-next-boot <slot>   — Mark slot A or B as the next-boot target
                            (requires Phase 8c grub-flip — stubbed here)
   rollback               — Set inactive slot as next boot (Phase 8c)
+  clean-staging          — Remove the download a killed apply left on /var
 
 The current slot is detected from /proc/cmdline's root=UUID=... by
 looking up the matching partition via lsblk. Inactive slot is the
@@ -2377,14 +2378,16 @@ _OP_LOCK_WAIT_S = 900  # a switch copying the slot's image tarballs
 
 
 @contextlib.contextmanager
-def _slot_lock(*, exclusive: bool, wait_s: float = 0):
+def _slot_lock(*, exclusive: bool, wait_s: float = 0, required: bool = False):
     """Yield False when another operation holds the slots, else True. A lock
-    file that cannot be opened never blocks an upgrade or a rollback."""
+    file that cannot be opened never blocks an upgrade or a rollback; with
+    ``required`` it yields False instead."""
     try:
         fh = open(_OP_LOCK, "a")
     except OSError as exc:
-        print(f"WARN: cannot open {_OP_LOCK}: {exc}; continuing unlocked", file=sys.stderr)
-        yield True
+        then = "leaving things alone" if required else "continuing unlocked"
+        print(f"WARN: cannot open {_OP_LOCK}: {exc}; {then}", file=sys.stderr)
+        yield not required
         return
     with fh:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
@@ -2399,6 +2402,35 @@ def _slot_lock(*, exclusive: bool, wait_s: float = 0):
                     return
                 time.sleep(1)
         yield True
+
+
+def cmd_clean_staging(args=None) -> int:
+    """Remove the download a killed apply left in _STAGING_DIR (#6216).
+
+    ``apply`` removes it in a ``finally``, which a power loss, a signal or
+    the runner's time limit skips. The next apply would throw it away, but
+    the control plane checks /var's free space first, with the file still
+    counted, and refused the retry on a small node. Run at every boot and
+    when the slot-upgrade unit ends.
+
+    Never while an apply runs: it holds the lock for as long as it does. A
+    lock file that cannot be opened removes nothing either.
+    """
+    with _slot_lock(exclusive=True, required=True) as free:
+        if not free:
+            print("  staged download left alone: a slot operation holds the slots")
+            return 0
+        for name in ("slot.raw.xz", "slot.sha256"):
+            leftover = _STAGING_DIR / name
+            try:
+                leftover.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                print(f"ERROR: could not remove {leftover}: {exc}", file=sys.stderr)
+                return 1
+            print(f"  removed {leftover}, left by an apply that did not finish")
+    return 0
 
 
 def _run_apply(args) -> int:
@@ -2534,6 +2566,10 @@ def main() -> int:
                         "(the image tag each slot runs, #1202). Called by "
                         "spatiumddi-firstboot at every boot + at the end of apply.")
 
+    sub.add_parser("clean-staging",
+                   help="remove the staged download a killed apply left on /var "
+                        "(does nothing while an apply runs)")
+
     args = parser.parse_args()
     switch = {
         "set-next-boot": cmd_set_next_boot,
@@ -2546,6 +2582,7 @@ def main() -> int:
         "status": cmd_status,
         "apply": _run_apply,
         "sync-versions": cmd_sync_versions,
+        "clean-staging": cmd_clean_staging,
     }[args.cmd](args)
 
 
