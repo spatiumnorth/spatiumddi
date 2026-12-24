@@ -7,7 +7,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
@@ -55,6 +55,7 @@ async function open(extra: Record<string, unknown>) {
     whois_state: "n/a",
     whois_na_reason: "no_rdap_service",
     whois_data: null,
+    dnssec_status: "unknown",
     expected_nameservers: ["ns1.example.net"],
     actual_nameservers: [],
     nameserver_drift: false,
@@ -82,7 +83,8 @@ describe("a domain whose registry has no RDAP service (#6189)", () => {
     expect(screen.getAllByText(why)).toHaveLength(2);
     expect(screen.queryByText(/not in SpatiumDDI's list/)).toBeNull();
     expect(screen.queryByText("In sync")).toBeNull();
-    expect(screen.getByText("Not checked")).toBeTruthy();
+    const panel = screen.getByText("Nameserver Configuration").parentElement!;
+    expect(within(panel).getByText("Not checked")).toBeTruthy();
   });
 
   it("says kept registration data is no longer updated", async () => {

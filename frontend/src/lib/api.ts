@@ -13015,6 +13015,9 @@ export interface Domain {
   actual_nameservers: string[];
   nameserver_drift: boolean;
   dnssec_signed: boolean;
+  /** #6255 — "unknown" until a registry has answered; ``dnssec_signed`` is
+   *  false then too, so read this. */
+  dnssec_status: "signed" | "unsigned" | "unknown";
   whois_last_checked_at: string | null;
   whois_state: DomainWhoisState;
   whois_data: Record<string, unknown> | null;
