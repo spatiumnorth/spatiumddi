@@ -30,9 +30,17 @@ Flow (the host-runner pattern of spatium-cluster-join / -restore):
   4. The answered request is kept as etcd-evict-pending.done (.failed when
      the member list was unreadable), so nothing can run it again: a
      manual start of the unit, or a touch of the trigger, finds no request.
-     A request older than MAX_REQUEST_AGE_S is refused without touching
-     etcd (.stale). The supervisor writes a fresh one whenever it still
-     wants an answer.
+     Only the latest of the two stands. A request older than
+     MAX_REQUEST_AGE_S is refused without touching etcd (.stale). The
+     supervisor writes a fresh one whenever it still wants an answer.
+  5. After etcd agreed, the supervisor keeps asking about the name for a few
+     minutes, to remove a member its own late re-join adds (#1284). Such a
+     re-check can fall while k3s restarts (#6283). When every name in the
+     request was confirmed gone within RECHECK_S, an unreadable member list is
+     not a failure: the state says `error` and the supervisor asks again, but
+     the unit succeeds, no .failed is written and .done stays. The state keeps
+     the confirmations as `gone <epoch> <hostname>` lines, which have no tab,
+     so the supervisor does not read them.
 
 Why: k3s removes a server's etcd member only through its k8s Node (the
 Node's deletion, or the etcd.k3s.cattle.io/remove annotation). A node that
@@ -94,6 +102,11 @@ REMOVE_CMD = os.environ.get("SPATIUM_ETCD_REMOVE_CMD", "")
 # promoted again since then (its new member appears about 80 s after the
 # promote) would lose that member as the evicted one's.
 MAX_REQUEST_AGE_S = 60.0
+# How long after etcd last agreed that a node is gone a request naming it is
+# still a re-check (#6283). The supervisor watches a confirmed name for 5 min
+# (WATCH_S in its etcd_evict.py), counted from the heartbeat that read the
+# answer. Past this, an unreadable member list fails the unit again.
+RECHECK_S = 600.0
 # --leave-self (#1541): the join drop-in names the survivor this node joined
 # (``server: <url>``); its /db/info is what confirms the removal.
 JOIN_DROPIN = Path(os.environ.get("SPATIUM_K3S_DROPIN_DIR", "/etc/rancher/k3s/config.yaml.d")) \
@@ -379,7 +392,23 @@ def refused_before_proposing(err: str) -> bool:
 
 # ---- the run -----------------------------------------------------------------------
 
-def write_state(request_id: str, lines: list[str]) -> None:
+def confirmed_gone() -> dict[str, float]:
+    """{hostname: when etcd last agreed it has no member}, from the state's
+    `gone` lines, without those older than RECHECK_S."""
+    try:
+        text = STATE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    now = time.time()
+    out = {}
+    for m in re.finditer(r"(?m)^gone (\d+) (\S+)$", text):
+        if abs(now - int(m.group(1))) <= RECHECK_S:
+            out[m.group(2)] = float(m.group(1))
+    return out
+
+
+def write_state(request_id: str, lines: list[str],
+                gone: dict[str, float] | None = None) -> None:
     # A fresh temp name from mkstemp (O_EXCL, never through a symlink), not
     # a predictable one: the api and the supervisor can create names in
     # release-state, and a write through a link planted there would land on
@@ -388,7 +417,8 @@ def write_state(request_id: str, lines: list[str]) -> None:
     try:
         os.fchmod(fd, 0o644)
         with open(fd, "w", encoding="utf-8") as fh:
-            fh.write("".join([f"id {request_id}\n", *(f"{ln}\n" for ln in lines)]))
+            kept = [f"gone {int(at)} {host}" for host, at in (gone or {}).items()]
+            fh.write("".join([f"id {request_id}\n", *(f"{ln}\n" for ln in [*lines, *kept])]))
         os.replace(name, STATE)
     except BaseException:
         try:
@@ -405,9 +435,16 @@ def describe(m: dict) -> str:
 def retire(taken: Path, outcome: str) -> None:
     """Keep the request just handled as etcd-evict-pending.<outcome>, out of the
     trigger's path. Only that request: one the supervisor wrote meanwhile is at
-    the trigger's path, and it is left for the next run."""
+    the trigger's path, and it is left for the next run. An empty ``outcome``
+    drops it. A .done and a .failed never both stand: the other one goes."""
     try:
+        if not outcome:
+            taken.unlink()
+            return
         taken.replace(TRIGGER.with_name(f"{TRIGGER.name}.{outcome}"))
+        other = {"done": "failed", "failed": "done"}.get(outcome)
+        if other:
+            TRIGGER.with_name(f"{TRIGGER.name}.{other}").unlink(missing_ok=True)
     except OSError as exc:
         log(f"could not set the handled request aside: {exc}")
 
@@ -437,24 +474,32 @@ def run() -> int:
         why = (f"refused a request {int(age)}s old (the limit is {int(MAX_REQUEST_AGE_S)}s): "
                "nothing removed; the supervisor asks again if it still wants it")
         log(why)
-        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes])
+        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes],
+                    confirmed_gone())
         retire(taken, "stale")
         return 0
-    rc = answer(request_id, nodes)
-    retire(taken, "done" if rc == 0 else "failed")
-    return rc
+    outcome = answer(request_id, nodes)
+    retire(taken, outcome)
+    return 1 if outcome == "failed" else 0
 
 
-def answer(request_id: str, nodes: list[tuple[str, list[str]]]) -> int:
-    """Remove the listed nodes' members and write what etcd lists afterwards."""
+def answer(request_id: str, nodes: list[tuple[str, list[str]]]) -> str:
+    """Remove the listed nodes' members and write what etcd lists afterwards.
+    Returns what to keep the request as: "done", "failed", or "" for a re-check
+    that could not read etcd (see the banner, step 5)."""
     mine = own_names()
+    gone = confirmed_gone()
     try:
         members = list_members()
     except Exception as exc:  # noqa: BLE001 — every failure is reported per node
         why = f"the seed's etcd member list is unreadable: {exc}"[:240]
         log(why)
-        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes])
-        return 1
+        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes], gone)
+        if nodes and all(host in gone for host, _ in nodes):
+            log("only a re-check of nodes etcd already dropped: the earlier result "
+                "stands, and the supervisor asks again while it watches them")
+            return ""
+        return "failed"
     removed: dict[str, list[str]] = {}
     failed: dict[str, list[str]] = {}
     for host, ips in nodes:
@@ -470,22 +515,28 @@ def answer(request_id: str, nodes: list[tuple[str, list[str]]]) -> int:
         after = list_members() if (removed or failed) else members
     except Exception as exc:  # noqa: BLE001
         why = f"the seed's etcd member list is unreadable after the removal: {exc}"[:240]
-        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes])
-        return 1
+        # A node that had a member to remove is no longer confirmed gone.
+        for host in {*removed, *failed}:
+            gone.pop(host, None)
+        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes], gone)
+        return "failed"
     lines = []
     for host, ips in nodes:
         left = node_members(after, host, ips, mine)
         if left:
+            gone.pop(host, None)
             detail = "etcd member " + "; ".join(describe(m) for m in left) + " still listed"
             if failed.get(host):
                 detail += " (remove failed: " + "; ".join(failed[host]) + ")"
             lines.append(f"{host}\tpresent\t{detail}")
         elif removed.get(host):
+            gone[host] = time.time()
             lines.append(f"{host}\tremoved\t" + "; ".join(removed[host]))
         else:
+            gone[host] = time.time()
             lines.append(f"{host}\tabsent\t")
-    write_state(request_id, lines)
-    return 0
+    write_state(request_id, lines, gone)
+    return "done"
 
 
 # ---- --leave-self (#1541) ---------------------------------------------------------
