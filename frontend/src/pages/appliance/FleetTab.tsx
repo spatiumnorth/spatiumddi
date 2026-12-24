@@ -327,8 +327,16 @@ function isControlPlaneRow(row: ApplianceRow): boolean {
 // 409, so every entry point to the revoke must agree with it.
 const REVOKE_BLOCKED_REASON =
   "Demote this node from the control-plane cluster first (Manage control plane cluster…) before revoking.";
-function canRevokeRow(row: ApplianceRow): boolean {
-  return !isControlPlaneRow(row);
+function canRevokeRow(row: ApplianceRow, rows: ApplianceRow[]): boolean {
+  if (!isControlPlaneRow(row)) return true;
+  // #6270 — a control-plane install with no role of its own, while another
+  // row is the etcd seed, is a leftover (a restore onto a rebuilt node keeps
+  // the old seed's row). The server revokes it, so Fleet offers to.
+  return (
+    row.cluster_role !== "primary" &&
+    row.cluster_role !== "member" &&
+    rows.some((r) => r.id !== row.id && r.cluster_role === "primary")
+  );
 }
 
 // #590 — is this row pinned in a cluster transition that will never
@@ -587,12 +595,17 @@ function ClusterMembershipModal({
   // counting cluster_role alone undercounts by 1 and the modal showed
   // "Current members: 0" / blocked an odd 1→3 promote. Matches the
   // backend's _resolve_primary (which counts the lone seed as 1).
+  // Once a seed is designated the roles say who is a member: a control-plane
+  // install without one is then a leftover row (#6270), not a member.
+  const designated = rows.some(
+    (r) => r.state !== "revoked" && r.cluster_role === "primary",
+  );
   const members = rows.filter(
     (r) =>
       r.state !== "revoked" &&
-      (isControlPlaneRow(r) ||
-        r.cluster_role === "primary" ||
-        r.cluster_role === "member"),
+      (r.cluster_role === "primary" ||
+        r.cluster_role === "member" ||
+        (!designated && isControlPlaneRow(r))),
   );
   // Alphabetical by hostname (natural sort so ddi2 < ddi10), not the
   // API's IP order — operators scan the promote/demote lists by name.
@@ -1721,6 +1734,7 @@ export function FleetTab({
           // without a hard page reload. Falls back to the snapshot if the
           // row briefly drops out of the list (e.g. mid-refetch).
           row={data?.find((r) => r.id === drilldown.id) ?? drilldown}
+          rows={rows}
           onClose={() => setDrilldown(null)}
           onApprove={() => approve.mutate(drilldown.id)}
           approving={approve.isPending}
@@ -2423,7 +2437,7 @@ function ApplianceTableSection({
                   onDelete={() => onDelete(row)}
                   onReauthorize={() => onReauthorize(row)}
                   onPermanentDelete={() => onPermanentDelete(row)}
-                  canRevoke={canRevokeRow(row)}
+                  canRevoke={canRevokeRow(row, [...pendingRows, ...otherRows])}
                   onReplace={onReplace ? () => onReplace(row) : undefined}
                   onClearClusterState={
                     onClearClusterState
@@ -2444,7 +2458,7 @@ function ApplianceTableSection({
                   onDelete={() => onDelete(row)}
                   onReauthorize={() => onReauthorize(row)}
                   onPermanentDelete={() => onPermanentDelete(row)}
-                  canRevoke={canRevokeRow(row)}
+                  canRevoke={canRevokeRow(row, [...pendingRows, ...otherRows])}
                   onReplace={onReplace ? () => onReplace(row) : undefined}
                   onClearClusterState={
                     onClearClusterState
@@ -2747,6 +2761,7 @@ export function ApplianceTableRow({
 
 export function ApplianceDrilldownModal({
   row,
+  rows = [],
   onClose,
   onApprove,
   approving,
@@ -2757,6 +2772,9 @@ export function ApplianceDrilldownModal({
   onViewUpgradeImages,
 }: {
   row: ApplianceRow;
+  // The fleet, for the revoke rule (#6270). Without it a control-plane row
+  // cannot be revoked from here.
+  rows?: ApplianceRow[];
   onClose: () => void;
   onApprove: () => void;
   approving: boolean;
@@ -3044,9 +3062,11 @@ export function ApplianceDrilldownModal({
             <>
               <button
                 type="button"
-                onClick={canRevokeRow(row) ? onDelete : undefined}
-                disabled={!canRevokeRow(row)}
-                title={canRevokeRow(row) ? undefined : REVOKE_BLOCKED_REASON}
+                onClick={canRevokeRow(row, rows) ? onDelete : undefined}
+                disabled={!canRevokeRow(row, rows)}
+                title={
+                  canRevokeRow(row, rows) ? undefined : REVOKE_BLOCKED_REASON
+                }
                 className="inline-flex items-center gap-1 rounded-md border bg-background px-3 py-1.5 text-xs hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Trash2 className="h-3.5 w-3.5" />

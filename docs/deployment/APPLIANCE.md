@@ -3978,18 +3978,20 @@ replacement told the seed to evict it.
   heartbeat.
 - With no formed control plane to compare with (a fresh appliance, or a lost
   database) the archive's roles are checked against the Kubernetes nodes of the
-  cluster you restored onto (#6269). A member or seed with no node there
+  cluster you restored onto (#6269, #6270). A member or seed with no node there
   loses its role: its row stays in Fleet, it no longer counts towards the
   control-plane size, and the warnings name it. Members that do have a node,
-  as after a lost database, stay members. So a three-node
-  backup restored onto one rebuilt node asks for one database instance, and
-  saved synchronous replication stays off until there is a second instance to replicate to.
+  as after a lost database, stay members. When no row is left as the seed, the
+  appliance running this control plane is recorded as it. So a three-node
+  backup restored onto one rebuilt node asks for one database instance, whether
+  or not the node has the old seed's hostname, and saved synchronous
+  replication stays off until there is a second instance to replicate to.
   Rebuild the other nodes by installing, pairing and promoting them, and revoke
   the old rows.
 - If the nodes cannot be read, the archive's roles are kept and the warnings say
   so: restore the same backup again once the Kubernetes API answers. Restoring
   again also repairs an install that an earlier release left counting nodes
-  that no longer exist.
+  that no longer exist, or with a seed that no longer exists.
 - **Replace** on a member that is silent and has no Kubernetes node also brings
   the database's instance count down, since no replacement is filling that slot.
 - While a restore runs, supervisor heartbeats are answered 503 and retried, so

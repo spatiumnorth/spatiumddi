@@ -2,8 +2,8 @@
 
 A three-node backup restored onto one rebuilt node used to leave the two other
 members counted, so the database was asked for instances no node could run
-(#6269).
-Each case archives a control plane,
+(#6269); under another hostname the old seed stayed ``primary`` as well, which
+nothing in Fleet could remove (#6270). Each case archives a control plane,
 replaces it with what the rebuilt install holds, and restores through
 ``apply_backup_restore`` with the real ``pg_dump`` / ``pg_restore``. Only the
 cluster's Node list is stood in for.
@@ -29,7 +29,7 @@ from app.services.appliance.ca import generate_session_token
 from app.services.backup import cluster_nodes, restore
 from app.services.backup.migrations import MigrationOutcome
 from app.services.backup.rewrap import RewrapOutcome
-from tests.test_appliance_revoke_cluster_member import _superadmin_headers
+from tests.test_appliance_revoke_cluster_member import _revoke, _superadmin_headers
 from tests.test_restore_clears_newer_schema import _URL, _create_db, _drop_db, _pg_dump
 from tests.test_restore_keeps_cluster_membership_6256 import _TEST_DB, _Cluster
 
@@ -124,7 +124,7 @@ async def _size(cluster: _Cluster, client: AsyncClient, hostname: str) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_a_rebuilt_node_is_sized_for_itself(
+async def test_a_rebuilt_node_under_the_seeds_name_is_the_whole_control_plane(
     cluster: _Cluster, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     settings_row = await cluster.db.get(PlatformSettings, 1)
@@ -136,7 +136,7 @@ async def test_a_rebuilt_node_is_sized_for_itself(
 
     outcome = await _restore(cluster, monkeypatch, dump)
 
-    assert await _roles(cluster) == {"node1": None, "node2": None, "node3": None}
+    assert await _roles(cluster) == {"node1": "primary", "node2": None, "node3": None}
     answer = await _size(cluster, client, "node1")
     assert (answer["control_plane_size"], answer["control_plane_size_target"]) == (1, 1)
     assert answer["cluster_peer_cidrs"] == []
@@ -144,8 +144,33 @@ async def test_a_rebuilt_node_is_sized_for_itself(
     assert answer["desired_postgres_synchronous"] == _SYNC
     said = "\n".join(outcome.warnings)
     assert "node2 (was a member), node3 (was a member)" in said
+    assert "node1 is now recorded as the control-plane seed" in said
     assert "The archive lists" not in said
     assert sorted(r["hostname"] for r in outcome.set_aside_appliances) == ["node2", "node3"]
+
+
+@pytest.mark.asyncio
+async def test_under_another_name_the_old_seed_can_be_removed(
+    cluster: _Cluster, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dump = await _archive(cluster, tmp_path)
+    await _rebuild(cluster, "Fresh")
+    _nodes(monkeypatch, "fresh")  # k3s lowercases the Node's name
+
+    outcome = await _restore(cluster, monkeypatch, dump)
+
+    assert await _roles(cluster) == {
+        "Fresh": "primary",
+        "node1": None,
+        "node2": None,
+        "node3": None,
+    }
+    assert "node1 (was the seed)" in "\n".join(outcome.warnings)
+    assert (await _size(cluster, client, "Fresh"))["control_plane_size"] == 1
+    headers = await _superadmin_headers(cluster.db)
+    await cluster.db.commit()
+    resp = await _revoke(client, headers, await cluster.row("node1"))
+    assert resp.status_code in (200, 204), resp.text
 
 
 @pytest.mark.asyncio
@@ -158,9 +183,9 @@ async def test_a_lost_database_on_a_running_cluster_keeps_its_members(
 
     outcome = await _restore(cluster, monkeypatch, dump)
 
-    assert await _roles(cluster) == {"node1": None, "node2": "member", "node3": "member"}
+    assert await _roles(cluster) == {"node1": "primary", "node2": "member", "node3": "member"}
     assert outcome.set_aside_appliances == []
-    assert (await _size(cluster, client, "node1"))["control_plane_size"] == 2
+    assert (await _size(cluster, client, "node1"))["control_plane_size"] == 3
 
 
 @pytest.mark.asyncio
@@ -175,6 +200,36 @@ async def test_a_restore_on_the_same_cluster_changes_nothing(
     assert await _roles(cluster) == {"node1": "primary", "node2": "member", "node3": "member"}
     assert outcome.set_aside_appliances == []
     assert not [w for w in outcome.warnings if "seed" in w or "control plane" in w]
+
+
+@pytest.mark.asyncio
+async def test_restoring_again_repairs_an_install_already_left_with_a_dead_seed(
+    cluster: _Cluster, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dump = await _archive(cluster, tmp_path)
+    # What an earlier restore left: the archive's three rows beside the new one.
+    cluster.db.add(
+        Appliance(
+            id=uuid.uuid4(),
+            hostname="fresh",
+            state="approved",
+            public_key_der=b"fresh",
+            public_key_fingerprint=uuid.uuid4().hex * 2,
+            appliance_variant="control-plane",
+            last_seen_at=datetime.now(UTC),
+        )
+    )
+    await cluster.db.commit()
+    _nodes(monkeypatch, "fresh")
+
+    await _restore(cluster, monkeypatch, dump)
+
+    assert await _roles(cluster) == {
+        "fresh": "primary",
+        "node1": None,
+        "node2": None,
+        "node3": None,
+    }
 
 
 @pytest.mark.asyncio
@@ -225,6 +280,7 @@ async def test_a_schema_older_than_the_eviction_columns_is_settled_too(
     finally:
         await _drop_db(name)
     assert [r["hostname"] for r in out.set_aside] == ["node2"]
+    assert out.seed is None
 
 
 # ── Replace, for a member that has no node ───────────────────────────

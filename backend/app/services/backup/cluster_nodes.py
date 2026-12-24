@@ -4,12 +4,15 @@ A restore keeps the live install's membership (:mod:`.host_intents`, #6256).
 With no formed cluster to compare with (a rebuilt node, a lost database) the
 archive's roles survive, and every one of them counts towards the control-plane
 size: the database is asked for an instance on a node that does not exist, and
-with synchronous replication ``required`` it then stops committing.
+with synchronous replication ``required`` it then stops committing. A seed that
+no longer exists stays ``primary``, which Fleet can neither replace nor revoke,
+and a later promote hands out its dead address (#6270).
 
 The cluster this control plane runs in does know: it has a k8s Node per
 control-plane member. So, after the replay, the migration and the identity
 carry, a row that holds a ``cluster_role`` and has no Node loses the role. The
-row itself stays in Fleet, and the restore names it.
+row itself stays in Fleet, and the restore names it. When no row is then the
+seed, the control-plane appliance that is a Node here is recorded as it.
 
 Nothing is changed unless at least one appliance row is a Node of this cluster,
 so a Node list that cannot be matched to the registry settles nothing. Docker
@@ -33,6 +36,10 @@ from app.services.appliance.ownership import k8s_node_name
 
 logger = structlog.get_logger(__name__)
 
+# The install variants that run a control plane from the start, as
+# ``api.v1.appliance.supervisor`` has them.
+_SEED_VARIANTS = ("control-plane", "full-stack", "frontend-core")
+
 _ROLES = ("primary", "member")
 
 # What a row that is no node of this cluster is left with: no role and nothing
@@ -55,6 +62,7 @@ _SET_ASIDE = (
 @dataclass
 class ClusterOutcome:
     set_aside: list[dict[str, str]] = field(default_factory=list)
+    seed: str | None = None
     # The roles were compared with this cluster's Nodes, so what the replay
     # said it could not check is answered.
     checked: bool = False
@@ -141,6 +149,18 @@ async def settle(db_url: str) -> ClusterOutcome:
                             "cluster_role": str(r["cluster_role"]),
                         }
                     )
+            gone_ids = {r["id"] for r in gone}
+            if not any(r["cluster_role"] == "primary" for r in holders if r["id"] not in gone_ids):
+                seeds = [r for r in here if r.get("appliance_variant") in _SEED_VARIANTS]
+                if len(seeds) == 1:
+                    await conn.execute(
+                        text(
+                            "UPDATE appliance SET cluster_role = 'primary' "
+                            "WHERE id = CAST(:i AS uuid)"
+                        ),
+                        {"i": seeds[0]["id"]},
+                    )
+                    out.seed = str(seeds[0].get("hostname"))
     finally:
         await engine.dispose()
     if out.set_aside:
@@ -154,4 +174,6 @@ async def settle(db_url: str) -> ClusterOutcome:
             "control-plane size. Revoke a row once you know its appliance is gone. A node you "
             "install again pairs as a new appliance, which you then promote."
         )
+    if out.seed:
+        out.warnings.append(f"{out.seed} is now recorded as the control-plane seed.")
     return out
