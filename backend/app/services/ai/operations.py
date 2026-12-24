@@ -5085,136 +5085,26 @@ class ApproveApplianceArgs(BaseModel):
     appliance_id: str = Field(description="UUID of the pending appliance row.")
 
 
+_APPROVE_ON_FLEET = (
+    "Approving an appliance asks for your password or authenticator code, which "
+    "a proposal cannot take. Approve it under Appliance > Fleet."
+)
+
+
 async def _preview_approve_appliance(
     db: AsyncSession, user: User, args: ApproveApplianceArgs
 ) -> PreviewResult:
-    from app.models.appliance import (  # noqa: PLC0415 — avoid cycle
-        APPLIANCE_STATE_APPROVED,
-        APPLIANCE_STATE_PENDING_APPROVAL,
-        Appliance,
-    )
-
-    try:
-        appliance_uuid = UUID(args.appliance_id)
-    except ValueError:
-        return PreviewResult(
-            ok=False, detail=f"appliance_id must be a UUID, got {args.appliance_id!r}"
-        )
-    row = await db.get(Appliance, appliance_uuid)
-    if row is None:
-        return PreviewResult(ok=False, detail=f"No appliance with id {args.appliance_id}.")
-    if row.state == APPLIANCE_STATE_APPROVED:
-        return PreviewResult(
-            ok=False,
-            detail=(
-                f"Appliance {row.hostname!r} is already approved. Use "
-                "the Re-key action (UI: Fleet tab drilldown) if you "
-                "need a fresh cert."
-            ),
-        )
-    if row.state != APPLIANCE_STATE_PENDING_APPROVAL:
-        return PreviewResult(
-            ok=False,
-            detail=f"Appliance {row.hostname!r} is in state {row.state!r}; only pending appliances can be approved.",
-        )
-
-    caps = row.capabilities or {}
-    cap_summary = ", ".join(sorted(k for k, v in caps.items() if k.startswith("can_run_") and v))
-    preview_lines = [
-        f"Approve **{row.hostname}** ({appliance_uuid})",
-        f"fingerprint: `{row.public_key_fingerprint[:12]}…`",
-        f"supervisor_version: {row.supervisor_version or '(unknown)'}",
-        f"paired_from_ip: {row.paired_from_ip or '(unknown)'}",
-        f"capabilities: {cap_summary or '(none advertised)'}",
-        "",
-        # Explicit ``+`` concatenation rather than implicit
-        # adjacent-string-literal joining — CodeQL flags the latter
-        # in list literals as a possible missing-comma bug.
-        "This will sign an X.509 cert against the supervisor's "
-        + "Ed25519 pubkey using the control plane's internal CA. "
-        + "The serial is recorded in the audit log; the cert is "
-        + "valid for 90 days. The supervisor picks it up on its "
-        + "next /supervisor/poll and switches from session-token "
-        + "auth to mTLS.",
-    ]
-    return PreviewResult(ok=True, detail="ready", preview_text="\n".join(preview_lines))
+    """Never offers an Apply: approval needs the operator's confirmation."""
+    return PreviewResult(ok=False, detail=_APPROVE_ON_FLEET, preview_text="")
 
 
 async def _apply_approve_appliance(
     db: AsyncSession, user: User, args: ApproveApplianceArgs
 ) -> dict[str, Any]:
-    """Mirror the ``approve_appliance`` REST endpoint. Lazy CA
-    bootstrap on first approve; signs a cert against the existing
-    pubkey; writes the cert columns + audit row."""
-    from app.models.appliance import (  # noqa: PLC0415
-        APPLIANCE_STATE_APPROVED,
-        Appliance,
-    )
-    from app.models.audit import AuditLog  # noqa: PLC0415
-    from app.services.appliance.ca import (  # noqa: PLC0415
-        ApplianceCAKeyUnreadable,
-        ensure_ca,
-        sign_supervisor_cert,
-    )
-
-    # SECURITY (#400, C2): RBAC backstop — matches the REST approve
-    # route's require_permission("admin", "appliance"). High-blast-
-    # radius (mints a cert), so the gate is mandatory at apply.
+    """Refuse, including a proposal stored by an earlier release."""
+    # RBAC backstop (#400, C2), matching the REST approve route.
     enforce_operation_permission(user, _OPERATIONS["approve_appliance"])
-
-    appliance_uuid = UUID(args.appliance_id)
-    row = await db.get(Appliance, appliance_uuid)
-    if row is None:
-        raise ValueError(f"Appliance {args.appliance_id} not found.")
-    if row.state == APPLIANCE_STATE_APPROVED:
-        # Apply is idempotent on the rare race where the operator
-        # clicked Approve in the UI between preview + apply.
-        return {"appliance_id": str(row.id), "already_approved": True}
-
-    ca = await ensure_ca(db)
-    try:
-        cert_pem, serial_hex, issued_at, expires_at = sign_supervisor_cert(
-            ca=ca,
-            appliance_id=row.id,
-            public_key_der=row.public_key_der,
-            public_key_fingerprint=row.public_key_fingerprint,
-            hostname=row.hostname,
-        )
-    except ApplianceCAKeyUnreadable as exc:
-        raise ValueError(f"[{exc.code}] {exc.message}") from exc
-    row.cert_pem = cert_pem
-    row.cert_serial = serial_hex
-    row.cert_issued_at = issued_at
-    row.cert_expires_at = expires_at
-    row.state = APPLIANCE_STATE_APPROVED
-    row.approved_at = issued_at
-    row.approved_by_user_id = user.id
-    db.add(
-        AuditLog(
-            user_id=user.id,
-            user_display_name=user.display_name,
-            auth_source=getattr(user, "auth_source", "local") or "local",
-            action="appliance.approved",
-            resource_type="appliance",
-            resource_id=str(row.id),
-            resource_display=row.hostname,
-            result="success",
-            new_value={
-                "hostname": row.hostname,
-                "fingerprint": row.public_key_fingerprint,
-                "cert_serial": serial_hex,
-                "cert_expires_at": expires_at.isoformat(),
-                "via": "ai_proposal",
-            },
-        )
-    )
-    await db.commit()
-    return {
-        "appliance_id": str(row.id),
-        "hostname": row.hostname,
-        "cert_serial": serial_hex,
-        "cert_expires_at": expires_at.isoformat(),
-    }
+    raise ValueError(_APPROVE_ON_FLEET)
 
 
 register(

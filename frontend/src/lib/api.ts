@@ -15211,9 +15211,9 @@ export const applianceApprovalApi = {
     api.get<ApplianceListResponse>("/appliance/appliances").then((r) => r.data),
   get: (id: string) =>
     api.get<ApplianceRow>(`/appliance/appliances/${id}`).then((r) => r.data),
-  approve: (id: string) =>
+  approve: (id: string, stepUp: StepUpFields) =>
     api
-      .post<ApplianceRow>(`/appliance/appliances/${id}/approve`)
+      .post<ApplianceRow>(`/appliance/appliances/${id}/approve`, stepUp)
       .then((r) => r.data),
   reject: (id: string) =>
     api.post<void>(`/appliance/appliances/${id}/reject`).then((r) => r.data),
@@ -15264,9 +15264,9 @@ export const applianceApprovalApi = {
         }>;
       }>(`/appliance/appliances/${id}/dependents`)
       .then((r) => r.data),
-  reauthorize: (id: string) =>
+  reauthorize: (id: string, stepUp: StepUpFields) =>
     api
-      .post<ApplianceRow>(`/appliance/appliances/${id}/reauthorize`)
+      .post<ApplianceRow>(`/appliance/appliances/${id}/reauthorize`, stepUp)
       .then((r) => r.data),
   permanentDelete: (id: string, password: string) =>
     api

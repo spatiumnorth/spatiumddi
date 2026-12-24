@@ -77,7 +77,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pre_body_auth import header_only
-from app.api.stepup import require_local_password
+from app.api.stepup import require_local_password, require_operator_stepup
 from app.api.v1.appliance.cluster import VarDiskFinding
 from app.config import settings
 from app.core.agent_wake import (
@@ -124,6 +124,7 @@ from app.models.appliance import (
     PairingCode,
 )
 from app.models.audit import AuditLog
+from app.models.auth import User
 from app.models.firewall import FirewallApplyState
 from app.models.settings import PlatformSettings
 from app.services.agents.container_oom import (
@@ -4943,6 +4944,34 @@ _REGISTER_VARIANT_FIXED_ROLES: dict[str, list[str]] = {
 }
 
 
+class ApproveApplianceRequest(BaseModel):
+    """The operator's confirmation: a password, or an authenticator code for
+    an account without a local password."""
+
+    stepup_password: str | None = Field(default=None, max_length=256)
+    stepup_totp_code: str | None = Field(default=None, max_length=32)
+
+
+async def _confirm_approval(
+    db: DB,
+    user: User,
+    row: Appliance,
+    body: ApproveApplianceRequest | None,
+    *,
+    action: str,
+) -> str:
+    return await require_operator_stepup(
+        db,
+        user,
+        password=body.stepup_password if body else None,
+        totp_code=body.stepup_totp_code if body else None,
+        action=action,
+        resource_type="appliance",
+        resource_id=str(row.id),
+        resource_display=row.hostname,
+    )
+
+
 @router.post(
     "/appliances/{appliance_id}/approve",
     response_model=ApplianceRow,
@@ -4950,11 +4979,17 @@ _REGISTER_VARIANT_FIXED_ROLES: dict[str, list[str]] = {
     summary="Approve a pending appliance — issues a cert (superadmin)",
 )
 async def approve_appliance(
-    appliance_id: uuid.UUID, current_user: SuperAdmin, db: DB
+    appliance_id: uuid.UUID,
+    current_user: SuperAdmin,
+    db: DB,
+    body: ApproveApplianceRequest | None = None,
 ) -> ApplianceRow:
     """Approve + sign in one shot. Idempotent on already-approved rows
     (no fresh cert is issued — use ``/appliances/{id}/rekey`` for
     that). Rejects rows already in ``rejected`` state with 409.
+
+    An approved appliance is handed the install's agent keys, so this asks
+    for the operator's password or authenticator code.
     """
 
     row = await db.get(Appliance, appliance_id)
@@ -4963,6 +4998,9 @@ async def approve_appliance(
     if row.state == APPLIANCE_STATE_APPROVED:
         return _row_to_schema(row)  # idempotent
 
+    stepup_method = await _confirm_approval(
+        db, current_user, row, body, action="appliance.approve_denied"
+    )
     await _approve_appliance_inline(db, row, current_user.id)
     serial_hex = row.cert_serial or ""
     expires_at = row.cert_expires_at
@@ -4988,6 +5026,7 @@ async def approve_appliance(
                 "fingerprint": row.public_key_fingerprint,
                 "cert_serial": serial_hex,
                 "cert_expires_at": expires_at.isoformat() if expires_at else None,
+                "stepup_method": stepup_method,
             },
         )
     )
@@ -5360,6 +5399,7 @@ async def reauthorize_appliance(
     appliance_id: uuid.UUID,
     current_user: SuperAdmin,
     db: DB,
+    body: ApproveApplianceRequest | None = None,
 ) -> ApplianceRow:
     """Lift a soft-delete: clear ``revoked_at`` and put the appliance
     back in ``approved``. The supervisor's three-strike detector will
@@ -5367,6 +5407,9 @@ async def reauthorize_appliance(
     containers BACK up requires the operator to re-fire the role
     assignment (the supervisor's revoke-teardown ran a ``compose stop``;
     a fresh role-assignment apply re-runs ``up -d``).
+
+    This approves the appliance again, so it asks for the operator's password
+    or authenticator code, as Approve does.
     """
     row = await db.get(Appliance, appliance_id)
     if row is None:
@@ -5376,6 +5419,9 @@ async def reauthorize_appliance(
             status.HTTP_400_BAD_REQUEST,
             f"Appliance is in state {row.state!r}; only revoked rows can be re-authorized.",
         )
+    stepup_method = await _confirm_approval(
+        db, current_user, row, body, action="appliance.reauthorize_denied"
+    )
     row.state = APPLIANCE_STATE_APPROVED
     row.revoked_at = None
     db.add(
@@ -5388,6 +5434,7 @@ async def reauthorize_appliance(
             resource_id=str(appliance_id),
             resource_display=row.hostname,
             result="success",
+            new_value={"stepup_method": stepup_method},
         )
     )
     await db.commit()

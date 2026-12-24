@@ -1875,7 +1875,7 @@ The fix:
 
 ### Fleet management surface
 
-`/appliance` → **Fleet** tab is the primary management surface. Operators see every Application appliance with state (pending / approved), advertised capabilities, assigned roles, deployment kind, slot info, last-seen. A pending row pins at the top with Approve / Reject. A drilldown modal on each approved row carries:
+`/appliance` → **Fleet** tab is the primary management surface. Operators see every Application appliance with state (pending / approved), advertised capabilities, assigned roles, deployment kind, slot info, last-seen. A pending row pins at the top with Approve / Reject. **Approve asks for your password or authenticator code** (so does Re-authorize on a revoked row), because an approved appliance is handed the install's agent keys; rejecting and promoting do not ask. A script sends `stepup_password` or `stepup_totp_code` in the body of the approve call ([API.md](../API.md#calls-that-ask-for-the-password-again)). A drilldown modal on each approved row carries:
 
 - Identity (hostname, full cert fingerprint, paired-at + paired-from-ip, last-seen).
 - **Role assignment** — pick a subset of `dns-bind9` / `dns-powerdns` / `dns-technitium` / `dhcp` / `observer`. DNS engines are mutually exclusive; chips for capabilities the supervisor doesn't advertise dim with a tooltip. DNS / DHCP group dropdowns appear conditionally on the selection.
@@ -1904,7 +1904,7 @@ Four MCP tools surface the fleet to the Operator Copilot (superadmin-gated):
 
 - `find_pending_appliances` — read-only list of pending pairings + advertised capabilities.
 - `find_appliance_fleet` — full state across the fleet with filters (state / role / tag key:value).
-- `propose_approve_appliance` — apply-gated write proposal. The operator clicks Apply in the chat drawer to actually sign the cert.
+- `propose_approve_appliance` — says where to approve. Approving asks for the operator's password or authenticator code, which a proposal cannot take, so it is done on the Fleet tab.
 - `propose_assign_role` — apply-gated write proposal for role + group assignment.
 
 ### Superseded issues
