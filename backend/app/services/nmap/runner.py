@@ -644,14 +644,20 @@ def parse_nmap_xml(xml_str: str, *, sweep: bool = False) -> dict:
     ports in a non-default state, so a port absent from ``ports`` was
     either closed or never probed; this says which. A ping-only ``-sn``
     scan emits no ``<scaninfo>`` and so yields ``{}``.
+
+    ``host_counts`` is nmap's own ``<runstats><hosts>`` -- ``up`` / ``down`` /
+    ``total`` addresses. ``hosts`` cannot say this: nmap lists no element for
+    an address that did not answer. None when nmap did not finish the document
+    (a killed scan), in which case a sweep still has ``hosts: []``.
     """
     out: dict[str, Any] = {
         "address": None,
         "host_state": "unknown",
         "ports": [],
         "os": None,
-        "hosts": None,
+        "hosts": [] if sweep else None,
         "scanned_ports": {},
+        "host_counts": None,
     }
     if not xml_str:
         return out
@@ -668,10 +674,15 @@ def parse_nmap_xml(xml_str: str, *, sweep: bool = False) -> dict:
             prior = out["scanned_ports"].get(proto)
             out["scanned_ports"][proto] = f"{prior},{services}" if prior else services
 
+    stats = root.find("runstats/hosts")
+    if stats is not None:
+        try:
+            out["host_counts"] = {key: int(stats.get(key, "")) for key in ("up", "down", "total")}
+        except ValueError:
+            logger.debug("nmap_xml_host_counts_unreadable")
+
     host_elems = root.findall("host")
     if not host_elems:
-        if sweep:
-            out["hosts"] = []
         return out
 
     parsed = [_parse_host(h) for h in host_elems]

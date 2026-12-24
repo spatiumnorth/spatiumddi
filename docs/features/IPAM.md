@@ -2790,9 +2790,14 @@ on-demand scans from the browser.
   ad-hoc targets
 - Presets: quick, service+version, **service+OS**, OS,
   default-scripts, **subnet_sweep** (-sn ping sweep capped at
-  /16 worth of hosts), UDP top-100, aggressive, custom
+  /16 worth of hosts), UDP top-1000, aggressive, custom
 - Live SSE output streams while the scan runs; results render
   single-host or multi-host (CIDR) summaries
+- A multi-host summary shows nmap's own count of addresses probed,
+  up and down. Only the hosts that answered are listed. A scan that
+  did not complete says what its counts cover, or that they are not
+  known, and a scan stored before the counts were kept shows only how
+  many answered
 - **Stamp alive hosts → IPAM** action on a CIDR scan claims
   responding IPs as `discovered` rows with `last_seen_at` set;
   `Copy alive IPs` for clipboard handoff

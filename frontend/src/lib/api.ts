@@ -19073,6 +19073,10 @@ export interface NmapSummary {
    *  expanded to multiple hosts). The single-host fields above mirror
    *  the first entry. */
   hosts: NmapHostResult[] | null;
+  /** nmap's own count of the addresses it finished with; ``hosts`` has no
+   *  entry for a silent one. Absent / null for a scan stored before this was
+   *  recorded, or one nmap did not finish writing. */
+  host_counts?: { up: number; down: number; total: number } | null;
 }
 
 export interface NmapScanRead {
