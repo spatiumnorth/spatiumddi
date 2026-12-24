@@ -106,6 +106,7 @@ def test_on_does_not_stack_on_an_unconsumed_trigger(fw) -> None:
     applied.write_text(b["config_hash"] + "\n")
     status.write_text("error:apply\n")
     trigger.write_text("pending\n")
+    appliance_state.record_trigger_boot(trigger)  # written in this boot (#6298)
     assert appliance_state.maybe_fire_firewall_reload(b) is False
     assert trigger.read_text() == "pending\n"
 
