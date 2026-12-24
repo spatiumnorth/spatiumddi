@@ -2866,7 +2866,10 @@ on-demand scans from the browser.
   to IPv6 too). A scan in which nmap scanned no address is marked
   failed (#6371): an IPv6 target on a worker with no IPv6 route, as on
   the default Compose network, or `-6` against an IPv4 target
-- A single address that does not answer reads host state **down**
+- A single address that does not answer reads host state **down** (under
+  `-Pn`, which probes nothing first, it can read **unknown**). Stamp alive
+  hosts skips an address a `-Pn` scan listed as up that never answered
+- An IPv4-mapped target (`::ffff:a.b.c.d`) is refused; scan the IPv4 address
 - A multi-host summary shows nmap's own count of addresses probed,
   up and down. Only the hosts that answered are listed. A scan that
   did not complete says what its counts cover, or that they are not

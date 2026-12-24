@@ -176,6 +176,19 @@ def _blocked_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, 
     return _BLOCKED_NETWORKS
 
 
+_MAPPED_TARGET_MESSAGE = (
+    "IPv4-mapped IPv6 targets (::ffff:0:0/96) are not scanned; use the IPv4 address"
+)
+
+
+def _refuse_mapped(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    """A connect scan of ``::ffff:a.b.c.d`` reaches the IPv4 host, which a
+    do-not-probe mark on its IPv4 subnet does not see. Without ``-6``, which is
+    now added by itself (#6371), nmap could use no such target."""
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        raise NmapArgError(_MAPPED_TARGET_MESSAGE)
+
+
 def _refuse_blocked(value: str) -> None:
     from app.services.nettools.schemas import is_blocked_target
 
@@ -212,6 +225,7 @@ async def resolve_target(target: str, *, ipv6: bool = False) -> str:
         raise NmapArgError(f"target {target!r} does not resolve")
     for addr in addrs:
         _refuse_blocked(addr)
+        _refuse_mapped(ipaddress.ip_address(addr))
     if ipv6:
         return next((a for a in addrs if ":" in a), addrs[0])
     return addrs[0]
@@ -244,6 +258,7 @@ def _validate_target(target: str) -> str:
         pass
     else:
         _refuse_blocked(target)
+        _refuse_mapped(addr)
         return str(addr)
     if "/" in target:
         try:
@@ -260,6 +275,8 @@ def _validate_target(target: str) -> str:
         _refuse_blocked(str(net.broadcast_address))
         if any(blocked.overlaps(net) for blocked in _blocked_networks()):
             raise NmapArgError(_BLOCKED_TARGET_MESSAGE)
+        # The size cap keeps a range either wholly inside ::ffff:0:0/96 or out.
+        _refuse_mapped(net.network_address)
         return str(net)
     if _HOSTNAME_RE.match(target):
         # nmap reads dotted digit / dash spellings (``10.0.0.1-20``,
@@ -647,6 +664,8 @@ def _parse_host(host: ET.Element) -> dict[str, Any]:
         "address": address,
         "hostname": hostname,
         "host_state": state,
+        # False for an address that is "up" only because -Pn said so.
+        "replied": pacing.replied(host),
         "ports": ports,
         "os": os_data,
     }
@@ -724,7 +743,11 @@ def parse_nmap_xml(xml_str: str, *, sweep: bool = False) -> dict:
         if not sweep and counts and counts["total"] == 1:
             # nmap writes no element for a silent address, nor, with --open,
             # for one with no open port; its count still says which (#6371).
-            out["host_state"] = "up" if counts["up"] else "down"
+            # Not "up" under -Pn, which counts every address up unprobed.
+            if not counts["up"]:
+                out["host_state"] = "down"
+            elif "-Pn" not in root.get("args", "").split():
+                out["host_state"] = "up"
         return out
 
     parsed = [_parse_host(h) for h in host_elems]

@@ -86,7 +86,7 @@ def describe(net: Network, offset: int, count: int) -> str:
     return f"{first} - {first + (count - 1)}"
 
 
-def _replied(host: ET.Element) -> bool:
+def replied(host: ET.Element) -> bool:
     """Whether an ``<host>`` element shows the address answered anything."""
     status = host.find("status")
     if status is None or status.get("state") != "up":
@@ -109,7 +109,7 @@ def answered_count(xml_str: str | None, open_only: bool = False) -> int | None:
         root = ET.fromstring(xml_str)
     except ET.ParseError:
         return None
-    listed = sum(1 for host in root.findall("host") if _replied(host))
+    listed = sum(1 for host in root.findall("host") if replied(host))
     stats = root.find("runstats/hosts")
     if open_only and stats is not None:
         return max(listed, int(stats.get("up", "0")))

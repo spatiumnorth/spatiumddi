@@ -31,6 +31,14 @@ def test_one_address_without_a_host_element(up: int, down: int, state: str) -> N
     assert runner.parse_nmap_xml(_runstats(up, down))["host_state"] == state
 
 
+@pytest.mark.parametrize(("args", "state"), [("nmap -Pn --open", "unknown"), ("nmap --open", "up")])
+def test_pn_does_not_make_a_listed_nowhere_address_up(args: str, state: str) -> None:
+    """nmap 7.95 wrote up="1" and no host for a silent routed address."""
+    xml = _runstats(1, 0).replace("<nmaprun>", f'<nmaprun args="{args}">')
+
+    assert runner.parse_nmap_xml(xml)["host_state"] == state
+
+
 @pytest.mark.parametrize(
     ("target", "extra", "added"),
     [
@@ -138,3 +146,23 @@ async def test_a_name_scanned_with_dash_6_uses_its_ipv6_address(
 
     assert scan.status == "completed"
     assert seen.read_text().split()[-1] == address
+
+
+@pytest.mark.parametrize("target", ["::ffff:10.0.0.9", "::ffff:10.0.0.0/120"])
+def test_an_ipv4_mapped_target_is_refused(target: str) -> None:
+    """A connect scan of one reaches the IPv4 host, past the checks on it."""
+    with pytest.raises(runner.NmapArgError):
+        runner.build_argv(target, "quick", None, "-sT")
+
+
+@pytest.mark.asyncio
+async def test_a_name_that_resolves_to_an_ipv4_mapped_address_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def mapped(*_args, **_kwargs):
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:192.0.2.7", 0, 0, 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", mapped)
+
+    with pytest.raises(runner.NmapArgError, match="IPv4-mapped"):
+        await runner.resolve_target("mapped.example.test")

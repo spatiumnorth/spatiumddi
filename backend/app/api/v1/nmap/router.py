@@ -506,6 +506,7 @@ async def stamp_discovered(
     bumped = 0  # status flipped to discovered
     refreshed = 0  # last_seen stamped, status preserved
     skipped_no_subnet = 0
+    skipped_no_reply = 0
     skipped_address: list[str] = []
     skipped_ambiguous: list[str] = []
     counted_subnets: list[uuid.UUID] = []  # rows that now count toward utilization
@@ -515,6 +516,10 @@ async def stamp_discovered(
             continue
         addr = host.get("address")
         if not addr:
+            continue
+        # A -Pn scan lists silent addresses as up; they were not seen.
+        if host.get("replied") is False:
+            skipped_no_reply += 1
             continue
         try:
             # Validate the address parses as IP — nmap can in theory
@@ -605,6 +610,7 @@ async def stamp_discovered(
             "bumped": bumped,
             "refreshed": refreshed,
             "skipped_no_subnet": skipped_no_subnet,
+            "skipped_no_reply": skipped_no_reply,
             "skipped_addresses": skipped_address[:50],
             "skipped_ambiguous": skipped_ambiguous[:50],
             "space_id": str(context_space_id) if context_space_id else None,
@@ -617,6 +623,7 @@ async def stamp_discovered(
         "bumped": bumped,
         "refreshed": refreshed,
         "skipped_no_subnet": skipped_no_subnet,
+        "skipped_no_reply": skipped_no_reply,
         "skipped_addresses": skipped_address,
         "skipped_ambiguous": skipped_ambiguous,
         # Which space the hosts were stamped into, and why: ``requested``

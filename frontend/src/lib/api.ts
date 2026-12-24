@@ -19218,6 +19218,8 @@ export const nmapApi = {
         bumped: number;
         refreshed: number;
         skipped_no_subnet: number;
+        /** Listed as up by a ``-Pn`` scan without having answered. */
+        skipped_no_reply: number;
         skipped_addresses: string[];
         /** Hosts inside subnets of several IP spaces, skipped because no
          *  space was chosen (#2577). */
