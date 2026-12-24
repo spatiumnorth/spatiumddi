@@ -29,6 +29,7 @@ from app.models.auth import User
 from app.models.ipam import IPBlock, IPSpace
 from app.models.subnet_hold import SubnetHold
 from app.services.api_token_scopes import token_write
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 
 router = APIRouter()
 
@@ -279,6 +280,8 @@ async def create_hold(body: HoldCreate, current_user: CurrentUser, db: DB) -> Ho
     await _require_block_write(db, current_user, block)
     from app.api.v1.ipam.router import _assert_no_overlap  # noqa: PLC0415
 
+    await lock_ipam_spaces(db, [body.space_id])  # #6273
+    await require_live_target(db, body.space_id, block.id)
     await _assert_no_overlap(db, body.space_id, canonical)  # subnets + holds
     row = SubnetHold(
         space_id=body.space_id,
@@ -395,6 +398,12 @@ async def convert_hold(
             detail="The hold's block no longer exists; release it and create the subnet by hand",
         )
     from app.api.v1.ipam.router import SubnetCreate, create_subnet  # noqa: PLC0415
+
+    # #6273 — the space's lock comes before the hold's row lock below, and a
+    # second convert that waited for it reads the hold as already converted.
+    await lock_ipam_spaces(db, [row.space_id])
+    await db.refresh(row)
+    _require_active(row)
 
     old = _snapshot(row)
     row.status = "converted"
