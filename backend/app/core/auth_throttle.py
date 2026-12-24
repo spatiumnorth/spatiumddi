@@ -559,7 +559,8 @@ async def stepup_password_blocked(user_id: object) -> bool:
 # because others are in progress waits for them instead of being turned away.
 # A claim that was never settled (the process died) counts as a wrong answer
 # once it lapses. KEYS = {failures, in progress}; ARGV = {max, lease ms, id,
-# window s}. Returns 1 claimed, 0 wait, -1 blocked.
+# window s, stall ms}. Returns 1 claimed, 0 wait, -1 blocked, -2 wait on
+# checks that are not moving (the oldest is older than the stall time).
 _STEPUP_CLAIM_LUA = """
 local t = redis.call('TIME')
 local now = t[1] * 1000 + math.floor(t[2] / 1000)
@@ -576,6 +577,10 @@ if failed >= max then
   return -1
 end
 if failed + redis.call('ZCARD', KEYS[2]) >= max then
+  local oldest = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+  if oldest[2] and now - (tonumber(oldest[2]) - tonumber(ARGV[2])) > tonumber(ARGV[5]) then
+    return -2
+  end
   return 0
 end
 redis.call('ZADD', KEYS[2], now + tonumber(ARGV[2]), ARGV[3])
@@ -598,8 +603,15 @@ return 0
 
 # Longer than any check takes, a directory with fail-over included.
 _STEPUP_CLAIM_LEASE_MS = 120_000
-# How long a request waits for the checks ahead of it.
+# How long a request waits for the checks ahead of it. A waiting request
+# keeps the database connection it authenticated on. While the checks finish
+# quickly that is momentary; once they stall (a slow directory, a claim left by
+# a process that died), only a few requests per process go on waiting, well
+# under the pool's size, and the rest are answered at once.
 _STEPUP_CLAIM_WAIT_SECONDS = 30.0
+_STEPUP_STALL_MS = 5_000
+_STEPUP_STALLED_WAITERS_MAX = 10
+_stepup_stalled_waiters = 0
 
 
 class StepupThrottleBusy(Exception):
@@ -617,9 +629,11 @@ async def claim_stepup_attempt(user_id: object) -> str | None:
     when the budget is spent. Raises ``StepupThrottleBusy`` when the checks in
     progress leave no room for too long, and fails CLOSED with
     ``StepupThrottleUnavailable``, like ``stepup_password_blocked``."""
+    global _stepup_stalled_waiters
     attempt_id = uuid.uuid4().hex
     deadline = time.monotonic() + _STEPUP_CLAIM_WAIT_SECONDS
     delay = 0.02
+    holds_stalled_place = False
     try:
         # ``Any``: redis-py types ``eval`` as sync-or-async.
         r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
@@ -635,12 +649,18 @@ async def claim_stepup_attempt(user_id: object) -> str | None:
                         _STEPUP_CLAIM_LEASE_MS,
                         attempt_id,
                         _STEPUP_FAIL_WINDOW_SECONDS,
+                        _STEPUP_STALL_MS,
                     )
                 )
                 if answer == 1:
                     return attempt_id
-                if answer < 0:
+                if answer == -1:
                     return None
+                if answer == -2 and not holds_stalled_place:
+                    if _stepup_stalled_waiters >= _STEPUP_STALLED_WAITERS_MAX:
+                        break
+                    _stepup_stalled_waiters += 1
+                    holds_stalled_place = True
                 if time.monotonic() >= deadline:
                     break
                 await asyncio.sleep(delay)
@@ -650,6 +670,9 @@ async def claim_stepup_attempt(user_id: object) -> str | None:
     except Exception as exc:  # noqa: BLE001 — any Redis failure means "no budget to spend"
         logger.warning("stepup_throttle_redis_unavailable", error=str(exc))
         raise StepupThrottleUnavailable from exc
+    finally:
+        if holds_stalled_place:
+            _stepup_stalled_waiters -= 1
     raise StepupThrottleBusy
 
 

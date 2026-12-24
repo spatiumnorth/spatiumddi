@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import event, select, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.api.v1.auth.router as auth_router
@@ -202,3 +202,63 @@ async def test_break_glass_answers_sent_together_are_all_counted(
     assert [a.status_code for a in answers] == [403] * 5
     await db_session.refresh(user)
     assert user.failed_login_count == 5
+
+
+async def _until_a_statement_waits_for_a_lock() -> None:
+    from tests.conftest import _TestSessionLocal  # noqa: PLC0415
+
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity"
+        " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+    async with asyncio.timeout(20):
+        while True:
+            async with _TestSessionLocal() as other:
+                if await other.scalar(waiting):
+                    return
+            await asyncio.sleep(0.05)
+
+
+async def test_an_edit_of_the_account_during_a_wrong_sign_in_does_not_deadlock(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sign-in holds the user row while it writes its audit row, so an edit of
+    the same account must take the row and the audit chain in the same order."""
+    user = await _account(db_session, threshold=5)
+    admin = User(
+        username=f"a-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.test",
+        display_name="a",
+        auth_source="local",
+        hashed_password=hash_password(_PW),
+        is_superadmin=True,
+    )
+    admin.groups = []
+    db_session.add(admin)
+    await db_session.commit()
+    locked = asyncio.Event()
+    real = auth_router.lock_for_count
+
+    async def _lock_until_the_edit_waits(db: AsyncSession, row: User) -> None:
+        await real(db, row)
+        locked.set()
+        await _until_a_statement_waits_for_a_lock()
+
+    monkeypatch.setattr(auth_router, "lock_for_count", _lock_until_the_edit_waits)
+    app.dependency_overrides[get_db] = _own_sessions
+    headers = {"Authorization": f"Bearer {create_access_token(str(admin.id))}"}
+
+    async def _edit() -> int:
+        await locked.wait()
+        r = await client.put(
+            f"/api/v1/users/{user.id}", headers=headers, json={"display_name": "renamed"}
+        )
+        return r.status_code
+
+    signed, edited = await asyncio.gather(
+        client.post(_LOGIN, json={"username": user.username, "password": "nope"}), _edit()
+    )
+
+    assert (signed.status_code, edited) == (401, 200)
+    await db_session.refresh(user)
+    assert user.failed_login_count == 1 and user.display_name == "renamed"
