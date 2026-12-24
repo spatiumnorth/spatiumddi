@@ -610,6 +610,65 @@ def _dynamic_pool(p: dict[str, Any], *, address_family: str) -> dict[str, Any]:
     return out
 
 
+# Kea has no exclusion ranges, so the scope's ``excluded`` / ``reserved`` ones
+# are cut out of its dynamic pools here (#6198). Mirrors
+# ``_render_dynamic_pools`` in the backend driver and
+# ``app/services/dhcp/pool_ranges.py``.
+_WITHHELD_POOL_TYPES = ("excluded", "reserved")
+
+
+def _pool_bounds(p: dict[str, Any]) -> tuple[int, int] | None:
+    try:
+        a = int(ipaddress.ip_address(str(p["start_ip"])))
+        b = int(ipaddress.ip_address(str(p["end_ip"])))
+    except (KeyError, ValueError):
+        return None
+    return min(a, b), max(a, b)
+
+
+def _dynamic_pools(
+    pools: list[dict[str, Any]], *, address_family: str
+) -> list[dict[str, Any]]:
+    """Kea's ``pools`` for a scope. A pool that a withheld range overlaps is
+    rendered as the parts left of it, each with the pool's class and options;
+    one nothing overlaps renders as sent."""
+    withheld = sorted(
+        b
+        for p in pools
+        if p.get("pool_type") in _WITHHELD_POOL_TYPES
+        and (b := _pool_bounds(p)) is not None
+    )
+    out: list[dict[str, Any]] = []
+    for p in pools:
+        if (p.get("pool_type") or "dynamic") != "dynamic":
+            continue
+        rendered = _dynamic_pool(p, address_family=address_family)
+        bounds = _pool_bounds(p)
+        cuts = (
+            [(s, e) for s, e in withheld if s <= bounds[1] and e >= bounds[0]]
+            if bounds
+            else []
+        )
+        if bounds is None or not cuts:
+            out.append(rendered)
+            continue
+        low, end = bounds
+        segments: list[tuple[int, int]] = []
+        for s, e in cuts:
+            if e < low:
+                continue
+            if s > low:
+                segments.append((low, s - 1))
+            low = e + 1
+        if low <= end:
+            segments.append((low, end))
+        address = type(ipaddress.ip_address(str(p["start_ip"])))
+        out.extend(
+            {**rendered, "pool": f"{address(s)} - {address(e)}"} for s, e in segments
+        )
+    return out
+
+
 def _pd_pool_v6(p: dict[str, Any]) -> dict[str, Any] | None:
     """Render a DHCPv6 prefix-delegation pool dict (issue #368).
 
@@ -744,16 +803,12 @@ def _scope_to_subnet6(
         "id": _stable_subnet_id(cidr),
         "subnet": cidr,
     }
-    # Only dynamic pools become Kea lease pools; excluded/reserved ranges
-    # are IPAM-level bookkeeping. SLAAC / stateless subnets serve no pools.
+    # Only dynamic pools become Kea lease pools, less the excluded/reserved
+    # ranges inside them. SLAAC / stateless subnets serve no pools.
     if serve_addresses:
-        dyn = [
-            p
-            for p in (scope.get("pools") or [])
-            if (p.get("pool_type") or "dynamic") == "dynamic"
-        ]
-        if dyn:
-            out["pools"] = [_dynamic_pool(p, address_family="ipv6") for p in dyn]
+        pools = _dynamic_pools(scope.get("pools") or [], address_family="ipv6")
+        if pools:
+            out["pools"] = pools
         # Prefix-delegation pools (issue #368) — drop malformed rows.
         pd = [
             p
@@ -921,15 +976,21 @@ def _reservation(res: dict[str, Any]) -> dict[str, Any]:
         norm = _normalize_mac_for_kea(str(raw_hw))
         if norm is not None:
             out["hw-address"] = norm
+    # #6199 — Kea takes exactly ONE identifier per reservation and refuses the
+    # whole config otherwise ("'hw-address' and 'client-id' are mutually
+    # exclusive"). The MAC wins, as in the backend driver; the others only
+    # stand in for a reservation without a usable MAC.
+    #
     # Guard on a truthy value, not key presence: the wire ScopeDef path
     # (``_scope_to_subnet``) always injects ``client_id`` (``None`` when the
     # static has none), and emitting ``"client-id": null`` makes kea-dhcp4
     # REJECT the whole config on reload ("unexpected null, expecting constant
-    # string" — issue #537). Mirrors the backend driver's ``if s.client_id``.
-    if res.get("client_id"):
-        out["client-id"] = res["client_id"]
-    if res.get("duid"):
-        out["duid"] = res["duid"]
+    # string" — issue #537).
+    if "hw-address" not in out:
+        if res.get("client_id"):
+            out["client-id"] = res["client_id"]
+        elif res.get("duid"):
+            out["duid"] = res["duid"]
     if "ip_address" in res or "ip" in res:
         out["ip-address"] = res.get("ip_address") or res.get("ip")
     if res.get("hostname"):
@@ -1001,15 +1062,11 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
         "id": _stable_subnet_id(cidr),
         "subnet": cidr,
     }
-    # Only dynamic pools are Kea lease pools; excluded/reserved ranges
-    # are IPAM-level bookkeeping and must NOT be offered as pools.
-    dyn = [
-        p
-        for p in (scope.get("pools") or [])
-        if (p.get("pool_type") or "dynamic") == "dynamic"
-    ]
-    if dyn:
-        out["pools"] = [_dynamic_pool(p, address_family="ipv4") for p in dyn]
+    # Only dynamic pools are Kea lease pools; excluded/reserved ranges must
+    # NOT be offered, on their own or inside a dynamic pool (#6198).
+    pools = _dynamic_pools(scope.get("pools") or [], address_family="ipv4")
+    if pools:
+        out["pools"] = pools
     opts = _options_from_mapping(scope.get("options"))
     if opts:
         out["option-data"] = opts
@@ -1293,10 +1350,11 @@ _TEE_TIMES_V6: dict[str, Any] = {
 # #1283 — Kea's multi-threading packet queue, between the thread that reads
 # the sockets and the worker pool. Left unset it holds 64 packets, and when a
 # burst outruns the workers Kea evicts the OLDEST queued packet to make room
-# for the newest. Nothing counts that: ``pkt4-received`` is incremented by the
-# worker that processes a packet, so an evicted packet reaches no statistic,
-# and the only trace is a debug-level log line. The server reports answering
-# everything it received while clients wait out a retransmit (4 s) each.
+# for the newest. On Kea 3.0.x nothing counts that: ``pkt4-received`` is
+# incremented by the worker that processes a packet, so an evicted packet
+# reaches no statistic, and the only trace is a debug-level log line. The
+# server reports answering everything it received while clients wait out a
+# retransmit (4 s) each. Kea 3.2.1 counts it as ``pkt4-queue-full`` (#6297).
 #
 # The size bounds how long a request can sit in the queue: size divided by the
 # rate the pool serves at. It must hold an arrival burst, and a full queue must

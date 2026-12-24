@@ -816,6 +816,19 @@ so there is no private-key custody.
   serial may be lower than a secondary's until the primary's passes it; the log
   says so. A secondary in that state can be brought up to date with
   `rndc retransfer <zone>` on it.
+- **Views and unsigning do not take the serial back (#6215).** A signed zone
+  is served ahead of the serial SpatiumDDI holds, by each re-signing. When a
+  zone moves to other views (its first view, its last, a view added, removed or
+  renamed) BIND loads it from another file (or a view that shares a copy
+  through `in-view` takes up another), and when it is unsigned or signed
+  again BIND loads it anew. Before the swap the agent asks BIND what it serves
+  (or reads the zone's files where BIND does not answer, and at a start), and
+  renders the zone one past it unless the render's serial is already later. A
+  zone in several views goes past the latest of them. While the zone is still
+  signed, or in a group with views, SpatiumDDI's own serial can stay behind the
+  served one: each later change is served past what BIND held, and the drift
+  report does not count a server ahead of SpatiumDDI's serial as behind. After unsigning in a group
+  without views, SpatiumDDI takes the served serial as its own (#5297).
 - **Key cleanup (#2309).** When a zone stops being signed on a BIND9
   server — unsigned, deleted, or moved to another group — the agent removes
   its `K<zone>.+…` files from the key directory once the zone has stayed
@@ -2402,7 +2415,7 @@ Every DNS server group has a **Sync with Servers** button on its detail header. 
 
 1. **List zones on the wire** — only the drivers that can enumerate zones from the authoritative side do this: Windows DNS with WinRM credentials (`Get-DnsServerZone | Where { -not $_.IsAutoCreated }`) and the cloud drivers (the provider's hosted-zone API). The agent-based drivers (BIND9 / PowerDNS / Technitium) have no topology read here, so steps 1–3 are no-ops for them and only step 4 runs.
 2. **Auto-import server-only zones** — any zone present on the wire but missing from SpatiumDDI is created as `is_auto_generated=False`. System-only zones (TrustAnchors, RootHints, Cache, anything without a dot) are skipped.
-3. **Push DB-only zones back to the server** — any SpatiumDDI zone not present on the wire is created via the driver's `apply_zone_change`. For Windows Path B, this is `Add-DnsServerPrimaryZone -ReplicationScope Domain -DynamicUpdate Secure`.
+3. **Push DB-only zones back to the server** — any SpatiumDDI zone not present on the wire is created via the driver's `apply_zone_change`. For Windows Path B, this is a primary zone; other zone types are not created there (§13.3).
 4. **Per-zone record sync** — for each zone, `pull_zone_records` reads what the server actually serves, reconciles against DB records, and applies the delta. Additive-only — never deletes. Only the drivers that implement it participate: AXFR for BIND9 and Technitium, `Get-DnsServerResourceRecord` over WinRM for Windows Path B, the provider API for cloud. **PowerDNS does not implement `pull_zone_records` at all** — `_resolve_primary_and_driver` guards on `hasattr` and raises, so record sync and the record-level drift report are both unavailable on a PowerDNS group today.
 
 > **TSIG key names are unique the way BIND reads them (#2295).** `foo`, `Foo` and `foo.` are one key, and the group's own generated key is `spatium-<label>`, so creating or renaming an operator key to a name that clashes with another key or the generated one is refused (409 / 422 naming the key), and the `spatium-` prefix is reserved. A clashing key stored earlier renders once (the group key first, then operator keys by name) and the skip is logged.
@@ -2487,7 +2500,11 @@ Add-DnsServerPrimaryZone -Name "corp.example.com" -ReplicationScope Domain -Dyna
 Remove-DnsServerZone -Name "corp.example.com" -Force
 ```
 
-Both are idempotent — the driver guards with `Get-DnsServerZone -ErrorAction SilentlyContinue` before acting, so a missing zone on delete is a no-op.
+Both are idempotent: the driver probes for the zone first, so a missing zone on delete is a no-op.
+
+- Only **primary** zones are created on Windows; a forward, stub or secondary zone is refused ([#6170](https://github.com/spatiumnorth/spatiumddi/issues/6170)). On a server that is not a domain controller the zone is file-backed.
+- Only a primary zone is ever removed from Windows. Sync does not import Windows secondary, stub or forwarder zones ([#6164](https://github.com/spatiumnorth/spatiumddi/issues/6164)).
+- Moving a zone out of a Windows group deletes it there, so the move is refused while the server holds records SpatiumDDI does not: ones not synced yet, or types it cannot read ([#6171](https://github.com/spatiumnorth/spatiumddi/issues/6171)).
 
 **Zone record pull (AXFR-free):**
 
@@ -3228,6 +3245,17 @@ named cannot load it either, so the render replaces it, as it did before
 #2850, and `bind9_dynamic_records_lost` names the zone whose RFC 2136 records
 went with it. A zone whose live file is still exactly a render, with no
 journal, is not read back.
+
+**A refused zone keeps its journal too (#6147).** A zone whose new file
+`named-checkzone` refuses stays on its last good copy (#1403), and that copy is
+the zone file together with the journal beside it, where the newest records
+wait until named writes the file. On a running named the journal is linked
+next to the kept file. At a start the agent writes out the file with the
+journal applied, which is what named would have loaded. A journal that does not
+fit its file is left out, because named does not load a zone over one. With no
+room to stage the kept copy it goes in by hard link, and where that fails too
+the apply fails with nothing changed. This holds for every primary zone, dynamic
+or not.
 
 **A mirror the third party deleted stays deleted.** The reverse also happens
 inside that window: a third party deletes a record the ingest has already

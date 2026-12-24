@@ -295,6 +295,9 @@ async def _run_push(monkeypatch, *, prev_mac, prev_ip, cur_mac, cur_ip):
     calls: list[tuple] = []
 
     class FakeDriver:
+        async def read_reservations(self, server, *, scope_id, mac_addresses):
+            return {}
+
         async def remove_reservation(self, server, *, scope_id, mac_address):
             calls.append(("remove", mac_address))
 

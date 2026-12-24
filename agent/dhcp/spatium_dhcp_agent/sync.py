@@ -55,6 +55,7 @@ from .config_apply import (
     truncate_error,
 )
 from .ha_tls import materialise as materialise_ha_tls
+from .iface_watch import unopened_interfaces
 from .instance import (
     AGENT_INSTANCE,
     AGENT_INSTANCE_HEADER,
@@ -64,6 +65,7 @@ from .instance import (
 from . import incremental
 from .kea_ctrl import (
     KeaCheckUnavailable,
+    KeaCommandUnsupported,
     KeaConfigRejected,
     KeaCtrlError,
     config_check,
@@ -1267,6 +1269,45 @@ class SyncLoop:
             )
             log.info("kea_sockets_reopened", reason=reason, result=result)
             return result == RELOAD_OK
+
+    def add_interface(self, daemon: str, name: str) -> bool | None:
+        """Have the running ``daemon`` open the socket it skipped on ``name``
+        (#6154), without a reload. Under the apply lock, so it cannot
+        interleave with one. True when Kea then lists no fault for ``name``:
+        ``interface-add`` answers success even when a socket did not open.
+        None when nothing is live yet.
+
+        ``interface-add`` retries every listed interface that has no socket,
+        and ignores an entry it already has. It is sent the daemon's own list,
+        never ``name``: that keeps the running config and its hash unchanged,
+        and cannot widen an ``eth0/192.0.2.1`` entry to all of ``eth0`` (Kea
+        refuses that outright, so the socket would never open).
+        """
+        socket_path = (
+            self.cfg.kea_control_socket
+            if daemon == "dhcp4"
+            else self.cfg.kea_control_socket_v6
+        )
+        with self._apply_lock:
+            if self._live is None:
+                return None
+            try:
+                running = send_command(socket_path, "config-get")["arguments"]
+                section = running["Dhcp4" if daemon == "dhcp4" else "Dhcp6"]
+                listed = section["interfaces-config"]["interfaces"]
+                send_command(socket_path, "interface-add", {"interfaces": listed})
+                status = send_command(socket_path, "status-get")
+            except KeaCommandUnsupported:
+                raise
+            except (KeaCtrlError, OSError, KeyError, TypeError) as e:
+                log.warning(
+                    "kea_interface_add_failed",
+                    daemon=daemon,
+                    iface=name,
+                    error=str(e),
+                )
+                return False
+            return name not in unopened_interfaces(status)
 
     def _snapshot_kea_documents(self) -> dict[str, Any]:
         """The Kea documents on disk now, so a refused re-render can put them

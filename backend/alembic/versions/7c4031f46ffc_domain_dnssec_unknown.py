@@ -14,7 +14,7 @@ Downgrade writes ``false`` back over the NULLs; the deleted baselines are
 recorded again by the next alert round.
 
 Revision ID: 7c4031f46ffc
-Revises: e3a7c5d91f24
+Revises: d1a6f4c8b2e9
 Create Date: 2026-12-23 00:00:00.000000
 """
 
@@ -25,7 +25,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "7c4031f46ffc"
-down_revision: str | None = "e3a7c5d91f24"
+down_revision: str | None = "d1a6f4c8b2e9"
 branch_labels = None
 depends_on = None
 
