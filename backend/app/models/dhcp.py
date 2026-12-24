@@ -1478,6 +1478,8 @@ class DHCPPhoneProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     one client-class per profile (gated by the vendor-class match);
     Kea evaluates classes globally, so a profile attached to *any*
     scope drives lease-time options for matching clients group-wide.
+    A profile without a match reaches the clients of its own scopes only
+    (#6420).
     """
 
     __tablename__ = "dhcp_phone_profile"
@@ -1498,9 +1500,8 @@ class DHCPPhoneProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Yealink / Cisco SPA / etc). Optional — operators can roll their
     # own profile that doesn't map to a curated vendor.
     vendor: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # Substring match on DHCP option-60 (vendor-class-id). Empty / null
-    # means "always match" (paired with a low priority + scope
-    # attachment for fencing).
+    # Prefix match on DHCP option-60 (vendor-class-id). Empty / null
+    # means every client of the attached scopes (#6420).
     vendor_class_match: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Option set delivered when the match fires. Shape:
     # ``[{"code": 66, "name": "tftp-server-name", "value": "..."}, ...]``

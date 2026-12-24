@@ -33,7 +33,7 @@ const PROFILE_KEY_BASE = "dhcp-phone-profiles";
 /**
  * Phone Profiles tab — VoIP DHCP option recipes for a server group
  * (issue #112 phase 1). Mirrors the PXE Profiles surface but flatter:
- * one vendor-class-id substring match + a curated option set, attached
+ * one vendor-class-id prefix match + a curated option set, attached
  * to scopes via a M:N join. Operators seed the curated 9-vendor
  * starter pack and tweak from there, or roll their own from scratch.
  */
@@ -151,7 +151,9 @@ export function PhoneProfilesTab({ groupId }: { groupId: string }) {
                     </td>
                     <td
                       className="px-3 py-2 font-mono text-xs text-muted-foreground"
-                      title={p.vendor_class_match ?? ""}
+                      title={
+                        p.vendor_class_match ?? "Every client of the attached scopes"
+                      }
                     >
                       {p.vendor_class_match ? (
                         <span className="rounded bg-muted px-1.5 py-0.5">
@@ -555,7 +557,7 @@ function PhoneProfileEditorForm({
 
         <Field
           label="Vendor-class-id match (option 60)"
-          hint="Substring match — e.g. 'Polycom' or 'yealink'. Empty = always match (rarely what you want)."
+          hint="Matches the start of option 60, e.g. 'Polycom' or 'yealink'. Empty = every client of the selected scopes."
         >
           <input
             className={inputCls}

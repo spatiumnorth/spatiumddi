@@ -160,7 +160,7 @@ class DevicePolicyClassDef:
     ``match_expression`` is already compiled (see
     ``services.dhcp.device_policy``) and is never empty here: the
     assembler drops a policy that compiles to nothing rather than
-    emitting a testless class, which Kea treats as *match everything*.
+    emitting a testless class, which Kea assigns to no packet (#3404).
     """
 
     name: str
@@ -250,6 +250,10 @@ class ScopeDef:
     # Empty (the default) = no PXE class answers this scope. v4 scopes only,
     # like the classes themselves.
     pxe_class_names: tuple[str, ...] = ()
+    # #6420: the names (in ``ConfigBundle.phone_classes``) of the phone profiles
+    # without an option 60 match that are attached to this scope. Such a profile
+    # answers every client of its scopes and of no other. v4 scopes only.
+    phone_class_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -317,6 +321,15 @@ class FailoverConfig:
     tls_ca_pem: str | None = field(default=None, repr=False)
     tls_cert_pem: str | None = field(default=None, repr=False)
     tls_key_pem: str | None = field(default=None, repr=False)
+
+
+def _scope_payload(scope: ScopeDef) -> dict[str, Any]:
+    """``asdict(scope)`` for the ETag, without ``phone_class_names`` (#6420)
+    when it is empty, so a scope that does not use it keeps its etag."""
+    payload = asdict(scope)
+    if not scope.phone_class_names:
+        del payload["phone_class_names"]
+    return payload
 
 
 @dataclass
@@ -410,7 +423,7 @@ class ConfigBundle:
             "driver": self.driver,
             "roles": sorted(self.roles),
             "options": asdict(self.options),
-            "scopes": [asdict(s) for s in self.scopes],
+            "scopes": [_scope_payload(s) for s in self.scopes],
             "client_classes": [asdict(c) for c in self.client_classes],
             "mac_blocks": [asdict(m) for m in self.mac_blocks],
             "pxe_classes": [asdict(p) for p in self.pxe_classes],
