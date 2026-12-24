@@ -3974,8 +3974,8 @@ replacement told the seed to evict it.
   the archive differs, and each change the archive held as pending.
 - An appliance only the archive has loses its pending promote, demote or
   replacement. If this install has a formed control plane, it is not restored
-  as a member of it; a node that is one after all is taken back on its next
-  heartbeat.
+  as a member of it; a node that is one after all (the cluster has a
+  Kubernetes node for it) is taken back on its next heartbeat.
 - With no formed control plane to compare with (a fresh appliance, or a lost
   database) the archive's roles are checked against the Kubernetes nodes of the
   cluster you restored onto (#6269, #6270). A member or seed with no node there

@@ -283,6 +283,30 @@ async def test_a_schema_older_than_the_eviction_columns_is_settled_too(
     assert out.seed is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_node", [False, True], ids=["no-node", "has-node"])
+async def test_a_ready_report_takes_back_only_a_member_with_a_node(
+    cluster: _Cluster,
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    has_node: bool,
+) -> None:
+    """The old members can still be running, on the cluster left behind."""
+    dump = await _archive(cluster, tmp_path)
+    await _rebuild(cluster, "node1")
+    _nodes(monkeypatch, "node1")
+    await _restore(cluster, monkeypatch, dump)
+    names = {"node1": True, "node2": True} if has_node else {"node1": True}
+    monkeypatch.setattr(supervisor_mod, "_node_ready_map", lambda: names)
+
+    await cluster.heartbeat(client, "node2", "ready")
+
+    assert (await cluster.row("node2")).cluster_role == ("member" if has_node else None)
+    size = (await _size(cluster, client, "node1"))["control_plane_size"]
+    assert size == (2 if has_node else 1)
+
+
 # ── Replace, for a member that has no node ───────────────────────────
 
 

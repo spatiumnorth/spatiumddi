@@ -26,7 +26,8 @@ wipe itself. So the replay reads the live appliance rows before it clears them
 * a row only the archive has loses its pending promote / demote / eviction. It
   also loses its ``cluster_role`` when the live install has a formed cluster (a
   seed), which therefore does not include it. A node that is a member after all
-  says so: its ``ready`` report settles the row again. With no live cluster to
+  says so: its ``ready`` report settles the row again, if the cluster has a Node
+  for it (#6269). With no live cluster to
   compare with (a fresh or lost database) the role is kept here, so the control
   plane is never sized down on a guess; :mod:`.cluster_nodes` then compares it
   with the Nodes of the cluster restored onto (#6269).
