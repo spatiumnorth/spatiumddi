@@ -3976,17 +3976,22 @@ replacement told the seed to evict it.
   replacement. If this install has a formed control plane, it is not restored
   as a member of it; a node that is one after all is taken back on its next
   heartbeat.
-- With no cluster to compare with (a fresh appliance, or a lost database) the
-  archive's members stay members, so the database is not sized down on a guess.
-  They count towards the control-plane size and quorum, and the database is
-  asked for a copy on each, so on a rebuilt single node the extra pods stay
-  pending. The warnings name them. **Replace** on a row in Fleet takes a node
-  that no longer exists out of the count, but the database keeps asking for its
-  copy until another appliance is promoted in its place. If the archive has
-  synchronous replication turned on, the database stops accepting writes until
-  a standby exists, and nothing in the web UI can undo it. The archive's seed,
-  under a hostname this install does not use, is named too: it stays recorded as
-  the seed, and Fleet can neither replace nor revoke it.
+- With no formed control plane to compare with (a fresh appliance, or a lost
+  database) the archive's roles are checked against the Kubernetes nodes of the
+  cluster you restored onto (#6269). A member or seed with no node there
+  loses its role: its row stays in Fleet, it no longer counts towards the
+  control-plane size, and the warnings name it. Members that do have a node,
+  as after a lost database, stay members. So a three-node
+  backup restored onto one rebuilt node asks for one database instance, and
+  saved synchronous replication stays off until there is a second instance to replicate to.
+  Rebuild the other nodes by installing, pairing and promoting them, and revoke
+  the old rows.
+- If the nodes cannot be read, the archive's roles are kept and the warnings say
+  so: restore the same backup again once the Kubernetes API answers. Restoring
+  again also repairs an install that an earlier release left counting nodes
+  that no longer exist.
+- **Replace** on a member that is silent and has no Kubernetes node also brings
+  the database's instance count down, since no replacement is filling that slot.
 - While a restore runs, supervisor heartbeats are answered 503 and retried, so
   no node is told a control-plane size worked out from a half-restored table.
 
