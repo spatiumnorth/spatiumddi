@@ -1697,7 +1697,8 @@ DHCPLease (not persisted long-term — cached in Redis, written to DB for histor
   the next one. It applies nothing that way: an end that lease history already
   holds takes nothing from a lease that is over, or from a later grant to the
   same client, and the IPAM address and its DNS records follow each lease's
-  last event in a batch. The agent sends the rows of one address in one batch,
+  last event in a batch. A declined lease is not over until Kea removes it, so
+  that removal is applied. The agent sends the rows of one address in one batch,
   leaves out renewals that a later one replaces, and sends a deletion with the
   start of the lease it ended. An older agent sends no such start; the control
   plane takes it from the grant before the deletion, so only a batch cut

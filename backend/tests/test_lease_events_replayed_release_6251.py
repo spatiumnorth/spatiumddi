@@ -348,3 +348,29 @@ async def test_a_dhcpv6_lease_file_sent_again_changes_nothing(
     await _send(concurrent_client, server, rows[2])
 
     assert await _state(db_session) == before
+
+
+@pytest.mark.parametrize("start_sent", [True, False], ids=["current", "old"])
+async def test_a_declined_lease_taken_in_the_same_second_is_still_removed(
+    concurrent_client: AsyncClient,  # noqa: F811
+    db_session: AsyncSession,
+    start_sent: bool,
+) -> None:
+    """A client can decline within the second it was granted. The history of
+    that decline then carries the start the removal of the declined lease
+    carries (probation over, or ``lease4-del``), which is not a replay."""
+    server, _peer, _subnet = await _setup(db_session)
+    start = _at(60)
+    nobody = "00:00:00:00:00:00"
+    end = (datetime.fromisoformat(start) + timedelta(days=1)).isoformat()
+    declined = _grant(start, mac=nobody, name="", state="declined", ends_at=end, expires_at=end)
+    await _send(concurrent_client, server, _grant(start))
+    await _send(concurrent_client, server, declined)
+    assert (await _state(db_session))["address"] != []
+
+    removal = _release(start if start_sent else None, mac=nobody, state="declined", hostname=None)
+    await _send(concurrent_client, server, removal)
+
+    state = await _state(db_session)
+    assert state["address"] == []
+    assert [row[1] for row in state["lease"]] == ["expired"]

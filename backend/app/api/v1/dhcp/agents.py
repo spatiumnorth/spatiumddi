@@ -1872,8 +1872,14 @@ async def _ingest_lease_events(
         ended = ended_starts[idx]
         if lease is not None and ended is not None:
             newest = latest_start.get(key, lease.starts_at)
+            # A declined lease is not over until Kea removes it. Its removal
+            # is no replay, though a decline in the second of the grant left
+            # history the start the removal carries.
+            over_already = lease.state != "active" and not (
+                ev.deleted and ev.state == lease.state == "declined"
+            )
             if (
-                lease.state != "active" or (newest is not None and ended < _utc(newest))
+                over_already or (newest is not None and ended < _utc(newest))
             ) and recorded_ends.holds_start(
                 lease.server_id, ev.ip_address, ev.mac_address, ev.duid, ev.iaid, ended
             ):
