@@ -1587,7 +1587,13 @@ async def provision_zone_at_agentless_servers(db: AsyncSession, zone: DNSZone) -
     that error rather than letting them fail "no such zone". Agent-managed
     groups are untouched: the bundle carries their zones.
     """
-    if not await _agentless_zone_targets(db, zone.group_id):
+    targets = await _agentless_zone_targets(db, zone.group_id)
+    if not targets:
+        return False
+    # #6159 — an import can bring a forward / stub / secondary zone. Windows is
+    # given primary zones only (the zone create refuses the rest), so nothing
+    # is owed to it: a marker would be retried, and reported, for good.
+    if zone.zone_type != "primary" and all(t.driver == "windows_dns" for t in targets):
         return False
     # The grace leaves the first attempt to the committing process, as for
     # its record ops; the sweep picks the zone up if that process dies.

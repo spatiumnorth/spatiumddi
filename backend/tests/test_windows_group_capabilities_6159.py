@@ -17,6 +17,7 @@ from app.core.crypto import encrypt_dict
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dns import DNSServer, DNSServerGroup, DNSZone
+from app.services.dns.record_ops import provision_zone_at_agentless_servers
 
 
 async def _headers(db: AsyncSession) -> dict[str, str]:
@@ -185,3 +186,18 @@ async def test_the_copilot_refuses_what_the_rest_create_refuses(
     assert preview.ok is False and "Windows DNS" in preview.detail
     with pytest.raises(ValueError, match="Windows DNS"):
         await op.apply(db_session, user, args)
+
+
+@pytest.mark.parametrize("zone_type", ["secondary", "stub", "forward"])
+async def test_an_imported_zone_of_another_type_is_not_queued_for_windows(
+    db_session: AsyncSession, zone_type: str
+) -> None:
+    """An import writes the zone and asks for it at the provider; Windows would
+    be given an empty primary, or refuse it for good."""
+    grp = await _group(db_session, "windows_dns")
+    zone = DNSZone(group_id=grp.id, name="imported.example.", zone_type=zone_type, kind="forward")
+    db_session.add(zone)
+    await db_session.flush()
+
+    assert await provision_zone_at_agentless_servers(db_session, zone) is False
+    assert zone.agentless_create_due_at is None
