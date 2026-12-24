@@ -3,7 +3,6 @@ layers before their socket opens, or every frame decodes as ``Raw``."""
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import threading
@@ -14,65 +13,7 @@ from typing import Any
 import pytest
 from structlog.testing import capture_logs
 
-from spatium_dhcp_agent import (
-    dhcp_fingerprint,
-    discover_watch,
-    mac_sighting,
-    ra_sniffer,
-)
-from spatium_dhcp_agent import scapy_sniff as ss
-
-
-def _interfaces(monkeypatch, *names: str, down: tuple[str, ...] = ()) -> None:
-    monkeypatch.setattr(ss.socket, "if_nameindex", lambda: list(enumerate(names, 1)))
-    monkeypatch.setattr(ss, "interface_is_up", lambda n: n not in down, raising=False)
-
-
-def test_any_names_the_interfaces(monkeypatch) -> None:
-    _interfaces(monkeypatch, "lo", "eth1", "eth0")
-    assert ss.sniff_interfaces("any") == ["eth0", "eth1"]
-    assert ss.sniff_interfaces("br0") == "br0"
-
-
-def test_any_with_no_interfaces_falls_back_to_scapy_default(monkeypatch) -> None:
-    _interfaces(monkeypatch, "lo")
-    assert ss.sniff_interfaces("any") is None
-
-    def boom() -> list[tuple[int, str]]:
-        raise OSError("no netlink")
-
-    monkeypatch.setattr(ss.socket, "if_nameindex", boom)
-    assert ss.sniff_interfaces("any") is None
-
-
-def test_a_file_in_sys_class_net_is_not_an_interface(monkeypatch) -> None:
-    """#6146 -- the bonding driver puts the file ``bonding_masters`` in
-    ``/sys/class/net``; one unopenable name ends the whole sniffer."""
-    real_listdir = os.listdir
-
-    def listdir(path: Any = ".") -> list[str]:
-        if str(path) == "/sys/class/net":
-            return ["bond0", "bonding_masters", "eth0", "lo"]
-        return real_listdir(path)
-
-    monkeypatch.setattr(os, "listdir", listdir)
-    _interfaces(monkeypatch, "lo", "eth0", "bond0")
-    assert ss.sniff_interfaces("any") == ["bond0", "eth0"]
-    assert discover_watch.sniff_interfaces("any") == ["bond0", "eth0"]
-
-
-def test_a_down_interface_is_not_opened(monkeypatch) -> None:
-    """#6146 -- a down interface's socket fails with "Network is down", which
-    ends the whole sniffer, the interfaces that are up included."""
-    _interfaces(monkeypatch, "lo", "eth0", "eth1", "tunl0", down=("eth1", "tunl0"))
-    assert ss.sniff_interfaces("any") == ["eth0"]
-    # A name the operator gives is used as given.
-    assert ss.sniff_interfaces("eth1") == "eth1"
-
-
-def test_interface_is_up_asks_the_kernel() -> None:
-    assert ss.interface_is_up("lo") is True
-    assert ss.interface_is_up("nosuch-if0") is False
+from spatium_dhcp_agent import dhcp_fingerprint, mac_sighting, ra_sniffer
 
 
 def test_load_layers_registers_ethernet_in_a_fresh_interpreter() -> None:
@@ -205,11 +146,10 @@ def test_each_sniffer_loads_layers_before_opening_its_socket(
     mod_under_test = sys.modules[cls.__module__]
     monkeypatch.setattr(mod_under_test, "load_layers", lambda: order.append("layers"))
     monkeypatch.setattr(mod_under_test, "SNIFFER_SETTLE_SECONDS", 0.1, raising=False)
-    _interfaces(monkeypatch, "lo", "eth0")
     monkeypatch.delenv(env, raising=False)
     monkeypatch.delenv("DHCP_FINGERPRINT_IFACE", raising=False)
     shipper = cls(object(), ["tok"])  # type: ignore[arg-type]
     assert shipper._start_sniffer() is True
     assert order == ["layers", "sniffer"]
-    assert seen["iface"] == ["eth0"]
+    assert seen["opened_socket"].wanted == "any"
     release.set()

@@ -114,6 +114,25 @@ class FakeWindows:
     async def remove_reservation(self, server: Any, *, scope_id: str, mac_address: str) -> None:
         self.calls.append(("remove_reservation", server.name))
 
+    # What the write-through reads before a write it may have to undo (#6182).
+    async def read_scope_state(self, server: Any, scope_id: str) -> Any:
+        return dict(self._scopes(server).get(scope_id) or {})
+
+    async def restore_scope_state(self, server: Any, *, scope_id: str, state: Any, **kw) -> None:
+        self.calls.append(("restore_scope", server.name))
+
+    async def read_reservations(self, server: Any, *, scope_id: str, mac_addresses: Any) -> Any:
+        return None
+
+    async def restore_reservations(self, server: Any, **kw) -> None:
+        self.calls.append(("restore_reservations", server.name))
+
+    async def read_exclusions(self, server: Any, *, scope_id: str, ranges: Any) -> Any:
+        return None
+
+    async def restore_exclusions(self, server: Any, **kw) -> None:
+        self.calls.append(("restore_exclusions", server.name))
+
     async def apply_exclusion(self, server: Any, *, scope_id: str, **kw) -> bool:
         held = scope_id in self._scopes(server)
         self.calls.append(("apply_exclusion", server.name, held))

@@ -121,7 +121,7 @@ class DHCPTimePoint(BaseModel):
     receive_drop: int | None = None
     socket_drop: int | None = None
     #: #2889 — DHCPv4 requests Kea read and then evicted from its packet
-    #: queue under a burst; no Kea counter sees them. Same ``None`` rule.
+    #: queue under a burst. Same ``None`` rule.
     queue_evicted: int | None = None
 
 

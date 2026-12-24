@@ -171,7 +171,8 @@ not the operator's:
   MAC, an HA standby declining an out-of-scope query) and is not a fault
   signal. A burst deeper than Kea's 1,024-packet queue loses requests one
   stage later, after Kea has read them; that is the `queue_evicted` metric
-  (#2889), which the same alert also fires on. See
+  (#2889, read from Kea's `pkt4-queue-full` since #6297), which the same
+  alert also fires on. See
   [`DHCP.md` §4c](../features/DHCP.md).
 
 Beyond that: **500k records in one group** is not a supported single-node
@@ -823,9 +824,11 @@ state on its heartbeat:
   place, so a join no longer closes any node's web port (#1173).
   Coverage only ever grows, so a demote never churns the cert.
 - **Per-role node-label gating** keeps control-plane workloads on
-  control-plane nodes (`spatium.io/role-control-plane=true`), so
-  promoting a DNS-only appliance never schedules Postgres onto it
-  (CLAUDE.md non-negotiable #16).
+  control-plane nodes (`spatium.io/role-control-plane=true`,
+  CLAUDE.md non-negotiable #16). A node that is not promoted has no such
+  label and runs no PostgreSQL. A promoted one gets the label, and with it
+  a full copy of the control plane, PostgreSQL included, beside the DNS and
+  DHCP services it already runs.
 
 ### Fleet UI
 
@@ -1541,7 +1544,8 @@ A node has one neighbour table, shared with every pod, and the Linux default
 limit of 1024 entries (`gc_thresh3`) is reached on a flat /22. A full table
 drops packets to new neighbours without an error to the sender and logs
 `neighbor table overflow`. The image raises the three limits to 1024 / 4096 /
-8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep counts on it:
+8192 (`/etc/sysctl.d/60-spatium-net.conf`). The discovery sweep and nmap subnet
+scans count on it:
 on the appliance its budget is 4096 entries, elsewhere 512
 ([IPAM.md](../features/IPAM.md#ip-discovery)). If you lower the limits on a node,
 set `IPAM_SWEEP_NEIGHBOUR_BUDGET` to half of the new `gc_thresh3` or less.
@@ -3212,7 +3216,8 @@ non-interactively:
 
 - Every field present in the answer file skips its prompt.
 - A **fully** preseeded run (disk + `confirm_wipe: true` + all fields
-  for the chosen role) installs end-to-end with **zero** console
+  for the chosen role; over an existing install also
+  `replace_existing: true`, below) installs end-to-end with **zero** console
   interaction — welcome + the final confirm are skipped too. The
   terminal "Press OK to reboot" **Done** msgbox is suppressed only
   when `FULLY_UNATTENDED` is set (#549) — a partial preseed still
@@ -3236,6 +3241,36 @@ with the interactive path by construction.
 one whole disk. Prefer a stable `/dev/disk/by-id/…` or `by-path/…` id
 (a bare `sda` can renumber). A supplied-but-unresolvable disk drops to
 the interactive picker rather than guessing.
+
+**A disk that already holds SpatiumDDI needs `replace_existing: true`
+(#6247).** `confirm_wipe: true` alone is not enough there. A fully
+unattended run checks every disk it is about to write (`target_disk`,
+`mirror_disk`, `var_disk`) and stops, having written nothing, when one of
+them holds an install: a `root_A` / `root_B` partition, the first
+releases' single-slot layout, or the `/var` data disk of a split install.
+A disk that cannot be read also stops it. The console, the serial
+console and `/var/log/spatium-install.log` say which disk and how to go on.
+
+The case this is for is the **boot order**. The answer file stays where
+it was, so a machine that tries the DVD or USB stick before the disk
+starts the installer again after the reboot that ends the install. The
+installer ejects a DVD, but that is not enough everywhere: a USB stick
+cannot be ejected, and on QEMU / Proxmox the ISO stays in the virtual
+drive. It used to wipe the appliance it had just installed, over and over;
+it now stops and says so. Detach the media, or put the disk before it in
+the boot order, and restart.
+
+To reinstall unattended over an existing appliance, add
+`replace_existing: true` to the answer file (any transport). Take it out
+again afterwards, or fix the boot order first: with the key in place, a
+machine that boots the media first reinstalls after every restart. The
+answers the installer exports to STATE do not carry it.
+
+A disk left by an install that **did not finish** does not count, so a
+retry needs no new key: partition 2 (and a data disk's partition) is named
+`spatium-incomplete` until the install is complete. A disk left half
+written by an installer older than this has no such marker and does need
+the key. An attended install is unchanged: it asks, and warns, as before.
 
 **Other disks carrying SpatiumDDI labels (#4547).** The installed
 system mounts `/var`, STATE and the ESP by filesystem label (`var`,
@@ -3708,6 +3743,16 @@ installer excludes both paths from the live-root copy.
      While it runs, `set-default`, `set-next-boot` and `rollback` are
      refused, from the console and a shell too, and without the ESP
      mounted at `/boot/efi` it writes nothing.
+   - Before the first byte, grubenv records the slot as incompletely
+     written (`spatium_incomplete_a` / `_b`); the record is removed
+     last, once the image is written, checked and named by `grub.cfg`
+     (#6071). The record of the running slot, if it has one, is cleared
+     before the write: it is the slot the trial falls back to. An apply
+     that is killed, loses power or refuses the image leaves it: the
+     slot reads "incomplete write", `set-default`, `set-next-boot` and
+     `rollback` refuse it, and GRUB does not fall back to it. Run the
+     upgrade again to write the slot. A slot written by an older
+     release has no record and stays usable.
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,
@@ -3749,6 +3794,13 @@ installer excludes both paths from the live-root copy.
    migrate step had already run, the reverted release cannot
    start on the migrated database: see
    [Rolling back](#rolling-back-the-database-stays-on-var-1227).
+
+If **Approve trial** (or Set as default on the running trial) cannot be
+committed on the node, for example because `/boot/efi` is read-only,
+Fleet and the console show the node's reason and the approval stays
+pending. It applies only to the trial boot it was given for: after a
+reboot, or when the slot holds another release, it is dropped and has to
+be given again (#6074).
 
 **CLI access (for emergency / scripted upgrades):**
 
