@@ -56,7 +56,7 @@ from app.core.update_nulls import apply_clear_list
 from app.models.address_set import AddressSet
 from app.models.audit import AuditLog
 from app.models.auth import User
-from app.models.dhcp import DHCPPool, DHCPScope, DHCPStaticAssignment
+from app.models.dhcp import DHCPStaticAssignment
 from app.models.dns import DNS_TTL_MAX, DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import (
     IP_ROLES,
@@ -86,6 +86,7 @@ from app.services.approvals.gate import gate_or_execute
 from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
+from app.services.dhcp.pool_ranges import subnet_served_ranges
 from app.services.dhcp.static_ipam import audit_static_removed, sync_static_for_ipam_row
 from app.services.dhcp.sync_notes import address_state
 from app.services.dhcp.windows_writethrough import (
@@ -1874,30 +1875,15 @@ async def _remove_linked_statics(
 async def _load_dynamic_pool_ranges(
     db: AsyncSession, subnet_id: uuid.UUID
 ) -> list[tuple[int, int]]:
-    """Return ``[(start_int, end_int)]`` for every dynamic pool on this subnet.
+    """Return ``[(start_int, end_int)]`` for what the dynamic pools on this
+    subnet serve: ``excluded`` / ``reserved`` ranges inside them are cut out
+    (#6198).
 
-    Joins through ``DHCPScope`` because pools hang off scopes, not subnets.
     Returned as packed int tuples for cheap ``ip_int in range`` checks in
     the hot loop of ``allocate_next_ip`` / preview. IPv6 pools are
     represented the same way (``int(IPv6Address)`` fits in Python ints).
     """
-    rows = await db.execute(
-        select(DHCPPool.start_ip, DHCPPool.end_ip)
-        .join(DHCPScope, DHCPScope.id == DHCPPool.scope_id)
-        .where(DHCPScope.subnet_id == subnet_id)
-        .where(DHCPPool.pool_type == "dynamic")
-    )
-    out: list[tuple[int, int]] = []
-    for start_ip, end_ip in rows.all():
-        try:
-            s = int(ipaddress.ip_address(str(start_ip)))
-            e = int(ipaddress.ip_address(str(end_ip)))
-        except (ValueError, TypeError):
-            continue
-        if s > e:
-            s, e = e, s
-        out.append((s, e))
-    return out
+    return await subnet_served_ranges(db, subnet_id)
 
 
 def _ip_int_in_dynamic_pool(ip_int: int, ranges: list[tuple[int, int]]) -> bool:
@@ -6536,7 +6522,11 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
     block_payload.pop("template_id", None)
     block = IPBlock(**block_payload)
     if template_id is not None:
-        block.applied_template_id = template_id
+        from app.api.v1.ipam.templates_router import may_record_instance  # noqa: PLC0415
+
+        assert template is not None  # fetched, or 404, above
+        if await may_record_instance(db, current_user, template, block):
+            block.applied_template_id = template_id
     db.add(block)
     await db.flush()
 
@@ -7577,6 +7567,11 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
     _require_type_write(current_user, "subnet")
     if body.discovery_enabled or body.auto_profile_on_dhcp_lease:
         _refuse_tenant_probing(db)
+    # The token's zone grants come before the existence check, so the answer
+    # for a zone outside them does not depend on whether it exists.
+    await _enforce_zone_token_scope(
+        db, current_user, None, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])]
+    )
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     if await db.get(IPSpace, body.space_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
@@ -7734,7 +7729,13 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
         allocated_ips=0,
     )
     if template_id is not None:
-        subnet.applied_template_id = template_id
+        from app.api.v1.ipam.templates_router import may_record_instance  # noqa: PLC0415
+
+        # A value the request set over the template's is one a later reapply
+        # would replace, so the link needs the right to write the template's.
+        assert template is not None  # fetched, or 404, above
+        if await may_record_instance(db, current_user, template, subnet):
+            subnet.applied_template_id = template_id
     db.add(subnet)
     await db.flush()
 

@@ -399,6 +399,8 @@ DHCPPool
 > reservation state, and is served by the endpoints below (#913, corrected
 > in #917).
 
+**Ranges inside a dynamic pool (#6198).** A Windows DHCP import or topology pull stores a Windows scope as it is there: one `dynamic` range with its exclusions as `excluded` pools inside it. Kea has no exclusion ranges, so the control plane cuts every `excluded` and `reserved` range of the scope out of its dynamic pools before it sends them to an agent (an agent that has not been upgraded yet gets the same pools), and the Kea renderers do the same; each remaining part keeps the pool's class and options, and a pool that is covered completely is not rendered. Next-free-address allocation, the discovery sweep and pool occupancy count the same way. A reservation inside an excluded range is still served. A client that already holds a lease on an excluded address is not moved at once. Kea does not answer its renewals, because the address is in none of its pools any more, so the client keeps the address until the lease ends and then gets a free one; a client that restarts gets a free one within seconds. To move a client sooner, restart it. The pools API itself keeps refusing to create overlapping pools.
+
 **Range validation (#2500).** `start_ip` / `end_ip` must be valid IPs of the subnet's address family, `start_ip <= end_ip`, and both must lie inside the scope's subnet, for every range type (`dynamic`, `reserved`, `excluded`); otherwise the API answers 422 naming the subnet. Kea rejects a pool outside its subnet's prefix and the whole group stops converging. On update the merged range (stored row under the patch) is checked, but only when `start_ip` / `end_ip` is edited, so pools stored by the importers or the Windows topology pull (which write rows directly, not through this endpoint) stay editable for other fields.
 
 ### Pool occupancy over REST (issue #913)
@@ -418,7 +420,10 @@ GET /api/v1/dhcp/scopes/{scope_id}/pools/occupancy    # every pool, one call
 }
 ```
 
-`assigned` is the count of distinct in-range addresses **unavailable to
+`total` is the number of addresses the pool serves: its range less the
+scope's `excluded` / `reserved` ranges (#6198).
+
+`assigned` is the count of distinct served addresses **unavailable to
 a dynamic client**: active leases *unioned* with in-pool static
 reservations. Both halves matter and neither is obvious from outside:
 
@@ -546,7 +551,7 @@ DHCPStaticAssignment
   ip_address: inet              -- must fall inside the scope's subnet (422 if not — issue #619)
   mac_address: macaddr (nullable) -- primary identifier; required on a v4 scope, optional on a v6 one that has a duid (#3900)
   duid: str (nullable)          -- DHCPv6 DUID, canonical colon-hex; v6 scopes only (#368, #3900)
-  client_id: str (nullable)     -- DHCP client identifier (alternative to MAC)
+  client_id: str (nullable)     -- DHCP client identifier, kept for reference; Kea matches on the MAC (#6199)
   hostname: str
   description: str
   options_override: JSONB (nullable)  -- host-specific options
@@ -565,7 +570,7 @@ re-create it under the target scope.
 
 | Scope | Accepted identifiers | Kea renders |
 |---|---|---|
-| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` (+ `client-id` when set) |
+| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` only. Kea takes one identifier per reservation, so a stored `client_id` is not rendered |
 | IPv6 | a `duid`, a MAC, or both | `duid` when set, otherwise `hw-address` (Kea matches it via `host-reservation-identifiers`) |
 
 A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.
@@ -1133,7 +1138,13 @@ DHCPMACBlock
 
 **What a MAC block can and cannot catch on DHCPv6.** A DHCPv6 packet has no hardware address field (Kea has no `pkt6.mac`), so the Dhcp6 `DROP` class derives the MAC from what the client sends: the link-layer address inside an Ethernet DUID-LL (type 3) or DUID-LLT (type 1) client-id, and the client link-layer address option (79, RFC 6939) that a first-hop relay may add (checked on both the innermost relay, which is the first hop, and the outermost, so a chain of relays is covered). It does **not** catch a client using DUID-EN or DUID-UUID, a DUID it randomised (many OSes generate a stable but non-MAC-derived DUID), a client that changes DUID, or a relayed packet whose relay adds no option 79. Treat the v6 block as a partial control: for a hard guarantee also block the device at the switch or router. Windows DHCP's deny filter is IPv4-only and does not apply to DHCPv6 scopes.
 
-**Windows DHCP deny list is authoritative once SpatiumDDI manages it.** The sync diffs the server's whole `Get-DhcpServerv4Filter -List Deny` list against the group's active blocks and removes every entry that is not desired, including entries an operator added by hand on the server. A server that has never been pushed a block (`dhcp_server.mac_blocks_pushed` false, with no active block in its group) is skipped entirely since #4759, so its hand-added deny entries are left alone until the first block applies to it. From then on the list is reconciled to exactly the desired set, and removing the last block clears it once. Servers that existed before the upgrade start with the flag set, so their first sync after upgrading still reconciles (and, with no blocks, clears) the list once. Manage deny entries for a SpatiumDDI-managed Windows server through MAC Blocks, not on the server.
+**On Windows, SpatiumDDI removes only the Deny entries it added.** Each one's description starts with `[SpatiumDDI] `. Unblocking, disabling or expiring a block removes that entry and nothing else. An entry without the marker is never changed or removed, with the one exception below. If a block's MAC already has such an entry, the sync adds nothing and keeps its description, and deleting the block leaves the device blocked on that server until the entry is removed on Windows. Editing a marked entry's description so that it no longer starts with the marker makes it yours. The MAC Blocks tab lists these entries per Windows server, read-only, as the last sync read them (`GET /dhcp/server-groups/{id}/mac-blocks/server-entries`); **Sync leases** on a server reads its list even with nothing blocked. A server whose list could not be read says so.
+
+**Entries written before 1.1.2 are recognised once, by their exact text.** Releases 1.0.0 to 1.1.1 wrote no marker. Their description was the block's description, or its reason when that was empty, of which Windows keeps the first 127 characters. The upgrade records that text for every MAC block that exists at that moment, disabled and expired ones included, and the first successful sync of each Windows server compares it with the server's list. An entry for the same MAC with exactly that text is SpatiumDDI's: it gets the marker (rewritten in place, so the device is never unblocked in between) when the address is blocked then, and is removed when it is not (the block is disabled or expired, or was deleted after the upgrade). A change Windows refuses is tried again at the next sync. The log line `dhcp_mac_blocks_sync` names the MACs in `adopted_entries`. Everything else stays untouched and counts as an entry SpatiumDDI does not recognise, including an entry for a block whose description or reason was edited after it was pushed, and one with other or no text. A hand-added entry whose text is exactly a block's text for that MAC cannot be told from SpatiumDDI's.
+
+**Blocks deleted before the upgrade stay on the server, and take effect.** Releases 1.0.0 to 1.1.1 never managed to remove an entry, so a Windows server can still hold entries for blocks that were deleted long ago. These cannot be recognised: a deleted block leaves nothing to match. Because those releases also left the Deny list disabled, such an entry did nothing until now; once the sync switches the list on for any active block of the group, the device it names is refused a lease again. Check before upgrading with `Get-DhcpServerv4Filter -List Deny`. Afterwards they are listed under **Other entries on the server** on the MAC Blocks tab (after a sync; **Sync leases** reads the list even with nothing blocked). Remove one on the Windows server with `Remove-DhcpServerv4Filter -MacAddress AA-BB-CC-DD-EE-FF`, or in the DHCP console under IPv4 > Filters > Deny.
+
+**The Deny list is switched on for you, and that enforces the other entries too.** Windows ignores the entries of a disabled filter list, and the Deny list is disabled on a new server. When the group has at least one active block, the sync enables it (`Set-DhcpServerv4FilterList -Deny $true`), so every entry already in the list takes effect, not only the new block. Check the list on the server before adding the first block. **Sync leases** warns when the list holds entries SpatiumDDI does not recognise as its own. SpatiumDDI never disables the list again, and never touches the Allow list. Windows does not let one MAC be in both lists, so blocking a MAC that is in the Allow list is refused: the block is not enforced on that server and each sync reports the error until the Allow entry is removed. A change Windows refuses is reported as a sync error.
 
 Group-global is deliberate. Kea supports per-subnet via class/pool pinning; Windows doesn't support per-scope deny at all. A single "this device is bad, nowhere gets to serve it" rule is the usage pattern — per-scope precision is deferred until a concrete need surfaces.
 

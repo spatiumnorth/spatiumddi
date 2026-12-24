@@ -1355,7 +1355,8 @@ which is why 6443 (widened to peers ∪ pod ∪ svc) answered from the same pod
 at the same moment while 10250 timed out. Every appliance therefore fell
 back to `proxy` — and paid a full connect timeout per node, on the request
 path, before it could. There is now a second rule scoping 10250 to pod ∪
-service, alongside the peer one; note it does **not** inherit
+service from the pod bridge (`cni0`; the IPv6 form names no interface on a
+multi-node cluster), alongside the peer one; note it does **not** inherit
 `kubeapi_expose_cidrs`, which widens the RBAC-guarded apiserver and has no
 business widening the kubelet.
 
@@ -1730,6 +1731,31 @@ rather than describing the console as a recovery path.
 
 ---
 
+## What the appliance forwards
+
+An appliance is not a router. k3s needs IPv4 forwarding on (and IPv6 on a
+dual-stack cluster), but with a second NIC or a VLAN added under
+[Additional network interfaces](#additional-network-interfaces--issue-4428) the
+node does not pass packets between those networks. It forwards only:
+
+| Forwarded | What it carries |
+|---|---|
+| Anything a pod sends (`cni0`) | pod egress, pod to pod, pod to a Service, hairpin |
+| Replies, and the ICMP errors belonging to a connection | the way back for all of these |
+| Packets a DNAT rule rewrote | NodePort, hostPort, MetalLB and other LoadBalancer addresses, including a backend on another node |
+| Another cluster node reaching a pod | cross-node pod traffic over `host-gw` |
+
+Everything else is dropped and counted. The services of the appliance itself
+(Web UI, DNS, DHCP and relays, SSH) are not forwarded traffic and are answered
+on every interface as before, and the node's own connections are unaffected.
+
+**If you route through the appliance on purpose** (hosts that use it as their
+gateway, a static route on a router that points at it, or a bridge with more
+than one port that you built by hand), that stops working. Turn this off on the
+node with the [off switch](#turning-it-off-on-one-node) below. It is one switch
+for the whole table, so it also opens the pod and Service networks to hosts that
+route them by way of this node.
+
 ## Pod and Service networks: nodes and pods only
 
 The appliance forwards packets for the cluster's internal networks (the pod
@@ -1745,14 +1771,24 @@ LoadBalancer address. Those paths are unchanged, as are the Web UI, DNS,
 DHCP and relays, and node joins.
 
 **How it works.** `spatium-cluster-scope` loads its own nftables table,
-`inet spatium_cluster_scope`, with one `prerouting` chain at priority
-`mangle`: after connection tracking and ahead of kube-proxy's DNAT. It
-therefore judges the destination the sender wrote, so a Service backed by a pod and one backed by a host process (which
+`inet spatium_cluster_scope`. Its `forward` chain (policy drop, after `filter`
+priority so that a REJECT from kube-proxy is still sent) holds the list under
+[What the appliance forwards](#what-the-appliance-forwards). Its `prerouting`
+chain runs at priority `mangle`: after connection tracking and ahead of
+kube-proxy's DNAT. It therefore judges the destination the sender wrote, so a Service backed by a pod and one backed by a host process (which
 arrives in `input`, not `forward`) are treated alike. A packet for one of the
 CIDRs is accepted only from this node (`lo`), its pods (`cni0`) or another
 node of the cluster, or when it answers a connection one of those opened
 (k3s does not masquerade IPv6 by default, so such answers are addressed to the
-pod). The node's own addresses are never matched. It is a
+pod). The node's own addresses are never matched, with one exception: the
+apiserver and kubelet ports (6443, 10250) refuse a connection from outside the
+node with a pod or Service source address unless that address is another
+node's. The role drop-in accepts IPv4 pod sources on those ports from `cni0`
+only (another node's pods reach a node's address as that node). IPv6 is not
+masqueraded, so on a multi-node cluster its rule names no interface and this
+table is what bounds it. Strict reverse-path filtering (`rp_filter`) is not
+used: an appliance with several interfaces can receive a client on one and
+answer by another. It is a
 separate table so that a reload of `/etc/nftables.conf` (every firewall, SSH,
 SNMP or NTP apply) leaves it in place, and it does not depend on the
 supervisor or the control plane. The Firewall tab shows the role drop-in,
@@ -1782,13 +1818,17 @@ the cluster firewall assumes: no other machine on the node network is using a
 node's address.
 
 **Upgrades.** It ships in the slot image, so a node gets it when it boots the
-new slot, whatever version its supervisor or the control plane runs. During a
+new slot, whatever version its supervisor or the control plane runs. The
+`cni0` condition on the role drop-in's pod rules comes with the control plane
+and supervisor instead, and is valid on an older slot too. During a
 rolling cluster upgrade each node applies it as it is upgraded; a node still
 on the older release keeps forwarding for the LAN, and what it forwards
 reaches the upgraded nodes as traffic from a peer, so the change is complete
 when the last node is upgraded. Rolling a slot back removes it on that node.
 
-**Turning it off on one node**, to rule it out while troubleshooting:
+### Turning it off on one node
+
+For a node that routes on purpose, or to rule this out while troubleshooting:
 
 ```bash
 sudo mkdir -p /var/lib/spatium-cluster-scope
@@ -2151,7 +2191,8 @@ relay, which used to mean `nmcli` by hand. Note that the per-appliance
 by interface: its rules are by port and source CIDR, and apply to every
 interface the node has, so a new interface inherits exactly the policy the
 primary one has — open the ports a relay needs through a firewall policy, not
-here.
+here. The node does not forward between its interfaces (see
+[What the appliance forwards](#what-the-appliance-forwards)).
 
 **How it is applied.** Same desired-state path as the other host planes, rendered
 from the **appliance row** (`appliance.desired_network_interfaces`, migration
@@ -3948,6 +3989,26 @@ back to the older release that keeps the appliance:
 and the audit log. Sessions are ended: sign in again. The install's own
 keys and appliance identity are kept. DNS data on the servers follows the
 database within minutes, and Kea's own lease file is not rolled back.
+
+**Pending host requests are not restored (#6151).** The snapshot is taken
+while the upgrade is scheduled, so its appliance rows still ask for it. A
+put-back, and any other restore, drops the archive's one-time requests in the
+same transaction as the replay: the scheduled OS upgrade, Boot once / set
+default, a reboot, a "clear failed upgrade" and an etcd snapshot restore. A
+rolling upgrade the archive holds as running is marked aborted, so the worker
+does not drive it again. The restore's warnings name what was dropped and on
+which node, and say nothing when nothing was pending. The node stays on the
+release you rolled back to until somebody schedules an upgrade, which works as
+usual. A rolling upgrade stopped this way can leave a node cordoned, as an
+operator's Abort can; uncordon it by hand. If the drop itself fails, the restore
+still completes and its warnings say to check Fleet before you reboot.
+
+Cluster membership is **not** covered: an archive taken while a promote, a
+demote or a node replacement was under way still asks for it, so check Fleet
+after restoring such an archive. It is the release that
+**runs** the restore that does this, so after a put-back served by 1.1.1 or
+earlier, cancel the scheduled upgrade in Fleet and check the next boot slot
+before you reboot.
 
 The put-back answers 409 with a `code` unless every one of these holds:
 `no_pre_upgrade_snapshot`, `pre_upgrade_snapshot_incomplete`,

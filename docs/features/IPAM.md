@@ -2464,6 +2464,10 @@ rerun reaches the rest and ``instances_remaining`` says how many,
 ``SubnetCreate.template_id`` add optional pre-fill on the create
 paths; carrier rows now carry an ``applied_template_id`` SET-NULL
 FK so a "reapply across instances" sweep can find every row touched.
+A carrier gets that link only when the caller could make the forced
+stamp themselves (and, for a block layout, the carve); otherwise the
+apply or create still writes what it was allowed to and the apply
+response says ``instance_recorded: false``.
 Block templates with ``child_layout`` carve sub-subnets sequentially
 on apply (and on create); idempotent — sub-subnets already at a
 target CIDR are skipped. Admin → Platform → IPAM Templates page

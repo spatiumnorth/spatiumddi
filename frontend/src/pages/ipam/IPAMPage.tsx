@@ -1,3 +1,4 @@
+import { poolCovering } from "@/lib/dhcpPools";
 import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -117,7 +118,7 @@ import {
   formatApiError,
   formatDialogError,
 } from "@/lib/api";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import {
   NEEDS_SUPERADMIN,
   disabledBecause,
@@ -4113,20 +4114,16 @@ export function AddAddressModal({
     if (mode !== "manual" || !address) return null;
     const ipInt = ipStringToInt(address);
     if (!Number.isFinite(ipInt)) return null;
-    for (const p of allPools) {
-      if (p.pool_type !== "dynamic") continue;
-      const s = ipStringToInt(p.start_ip);
-      const e = ipStringToInt(p.end_ip);
-      if (
-        Number.isFinite(s) &&
-        Number.isFinite(e) &&
-        ipInt >= s &&
-        ipInt <= e
-      ) {
-        return p;
-      }
-    }
-    return null;
+    const covering = poolCovering(
+      allPools.map((pool) => ({
+        pool,
+        type: pool.pool_type,
+        startInt: ipStringToInt(pool.start_ip),
+        endInt: ipStringToInt(pool.end_ip),
+      })),
+      ipInt,
+    );
+    return covering?.type === "dynamic" ? covering.pool : null;
   })();
 
   // Preview the IP the backend would hand out on "next available";
@@ -6236,11 +6233,8 @@ export function SubnetDetail({
   function ipPoolInfo(addr: IPAddress): { type: string; name: string } | null {
     const ipInt = ipStringToInt(String(addr.address));
     if (!Number.isFinite(ipInt)) return null;
-    for (const p of poolBounds) {
-      if (ipInt >= p.startInt && ipInt <= p.endInt)
-        return { type: p.type, name: p.name };
-    }
-    return null;
+    const p = poolCovering(poolBounds, ipInt);
+    return p ? { type: p.type, name: p.name } : null;
   }
 
   const { data: dnsDrift } = useQuery({
@@ -6495,10 +6489,13 @@ export function SubnetDetail({
     // is suppressed because those slots belong to the DHCP server, not
     // to IPAM allocation. Reserved/excluded pools still surface gaps
     // since the operator can manually allocate inside them.
+    const gapBounds = sortedPools.map((p) => ({
+      type: p.pool_type,
+      startInt: p._start,
+      endInt: p._end,
+    }));
     const gapInsideDynamicPool = (s: number, e: number) =>
-      sortedPools.some(
-        (p) => p.pool_type === "dynamic" && p._start <= s && e <= p._end,
-      );
+      poolCovering(gapBounds, s, e)?.type === "dynamic";
 
     let prevIpInt: number | null = null;
     for (const addr of sortedAddresses) {
@@ -7213,8 +7210,8 @@ export function SubnetDetail({
             </div>
           ) : (
             <>
-              <div className="mb-2 flex items-center gap-2 px-1">
-                <div className="min-w-0 flex-1">
+              <div className="mb-2 flex items-center gap-2 px-1 max-md:flex-wrap">
+                <div className="min-w-0 flex-1 max-md:basis-full">
                   <TagFilterChips
                     value={addressTagFilters}
                     onChange={setAddressTagFilters}
@@ -19714,6 +19711,14 @@ export function IPAMPage() {
     setSearchParams({ block: block.id }, { replace: true });
   }
 
+  // #6207 — below md the tree folds behind a button naming the selection.
+  const selectedNet = selectedSubnet ?? selectedBlock;
+  const fold = useFoldingPane(
+    selectedNet
+      ? [selectedNet.network, selectedNet.name].filter(Boolean).join(" · ")
+      : (selectedSpace?.name ?? null),
+  );
+
   const selectedSubnetBlock = detailBlocks?.find(
     (b) => b.id === selectedSubnet?.block_id,
   );
@@ -19727,9 +19732,13 @@ export function IPAMPage() {
       : [];
 
   return (
-    <div className="flex h-full">
+    <div className="flex h-full max-md:flex-col">
       {/* ── Left tree panel ── */}
       <ResizablePane
+        fold={fold}
+        foldName={
+          selectedSubnet ? "Subnet" : selectedBlock ? "Block" : "IP space"
+        }
         storageKey="ipam"
         defaultWidth={288}
         label="Resize IP spaces tree"
@@ -19859,7 +19868,10 @@ export function IPAMPage() {
                     key={b.id}
                     type="button"
                     role="listitem"
-                    onClick={() => selectBlock(b)}
+                    onClick={() => {
+                      selectBlock(b);
+                      fold.pick();
+                    }}
                     aria-current={selectedBlock?.id === b.id || undefined}
                     className={cn(
                       "flex w-full min-w-0 items-center gap-1.5 rounded px-2 py-1 text-left text-xs hover:bg-muted",
@@ -19880,7 +19892,10 @@ export function IPAMPage() {
                     key={sn.id}
                     type="button"
                     role="listitem"
-                    onClick={() => selectSubnet(sn)}
+                    onClick={() => {
+                      selectSubnet(sn);
+                      fold.pick();
+                    }}
                     aria-current={selectedSubnet?.id === sn.id || undefined}
                     className={cn(
                       "flex w-full min-w-0 items-center gap-1.5 rounded px-2 py-1 text-left text-xs hover:bg-muted",
@@ -19919,9 +19934,19 @@ export function IPAMPage() {
               selectedSubnetId={selectedSubnet?.id ?? null}
               selectedBlockId={selectedBlock?.id ?? null}
               isSpaceSelected={selectedSpace?.id === space.id}
-              onSelectSpace={() => selectSpace(space)}
-              onSelectSubnet={selectSubnet}
-              onSelectBlock={selectBlock}
+              onSelectSpace={() => {
+                selectSpace(space);
+                fold.pick();
+              }}
+              onSelectSubnet={(sn) => {
+                selectSubnet(sn);
+                // null: the tree deleted the selected subnet; stay open.
+                if (sn) fold.pick();
+              }}
+              onSelectBlock={(bl) => {
+                selectBlock(bl);
+                fold.pick();
+              }}
               filter={treeFilter}
               onHiddenChange={onSpaceHiddenChange}
             />
@@ -19957,7 +19982,13 @@ export function IPAMPage() {
       </ResizablePane>
 
       {/* ── Right detail panel ── */}
-      <div className="flex flex-1 flex-col overflow-hidden">
+      <div
+        {...fold.detailProps}
+        className={cn(
+          "flex flex-1 flex-col overflow-hidden",
+          fold.detailClassName,
+        )}
+      >
         {selectedSubnet ? (
           <SubnetDetail
             subnet={selectedSubnet}

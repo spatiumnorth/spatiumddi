@@ -8678,6 +8678,8 @@ export interface DHCPImportPreview {
   total_pools: number;
   total_reservations: number;
   address_family_histogram: Record<string, number>;
+  /** What commit does to the scopes' enabled state unless told (#6197). */
+  activation_note?: string | null;
 }
 
 export interface DHCPImportConflictDecision {
@@ -8695,6 +8697,7 @@ export interface DHCPImportCommitScope {
   error: string | null;
   addresses_kept?: string[];
   addresses_freed?: string[];
+  is_active?: boolean | null;
 }
 
 export interface DHCPImportCommitResult {
@@ -8726,6 +8729,8 @@ interface DHCPImportCommitBody {
   ipam_block_id?: string | null;
   plan: DHCPImportPreview;
   conflict_actions: Record<string, DHCPImportConflictDecision>;
+  /** Enable the scopes as the source has them; see MIGRATION.md (#6197). */
+  enable_scopes?: boolean;
 }
 
 export const dhcpImportApi = {
@@ -10951,6 +10956,12 @@ export const dhcpApi = {
     api
       .get<DHCPMACBlock[]>(`/dhcp/server-groups/${groupId}/mac-blocks`)
       .then((r) => r.data),
+  listServerDenyEntries: (groupId: string) =>
+    api
+      .get<
+        DHCPServerDenyEntries[]
+      >(`/dhcp/server-groups/${groupId}/mac-blocks/server-entries`)
+      .then((r) => r.data),
   createMacBlock: (groupId: string, data: DHCPMACBlockWrite) =>
     api
       .post<DHCPMACBlock>(`/dhcp/server-groups/${groupId}/mac-blocks`, data)
@@ -11440,6 +11451,22 @@ export interface DHCPMACBlock {
   match_count: number;
   vendor: string | null;
   ipam_matches: DHCPMACBlockIPAMMatch[];
+}
+
+/** What a Windows server's Deny list holds that is not SpatiumDDI's. */
+export interface DHCPServerDenyEntries {
+  server_id: string;
+  server_name: string;
+  // Null = the list has never been read.
+  read_at: string | null;
+  enabled: boolean | null;
+  // Why the last sync failed; `entries` is then what was read before it.
+  error: string | null;
+  entries: {
+    mac_address: string;
+    description: string;
+    also_blocked: boolean;
+  }[];
 }
 
 export interface DHCPMACBlockWrite {
