@@ -42,7 +42,11 @@ export function LocalRebootUpgradeNotice() {
     refetchInterval: 3_000,
   });
   let state: UpgradeState = "unknown";
-  if (!info.isError) {
+  // On a multi-node control plane each read is answered by whichever node the
+  // Service picks, so there is no "this node" to speak for, and the local
+  // reboot is refused there (#3011).
+  if (info.data?.reboot_available === false) state = "idle";
+  else if (!info.isError) {
     if (!info.isFetchedAfterMount) state = "checking";
     else if (info.data?.upgrade_running === true) state = "running";
     else if (info.data?.upgrade_running === false) state = "idle";

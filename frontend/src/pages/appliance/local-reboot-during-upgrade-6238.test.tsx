@@ -141,27 +141,42 @@ describe("rebooting this node while it upgrades (#6238)", () => {
   }, 10_000);
 });
 
+async function askInClusterView() {
+  vi.spyOn(applianceApi, "getInfo").mockResolvedValue({
+    self_appliance: { deployment_kind: "appliance", role_health: {} },
+  } as unknown as ApplianceInfo);
+  vi.spyOn(versionApi, "get").mockImplementation(() => new Promise(() => {}));
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <ClusterOverview />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  const button = screen.getByRole("button", { name: "Reboot host" });
+  await vi.waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+  fireEvent.click(button);
+  return screen.getByRole("dialog");
+}
+
 describe("Cluster view: Reboot host while it upgrades (#6238)", () => {
   it("says so", async () => {
     info = async () => ({ ...BASE, upgrade_running: true });
-    vi.spyOn(applianceApi, "getInfo").mockResolvedValue({
-      self_appliance: { deployment_kind: "appliance", role_health: {} },
-    } as unknown as ApplianceInfo);
-    vi.spyOn(versionApi, "get").mockImplementation(() => new Promise(() => {}));
-    const qc = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={qc}>
-        <MemoryRouter>
-          <ClusterOverview />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    const button = screen.getByRole("button", { name: "Reboot host" });
-    await vi.waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
-    fireEvent.click(button);
-    const dialog = screen.getByRole("dialog");
+    const dialog = await askInClusterView();
     expect(await within(dialog).findByText(RUNNING)).toBeTruthy();
+  });
+
+  it("does not speak for a node on a multi-node control plane", async () => {
+    let reads = 0;
+    info = async () => {
+      reads += 1;
+      return { ...BASE, reboot_available: false, upgrade_running: true };
+    };
+    const dialog = await askInClusterView();
+    await vi.waitFor(() => expect(reads).toBe(1));
+    await vi.waitFor(() =>
+      expect(within(dialog).getByRole("status").textContent).toBe(""),
+    );
   });
 });

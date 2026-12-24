@@ -3,6 +3,7 @@ so the page's reboot question can; a state it cannot read is null, not "no"."""
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -22,6 +23,9 @@ def state_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     path = tmp_path / "slot-upgrade-pending.state"
     monkeypatch.setattr(slot, "_STATE_FILE", path)
     monkeypatch.setattr(slot, "_TRIGGER_FILE", tmp_path / "slot-upgrade-pending")
+    uptime = tmp_path / "uptime"
+    uptime.write_text("86400.00 0.00\n")
+    monkeypatch.setattr(slot, "_UPTIME_FILE", uptime)
     return path
 
 
@@ -48,6 +52,17 @@ def test_finished_apply(state_file: Path, word: str) -> None:
 def test_dead_apply_is_not_running(state_file: Path) -> None:
     state_file.write_text(f"in-flight {_stamp(3600)}\n")
     assert slot.apply_running() is False
+
+
+def test_apply_cut_off_by_a_reboot_is_not_running(state_file: Path) -> None:
+    """A power cut leaves the trigger and a fresh "in-flight" behind."""
+    slot._TRIGGER_FILE.write_text("https://example.invalid/slot.raw.xz\n")
+    os.utime(slot._TRIGGER_FILE, (0, 0))
+    state_file.write_text(f"in-flight {_stamp(100)}\n")
+    slot._UPTIME_FILE.write_text("30.00 0.00\n")
+    assert slot.apply_running() is False
+    slot._UPTIME_FILE.write_text("3600.00 0.00\n")
+    assert slot.apply_running() is True
 
 
 def test_never_upgraded(state_file: Path) -> None:
