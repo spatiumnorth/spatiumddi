@@ -33,7 +33,7 @@ def _mac(value: str) -> str:
         raise ValueError("must be a MAC address") from exc
 
 
-def _ip(value: str) -> str:
+def normalise_ip(value: str) -> str:
     """An address, with its ``/prefix`` when one was given. A ``%zone`` is
     dropped (``INET`` has none) and leading zeros are read as decimal."""
     address, slash, prefix = value.strip().partition("/")
@@ -60,6 +60,6 @@ OptionalMacArg = Annotated[
     Annotated[str, AfterValidator(_mac)] | None, BeforeValidator(_blank_as_omitted)
 ]
 OptionalIpArg = Annotated[
-    Annotated[str, AfterValidator(_ip)] | None, BeforeValidator(_blank_as_omitted)
+    Annotated[str, AfterValidator(normalise_ip)] | None, BeforeValidator(_blank_as_omitted)
 ]
 ResolverList = Annotated[list[str], AfterValidator(_resolvers)]

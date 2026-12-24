@@ -803,11 +803,13 @@ class ReverseDnsArgs(BaseModel):
     @field_validator("address")
     @classmethod
     def valid_addr(cls, v: str) -> str:
+        # A ``%zone`` has no reverse name.
+        address = v.strip().split("%", 1)[0]
         try:
-            ipaddress.ip_address(v.strip())
+            ipaddress.ip_address(address)
         except ValueError as exc:
             raise ValueError("Invalid IP address") from exc
-        return v.strip()
+        return address
 
 
 @register_tool(

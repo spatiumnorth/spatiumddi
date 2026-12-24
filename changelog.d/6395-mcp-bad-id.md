@@ -11,3 +11,8 @@
   and a host that the ping, traceroute and whois tools refuse, also ended in
   "Internal error.". Each now says what is wrong. The spellings that worked
   before still do, and lease history still searches part of a MAC.
+- **And a few other values** (#6395). An IPv6 address with a `%zone` (IP lookup,
+  reverse DNS, and the do-not-probe check behind ping, port test and TLS
+  certificate), an AS number too large to exist, a timezone name too long to
+  look up and a host name that cannot be encoded no longer end in an internal
+  error.

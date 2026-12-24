@@ -302,7 +302,8 @@ async def check_probe_target(db: AsyncSession, target: str) -> ProbeVerdict:
     An unmappable target is allowed — see the module docstring on the
     fail-safe direction.
     """
-    raw = (target or "").strip()
+    # An IPv6 ``%zone`` names an interface, and ``INET`` cannot read it.
+    raw = (target or "").strip().split("%", 1)[0]
     if not raw:
         return ALLOWED
 
