@@ -20382,7 +20382,45 @@ export type BGPLGSessionState =
   | "active"
   | "opensent"
   | "openconfirm"
-  | "established";
+  | "established"
+  // A BMP neighbour whose router is not connected (#4625).
+  | "unknown";
+
+/** Which table a route came from: ``bgp`` = learned by a peering session,
+ *  the others are reported by a router over BMP (#4625). */
+export type BGPLGRibView = "bgp" | "pre_policy" | "post_policy" | "loc_rib";
+export type BGPLGBMPView = Exclude<BGPLGRibView, "bgp">;
+
+export interface BGPLGBMPRouter {
+  id: string;
+  name: string;
+  collector_id: string;
+  source_address: string;
+  enabled: boolean;
+  views: BGPLGBMPView[];
+  max_routes: number;
+  description: string;
+  state: "never" | "connected" | "disconnected";
+  sys_name: string | null;
+  sys_descr: string | null;
+  connected_at: string | null;
+  disconnected_at: string | null;
+  last_error: string | null;
+  route_count: number;
+  stats: Record<string, number> | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface BGPLGBMPRouterCreate {
+  name: string;
+  collector_id: string;
+  source_address: string;
+  enabled?: boolean;
+  views?: BGPLGBMPView[];
+  max_routes?: number;
+  description?: string;
+}
 
 export type BGPLGRpkiStatus = "valid" | "invalid" | "unknown";
 
@@ -20473,6 +20511,12 @@ export interface BGPLGPeer {
   last_flap_at: string | null;
   rpki_invalid_count: number;
   down_since: string | null;
+  /** ``bmp`` rows are neighbours a monitored router reported: read-only. */
+  source: "bgp" | "bmp";
+  bmp_router_id: string | null;
+  bmp_peer_type: number | null;
+  peer_distinguisher: string;
+  last_down_reason: string | null;
   created_at: string;
   modified_at: string;
 }
@@ -20497,6 +20541,13 @@ export interface BGPLGSession {
   last_flap_at: string | null;
   rpki_invalid_count: number;
   down_since: string | null;
+  source: "bgp" | "bmp";
+  bmp_router_id: string | null;
+  bmp_router_name: string | null;
+  bmp_router_state: string | null;
+  bmp_peer_type: number | null;
+  peer_distinguisher: string;
+  last_down_reason: string | null;
 }
 
 export interface BGPLGRoute {
@@ -20514,6 +20565,9 @@ export interface BGPLGRoute {
   /** Route Distinguisher (RFC 4364) — non-empty only for vpnv4/vpnv6
    *  paths; part of the row's identity server-side (issue #566 Phase 6). */
   route_distinguisher: string;
+  rib_view: BGPLGRibView;
+  /** BGP ADD-PATH identifier; 0 when the session does not use it. */
+  path_id: number;
   rpki_status: BGPLGRpkiStatus;
   is_best: boolean;
   matched_block_id: string | null;
@@ -20555,6 +20609,8 @@ export interface BGPLGRouteQuery {
   best_path_only?: boolean;
   /** Withdrawn routes are hidden by default. */
   withdrawn?: boolean;
+  /** Omitted: every table except BMP pre-policy. */
+  rib_view?: BGPLGRibView | "all";
   /** AS-path regex ('_' boundary convention), matched against the
    *  space-joined AS path — e.g. '_65001_' (anywhere) or '65001_$'-style
    *  (near the end, i.e. toward the origin AS). See the Query tab's
@@ -20696,6 +20752,8 @@ export interface BGPLGRouteDetailPath {
   large_communities: string[];
   ext_communities: string[];
   route_distinguisher: string;
+  rib_view: BGPLGRibView;
+  path_id: number;
   rpki_status: BGPLGRpkiStatus;
   is_best: boolean;
   first_seen_at: string;
@@ -20771,6 +20829,20 @@ export const lookingGlassApi = {
       .then((r) => r.data),
   deletePeer: (id: string) => api.delete(`/looking-glass/peers/${id}`),
 
+  // BMP routers — who may report its tables to a collector (#4625).
+  listBmpRouters: () =>
+    api.get<BGPLGBMPRouter[]>("/looking-glass/bmp-routers").then((r) => r.data),
+  createBmpRouter: (data: BGPLGBMPRouterCreate) =>
+    api
+      .post<BGPLGBMPRouter>("/looking-glass/bmp-routers", data)
+      .then((r) => r.data),
+  updateBmpRouter: (id: string, data: Partial<BGPLGBMPRouterCreate>) =>
+    api
+      .patch<BGPLGBMPRouter>(`/looking-glass/bmp-routers/${id}`, data)
+      .then((r) => r.data),
+  deleteBmpRouter: (id: string) =>
+    api.delete(`/looking-glass/bmp-routers/${id}`),
+
   // Sessions — read-only per-peer runtime-state rollup (collector + peer
   // joined). Not paginated — peer counts are bounded (a handful per
   // collector), unlike the RIB.
@@ -20822,7 +20894,10 @@ export const lookingGlassApi = {
   /** Rich rollup backing the Routes-tab detail modal — every path for the
    *  exact prefix across every peer, enriched with peer/collector names +
    *  a server-computed multi-origin/anycast summary + IPAM context. */
-  getRouteDetail: (prefix: string, params?: { withdrawn?: boolean }) =>
+  getRouteDetail: (
+    prefix: string,
+    params?: { withdrawn?: boolean; pre_policy?: boolean },
+  ) =>
     api
       .get<BGPLGRouteDetail>("/looking-glass/routes/detail", {
         params: { prefix, ...params },

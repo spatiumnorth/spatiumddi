@@ -1,7 +1,7 @@
 """Domain registration data: its source, and why the last lookup failed (#6190).
 
 Revision ID: c6a1f4d83b27
-Revises: c4738a1f5e20
+Revises: c7e2b9a4d158
 Create Date: 2026-12-23 08:00:00.000000
 """
 
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "c6a1f4d83b27"
-down_revision = "c4738a1f5e20"
+down_revision = "c7e2b9a4d158"
 branch_labels = None
 depends_on = None
 

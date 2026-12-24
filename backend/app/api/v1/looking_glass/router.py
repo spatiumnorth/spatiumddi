@@ -20,6 +20,9 @@ Endpoints:
   ``wake_publishing`` router dependency, wired by the integrator) so the
   collector's ConfigBundle long-poll re-fetches its peer set promptly
   instead of waiting for the 12s safety tick.
+* ``/bmp-routers`` — the routers a collector accepts BMP from (#4625). The
+  neighbours they report appear as peers with ``source='bmp'`` (read-only,
+  apart from delete) and their routes carry a ``rib_view``.
 * ``/sessions`` — read-only per-peer runtime-state rollup (collector +
   peer joined), the Sessions-tab feed.
 * ``/routes`` — the learned RIB, server-paginated + filterable, including by
@@ -58,7 +61,7 @@ import re
 import uuid
 from collections import Counter
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, func, or_, select, update
@@ -66,7 +69,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
-from app.core.agent_wake import collect_wake, looking_glass_collector_channel
+from app.core.agent_wake import (
+    appliance_channel,
+    collect_wake,
+    looking_glass_collector_channel,
+)
 from app.core.crypto import encrypt_str
 from app.core.permissions import require_resource_permission
 from app.core.update_nulls import resolve_update_changes
@@ -74,16 +81,35 @@ from app.models.alerts import AlertEvent, AlertRule
 from app.models.asn import ASN
 from app.models.audit import AuditLog
 from app.models.auth import User
-from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    PEER_SOURCE_BMP,
+    RIB_VIEW_PRE_POLICY,
+    BGPLGBMPRouter,
+    BGPLGPeer,
+    BGPLGRoute,
+    LookingGlassCollector,
+    installed_view_clause,
+)
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.models.network import NetworkDevice
 from app.models.vrf import VRF
+from app.services.api_token_scopes import token_write
 from app.services.bgp.hijack_monitor import RPKI_INVALID
 from app.services.looking_glass.as_path_query import as_path_regexp_clause
+from app.services.looking_glass.bmp_firewall import collector_appliance_ids
+from app.services.looking_glass.bmp_ingest import (
+    lock_router,
+    router_peer_ids,
+    shut_router,
+    withdraw_peer_routes,
+)
 from app.services.looking_glass.reverse_lookup import best_route_for_ip
 from app.services.looking_glass.vrf_match import normalize_rt
 
 from .schemas import (
+    BMPRouterCreate,
+    BMPRouterRead,
+    BMPRouterUpdate,
     CollectorRead,
     CollectorUpdate,
     DomainReachability,
@@ -183,8 +209,15 @@ async def update_collector(
         raise HTTPException(status_code=404, detail="Collector not found")
 
     changes = resolve_update_changes(body, non_nullable={"name", "description", "enabled"})
+    was_enabled = c.enabled
     for k, v in changes.items():
         setattr(c, k, v)
+    if was_enabled and not c.enabled:
+        # #4625 — a disabled collector drops its BMP routers and reports
+        # nothing more about them, so their tables would stay "active".
+        now = datetime.now(UTC)
+        for bmp_router in await _lock_collector_bmp_routers(db, c.id):
+            await shut_router(db, bmp_router, now)
 
     _write_audit(
         db,
@@ -200,6 +233,7 @@ async def update_collector(
     # disabled collector renders an empty peer set); publish after the commit
     # via the router's ``wake_publishing``.
     collect_wake(looking_glass_collector_channel(c.id))
+    await _wake_bmp_firewall(db, c.id)
     await db.commit()
     await db.refresh(c)
     return _collector_to_read(c)
@@ -221,6 +255,8 @@ async def delete_collector(collector_id: uuid.UUID, db: DB, user: CurrentUser) -
         resource_id=c.id,
         resource_display=c.name,
     )
+    await _wake_bmp_firewall(db, collector_id)
+    await _lock_collector_bmp_routers(db, collector_id)
     # FK CASCADE sweeps bgp_lg_peer rows (and, transitively, their
     # bgp_lg_route rows) — no manual cleanup needed.
     await db.delete(c)
@@ -258,6 +294,11 @@ def _peer_to_read(p: BGPLGPeer) -> PeerRead:
         last_flap_at=p.last_flap_at,
         rpki_invalid_count=p.rpki_invalid_count,
         down_since=p.down_since,
+        source=p.source,
+        bmp_router_id=p.bmp_router_id,
+        bmp_peer_type=p.bmp_peer_type,
+        peer_distinguisher=p.peer_distinguisher,
+        last_down_reason=p.last_down_reason,
         created_at=p.created_at,
         modified_at=p.modified_at,
     )
@@ -359,7 +400,22 @@ async def get_peer_detail(peer_id: uuid.UUID, db: DB, _: CurrentUser) -> PeerDet
             peer_router = PeerDetailRouter(id=device.id, name=device.name)
 
     # ── Route-stats rollup ───────────────────────────────────────────
-    active_where = (BGPLGRoute.peer_id == p.id, BGPLGRoute.withdrawn_at.is_(None))
+    has_installed = (
+        await db.execute(
+            select(BGPLGRoute.id)
+            .where(
+                BGPLGRoute.peer_id == p.id,
+                BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
+            )
+            .limit(1)
+        )
+    ).first() is not None
+    active_where = (
+        BGPLGRoute.peer_id == p.id,
+        BGPLGRoute.withdrawn_at.is_(None),
+        installed_view_clause() if has_installed else BGPLGRoute.rib_view == RIB_VIEW_PRE_POLICY,
+    )
 
     active_total = (
         await db.execute(select(func.count()).select_from(BGPLGRoute).where(*active_where))
@@ -502,6 +558,13 @@ async def update_peer(peer_id: uuid.UUID, body: PeerUpdate, db: DB, user: Curren
     if p is None:
         raise HTTPException(status_code=404, detail="Peer not found")
 
+    if p.source == PEER_SOURCE_BMP:
+        raise HTTPException(
+            status_code=422,
+            detail="This neighbour is reported by a router over BMP and can't be edited. "
+            "Change the BMP router instead.",
+        )
+
     old_collector_id = p.collector_id
     was_enabled = p.enabled
 
@@ -594,11 +657,183 @@ async def delete_peer(peer_id: uuid.UUID, db: DB, user: CurrentUser) -> None:
         resource_display=p.name,
     )
     collector_id = p.collector_id
+    if p.bmp_router_id is not None:
+        await lock_router(db, p.bmp_router_id)
     # FK CASCADE sweeps this peer's bgp_lg_route rows.
     await db.delete(p)
     collect_wake(looking_glass_collector_channel(collector_id))
     await db.commit()
     return None
+
+
+# ── BMP routers (#4625) ──────────────────────────────────────────────────
+
+_BMP_ROUTERS_PER_COLLECTOR = 32
+
+
+async def _wake_bmp_firewall(db: AsyncSession, collector_id: uuid.UUID) -> None:
+    """The appliance firewall opens the BMP port to the configured routers, so
+    the node running this collector must re-render when they change."""
+    for appliance_id in await collector_appliance_ids(db, collector_id):
+        collect_wake(appliance_channel(appliance_id))
+
+
+async def _lock_collector_bmp_routers(
+    db: AsyncSession, collector_id: uuid.UUID
+) -> list[BGPLGBMPRouter]:
+    ids = (
+        (
+            await db.execute(
+                select(BGPLGBMPRouter.id)
+                .where(BGPLGBMPRouter.collector_id == collector_id)
+                .order_by(BGPLGBMPRouter.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    locked = [await lock_router(db, i) for i in ids]
+    return [row for row in locked if row is not None]
+
+
+async def _refuse_duplicate_source(
+    db: AsyncSession, collector_id: uuid.UUID, address: str, exclude: uuid.UUID | None = None
+) -> None:
+    q = select(BGPLGBMPRouter.id).where(
+        BGPLGBMPRouter.collector_id == collector_id, BGPLGBMPRouter.source_address == address
+    )
+    if exclude is not None:
+        q = q.where(BGPLGBMPRouter.id != exclude)
+    if (await db.execute(q)).first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A BMP router at {address} already exists on this collector.",
+        )
+
+
+@router.get("/bmp-routers", response_model=list[BMPRouterRead])
+async def list_bmp_routers(
+    db: DB, _: CurrentUser, collector_id: uuid.UUID | None = None
+) -> list[BGPLGBMPRouter]:
+    q = select(BGPLGBMPRouter).order_by(BGPLGBMPRouter.name)
+    if collector_id is not None:
+        q = q.where(BGPLGBMPRouter.collector_id == collector_id)
+    return list((await db.execute(q)).scalars().all())
+
+
+@router.get("/bmp-routers/{router_id}", response_model=BMPRouterRead)
+async def get_bmp_router(router_id: uuid.UUID, db: DB, _: CurrentUser) -> BGPLGBMPRouter:
+    row = await db.get(BGPLGBMPRouter, router_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="BMP router not found")
+    return row
+
+
+@router.post("/bmp-routers", response_model=BMPRouterRead, status_code=status.HTTP_201_CREATED)
+@token_write("Registers a router that a collector accepts BMP from")
+async def create_bmp_router(body: BMPRouterCreate, db: DB, user: CurrentUser) -> BGPLGBMPRouter:
+    collector = await db.get(LookingGlassCollector, body.collector_id, with_for_update=True)
+    if collector is None:
+        raise HTTPException(status_code=422, detail="collector_id not found")
+    count = (
+        await db.execute(
+            select(func.count())
+            .select_from(BGPLGBMPRouter)
+            .where(BGPLGBMPRouter.collector_id == collector.id)
+        )
+    ).scalar_one()
+    if count >= _BMP_ROUTERS_PER_COLLECTOR:
+        raise HTTPException(
+            status_code=422,
+            detail=f"A collector takes at most {_BMP_ROUTERS_PER_COLLECTOR} BMP routers.",
+        )
+    await _refuse_duplicate_source(db, collector.id, body.source_address)
+    row = BGPLGBMPRouter(**body.model_dump())
+    db.add(row)
+    await db.flush()
+    _write_audit(
+        db,
+        user=user,
+        action="create",
+        resource_type="bgp_lg_bmp_router",
+        resource_id=row.id,
+        resource_display=row.name,
+        new_value=body.model_dump(mode="json"),
+    )
+    collect_wake(looking_glass_collector_channel(collector.id))
+    await _wake_bmp_firewall(db, collector.id)
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+@router.patch("/bmp-routers/{router_id}", response_model=BMPRouterRead)
+async def update_bmp_router(
+    router_id: uuid.UUID, body: BMPRouterUpdate, db: DB, user: CurrentUser
+) -> BGPLGBMPRouter:
+    row = await lock_router(db, router_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="BMP router not found")
+    changes = resolve_update_changes(
+        body,
+        non_nullable={"name", "source_address", "enabled", "views", "max_routes", "description"},
+    )
+    if "source_address" in changes:
+        await _refuse_duplicate_source(
+            db, row.collector_id, changes["source_address"], exclude=row.id
+        )
+    dropped_views = sorted(set(row.views or ()) - set(changes.get("views", row.views or ())))
+    was_enabled = row.enabled
+    for k, v in changes.items():
+        setattr(row, k, v)
+
+    # What the collector stops sending would otherwise stay "active" forever.
+    now = datetime.now(UTC)
+    if was_enabled and not row.enabled:
+        await shut_router(db, row, now)
+    elif dropped_views:
+        await withdraw_peer_routes(
+            db, await router_peer_ids(db, row.id), views=dropped_views, now=now
+        )
+
+    _write_audit(
+        db,
+        user=user,
+        action="update",
+        resource_type="bgp_lg_bmp_router",
+        resource_id=row.id,
+        resource_display=row.name,
+        changed_fields=list(changes.keys()),
+        new_value=changes,
+    )
+    collect_wake(looking_glass_collector_channel(row.collector_id))
+    await _wake_bmp_firewall(db, row.collector_id)
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+@router.delete(
+    "/bmp-routers/{router_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None
+)
+async def delete_bmp_router(router_id: uuid.UUID, db: DB, user: CurrentUser) -> None:
+    row = await lock_router(db, router_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="BMP router not found")
+    _write_audit(
+        db,
+        user=user,
+        action="delete",
+        resource_type="bgp_lg_bmp_router",
+        resource_id=row.id,
+        resource_display=row.name,
+    )
+    collector_id = row.collector_id
+    # FK CASCADE sweeps its neighbours and their routes.
+    await db.delete(row)
+    collect_wake(looking_glass_collector_channel(collector_id))
+    await _wake_bmp_firewall(db, collector_id)
+    await db.commit()
 
 
 # ── Sessions (read-only per-peer state rollup) ───────────────────────────
@@ -609,8 +844,9 @@ async def list_sessions(
     db: DB, _: CurrentUser, collector_id: uuid.UUID | None = None
 ) -> list[SessionRead]:
     q = (
-        select(BGPLGPeer, LookingGlassCollector)
+        select(BGPLGPeer, LookingGlassCollector, BGPLGBMPRouter)
         .join(LookingGlassCollector, LookingGlassCollector.id == BGPLGPeer.collector_id)
+        .outerjoin(BGPLGBMPRouter, BGPLGBMPRouter.id == BGPLGPeer.bmp_router_id)
         .order_by(LookingGlassCollector.name, BGPLGPeer.name)
     )
     if collector_id is not None:
@@ -635,8 +871,15 @@ async def list_sessions(
             last_flap_at=p.last_flap_at,
             rpki_invalid_count=p.rpki_invalid_count,
             down_since=p.down_since,
+            source=p.source,
+            bmp_router_id=p.bmp_router_id,
+            bmp_router_name=router_row.name if router_row else None,
+            bmp_router_state=router_row.state if router_row else None,
+            bmp_peer_type=p.bmp_peer_type,
+            peer_distinguisher=p.peer_distinguisher,
+            last_down_reason=p.last_down_reason,
         )
-        for p, c in rows
+        for p, c, router_row in rows
     ]
 
 
@@ -678,6 +921,13 @@ async def list_routes(
     matched_asn_id: uuid.UUID | None = None,
     matched_vrf_id: uuid.UUID | None = None,
     best_path_only: bool = False,
+    rib_view: Literal["bgp", "pre_policy", "post_policy", "loc_rib", "all"] | None = Query(
+        None,
+        description=(
+            "Which table (#4625). Omitted: every view except BMP pre-policy, "
+            "whose paths may have been rejected by the router."
+        ),
+    ),
     withdrawn: bool = Query(False, description="include withdrawn routes (hidden by default)"),
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
@@ -730,6 +980,10 @@ async def list_routes(
         q = q.where(BGPLGRoute.is_best.is_(True))
     if not withdrawn:
         q = q.where(BGPLGRoute.withdrawn_at.is_(None))
+    if rib_view is None:
+        q = q.where(installed_view_clause())
+    elif rib_view != "all":
+        q = q.where(BGPLGRoute.rib_view == rib_view)
 
     total = (
         await db.execute(select(func.count()).select_from(q.order_by(None).subquery()))
@@ -750,6 +1004,7 @@ async def get_route(
     _: CurrentUser,
     prefix: str = Query(..., description="exact CIDR, e.g. 10.0.0.0/24 or 2001:db8::/32"),
     withdrawn: bool = Query(False, description="include withdrawn paths"),
+    pre_policy: bool = Query(False, description="include BMP pre-policy paths"),
 ) -> list[RouteRead]:
     """All paths for one exact prefix, across every peer.
 
@@ -765,7 +1020,9 @@ async def get_route(
     q = select(BGPLGRoute).where(BGPLGRoute.prefix == net)
     if not withdrawn:
         q = q.where(BGPLGRoute.withdrawn_at.is_(None))
-    q = q.order_by(BGPLGRoute.peer_id)
+    if not pre_policy:
+        q = q.where(installed_view_clause())
+    q = q.order_by(BGPLGRoute.peer_id, BGPLGRoute.rib_view)
     rows = (await db.execute(q)).scalars().all()
     return [_route_to_read(r) for r in rows]
 
@@ -825,6 +1082,7 @@ async def get_route_detail(
     _: CurrentUser,
     prefix: str = Query(..., description="exact CIDR, e.g. 10.0.0.0/24 or 2001:db8::/32"),
     withdrawn: bool = Query(False, description="include withdrawn paths"),
+    pre_policy: bool = Query(False, description="include BMP pre-policy paths"),
 ) -> RouteDetailResponse:
     """The rich per-prefix rollup backing the Routes-tab detail modal
     (issue #566).
@@ -857,7 +1115,9 @@ async def get_route_detail(
     )
     if not withdrawn:
         q = q.where(BGPLGRoute.withdrawn_at.is_(None))
-    q = q.order_by(LookingGlassCollector.name, BGPLGPeer.name)
+    if not pre_policy:
+        q = q.where(installed_view_clause())
+    q = q.order_by(LookingGlassCollector.name, BGPLGPeer.name, BGPLGRoute.rib_view)
     rows = (await db.execute(q)).all()
 
     paths = [
@@ -875,6 +1135,8 @@ async def get_route_detail(
             large_communities=list(r.large_communities or []),
             ext_communities=list(r.ext_communities or []),
             route_distinguisher=r.route_distinguisher,
+            rib_view=r.rib_view,
+            path_id=r.path_id,
             rpki_status=r.rpki_status,
             is_best=r.is_best,
             first_seen_at=r.first_seen_at,
@@ -890,7 +1152,9 @@ async def get_route_detail(
         for r, p, c in rows
     ]
 
-    peer_count = len({path.peer_id for path in paths})
+    # One BMP router is one vantage point, however many neighbours and views
+    # of it carry the prefix.
+    peer_count = len({p.bmp_router_id or p.id for _, p, _ in rows})
     distinct_origin_asns = sorted(
         {path.origin_asn for path in paths if path.origin_asn is not None}
     )
@@ -964,7 +1228,11 @@ async def dashboard_summary(db: DB, _: CurrentUser) -> LookingGlassDashboardSumm
         await db.execute(
             select(func.count())
             .select_from(BGPLGRoute)
-            .where(BGPLGRoute.rpki_status == RPKI_INVALID, BGPLGRoute.withdrawn_at.is_(None))
+            .where(
+                BGPLGRoute.rpki_status == RPKI_INVALID,
+                BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
+            )
         )
     ).scalar_one()
 
@@ -972,7 +1240,11 @@ async def dashboard_summary(db: DB, _: CurrentUser) -> LookingGlassDashboardSumm
         await db.execute(
             select(func.count())
             .select_from(BGPLGRoute)
-            .where(BGPLGRoute.flap_count >= 1, BGPLGRoute.withdrawn_at.is_(None))
+            .where(
+                BGPLGRoute.flap_count >= 1,
+                BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
+            )
         )
     ).scalar_one()
 
@@ -1011,6 +1283,7 @@ async def get_vrf_rt_matches(vrf_id: uuid.UUID, db: DB, _: CurrentUser) -> VrfRt
                 select(BGPLGRoute.ext_communities).where(
                     BGPLGRoute.matched_vrf_id == vrf.id,
                     BGPLGRoute.withdrawn_at.is_(None),
+                    installed_view_clause(),
                 )
             )
         )
