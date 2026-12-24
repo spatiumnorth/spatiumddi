@@ -1593,6 +1593,12 @@ class DNSRecord(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         # The DDNS name-holder check (#3807) matches ``lower(name)``.
         Index("ix_dns_record_zone_lower_name", "zone_id", sa_text("lower(name)")),
         Index("ix_dns_record_fqdn", "fqdn"),
+        # The foreign key's own lookup when the row pointed at is deleted (#6277).
+        Index(
+            "ix_dns_record_ip_address_id",
+            "ip_address_id",
+            postgresql_where=sa_text("ip_address_id IS NOT NULL"),
+        ),
     )
 
     zone_id: Mapped[uuid.UUID] = mapped_column(

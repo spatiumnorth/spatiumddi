@@ -10,7 +10,7 @@ import re
 import secrets
 import string
 import uuid
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal, NamedTuple, cast
 
@@ -102,7 +102,7 @@ from app.services.dns.ddns import (
     resolve_effective_ddns,
     resolve_effective_ddns_for_block,
 )
-from app.services.dns.record_ops import purge_trashed_address_records
+from app.services.dns.record_ops import DELETE_BATCH, purge_trashed_address_records
 from app.services.dns.sync_check import (
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
@@ -1891,7 +1891,9 @@ async def _remove_linked_statics(
 async def _audit_and_delete_statics(
     db: AsyncSession, user: Any, statics: list[DHCPStaticAssignment]
 ) -> None:
-    for static in statics:
+    for i, static in enumerate(statics):
+        if i and i % DELETE_BATCH == 0:
+            await db.flush()  # #6208 — see ``DELETE_BATCH``
         audit_static_removed(db, user, static)
         await db.delete(static)
 
@@ -3145,23 +3147,44 @@ async def _purge_withdrawn_aliases(db: AsyncSession, ip_ids: list[uuid.UUID]) ->
     """
     if not ip_ids:
         return
-    await db.execute(
-        sa_delete(DNSRecord)
-        .where(
-            DNSRecord.ip_address_id.in_(ip_ids),
-            DNSRecord.ip_alias.is_(True),
-            DNSRecord.deleted_at.is_not(None),
-            DNSRecord.deletion_batch_id.in_([orphan_alias_batch_id(i) for i in ip_ids]),
-        )
-        .execution_options(include_deleted=True, synchronize_session=False)
+    withdrawn = (
+        DNSRecord.ip_address_id.in_(ip_ids),
+        DNSRecord.ip_alias.is_(True),
+        DNSRecord.deleted_at.is_not(None),
+        DNSRecord.deletion_batch_id.in_([orphan_alias_batch_id(i) for i in ip_ids]),
     )
+    found = list(
+        (
+            await db.execute(
+                select(DNSRecord.id).where(*withdrawn).execution_options(include_deleted=True)
+            )
+        ).scalars()
+    )
+    # #6208 — one statement over them all is one command: see ``DELETE_BATCH``.
+    for i in range(0, len(found), DELETE_BATCH):
+        await db.execute(
+            sa_delete(DNSRecord)
+            .where(DNSRecord.id.in_(found[i : i + DELETE_BATCH]), *withdrawn)
+            .execution_options(include_deleted=True, synchronize_session=False)
+        )
+
+
+async def _delete_in_batches(db: AsyncSession, rows: Sequence[DNSRecord | IPAddress]) -> None:
+    """``db.delete`` the rows and flush them ``DELETE_BATCH`` at a time, in id
+    order, the order one flush of them all would take them in."""
+    ordered = sorted(rows, key=lambda r: r.id)
+    for i in range(0, len(ordered), DELETE_BATCH):
+        for row in ordered[i : i + DELETE_BATCH]:
+            await db.delete(row)
+        await db.flush()
 
 
 async def _delete_address_rows(db: AsyncSession, rows: list[IPAddress]) -> None:
     """Delete locked address rows for good, with the DNS teardown
     ``_sync_dns_record(action="delete")`` does for one, in statements over the
     whole set (#6259): one read of their records and one batch of record ops
-    per zone, then one flush of the deletes. Writes no audit row."""
+    per zone, then the deletes in batches (#6208), all in the caller's
+    transaction. Writes no audit row."""
     ids = [ip.id for ip in rows]
     # Aliases an orphan among them withdrew go with it (#2604).
     await _purge_withdrawn_aliases(db, ids)
@@ -3194,12 +3217,8 @@ async def _delete_address_rows(db: AsyncSession, rows: list[IPAddress]) -> None:
                     record.ttl,
                     record_id=record.id,
                 )
-    for record in records:
-        await db.delete(record)
-    await db.flush()
-    for ip in rows:
-        await db.delete(ip)
-    await db.flush()
+    await _delete_in_batches(db, records)
+    await _delete_in_batches(db, rows)
 
 
 def _invalidate_ip_dns_cache(rec: DNSRecord, ip: IPAddress | None) -> None:

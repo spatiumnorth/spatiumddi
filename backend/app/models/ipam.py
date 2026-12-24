@@ -1045,6 +1045,12 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Index("ix_ip_address_address", "address"),
         Index("ix_ip_address_decom_date", "decom_date"),
         UniqueConstraint("subnet_id", "address", name="uq_ip_address_subnet_address"),
+        # The foreign key's own lookup when the row pointed at is deleted (#6277).
+        Index(
+            "ix_ip_address_dns_record_id",
+            "dns_record_id",
+            postgresql_where=sa_text("dns_record_id IS NOT NULL"),
+        ),
     )
 
     subnet_id: Mapped[uuid.UUID] = mapped_column(
