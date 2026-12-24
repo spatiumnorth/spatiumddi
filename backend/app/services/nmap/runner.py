@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.config import settings
 from app.db import task_connect_args
+from app.models.audit import AuditLog
 from app.models.nmap import NmapScan
 from app.services.ipam import sweep_budget, sweep_queue
 from app.services.ipam.probe_policy import check_probe_target
@@ -774,6 +775,23 @@ async def _flush_stdout(
     buffer.clear()
 
 
+async def _override_asked(db: AsyncSession, scan_id: uuid.UUID) -> bool:
+    """Whether the scan was asked for over an existing do-not-probe mark.
+
+    Read from the scan's ``create`` audit row, committed with it, and not from
+    the task message: during a rolling upgrade a worker of the release before
+    fails on an argument it does not know, and the scan stays queued (#6363).
+    """
+    asked = await db.scalar(
+        select(AuditLog.new_value).where(
+            AuditLog.resource_type == "nmap_scan",
+            AuditLog.resource_id == str(scan_id),
+            AuditLog.action == "create",
+        )
+    )
+    return bool(asked and asked.get("override_do_not_probe"))
+
+
 async def _scan_status(db: AsyncSession, scan_id: uuid.UUID) -> str | None:
     """The row's status as the database has it now, not the session's copy.
     None once the row has been deleted."""
@@ -1056,7 +1074,7 @@ class _Renewal:
             self._budget.renew(self._booking, pacing.answered_hold())
 
 
-async def run_scan(scan_id: uuid.UUID, *, override_do_not_probe: bool = False) -> str | None:
+async def run_scan(scan_id: uuid.UUID) -> str | None:
     """Drive one scan to completion.
 
     Loads the scan row, marks it ``running``, spawns nmap, line-buffers
@@ -1069,8 +1087,8 @@ async def run_scan(scan_id: uuid.UUID, *, override_do_not_probe: bool = False) -
     wait for another one; the caller asks again later.
 
     A target marked do-not-probe by the time the scan starts, or while it runs,
-    fails the scan (#6363). ``override_do_not_probe`` says the scan was asked
-    for over an existing mark, and then neither is looked at.
+    fails the scan (#6363). A scan asked for over an existing mark is not looked
+    up at either time (:func:`_override_asked`).
 
     Safe to invoke from a Celery task body via ``asyncio.run``. Owns
     its own engine + session — does not share with the calling
@@ -1147,7 +1165,7 @@ async def run_scan(scan_id: uuid.UUID, *, override_do_not_probe: bool = False) -
             scan = locked
             # The mark may have been set since the scan was asked for, which
             # for a subnet scan waiting its turn can be a long time ago (#6363).
-            guard = None if override_do_not_probe else str(scan.target_ip)
+            guard = None if await _override_asked(db, scan_id) else str(scan.target_ip)
             if guard is not None:
                 verdict = await check_probe_target(db, guard)
                 if verdict.blocked:

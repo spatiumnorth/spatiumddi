@@ -243,6 +243,9 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
             "port_spec": body.port_spec,
             "extra_args": body.extra_args,
             "target_ip": target_ip,
+            # The runner reads this back: without it, a mark on the target
+            # stops the scan (#6363).
+            **({"override_do_not_probe": True} if probe.blocked else {}),
         },
     )
     await db.commit()
@@ -254,8 +257,7 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
     try:
         from app.tasks.nmap import run_scan_task  # noqa: PLC0415
 
-        override = {"override_do_not_probe": True} if probe.blocked else {}
-        await dispatch(run_scan_task, str(scan.id), **override)
+        await dispatch(run_scan_task, str(scan.id))
     except Exception as exc:  # noqa: BLE001 — broker down
         logger.warning("nmap_scan_dispatch_failed", scan_id=str(scan.id), error=str(exc))
 

@@ -81,64 +81,43 @@ async def test_a_flag_set_while_nmap_runs_ends_it(
     assert "do-not-probe" in scan.error_message
 
 
-@pytest.mark.asyncio
-async def test_an_overriding_scan_is_not_ended_while_nmap_runs(
-    db_session: AsyncSession, nmap: sweep._Nmap, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(runner, "_MARK_CHECK_SECONDS", 0.5)
-    subnet = await sweep._subnet(db_session, "10.82.0.0/24")
-    subnet.do_not_probe = True
-    await db_session.commit()
-    nmap.set(up=[], sleep=3.0)
-    scan_id = await sweep._queue(db_session, "10.82.0.0/24")
-
-    await runner.run_scan(scan_id, override_do_not_probe=True)
-
-    assert (await sweep._scan(db_session, scan_id)).status == "completed"
-
-
 @pytest.mark.parametrize("marked", [True, False])
 @pytest.mark.asyncio
-async def test_the_request_hands_its_override_to_the_task(
+async def test_a_scan_asked_for_over_a_flag_runs_and_any_other_is_stopped(
     db_session: AsyncSession,
     client: AsyncClient,
+    nmap: sweep._Nmap,
     monkeypatch: pytest.MonkeyPatch,
     marked: bool,
 ) -> None:
+    """The request's override reaches the runner, and only when there was a mark
+    to override: a mark set later still stops the scan."""
+    monkeypatch.setattr(runner, "_MARK_CHECK_SECONDS", 0.5)
     subnet = await sweep._subnet(db_session, "10.83.0.0/24")
     subnet.do_not_probe = marked
     _, token = await _make_superadmin(db_session)
     await db_session.commit()
     sent: list[tuple[tuple, dict]] = []
     monkeypatch.setattr(nmap_task.run_scan_task, "delay", lambda *a, **kw: sent.append((a, kw)))
+    nmap.set(up=[], sleep=1.0)
 
     resp = await client.post(
         "/api/v1/nmap/scans",
         headers={"Authorization": f"Bearer {token}"},
-        json={"target_ip": "10.83.0.7", "override_do_not_probe": True},
+        json={"target_ip": "10.83.0.0/24", "override_do_not_probe": True},
     )
 
     assert resp.status_code == 202, resp.text
-    # Sent without the override when there was nothing to override, so a mark
-    # set later still stops the scan.
-    expected = {"override_do_not_probe": True} if marked else {}
-    assert sent == [((resp.json()["id"],), expected)]
+    scan_id = uuid.UUID(resp.json()["id"])
+    # Nothing but the id: a worker of the release before takes no more (rolling
+    # upgrade), and would leave the scan queued.
+    assert sent == [((str(scan_id),), {})]
+    subnet.do_not_probe = True
+    await db_session.commit()
+    await runner.run_scan(scan_id)
 
-
-@pytest.mark.parametrize("kwargs", [{}, {"override_do_not_probe": True}])
-def test_the_task_passes_the_override_on(
-    monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, bool]
-) -> None:
-    seen: list[dict[str, bool]] = []
-
-    async def run(_scan_id: uuid.UUID, **kw: bool) -> None:
-        seen.append(kw)
-
-    monkeypatch.setattr(nmap_task, "run_scan", run)
-
-    nmap_task.run_scan_task.apply(args=(str(uuid.uuid4()),), kwargs=kwargs).get()
-
-    assert seen == [kwargs]
+    scan = await sweep._scan(db_session, scan_id)
+    assert scan.status == ("completed" if marked else "failed")
 
 
 @pytest.mark.parametrize("retries", [8, 200])

@@ -30,25 +30,18 @@ _MAX_QUEUE_DEFERS = 10_000
 
 
 @celery_app.task(name="app.tasks.nmap.run_scan", bind=True, max_retries=8)
-@single_flight(lambda scan_id_str, **_: scan_id_str)
-def run_scan_task(
-    self: Any, scan_id_str: str, override_do_not_probe: bool = False
-) -> dict[str, str]:
+@single_flight(lambda scan_id_str: scan_id_str)
+def run_scan_task(self: Any, scan_id_str: str) -> dict[str, str]:
     """Drive one nmap scan from start to finish.
 
     The runner persists everything it needs into the row as it goes,
     so this wrapper has no return payload of its own — we just echo
     the scan id back.
-
-    ``override_do_not_probe`` travels with the message, retries included: it is
-    how the runner knows a mark was there when the scan was asked for (#6363).
     """
     scan_id = uuid.UUID(scan_id_str)
     logger.info("nmap_run_scan_task_started", scan_id=scan_id_str)
     try:
-        # Passed only when set, as the dispatchers do.
-        override = {"override_do_not_probe": True} if override_do_not_probe else {}
-        outcome = asyncio.run(run_scan(scan_id, **override))
+        outcome = asyncio.run(run_scan(scan_id))
     except NmapScanRowMissing as exc:
         # The dispatcher flushed the row but hadn't committed when we picked up
         # the task. Retry with capped exponential backoff — a lease-event
