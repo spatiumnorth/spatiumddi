@@ -259,7 +259,8 @@ from GitHub.
 
 - **It booted back into the installer.** The install media is still
   attached. Detach it (Proxmox: *Hardware → CD/DVD → Do not use*) and
-  reboot.
+  reboot. An unattended install says *STOPPED - nothing written* here: it
+  found the appliance it had installed and left it alone.
 - **The web UI never appears.** Give it five minutes on the first boot.
   Then, on the console, `F3` lists the pods; or SSH in as the admin user
   and run `kubectl get pods -A` — `kubectl` is on the PATH. The first-boot
@@ -280,7 +281,11 @@ The wizard's answers can be supplied as a YAML answer file — on the kernel
 command line as a URL, on the ISO, or as a cloud-init `CIDATA` volume — and
 the installer runs without a console. `spatium-install --check-preseed
 <file>` lints an answer file on any machine before you commit a box to it.
-See [APPLIANCE.md](APPLIANCE.md#4-appliance-first-boot-setup).
+
+Put the **disk before the DVD or USB stick** in the boot order, or remove the
+media once the install is done. An unattended install does not overwrite an
+existing SpatiumDDI install: `confirm_wipe: true` is not enough on such a
+disk, the answer file also needs `replace_existing: true`. See [APPLIANCE.md](APPLIANCE.md#4-appliance-first-boot-setup).
 
 ---
 

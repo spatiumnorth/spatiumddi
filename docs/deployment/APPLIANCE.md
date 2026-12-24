@@ -3210,7 +3210,8 @@ non-interactively:
 
 - Every field present in the answer file skips its prompt.
 - A **fully** preseeded run (disk + `confirm_wipe: true` + all fields
-  for the chosen role) installs end-to-end with **zero** console
+  for the chosen role; over an existing install also
+  `replace_existing: true`, below) installs end-to-end with **zero** console
   interaction — welcome + the final confirm are skipped too. The
   terminal "Press OK to reboot" **Done** msgbox is suppressed only
   when `FULLY_UNATTENDED` is set (#549) — a partial preseed still
@@ -3234,6 +3235,36 @@ with the interactive path by construction.
 one whole disk. Prefer a stable `/dev/disk/by-id/…` or `by-path/…` id
 (a bare `sda` can renumber). A supplied-but-unresolvable disk drops to
 the interactive picker rather than guessing.
+
+**A disk that already holds SpatiumDDI needs `replace_existing: true`
+(#6247).** `confirm_wipe: true` alone is not enough there. A fully
+unattended run checks every disk it is about to write (`target_disk`,
+`mirror_disk`, `var_disk`) and stops, having written nothing, when one of
+them holds an install: a `root_A` / `root_B` partition, the first
+releases' single-slot layout, or the `/var` data disk of a split install.
+A disk that cannot be read also stops it. The console, the serial
+console and `/var/log/spatium-install.log` say which disk and how to go on.
+
+The case this is for is the **boot order**. The answer file stays where
+it was, so a machine that tries the DVD or USB stick before the disk
+starts the installer again after the reboot that ends the install. The
+installer ejects a DVD, but that is not enough everywhere: a USB stick
+cannot be ejected, and on QEMU / Proxmox the ISO stays in the virtual
+drive. It used to wipe the appliance it had just installed, over and over;
+it now stops and says so. Detach the media, or put the disk before it in
+the boot order, and restart.
+
+To reinstall unattended over an existing appliance, add
+`replace_existing: true` to the answer file (any transport). Take it out
+again afterwards, or fix the boot order first: with the key in place, a
+machine that boots the media first reinstalls after every restart. The
+answers the installer exports to STATE do not carry it.
+
+A disk left by an install that **did not finish** does not count, so a
+retry needs no new key: partition 2 (and a data disk's partition) is named
+`spatium-incomplete` until the install is complete. A disk left half
+written by an installer older than this has no such marker and does need
+the key. An attended install is unchanged: it asks, and warns, as before.
 
 **Other disks carrying SpatiumDDI labels (#4547).** The installed
 system mounts `/var`, STATE and the ESP by filesystem label (`var`,
