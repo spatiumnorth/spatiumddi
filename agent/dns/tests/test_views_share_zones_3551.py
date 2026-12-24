@@ -548,3 +548,19 @@ def test_a_new_copy_of_a_shared_zone_carries_from_the_defining_copy(
         ("example.com", "default"): ("example.com", "restricted")
     }
     assert ("example.com", "default") in driver._carry_candidates(new_dir, live)
+
+
+def test_a_start_with_an_empty_live_tree_still_keeps_client_records_apart(
+    tmp_path: Path,
+) -> None:
+    """#6147 — after a swap cut short, a start finds the empty ``rendered`` it
+    made and the copies in ``rendered.prev``. Sharing is decided against the
+    copies, or default's client-added name is dropped with its file."""
+    static = _switch_off_with_a_client_name(tmp_path)
+    live = tmp_path / "rendered"
+    live.rename(tmp_path / "rendered.prev")
+    live.mkdir()
+
+    conf, _root = _render(tmp_path, _bundle(static))
+
+    assert 'zone "example.com." { in-view' not in conf

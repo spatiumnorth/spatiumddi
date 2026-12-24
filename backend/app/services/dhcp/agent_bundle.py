@@ -71,7 +71,9 @@ RENDERED_BY_API = "api"
 # from an older revision reads as stale and is re-rendered, so an upgrade never
 # serves the previous renderer's bytes. Compared with ``>=``: an older process
 # never replaces a newer render during a rolling upgrade.
-RENDERER_REVISION = 1
+# 2: #6198 cuts excluded ranges out of the pools and #6199 drops the client id
+# of a reservation with a MAC; both must reach agents at upgrade.
+RENDERER_REVISION = 2
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:

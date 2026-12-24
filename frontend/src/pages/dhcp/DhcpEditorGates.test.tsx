@@ -25,6 +25,7 @@ vi.mock("@/lib/api", () => ({
   authApi: { myPermissions: () => myPermissions() },
   DHCP_PXE_ARCH_LABELS: {},
   dhcpApi: {
+    listServerDenyEntries: () => Promise.resolve([]),
     listMacBlocks: () =>
       Promise.resolve([
         {

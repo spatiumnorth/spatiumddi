@@ -4,7 +4,7 @@
         lint-untyped-routes-baseline \
         ci ci-backend-lint ci-frontend-lint ci-frontend-build screenshots release-screenshots \
         docs docs-down docs-verify \
-        trivy kea-config-check \
+        trivy kea-config-check kea-link-down-check \
         appliance appliance-builder appliance-iso appliance-clean \
         appliance-bake-images appliance-clean-baked-images appliance-dev-iso \
         appliance-baked-iso appliance-baked-iso-cross appliance-verify-arch \
@@ -329,6 +329,16 @@ kea-config-check:
 	  docker build -q -f agent/dhcp/images/kea/Dockerfile -t "$$image" . >/dev/null || exit 2; \
 	fi; \
 	bash scripts/kea-config-check.sh "$$image"
+
+# #6224 — take a Kea interface down in the image and check kea-dhcp4 stays
+# idle. Same KEA_IMAGE as above.
+kea-link-down-check:
+	@image="$(KEA_IMAGE)"; \
+	if [ -z "$$image" ]; then \
+	  image=spatiumddi-dhcp-kea:config-check; \
+	  docker build -q -f agent/dhcp/images/kea/Dockerfile -t "$$image" . >/dev/null || exit 2; \
+	fi; \
+	bash scripts/kea-link-down-check.sh "$$image"
 
 # ── OpenAPI contract export (#903) ──────────────────────────────────────────
 #
