@@ -85,10 +85,11 @@ class SuperadminModel:
         current = self.granted_until.get(group_id, expires_at)
         self.granted_until[group_id] = max(current, expires_at)
 
+    def holds_full_role(self, group_id: uuid.UUID) -> bool:
+        return any(self.role_wildcard.get(r, False) for r in self.group_roles.get(group_id, ()))
+
     def group_grants_superadmin(self, group_id: uuid.UUID) -> bool:
-        return group_id in self.granted_groups or any(
-            self.role_wildcard.get(r, False) for r in self.group_roles.get(group_id, ())
-        )
+        return group_id in self.granted_groups or self.holds_full_role(group_id)
 
     def superadmins(self) -> set[uuid.UUID]:
         out = set(self.flagged)
@@ -105,7 +106,7 @@ class SuperadminModel:
         locked out the moment it expires."""
         out = self.flagged & self.active
         for group_id, members in self.group_members.items():
-            if any(self.role_wildcard.get(r, False) for r in self.group_roles.get(group_id, ())):
+            if self.holds_full_role(group_id):
                 out |= members & self.active
         return out
 
@@ -202,8 +203,9 @@ async def newly_superadmin(
     ``change`` mutates an in-memory copy, so call this BEFORE writing
     anything: a refused step-up then has nothing to roll back.
 
-    A grant that outlasts a group's current ``*`` / ``*`` grants is judged
-    against the group without them: what it adds is the time after they lapse.
+    A grant or role that makes a group's full rights outlast the ``*`` / ``*``
+    grants it holds now is judged against the group without those grants: what
+    it adds is the time after they lapse.
 
     Takes :func:`lock_superadmin_changes`, so the caller must commit (or roll
     back) its change in the same transaction. ``lock=False`` is for a preview,
@@ -214,7 +216,7 @@ async def newly_superadmin(
     after = copy.deepcopy(before)
     change(after)
     for group_id, until in before.granted_until.items():
-        if after.granted_until.get(group_id, until) > until:
+        if after.holds_full_role(group_id) or after.granted_until.get(group_id, until) > until:
             before.granted_groups.discard(group_id)
     return NewSuperadmins(
         after.superadmins() - before.superadmins(),

@@ -977,3 +977,43 @@ async def test_a_copilot_preview_holds_no_lock(db_session: AsyncSession) -> None
         )
         await other.rollback()
     assert free is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["group edit", "role edit"])
+async def test_a_role_that_makes_temporary_full_rights_permanent_needs_the_step_up(
+    client: AsyncClient, db_session: AsyncSession, how: str
+) -> None:
+    _, headers = await _admin(db_session)
+    member = await _plain_user(db_session)
+    read = await _role(db_session, [{"action": "read", "resource_type": "subnet"}])
+    group = await _group(db_session, roles=[read], users=[member])
+    await _temporary_full_rights(db_session, group, hours=1)
+    if how == "group edit":
+        url = f"/api/v1/groups/{group.id}"
+        body: dict[str, object] = {"role_ids": [str((await _role(db_session, _STAR)).id)]}
+    else:
+        url, body = f"/api/v1/roles/{read.id}", {"permissions": _STAR}
+
+    _asks(await client.put(url, headers=headers, json=body))
+    r = await client.put(url, headers=headers, json={**body, "stepup_password": _PW})
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+async def test_an_edit_of_a_group_with_temporary_full_rights_that_adds_none_is_free(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, headers = await _admin(db_session)
+    member = await _plain_user(db_session)
+    group = await _group(db_session, roles=[], users=[member])
+    await _temporary_full_rights(db_session, group, hours=1)
+    read = await _role(db_session, [{"action": "read", "resource_type": "subnet"}])
+
+    r = await client.put(
+        f"/api/v1/groups/{group.id}",
+        headers=headers,
+        json={"name": _name("g"), "role_ids": [str(read.id)], "user_ids": [str(member.id)]},
+    )
+
+    assert r.status_code == 200, r.text
