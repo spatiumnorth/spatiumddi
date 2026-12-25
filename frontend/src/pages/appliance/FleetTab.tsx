@@ -331,6 +331,13 @@ function canRevokeRow(row: ApplianceRow): boolean {
   return !isControlPlaneRow(row);
 }
 
+// A refusal the password field itself should show: a wrong password (403),
+// the attempt limit (429, which names the wait) or the limiter being
+// unavailable (503).
+function isPasswordStepRefusal(status: number | undefined): boolean {
+  return status === 403 || status === 429 || status === 503;
+}
+
 // #590 — is this row pinned in a cluster transition that will never
 // converge on its own? Every transition settles only when a supervisor
 // reports back (``ready`` / ``left`` / the seed's eviction), and none of
@@ -1025,13 +1032,15 @@ export function FleetTab({
       const e = err as {
         response?: { status?: number; data?: { detail?: string } };
       };
-      if (e?.response?.status === 403) {
+      if (isPasswordStepRefusal(e?.response?.status)) {
         // The response alone, so a 403 without a detail still says why
         // instead of axios's "Request failed with status code 403".
         setDeletePwError(
           formatApiError(
             { response: e.response },
-            "Current password incorrect.",
+            e?.response?.status === 403
+              ? "Current password incorrect."
+              : "Delete failed. Try again.",
           ),
         );
       } else {
@@ -1080,11 +1089,13 @@ export function FleetTab({
       const e = err as {
         response?: { status?: number; data?: { detail?: string } };
       };
-      if (e?.response?.status === 403) {
+      if (isPasswordStepRefusal(e?.response?.status)) {
         setPermanentDeletePwError(
           formatApiError(
             { response: e.response },
-            "Current password incorrect.",
+            e?.response?.status === 403
+              ? "Current password incorrect."
+              : "Permanent delete failed. Try again.",
           ),
         );
       } else {
