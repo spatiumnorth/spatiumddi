@@ -24,7 +24,9 @@ from app.models.network import (
     NetworkFdbEntry,
     NetworkInterface,
 )
+from app.services.ai.address_args import OptionalIpArg
 from app.services.ai.tools.base import register_tool
+from app.services.ai.uuid_args import OptionalUuidArg
 from app.services.audit_redact import redact_audit_value
 from app.services.ipam.probe_policy import check_probe_target
 from app.services.oui import is_voip_phone_vendor, lookup_vendor
@@ -37,7 +39,7 @@ class ListDevicesArgs(BaseModel):
         default=None,
         description="Filter by device_type: router / switch / ap / firewall / l3_switch / other.",
     )
-    space_id: str | None = Field(
+    space_id: OptionalUuidArg = Field(
         default=None,
         description="Filter by IPSpace UUID — only devices bound to this space.",
     )
@@ -223,7 +225,7 @@ async def list_alert_rules(
 
 
 class GetAuditHistoryArgs(BaseModel):
-    user_id: str | None = Field(default=None, description="Filter by acting user UUID.")
+    user_id: OptionalUuidArg = Field(default=None, description="Filter by acting user UUID.")
     resource_type: str | None = Field(
         default=None,
         description="Filter by resource type — e.g. 'subnet', 'dns_zone', 'ai_provider'.",
@@ -305,7 +307,7 @@ async def get_audit_history(
 
 
 class FindSwitchportArgs(BaseModel):
-    ip: str | None = Field(
+    ip: OptionalIpArg = Field(
         default=None,
         description=(
             "IPv4 / IPv6 address to look up. Resolved to a MAC via "

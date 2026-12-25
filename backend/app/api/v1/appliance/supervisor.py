@@ -10509,6 +10509,7 @@ async def reveal_appliance_kubeconfig(
     from app.core.crypto import decrypt_str  # noqa: PLC0415
 
     def _audit_denied(reason: str, *, row: Appliance | None = None) -> None:
+        note_denial_audited()
         db.add(
             AuditLog(
                 user_id=current_user.id,
