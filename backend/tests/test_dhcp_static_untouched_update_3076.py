@@ -190,7 +190,7 @@ async def test_other_spellings_of_the_stored_values_are_not_a_change(
         json={
             "mac_address": "02-98-14-00-00-21".upper(),
             "ip_address": " 10.61.0.20 ",
-            "hostname": "ST-A.",
+            "hostname": "st-a.",
             "description": "kept",
             "client_id": "",
         },

@@ -315,9 +315,12 @@ async def preview_reprovision(
             f"({clash.ip_address}, scope {clash.scope_id}).",
         )
 
-    if hostname is not None and hostname.strip():
+    # A typed name keeps its case (#5335). The dialog's field starts as the
+    # lease's own name and sends it back untouched: that one is a client's name,
+    # folded like any other.
+    if hostname is not None and hostname.strip() not in ("", (lease.hostname or "").strip()):
         try:
-            new_name = validate_hostname(hostname)
+            new_name = validate_hostname(hostname, preserve_case=True)
         except ValueError as exc:
             raise ReprovisionError(422, str(exc)) from exc
     else:
@@ -381,10 +384,11 @@ async def preview_reprovision(
     zone = await db.get(DNSZone, zone_id) if zone_id else None
     if new_name and zone is not None:
         zone_name = zone.name.rstrip(".")
-        plan.fqdn = f"{new_name}.{zone_name}"
+        # The reservation keeps the case typed (#5335); DNS names are lowercase.
+        plan.fqdn = f"{new_name.lower()}.{zone_name}"
         clash_q = select(DNSRecord).where(
             DNSRecord.zone_id == zone.id,
-            func.lower(DNSRecord.name) == new_name,
+            func.lower(DNSRecord.name) == new_name.lower(),
             DNSRecord.record_type.in_(("A", "AAAA", "CNAME")),
         )
         for rec in (await db.execute(clash_q)).scalars().all():
