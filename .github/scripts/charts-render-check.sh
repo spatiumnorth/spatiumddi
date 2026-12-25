@@ -184,6 +184,29 @@ mkdir -p "$KUBECONFORM_CACHE"
 # Word-split on purpose (simple flags only).
 POSTURE_ARGS=""
 
+# A custom resource is looked up in the default location first, and that 404 is
+# never cached, so every run still asks GitHub raw and now and then gets an
+# error back. Only such a download failure is tried again; a finding is not.
+schema_check() { # file
+    local out rc try
+    for try in 1 2 3; do
+        rc=0
+        out="$(kubeconform -strict -summary \
+            -kubernetes-version "$K8S_VERSION" \
+            -schema-location default \
+            -schema-location "$CRD_SCHEMAS" \
+            -skip CustomResourceDefinition,Route,SecurityContextConstraints \
+            -cache "$KUBECONFORM_CACHE" \
+            "$1" 2>&1)" || rc=$?
+        [ "$rc" -ne 0 ] && [ "$try" -lt 3 ] \
+            && grep -q "failed downloading schema" <<<"$out" || break
+        echo "   schema download failed, trying again ($try)"
+        sleep $((try * 10))
+    done
+    printf '%s\n' "$out"
+    return "$rc"
+}
+
 render() { # name chart [helm --set args...]
     local name="$1" chart="$2"; shift 2
     local file="$OUT/$name.yaml"
@@ -198,13 +221,7 @@ render() { # name chart [helm --set args...]
     # the kind. Every CR *instance* (the ``Cluster``) is still checked.
     # Route and SecurityContextConstraints (#3852, OpenShift only) have no schema
     # in either location above; chart-openshift.py asserts on them instead.
-    kubeconform -strict -summary \
-        -kubernetes-version "$K8S_VERSION" \
-        -schema-location default \
-        -schema-location "$CRD_SCHEMAS" \
-        -skip CustomResourceDefinition,Route,SecurityContextConstraints \
-        -cache "$KUBECONFORM_CACHE" \
-        "$file" || failures=$((failures + 1))
+    schema_check "$file" || failures=$((failures + 1))
     python3 "$ROOT/.github/scripts/chart-no-besteffort.py" "$file" || failures=$((failures + 1))
     # #4648 — a repeated env name renders fine and is refused at apply time.
     python3 "$ROOT/.github/scripts/chart-env-unique.py" "$file" || failures=$((failures + 1))
