@@ -49,12 +49,14 @@ def run_scan_task(self: Any, scan_id_str: str) -> dict[str, str]:
         # can legitimately be invisible for >10s (Copilot review of #510). 8
         # retries at 1,2,4,8,16,30,30,30s cover ~2min before we conclude the
         # caller's transaction rolled back (nothing, and no stuck row, to run).
-        countdown = min(2**self.request.retries, 30)
-        try:
-            raise self.retry(exc=exc, countdown=countdown) from exc
-        except self.MaxRetriesExceededError:
+        # Looked at here: retry(exc=exc) raises ``exc`` itself once the retries
+        # are used up, so no MaxRetriesExceededError would arrive (#6363). The
+        # count includes the turns a subnet scan waited.
+        if self.request.retries >= self.max_retries:
             logger.warning("nmap_run_scan_never_appeared", scan_id=scan_id_str)
             return {"scan_id": scan_id_str, "status": "missing"}
+        countdown = min(2**self.request.retries, 30)
+        raise self.retry(exc=exc, countdown=countdown) from exc
     if outcome == "deferred":
         raise self.retry(countdown=QUEUE_RETRY_SECONDS, max_retries=_MAX_QUEUE_DEFERS)
     return {"scan_id": scan_id_str}

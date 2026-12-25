@@ -140,7 +140,9 @@ async def get_logs(name: str, tail: int = 200) -> dict[str, str]:
         # Read back past the window so a key the window starts inside is
         # recognised by its BEGIN line; trimmed to ``tail`` after redacting.
         requested = tail + LOG_CONTEXT_LINES
-        text = get_container_logs(name, tail=requested)
+        # In a worker thread: up to two synchronous kubeapi reads (the pod
+        # list, to pick the container, then the log).
+        text = await asyncio.to_thread(get_container_logs, name, tail=requested)
     except DockerUnavailableError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc))
     return {"name": name, "tail": redact_log_tail(text, tail, requested=requested)}

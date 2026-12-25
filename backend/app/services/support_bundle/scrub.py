@@ -43,6 +43,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from app.config import settings
+from app.core.log_mask import QUERY_TOKEN_RE, QUERY_TOKEN_REPLACEMENT
 
 # ── Address space for synthetic values ──────────────────────────────────
 #
@@ -83,7 +84,7 @@ _KEYWORD_CREDENTIAL_RE = re.compile(
     # The key: any prefix (``PG``, ``POSTGRES_``, ``client_``, ``db.``),
     # ending in a credential word.
     r"(?P<key>[\w.-]*?(?:password|passwd|passphrase|pwd|secret|"
-    r"(?:secret|api|access|private)[_-]?key|(?:auth|access|refresh)[_-]?token))"
+    r"(?:secret|api|access|private|agent)[_-]?key|(?:auth|access|refresh)[_-]?token))"
     # Separator, with the closing quote of a JSON key (escaped or not).
     r"(?P<sep>\\?[\"']?[ \t]*[:=][ \t]*)"
     # Not a value already redacted (a second pass must not count it again),
@@ -147,6 +148,19 @@ _SECRET_VALUE_PATTERNS: tuple[
         "jwt",
         re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
         f"{_REDACTED}:jwt",
+    ),
+    # The product's own API token: a fixed prefix and nothing benign looks
+    # like it. No word boundary in front, so ``Bearer%20sddi_…`` is caught.
+    ("api-token", re.compile(r"sddi_[A-Za-z0-9_\-]{20,}"), f"{_REDACTED}:api-token"),
+    # ``?token=`` in a logged request line (a firewall feed's poll URL, the
+    # nmap scan stream). The value has no shape of its own.
+    ("url-token", QUERY_TOKEN_RE, QUERY_TOKEN_REPLACEMENT),
+    # A TSIG secret as BIND writes it: ``secret "…";``. The closing ``;`` is
+    # required, so prose that quotes a secret's NAME is left alone.
+    (
+        "bind-secret",
+        re.compile(r"(secret[ \t]+\\?\")[^\"\\\n\[]+(?=\\?\"[ \t]*;)"),
+        rf"\1{_REDACTED}",
     ),
     # Credentials embedded in a URL's userinfo. Found by testing rather
     # than by reading: DATABASE_URL ships as

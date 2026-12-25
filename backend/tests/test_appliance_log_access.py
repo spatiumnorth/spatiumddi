@@ -20,6 +20,7 @@ from app.api.v1.appliance import containers as containers_route
 from app.api.v1.appliance import diagnostics as diagnostics_route
 from app.core.security import create_access_token, hash_password
 from app.models.auth import Group, Role, User
+from app.services.appliance.containers import LogSource
 
 DSN_LINE = "connecting to postgresql+asyncpg://spatium:hunter2-db-pass@db:5432/spatiumddi"
 PEM_BLOCK = (
@@ -272,7 +273,9 @@ def test_the_diagnostic_bundle_redacts_a_key_split_by_the_tail(
     text = "\n".join((*KEY_BODY, "-----END PRIVATE KEY-----", "host=db password=bundlepw"))
     monkeypatch.setattr(diag_svc, "list_log_sources", lambda: [])
     monkeypatch.setattr(
-        diag_svc, "list_containers", lambda: [SimpleNamespace(name="api-0", is_spatium=True)]
+        diag_svc,
+        "list_containers",
+        lambda: [SimpleNamespace(name="api-0", is_spatium=True, log_sources=(LogSource(),))],
     )
     monkeypatch.setattr(diag_svc, "get_container_logs", lambda _n, tail=500: text)
     monkeypatch.setattr(diag_svc, "run_self_test", lambda: None)
@@ -376,7 +379,9 @@ def test_a_tail_whose_key_began_before_the_context_is_dropped() -> None:
     assert OPEN_KEY_BODY[-1] in redact_log_tail(text, 3, requested=100)
 
 
-def test_the_bundle_pod_log_is_read_with_context(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_bundle_pod_log_is_read_with_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The bundle's 500-line pod tail is read with context and trimmed after
     redacting, like the one-shot views."""
     import io
@@ -395,7 +400,9 @@ def test_the_bundle_pod_log_is_read_with_context(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(diag_svc, "list_log_sources", lambda: [])
     monkeypatch.setattr(
-        diag_svc, "list_containers", lambda: [SimpleNamespace(name="api-0", is_spatium=True)]
+        diag_svc,
+        "list_containers",
+        lambda: [SimpleNamespace(name="api-0", is_spatium=True, log_sources=(LogSource(),))],
     )
     monkeypatch.setattr(diag_svc, "get_container_logs", _logs)
     monkeypatch.setattr(diag_svc, "run_self_test", lambda: None)
@@ -462,10 +469,14 @@ def test_the_diagnostic_bundle_hides_a_short_last_key_line(
     log_lines = SHORT_KEY_LOG.split("\n")
     monkeypatch.setattr(diag_svc, "list_log_sources", lambda: [])
     monkeypatch.setattr(
-        diag_svc, "list_containers", lambda: [SimpleNamespace(name="api-0", is_spatium=True)]
+        diag_svc,
+        "list_containers",
+        lambda: [SimpleNamespace(name="api-0", is_spatium=True, log_sources=(LogSource(),))],
     )
     monkeypatch.setattr(
-        diag_svc, "get_container_logs", lambda _n, tail=500: "\n".join(log_lines[-tail:])
+        diag_svc,
+        "get_container_logs",
+        lambda _n, tail=500: "\n".join(log_lines[-tail:]),
     )
     monkeypatch.setattr(diag_svc, "run_self_test", lambda: None)
     monkeypatch.setattr(diag_svc, "_format_self_test_report", lambda _r: "ok")
@@ -477,7 +488,9 @@ def test_the_diagnostic_bundle_hides_a_short_last_key_line(
 
 
 @pytest.mark.parametrize("trailing_newline", [False, True])
-def test_a_short_last_key_line_that_ends_the_text_is_removed(trailing_newline: bool) -> None:
+def test_a_short_last_key_line_that_ends_the_text_is_removed(
+    trailing_newline: bool,
+) -> None:
     from app.services.support_bundle.scrub import redact_secrets
 
     text = SHORT_KEY_LOG + ("\n" if trailing_newline else "")
@@ -533,7 +546,12 @@ def test_a_short_word_with_a_different_prefix_is_kept() -> None:
     from app.services.support_bundle.scrub import redact_secrets
 
     text = "\n".join(
-        ("-----BEGIN PRIVATE KEY-----", *OPEN_KEY_BODY[:2], "INFO done", "kernel: eth0 up")
+        (
+            "-----BEGIN PRIVATE KEY-----",
+            *OPEN_KEY_BODY[:2],
+            "INFO done",
+            "kernel: eth0 up",
+        )
     )
     out = redact_secrets(text)[0].split("\n")
     assert out[-2:] == ["INFO done", "kernel: eth0 up"]

@@ -4,6 +4,7 @@ from typing import TextIO
 import structlog
 
 from app.config import settings
+from app.core.log_mask import install_access_log_mask
 
 #: Marks the root handler ``configure_logging`` installed, so a second call
 #: (a test re-running the lifespan, a Celery ``setup_logging`` after an
@@ -123,6 +124,8 @@ def configure_logging(
             existing.close()
     root.addHandler(handler)
     root.setLevel(level_no)
+    # uvicorn's access log keeps its own handler, so it is filtered at the logger.
+    install_access_log_mask()
 
     # httpx logs every request line, full URL included, at INFO, and a URL can
     # carry a credential. Warnings and errors only, at every ``LOG_LEVEL``,

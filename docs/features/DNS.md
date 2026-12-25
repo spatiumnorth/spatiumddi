@@ -955,7 +955,7 @@ DNSServerOptions.tcp_clients: int | null            -- optional; max simultaneou
 DNSServerOptions.clients_per_query: int | null      -- optional; starting per-query duplicate-client cap
 DNSServerOptions.max_clients_per_query: int | null  -- optional; ceiling for clients_per_query
 DNSServerOptions.recursive_clients: int | null      -- optional; "recursive-clients" cap on simultaneous recursive lookups
-DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-answer-enable yes;" (answer from expired cache)
+DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-cache-enable yes;" + "stale-answer-enable yes;" (keep expired records and answer from them)
 DNSServerOptions.stale_answer_ttl: int | null       -- optional; "stale-answer-ttl", only rendered while serve-stale is on
 DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl", only rendered while serve-stale is on
 ```
@@ -1915,6 +1915,12 @@ stays as the agent-wide override for groups that set nothing. `unlimited` and `0
 BIND 9.21.21+ stops honouring them and falls back to 90 % of physical memory,
 so the agent ignores them (logging `bind9_max_cache_size_ignored`) and keeps
 the derived ceiling. Use an explicit size.
+
+With **serve-stale** on, named also keeps records past their TTL, for
+`max-stale-ttl` (BIND's default is 1 day when the field is empty), inside the
+same ceiling. It does not raise the ceiling, but a busy resolver holds more and
+so sits closer to it. The compose stack, the umbrella chart and the appliance
+all set a memory limit by default, so the ceiling above applies there.
 
 ### 8.1 Content filtering / family filter (issue #878)
 
