@@ -54,6 +54,30 @@ class PodActionRefusedError(Exception):
     """
 
 
+@dataclass(frozen=True)
+class LogSource:
+    """One log a pod has: a container's, or a crashed container's previous one.
+
+    ``suffix`` is what a bundle puts between the pod's name and ``.log``: empty
+    for the pod's main container (:func:`_pick_log_container`), ``.<container>``
+    for every other one, init containers included, and ``.previous`` after that
+    for the run that ended before a restart.
+    """
+
+    suffix: str = ""
+    container: str | None = None
+    previous: bool = False
+
+    def read_args(self) -> dict[str, Any]:
+        """What :func:`get_container_logs` needs to read this log."""
+        args: dict[str, Any] = {}
+        if self.container is not None:
+            args["container"] = self.container
+        if self.previous:
+            args["previous"] = True
+        return args
+
+
 @dataclass
 class ContainerSummary:
     """Pod summary in a docker-shape (name/image/state/status/
@@ -76,6 +100,7 @@ class ContainerSummary:
     started_at: datetime | None
     is_spatium: bool
     component: str  # workload label (api/worker/frontend/…) — #416 log picker
+    log_sources: tuple[LogSource, ...] = (LogSource(),)
 
 
 def _pod_component(pod: dict[str, Any]) -> str:
@@ -184,6 +209,7 @@ def _parse_pod_to_summary(pod: dict[str, Any]) -> ContainerSummary:
         started_at=started_at,
         is_spatium=is_spatium,
         component=_pod_component(pod),
+        log_sources=_pod_log_sources(pod),
     )
 
 
@@ -286,6 +312,30 @@ def _pick_log_container(pod: dict[str, Any], prefer: str | None = None) -> str |
     return names[0]
 
 
+def _pod_log_sources(pod: dict[str, Any]) -> tuple[LogSource, ...]:
+    """Every log of a pod, the main container's first."""
+    spec = pod.get("spec") or {}
+    regular = [c["name"] for c in spec.get("containers") or [] if c.get("name")]
+    if not regular:
+        return (LogSource(),)
+    main = _pick_log_container(pod) or regular[0]
+    inits = [c["name"] for c in spec.get("initContainers") or [] if c.get("name")]
+    status = pod.get("status") or {}
+    restarted = {
+        cs.get("name")
+        for key in ("containerStatuses", "initContainerStatuses")
+        for cs in status.get(key) or []
+        if (cs.get("restartCount") or 0) > 0
+    }
+    out: list[LogSource] = []
+    for name in [main, *(n for n in inits + regular if n != main)]:
+        suffix = "" if name == main else f".{name}"
+        out.append(LogSource(suffix, name))
+        if name in restarted:
+            out.append(LogSource(f"{suffix}.previous", name, previous=True))
+    return tuple(out)
+
+
 def _default_log_container(name: str) -> str | None:
     """Default log container for a bare pod name (the Pods-tab path), so a
     multi-container pod doesn't 400. None if the pod isn't found / single."""
@@ -369,14 +419,23 @@ def get_container_logs(
     tail: int = 200,
     since_seconds: int | None = None,
     container: str | None = None,
+    previous: bool = False,
 ) -> str:
     """Return the last ``tail`` log lines (or lines since N seconds ago).
+
+    With no ``container``, a multi-container pod's main one is read.
+    ``previous`` reads the run that ended before the container's last restart.
 
     Decoded UTF-8 with replacement for binary fragments. Truncated at
     ``tail`` lines server-side so response is bounded.
     """
+    if container is None:
+        container = _default_log_container(name)
+    earlier: dict[str, Any] = {"previous": True} if previous else {}
     try:
-        body = k8s.get_pod_logs(name, tail=tail, since_seconds=since_seconds, container=container)
+        body = k8s.get_pod_logs(
+            name, tail=tail, since_seconds=since_seconds, container=container, **earlier
+        )
     except k8s.KubeapiUnavailableError as exc:
         raise DockerUnavailableError(str(exc)) from exc
     return body
@@ -432,6 +491,7 @@ async def stream_container_logs(
 __all__ = [
     "ContainerSummary",
     "DockerUnavailableError",
+    "LogSource",
     "PodActionRefusedError",
     "container_action",
     "get_container_logs",
