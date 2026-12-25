@@ -6098,6 +6098,7 @@ export function ZoneDetailView({
               <Pager
                 page={recordPage}
                 total={recordsTotal}
+                answered={recordsPage !== undefined && !isFetching}
                 pageSize={recordPageSize}
                 onChange={setRecordPage}
               />
@@ -6574,6 +6575,7 @@ export function ZoneDetailView({
             <Pager
               page={recordPage}
               total={recordsTotal}
+              answered={recordsPage !== undefined && !isFetching}
               pageSize={recordPageSize}
               onChange={setRecordPage}
             />
@@ -11728,6 +11730,7 @@ export function RecordsTab({
           <Pager
             page={groupRecordPage}
             total={recordsTotal}
+            answered={groupRecordsPage !== undefined && !groupRecordsFetching}
             pageSize={groupRecordPageSize}
             onChange={setGroupRecordPage}
           />
@@ -11964,6 +11967,7 @@ export function RecordsTab({
       <Pager
         page={groupRecordPage}
         total={recordsTotal}
+        answered={groupRecordsPage !== undefined && !groupRecordsFetching}
         pageSize={groupRecordPageSize}
         onChange={setGroupRecordPage}
       />
@@ -14121,7 +14125,11 @@ export function BlocklistDetail({
   const [excDomain, setExcDomain] = useState("");
   const [excReason, setExcReason] = useState("");
 
-  const { data: page, error: entriesError } = useQuery({
+  const {
+    data: page,
+    error: entriesError,
+    isFetching: entriesFetching,
+  } = useQuery({
     queryKey: ["dns-blocklist-entries", list.id, q, limit, offset],
     queryFn: () =>
       dnsBlocklistApi.listEntries(list.id, {
@@ -14130,6 +14138,13 @@ export function BlocklistDetail({
         offset,
       }),
   });
+  // Removing the last entry of the last page would otherwise leave the list on
+  // a page past its end, reading "No entries" (#6551; `Pager` has the rule
+  // for the other lists). Waits for the answer of this page's own read.
+  useEffect(() => {
+    if (page && !entriesFetching && offset > 0 && offset >= page.total)
+      setOffset(Math.max(0, Math.ceil(page.total / limit) - 1) * limit);
+  }, [page, entriesFetching, offset, limit]);
   const { data: exceptionsData, error: exceptionsError } = useQuery({
     queryKey: ["dns-blocklist-exceptions", list.id],
     queryFn: () => dnsBlocklistApi.listExceptions(list.id),
