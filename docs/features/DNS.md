@@ -2737,6 +2737,48 @@ unrelated edit.
   segment, using only letters, digits, `.`, `_`, `-` and `/`: the path sits
   inside `"…"` in `named.conf`.
 
+A zone also takes two BIND-only options (#3582), both null by default, which
+leave the zone's `zone { … }` statement exactly as it was:
+
+- **`check_names`** (`fail` / `warn` / `ignore`) renders `check-names` and is the
+  mode the agent runs `named-checkzone -k` with, so validation matches what named
+  will do. `warn` and `ignore` also stop the record API refusing a host name
+  BIND's default `fail` would (an underscore in an A record). Use it for zones
+  imported with names that break RFC 952 / 1123.
+- **`max_records_per_type`** renders `max-records-per-type`. BIND 9.20 defaults it
+  to 100 and does not load a zone with more records of one type at one name; the
+  zone then answers SERVFAIL. `named-checkzone` does not apply the limit. The
+  effective limit is the zone's value, else 100; `0` means no limit. It is counted
+  per view, and only in a group with a BIND9 server (or no server yet).
+
+**The settings and the stored records have to agree**, because named keeps serving
+a zone it has loaded and only refuses it at its next start. So:
+
+- A zone edit that **tightens** either setting (`check_names` back to `fail` from
+  `warn` / `ignore`, or a lower limit, including clearing a raised one) answers
+  422 with the first records or names in the way and how many there are. Fix or
+  delete those records first. An edit that leaves the settings as they are is
+  never held up.
+- Writes that would break the current settings are refused (422): record create,
+  bulk create, rename, view move, scheduled changes, the Copilot, template apply,
+  delegation, zone-file and spreadsheet import into a zone, IPAM addresses and
+  aliases, and a zone move that would merge views past the limit.
+- A **Trash restore** of a record its zone would no longer load is a conflict
+  (409); a batch restore with `skip_conflicts` takes what fits. A zone restored
+  whole keeps the settings it was deleted with.
+- Writers that ask nobody **leave the record out** and log it: DDNS and other
+  background IPAM syncs, DNS pool members past the limit (audited as a skipped
+  render), and the server importers (listed under skipped; raise the limit, then
+  import the zone file into the zone).
+- Not guarded: records written by the Tailscale, NetBird and Kubernetes mirrors,
+  and ACME challenges. The agent holds back a zone whose new file is over the
+  limit and keeps serving the last good copy. A restored backup is taken as it is.
+
+The agent also re-checks a zone whose setting was tightened while its file stayed
+the same, and reports it as held back, so the mismatch shows before a restart.
+
+Both are refused on a group that holds a non-BIND9 server.
+
 A zone's own `allow_query`, `allow_transfer`, `also_notify` and
 `notify_enabled` go through the same checks on zone create and update (#1316),
 with the same only-changed-values rule on update. They render into the zone's
@@ -3117,8 +3159,18 @@ The renderer picks **one** clause per zone by what the ACL needs:
   ```
 
   `name_scope` maps to the ruletype (`zonesub` / `subdomain` / `name` /
-  `wildcard` / `self`); a name is required for the last four. `record_types`
+  `wildcard` / `self` / `selfsub` / `selfwild`); a name is required for
+  `subdomain`, `name`, `wildcard` and `self`. `record_types`
   becomes the trailing type list (omitted ⇒ BIND's standard set).
+
+  `selfsub` and `selfwild` (#3582) match on the signing key's own name, which
+  must sit inside the zone: `selfsub` lets the key update that name and
+  everything under it, `selfwild` everything under it but not the name itself
+  (checked against a live BIND 9.20 with `nsupdate`). They take no name. BIND
+  ignores the rule's name field for the `self` family and refuses one that is
+  not the identity, so the renderer always writes `.`. `tcp-self`, `6to4-self`
+  and `external` are deliberately not offered: the first two trust a TCP source
+  address and `external` needs a separate authorisation daemon.
 
 Either way the internal loopback grant is always kept so control-plane
 record ops keep flowing, and every TSIG key in the bundle renders a

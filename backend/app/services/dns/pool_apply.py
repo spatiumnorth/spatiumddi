@@ -29,6 +29,7 @@ from app.core.dns_names import bind_check_names_error
 from app.models.audit import AuditLog
 from app.models.dns import DNSPool, DNSPoolMember, DNSRecord, DNSZone
 from app.services.dns.cname_conflict import describe_cname_conflict, find_cname_conflict
+from app.services.dns.record_limits import record_limit_error, with_check_names_hint
 from app.services.dns.record_ops import enqueue_record_op
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.zone_synthesis import unauthored_zone_error
@@ -78,9 +79,13 @@ async def pool_name_refusal(
     and hold it on its last good copy, so a pool must not write such a row.
     """
     fqdn = zone.name if record_name == "@" else f"{record_name}.{zone.name}"
-    err = bind_check_names_error(record_type, fqdn, None, origin=zone.name, check_target=False)
+    err = (
+        None
+        if zone.check_names in ("warn", "ignore")  # #3582: the zone loads it
+        else bind_check_names_error(record_type, fqdn, None, origin=zone.name, check_target=False)
+    )
     if err is not None:
-        return 422, err
+        return 422, with_check_names_hint(err)
     other = await find_cname_conflict(
         db, zone.id, view_id=None, name=record_name, record_type=record_type
     )
@@ -212,6 +217,22 @@ async def apply_pool_state(
             and member_family_refusal(pool.record_type, member.address) is None
         )
         rec = existing_by_member.get(str(member.id))
+
+        # #3582 — a member past the zone's max-records-per-type is left out:
+        # named would not load the zone holding it.
+        if should_render and (
+            rec is None or rec.name != pool.record_name or rec.record_type != pool.record_type
+        ):
+            over = await record_limit_error(
+                db,
+                zone,
+                pool.record_type,
+                pool.record_name,
+                exclude_id=rec.id if rec is not None else None,
+            )
+            if over is not None:
+                await _note_render_skipped(db, pool, zone, 422, over)
+                should_render = False
 
         if should_render and rec is None:
             await _create_pool_record(db, zone, pool, member)

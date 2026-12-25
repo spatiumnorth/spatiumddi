@@ -3248,6 +3248,23 @@ function ZoneModalForm({
   const [forwardTlsHostname, setForwardTlsHostname] = useState(
     zone?.forward_tls_hostname ?? "",
   );
+  // #3582 — BIND's per-zone check-names and max-records-per-type. Only a BIND9
+  // server applies them, so the fields are offered (and sent) for an
+  // all-BIND9 group; the API refuses them on any other driver.
+  const bindZoneOptions =
+    zoneType !== "forward" &&
+    groupDrivers.every((d) => d === "bind9") &&
+    !technitiumApi;
+  const [checkNames, setCheckNames] = useState(zone?.check_names ?? "");
+  const [maxRecords, setMaxRecords] = useState(
+    zone?.max_records_per_type != null ? String(zone.max_records_per_type) : "",
+  );
+  const maxRecordsText = maxRecords.trim();
+  const maxRecordsErr =
+    maxRecordsText !== "" &&
+    !(/^\d+$/.test(maxRecordsText) && Number(maxRecordsText) <= 1_000_000)
+      ? "Enter a whole number from 0 to 1000000 (0 = no limit), or leave empty for BIND's default of 100."
+      : null;
   const transportChoices = zoneTransportOptions(groupDrivers);
   // A stored transport this group can no longer offer stays visible.
   if (!transportChoices.includes(forwardTransport)) {
@@ -3401,6 +3418,15 @@ function ZoneModalForm({
       payload.forward_tls_hostname =
         forwardTransport === "do53" ? null : forwardTlsHostname.trim() || null;
     }
+    if (bindZoneOptions) {
+      if (maxRecordsErr) {
+        setError(maxRecordsErr);
+        return;
+      }
+      payload.check_names = checkNames || null;
+      payload.max_records_per_type =
+        maxRecordsText === "" ? null : Number(maxRecordsText);
+    }
     if (zoneType === "secondary" || zoneType === "stub") {
       const masters = mastersText
         .split(/[,\s]+/)
@@ -3452,6 +3478,8 @@ function ZoneModalForm({
       forward_transport: z.forward_transport ?? "do53",
       forward_tls_hostname: z.forward_tls_hostname ?? null,
       masters: z.masters ?? [],
+      check_names: z.check_names ?? null,
+      max_records_per_type: z.max_records_per_type ?? null,
       master_options: z.master_options ?? {},
     });
     const was = zoneWas(zone);
@@ -3787,6 +3815,43 @@ function ZoneModalForm({
             initiallyEnabled={zone.dnssec_enabled}
           />
         )}
+        {bindZoneOptions && (
+          <div className="grid grid-cols-2 gap-3">
+            <Field
+              label="Check names"
+              hint="How BIND treats host names that break RFC 952 / 1123 (an underscore in an A record, say). Default: fail. Going back to fail is refused while the zone holds such names."
+            >
+              <select
+                className={inputCls}
+                value={checkNames}
+                onChange={(e) => setCheckNames(e.target.value)}
+              >
+                <option value="">Default (fail)</option>
+                <option value="warn">warn — load, log a warning</option>
+                <option value="ignore">ignore — load silently</option>
+                <option value="fail">fail — refuse the zone</option>
+              </select>
+            </Field>
+            <Field
+              label="Max records per type"
+              hint="Most records of one type at one name BIND will load. Empty = BIND's default (100); 0 = no limit. A write past it is refused, and so is a value below what a name already holds."
+            >
+              <input
+                className={inputCls}
+                inputMode="numeric"
+                value={maxRecords}
+                onChange={(e) => setMaxRecords(e.target.value)}
+                placeholder="100"
+                aria-invalid={maxRecordsErr ? true : undefined}
+              />
+              {maxRecordsErr && (
+                <FormError className="text-xs mt-0.5">
+                  {maxRecordsErr}
+                </FormError>
+              )}
+            </Field>
+          </div>
+        )}
         {(statisticsOffered || statistics) && (
           <Field label="Statistics">
             <label className="flex cursor-pointer items-start gap-2">
@@ -3861,7 +3926,9 @@ function ZoneModalForm({
             />
           </Field>
         )}
-        {error && <FormError className="text-sm">{error}</FormError>}
+        {error && (
+          <FormError className="break-words text-sm">{error}</FormError>
+        )}
         <Btns
           onClose={onClose}
           pending={mut.isPending}

@@ -63,6 +63,7 @@ from app.services.dns import dnssec_policy_support, technitium_api_scope
 from app.services.dns.dnssec_signers import SIGNING_DRIVERS, lock_group, signing_server_count
 from app.services.dns.named_conf_validation import is_name_reference, key_reference
 from app.services.dns.pool_geo import EXTERNAL_IMPORT_SOURCE, build_geo_steering
+from app.services.dns.record_limits import effective_max_records_per_type, rrsets_over_limit
 from app.services.dns.record_ops import (
     clear_dnssec_key_state,
     count_queued_zone_ops,
@@ -887,6 +888,26 @@ async def assemble_move_plan(
             plan.views_refusal = (
                 f"Group {target_group.name!r} has a view of the same name, so the "
                 f"zone would stay scoped to it there. {unservable}"
+            )
+
+    # ── A name past the limit once views merge (#3582, a refusal) ──
+    # Records whose view the move clears become shared and count in every view,
+    # and a group with no BIND9 server never applied the limit.
+    merges = bool(plan.records_widened or plan.records_cleared_inert)
+    applies = not plan.target_drivers or "bind9" in plan.target_drivers
+    unlimited_before = bool(plan.source_drivers) and "bind9" not in plan.source_drivers
+    if applies and (merges or unlimited_before) and not plan.views_refusal:
+        limit = effective_max_records_per_type(zone)
+        over = await rrsets_over_limit(
+            db, zone.id, limit, view_map={v: _resolve(v)[1] for v in source_views}
+        )
+        if over:
+            name, rtype, count = over[0]
+            plan.views_refusal = (
+                f"In group {target_group.name!r}, {name!r} would hold {count} {rtype} "
+                f"records ({len(over)} such name(s)), and BIND refuses to load a zone with "
+                f"more than {limit} of one type at one name. Raise max_records_per_type on "
+                "the zone, or remove records first."
             )
 
     # ── Records the target's driver cannot serve (#5827, a refusal) ──

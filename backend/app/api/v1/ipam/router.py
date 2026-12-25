@@ -99,6 +99,7 @@ from app.services.dns.ddns import (
     resolve_effective_ddns,
     resolve_effective_ddns_for_block,
 )
+from app.services.dns.record_limits import record_limit_error
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.dns.sync_check import (
     address_own_forward_zone_id,
@@ -2723,6 +2724,8 @@ async def _create_alias_records(
                 await _alias_duplicate_detail(db, dup, rtype, f"{name}.{zone_domain}"),
             )
         value = primary_fqdn if rtype == "CNAME" else str(ip.address)
+        if limit_err := await record_limit_error(db, zone, rtype, name):
+            raise HTTPException(status_code=422, detail=f"alias '{name}': {limit_err}")
         rec = DNSRecord(
             zone_id=effective_zone_id,
             name=name,
@@ -2933,6 +2936,26 @@ def _invalidate_ip_dns_cache(rec: DNSRecord, ip: IPAddress | None) -> None:
             ip.fqdn = None
             ip.forward_zone_id = None
             ip.dns_record_id = None
+
+
+async def _rrset_full(
+    db: AsyncSession, zone: DNSZone, ip: IPAddress, owner: str, rtype: str
+) -> str | None:
+    """Why ``ip``'s host record cannot be added at ``owner`` without passing the
+    zone's max-records-per-type, else None (#3582)."""
+    own = await db.execute(
+        select(DNSRecord.id)
+        .where(
+            DNSRecord.zone_id == zone.id,
+            DNSRecord.ip_address_id == ip.id,
+            func.lower(DNSRecord.name) == owner,
+            DNSRecord.record_type == rtype,
+        )
+        .limit(1)
+    )
+    if own.first() is not None:
+        return None
+    return await record_limit_error(db, zone, rtype, owner)
 
 
 async def _cname_at(
@@ -3613,6 +3636,32 @@ async def _sync_dns_record(
                     zones=[str(z) for z in dup_zones],
                 )
                 desired_zone_ids = [z for z in desired_zone_ids if z not in dup_zones]
+
+    # #3582 — a zone whose name already holds as many records of this type as
+    # named loads takes no more: hundreds of hosts under one hostname (DHCP
+    # clients all called the same) would otherwise stop the zone being served.
+    # Request paths refuse; Sync DNS and background paths skip that zone and
+    # log. An address that already has its record there is left alone.
+    if ip.hostname != "gateway":
+        for full_id in list(desired_zone_ids):
+            full_zone = zone if full_id == effective_zone_id else await db.get(DNSZone, full_id)
+            if full_zone is None:
+                continue
+            full = await _rrset_full(db, full_zone, ip, owner, forward_rtype)
+            if full is None:
+                continue
+            # Sync DNS (``skip_own_alias``) writes many addresses at once, so
+            # one full name is skipped there, not the whole apply refused.
+            if strict and not skip_own_alias:
+                raise HTTPException(status_code=422, detail=f"hostname: {full}")
+            logger.warning(
+                "ipam_dns_record_skipped_rrset_full",
+                address=str(ip.address),
+                hostname=owner,
+                zone=full_zone.name,
+                detail=full,
+            )
+            desired_zone_ids.remove(full_id)
 
     # Fetch any pre-existing auto-generated A/AAAA for this IP across
     # ALL zones — fanout cleanup needs the full picture. The address

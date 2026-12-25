@@ -237,6 +237,14 @@ from app.services.dns.powerdns_alias import (
     group_can_resolve_alias,
 )
 from app.services.dns.record_identity import describe_identical, find_identical_record
+from app.services.dns.record_limits import (
+    group_applies_zone_options,
+    limit_message,
+    record_limit_error,
+    with_check_names_hint,
+    written_records_limit_refusal,
+    zone_settings_refusal,
+)
 from app.services.dns.record_ops import (
     clear_dnssec_key_state,
     enqueue_dnssec_op,
@@ -607,6 +615,10 @@ _DRIVER_GATED_OPERATIONS: dict[str, frozenset[str]] = {
 VALID_FORWARD_POLICIES = {"first", "only"}
 VALID_DNSSEC = set(DNSSEC_VALIDATION_MODES)
 VALID_NOTIFY = {"yes", "no", "explicit", "master-only", "primary-only"}
+# Per-zone ``check-names`` modes (#3582) and the largest ``max-records-per-type``
+# the API stores (BIND takes a uint32; 0 means unlimited).
+VALID_CHECK_NAMES = {"fail", "warn", "ignore"}
+MAX_RECORDS_PER_TYPE_CEILING = 1_000_000
 VALID_IXFR_FROM_DIFFERENCES = {"yes", "no", "primary", "secondary"}
 VALID_DNSDIST_ACTIONS = {"truncate", "drop"}
 # Upstream forwarding transport (issue #50). No "https" member: BIND has no
@@ -2036,6 +2048,10 @@ class ZoneCreate(BaseModel):
     allow_transfer: list[str] | None = None
     also_notify: list[str] | None = None
     notify_enabled: str | None = None
+    # BIND ``check-names`` (fail | warn | ignore) and ``max-records-per-type``
+    # for this zone (#3582). NULL = BIND's defaults (fail / 100).
+    check_names: str | None = None
+    max_records_per_type: int | None = Field(default=None, ge=0, le=MAX_RECORDS_PER_TYPE_CEILING)
     # Forward-zone fields. Required when ``zone_type == "forward"``;
     # ignored otherwise.
     forwarders: list[str] = []
@@ -2110,6 +2126,13 @@ class ZoneCreate(BaseModel):
             raise ValueError(f"color must be one of {sorted(VALID_ZONE_COLORS)}")
         return v
 
+    @field_validator("check_names")
+    @classmethod
+    def validate_check_names(cls, v: str | None) -> str | None:
+        if v is not None and v not in VALID_CHECK_NAMES:
+            raise ValueError(f"check_names must be one of {sorted(VALID_CHECK_NAMES)}")
+        return v
+
     @field_validator("name")
     @classmethod
     def validate_zone_name(cls, v: str) -> str:
@@ -2149,6 +2172,10 @@ class ZoneUpdate(BaseModel):
     allow_transfer: list[str] | None = None
     also_notify: list[str] | None = None
     notify_enabled: str | None = None
+    # BIND ``check-names`` (fail | warn | ignore) and ``max-records-per-type``
+    # for this zone (#3582). NULL = BIND's defaults (fail / 100).
+    check_names: str | None = None
+    max_records_per_type: int | None = Field(default=None, ge=0, le=MAX_RECORDS_PER_TYPE_CEILING)
     # Dynamic-update (RFC 2136) ACL toggle (issue #641). The ACL rows
     # themselves are managed through the dedicated
     # ``/zones/{id}/update-acl`` endpoint; this flag gates whether they
@@ -2227,6 +2254,13 @@ class ZoneUpdate(BaseModel):
             raise ValueError(f"notify_enabled must be one of {sorted(VALID_NOTIFY)}")
         return v
 
+    @field_validator("check_names")
+    @classmethod
+    def validate_check_names(cls, v: str | None) -> str | None:
+        if v is not None and v not in VALID_CHECK_NAMES:
+            raise ValueError(f"check_names must be one of {sorted(VALID_CHECK_NAMES)}")
+        return v
+
 
 class ZoneNameScopeDetail(BaseModel):
     """Why a zone's name landed in the scope it did (#986).
@@ -2280,6 +2314,8 @@ class ZoneResponse(BaseModel):
     allow_transfer: list[str] | None
     also_notify: list[str] | None
     notify_enabled: str | None
+    check_names: str | None = None
+    max_records_per_type: int | None = None
     forwarders: list[str]
     forward_only: bool
     # #2121 — the forward zone's own upstream transport; not the group's.
@@ -2749,8 +2785,12 @@ def _enforce_bind_check_names(
     *,
     check_owner: bool = True,
     check_target: bool = True,
+    zone: DNSZone | None = None,
 ) -> None:
     """422 a record BIND's default ``check-names`` would refuse (#1378).
+
+    A zone set to ``check-names warn`` or ``ignore`` (#3582) loads the record,
+    so nothing is refused for it.
 
     The RFC 2181 owner rule lets ``_`` into any owner, but BIND refuses a zone
     whose A / AAAA / MX owner, or MX / NS / SRV target, is not a host name —
@@ -2759,6 +2799,8 @@ def _enforce_bind_check_names(
     the API from storing what the group's BIND will not load. The rule lives in
     ``app.core.dns_names.bind_check_names_error``.
     """
+    if zone is not None and zone.check_names in ("warn", "ignore"):
+        return
     err = bind_check_names_error(
         record_type,
         owner_fqdn,
@@ -2768,6 +2810,8 @@ def _enforce_bind_check_names(
         check_target=check_target,
     )
     if err is not None:
+        if zone is not None:
+            err = with_check_names_hint(err)
         raise HTTPException(status_code=422, detail=err)
 
 
@@ -2779,6 +2823,7 @@ def _enforce_bind_check_names_on_edit(
     after_name: str | None,
     before_value: str | None,
     after_value: str | None,
+    zone: DNSZone,
 ) -> None:
     """Apply check-names to an edit, judging only what the edit changes (#1378).
 
@@ -2799,6 +2844,7 @@ def _enforce_bind_check_names_on_edit(
         zone_name,
         check_owner=name_changed,
         check_target=value_changed,
+        zone=zone,
     )
 
 
@@ -5278,6 +5324,8 @@ async def _validated_option_changes(
 #: Technitium forward zone may carry a hostname or DoH URL there, which the
 #: BIND ``ip[@port]`` grammar refuses.
 _ZONE_NAMED_CONF_FIELDS = ("allow_query", "allow_transfer", "also_notify", "notify_enabled")
+#: Zone options only a BIND9 server applies (#3582), refused on any other driver.
+_ZONE_BIND_ONLY_FIELDS = ("check_names", "max_records_per_type")
 
 
 async def _validated_zone_named_conf_fields(
@@ -5308,6 +5356,20 @@ async def _validated_zone_named_conf_fields(
         and (zone is None or v != getattr(zone, k, None))
     }
     cleaned = await _validated_option_changes(group_id, fields, zone, db) if fields else {}
+    # check-names / max-records-per-type are BIND zone options (#3582): no
+    # other driver applies them, so a value there would be stored and ignored.
+    for f in _ZONE_BIND_ONLY_FIELDS:
+        v = changes.get(f)
+        if v is None or (zone is not None and v == getattr(zone, f, None)):
+            continue
+        others = sorted(set(await _group_driver_names(db, group_id)) - {"bind9"})
+        if others:
+            raise HTTPException(
+                422,
+                f"{f} is a BIND9 zone option. This group has a "
+                f"{', '.join(others)} server, which cannot apply it. "
+                "Move that server to its own group, or leave the field empty.",
+            )
     if (
         "allow_transfer" in cleaned
         and "technitium" in await _group_driver_names(db, group_id)
@@ -8469,6 +8531,8 @@ async def update_zone(
             "allow_transfer",
             "also_notify",
             "forward_tls_hostname",
+            "check_names",
+            "max_records_per_type",
         },
         non_nullable={
             "name",
@@ -8543,6 +8607,10 @@ async def update_zone(
         db, zone.group_id, changes.get("zone_type", zone.zone_type), zone
     )
     changes.update(await _validated_zone_named_conf_fields(zone.group_id, changes, zone, db))
+    # #3582 — a tightened check-names / max-records-per-type that the zone's
+    # records break would only show at named's next start, as a lost zone.
+    if settings_err := await zone_settings_refusal(db, zone, changes):
+        raise HTTPException(status_code=422, detail=settings_err)
     effective_zone_type = changes.get("zone_type", zone.zone_type)
     await _assert_forward_zone_serviceable(
         zone.group_id,
@@ -8833,7 +8901,13 @@ async def update_zone(
 
 _ACL_MATCH_KINDS = frozenset({"tsig_key", "ip"})
 _ACL_ACTIONS = frozenset({"grant", "deny"})
-_ACL_NAME_SCOPES = frozenset({"self", "subdomain", "zonesub", "wildcard", "name"})
+# ``selfsub`` / ``selfwild`` (#3582) take no name: BIND ignores the name field
+# for the ``self`` family and refuses one that is not the identity, so the
+# renderers write ``.``. ``tcp-self`` / ``6to4-self`` trust a TCP source
+# address and ``external`` needs a daemon, so they are deliberately absent.
+_ACL_NAME_SCOPES = frozenset(
+    {"self", "selfsub", "selfwild", "subdomain", "zonesub", "wildcard", "name"}
+)
 
 
 class UpdateAclEntryIn(BaseModel):
@@ -10846,7 +10920,7 @@ async def _classify_template_for_zone(
             if target_err is not None:
                 raise HTTPException(status_code=422, detail=f"{rec.name}: {target_err}")
         fqdn = f"{rec.name}.{zone.name}" if rec.name != "@" else zone.name
-        _enforce_bind_check_names(rec.record_type, fqdn, rec.value, zone.name)
+        _enforce_bind_check_names(rec.record_type, fqdn, rec.value, zone.name, zone=zone)
         item = ApplyTemplateItem(
             name=rec.name,
             record_type=rec.record_type,
@@ -11162,6 +11236,17 @@ async def apply_delegation(
 
     target_serial = bump_zone_serial(parent)
     await db.flush()
+    # #3582 — the parent's own check-names and limit apply to the copied rows.
+    for record in created:
+        _enforce_bind_check_names(
+            record.record_type,
+            record.fqdn.rstrip("."),
+            record.value,
+            parent.name,
+            zone=parent,
+        )
+    if limit_err := await written_records_limit_refusal(db, parent, created):
+        raise HTTPException(status_code=422, detail=limit_err)
     for record in created:
         await enqueue_record_op(
             db,
@@ -12297,7 +12382,12 @@ async def create_record(
     )
     await _enforce_absolute_target(db, zone, body.record_type, body.value)
     fqdn = f"{body.name}.{zone.name}" if body.name != "@" else zone.name
-    _enforce_bind_check_names(body.record_type, fqdn, body.value, zone.name)
+    _enforce_bind_check_names(body.record_type, fqdn, body.value, zone.name, zone=zone)
+    # #3582 — a name past BIND's max-records-per-type would stop the zone loading.
+    if limit_err := await record_limit_error(
+        db, zone, body.record_type, body.name, view_id=body.view_id
+    ):
+        raise HTTPException(status_code=422, detail=limit_err)
     # #1230 — a client retry (Ansible, a flaky network, a double click) must
     # not store the same RR twice.
     existing = await find_identical_record(
@@ -12507,7 +12597,19 @@ async def update_record(
             after_name=record.name,
             before_value=before_value,
             after_value=record.value,
+            zone=zone,
         )
+    # #3582 — a rename or move to another view adds to the new owner's count.
+    if zone is not None and (name_changed or record.view_id != before_view):
+        if limit_err := await record_limit_error(
+            db,
+            zone,
+            record.record_type,
+            record.name,
+            view_id=record.view_id,
+            exclude_id=record.id,
+        ):
+            raise HTTPException(status_code=422, detail=limit_err)
     # #1230 — an edit must not turn this row into a twin of another. Only
     # checked when a field that makes up the record's identity changed, so a
     # TTL edit on a twin that predates the rule still goes through.
@@ -12832,7 +12934,7 @@ async def _validate_scheduled_create(
         origin=zone.name,
     )
     fqdn = f"{body.name}.{zone.name}" if body.name != "@" else zone.name
-    _enforce_bind_check_names(body.record_type, fqdn, body.value, zone.name)
+    _enforce_bind_check_names(body.record_type, fqdn, body.value, zone.name, zone=zone)
     return body.model_dump(mode="json")
 
 
@@ -12881,6 +12983,7 @@ async def _validate_scheduled_update(
         after_name=payload.get("name", record.name),
         before_value=record.value,
         after_value=payload.get("value", record.value),
+        zone=zone,
     )
     return payload
 
@@ -13587,6 +13690,23 @@ async def _bulk_create_records(
     if not accepted:
         return BulkCreateRecordsResponse(created=0, skipped=skipped, target_serial=None)
 
+    # #3582 — max-records-per-type, judged on what each name will hold once the
+    # batch lands: ``occupants`` already carries the stored rows and the
+    # accepted ones, so this costs no further query.
+    checked_limits: set[tuple[str, str, uuid.UUID | None]] = set()
+    for r in accepted:
+        lkey = (r.name.lower(), r.record_type.upper(), r.view_id)
+        if lkey in checked_limits:
+            continue
+        checked_limits.add(lkey)
+        per_view: dict[uuid.UUID | None, int] = {}
+        for v, t in occupants.get(lkey[0], []):
+            if t == lkey[1]:
+                per_view[v] = per_view.get(v, 0) + 1
+        limit_err = limit_message(zone, r.record_type, r.name, r.view_id, per_view)
+        if limit_err and await group_applies_zone_options(db, zone.group_id):
+            raise HTTPException(status_code=422, detail=limit_err)
+
     records: list[DNSRecord] = []
     needs_absolute = any(
         dotless_target(r.record_type, r.value) is not None for r in accepted
@@ -13605,7 +13725,7 @@ async def _bulk_create_records(
             if target_err is not None:
                 raise HTTPException(status_code=422, detail=f"{r.name}: {target_err}")
         fqdn = f"{r.name}.{zone.name}" if r.name != "@" else zone.name
-        _enforce_bind_check_names(r.record_type, fqdn, r.value, zone.name)
+        _enforce_bind_check_names(r.record_type, fqdn, r.value, zone.name, zone=zone)
         records.append(
             DNSRecord(
                 zone_id=zone_id,
@@ -14134,6 +14254,9 @@ async def import_zone_commit(
             await db.delete(row)
             deleted += 1
 
+    await db.flush()
+    if limit_err := await written_records_limit_refusal(db, zone, create_rows):
+        raise HTTPException(status_code=422, detail=limit_err)
     if render_guard is not None:
         await render_guard.check(db, f"import this zone file into {zone.name!r}")
     target_serial, op_rows, provider_warning = await _queue_import_ops(
@@ -14586,6 +14709,7 @@ def _sheet_row_validator(
                     zone.name,
                     check_owner=name_changed,
                     check_target=value_changed,
+                    zone=zone,
                 )
         except HTTPException as exc:
             return str(exc.detail)
@@ -14891,6 +15015,10 @@ async def import_zone_spreadsheet_commit(
     # Comment-only edits are written without a serial bump; everything a
     # server serves goes out as record ops on one bump.
     await db.flush()
+    # #3582 — new rows, and rows renamed or moved to another view.
+    grown = create_rows + [u.record for u in plan.updates if u.renamed or "view_id" in u.changed]
+    if limit_err := await written_records_limit_refusal(db, zone, grown):
+        raise HTTPException(status_code=422, detail=limit_err)
     await render_guard.check(db, f"import this sheet into {zone.name!r}")
     target_serial, op_rows, provider_warning = await _queue_import_ops(
         db, zone, deletes=delete_payloads, updates=update_rows, creates=create_rows
