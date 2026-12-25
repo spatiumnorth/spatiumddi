@@ -84,6 +84,7 @@ from app.services.dhcp.sync_notes import (
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
 from app.services.ipam.mac_history import record_mac_history
+from app.services.ipam.name_collisions import name_holders, same_family
 from app.services.ipam.orphan_aliases import freed_alias_batch_id
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import lock_zones_for_addresses
@@ -452,6 +453,86 @@ async def static_hostname_cname_error(
     return await hostname_cname_refusal(
         db, subnet, (hostname or "").strip(), user=user, address=str(ip_address), ip=row
     )
+
+
+async def static_hostname_taken_warnings(
+    db: AsyncSession,
+    scope: DHCPScope,
+    hostname: str | None,
+    ip_address: str,
+    *,
+    user: User,
+    static_id: uuid.UUID | None = None,
+) -> list[dict[str, Any]]:
+    """The name-collision warnings a reservation is refused with unless forced
+    (#6229), in the shape the address create's 409 carries.
+
+    Two addresses with one name can be on purpose, so this is never more than a
+    confirmation. A name the reservation or the address it pins already carries
+    in that zone is not asked about again: nothing new is shared (#2467).
+
+    An address *user* may not see is not named or counted, nor is a zone it
+    cannot read named.
+    """
+    host = (hostname or "").strip().lower()
+    # The default gateway placeholder publishes no forward record.
+    if not host or host == "gateway":
+        return []
+    from app.api.v1.ipam.router import (  # noqa: PLC0415
+        _may_be_told_address,
+        _resolve_effective_zone,
+    )
+    from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
+
+    row = await db.scalar(
+        select(IPAddress).where(
+            IPAddress.subnet_id == scope.subnet_id, IPAddress.address == str(ip_address)
+        )
+    )
+    zone_id = await address_own_forward_zone_id(db, row) if row is not None else None
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if zone_id is None and subnet is not None:
+        zone_id = await _resolve_effective_zone(db, subnet)
+    if zone_id is None:
+        return []
+
+    mine = [row] if row is not None else []
+    if static_id is not None:
+        mine.extend(
+            (
+                await db.execute(
+                    select(IPAddress).where(IPAddress.static_assignment_id == str(static_id))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if any((r.hostname or "").lower() == host and r.forward_zone_id == zone_id for r in mine):
+        return []
+
+    holders = await name_holders(db, [(zone_id, host)], exclude_ip_ids={r.id for r in mine})
+    readable = user_has_permission(user, "read", "dns_zone", str(zone_id))
+    warnings: list[dict[str, Any]] = []
+    hidden: dict[str, Any] | None = None
+    for holder in holders.get((zone_id, host), []):
+        # A dual-stack host's two reservations share their name on purpose.
+        if not same_family(holder.ip.address, ip_address):
+            continue
+        fqdn = f"{holder.hostname}.{holder.zone_name.rstrip('.')}" if readable else holder.hostname
+        warning: dict[str, Any] = {"kind": "fqdn_collision", "fqdn": fqdn}
+        if not await _may_be_told_address(db, user, holder.ip):
+            # One line for all of them: their number is not the caller's to know.
+            hidden = warning
+            continue
+        warning.update(
+            existing_ip=str(holder.ip.address),
+            existing_subnet=holder.subnet_network,
+            existing_ip_id=str(holder.ip.id),
+        )
+        warnings.append(warning)
+    if hidden is not None and not warnings:
+        warnings.append(hidden)
+    return warnings
 
 
 async def upsert_ipam_for_static(

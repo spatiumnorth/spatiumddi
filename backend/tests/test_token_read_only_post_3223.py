@@ -37,6 +37,7 @@ EXPECTED_READ_ONLY_POSTS: frozenset[str] = frozenset(
         "/api/v1/dns/groups/{group_id}/zones/{zone_id}/import/spreadsheet/preview",
         "/api/v1/dns/groups/{group_id}/zones/{zone_id}/move/preview",
         "/api/v1/dns/import/bind9/preview",
+        "/api/v1/ipam/addresses/bulk-edit/preview",
         "/api/v1/ipam/blocks/{block_id}/move/preview",
         "/api/v1/ipam/blocks/{block_id}/plan-allocation",
         "/api/v1/ipam/blocks/{block_id}/resize/preview",

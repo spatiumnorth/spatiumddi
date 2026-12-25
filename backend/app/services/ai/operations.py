@@ -4084,6 +4084,13 @@ class CreateDHCPStaticArgs(BaseModel):
     )
     hostname: str | None = Field(default=None, max_length=255, description="Optional hostname.")
     description: str = Field(default="", description="Free-form description.")
+    force: bool = Field(
+        default=False,
+        description=(
+            "Reserve the hostname even though another address already uses it in the "
+            "same DNS zone (round robin). Set only when the operator confirms that."
+        ),
+    )
 
     # The REST reservation create's rules (``StaticCreate``): a blank hostname
     # is no hostname, anything else a legal host name; the MAC is canonical.
@@ -4169,6 +4176,11 @@ async def _preview_create_dhcp_static(
     )
     if name_err is not None:
         return PreviewResult(ok=False, detail=name_err)
+    # #6229 — apply refuses a taken name unless forced, as the REST create does.
+    if not args.force:
+        taken = await _static_name_taken(db, scope, args, user)
+        if taken is not None:
+            return PreviewResult(ok=False, detail=taken)
 
     # Conflict probe — do NOT reject in preview; surface as a hint so
     # the operator can decide whether to abort or replace.
@@ -4212,22 +4224,53 @@ async def _validate_submit_create_dhcp_static(
     db: AsyncSession, user: User, args: CreateDHCPStaticArgs
 ) -> None:
     """Request-portal submit check: the REST create's reservation conflicts (#2903)."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
     from app.models.dhcp import DHCPScope  # noqa: PLC0415
     from app.services.dhcp.static_conflicts import check_static_conflicts  # noqa: PLC0415
 
     scope = await db.get(DHCPScope, args.scope_id)
     if scope is None:  # preview already refused; defensive
         return
+    if args.force:
+        # #6229 — the portal has no override: an approver does not overrule a
+        # collision, and a stored ``force`` would overrule a later one unseen.
+        raise HTTPException(status_code=422, detail="force is not available on a request.")
     mac, duid = resolve_static_identity(scope, args.mac_address, args.duid)
     await check_static_conflicts(db, scope, args.ip_address, mac, name_other_scope=False, duid=duid)
     await _assert_static_hostname_fits_zone(db, scope, args, user)
+
+
+async def _static_name_taken(
+    db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
+) -> str | None:
+    """Why the reservation's hostname needs ``force`` (#6229), or None.
+
+    Text a requester may read names no address and no zone.
+    """
+    from app.services.dhcp.static_ipam import static_hostname_taken_warnings  # noqa: PLC0415
+
+    warnings = await static_hostname_taken_warnings(
+        db, scope, args.hostname, args.ip_address, user=user
+    )
+    if not warnings:
+        return None
+    if preview_is_for_requester() or _PREVIEW_ZONE_FREE.get():
+        return f"The name {args.hostname} is already in use. Pick another hostname."
+    addresses = ", ".join(w["existing_ip"] for w in warnings if w.get("existing_ip"))
+    by = addresses or "another address"
+    return (
+        f"The name {warnings[0]['fqdn']} is already used by {by}. Pick another hostname, or "
+        "set force=true to reserve it anyway (the name then answers with several addresses)."
+    )
 
 
 async def _assert_static_hostname_fits_zone(
     db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
 ) -> None:
     """422 for a hostname the reservation's zone cannot hold, as REST create (#5258),
-    and its 409 for a name a CNAME holds (#6028, #6090).
+    its 409 for a name a CNAME holds (#6028, #6090), and, unless ``force`` is set,
+    for a name another address already uses (#6229).
 
     The refusal names the zone only to a user who can read it."""
     from fastapi import HTTPException  # noqa: PLC0415
@@ -4257,6 +4300,19 @@ async def _assert_static_hostname_fits_zone(
                 "use that name. Pick another hostname."
             ),
         )
+    if not args.force:
+        taken = await _static_name_taken(db, scope, args, user)
+        if taken is not None:
+            from app.services.refusal import HTTPRefusal  # noqa: PLC0415
+
+            raise HTTPRefusal(
+                409,
+                taken,
+                requester_text=(
+                    f"The name {args.hostname} is already in use, so the reservation cannot "
+                    "use it. Pick another hostname."
+                ),
+            )
 
 
 async def _apply_create_dhcp_static(

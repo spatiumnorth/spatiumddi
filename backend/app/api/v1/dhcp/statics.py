@@ -35,6 +35,7 @@ from app.services.dhcp.static_ipam import (
     publish_handover_ddns,
     static_aliases,
     static_hostname_cname_error,
+    static_hostname_taken_warnings,
     static_hostname_zone_error,
     upsert_ipam_for_static,
 )
@@ -101,6 +102,9 @@ class StaticCreate(BaseModel):
     options_override: dict[str, Any] | None = None
     ip_address_id: uuid.UUID | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
+    # #6229 — reserve the hostname although another address already answers for
+    # it (round robin on purpose). Not stored.
+    force: bool = False
 
     # Declared only so a body ``scope_id`` is REJECTED rather than silently
     # dropped (#619) — it is a path parameter here, and Pydantic's default
@@ -144,6 +148,8 @@ class StaticUpdate(BaseModel):
     options_override: dict[str, Any] | None = None
     ip_address_id: uuid.UUID | None = None
     tags: dict[str, Any] | None = None
+    # #6229 — as on create. Not stored.
+    force: bool = False
 
     # A reservation cannot be re-pointed at another scope: the scope is part of
     # its identity (uniqueness is keyed on it, and Kea renders the reservation
@@ -226,6 +232,25 @@ def _same_value(field: str, current: Any, sent: Any) -> bool:
     return json_equal(_comparable(field, current), _comparable(field, sent))
 
 
+async def _confirm_name(
+    db: DB,
+    scope: DHCPScope,
+    hostname: str,
+    ip_address: str,
+    *,
+    user: CurrentUser,
+    static_id: uuid.UUID | None = None,
+) -> None:
+    """The address form's name-collision 409 for a reservation (#6229)."""
+    warnings = await static_hostname_taken_warnings(
+        db, scope, hostname, ip_address, user=user, static_id=static_id
+    )
+    if warnings:
+        raise HTTPException(
+            status_code=409, detail={"warnings": warnings, "requires_confirmation": True}
+        )
+
+
 @router.get("/scopes/{scope_id}/statics", response_model=list[StaticResponse])
 async def list_statics(
     scope_id: uuid.UUID,
@@ -293,10 +318,12 @@ async def create_static(
     )
     if cname_err is not None:
         raise HTTPException(status_code=409, detail=cname_err)
+    if not body.force:
+        await _confirm_name(db, scope, body.hostname, body.ip_address, user=user)
     st = DHCPStaticAssignment(
         scope_id=scope_id,
         created_by_user_id=user.id,
-        **body.model_dump(exclude={"scope_id"}),
+        **body.model_dump(exclude={"scope_id", "force"}),
     )
     db.add(st)
     await db.flush()
@@ -348,6 +375,7 @@ async def update_static(
         body,
         clearable={"client_id", "duid", "mac_address", "options_override", "ip_address_id"},
         non_nullable={"ip_address", "hostname", "description", "tags"},
+        exclude={"force"},
     )
     if changes.get("options_override"):
         changes["options_override"] = normalize_options(changes["options_override"])
@@ -391,6 +419,11 @@ async def update_static(
         )
         if cname_err is not None:
             raise HTTPException(status_code=409, detail=cname_err)
+        # #6229 — a move can change the zone the name lands in, too.
+        if not body.force:
+            await _confirm_name(
+                db, scope, changes.get("hostname", st.hostname), new_ip, user=user, static_id=st.id
+            )
     before = snapshot(st, changes)
     for k, v in changes.items():
         setattr(st, k, v)

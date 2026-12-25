@@ -59,6 +59,7 @@ from app.services.ipam.address_create_rules import (
     boundary_address_refusal,
 )
 from app.services.ipam.holds import hold_overlap_detail
+from app.services.ipam.name_collisions import PlannedName, planned_name_warnings
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -110,11 +111,15 @@ class ImportPreview:
     errors: list[DiffRow] = field(default_factory=list)
     # Exporter-computed columns present in the upload and ignored (#4289).
     skipped_columns: list[str] = field(default_factory=list)
+    # #6229 — address rows whose name another address, or another row of the
+    # file, already has. A warning only: the commit writes them.
+    name_warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "space_id": self.space_id,
             "skipped_columns": self.skipped_columns,
+            "name_warnings": self.name_warnings,
             "space_name": self.space_name,
             "summary": {
                 "creates": len(self.creates),
@@ -1200,6 +1205,8 @@ class AddressImportResult:
     # sync changed on a reservation beyond what the file asked for (#6120).
     dhcp_synced: int = 0
     dhcp_warnings: list[str] = field(default_factory=list)
+    # #6229 — rows imported under a name that is shared, as the preview lists.
+    name_warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -1357,6 +1364,86 @@ def _fqdn_zone(
     return zone_id, None
 
 
+async def _import_name_warnings(
+    db: AsyncSession,
+    payload: ParsedPayload,
+    *,
+    subnet: Subnet,
+    existing: dict[str, IPAddress],
+    zone_names: dict[str, uuid.UUID],
+    strategy: Strategy,
+    current_user: Any,
+    can_write_ip: Callable[[str], bool] | None,
+) -> list[str]:
+    """The rows that would give an address a name already in use (#6229).
+
+    Read from the database as it is before the import writes: the rows the
+    commit creates, and the ones an overwrite renames. The number of queries
+    does not grow with the number of rows.
+    """
+    from app.api.v1.ipam.router import _may_be_told_address, _resolve_effective_zone
+    from app.core.permissions import user_has_permission
+
+    subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
+    default_zone = await _resolve_effective_zone(db, subnet)
+    own_ids = {ip.forward_zone_id for ip in existing.values() if ip.forward_zone_id}
+    live_zones: set[uuid.UUID] = set()
+    if own_ids:
+        live_zones = set(
+            (
+                await db.execute(
+                    select(DNSZone.id).where(DNSZone.id.in_(own_ids), DNSZone.deleted_at.is_(None))
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    planned: list[PlannedName] = []
+    seen: set[str] = set()
+    for row in payload.addresses:
+        canonical, fields, err = _row_address_fields(row)
+        if err or canonical is None or canonical in seen:
+            continue
+        seen.add(canonical)
+        if ipaddress.ip_address(canonical) not in subnet_net:
+            continue
+        if can_write_ip is not None and not can_write_ip(canonical):
+            continue
+        hostname = (fields.get("hostname") or "").strip()
+        # The default gateway placeholder publishes no forward record.
+        if not hostname or hostname == "gateway":
+            continue
+        ip = existing.get(canonical)
+        if ip is None:
+            if _boundary_host_refusal(subnet, canonical, fields) is not None:
+                continue
+            row_zone, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+            if zone_err is not None:
+                continue
+            zone_id = row_zone or default_zone
+        else:
+            if strategy != "overwrite" or (ip.hostname or "").lower() == hostname.lower():
+                continue
+            zone_id = ip.forward_zone_id if ip.forward_zone_id in live_zones else default_zone
+        if zone_id is not None:
+            planned.append(PlannedName(canonical, zone_id, hostname, ip.id if ip else None))
+
+    cache: dict[Any, Any] = {}
+
+    async def _can_see(ip: IPAddress) -> bool:
+        return current_user is None or await _may_be_told_address(db, current_user, ip, cache)
+
+    return await planned_name_warnings(
+        db,
+        planned,
+        can_see=_can_see,
+        can_read_zone=lambda z: current_user is None
+        or user_has_permission(current_user, "read", "dns_zone", str(z)),
+        batch="in this file",
+    )
+
+
 async def preview_address_import(
     db: AsyncSession,
     payload: ParsedPayload,
@@ -1467,6 +1554,16 @@ async def preview_address_import(
         }
 
     zone_names = await _subnet_zone_names(db, subnet)
+    preview.name_warnings = await _import_name_warnings(
+        db,
+        payload,
+        subnet=subnet,
+        existing=existing,
+        zone_names=zone_names,
+        strategy=strategy,
+        current_user=current_user,
+        can_write_ip=can_write_ip,
+    )
     seen: set[str] = set()
     for row in payload.addresses:
         canonical, fields, err = _row_address_fields(row)
@@ -1741,6 +1838,18 @@ async def commit_address_import(
                     ),
                 )
             seen_addr.add(canonical)
+
+    # #6229 — read before anything is written; the import still goes ahead.
+    result_obj.name_warnings = await _import_name_warnings(
+        db,
+        payload,
+        subnet=subnet,
+        existing=existing,
+        zone_names=zone_names,
+        strategy=strategy,
+        current_user=current_user,
+        can_write_ip=can_write_ip,
+    )
 
     # #3503: added after the loop, before the recount. A row's audit row
     # flushed ahead of a later row's DNS sync takes the audit-chain lock before
