@@ -123,6 +123,7 @@ options {
     recursive-clients {{ options.recursive_clients }};
     {%- endif %}
     {%- if options.serve_stale_enabled %}
+    stale-cache-enable yes;
     stale-answer-enable yes;
     {%- if options.stale_answer_ttl is not none %}
     stale-answer-ttl {{ options.stale_answer_ttl }};

@@ -80,6 +80,7 @@ def test_resolver_limits_and_serve_stale_render() -> None:
         }
     )
     assert "    recursive-clients 5000;" in out
+    assert "    stale-cache-enable yes;" in out
     assert "    stale-answer-enable yes;" in out
     assert "    stale-answer-ttl 30;" in out
     assert "    max-stale-ttl 86400;" in out
@@ -90,7 +91,8 @@ def test_serve_stale_ttls_need_serve_stale_on() -> None:
         {"serve_stale_enabled": False, "stale_answer_ttl": 30, "max_stale_ttl": 60}
     )
     assert out == ""
-    assert "stale-answer-enable yes;" in _render_rate_limit_block({"serve_stale_enabled": True})
+    on = _render_rate_limit_block({"serve_stale_enabled": True})
+    assert "    stale-cache-enable yes;\n    stale-answer-enable yes;" in on
     assert "stale-answer-ttl" not in _render_rate_limit_block({"serve_stale_enabled": True})
 
 

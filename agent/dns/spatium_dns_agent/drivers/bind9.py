@@ -827,6 +827,10 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
         if val is not None:
             lines.append(f"    {directive} {int(val)};")
     if opts.get("serve_stale_enabled"):
+        # ``stale-cache-enable`` (BIND's default: no) is what keeps expired
+        # records at all. Without it nothing stale is ever served and
+        # ``max-stale-ttl`` has no effect (#6419).
+        lines.append("    stale-cache-enable yes;")
         lines.append("    stale-answer-enable yes;")
         if opts.get("stale_answer_ttl") is not None:
             lines.append(f"    stale-answer-ttl {int(opts['stale_answer_ttl'])};")
