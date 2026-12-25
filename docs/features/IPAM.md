@@ -985,7 +985,9 @@ range import above. See `docs/features/MIGRATION.md` § "NetBox → IPAM importe
 > un-set it — deliberately unlike the DDNS fields it otherwise mirrors,
 > because a safety constraint must not be overridable from below. A
 > superadmin can proceed per-request with `override_do_not_probe`,
-> which is audited. Passive collection (PCAP, DHCP fingerprinting, ARP
+> which is audited. An nmap scan looks again when it starts and while it runs,
+> so a mark set after it was asked for, also while it waited its turn, fails it
+> with the reason (#6363). Passive collection (PCAP, DHCP fingerprinting, ARP
 > reads) is unaffected. Resolve the effective verdict with
 > `GET /api/v1/ipam/subnets/{id}/probe-policy`; the full design is in
 > `docs/features/VERTICALS.md` § "Fragile-device probe suppression".
@@ -1164,7 +1166,8 @@ A /24 is one part, and nmap runs as it always did.
   minutes rather than seconds. Raise the budget (below) if every subnet you scan
   is routed.
 - Cancelling a scan stops it within seconds. A subnet marked do-not-probe while
-  the scan runs is not probed by the parts that follow.
+  the scan runs ends it within seconds too, and the scan is marked failed with
+  the reason.
 - A killed worker's share of the budget is free again within a minute.
 
 **Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
@@ -2917,6 +2920,14 @@ on-demand scans from the browser.
   /16 worth of hosts), UDP top-1000, aggressive, custom
 - Live SSE output streams while the scan runs; results render
   single-host or multi-host (CIDR) summaries
+- An IPv6 address or range gets `-6` by itself (a name that resolves
+  to IPv6 too). A scan in which nmap scanned no address is marked
+  failed (#6371): an IPv6 target on a worker with no IPv6 route, as on
+  the default Compose network, or `-6` against an IPv4 target
+- A single address that does not answer reads host state **down** (under
+  `-Pn`, which probes nothing first, it can read **unknown**). Stamp alive
+  hosts skips an address a `-Pn` scan listed as up that never answered
+- An IPv4-mapped target (`::ffff:a.b.c.d`) is refused; scan the IPv4 address
 - A multi-host summary shows nmap's own count of addresses probed,
   up and down. Only the hosts that answered are listed. A scan that
   did not complete says what its counts cover, or that they are not

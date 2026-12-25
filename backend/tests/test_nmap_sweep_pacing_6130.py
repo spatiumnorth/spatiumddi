@@ -21,6 +21,7 @@ import pytest
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit import AuditLog
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.models.nmap import NmapScan
 from app.services.ipam import sweep_budget
@@ -108,9 +109,22 @@ def nmap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Nmap:
     return fake
 
 
-async def _queue(db: AsyncSession, target: str) -> uuid.UUID:
+async def _queue(db: AsyncSession, target: str, *, override: bool = False) -> uuid.UUID:
     scan = NmapScan(target_ip=target, preset="subnet_sweep", status="queued")
     db.add(scan)
+    if override:
+        # What POST /nmap/scans records for a scan asked for over a mark.
+        await db.flush()
+        db.add(
+            AuditLog(
+                user_display_name="admin",
+                action="create",
+                resource_type="nmap_scan",
+                resource_id=str(scan.id),
+                resource_display=f"nmap:{target}",
+                new_value={"override_do_not_probe": True},
+            )
+        )
     await db.commit()
     return scan.id
 
@@ -323,13 +337,13 @@ async def test_a_subnet_flagged_mid_scan_is_not_probed_further(
 
 
 @pytest.mark.asyncio
-async def test_a_flag_set_before_the_scan_was_overridden_and_is_not_asked_again(
+async def test_a_scan_asked_for_over_a_flag_runs_and_is_not_asked_again(
     db_session: AsyncSession, nmap: _Nmap
 ) -> None:
     subnet = await _subnet(db_session, "10.67.3.0/24")
     subnet.do_not_probe = True
     await db_session.commit()
-    scan_id = await _queue(db_session, "10.67.0.0/22")
+    scan_id = await _queue(db_session, "10.67.0.0/22", override=True)
 
     await runner.run_scan(scan_id)
 
@@ -489,7 +503,7 @@ async def test_a_cancel_while_the_target_is_resolved_wins(
 ) -> None:
     scan_id = await _queue(db_session, "192.0.2.9")
 
-    async def cancelled_meanwhile(target: str) -> str:
+    async def cancelled_meanwhile(target: str, **_: bool) -> str:
         await _set_status(db_session, scan_id, "cancelled")
         await db_session.commit()
         return target
