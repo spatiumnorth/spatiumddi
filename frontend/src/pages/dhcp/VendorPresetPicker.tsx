@@ -40,6 +40,20 @@ export function VendorPresetPicker({
     retry: false,
   });
 
+  // "Use this value". Nothing to take until the server has encoded what is in
+  // the boxes now.
+  function apply() {
+    if (!preset || !preview.data) return;
+    onApply({
+      value: preview.data.value,
+      vendor: preset.vendor,
+      vendorClassMatch: preview.data.vendor_class_match,
+    });
+    setOpen(false);
+    setPresetId("");
+    setIps([""]);
+  }
+
   if (!open) {
     return (
       <div>
@@ -99,6 +113,19 @@ export function VendorPresetPicker({
                     prev.map((x, k) => (k === i ? e.target.value : x)),
                   )
                 }
+                // #6429 — the panel sits inside the dialog's form, so Enter
+                // here would save the profile without the option 43 shown.
+                // Take the value instead, as the button does.
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    !e.nativeEvent.isComposing &&
+                    e.keyCode !== 229
+                  ) {
+                    e.preventDefault();
+                    apply();
+                  }
+                }}
               />
               {ips.length > 1 && (
                 <button
@@ -148,17 +175,7 @@ export function VendorPresetPicker({
           <button
             type="button"
             disabled={!preview.data}
-            onClick={() => {
-              if (!preview.data) return;
-              onApply({
-                value: preview.data.value,
-                vendor: preset.vendor,
-                vendorClassMatch: preview.data.vendor_class_match,
-              });
-              setOpen(false);
-              setPresetId("");
-              setIps([""]);
-            }}
+            onClick={apply}
             className="rounded-md bg-primary px-2 py-1 text-[11px] text-primary-foreground disabled:opacity-50"
           >
             Use this value

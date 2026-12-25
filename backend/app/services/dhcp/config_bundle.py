@@ -52,7 +52,11 @@ from app.models.dhcp import (
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import Subnet
 from app.services.dhcp import discover_rates
-from app.services.dhcp.class_refs import dangling_changed, dangling_restrictions
+from app.services.dhcp.class_refs import (
+    dangling_changed,
+    dangling_restrictions,
+    phone_class_name,
+)
 from app.services.dhcp.device_policy import (
     compile_device_policy,
     load_fingerprint_snapshot,
@@ -338,6 +342,9 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
     # #2731: assembled ahead of the scopes, because each v4 scope lists the
     # classes of its own profile and Kea evaluates them for that scope alone.
     pxe_classes, pxe_class_names = await _assemble_pxe_classes(db, scope_rows)
+    # #6420: ahead of the scopes too. Each v4 scope lists the phone profiles
+    # without a match that are attached to it.
+    phone_classes, phone_class_names = await _assemble_phone_classes(db, scope_rows)
 
     scopes: list[ScopeDef] = []
     for sc in scope_rows:
@@ -417,6 +424,11 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
                     and (getattr(sc, "address_family", "ipv4") or "ipv4") != "ipv6"
                     else ()
                 ),
+                phone_class_names=(
+                    phone_class_names.get(sc.id, ())
+                    if (getattr(sc, "address_family", "ipv4") or "ipv4") != "ipv6"
+                    else ()
+                ),
             )
         )
 
@@ -431,7 +443,6 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         for m in mb_rows
     )
 
-    phone_classes = await _assemble_phone_classes(db, scope_rows)
     device_policy_classes = await _assemble_device_policy_classes(db, group.id if group else None)
 
     # #2285 — defence in depth for a pool bound to a class nothing renders.
@@ -696,31 +707,37 @@ async def _assemble_pxe_classes(
 
 async def _assemble_phone_classes(
     db: AsyncSession, scope_rows: list[DHCPScope]
-) -> tuple[PhoneClassDef, ...]:
+) -> tuple[tuple[PhoneClassDef, ...], dict[uuid.UUID, tuple[str, ...]]]:
     """Walk phone profiles attached to any of the bundle's scopes and
     emit one Kea client-class per enabled profile (issue #112).
 
-    A phone profile attached to *any* scope drives lease-time options
-    for matching clients group-wide — Kea evaluates classes globally.
-    Per-subnet gating is intentionally not enforced in Phase 1; vendor
-    fences are the primary scoping mechanism (a Polycom phone matches
-    the Polycom class regardless of which voice VLAN it landed in).
+    A phone profile with a vendor-class match, attached to *any* scope,
+    drives lease-time options for matching clients group-wide — Kea
+    evaluates classes globally, and the match is the fence (a Polycom phone
+    matches the Polycom class regardless of which voice VLAN it landed in).
+
+    A profile without a match answers every client of the scopes it is
+    attached to, and of no other (#6420). Its ``match_expression`` is empty
+    here; the second value maps each scope id to the names of those classes,
+    and the renderers scope them (``_render_phone_class``).
 
     Class name: ``voip-{profile_id[:8]}``. Stable across runs so the
     bundle ETag doesn't churn on rebuild.
     """
     if not scope_rows:
-        return ()
+        return (), {}
     scope_ids = [s.id for s in scope_rows]
 
-    profile_ids_res = await db.execute(
-        select(DHCPPhoneProfileScope.profile_id)
-        .where(DHCPPhoneProfileScope.scope_id.in_(scope_ids))
-        .distinct()
-    )
-    profile_ids = [row[0] for row in profile_ids_res.all()]
+    attached = (
+        await db.execute(
+            select(DHCPPhoneProfileScope.profile_id, DHCPPhoneProfileScope.scope_id).where(
+                DHCPPhoneProfileScope.scope_id.in_(scope_ids)
+            )
+        )
+    ).all()
+    profile_ids = list({row[0] for row in attached})
     if not profile_ids:
-        return ()
+        return (), {}
 
     profiles_res = await db.execute(
         select(DHCPPhoneProfile)
@@ -730,6 +747,7 @@ async def _assemble_phone_classes(
     profiles = list(profiles_res.scalars().all())
 
     out: list[PhoneClassDef] = []
+    by_scope: dict[uuid.UUID, list[str]] = {}
     for prof in profiles:
         if not prof.enabled:
             continue
@@ -765,14 +783,13 @@ async def _assemble_phone_classes(
                 option=key,
             )
 
-        out.append(
-            PhoneClassDef(
-                name=f"voip-{str(prof.id)[:8]}",
-                match_expression=match_expr,
-                options=options,
-            )
-        )
-    return tuple(out)
+        name = phone_class_name(prof.id)
+        out.append(PhoneClassDef(name=name, match_expression=match_expr, options=options))
+        if not match_expr:
+            for profile_id, scope_id in attached:
+                if profile_id == prof.id:
+                    by_scope.setdefault(scope_id, []).append(name)
+    return tuple(out), {sid: tuple(n) for sid, n in by_scope.items()}
 
 
 async def _assemble_device_policy_classes(
@@ -783,11 +800,12 @@ async def _assemble_device_policy_classes(
     Two properties worth stating because both are load-bearing:
 
     **A policy that compiles to nothing is dropped, not emitted empty.**
-    A Kea client-class with no ``test`` matches every packet, so shipping
-    an empty expression would apply a quarantine option-set and lease time
-    to the entire network. "Compiles to nothing" is the normal state for a
-    freshly-created policy whose device classes have not been observed
-    yet, so this is a routine path rather than an error one.
+    Kea assigns a class with no ``test`` to no packet (#3404), so such a
+    class would do nothing, and nothing here may stand in ``member('ALL')``
+    for the empty expression: that would apply a quarantine option-set and
+    lease time to the entire network. "Compiles to nothing" is the normal
+    state for a freshly-created policy whose device classes have not been
+    observed yet, so this is a routine path rather than an error one.
 
     **The expression depends on observed fingerprints, so the bundle
     changes without an operator edit.** That is the feature — a newly

@@ -74,7 +74,8 @@ RENDERED_BY_API = "api"
 # 2: #6198 cuts excluded ranges out of the pools and #6199 drops the client id
 # of a reservation with a MAC; both must reach agents at upgrade.
 # 3: #6272 changes the peer names of a Kea pair.
-RENDERER_REVISION = 3
+# 4: #6420 adds each scope's phone profiles without a match.
+RENDERER_REVISION = 4
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
@@ -145,6 +146,9 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
                 # whole server, one scope's profile booted the
                 # PXE clients of every scope on it.
                 "pxe_class_names": list(s.pxe_class_names),
+                # #6420 — the scope's phone profiles without a match. Sent even
+                # when empty: its presence tells the agent to scope them.
+                "phone_class_names": list(s.phone_class_names),
                 "pools": [
                     {
                         "start_ip": p.start_ip,

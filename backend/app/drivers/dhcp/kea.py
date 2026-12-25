@@ -476,8 +476,12 @@ def _render_scope(scope: ScopeDef) -> dict[str, Any]:
     # ``only-in-additional-list``, so Kea evaluates them for the subnets that
     # list them and no other. Dhcp4 only, like the classes. #3404: each rule's
     # boot class; the rule's own name is its selector (``_render_pxe_classes``).
-    if scope.pxe_class_names and af != "ipv6":
-        out["evaluate-additional-classes"] = [pxe_boot_class_name(n) for n in scope.pxe_class_names]
+    # #6420: then the options of its phone profiles without a match.
+    additional = [pxe_boot_class_name(n) for n in scope.pxe_class_names] + [
+        phone_options_class_name(n) for n in scope.phone_class_names
+    ]
+    if additional and af != "ipv6":
+        out["evaluate-additional-classes"] = additional
     # Prefix-delegation pools (issue #368) — drop malformed rows rather than
     # failing the whole render.
     if pd_pools:
@@ -500,22 +504,37 @@ def _render_client_class(c: ClientClassDef, *, address_family: str = "ipv4") -> 
     return d
 
 
-def _render_phone_class(p: PhoneClassDef) -> dict[str, Any]:
-    """Render a VoIP phone client-class for Dhcp4 ``client-classes``
+def _render_phone_class(p: PhoneClassDef) -> list[dict[str, Any]]:
+    """Render a VoIP phone profile as its Dhcp4 ``client-classes``
     (issue #112).
 
-    Same shape as a regular client-class — ``name``, ``test``,
-    ``option-data`` — but option-data goes through the
-    ``code:NN`` aware renderer so vendor options that Kea doesn't know
-    by name (160 / 161 / 242 / etc) emit with ``"code": NN`` form
-    instead of producing a load-time error.
+    With a vendor-class match: one class, ``name``, ``test``, ``option-data``.
+    The option-data goes through the ``code:NN`` aware renderer so vendor
+    options that Kea doesn't know by name (160 / 161 / 242 / etc) emit with
+    ``"code": NN`` form instead of producing a load-time error.
+
+    Without a match the profile answers every client of the scopes it is
+    attached to (#6420). Kea never assigns an ordinary class with no test, so
+    it is two classes, like a PXE rule (``_render_pxe_classes``): a selector
+    that keeps the profile's class name, tests ``member('ALL')`` and carries
+    no option (a pool can be restricted to it), and an options class that is
+    ``only-in-additional-list``, so only the scopes that list it in
+    ``evaluate-additional-classes`` send the options. Mirrors
+    ``_phone_classes`` in the agent's renderer.
     """
-    d: dict[str, Any] = {"name": p.name}
+    options = (
+        {"option-data": _render_option_data(p.options, address_family="ipv4")} if p.options else {}
+    )
     if p.match_expression:
-        d["test"] = p.match_expression
-    if p.options:
-        d["option-data"] = _render_option_data(p.options, address_family="ipv4")
-    return d
+        return [{"name": p.name, "test": p.match_expression, **options}]
+    return [
+        {"name": p.name, "test": "member('ALL')"},
+        {
+            "name": phone_options_class_name(p.name),
+            "only-in-additional-list": True,
+            **options,
+        },
+    ]
 
 
 def _render_device_policy_class(p: DevicePolicyClassDef) -> dict[str, Any]:
@@ -527,8 +546,8 @@ def _render_device_policy_class(p: DevicePolicyClassDef) -> dict[str, Any]:
     that expires and one that never does.
 
     The ``test`` key is emitted unconditionally: the assembler never
-    produces a device-policy class with an empty expression, since a Kea
-    class with no ``test`` matches every packet — which for this feature
+    produces a device-policy class with an empty expression. Kea assigns a
+    class with no ``test`` to no packet (#3404), and an always-true stand-in
     would apply a quarantine policy to the whole network.
     """
     d: dict[str, Any] = {"name": p.name, "test": p.match_expression}
@@ -542,6 +561,16 @@ def _render_device_policy_class(p: DevicePolicyClassDef) -> dict[str, Any]:
 # #3404: the suffix of the class that carries a PXE rule's boot fields. Mirrors
 # ``PXE_BOOT_CLASS_SUFFIX`` in the agent's ``spatium_dhcp_agent/render_kea.py``.
 PXE_BOOT_CLASS_SUFFIX = "-boot"
+
+# #6420: the suffix of the class that carries the options of a phone profile
+# without a match. Mirrors ``PHONE_OPTIONS_CLASS_SUFFIX`` in the agent's
+# renderer.
+PHONE_OPTIONS_CLASS_SUFFIX = "-options"
+
+
+def phone_options_class_name(name: str) -> str:
+    """The name of the class that carries phone class ``name``'s options (#6420)."""
+    return f"{name}{PHONE_OPTIONS_CLASS_SUFFIX}"
 
 
 def pxe_boot_class_name(name: str) -> str:
@@ -672,7 +701,7 @@ class KeaDriver(DHCPDriver):
                     if c.in_family("ipv4")
                 ]
                 + [cls for p in bundle.pxe_classes for cls in _render_pxe_classes(p)]
-                + [_render_phone_class(p) for p in bundle.phone_classes]
+                + [cls for p in bundle.phone_classes for cls in _render_phone_class(p)]
                 # #700 — last, so an operator's hand-written class of the
                 # same shape is evaluated first. Kea stops at the first
                 # match, so declaration order is precedence.

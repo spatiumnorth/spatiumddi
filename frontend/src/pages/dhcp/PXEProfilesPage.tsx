@@ -632,8 +632,8 @@ function ArchMatchRow({
           </select>
         </Field>
         <Field
-          label="Vendor class (option 60 substring)"
-          accessibleName={`${n}: Vendor class (option 60 substring)`}
+          label="Vendor class (option 60 prefix)"
+          accessibleName={`${n}: Vendor class (option 60 prefix)`}
         >
           <input
             value={row.vendor_class_match ?? ""}

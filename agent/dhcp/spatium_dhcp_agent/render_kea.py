@@ -538,20 +538,46 @@ def _pxe_classes(p: dict[str, Any], *, additional: bool = False) -> list[dict[st
     return [selector, boot]
 
 
-def _phone_class(c: dict[str, Any]) -> dict[str, Any]:
-    """Render a VoIP phone-profile client class.
+# #6420: the suffix of the class that carries the options of a phone profile
+# without a match. Mirrors ``PHONE_OPTIONS_CLASS_SUFFIX`` in
+# ``backend/app/drivers/dhcp/kea.py``.
+PHONE_OPTIONS_CLASS_SUFFIX = "-options"
+
+
+def phone_options_class_name(name: str) -> str:
+    """The name of the class that carries phone class ``name``'s options (#6420)."""
+    return f"{name}{PHONE_OPTIONS_CLASS_SUFFIX}"
+
+
+def _phone_classes(c: dict[str, Any], *, scoped: bool = False) -> list[dict[str, Any]]:
+    """Render a VoIP phone profile as its Kea client class(es).
 
     Mirrors ``_render_phone_class`` in the backend driver. Vendor options Kea
     does not know by name ride as ``code:NN`` keys, which
     ``_options_from_mapping`` emits in ``{"code": NN}`` form.
+
+    ``scoped`` (#6420): the bundle lists each scope's phone profiles without a
+    match. Such a profile is a selector (``member('ALL')``, no option, so a
+    pool can be restricted to it) and an ``only-in-additional-list`` options
+    class that those subnets list (``_scope_to_subnet``). A bundle from an
+    older control plane lists none, and the class renders as it did: with no
+    test, which Kea assigns to no client.
     """
     out: dict[str, Any] = {"name": c["name"]}
     if c.get("match_expression"):
         out["test"] = c["match_expression"]
     opts = _options_from_mapping(c.get("options"))
-    if opts:
-        out["option-data"] = opts
-    return out
+    body: dict[str, Any] = {"option-data": opts} if opts else {}
+    if c.get("match_expression") or not scoped:
+        return [{**out, **body}]
+    return [
+        {**out, "test": "member('ALL')"},
+        {
+            "name": phone_options_class_name(c["name"]),
+            "only-in-additional-list": True,
+            **body,
+        },
+    ]
 
 
 def _device_policy_class(c: dict[str, Any]) -> dict[str, Any] | None:
@@ -569,10 +595,9 @@ def _device_policy_class(c: dict[str, Any]) -> dict[str, Any] | None:
 
     Returns ``None`` — rather than a class with no ``test`` — when the
     expression is missing. The control plane already drops these, so
-    reaching here means a hand-crafted or truncated bundle; a testless Kea
-    class matches every packet, which would hand this policy's option set
-    and lease time to the whole network. Failing closed is the only safe
-    reading of a malformed device policy.
+    reaching here means a hand-crafted or truncated bundle. Failing closed
+    is the only safe reading of a malformed device policy: an always-true
+    stand-in would hand its option set and lease time to the whole network.
     """
     expr = c.get("match_expression") or c.get("test")
     if not expr:
@@ -1107,9 +1132,14 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
     # other, so one scope's profile no longer boots every scope's clients.
     # #3404: the subnet lists each rule's boot class; the rule's own name is
     # its selector, an ordinary class that pools can be restricted to.
-    pxe = scope.get("pxe_class_names")
-    if pxe:
-        out["evaluate-additional-classes"] = [pxe_boot_class_name(n) for n in pxe]
+    # #6420: then the options of its phone profiles without a match.
+    additional = [
+        pxe_boot_class_name(n) for n in scope.get("pxe_class_names") or []
+    ] + [
+        phone_options_class_name(n) for n in scope.get("phone_class_names") or []
+    ]
+    if additional:
+        out["evaluate-additional-classes"] = additional
     return out
 
 
@@ -1865,7 +1895,13 @@ def render(
         for p in (bundle.get("pxe_classes") or [])
         for cls in _pxe_classes(p, additional=pxe_scoped)
     ]
-    rendered_classes += [_phone_class(c) for c in (bundle.get("phone_classes") or [])]
+    # #6420: a phone profile without a match is scoped the same way.
+    phone_scoped = any("phone_class_names" in s for s in v4_scopes)
+    rendered_classes += [
+        cls
+        for p in (bundle.get("phone_classes") or [])
+        for cls in _phone_classes(p, scoped=phone_scoped)
+    ]
     # #700 — device policies last, matching the backend driver's order, so an
     # operator's own class of the same shape is evaluated first. Kea stops at
     # the first match, so this is precedence rather than presentation.

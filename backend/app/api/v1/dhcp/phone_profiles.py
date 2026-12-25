@@ -1,12 +1,12 @@
 """VoIP phone profile CRUD — group-scoped (issue #112 phase 1).
 
-A phone profile bundles a vendor-class-id substring match + a curated
+A phone profile bundles a vendor-class-id prefix match + a curated
 DHCP option set under a name that can be attached to one or more DHCP
 scopes via the ``dhcp_phone_profile_scope`` join table. The Kea driver
 emits one client-class per profile on the next bundle push.
 
 Match-list semantics are simpler than PXE — a phone profile carries a
-single ``vendor_class_match`` substring (option-60 prefix) plus the
+single ``vendor_class_match`` (an option-60 prefix) plus the
 option set. The starter-pack endpoint pre-populates the five most
 common vendor recipes from the curated VoIP options catalog.
 
