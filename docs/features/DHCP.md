@@ -250,6 +250,10 @@ win over both. Kea never assigns a class that has no test, so a profile without
 a match is rendered as two classes: `voip-…`, testing `member('ALL')` and
 carrying no option (a pool can be restricted to it), and `voip-…-options`,
 which only the attached scopes list in `evaluate-additional-classes`.
+"Every client" includes network-boot (PXE) clients of those scopes: an option
+66 or 67 in such a profile is sent to them beside a PXE rule's next-server and
+boot file, and boot firmware may follow the option. Give the profile a match
+on a scope that also netboots.
 
 **VoIP phone profiles (#1294)** follow the same rules, with one difference.
 A phone option names its **code**, and the code decides what is delivered.
