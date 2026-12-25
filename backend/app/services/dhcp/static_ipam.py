@@ -1947,7 +1947,8 @@ class IPAMStaticSync:
     the row itself is *not* an error, so callers surface it as a warning
     rather than failing the IPAM write. ``notice`` says what was changed on the
     reservation (or, through it, on the address) beyond what the caller asked
-    for (#6120).
+    for (#6120). ``conflict`` marks a refusal because another reservation
+    already holds the address or the device (#6482).
     """
 
     static: DHCPStaticAssignment | None = None
@@ -1955,6 +1956,7 @@ class IPAMStaticSync:
     action: str | None = None
     warning: str | None = None
     notice: str | None = None
+    conflict: bool = False
 
 
 async def candidate_scopes_for_ipam_row(db: AsyncSession, row: IPAddress) -> list[DHCPScope]:
@@ -2621,6 +2623,7 @@ async def sync_static_for_ipam_row(
             )
         return IPAMStaticSync(
             scope=scope,
+            conflict=True,
             warning=(
                 f"A conflicting DHCP reservation already exists on this scope for "
                 f"{row.address} / {mac or duid}; no reservation was created."
@@ -2630,6 +2633,7 @@ async def sync_static_for_ipam_row(
     if clash is not None:
         return IPAMStaticSync(
             scope=scope,
+            conflict=True,
             warning=await _mac_clash_warning(db, mac, clash, acting_user),
         )
 
