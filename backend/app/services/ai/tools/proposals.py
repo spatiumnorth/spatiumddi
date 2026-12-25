@@ -4,7 +4,7 @@ A ``propose_*`` tool is the LLM-facing entry point for a write
 operation. It takes the operation's args, runs :func:`preview` to
 validate + describe the change, persists an
 :class:`AIOperationProposal` row, and returns a special tool-result
-payload the chat surface understands as a "render an Apply / Discard
+payload the chat surface understands as a "render an Approve / Reject
 card" signal.
 
 Crucially these tools never *apply* the mutation. Apply only runs
@@ -46,7 +46,7 @@ from app.services.ai.tools.base import register_tool
 
 # The tool result shape the frontend pattern-matches on. Stable
 # contract — drawer.tsx looks for the ``kind == "proposal"`` key and
-# renders an Apply / Discard card with the proposal_id wired into a
+# renders an Approve / Reject card with the proposal_id wired into a
 # POST /apply / POST /discard call.
 def _proposal_result(proposal: AIOperationProposal, *, preview_text: str) -> dict[str, Any]:
     return {
@@ -59,7 +59,7 @@ def _proposal_result(proposal: AIOperationProposal, *, preview_text: str) -> dic
         # something appropriate to the operator.
         "instruction": (
             "A proposal has been prepared. Tell the operator they need "
-            "to review and click Apply to commit, or Discard to cancel."
+            "to review and click Approve to commit, or Reject to cancel."
         ),
     }
 

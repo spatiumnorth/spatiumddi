@@ -3,7 +3,7 @@
 A write tool the LLM fires never executes directly. Instead, the
 ``propose_*`` tool calls the operation's :func:`preview` (read-only)
 and persists an ``ai_operation_proposal`` row. The chat surface
-renders the proposal as an Apply / Discard card; the actual mutation
+renders the proposal as an Approve / Reject card; the actual mutation
 runs only after an explicit POST to ``/api/v1/ai/proposals/{id}/apply``.
 
 This module owns the registry of operations + their preview / apply
