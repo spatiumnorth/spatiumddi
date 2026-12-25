@@ -25,7 +25,7 @@ Three kinds of readers land on this page. Start where you actually are:
 
 SpatiumDDI is **beta software** under active development. Core IPAM / DNS / DHCP / appliance surfaces have stabilised since the `2026.04.16-1` alpha cut, but expect occasional schema changes between releases and roadmap features still in flight. It is a good fit today for labs, homelabs, and pilots in front of non-critical client populations; production deploys in front of business-critical DHCP should pin to a tested release and snapshot Postgres before upgrading.
 
-**The lowest-risk way to try it: IPAM-only evaluation.** You do not have to hand SpatiumDDI control of anything on day one. Run it as the source of truth for your address plan — spaces, blocks, subnets, allocations — while your existing DNS and DHCP servers keep serving live traffic untouched. If you run Windows DHCP, register it read-only (Path A) so live [leases](#dhcp-lease) mirror into IPAM and you get real visibility with zero write path to production. That is the third of the [Common setup shapes](#common-setup-shapes) below. When you're ready, enable write paths one subnet or one zone at a time.
+**The lowest-risk way to try it: IPAM-only evaluation.** You do not have to hand SpatiumDDI control of anything on day one. Run it as the source of truth for your address plan — spaces, blocks, subnets, allocations — while your existing DNS and DHCP servers keep serving live traffic untouched. If you run Windows DHCP, register it with a service account that is only in the Windows `DHCP Users` group: live [leases](#dhcp-lease) mirror into IPAM and you get real visibility, and Windows refuses any write SpatiumDDI attempts. (With a `DHCP Administrators` account, scope, pool and reservation edits made in SpatiumDDI are written to the server.) That is the third of the [Common setup shapes](#common-setup-shapes) below. When you're ready, enable write paths one subnet or one zone at a time.
 
 **And you can put the subsystems you are not using away entirely.** DNS and DHCP are each a feature module (`core.dns` / `core.dhcp`) under **Features & Integrations**. Both ship on; turning one off removes its sidebar section, its dashboard tab, its REST surface, its scheduled jobs and its copilot tools — so an IPAM-only or DNS-only install stops carrying affordances that point at nothing. Two things it deliberately does *not* do: agent registration and config polling keep working, so a running fleet is never cut off; and disabling is refused while the subsystem still owns servers, zones or scopes, since hiding live state behind a 404 is worse than leaving the module on. Delete those first, or just leave it enabled.
 
@@ -70,7 +70,7 @@ Have these in hand before step 1:
 - **Your list of subnets and [VLANs](#vlan)**, even a rough one, in [CIDR](#cidr) notation (`10.20.21.0/24`). You will enter these in steps 6–8, and a written plan beats improvising in the create form.
 - **Whether you have existing Windows DNS or DHCP.** This decides your backend choice in steps 3 and 5. If yes, you will need [WinRM](#winrm) enabled and a service account on the Windows side — read [WINDOWS.md](deployment/WINDOWS.md) first, since those prerequisites need Windows-admin time. If no, the built-in [agent](#agent-and-agentless) containers cover everything.
 - **Whether you need SSO on day one.** If people other than you will log in from the start, decide the provider (LDAP / OIDC / SAML) now — OIDC and SAML need the External URL set correctly in step 1 before their redirect flows work. Local accounts work fine without any of this.
-- **For live DHCP service from the built-in Kea:** clients reach a DHCP server by broadcast, so the server must share a layer-2 segment with them or be reachable via an IP helper / DHCP relay on your router. Not needed for the read-only Windows mirroring shape.
+- **For live DHCP service from the built-in Kea:** clients reach a DHCP server by broadcast, so the server must share a layer-2 segment with them or be reachable via an IP helper / DHCP relay on your router. Not needed when Windows DHCP keeps serving.
 
 ---
 
@@ -212,13 +212,13 @@ Same pattern as DNS. Do this before you start pinning subnets to DHCP servers.
 
    **Choosing a backend — two questions.** The matrix follows below unchanged.
 
-   1. **Do you have an existing Windows DHCP server that must keep serving leases?** If yes, register it read-only (**Path A**): SpatiumDDI polls its leases into IPAM for visibility, and you keep managing scopes in the Windows DHCP console. Nothing about the running service changes.
+   1. **Do you have an existing Windows DHCP server that must keep serving leases?** If yes, register it: SpatiumDDI reads its leases, scopes and reservations over [WinRM](#winrm). To leave the running service untouched, give SpatiumDDI an account that is only in `DHCP Users` and keep managing scopes in the Windows DHCP console; with `DHCP Administrators`, the edits you save in SpatiumDDI change the server.
    2. **Otherwise — greenfield, or ready to serve DHCP from SpatiumDDI?** Run the built-in **Kea** container and let SpatiumDDI own scopes, pools and [reservations](#dhcp-reservation) end to end.
 
    | Backend | Setup | When to choose |
    |---|---|---|
    | **Built-in Kea** (`kea`) | `docker compose --profile dhcp up -d`. Auto-registers via `DHCP_AGENT_KEY`. | New deployments; you want SpatiumDDI to own DHCP. |
-   | **Windows DHCP — Path A** (`windows_dhcp`, read-only) | Point at an existing Windows DHCP server with WinRM credentials. SpatiumDDI polls leases and mirrors them into IPAM as `dhcp` rows. All writes (`/sync`, scope push) are rejected. | You want lease visibility in IPAM without giving SpatiumDDI write control over the Windows DHCP server. |
+   | **Windows DHCP** (`windows_dhcp`, agentless) | Point at an existing Windows DHCP server with WinRM credentials. SpatiumDDI polls leases into IPAM as `dhcp` rows, reads scopes and reservations, and writes the scope, pool and reservation edits you save to the server. There is no config push (`/sync`). | You keep Windows DHCP serving. Read-only in practice only if the account is in `DHCP Users` and not `DHCP Administrators`. |
 
    See [WINDOWS.md](deployment/WINDOWS.md) for Windows DHCP Server prerequisites.
 
@@ -226,7 +226,7 @@ Same pattern as DNS. Do this before you start pinning subnets to DHCP servers.
 
 > **Worked example — Ridgeline College.** Ridgeline keeps the `default` DHCP group and runs `docker compose --profile dhcp up -d`. The Kea container auto-registers into it. No Windows DHCP exists, so lease sync stays off.
 
-> **How you know it worked:** the server appears in the DHCP group's server list, enabled and healthy. For a Windows Path A server, leases start appearing in IPAM (as `dhcp` rows) within a polling interval of enabling **DHCP Lease Sync**.
+> **How you know it worked:** the server appears in the DHCP group's server list, enabled and healthy. For a Windows DHCP server, leases start appearing in IPAM (as `dhcp` rows) within a polling interval of enabling **DHCP Lease Sync**.
 
 ---
 
@@ -356,10 +356,10 @@ Both are off by default and additive-only.
 3. Click **Sync with Servers** — zones auto-import.
 4. Build your subnets pinning the Windows DNS group + the Kea DHCP group.
 
-### Hybrid — Windows DNS + Windows DHCP (read-only mirroring)
+### Hybrid — Windows DNS + Windows DHCP (DHCP mirrored, not written)
 
 1. Don't enable the built-in compose profiles.
-2. Register Windows DC(s) as `windows_dns` (Path A or B) + `windows_dhcp` (Path A, read-only).
+2. Register Windows DC(s) as `windows_dns` (Path A or B) + `windows_dhcp` (with an account that is only in `DHCP Users`, so Windows refuses writes).
 3. Enable **DHCP Lease Sync** in Settings so leases mirror into IPAM as `status=dhcp`.
 4. Manage scopes in Windows DHCP MMC; SpatiumDDI auto-imports them on each lease poll.
 

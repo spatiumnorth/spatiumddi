@@ -1,8 +1,8 @@
 """Windows DHCP driver (agentless, WinRM + PowerShell).
 
-Covers both Path A (read-only: lease monitoring, scope import) and
-the core of Path B (write-through: per-object CRUD on scopes, pools,
-reservations, and scope options). Drives a Windows DHCP server over
+Covers reads (lease monitoring, scope import) and write-through
+(per-object CRUD on scopes, pools, reservations, and scope options).
+Drives a Windows DHCP server over
 WinRM by invoking the ``DhcpServer`` PowerShell module.
 
 **What's implemented:**
@@ -126,6 +126,26 @@ foreach ($s in $scopes) {
         }
     }
 }
+$all | ConvertTo-Json -Compress -Depth 3
+"""
+
+
+def _ps_list_scope_leases(scope_id: str) -> str:
+    """``_PS_LIST_LEASES`` for one scope (#6193). A scope the server does not
+    hold fails the script; it does not read as "no leases"."""
+    return f"""$ErrorActionPreference = 'Stop'
+$sid = {_ps_literal(scope_id)}
+$all = @()
+foreach ($l in Get-DhcpServerv4Lease -ScopeId $sid -AllLeases) {{
+    $all += [PSCustomObject]@{{
+        ScopeId       = $sid
+        IPAddress     = $l.IPAddress.ToString()
+        ClientId      = $l.ClientId
+        HostName      = $l.HostName
+        AddressState  = $l.AddressState
+        LeaseExpiryTime = if ($l.LeaseExpiryTime) {{ $l.LeaseExpiryTime.ToString('o') }} else {{ $null }}
+    }}
+}}
 $all | ConvertTo-Json -Compress -Depth 3
 """
 
@@ -621,9 +641,9 @@ _UNLIMITED_LEASE_OPTION_VALUE = 2**32 - 1
 class WindowsDHCPReadOnlyDriver(DHCPDriver):
     """WinRM-driven Windows DHCP driver.
 
-    Name kept for backwards-compat with the initial Path A landing even
-    though the driver is no longer strictly read-only — see module
-    docstring for the current capability set.
+    The name is from the first, read-only version: the driver writes scopes,
+    reservations, exclusions and MAC deny filters to the server. See the
+    module docstring.
     """
 
     name = "windows_dhcp"
@@ -642,6 +662,18 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
         creds = _load_credentials(server)
         raw = await asyncio.to_thread(
             _run_ps, server, creds, _PS_LIST_LEASES, connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC
+        )
+        return _parse_leases(raw)
+
+    async def get_scope_leases(self, server: Any, scope_id: str) -> list[dict[str, Any]]:
+        """Active leases of one scope, in the ``get_leases`` shape (#6193)."""
+        creds = _load_credentials(server)
+        raw = await asyncio.to_thread(
+            _run_ps,
+            server,
+            creds,
+            _ps_list_scope_leases(scope_id),
+            connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC,
         )
         return _parse_leases(raw)
 
@@ -1621,22 +1653,22 @@ $o = @{{ have = @($have) }}
             "transport": "winrm",
         }
 
-    # ── writes — intentionally unimplemented (Path B) ─────────────────
+    # ── whole-config push — not applicable to Windows ──────────────────
 
     def render_config(self, bundle: ConfigBundle) -> str:
-        raise NotImplementedError("windows_dhcp is read-only (Path A); config management is Path B")
+        raise NotImplementedError("windows_dhcp takes no config push; it has no config to render")
 
     async def apply_config(self, server: Any, bundle: ConfigBundle) -> None:
-        raise NotImplementedError("windows_dhcp is read-only (Path A); apply_config is Path B")
+        raise NotImplementedError("windows_dhcp takes no config push; apply_config does not apply")
 
     async def reload(self, server: Any) -> None:
-        raise NotImplementedError("windows_dhcp is read-only (Path A); reload is Path B")
+        raise NotImplementedError("windows_dhcp takes no config push; reload does not apply")
 
     async def restart(self, server: Any) -> None:
-        raise NotImplementedError("windows_dhcp is read-only (Path A); restart is Path B")
+        raise NotImplementedError("windows_dhcp takes no config push; restart does not apply")
 
     def validate_config(self, bundle: ConfigBundle) -> tuple[bool, list[str]]:
-        return False, ["windows_dhcp is read-only (Path A); validate_config is Path B"]
+        return False, ["windows_dhcp takes no config push; validate_config does not apply"]
 
 
 # ── helpers ───────────────────────────────────────────────────────────

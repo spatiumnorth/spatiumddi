@@ -2121,7 +2121,7 @@ and ``resource_display`` ``"{old_cidr} → {new_cidr}"``.
 - For every agent-based DHCP server with a scope on the resized subnet,
   the control plane rebuilds the ``ConfigBundle``, bumps
   ``config_etag``, and enqueues a pending ``apply_config`` op (mirroring
-  the subnet-delete path). Agentless drivers (Windows DHCP read-only)
+  the subnet-delete path). Agentless drivers (Windows DHCP)
   are skipped — they have no write surface.
 - ``ensure_reverse_zones_for_subnet`` runs after the CIDR mutation so the
   reverse zones for the new range are created. Idempotent for the zones

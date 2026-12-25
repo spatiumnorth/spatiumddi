@@ -1,7 +1,7 @@
 """Pull leases from a DHCP server and reconcile into SpatiumDDI's DB.
 
-Today this path is exercised by the Windows DHCP read-only driver (Path
-A — WinRM + PowerShell), but the shape is driver-agnostic: any driver
+Today this path is exercised by the Windows DHCP driver (WinRM +
+PowerShell), but the shape is driver-agnostic: any driver
 that implements ``get_leases`` can plug in.
 
 **Semantics — set-reconcile (upsert + absence-delete):**

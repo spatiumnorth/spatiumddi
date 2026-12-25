@@ -3430,7 +3430,7 @@ export function ServerDetailView({
                   leaseSyncMut.mutate();
                 }}
                 disabled={leaseSyncMut.isPending}
-                title="Poll this server for active leases and mirror them into DHCP + IPAM"
+                title="Read this server's leases, scopes and reservations into SpatiumDDI, and write the group's MAC blocks to it"
                 {...superadminGate}
               >
                 Sync Leases
@@ -3461,9 +3461,10 @@ export function ServerDetailView({
         </div>
         {server.driver === "windows_dhcp" && (
           <div className="mt-3 rounded border border-sky-500/30 bg-sky-500/5 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-400">
-            Scope / pool / reservation edits on this server push to Windows DHCP
-            via WinRM as you save. Source of truth lives on the DC; SpatiumDDI
-            is a controller + mirror.
+            Saving or deleting a scope, pool or reservation in SpatiumDDI
+            changes this Windows DHCP server at once, over WinRM. A lease sync
+            reads its scopes and reservations back, so changes made on the
+            server itself are copied into SpatiumDDI.
           </div>
         )}
         {groupOwnsConfig && group && (
@@ -3626,8 +3627,8 @@ export function ServerDetailView({
           <div className="rounded-lg border p-6 text-sm text-muted-foreground">
             Server-level default options (global pool, renew times, reservation
             defaults) are managed via the driver.
-            {/* A read-only server has no Force Sync, and it takes a
-                superadmin (#5928). */}
+            {/* A server with no config push (``is_read_only``) has no Force
+                Sync, and Force Sync takes a superadmin (#5928). */}
             {!server.is_read_only &&
               (superadminGate.disabled
                 ? " A superadmin pushes changes with Force Sync."

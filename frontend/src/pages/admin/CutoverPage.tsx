@@ -2163,11 +2163,12 @@ function DhcpCutoverCard({
           </div>
 
           <p className="mb-2 text-[11px] text-muted-foreground">
-            Turns each live Windows lease into a reservation on the managed
-            scope, so a client renewing against Kea keeps the address it already
-            holds instead of drawing a fresh one from an empty pool. Rows are
-            re-classified against live data at commit, so a reservation added
-            between the two calls is skipped rather than failing the batch.
+            Turns each live lease of this Windows scope into a reservation on
+            the managed scope, so a client renewing against Kea keeps the
+            address it already holds instead of drawing a fresh one from an
+            empty pool. Rows are re-classified against live data at commit, so a
+            reservation added between the two calls is skipped rather than
+            failing the batch.
           </p>
 
           {error && <ErrorBanner message={error} />}

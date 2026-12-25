@@ -1,10 +1,10 @@
 # DHCP Feature Specification
 
-> **Implementation status:** Kea driver, agent runtime, container image, backend API, and frontend UI shipped in the `2026.04.16-1` release. Pool overlap validation, existing-IP warning, resize, static ↔ IPAM sync (including DNS forward/reverse), lease → IPAM mirror (with auto-cleanup on expiry), DHCP Pool membership column in the IPAM subnet view, per-scope DHCP defaults prefilled from Settings. **Windows DHCP driver shipped** — Path A (agentless, WinRM + PowerShell, read-only lease monitoring + per-object scope / pool / reservation CRUD). **DDNS pipeline shipped for both paths** — agentless lease pull (2026-04-19) and agent-side Kea lease events (2026-04-21). **Group-centric Kea HA shipped** (`2026.04.21-2`) — load-balanced or hot-standby pairs with self-healing peer-IP drift, supervised daemons, and live `status-get` reporting. **Scope authoring helpers (`2026.04.28-2`):** 95-entry RFC 2132 + IANA option-code library with autocomplete on the custom-options row, plus named group-scoped option templates (e.g. "VoIP phones", "PXE BIOS clients") with a one-click "Apply template…" picker on the scope create / edit modal. **PXE / iPXE provisioning profiles** (issue #51) and **passive DHCP fingerprinting** (Phase 2 device profiling) have since shipped — see §17 and §18. **Still deferred:** Option 82 (relay agent info) class matching, lease histogram by hour, reconciliation report, lease import. NTP (DHCP option 42) is a first-class option.
+> **Implementation status:** Kea driver, agent runtime, container image, backend API, and frontend UI shipped in the `2026.04.16-1` release. Pool overlap validation, existing-IP warning, resize, static ↔ IPAM sync (including DNS forward/reverse), lease → IPAM mirror (with auto-cleanup on expiry), DHCP Pool membership column in the IPAM subnet view, per-scope DHCP defaults prefilled from Settings. **Windows DHCP driver shipped** — agentless, WinRM + PowerShell: lease and scope reads plus per-object scope / pool / reservation writes. **DDNS pipeline shipped for both paths** — agentless lease pull (2026-04-19) and agent-side Kea lease events (2026-04-21). **Group-centric Kea HA shipped** (`2026.04.21-2`) — load-balanced or hot-standby pairs with self-healing peer-IP drift, supervised daemons, and live `status-get` reporting. **Scope authoring helpers (`2026.04.28-2`):** 95-entry RFC 2132 + IANA option-code library with autocomplete on the custom-options row, plus named group-scoped option templates (e.g. "VoIP phones", "PXE BIOS clients") with a one-click "Apply template…" picker on the scope create / edit modal. **PXE / iPXE provisioning profiles** (issue #51) and **passive DHCP fingerprinting** (Phase 2 device profiling) have since shipped — see §17 and §18. **Still deferred:** Option 82 (relay agent info) class matching, lease histogram by hour, reconciliation report, lease import. NTP (DHCP option 42) is a first-class option.
 
 ## Overview
 
-SpatiumDDI manages DHCP servers as authoritative configuration sources. The IPAM database is the **source of truth** — DHCP server configs are pushed from IPAM, not read from the servers. DHCP servers are configured to report lease events back to SpatiumDDI for real-time IP status tracking and DDNS updates.
+SpatiumDDI manages DHCP servers as authoritative configuration sources. The IPAM database is the **source of truth** — DHCP server configs are pushed from IPAM, not read from the servers. DHCP servers are configured to report lease events back to SpatiumDDI for real-time IP status tracking and DDNS updates. A Windows DHCP server works both ways: SpatiumDDI writes the scope, pool and reservation edits you save to it, and each lease sync also reads the server's scopes and reservations back, so changes made on the server are copied into IPAM (§15).
 
 Supported backends: **ISC Kea DHCP** (preferred) and **Windows Server DHCP** (agentless). ISC DHCP v4 is intentionally **not** supported — upstream declared end-of-life in 2022; Kea is the successor.
 
@@ -2126,7 +2126,7 @@ covers three sources:
 - **Kea** — upload a `kea-dhcp4.conf` / `kea-dhcp6.conf` from a
   non-managed daemon.
 - **Windows DHCP** — live-pull every IPv4 scope from a registered
-  `windows_dhcp` server over WinRM (reuses the Path A read driver).
+  `windows_dhcp` server over WinRM (reuses the Windows driver's reads).
 - **ISC DHCP** — upload a `dhcpd.conf` (the importer ships its own
   tokeniser; ISC is supported as an *import source* only — SpatiumDDI
   does not run ISC daemons).
@@ -2372,10 +2372,10 @@ SpatiumDDI supports Windows Server DHCP as an **agentless** backend, driven over
 | Per-object exclusion CRUD | ✅ | `Add-DhcpServerv4ExclusionRange` / `Remove-DhcpServerv4ExclusionRange`. |
 | Read failover relationships | ✅ | `Get-DhcpServerv4Failover`, on the lease-sync poll (#1110). |
 | Manage failover relationships | ✅ | `Add-` / `Set-` / `Remove-DhcpServerv4Failover`, `Add-` / `Remove-DhcpServerv4FailoverScope`, `Invoke-DhcpServerv4FailoverReplication` (#1110). Needs the CredSSP WinRM transport. |
-| Bundle push (`/sync`) | ❌ | `READ_ONLY_DRIVERS` — rejected by the API. Windows DHCP is cmdlet-driven, not config-file-driven. |
+| Bundle push (`/sync`) | ❌ | Rejected by the API (the driver is listed in `READ_ONLY_DRIVERS`, which means "no config push", not "no writes"). Windows DHCP is cmdlet-driven, not config-file-driven. |
 | `reload` / `restart` / `validate_config` | ❌ | Not applicable to Windows; raise `NotImplementedError`. |
 
-The driver lives at [`app/drivers/dhcp/windows.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dhcp/windows.py) (class `WindowsDHCPReadOnlyDriver`). See [DHCP_DRIVERS.md](../drivers/DHCP_DRIVERS.md#4-windows-dhcp-driver-agentless--read-only-path-a) for internals.
+The driver lives at [`app/drivers/dhcp/windows.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dhcp/windows.py) (class `WindowsDHCPReadOnlyDriver`). See [DHCP_DRIVERS.md](../drivers/DHCP_DRIVERS.md#4-windows-dhcp-driver-agentless-winrm) for internals.
 
 ### 15.2 Credentials
 
@@ -2393,7 +2393,7 @@ Stored on `DHCPServer.credentials_encrypted` as a Fernet-encrypted JSON dict:
 ```
 
 Service account requirements:
-- **Read-only lease mirroring**: member of the Windows `DHCP Users` local group.
+- **Reading only** (leases, scopes, reservations): member of the Windows `DHCP Users` local group. Windows refuses every write from such an account, so a save in SpatiumDDI fails.
 - **Per-object scope/reservation/exclusion CRUD**: member of `DHCP Administrators`.
 - **Managing failover relationships**: `DHCP Administrators` on **both** partners, and `"transport": "credssp"` — each cmdlet runs on one server and acts on its partner from there (see §15.8).
 
@@ -2445,7 +2445,7 @@ While the scheduled pull (or another Sync) is reconciling the same server, `sync
 
 ### 15.5 Scope auto-import
 
-The first lease pull against a Windows DHCP server also imports its scopes — scopes found on the server but not in SpatiumDDI are created with their options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
+A lease pull against a Windows DHCP server also reads its scopes — a scope found on the server whose CIDR matches an IPAM subnet is created (or updated) with its options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
 
 **The same network in several IP spaces (#6200).** A Windows scope names only its network. The sync keeps the subnet the group's scope is already on, else takes the one assigned to the server's group (on the subnet, its block or its space). If neither names exactly one, the network's scope, reservations and IPAM addresses are not imported or updated, and the sync warns. The leases are still listed, and one that ends is removed as usual. The one-shot importer follows the same rule when no IP space is picked. A duplicate scope an earlier release made is no longer refreshed once the right subnet is assigned to the group; note that deleting it in SpatiumDDI also deletes the scope on the Windows server.
 
@@ -2453,14 +2453,9 @@ The first lease pull against a Windows DHCP server also imports its scopes — s
 
 A scope, reservation or exclusion save that Windows refuses changes nothing: SpatiumDDI reads each target before writing and puts back what a failed write had already changed, on every server of the group. The error says if a server could not be put back or checked (#6182). An IP address import works row by row: a row whose reservation Windows refuses is not stored as Static DHCP (a new address is stored as `allocated`, an existing one keeps its earlier status and MAC), and the row is listed in the result's errors (#6177).
 
-### 15.6 Not yet (Path B full CRUD)
+### 15.6 What is not written to Windows
 
-Full config-push to Windows DHCP (analogous to Windows DNS Path B) would unlock:
-
-- Scope options pushed from SpatiumDDI instead of being managed in the Windows DHCP MMC.
-- Client class / policy rendering.
-
-The per-object writes (`apply_scope`, `apply_reservation`, `apply_exclusion`) are wired: the scope / pool / static endpoints write through before committing (`services.dhcp.windows_writethrough`). What remains is the list above.
+There is no config push: Windows DHCP has no whole-config entry point. Scopes (with their options), pools, exclusions, reservations and MAC blocks are written one object at a time; the scope / pool / static endpoints write through before committing (`services.dhcp.windows_writethrough`). Client classes and policies are not rendered to Windows.
 
 ### 15.7 Migrating off Windows DHCP entirely (issue #756)
 
@@ -2588,9 +2583,8 @@ rule here has been surfaced to an operator, not just silently logged.
   `409` at `backend/app/api/v1/dhcp/servers.py:228`.
 - **Driver enum.** `driver` must be one of `kea`, `windows_dhcp`.
   `422` at `backend/app/api/v1/dhcp/servers.py:73`.
-- **Read-only drivers refuse config push.** Attempting to push a
-  config bundle to an agentless read-only driver (e.g.
-  `windows_dhcp`) returns `400` with a message directing the operator
+- **Windows DHCP refuses config push.** Attempting to push a
+  config bundle to `windows_dhcp` returns `400` with a message directing the operator
   to `/sync-leases` instead. `backend/app/api/v1/dhcp/servers.py:378`.
 - **Windows credentials must be complete on first set.** Setting
   credentials on a `windows_dhcp` server requires both `username` and

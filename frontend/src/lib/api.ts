@@ -9879,7 +9879,8 @@ export interface DHCPServer {
   // Driver runs from the control plane without a co-located agent
   // (windows_dhcp). Drives lease-pull visibility.
   is_agentless: boolean;
-  // Driver only supports reads — UI hides config-push actions.
+  // Driver takes no whole-config push — UI hides Force Sync. Not "read-only":
+  // windows_dhcp is still written to as scopes are saved (#6201).
   is_read_only: boolean;
   // Non-secret FortiGate VDOM echoed back for cloud drivers so the edit
   // modal can show / change it without re-entering the token. Null for
