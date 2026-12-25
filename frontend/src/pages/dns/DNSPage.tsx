@@ -5553,7 +5553,7 @@ export function ZoneDetailView({
                 });
                 qc.invalidateQueries({ queryKey: ["dns-pools"] });
                 qc.invalidateQueries({
-                  queryKey: ["dns-zone-server-state", zone.id],
+                  queryKey: ["zone-server-state", group.id, zone.id],
                 });
               }}
               disabled={isFetching}
@@ -6098,6 +6098,7 @@ export function ZoneDetailView({
               <Pager
                 page={recordPage}
                 total={recordsTotal}
+                answered={recordsPage !== undefined && !isFetching}
                 pageSize={recordPageSize}
                 onChange={setRecordPage}
               />
@@ -6116,6 +6117,10 @@ export function ZoneDetailView({
                   />
                 ) : hasRecFilter ? (
                   "No records match the current filter."
+                ) : // #6556 - an empty search result is not an empty zone. The
+                // debounced word counts too: its answer is still shown.
+                recordSearch.trim() || debouncedRecordSearch.trim() ? (
+                  "No records match the search."
                 ) : (
                   `No records yet.${canWriteRecords ? ' Click "Add Record" to create one.' : ""}`
                 )}
@@ -6574,6 +6579,7 @@ export function ZoneDetailView({
             <Pager
               page={recordPage}
               total={recordsTotal}
+              answered={recordsPage !== undefined && !isFetching}
               pageSize={recordPageSize}
               onChange={setRecordPage}
             />
@@ -11728,6 +11734,7 @@ export function RecordsTab({
           <Pager
             page={groupRecordPage}
             total={recordsTotal}
+            answered={groupRecordsPage !== undefined && !groupRecordsFetching}
             pageSize={groupRecordPageSize}
             onChange={setGroupRecordPage}
           />
@@ -11809,6 +11816,10 @@ export function RecordsTab({
                       error={groupRecordsError}
                       what="this group's records"
                     />
+                  ) : recordsTotal === 0 &&
+                    (groupRecordSearch.trim() ||
+                      debouncedGroupRecordSearch.trim()) ? (
+                    "No records match the search."
                   ) : recordsTotal === 0 ? (
                     "No records in this group yet."
                   ) : (
@@ -11964,6 +11975,7 @@ export function RecordsTab({
       <Pager
         page={groupRecordPage}
         total={recordsTotal}
+        answered={groupRecordsPage !== undefined && !groupRecordsFetching}
         pageSize={groupRecordPageSize}
         onChange={setGroupRecordPage}
       />
@@ -14121,7 +14133,11 @@ export function BlocklistDetail({
   const [excDomain, setExcDomain] = useState("");
   const [excReason, setExcReason] = useState("");
 
-  const { data: page, error: entriesError } = useQuery({
+  const {
+    data: page,
+    error: entriesError,
+    isFetching: entriesFetching,
+  } = useQuery({
     queryKey: ["dns-blocklist-entries", list.id, q, limit, offset],
     queryFn: () =>
       dnsBlocklistApi.listEntries(list.id, {
@@ -14130,6 +14146,13 @@ export function BlocklistDetail({
         offset,
       }),
   });
+  // Removing the last entry of the last page would otherwise leave the list on
+  // a page past its end, reading "No entries" (#6551; `Pager` has the rule
+  // for the other lists). Waits for the answer of this page's own read.
+  useEffect(() => {
+    if (page && !entriesFetching && offset > 0 && offset >= page.total)
+      setOffset(Math.max(0, Math.ceil(page.total / limit) - 1) * limit);
+  }, [page, entriesFetching, offset, limit]);
   const { data: exceptionsData, error: exceptionsError } = useQuery({
     queryKey: ["dns-blocklist-exceptions", list.id],
     queryFn: () => dnsBlocklistApi.listExceptions(list.id),
