@@ -220,6 +220,7 @@ import {
 import { AddressTimelineModal } from "./AddressTimelineModal";
 import { PopulateFromDnsButton } from "./PopulateFromDnsModal";
 import { ResizeBlockModal, ResizeSubnetModal } from "./ResizeModals";
+import { DecommissionHostModal } from "./DecommissionHostModal";
 import { HoldsPanel } from "./HoldsPanel";
 import { MoveBlockModal } from "./MoveBlockModal";
 import {
@@ -6320,6 +6321,9 @@ export function SubnetDetail({
   );
   const hiddenRowCount = tableRows.length - visibleRows.length;
 
+  const [decommissionAddr, setDecommissionAddr] = useState<IPAddress | null>(
+    null,
+  );
   const [confirmDeleteAddr, setConfirmDeleteAddr] = useState<IPAddress | null>(
     null,
   );
@@ -7948,6 +7952,18 @@ export function SubnetDetail({
                                 >
                                   Delete…
                                 </ContextMenuItem>
+                                {addr.status !== "orphan" && (
+                                  <ContextMenuItem
+                                    destructive
+                                    onSelect={() => setDecommissionAddr(addr)}
+                                    {...permissionGate(
+                                      permitsDeleteIp(addr.address),
+                                      NEEDS_ADDRESS_DELETE,
+                                    )}
+                                  >
+                                    Decommission host…
+                                  </ContextMenuItem>
+                                )}
                               </>
                             )}
                             {addr.status === "orphan" && (
@@ -8201,6 +8217,13 @@ export function SubnetDetail({
         <NatMappingsForIpModal
           ip={natModalIp}
           onClose={() => setNatModalIp(null)}
+        />
+      )}
+      {decommissionAddr && (
+        <DecommissionHostModal
+          key={decommissionAddr.id}
+          address={decommissionAddr}
+          onClose={() => setDecommissionAddr(null)}
         />
       )}
       {confirmDeleteAddr && (
