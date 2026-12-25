@@ -49,6 +49,14 @@ class NmapHostResult(BaseModel):
     os: NmapOsResult | None = None
 
 
+class NmapHostCounts(BaseModel):
+    """nmap's own count of the addresses it finished with."""
+
+    up: int
+    down: int
+    total: int
+
+
 class NmapSummary(BaseModel):
     host_state: str = "unknown"
     ports: list[NmapPortResult] = Field(default_factory=list)
@@ -57,6 +65,9 @@ class NmapSummary(BaseModel):
     # expanded to multiple hosts). The single-host fields above mirror
     # the first entry so existing single-host callers keep working.
     hosts: list[NmapHostResult] | None = None
+    # None for a scan stored before this was recorded, and for one that
+    # nmap did not finish writing.
+    host_counts: NmapHostCounts | None = None
 
 
 class NmapScanCreate(BaseModel):
@@ -132,6 +143,7 @@ __all__ = [
     "NmapPortResult",
     "NmapOsResult",
     "NmapHostResult",
+    "NmapHostCounts",
     "NmapSummary",
     "NmapScanCreate",
     "NmapScanRead",
