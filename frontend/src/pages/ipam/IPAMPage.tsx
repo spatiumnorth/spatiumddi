@@ -6395,7 +6395,11 @@ export function SubnetDetail({
       let num: number | null = null;
       let str = "";
       if (key === "last_seen") {
-        num = addr.last_seen_at ? Date.parse(addr.last_seen_at) : null;
+        // Unknown sorts with never seen: its stamp says nothing (#6155).
+        num =
+          addr.last_seen_at && !addr.seen_unknown_reason
+            ? Date.parse(addr.last_seen_at)
+            : null;
       } else if (key === "address") {
         const ai = ipStringToInt(String(addr.address));
         num = Number.isFinite(ai) ? ai : NaN;
@@ -7328,6 +7332,7 @@ export function SubnetDetail({
                           <SeenDot
                             lastSeenAt={addr.last_seen_at}
                             lastSeenMethod={addr.last_seen_method}
+                            unknownReason={addr.seen_unknown_reason}
                             withLabel
                           />
                         </div>
@@ -8066,6 +8071,7 @@ export function SubnetDetail({
                                 <SeenDot
                                   lastSeenAt={addr.last_seen_at}
                                   lastSeenMethod={addr.last_seen_method}
+                                  unknownReason={addr.seen_unknown_reason}
                                   withLabel
                                 />
                               </td>

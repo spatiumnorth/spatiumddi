@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import Select
 
 from app.models.ipam import IPAddress, Subnet
+from app.services.ipam.renewal_blind import holds_blind_lease
 
 # Operator-tunable default — the issue's stated 90-day window.
 STALE_IP_DEFAULT_DAYS = 90
@@ -83,6 +84,8 @@ def _stale_stmt(
             IPAddress.status.in_(STALE_CANDIDATE_STATUSES),
             IPAddress.auto_from_lease.is_(False),
             _recency_clause(stale_cutoff, include_never_seen),
+            # #6155 — nothing can tell whether these left, so never "stale".
+            ~holds_blind_lease(),
         )
     )
     if subnet_id is not None:
@@ -306,6 +309,8 @@ async def count_stale_per_subnet(
             IPAddress.status.in_(STALE_CANDIDATE_STATUSES),
             IPAddress.auto_from_lease.is_(False),
             _recency_clause(stale_cutoff, include_never_seen),
+            # #6155 — nothing can tell whether these left, so never "stale".
+            ~holds_blind_lease(),
         )
         .group_by(IPAddress.subnet_id)
     )

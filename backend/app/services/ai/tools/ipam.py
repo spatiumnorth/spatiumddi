@@ -47,6 +47,7 @@ from app.services.integration_ownership import owning_integration
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
 from app.services.ipam.live_address import live_subnet_clause
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.renewal_blind import mark_unknown_presence
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.tags import apply_tag_filter
 
@@ -778,6 +779,7 @@ async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, A
     ]
     if not rows:
         return {"matches": []}
+    await mark_unknown_presence(db, rows)
     await refresh_overrides(db)
     # OUI vendor enrichment — bulk_lookup_vendors short-circuits to {}
     # when the lookup feature is disabled, so this is a no-op cost on
@@ -811,6 +813,8 @@ async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, A
                 "description": ip.description,
                 "last_seen_at": ip.last_seen_at.isoformat() if ip.last_seen_at else None,
                 "last_seen_method": ip.last_seen_method,
+                # #6155 — set when whether the device is there cannot be told.
+                "seen_unknown_reason": ip.seen_unknown_reason,  # type: ignore[attr-defined]
                 "tags": ip.tags or {},
                 "icon": ip.icon,
                 "effective_icon": _effective_icon(ip),

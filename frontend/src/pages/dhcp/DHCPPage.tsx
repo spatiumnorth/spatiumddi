@@ -2906,9 +2906,13 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
                         : "—"}
                     </td>
                     <td className="px-3 py-1.5 text-xs text-muted-foreground">
-                      {l.last_seen_at
-                        ? new Date(l.last_seen_at).toLocaleString()
-                        : "—"}
+                      {l.seen_unknown_reason ? (
+                        <span title={l.seen_unknown_reason}>Unknown</span>
+                      ) : l.last_seen_at ? (
+                        new Date(l.last_seen_at).toLocaleString()
+                      ) : (
+                        "—"
+                      )}
                     </td>
                     {isSuperadmin && (
                       <td className="px-3 py-1.5 text-right whitespace-nowrap">

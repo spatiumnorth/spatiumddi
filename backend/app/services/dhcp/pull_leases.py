@@ -8,8 +8,10 @@ that implements ``get_leases`` can plug in.
 
  * Upsert one ``DHCPLease`` row per ``(server_id, ip_address)`` seen on
    the wire. New rows are marked ``state="active"``; existing active
-   rows have ``expires_at`` / ``hostname`` / ``mac_address`` refreshed
-   and ``last_seen_at`` bumped to ``now()``.
+   rows have ``expires_at`` / ``hostname`` / ``mac_address`` refreshed.
+   ``last_seen_at`` is a sighting of the client, not of the lease on the
+   server: it moves only for a new lease, a new client or an expiry the
+   server has rewritten, which is a renewal (#6155).
  * Mirror each active lease into IPAM as an ``IPAddress`` row with
    ``status="dhcp"`` and ``auto_from_lease=True`` — but only if the
    lease IP falls within a known ``Subnet.network``. IPs outside any
@@ -60,7 +62,7 @@ import asyncio
 import ipaddress
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -103,9 +105,35 @@ from app.services.dhcp.windows_failover import (
     record_failover_observation,
     record_scope_observation,
 )
-from app.services.ipam.mac_history import record_mac_history
+from app.services.ipam.discovery import record_mac_observation
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import lock_lease_rows, lock_mirror_rows, lock_zones_for_addresses
+
+# #6155 — two reads of one lease's expiry closer than this are the same expiry.
+_EXPIRY_JITTER = timedelta(seconds=1)
+
+
+def _expiry_shows_renewal(held: datetime | None, wire: datetime | None, now: datetime) -> bool:
+    """Has the server granted this known lease again since the last poll? (#6155)
+
+    An agentless server gives no start time. Its expiry stays the same from
+    poll to poll and is rewritten when the client renews. It normally moves
+    forward. It moves back on the first renewal after the scope's lease time
+    was shortened, so an earlier expiry counts too while it is still ahead.
+    No expiry (a Windows reservation) says nothing, and so does one that
+    appears on a lease that had none (the reservation was removed).
+    """
+    if held is None or wire is None:
+        return False
+    # The unlimited lease is ``infinity`` in the database, which reads back naive.
+    held = held if held.tzinfo else held.replace(tzinfo=UTC)
+    return wire - held > _EXPIRY_JITTER or (held - wire > _EXPIRY_JITTER and wire > now)
+
+
+def _sighting_time(expires_at: datetime | None, now: datetime) -> datetime:
+    """When to date a sighting made by this poll: now, but no later than the
+    lease's expiry. Windows lists an expired lease until it cleans up."""
+    return now if expires_at is None else min(now, expires_at)
 
 
 async def _refresh_lease_owned_row(
@@ -113,8 +141,9 @@ async def _refresh_lease_owned_row(
     row: IPAddress,
     lease: dict[str, Any],
     mac: str,
-    now: datetime,
+    seen: datetime,
     *,
+    sighted: bool,
     write_hostname: bool = True,
 ) -> None:
     """Refresh an auto-from-lease mirror row from the wire lease.
@@ -122,17 +151,20 @@ async def _refresh_lease_owned_row(
     ``write_hostname=False`` (scope not set to ``on_lease``, #2269) leaves the
     row's hostname alone.
 
-    A changed MAC is written to ``ip_mac_history`` like a direct edit's (#5007);
-    an unchanged one is not, so a steady-state sweep adds no row.
+    A changed MAC is written to ``ip_mac_history`` like a direct edit's (#5007),
+    and so is a renewal (``sighted``). A steady-state sweep writes neither.
+    ``seen`` is the lease's sighting: the row and its history never go back to
+    it from a later one (#6155).
     """
     mac_changed = (row.mac_address or "").lower() != str(mac or "").lower()
     row.mac_address = mac
-    if mac_changed:
-        await record_mac_history(db, row.id, mac, source="dhcp_lease")
+    if mac_changed or sighted:
+        await record_mac_observation(db, row.id, mac, source="dhcp_lease", seen_at=seen)
     if write_hostname and lease.get("hostname"):
         row.hostname = lease.get("hostname")
-    row.last_seen_at = now
-    row.last_seen_method = "dhcp"
+    if row.last_seen_at is None or seen > row.last_seen_at:
+        row.last_seen_at = seen
+        row.last_seen_method = "dhcp"
 
 
 logger = structlog.get_logger(__name__)
@@ -780,6 +812,10 @@ async def _pull_leases_core(
                 removed=len(rows) - 1,
             )
 
+        # #6155 — ``seen`` is the lease's sighting stamp after this poll, and
+        # ``sighted`` whether this poll is what moved it.
+        sighted = True
+        seen = _sighting_time(lease.get("expires_at"), now)
         if existing is None:
             if apply:
                 # #2262 — an upsert on the lease identity, so a pull racing a
@@ -790,7 +826,7 @@ async def _pull_leases_core(
                     "client_id": lease.get("client_id"),
                     "state": "active",
                     "expires_at": lease.get("expires_at"),
-                    "last_seen_at": now,
+                    "last_seen_at": seen,
                 }
                 await db.execute(
                     pg_insert(DHCPLease)
@@ -821,12 +857,24 @@ async def _pull_leases_core(
                         expired_at=now,
                         mac_override=old_mac,
                     )
+                # Read before the new client and expiry are written over it.
+                new_client = bool(old_mac and mac and old_mac.lower() != str(mac).lower())
+                sighted = new_client or _expiry_shows_renewal(
+                    existing.expires_at, lease.get("expires_at"), now
+                )
+                if not new_client:
+                    # A renewal never moves the stamp back, and nothing else
+                    # moves it at all.
+                    seen = max(existing.last_seen_at, seen) if sighted else existing.last_seen_at
                 existing.mac_address = mac
                 existing.hostname = lease.get("hostname") or existing.hostname
                 existing.client_id = lease.get("client_id") or existing.client_id
                 existing.state = "active"
-                existing.expires_at = lease.get("expires_at") or existing.expires_at
-                existing.last_seen_at = now
+                # As the server reports it, "no expiry" included (#6155): a
+                # lease that became a reservation must not keep the old one,
+                # which would expire it here and hide that it shows no renewals.
+                existing.expires_at = lease.get("expires_at")
+                existing.last_seen_at = seen
                 if scope_id is not None and existing.scope_id != scope_id:
                     existing.scope_id = scope_id
             result.refreshed += 1
@@ -853,7 +901,7 @@ async def _pull_leases_core(
                     status="dhcp",
                     hostname=None if hostname_suppressed else lease.get("hostname"),
                     mac_address=mac,
-                    last_seen_at=now,
+                    last_seen_at=seen,
                     last_seen_method="dhcp",
                     auto_from_lease=True,
                 )
@@ -865,14 +913,22 @@ async def _pull_leases_core(
                 # it below.
                 ipam_row, created = await insert_ipam_mirror_row(db, candidate)
                 if created:
-                    await record_mac_history(db, ipam_row.id, mac, source="dhcp_lease")
+                    await record_mac_observation(
+                        db, ipam_row.id, mac, source="dhcp_lease", seen_at=seen
+                    )
                     result.ipam_created += 1
                     touched_subnets.add(containing.id)
                 elif ipam_row.auto_from_lease:
                     # Lost the race to a lease-owned row — refresh it
                     # like the elif path below.
                     await _refresh_lease_owned_row(
-                        db, ipam_row, lease, mac, now, write_hostname=not hostname_suppressed
+                        db,
+                        ipam_row,
+                        lease,
+                        mac,
+                        seen,
+                        sighted=sighted,
+                        write_hostname=not hostname_suppressed,
                     )
                     result.ipam_refreshed += 1
                 else:
@@ -886,7 +942,13 @@ async def _pull_leases_core(
             # alone — the lease + IPAM coexist.
             if apply:
                 await _refresh_lease_owned_row(
-                    db, ipam_row, lease, mac, now, write_hostname=not hostname_suppressed
+                    db,
+                    ipam_row,
+                    lease,
+                    mac,
+                    seen,
+                    sighted=sighted,
+                    write_hostname=not hostname_suppressed,
                 )
             result.ipam_refreshed += 1
         else:

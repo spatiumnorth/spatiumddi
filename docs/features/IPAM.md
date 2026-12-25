@@ -1152,7 +1152,9 @@ whatever the budget.
 | `status_mismatch` | Marked `available` but a host is answering right now |
 
 `stale_minutes` (default 24 h) is the window after which a row's
-`last_seen_at` counts as stale.
+`last_seen_at` counts as stale. A row whose presence is
+[unknown](DHCP.md#unknown-reservations-and-unlimited-leases) is in neither the
+unseen nor the answering bucket.
 
 ### New-device detection — arpwatch-style (issue #459)
 
@@ -1495,7 +1497,9 @@ signals:
   squatting; both matter before the address is handed out again.
 * **`stale_reservations`** — `reserved` / `static_dhcp` rows nothing has seen
   in `stale_reservation_days`. Requires at least one prior sighting, so a
-  subnet where discovery was never enabled does not read as dead.
+  subnet where discovery was never enabled does not read as dead. A row whose
+  polled lease shows no renewals is
+  [unknown](DHCP.md#unknown-reservations-and-unlimited-leases) and left out.
 * **`unknown_mac_in_static_range`** — a reservation whose recently observed
   MAC differs from the recorded one. Operator-set `mac_address` is never
   overwritten by discovery, so a differing recent observation is a genuine
@@ -1557,7 +1561,7 @@ POST /api/v1/presence
 hex); duplicates collapse. A malformed entry is a `422` naming every bad entry,
 and more than 500 is a `422`. `window_seconds` defaults to 600 (30 to 86400).
 The response has one row per distinct MAC, in the order first given:
-`mac` (canonical), `present`, `randomized`, `ip`, `hostname`, `last_seen_at`,
+`mac` (canonical), `present`, `unknown_reason`, `randomized`, `ip`, `hostname`, `last_seen_at`,
 `source`, `lease_expires_at`, `leases[]` (every active lease with its scope and
 subnet) and `freshness_s`.
 
@@ -1575,7 +1579,14 @@ subnet) and `freshness_s`.
   the identity may rotate per network.
 - **Polled DHCP.** Leases from a Windows DHCP server arrive by polling, so their
   state can lag; `freshness_s` is then the lease-pull interval, and null for
-  agent-reported leases.
+  agent-reported leases. It says nothing about `last_seen_at`, which is the last
+  renewal a poll saw, not the last poll (#6155). See
+  [DHCP: polled leases](DHCP.md#what-last_seen_at-means-for-a-polled-lease).
+- **Unknown.** A polled lease that is a reservation or unlimited shows no
+  renewals. When nothing else saw its MAC within the window, `present` is
+  **`null`** (not `false`) and `unknown_reason` says why. Treat `null` as "no
+  information": do not mark the device away on it. See
+  [DHCP: unknown](DHCP.md#unknown-reservations-and-unlimited-leases).
 - **Grant or renewal (Kea).** A DHCP agent re-sends every lease after a
   restart or a control-plane outage; an unchanged lease is not a new sighting.
   A device that renews less often than the window needs another signal (ARP,
@@ -2718,7 +2729,8 @@ spaces, blocks, subnets, addresses in a visual tree.
   FQDN collisions, optionally creates A + PTR records
 - **IP table polish** — sticky column headers, shift-click range
   select, "Seen" recency dot per row (alive / stale / cold /
-  never), subtle gap markers between non-contiguous IPs so a
+  never, or a hollow
+  [unknown](DHCP.md#unknown-reservations-and-unlimited-leases)), subtle gap markers between non-contiguous IPs so a
   deleted hole doesn't go unnoticed
 
 ### Subnet planner + planning tools

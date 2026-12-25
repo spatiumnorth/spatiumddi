@@ -32,7 +32,10 @@ class FindDevicePresenceArgs(PresenceRequest):
         "lease IP / hostname / expiry, last_seen_at and its source "
         "(dhcp / arp / ping / snmp), a randomized-MAC flag, and freshness_s "
         "when the lease comes from a polled Windows DHCP server. A lease alone "
-        "is not presence. Only subnets the caller may read are considered."
+        "is not presence. present is null (unknown, neither present nor away, "
+        "see unknown_reason) when the lease shows no renewals (a Windows "
+        "reservation or an unlimited lease) and nothing else saw the device "
+        "inside the window. Only subnets the caller may read are considered."
     ),
     args_model=FindDevicePresenceArgs,
     category="ipam",

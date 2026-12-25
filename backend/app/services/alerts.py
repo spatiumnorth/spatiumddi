@@ -94,6 +94,7 @@ from app.services.bgp.hijack_monitor import (
 # deliberately not in ``RULE_TYPES`` (operators cannot create one).
 from app.services.ipam.mac_history import OBSERVED_SOURCES
 from app.services.ipam.new_device import TYPED_SOURCES
+from app.services.ipam.renewal_blind import holds_blind_lease, seen_only_by_blind_lease
 from app.services.upgrades.alerts import (
     RULE_TYPE_CLUSTER_UPGRADE_FAILED as _CLUSTER_UPGRADE_FAILED,
 )
@@ -1462,6 +1463,9 @@ async def _matching_ip_free_but_responding_subjects(
                     IPAddress.status == "available",
                     IPAddress.last_seen_at.is_not(None),
                     IPAddress.last_seen_at >= cutoff,
+                    # #6155 — a lease that shows no renewals being listed
+                    # is not the host answering.
+                    ~func.coalesce(seen_only_by_blind_lease(), False),
                 )
                 .limit(_IP_HYGIENE_MAX_EVENTS)
             )
@@ -1500,6 +1504,8 @@ async def _matching_stale_reservation_subjects(
                     IPAddress.status.in_(("reserved", "static_dhcp")),
                     IPAddress.last_seen_at.is_not(None),
                     IPAddress.last_seen_at < cutoff,
+                    # #6155 — unseen is not gone when renewals cannot be seen.
+                    ~holds_blind_lease(),
                 )
                 .limit(_IP_HYGIENE_MAX_EVENTS)
             )
