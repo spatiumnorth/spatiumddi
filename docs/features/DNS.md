@@ -1404,7 +1404,8 @@ BIND refuses a zone as a whole for one line it cannot read.
   edit answer 422 and say why.
 - A row stored by an earlier release that no server could load is still
   listed, but left out of what the servers get, and named with its list in the
-  API log (`dns_blocklist_rows_not_rendered`). The upgrade re-renders the
+  API or worker log (`dns_blocklist_rows_not_rendered`). An exception stored as
+  `*.name` is sent as `name`. The upgrade re-renders the
   affected groups by itself; correct or remove the row at leisure.
 
 On a server whose entry would not fit in a DNS name once the policy zone's

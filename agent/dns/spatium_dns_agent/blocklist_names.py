@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import re
 
+import idna
+
 _MAX_NAME_LEN = 253
 _PLAIN_RE = re.compile(r"[A-Za-z0-9_*-]{1,63}(?:\.[A-Za-z0-9_*-]{1,63})*\Z")
 _UNLOADABLE_RE = re.compile(r'[\s;()"\\\x00-\x1f\x7f-\x9f]')
+_IDN_LABEL_RE = re.compile(r"(?!-)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\Z")
 
 
 def max_rendered_length(rpz_zone_name: str) -> int:
@@ -32,14 +35,26 @@ def render_name(stored: str, max_len: int = _MAX_NAME_LEN) -> str | None:
         return None
     if not name.isascii():
         try:
-            name = name.encode("idna").decode("ascii")
-        except UnicodeError:
+            name = ".".join(
+                label if label.isascii() else _a_label(label) for label in name.split(".")
+            )
+        except ValueError:
             return None
     if not name or len(name) > max_len or name.startswith("$") or name == "@":
         return None
     if any(not label or len(label) > 63 for label in name.split(".")):
         return None
     return name
+
+
+def _a_label(label: str) -> str:
+    """A non-ASCII label as the control plane encodes it (IDNA2008, UTS 46).
+    Python's ``idna`` codec is IDNA2003: it spells some names differently, and
+    folds a full-width ``;`` or ``(`` into the zone file's own syntax."""
+    encoded = idna.encode(label, uts46=True).decode("ascii")
+    if not _IDN_LABEL_RE.match(encoded):
+        raise ValueError(f"not a DNS label: {encoded}")
+    return encoded.lower()
 
 
 def exception_name(stored: str) -> str:

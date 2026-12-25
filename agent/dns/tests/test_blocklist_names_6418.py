@@ -65,6 +65,26 @@ def test_redirect_to_a_label_over_63_is_dropped(tmp_path: Path) -> None:
     assert _owners(tmp_path, bl) == ["ok.example"]
 
 
+def test_redirect_target_is_written_as_checked(tmp_path: Path) -> None:
+    """A non-ASCII target goes out as its A-label: as typed, a label of 63
+    characters and a zero-width space passed the check and cost the zone."""
+    path = tmp_path / "z.db"
+    Bind9Driver(state_dir=tmp_path)._write_rpz_zone_file(
+        path,
+        {
+            "rpz_zone_name": "spatium-blocklist.rpz.",
+            "entries": [
+                _entry("a.example", action="redirect", target="a" * 63 + "\u200b.example"),
+                _entry("b.example", action="redirect", target="bücher.example"),
+            ],
+            "exceptions": [],
+        },
+    )
+    written = path.read_text()
+    assert f"a.example CNAME {'a' * 63}.example." in written
+    assert "b.example CNAME xn--bcher-kva.example." in written
+
+
 def test_technitium_sets_hold_only_names_it_takes() -> None:
     payload = _blocking_payload(
         {

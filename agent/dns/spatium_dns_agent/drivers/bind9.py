@@ -666,8 +666,9 @@ def _redirect_rdata(target: str) -> str | None:
     try:
         ip = ipaddress.ip_address(text)
     except ValueError:
-        name = text.rstrip(".")
-        if render_name(name) is None:
+        # The rendered form, not the text: the A-label of a non-ASCII target.
+        name = render_name(text.rstrip("."))
+        if name is None:
             return None
         return f"CNAME {name}."
     return f"{'AAAA' if ip.version == 6 else 'A'} {ip}"
