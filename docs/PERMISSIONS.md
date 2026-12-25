@@ -317,7 +317,9 @@ are not under a subnet (by id, search, reports) need `ip_address`.
 An API token bound to subnets (#374) is checked against its owner's grants
 this way, and is narrowed to its subnets (and their blocks and spaces) as
 before: its `subnet` grant lets it through on `ip_space`, `ip_block` and
-`ip_address` too, and the route then answers for its subnets only.
+`ip_address` too, and the route then answers for its subnets only. Each grant's
+action holds on its own row: `read` on one subnet and `write` on another writes
+only the second (see [`features/AUTH.md`](features/AUTH.md)).
 
 The Copilot / MCP IPAM tools follow the same rule: `list_ip_spaces` needs
 `ip_space`, `list_ip_blocks` `ip_block`, the subnet tools `subnet` and the
@@ -381,7 +383,9 @@ this way, and narrowed to its zones: its `dns_zone` grant lets it through on
 only. A route keyed on a server group or a server (`{group_id}`,
 `{server_id}`) admits the token only for a group one of its zones sits in, and
 `GET /groups` lists only those groups; before #3073 such a token read every
-group's servers, views, ACLs and TSIG key names. Grants scoped to one zone keep working where a handler checks
+group's servers, views, ACLs and TSIG key names. A write under a group or server that names no zone of the
+token's (a new zone, a view, a TSIG key) is refused. Grants scoped to one zone
+keep working where a handler checks
 the zone itself (the IPAM subnet DNS pinning, for one).
 
 The Copilot / MCP DNS tools follow the same rule: the server-group, server,

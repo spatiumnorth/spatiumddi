@@ -479,7 +479,7 @@ async def test_tenant_users_and_resource_bound_tokens_cannot_save_templates(
     requests = (("POST", URL, _new()), ("PUT", url, {"description": "x"}))
     for h, detail in (
         (tenant_headers, TENANT_REFUSED_DETAIL),
-        *((token, "'manage_ipam_templates'") for token in tokens),
+        *((token, "can change only what is inside them") for token in tokens),
     ):
         for method, target, body in requests:
             r = await client.request(method, target, headers=h, json=body)

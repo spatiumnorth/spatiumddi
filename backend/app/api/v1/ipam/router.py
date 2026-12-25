@@ -27,6 +27,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
 from app.api.tenant_binding import TENANT_REFUSED_DETAIL
+from app.api.token_binding import checks_bound_rows
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
@@ -1387,8 +1388,11 @@ async def _record_mac_history(db: AsyncSession, ip_id: uuid.UUID, mac_address: s
     await record_mac_history(db, ip_id, mac_address, source="ipam")
 
 
-def _enforce_token_scope(user: Any, resource_type: str, resource_id: uuid.UUID) -> None:
-    """403 when a resource-scoped API token (#374) isn't bound to this resource.
+def _enforce_token_scope(
+    user: Any, resource_type: str, resource_id: uuid.UUID, action: str
+) -> None:
+    """403 when a resource-scoped API token (#374) isn't granted ``action`` on
+    this resource.
 
     No-op for sessions / unscoped tokens (``token_scope_allows`` returns True),
     so normal callers are unaffected — only a resource-bound token is
@@ -1396,21 +1400,33 @@ def _enforce_token_scope(user: Any, resource_type: str, resource_id: uuid.UUID) 
     way and the check can't silently drift out of lockstep with
     ``services.api_token_scopes.TOKEN_GRANT_RESOURCE_TYPES`` (#484 / #400 L4).
     """
-    if not token_scope_allows(user, resource_type, resource_id):
+    if not token_scope_allows(user, resource_type, resource_id, action):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"API token is not scoped to this {resource_type.replace('_', ' ')}",
         )
 
 
-def _enforce_subnet_token_scope(user: Any, subnet_id: uuid.UUID) -> None:
-    """403 when a resource-scoped API token (#374) isn't bound to this subnet.
+def _enforce_subnet_token_scope(user: Any, subnet_id: uuid.UUID, action: str) -> None:
+    """403 when a resource-scoped API token (#374) isn't granted ``action`` on
+    this subnet.
 
     Thin wrapper over :func:`_enforce_token_scope` — only a subnet-bound token
     is constrained to its subnet for IP create / edit / delete / next-IP / list.
     The "subnet" wording keeps the existing error message stable.
     """
-    _enforce_token_scope(user, "subnet", subnet_id)
+    _enforce_token_scope(user, "subnet", subnet_id, action)
+
+
+def _refuse_bound_token_new_subnet(user: Any) -> None:
+    """403 when an API token bound to specific subnets (#374) asks for a write
+    that replaces rows with new ones (split, merge). The new subnets are under
+    no grant, and the rows it names are removed with only ``write`` on them."""
+    if not token_scope_allows(user, "subnet", None, "write"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="API token is bound to a specific subnet and cannot split or merge subnets",
+        )
 
 
 def _token_subnet_scope_uuids(user: Any) -> set[uuid.UUID] | None:
@@ -1501,9 +1517,11 @@ async def _enforce_zone_token_scope(
     zone_ids: Iterable[Any],
     *,
     already: Iterable[Any] = (),
+    action: str = "write",
 ) -> None:
     """403 when a resource-scoped token names a DNS zone it holds no grant on
-    (GHSA-875w-8f2h-9mw6).
+    for ``action`` (GHSA-875w-8f2h-9mw6): ``write`` to publish into it, the
+    default, or ``read`` to take records from it.
 
     IPAM writes take the zone to publish into from the request body
     (``dns_zone_id``, ``extra_zone_ids``, a subnet's own zone bindings). The
@@ -1525,7 +1543,7 @@ async def _enforce_zone_token_scope(
         if primary is not None:
             allowed.add(str(primary))
     for zid in sorted(wanted - allowed):
-        if not token_scope_allows(user, "dns_zone", zid):
+        if not token_scope_allows(user, "dns_zone", zid, action):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"API token is not scoped to DNS zone {zid}",
@@ -1644,7 +1662,12 @@ def _assert_scoped_item_bindings(
 
 def _subnet_write_is_scoped(user: Any) -> bool:
     """True when ``user`` writes subnets only through grants scoped to
-    individual subnets (#2438), i.e. holds no type-level subnet write."""
+    individual subnets (#2438): a role holding no type-level subnet write, or
+    an API token bound to specific subnets (#374), whatever its owner holds.
+    The type-level question alone answers yes for such a token, since it asks
+    for no row."""
+    if token_scoped_resource_ids(user, "subnet") is not None:
+        return True
     return not user_has_permission(user, "write", "subnet")
 
 
@@ -1699,6 +1722,11 @@ async def _assert_scoped_zones(
                     "A tenant user can publish only into the DNS zones the subnet already "
                     "uses (DNS zones are shared across tenants)"
                 ),
+            )
+        if not token_scope_allows(user, "dns_zone", zid, "write"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"API token is not scoped to DNS zone {zid}",
             )
         if not user_has_permission(user, "write", "dns_zone", zid):
             raise HTTPException(
@@ -1788,35 +1816,36 @@ async def _assert_scoped_subnet_changes(
 async def _redact_foreign_collisions(
     db: AsyncSession, user: Any, subnet_id: uuid.UUID, warnings: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Strip the details of a collision with a row in another subnet when the
-    caller cannot read addresses outside this one.
+    """Strip the details of a collision with a row in another subnet that the
+    caller cannot read.
 
-    A scoped subnet holder (#2438) still learns that a hostname or MAC is in
-    use, which is what the warning is for, but not where: otherwise every
-    address create is an oracle for the rest of the estate."""
-    if user_has_permission(user, "read", "subnet") or user_has_permission(
-        user, "read", "ip_address"
-    ):
-        return warnings
+    A scoped subnet holder (#2438), an address-set delegate or a token bound to
+    specific subnets (#374) still learns that a hostname or MAC is in use,
+    which is what the warning is for, but not where: otherwise every address
+    create is an oracle for the rest of the estate. Each row is asked about by
+    its own subnet and id, so a caller granted that subnet keeps the details."""
+    if not _subnet_write_is_scoped(user):
+        return warnings  # type-level subnet write, as before (#2438)
     row_ids = {w["existing_ip_id"] for w in warnings if w.get("existing_ip_id")}
     if not row_ids:
         return warnings
-    own = {
-        str(i)
-        for i in (
-            await db.execute(
-                select(IPAddress.id).where(
-                    IPAddress.subnet_id == subnet_id,
-                    IPAddress.id.in_([uuid.UUID(r) for r in row_ids]),
-                )
-            )
-        ).scalars()
+    rows = await db.execute(
+        select(IPAddress.id, IPAddress.subnet_id).where(
+            IPAddress.id.in_([uuid.UUID(r) for r in row_ids])
+        )
+    )
+    shown = {
+        str(row_id)
+        for row_id, other in rows.all()
+        if other == subnet_id
+        or user_has_permission(user, "read", "subnet", other)
+        or user_has_permission(user, "read", "ip_address", row_id)
     }
     hidden = ("existing_ip", "existing_hostname", "existing_subnet", "existing_ip_id")
     return [
         (
             {k: v for k, v in w.items() if k not in hidden}
-            if w.get("existing_ip_id") and w["existing_ip_id"] not in own
+            if w.get("existing_ip_id") and w["existing_ip_id"] not in shown
             else w
         )
         for w in warnings
@@ -6320,7 +6349,7 @@ async def get_space(space_id: uuid.UUID, current_user: CurrentUser, db: DB) -> I
     # yet, so no token binds to a space) that stays in lockstep with the
     # vocabulary — the moment ``ip_space`` becomes grantable, a space-scoped
     # token is already prevented from reading any other space.
-    _enforce_token_scope(current_user, "ip_space", space_id)
+    _enforce_token_scope(current_user, "ip_space", space_id, "read")
     space = await db.get(IPSpace, space_id)
     if space is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
@@ -6823,7 +6852,7 @@ async def get_block(block_id: uuid.UUID, current_user: CurrentUser, db: DB) -> d
     # Defense-in-depth today (``ip_block`` isn't in TOKEN_GRANT_RESOURCE_TYPES
     # yet) that stays in lockstep with the vocabulary — the moment ``ip_block``
     # becomes grantable, a block-scoped token can't read any other block.
-    _enforce_token_scope(current_user, "ip_block", block_id)
+    _enforce_token_scope(current_user, "ip_block", block_id, "read")
     block = await db.get(IPBlock, block_id)
     if block is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
@@ -7746,12 +7775,13 @@ async def list_subnets(
 
 
 @router.post("/subnets", response_model=SubnetResponse, status_code=status.HTTP_201_CREATED)
+@checks_bound_rows
 async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -> Subnet:
     # A token bound to a specific subnet (#374) manages addresses *within* that
     # subnet — it cannot mint new subnets. token_scope_allows(..., None) is True
     # for sessions / unscoped tokens / subnet-wildcard tokens, False only for an
     # instance-bound subnet token.
-    if not token_scope_allows(current_user, "subnet", None):
+    if not token_scope_allows(current_user, "subnet", None, "write"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="API token is bound to a specific subnet and cannot create new subnets",
@@ -8238,7 +8268,7 @@ async def get_subnet(subnet_id: uuid.UUID, current_user: CurrentUser, db: DB) ->
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "read")
     return subnet
 
 
@@ -8463,7 +8493,7 @@ async def trigger_subnet_discovery(subnet_id: uuid.UUID, current_user: CurrentUs
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "write")
 
     queued = True
     try:
@@ -8718,6 +8748,7 @@ class StaleIPDeprecateResponse(BaseModel):
 
 
 @router.post("/reports/stale-ips/deprecate", response_model=StaleIPDeprecateResponse)
+@checks_bound_rows
 async def deprecate_stale_ips(
     body: StaleIPDeprecateRequest,
     current_user: CurrentUser,
@@ -9102,7 +9133,7 @@ async def update_subnet(
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "write")
     # GHSA-875w — rebinding the subnet's zones would make every later address
     # write publish there: a zone it names must be one the token may write
     # (its current effective zones pass, so a re-save is not refused).
@@ -9647,7 +9678,7 @@ async def resize_subnet_preview(
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "write")
     preview = await preview_subnet_resize(
         db,
         subnet,
@@ -9657,6 +9688,13 @@ async def resize_subnet_preview(
     refusal = await _resize_parent_refusal(db, current_user, subnet.block_id)
     if refusal is not None:
         preview.conflicts.insert(0, ResizeConflict(type="permission", detail=refusal))
+        if _token_subnet_scope_uuids(current_user) is not None:
+            # A subnet-bound token cannot commit any resize, and the other
+            # conflicts name whatever else the IP space holds under the CIDR
+            # it asked about: answer with the refusal alone.
+            del preview.conflicts[1:]
+            preview.reverse_zones_existing = []
+            preview.reverse_zones_will_be_created = []
     return SubnetResizePreviewResponse(
         old_cidr=preview.old_cidr,
         new_cidr=preview.new_cidr,
@@ -9701,7 +9739,7 @@ async def resize_subnet_commit(
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "write")
     await _require_resize_parent_write(db, current_user, subnet.block_id)
 
     old_snapshot = {
@@ -10258,6 +10296,7 @@ async def split_subnet_commit(
     db: DB,
 ) -> SplitSubnetCommitResponse:
     _require_type_write(current_user, "subnet")
+    _refuse_bound_token_new_subnet(current_user)
     from app.services.ipam.subnet_split import SplitError, commit_subnet_split
 
     subnet = await db.get(Subnet, subnet_id)
@@ -10347,7 +10386,7 @@ def _require_merge_sources_writable(
     preview cannot be used to probe ids."""
     for sid in dict.fromkeys([subnet_id, *sibling_ids]):
         if not user_has_permission(user, "write", "subnet", sid) or not token_scope_allows(
-            user, "subnet", sid
+            user, "subnet", sid, "write"
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -10396,6 +10435,7 @@ async def merge_subnet_commit(
 ) -> MergeSubnetCommitResponse:
     _require_type_write(current_user, "subnet")
     _require_merge_sources_writable(current_user, subnet_id, body.sibling_subnet_ids)
+    _refuse_bound_token_new_subnet(current_user)
     from app.services.ipam.subnet_merge import MergeError, commit_subnet_merge
 
     subnet = await db.get(Subnet, subnet_id)
@@ -11749,7 +11789,7 @@ async def list_addresses(
     """
     if await db.get(Subnet, subnet_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "read")
     _validate_sort_order(sort, order)
 
     base = select(IPAddress).where(IPAddress.subnet_id == subnet_id)
@@ -11855,7 +11895,7 @@ async def create_address(
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "write")
     await validate_custom_field_values(db, "ip_address", body.custom_fields)
 
     # Multicast subnets don't allocate per-IP endpoint rows. Use the
@@ -11889,7 +11929,6 @@ async def create_address(
     # into the zones the subnet already uses (or ones it may write).
     # The same holds for one admitted through an address set: the zone check
     # runs for every caller without type-level subnet write.
-    scoped_writer = _subnet_write_is_scoped(current_user)
     await _assert_scoped_zones(
         db, current_user, subnet, [body.dns_zone_id, *(body.extra_zone_ids or [])]
     )
@@ -11934,8 +11973,7 @@ async def create_address(
             user=current_user,
         )
         if warnings:
-            if scoped_writer:
-                warnings = await _redact_foreign_collisions(db, current_user, subnet_id, warnings)
+            warnings = await _redact_foreign_collisions(db, current_user, subnet_id, warnings)
             raise _collision_http_exc(warnings)
 
     if body.hostname and not no_dns:
@@ -12160,7 +12198,7 @@ async def get_address(address_id: uuid.UUID, current_user: CurrentUser, db: DB) 
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
-    _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    _enforce_subnet_token_scope(current_user, ip.subnet_id, "read")
     # The gate admits a read scoped to ONE subnet (#5206) without knowing which
     # subnet the address is in: it must cover this one, as for the subnet's
     # address list. A type-level ``subnet`` read stays refused here (#3058: the
@@ -12220,7 +12258,7 @@ async def list_mac_history(
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
-    _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    _enforce_subnet_token_scope(current_user, ip.subnet_id, "read")
 
     rows = list(
         (
@@ -12292,7 +12330,7 @@ async def update_address(
     # Address-set write delegation (#103). Checked before anything else is
     # said about the row, so a caller without access learns nothing of it.
     await _require_ip_writable(db, current_user, ip)
-    _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    _enforce_subnet_token_scope(current_user, ip.subnet_id, "write")
 
     # Dynamic-lease mirrors are owned by the DHCP server, not IPAM. Any edit
     # here would be overwritten on the next pull cycle, so refuse outright —
@@ -12429,10 +12467,7 @@ async def update_address(
             # A holder admitted by a grant scoped to one subnet (#5338) or an
             # address set learns that a name or MAC is taken, not where, as
             # on the create (#2438).
-            if _subnet_write_is_scoped(current_user):
-                warnings = await _redact_foreign_collisions(
-                    db, current_user, ip.subnet_id, warnings
-                )
+            warnings = await _redact_foreign_collisions(db, current_user, ip.subnet_id, warnings)
             raise _collision_http_exc(warnings)
 
     # #6090 — a name a CNAME holds is refused before anything is written, when
@@ -12693,7 +12728,7 @@ async def list_aliases(address_id: uuid.UUID, current_user: CurrentUser, db: DB)
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=404, detail="IP address not found")
-    _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    _enforce_subnet_token_scope(current_user, ip.subnet_id, "read")
     # Aliases are the records marked ``ip_alias`` (#2084): the host record(s),
     # including one published into an extra zone, are not.
     res = await db.execute(
@@ -12921,7 +12956,7 @@ async def profile_address(
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
-    _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    _enforce_subnet_token_scope(current_user, ip.subnet_id, "write")
 
     from app.services.profiling.auto_profile import ProbeSuppressed, enqueue_now
 
@@ -13036,7 +13071,7 @@ async def delete_address(
     # come before anything else is said about the row.
     await _require_ip_writable(db, current_user, ip)
     await _require_ip_deletable(db, current_user, ip)
-    _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    _enforce_subnet_token_scope(current_user, ip.subnet_id, "delete")
 
     # Dynamic-lease mirrors are owned by the DHCP server. Deleting one here
     # would just get recreated on the next pull cycle — block it so the user
@@ -13150,7 +13185,7 @@ async def purge_orphans(
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "delete")
     if not body.ip_ids:
         return {"purged": 0}
     res = await db.execute(
@@ -13621,7 +13656,7 @@ async def bulk_allocate_preview(
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
     # The preview applies the same subnet scope as the commit.
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "write")
     _assert_bulk_allocate_kind(subnet)
     # The preview reports name collisions in the zone the body names, so it
     # is held to the same zone rule as the commit.
@@ -13718,7 +13753,7 @@ async def bulk_allocate_commit(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
     # Token-scope parity with the other address handlers (this one historically
     # lacked the check).
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "write")
     # GHSA-875w — a zone named in the body must be one the token may write.
     await _assert_scoped_zones(db, current_user, subnet, [body.dns_zone_id])
     await _enforce_zone_token_scope(db, current_user, subnet, [body.dns_zone_id])
@@ -13924,7 +13959,7 @@ async def preview_next_ip(
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "read")
     if subnet.kind == "multicast":
         # No "next available" semantics for multicast — addresses
         # are operator-named stream identities, not endpoint slots.
@@ -13975,7 +14010,7 @@ async def allocate_next_ip(
     subnet = result.unique().scalar_one_or_none()
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(current_user, subnet_id)
+    _enforce_subnet_token_scope(current_user, subnet_id, "write")
     # Resolve address-set write delegation (#103) once, before the pick loop
     # so a caller scoped to one set can't allocate outside it.
     subnet_writable = user_has_permission(current_user, "write", "subnet", subnet_id)
@@ -14051,10 +14086,7 @@ async def allocate_next_ip(
             space_id=subnet.space_id,
         )
         if warnings:
-            # As on the create: an address-set delegate learns that a name or
-            # MAC is taken, not by which address elsewhere (#2438).
-            if _subnet_write_is_scoped(current_user):
-                warnings = await _redact_foreign_collisions(db, current_user, subnet_id, warnings)
+            warnings = await _redact_foreign_collisions(db, current_user, subnet_id, warnings)
             raise _collision_http_exc(warnings)
 
     chosen = (
@@ -14428,6 +14460,7 @@ class SubnetBulkEditResponse(BaseModel):
 
 
 @router.post("/subnets/bulk-edit", response_model=SubnetBulkEditResponse)
+@checks_bound_rows
 async def bulk_edit_subnets(
     body: SubnetBulkEditRequest,
     current_user: CurrentUser,
@@ -14460,7 +14493,7 @@ async def bulk_edit_subnets(
     # does not read: a token bound to specific subnets edits only those, and
     # the whole batch is refused before anything changes.
     for sid in body.subnet_ids:
-        _enforce_subnet_token_scope(current_user, sid)
+        _enforce_subnet_token_scope(current_user, sid, "write")
 
     await validate_custom_field_values(db, "subnet", changes.get("custom_fields"))
 
@@ -14736,6 +14769,7 @@ class IPAddressBulkDeleteResponse(BaseModel):
 
 
 @router.post("/addresses/bulk-delete", response_model=IPAddressBulkDeleteResponse)
+@checks_bound_rows
 async def bulk_delete_addresses(
     body: IPAddressBulkDeleteRequest,
     current_user: CurrentUser,
@@ -14832,7 +14866,7 @@ async def bulk_delete_addresses(
             continue
         # Resource-scoped token (#374): skip IPs outside the token's bound
         # subnet so a subnet-scoped token can't bulk-delete across subnets.
-        if not token_scope_allows(current_user, "subnet", ip.subnet_id):
+        if not token_scope_allows(current_user, "subnet", ip.subnet_id, "delete"):
             skipped.append(ip.id)
             continue
         # Address-set write delegation (#103): skip IPs the caller has no
@@ -15021,6 +15055,7 @@ class IPAddressBulkEditResponse(BaseModel):
 
 
 @router.post("/addresses/bulk-edit", response_model=IPAddressBulkEditResponse)
+@checks_bound_rows
 async def bulk_edit_addresses(
     body: IPAddressBulkEditRequest,
     current_user: CurrentUser,
@@ -15140,7 +15175,7 @@ async def bulk_edit_addresses(
                 continue
             # Resource-scoped token (#374): a subnet-scoped token can't bulk-edit
             # IPs outside its bound subnet.
-            if not token_scope_allows(current_user, "subnet", ip.subnet_id):
+            if not token_scope_allows(current_user, "subnet", ip.subnet_id, "write"):
                 skipped.append(ip.id)
                 skipped_reasons[str(ip.id)] = "Outside the subnet this API token is scoped to."
                 continue

@@ -257,7 +257,7 @@ async def build_plan(
 ) -> Plan:
     """Classify every candidate record. Read-only."""
     plan = Plan()
-    allowed_subnets = [s for s in subnets if token_scope_allows(user, "subnet", str(s.id))]
+    allowed_subnets = [s for s in subnets if token_scope_allows(user, "subnet", str(s.id), "read")]
     plan.subnets_in_scope = len(allowed_subnets)
     index = _SubnetIndex(allowed_subnets)
     writable = {s.id: user_has_permission(user, "write", "subnet", s.id) for s in allowed_subnets}
@@ -277,7 +277,7 @@ async def build_plan(
     readable: dict[uuid.UUID, DNSZone] = {}
     for z in zones:
         ok = user_has_permission(user, "read", "dns_zone", z.id) and token_scope_allows(
-            user, "dns_zone", str(z.id)
+            user, "dns_zone", str(z.id), "read"
         )
         if ok:
             readable[z.id] = z
@@ -478,6 +478,35 @@ def _status_for(entry: Entry, opts: PopulateOptions) -> str:
     return opts.status
 
 
+def _extra_zone_ids(entry: Any, rec: Any) -> list[str]:
+    """The other zones holding ``rec``'s name, which the address row takes on."""
+    return sorted(
+        {
+            str(r.zone_id)
+            for r in entry._all
+            if r.id != rec.id
+            and (r.name or "").lower() == (rec.name or "").lower()
+            and r.zone_id != rec.zone_id
+            and r.ip_address_id is None
+            and not _is_managed(r)
+        }
+    )
+
+
+def zones_bound_by(plan: Plan, opts: PopulateOptions) -> set[str]:
+    """Every forward zone :func:`commit_plan` would attach an address row to.
+    A later edit of the row publishes into these."""
+    zone_ids: set[str] = set()
+    for e in plan.entries:
+        rec = e._chosen
+        if rec is None or e.address in opts.exclude:
+            continue
+        if e.category in ("linked", "skipped", "conflict", "dynamic"):
+            continue
+        zone_ids |= {str(rec.zone_id), *_extra_zone_ids(e, rec)}
+    return zone_ids
+
+
 async def commit_plan(
     db: AsyncSession,
     user: Any,
@@ -504,17 +533,7 @@ async def commit_plan(
             res.skipped += 1
             continue
         sn_id = uuid.UUID(e.subnet_id)
-        extras = sorted(
-            {
-                str(r.zone_id)
-                for r in e._all
-                if r.id != rec.id
-                and (r.name or "").lower() == (rec.name or "").lower()
-                and r.zone_id != rec.zone_id
-                and r.ip_address_id is None
-                and not _is_managed(r)
-            }
-        )
+        extras = _extra_zone_ids(e, rec)
         try:
             if e.category == "new" and e.existing_ip_id is None:
                 row = IPAddress(

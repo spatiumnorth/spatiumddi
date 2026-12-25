@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
 from app.api.pre_body_auth import PreBodyAuthRoute
+from app.api.token_binding import checks_bound_rows
 from app.core.content_disposition import content_disposition
 from app.core.permissions import (
     has_any_grant_for,
@@ -39,6 +40,7 @@ from app.core.permissions import (
 )
 from app.core.responses import PdfResponse
 from app.models.auth import User
+from app.models.ipam import Subnet
 from app.services.api_token_scopes import read_only_post, token_write
 from app.services.ipam.address_set_gate import (
     load_writable_set_ranges,
@@ -73,7 +75,7 @@ def _enforce_subnet_token_binding(user: Any, subnet_id: uuid.UUID) -> None:
     form field, so the check has to be made here. Sessions and tokens without
     resource grants pass.
     """
-    if not token_scope_allows(user, "subnet", subnet_id):
+    if not token_scope_allows(user, "subnet", subnet_id, "write"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="API token is not scoped to this subnet",
@@ -183,6 +185,7 @@ async def import_preview(
 
 
 @router.post("/import/commit")
+@checks_bound_rows
 async def import_commit(
     current_user: CurrentUser,
     db: DB,
@@ -341,6 +344,7 @@ async def import_addresses_preview(
 
 
 @router.post("/import/addresses/commit")
+@checks_bound_rows
 async def import_addresses_commit(
     current_user: CurrentUser,
     db: DB,
@@ -493,7 +497,7 @@ async def populate_from_dns_preview(
         _enforce_subnet_token_binding(current_user, body.subnet_id)
     else:
         _refuse_bound_token(current_user, "a block or space populate")
-    await _enforce_zone_token_scope(db, current_user, None, body.zone_ids or [])
+    await _enforce_zone_token_scope(db, current_user, None, body.zone_ids or [], action="read")
     plan, _opts = await _populate_plan(db, current_user, body)
     items = [e for e in plan.entries if body.category in (None, e.category)]
     return {
@@ -512,20 +516,35 @@ async def populate_from_dns_preview(
 
 @router.post("/import/dns/commit", response_model=PopulateFromDnsCommitOut)
 @token_write("Creates IPAM address rows linked to existing DNS records.")
+@checks_bound_rows
 async def populate_from_dns_commit(
     current_user: CurrentUser, db: DB, body: PopulateFromDnsIn
 ) -> dict[str, Any]:
     """Commit "Populate IPAM from DNS" (#2251). Creates / links IPAM rows only:
     no DNS record is written, queued or re-published."""
     from app.api.v1.ipam.router import _enforce_zone_token_scope  # noqa: PLC0415
-    from app.services.ipam.populate_from_dns import PopulateError, commit_plan  # noqa: PLC0415
+    from app.services.ipam.populate_from_dns import (  # noqa: PLC0415
+        PopulateError,
+        commit_plan,
+        zones_bound_by,
+    )
 
     if body.subnet_id is not None:
         _enforce_subnet_token_binding(current_user, body.subnet_id)
     else:
         _refuse_bound_token(current_user, "a block or space populate")
-    await _enforce_zone_token_scope(db, current_user, None, body.zone_ids or [])
+    await _enforce_zone_token_scope(db, current_user, None, body.zone_ids or [], action="read")
     plan, opts = await _populate_plan(db, current_user, body)
+    # Reading a zone is enough to plan from it. Linking a row to it lets later
+    # edits of the row publish there, so a bound token needs ``write`` on every
+    # zone outside the ones the subnet already publishes into.
+    if body.subnet_id is not None:
+        await _enforce_zone_token_scope(
+            db,
+            current_user,
+            await db.get(Subnet, body.subnet_id),
+            zones_bound_by(plan, opts),
+        )
     scope_type, scope_id = (
         ("subnet", body.subnet_id)
         if body.subnet_id

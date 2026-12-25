@@ -199,7 +199,6 @@ async def _query_one(
 
 
 @router.post("/propagation-check", response_model=PropagationCheckResult)
-@honours_token_binding
 @token_write("Sends DNS queries to public resolvers (outbound)")
 async def propagation_check(
     body: PropagationCheckRequest, current_user: CurrentUser
@@ -210,6 +209,9 @@ async def propagation_check(
     Google often serve different versions during the TTL window after
     a change. Returns per-resolver status (ok / nxdomain / timeout /
     error), RTT, and the answer RDATA. All queries fire in parallel.
+
+    A token bound to subnets or zones is refused: the name and the resolvers
+    are the caller's to choose, so the answer cannot be held to the binding.
     """
     # Resolve which resolver list to query. When the operator passes an
     # explicit list, we honour it; otherwise default to the curated set.
