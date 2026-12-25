@@ -166,13 +166,15 @@ function errMessage(e: unknown, fallback: string): string {
  * What provisioning changed beyond what was asked (#6214), or could not do as
  * asked (#6243), one sentence each. The server writes them on
  * ``result.warnings``, where it leaves out what the requester may not read,
- * and on ``result.dhcp_static_warning``.
+ * on ``result.dhcp_static_warning``, and, for a DNS record, on
+ * ``result.warning``: the zone's apex NS warning, as the record dialog shows it.
  */
 function resultWarnings(request: ProvisioningRequest): string[] {
   const listed = request.result?.warnings;
   const raw = [
     ...(Array.isArray(listed) ? listed : []),
     request.result?.dhcp_static_warning,
+    request.result?.warning,
   ];
   return raw.filter(
     (w): w is string => typeof w === "string" && w.trim() !== "",
