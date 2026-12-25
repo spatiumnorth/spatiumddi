@@ -2135,6 +2135,37 @@ Three IP enrichment columns landed in `2026.04.26-1` via migration
   gains a "MAC History" button that opens a modal listing the
   rows.
 
+- **Address timeline (#4733)** — `GET /ipam/addresses/{id}/timeline`
+  merges, newest first, the address's own audit rows (`ipam`), the
+  audit rows of the DNS records published for it, including trashed
+  ones (`dns`), its DHCP leases active and historic (`dhcp`), and its
+  discovery sightings: `ip_mac_history` first / last seen plus the
+  address's `last_seen_at` (`discovery`). It reads existing tables and
+  stores nothing. Each source is returned only to a caller who may read
+  it elsewhere (`dhcp` needs `read:dhcp_server`, `dns` needs
+  `read:dns_record` or a read on the record's zone, the before / after
+  values of an `ipam` change need `read:audit_log`); the response's
+  `sources_available` says which. Filters: `source` (repeatable),
+  `since`, `until`; paged with the keyset `cursor` / `next_cursor`
+  (`limit` 1-200). `/timeline/export?format=csv|json` downloads up to
+  1000 events. The Edit IP Address dialog has a "Timeline" button, and
+  the Copilot tool `find_ip_timeline` is the same read. Not included:
+  audit rows of other resources that merely mention the address.
+  - **Derived DNS events.** Publishing from IPAM writes no `dns_record`
+    audit row (the audit row is the address's), so for each linked record
+    the timeline adds, from the record itself, `record_published` at its
+    creation and, where no audit row reports it, `record_changed` at its
+    last write or `record_trashed`. A record keeps only its current name
+    and value: a publication changed since reads "published (now ...)",
+    earlier changes are not listed, and a record that was purged, or
+    removed and published again as a new one, is gone with its events.
+  - **Lease ends.** A lease reported released, expired or declined shows
+    a `lease_ended` event at the earlier of its end time and the last
+    report, until lease history holds it. A new grant to the same client
+    on the same server reuses the row, so that earlier end is not kept.
+    An expiry the agent reports leaves no history, and both its events go
+    when the expiry sweep removes the row.
+
 ### ✅ 15.15 Subnet operations — find-free / split / merge
 
 Three endpoints. Find free is a read that mutates nothing; split and
