@@ -15,11 +15,15 @@ export function ListReadError({
   error,
   what,
   className,
+  onRetry,
 }: {
   error: unknown;
   /** What the list holds, as the reader would say it: "users". */
   what: string;
   className?: string;
+  /** Adds a "Try again" button, except on a refusal, which asking again
+   *  does not change (#6433). */
+  onRetry?: () => void;
 }) {
   return (
     <span
@@ -29,6 +33,18 @@ export function ListReadError({
       )}
     >
       {listReadErrorMessage(error, what)}
+      {onRetry && !isRefused(error) && (
+        <>
+          {" "}
+          <button
+            type="button"
+            className="underline hover:no-underline"
+            onClick={onRetry}
+          >
+            Try again
+          </button>
+        </>
+      )}
     </span>
   );
 }

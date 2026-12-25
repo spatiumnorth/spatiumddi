@@ -178,6 +178,7 @@ import {
   syncJobToGroupResult,
   type ResolverPreset,
 } from "@/lib/api";
+import { readWholeNumber } from "@/lib/wholeNumber";
 import {
   allowListCaption,
   blockedDomainsCaption,
@@ -1873,6 +1874,17 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
 
     const cloud = isCloudDriver(driver);
 
+    // #6434 — a port that is no number is refused here, not sent as blank.
+    let dnsPort: number | null = 443;
+    let apiPortField: { api_port?: number | null };
+    try {
+      if (!cloud) dnsPort = readWholeNumber("DNS port", port, 1, 65535);
+      apiPortField = serverApiPortField({ driver, cloud, apiPort }, editing);
+    } catch (err) {
+      setError((err as Error).message);
+      return;
+    }
+
     const payload: Record<string, unknown> = {
       name,
       driver,
@@ -1880,10 +1892,10 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
       // Send a stable sentinel host so the row is valid; the provider API is
       // addressed via the stored cloud credentials, not host:port.
       host: cloud ? driver : host,
-      port: cloud ? 443 : parseInt(port, 10),
+      port: dnsPort,
       // Hidden for cloud + technitium_api: omitted on edit so the stored
       // value survives (#1596 reads an explicit null as "clear").
-      ...serverApiPortField({ driver, cloud, apiPort }, editing),
+      ...apiPortField,
       // #5336 — an agent-managed server's roles are reported by its agent and
       // the API refuses an edit; only new rows and agentless drivers send them.
       ...(rolesReadOnly ? {} : { roles: roleList }),

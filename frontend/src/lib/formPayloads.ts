@@ -8,6 +8,7 @@
 // #1596. On create there is no stored value to protect, so the hidden fields
 // keep going out as `null` exactly as before.
 
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { hasOptions } from "@/lib/customFieldValues";
 import type {
   BlocklistWildcardMode,
@@ -110,7 +111,7 @@ export function serverApiPortField(
 ): { api_port?: number | null } {
   if (f.cloud) return editing ? {} : { api_port: null };
   if (f.driver === "technitium_api" && editing) return {};
-  return { api_port: f.apiPort ? parseInt(f.apiPort, 10) : null };
+  return { api_port: readWholeNumber("API port", f.apiPort, 1, 65535) };
 }
 
 /** Custom field definition form state. */

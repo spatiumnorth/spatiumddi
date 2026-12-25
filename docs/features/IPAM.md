@@ -251,7 +251,8 @@ bmc, lb, ...). An ordinary host with an unknown class gets no icon rather than a
   entry you changed, so a later change to a shipped mapping still reaches entries you never
   touched. Changing a mapping needs the `icon` permission (superadmin by default).
 * The explicit icon is in the IPAM CSV / JSON / XLSX export and import (`icon` column); an
-  unknown name skips that row with the reason. A column toggle hides the icon column per user.
+  unknown name skips that row with the reason. A column toggle hides the icon column; the choice is kept
+  in the browser, not with the user account, and the DNS record list shares it.
 * Copilot: `find_icons` searches the catalog, `propose_set_icon` stages a change (you click
   Apply), and `find_ip` / `find_ip_addresses` return `effective_icon`.
 
