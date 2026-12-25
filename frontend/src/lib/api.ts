@@ -13402,6 +13402,9 @@ export interface RequestKind {
 }
 
 export interface ProvisioningRequest {
+  /** #6493 — server group and view, or IP space, of the zone / subnet /
+   * block / scope the request names, as far as the reader may see them. */
+  target_context?: string | null;
   id: string;
   operation: string;
   resource_type: string;

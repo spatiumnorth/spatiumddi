@@ -630,6 +630,17 @@ function TemplateLine({ request }: { request: ProvisioningRequest }) {
   );
 }
 
+/** Which zone / subnet / block / scope of that name the request is for
+ * (#6493), from the server, which names only what the reader may see. */
+function TargetLine({ request }: { request: ProvisioningRequest }) {
+  if (!request.target_context) return null;
+  return (
+    <p data-testid="request-target" className="mt-1 break-words text-xs">
+      <span className="font-medium">In:</span> {request.target_context}
+    </p>
+  );
+}
+
 // ── Decision modal (approve / reject / cancel with an optional note) ────────
 
 function DecisionModal({
@@ -756,6 +767,7 @@ function DecisionModal({
           <p className="whitespace-pre-wrap break-words text-xs font-medium">
             {plainText(shownText)}
           </p>
+          <TargetLine request={request} />
           <TemplateLine request={request} />
         </div>
         {recheckLoading ? (
@@ -1004,6 +1016,7 @@ export default function RequestsPage() {
                     <p className="whitespace-pre-wrap break-words font-medium">
                       {plainText(r.preview_text)}
                     </p>
+                    <TargetLine request={r} />
                     {canApprove ? <TemplateLine request={r} /> : null}
                     {r.justification ? (
                       <p className="mt-1 break-words text-xs italic text-muted-foreground">

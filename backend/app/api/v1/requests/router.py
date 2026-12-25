@@ -54,7 +54,7 @@ from app.core.permissions import (
 from app.models.auth import User
 from app.models.change_request import ChangeRequest
 from app.models.dhcp import DHCPScope
-from app.models.dns import DNSView, DNSZone
+from app.models.dns import DNSZone
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
 from app.services.api_token_scopes import enforce_operation_token_scope
 from app.services.approvals.service import (
@@ -74,6 +74,7 @@ from app.services.approvals.service import (
 )
 from app.services.requests.catalog import all_kinds, resolve_operation
 from app.services.requests.service import MAX_JUSTIFICATION_CHARS, submit_request
+from app.services.requests.target_labels import request_target, target_labels
 
 router = APIRouter()
 
@@ -143,6 +144,10 @@ class ProvisioningRequestResponse(BaseModel):
     # stamp. Only the name is exposed, never the template body. None when the
     # request names no template or it no longer exists.
     template_name: str | None = None
+    # Which zone / subnet / block / scope of that name the request is for
+    # (#6493): server group and view, or IP space, as far as the CALLER may
+    # read them. None when there is nothing to say.
+    target_context: str | None = None
     # Whether the CALLER may approve this row, from the same check the approve
     # endpoint makes (#4241, #4242); the server re-checks on press. False once
     # the row is no longer pending. ``approve_blocked_reason`` is the server's
@@ -176,13 +181,17 @@ async def _respond_all(
     db: DB, rows: list[ChangeRequest], viewer: User
 ) -> list[ProvisioningRequestResponse]:
     names = await _template_names(db, rows)
+    targets = {r.id: request_target(r.args) for r in rows}
+    labels = await target_labels(db, viewer, [t for t in targets.values() if t])
     out: list[ProvisioningRequestResponse] = []
     for r in rows:
         # The same per-object gate the approve's apply runs (#4382), so a
         # scoped approver is not offered Approve on a target they cannot write.
         refusal = await approval_refusal_at_target(db, viewer, r) if r.state == "pending" else None
         template_name = names.get(tid) if (tid := _template_id(r)) else None
-        out.append(_to_response(r, refusal, viewer, template_name))
+        target = targets[r.id]
+        context = labels.get(target) if target else None
+        out.append(_to_response(r, refusal, viewer, template_name, context))
     return out
 
 
@@ -214,6 +223,7 @@ def _to_response(
     refusal: DecisionError | None,
     viewer: User,
     template_name: str | None = None,
+    target_context: str | None = None,
 ) -> ProvisioningRequestResponse:
     return ProvisioningRequestResponse(
         can_approve=cr.state == "pending" and refusal is None,
@@ -239,6 +249,7 @@ def _to_response(
         created_at=cr.created_at,
         modified_at=cr.modified_at,
         template_name=template_name,
+        target_context=target_context,
     )
 
 
@@ -377,29 +388,20 @@ def _zone_query(q: str) -> Select:
     # Primary zones only — records can only be created in zones the control
     # plane authors; offering a secondary/forward zone would produce a request
     # whose approval can only fail.
-    # The same zone name legitimately exists per view (split-horizon), so
-    # join the view for a disambiguating sublabel and tiebreak on id.
-    stmt = (
-        select(DNSZone, DNSView.name)
-        .outerjoin(DNSView, DNSView.id == DNSZone.view_id)
-        .where(DNSZone.zone_type == "primary")
-        .order_by(DNSZone.name, DNSZone.id)
-    )
+    # The same zone name legitimately exists per group and view, so tiebreak
+    # on id; ``target_labels`` says which is which in the sublabel.
+    stmt = select(DNSZone).where(DNSZone.zone_type == "primary").order_by(DNSZone.name, DNSZone.id)
     if q:
         stmt = stmt.where(DNSZone.name.ilike(_like(q)))
     return stmt
 
 
-def _zone_option(row: object, parent_readable: bool = True) -> ResourceOption:
+def _zone_option(row: object) -> ResourceOption:
     zone = row[0]  # type: ignore[index]
-    # The view's name is the view's own data: shown only to a caller who may
-    # read the view's group (the views routes' gate), never on the zone grant.
-    view_name = row[1] if parent_readable else None  # type: ignore[index]
-    parts = [p for p in (view_name, "reverse" if zone.kind == "reverse" else None) if p]
     return ResourceOption(
         id=str(zone.id),
         label=zone.name,
-        sublabel=" · ".join(parts) or None,
+        sublabel="reverse" if zone.kind == "reverse" else None,
     )
 
 
@@ -432,14 +434,6 @@ def _scope_option(row: Any, parent_readable: bool = True) -> ResourceOption:
     )
 
 
-def _zone_parent_readable(user: User, row: object) -> bool:
-    """May the caller read the zone's view? Views are served by the
-    ``dns_group`` routes, which gate on a type-level ``read`` there."""
-    if row[1] is None:  # type: ignore[index]
-        return True  # no view, nothing to name
-    return user_has_permission(user, "read", "dns_group")
-
-
 def _scope_parent_readable(user: User, row: object) -> bool:
     """May the caller read the scope's subnet? The subnet routes admit a
     ``read`` grant scoped to that subnet, so check it against the subnet id."""
@@ -448,7 +442,6 @@ def _scope_parent_readable(user: User, row: object) -> bool:
 
 # resource → whether the caller may see the row's parent-derived text.
 _PARENT_READABLE = {
-    "dns_zone": _zone_parent_readable,
     "dhcp_scope": _scope_parent_readable,
 }
 
@@ -523,6 +516,12 @@ async def resource_options(
     # dead-end "no matches" or a list that reads as complete.
     more = len(out) > limit
     out = out[:limit]
+    # Which group / view / IP space each one is in (#6493).
+    labels = await target_labels(db, current_user, [(resource, uuid.UUID(o.id)) for o in out])
+    for option in out:
+        context = labels.get((resource, uuid.UUID(option.id)))
+        if context:
+            option.sublabel = " · ".join(p for p in (option.sublabel, context) if p)
     return ResourceOptionsResponse(
         options=out, truncated=more or (not exhausted and len(out) < limit)
     )
