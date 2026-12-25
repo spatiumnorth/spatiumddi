@@ -1763,6 +1763,38 @@ MAC-to-port mapping is a later step.
 (empty for a server whose agent does not run the watch, which is not the same
 as "no flood").
 
+## 4f. Lease files and power cuts (#6347)
+
+Kea's memfile backend writes its CSV files and never syncs them to disk, so a
+power cut could lose the last half minute of leases, and one just after the
+hourly lease-file cleanup could leave both the live file and its `.2` empty.
+The DHCP agent syncs them: the cleanup's new files as soon as it sees them
+(it looks five times a second), the live file at most every 5 seconds while it
+grows. A cleanup deletes the old files before any sync can happen, so the agent
+also keeps a second name (a hard link, not a copy) for the live file and
+`.2`, `<file>.kept`, and moves it only once the new file is on disk. If a cut
+leaves `.2` or `.completed` empty or all zeros, the container puts the kept
+files back before it starts Kea and logs
+`kea_lease_file_restored`.
+
+The syncing runs in a thread of its own, so a slow or hung disk does not delay
+Kea or the agent's other work; `kea_lease_file_sync_failed` is logged once when
+a sync fails, and `kea_lease_file_keep_failed` once when the filesystem refuses
+the hard link.
+
+**What a power cut can still take:** the leases granted or renewed in about the
+last 5 seconds, longer on a disk that takes longer than that to sync. The kept
+copies are as new as the agent's last sync, so after a restore a lease that was
+released or deleted since then can show again until it expires. On a volume
+without hard links (some network filesystems) there are no kept copies: the
+files are still synced, but a cut in the moments around a cleanup can lose
+every lease. The kept names use extra space only while a new file is not yet on
+disk, or for as long as syncing fails. Damaged files are repaired at the next
+start (see
+[Troubleshooting](../TROUBLESHOOTING.md#the-dhcp-container-keeps-restarting-over-a-damaged-lease-file)).
+
+---
+
 ## 5. DHCP Lease Tracking
 
 Leases are **read-only** in SpatiumDDI — they are pulled from the DHCP server, not managed directly.
@@ -2220,7 +2252,42 @@ When two DHCP server containers serve the same pool, they must not hand the same
 ### Modes
 
 - **`hot-standby`** — one active peer + one passive standby. The primary serves all clients; the standby takes over on `partner-down`. Secondary peer's role is rendered as `standby` in the HA hook.
-- **`load-balancing`** — both peers active; Kea splits traffic by hash of client identifier. Secondary peer's role is rendered as `secondary`.
+- **`load-balancing`** — both peers active; Kea splits traffic by hash of client identifier. Secondary peer's role is rendered as `secondary`. Every dynamic pool is shared out between the two (below).
+
+#### Load-balancing: each pool is shared out in slices (#6262)
+
+Kea's load balancing decides which server *answers* a client. It does not decide which addresses that server may offer: with one shared pool, two new clients that arrive together can be offered the same address, and Kea's own manual requires the pool to be divided. The agent does this when it renders the config, so the pool in SpatiumDDI stays one pool, with one occupancy figure:
+
+- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address.
+- Why slices and not two halves: a server with one shared pool hands addresses out from the low end, so a pair that has been running has its leases there. Cut in two, the lower half would be full and the upper one empty right after the upgrade. With slices both servers keep about the same number of free addresses however full the pool is.
+- A server only chooses from its own slices when it answers a **DHCPDISCOVER**. A **DHCPREQUEST** (renew, rebind, or a client rebooting with the address it remembers) may use any of them, so a lease taken before the upgrade keeps its address.
+- In `partner-down` or maintenance the surviving server serves both shares and renews every lease.
+
+In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
+
+What this costs, compared with one shared pool:
+
+- **One server's share can run out while the other's is free.** Which share a new client is offered from depends on its identifier, so a client whose share is full gets no offer, in normal operation and in `partner-down` alike. The other server does not take it over, however often it retries (the `secs` field, `max-ack-delay` and `max-unacked-clients` only count while the two servers have lost contact): it is served once an address in its own share frees up. Leave spare room in a load-balancing pool. In a pool of two or three addresses, a given client can use only one or two of them.
+
+  How full a pool can get before a device is refused (chance that at least one device is turned away, with random client identifiers):
+
+  | Pool size | Under 1 % up to | 10 % at | With as many devices as addresses, turned away on average |
+  |---|---|---|---|
+  | 20 | 60 % | 75 % | 2 |
+  | 100 | 75 % | 86 % | 4 |
+  | 250 | 85 % | 91 % | 6 |
+  | 1,000 | 90 % | 95 % | 13 |
+- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool you resize past one of the sizes above. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
+
+Pools that are **not** split:
+
+- A pool of one address. Both servers can offer it.
+- A pool you already divided by hand with a client class that is `HA_<server name>`, or that tests `member('HA_<server name>')`. It is rendered as you wrote it.
+- A pool restricted to a class SpatiumDDI cannot combine with the server's: a class with no match expression (assigned only by reservations), or a name that is not one of the group's classes or a Kea built-in. The agent logs `kea_ha_pool_not_split`, and two clients of that class can still be offered one address.
+
+A restricted pool that is split shows up in Kea as two classes, `SPATIUM_HA1_<class>` and `SPATIUM_HA2_<class>`, each requiring your class and the server's share.
+
+Both members have to run an agent that splits. During an upgrade of the pair, while one member still offers from the whole pool, the same address can still be given twice. `hot-standby` and standalone servers are rendered as before.
 
 ### What the agent ships
 
@@ -2522,6 +2589,9 @@ rule here has been surfaced to an operator, not just silently logged.
   more Kea members is served by every member independently, with no
   lease coordination; the UI flags an enabled stateful one `v6: no HA`. DHCPv6 HA is
   [#1258](https://github.com/spatiumnorth/spatiumddi/issues/1258).
+- **Load-balancing shares out every dynamic pool** between the two
+  partners (#6262, see §14). One server's share can fill while the
+  other's is free.
 - **Two HA partners.** `libdhcp_ha.so` pairs two servers; a third or
   later Kea member renders as a `backup` peer (#332), which receives
   lease updates but takes no part in the heartbeat.

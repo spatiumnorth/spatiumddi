@@ -105,6 +105,7 @@ from app.services.ipam.subnet_placeholders import (
     gateway_target_problem,
     registry_referenced_ip_ids,
 )
+from app.services.lock_order import lock_ipam_spaces
 
 logger = structlog.get_logger(__name__)
 
@@ -1170,6 +1171,8 @@ async def commit_subnet_resize(
             "Another operation is already in progress for this subnet. " "Retry once it completes.",
             status_code=423,
         )
+    # #6273 — the wider range is checked and written under the space's lock.
+    await lock_ipam_spaces(db, [subnet.space_id])
 
     old_net = _parse_cidr(str(subnet.network), label="subnet")
     new_net = _parse_cidr(new_cidr, label="new CIDR")
@@ -1482,6 +1485,8 @@ async def commit_block_resize(
             "Another operation is already in progress for this block. " "Retry once it completes.",
             status_code=423,
         )
+    # #6273 — the wider range is checked and written under the space's lock.
+    await lock_ipam_spaces(db, [block.space_id])
 
     old_net = _parse_cidr(str(block.network), label="block")
     new_net = _parse_cidr(new_cidr, label="new CIDR")

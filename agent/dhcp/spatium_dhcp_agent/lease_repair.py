@@ -28,6 +28,8 @@ The rules:
   row in ``.2`` bring the removed lease back, and a removal with a wrong
   address matches no lease. Any other address dropped here keeps whatever an
   older file (``.2`` / ``.1``) holds for it, which Kea loads first.
+* When a power cut took a cleanup's result, the copies the agent keeps under ``.kept``
+  come back first (:func:`.lease_sync.restore`, #6347).
 * Anything that goes wrong leaves the files as they were.
 
 What was done is logged as JSON and left in ``<state dir>/lease_repairs/`` for
@@ -52,6 +54,7 @@ from typing import BinaryIO
 
 import structlog
 
+from . import lease_sync
 from .log import configure_logging
 
 log = structlog.get_logger(__name__)
@@ -445,6 +448,10 @@ def check(
             _clear_stale_pid_file(live)
         except OSError as exc:
             log.error("kea_lfc_pid_file_check_failed", file=str(live), error=str(exc))
+        try:
+            lease_sync.restore(live)  # #6347
+        except OSError as exc:
+            log.error("kea_lease_file_restore_failed", file=str(live), error=str(exc))
         # The live file last: what it decides about an empty file depends on
         # the others as they are after their own repair.
         files = [_sibling(live, s) for s in ("completed", "2", "1")] + [live]

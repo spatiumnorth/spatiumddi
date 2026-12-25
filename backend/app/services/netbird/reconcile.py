@@ -54,6 +54,7 @@ from app.services.integration_ownership import (
     unowned_subnets_at,
 )
 from app.services.ipam.utilization import counts_toward_utilization
+from app.services.lock_order import claim_mirror_subnets
 from app.services.netbird.client import (
     NetbirdClient,
     NetbirdClientError,
@@ -212,6 +213,10 @@ async def _ensure_block_and_subnet(
         summary.warnings.append(f"unparseable CIDR on instance: {cidr!r}")
         return None
     cidr_norm = str(net)
+    if not await claim_mirror_subnets(  # #6273
+        db, instance.ipam_space_id, [cidr_norm], str, summary.warnings
+    ):
+        return None
 
     # #2577 — the overlay subnet in the instance's own space only; one it owns
     # in another space (its old space, after a space change) is released.

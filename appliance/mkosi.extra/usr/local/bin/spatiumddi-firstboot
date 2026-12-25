@@ -236,6 +236,16 @@ for _sc in /var/lib/spatiumddi/release-state/slot-upgrade-pending.state \
 done
 chmod 0755 /var/log/spatiumddi
 
+# #6216 — a slot upgrade that lost power mid-way leaves its download on /var,
+# where it counts against the space the retry needs. Every boot, so a node
+# upgraded from a release without this is cleared too. Before anything that
+# waits on k3s: the control plane may check this node's free space as soon as
+# it reports in.
+if [ -x /usr/local/bin/spatium-upgrade-slot ]; then
+    /usr/local/bin/spatium-upgrade-slot clean-staging || \
+        echo "WARN: could not remove the staged slot download; see the lines above"
+fi
+
 # The named group behind $SPATIUM_HOST_GID. Nothing on the host needs the
 # NAME to enforce anything (every chgrp above is numeric), but the
 # installer's admin account (uid 1000) is added to it so it keeps reading

@@ -73,6 +73,7 @@ from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.lock_order import lock_ipam_spaces
 
 from .canonical import (
     ConflictAction,
@@ -850,7 +851,10 @@ async def _create_subnet(
     skips the network/broadcast/gateway placeholder rows the manual
     create path adds (the imported pools + reservations are the real
     occupancy)."""
-    block = await db.get(IPBlock, block_id)
+    await lock_ipam_spaces(db, [space_id])  # #6273
+    # Read again, not from the identity map: it may have been trashed or moved
+    # while this waited for the lock.
+    block = await db.get(IPBlock, block_id, populate_existing=True)
     if block is None or block.space_id != space_id or block.deleted_at is not None:
         raise ValueError("chosen IPAM block is not in the chosen IP space")
 

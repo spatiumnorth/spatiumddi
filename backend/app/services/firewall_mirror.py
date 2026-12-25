@@ -47,6 +47,7 @@ from app.services.integration_ownership import (
 )
 from app.services.ipam.subnet_placeholders import sync_mirror_gateway_row
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.lock_order import claim_mirror_subnets
 
 _BIGINT_MAX = 2**63 - 1
 
@@ -419,6 +420,9 @@ async def apply_subnets(
     per-CIDR wrapper block (``network == cidr``) so the parent always contains
     the subnet. A single shared wrapper would strand subnets in unrelated ranges
     under a wrong-CIDR parent."""
+    desired_subnets = await claim_mirror_subnets(  # #6273
+        db, space_id, desired_subnets, lambda ms: ms.cidr, summary.warnings
+    )
     guard = other_ownership_fks(owner)
     all_subnets = (
         (await db.execute(select(Subnet).where(Subnet.space_id == space_id))).scalars().all()

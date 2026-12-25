@@ -302,8 +302,13 @@ session alone doesn't prove and an SSO account has no local password.
   arrive together. A request that arrives while the checks already in
   progress fill the budget waits for them, so several confirmed requests sent
   at once with the right answer all pass; if they do not finish within 30
-  seconds it is answered `503` with `Retry-After: 5`. A request with no
-  answer at all spends nothing. An API token of the account spends the same
+  seconds it is answered `503` with `Retry-After: 5`. A waiting request keeps
+  its database connection, so when the checks ahead have not finished for 5
+  seconds (a slow directory, for example), only 10 requests per API process go
+  on waiting and the rest get the same `503` at once. A refusal carries its reason in
+  `detail`, for example `{"detail": "Too many incorrect attempts. Try again in
+  15 minute(s)."}`; a script should honour `Retry-After` and send the password
+  no sooner. A request with no answer at all spends nothing. An API token of the account spends the same
   budget as its sessions. The forced change at first sign-in is a change
   password like any other: the screen shows how long to wait, and sign-in
   itself is not affected. A new password the policy refuses, sent with the

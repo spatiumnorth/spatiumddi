@@ -1150,6 +1150,27 @@ without one it holds the api at `minReplicas`. Install
 workload defines an HPA — `frontend` / `worker` are fixed-replica Deployments
 (scale by editing `*.replicas`) and `beat` is a hard singleton.
 
+### Worker liveness probe and restarts
+
+The worker has no HTTP listener. Its liveness probe runs
+`python -m app.worker_liveness`, which pings that one worker through Redis,
+every 60 s with 60 s to answer, and restarts the container after three
+failures in a row. The same probe is in the Helm chart (and so on the
+appliance) and in `k8s/base/`.
+
+| What happens | When the container is restarted |
+|---|---|
+| The worker's main process hangs, or it stops taking messages | 2.5 to 3.5 minutes later, plus up to 90 s (`terminationGracePeriodSeconds`) if it does not act on the stop |
+| Redis cannot be reached | not for 300 s; then after three more failures, about 7 to 9 minutes into the outage |
+| The node or the container is short of CPU | not, as long as one probe in three answers: it has 50 s, of which the worker's answer may take 20 s |
+| All pool children are stuck, the main process is fine | not: the ping is answered by the main process |
+
+A restart from the probe can look like an ordinary stop: exit code 0, reason
+`Completed`, `Warm shutdown` in the log. A main process that is really hung
+cannot act on the stop and is killed after the 90 s: exit code 137, reason
+`Error`. Either way the pod's events say `failed liveness probe`. A task that
+is running gets those 90 s to finish.
+
 ### Worker `NET_RAW`
 
 `nmap`'s SYN scans and `-O` OS detection (the device-profiling auto-nmap path)

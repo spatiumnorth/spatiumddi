@@ -73,6 +73,7 @@ from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
 from app.services.ipam.holds import hold_overlap_detail
+from app.services.lock_order import lock_ipam_spaces
 from app.services.router_naming import pick_unique_router_name
 from app.services.tenancy import find_space_by_name, session_scope
 
@@ -1238,6 +1239,10 @@ async def _commit_block(
         )
 
     existing = await _find_block(db, space_id, cidr)
+    if existing is None:
+        # #6273 — look again under the space's write lock before creating.
+        await lock_ipam_spaces(db, [space_id])
+        existing = await _find_block(db, space_id, cidr)
     if existing is not None:
         if action == "skip":
             return (
@@ -1412,6 +1417,10 @@ async def _commit_subnet(
         )
 
     existing = await _find_subnet(db, space_id, cidr)
+    if existing is None:
+        # #6273 — look again under the space's write lock before creating.
+        await lock_ipam_spaces(db, [space_id])
+        existing = await _find_subnet(db, space_id, cidr)
     if existing is not None:
         if action == "skip":
             return (

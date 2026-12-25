@@ -1,0 +1,430 @@
+{
+  "Dhcp4": {
+    "cache-threshold": 0.0,
+    "calculate-tee-times": true,
+    "client-classes": [
+      {
+        "name": "SPATIUM_HA_REQUEST",
+        "test": "pkt4.msgtype == 3"
+      },
+      {
+        "name": "port-eth0-1-100",
+        "test": "(relay4[1].hex == 0x657468302F313A313030)"
+      },
+      {
+        "name": "switch-aabbcc",
+        "option-data": [
+          {
+            "code": 6,
+            "data": "10.54.0.53",
+            "name": "domain-name-servers",
+            "space": "dhcp4"
+          }
+        ],
+        "test": "(substring(relay4[2].hex, 0, 3) == 0xAABBCC) and not member('port-eth0-1-100')"
+      },
+      {
+        "name": "SPATIUM_HA1_port-eth0-1-100",
+        "test": "member('port-eth0-1-100') and (member('HA_kea-1') or member('SPATIUM_HA_REQUEST'))"
+      },
+      {
+        "name": "SPATIUM_HA2_port-eth0-1-100",
+        "test": "member('port-eth0-1-100') and (member('HA_kea-2') or member('SPATIUM_HA_REQUEST'))"
+      },
+      {
+        "name": "SPATIUM_HA1_switch-aabbcc",
+        "test": "member('switch-aabbcc') and (member('HA_kea-1') or member('SPATIUM_HA_REQUEST'))"
+      },
+      {
+        "name": "SPATIUM_HA2_switch-aabbcc",
+        "test": "member('switch-aabbcc') and (member('HA_kea-2') or member('SPATIUM_HA_REQUEST'))"
+      },
+      {
+        "name": "SPATIUM_HA1_VENDOR_CLASS_phone",
+        "test": "member('VENDOR_CLASS_phone') and (member('HA_kea-1') or member('SPATIUM_HA_REQUEST'))"
+      },
+      {
+        "name": "SPATIUM_HA2_VENDOR_CLASS_phone",
+        "test": "member('VENDOR_CLASS_phone') and (member('HA_kea-2') or member('SPATIUM_HA_REQUEST'))"
+      }
+    ],
+    "control-socket": {
+      "socket-name": "/run/kea/kea4-ctrl-socket",
+      "socket-type": "unix"
+    },
+    "expired-leases-processing": {
+      "flush-reclaimed-timer-wait-time": 25,
+      "hold-reclaimed-time": 3600,
+      "max-reclaim-leases": 100,
+      "max-reclaim-time": 250,
+      "reclaim-timer-wait-time": 10,
+      "unwarned-reclaim-cycles": 5
+    },
+    "hooks-libraries": [
+      {
+        "library": "/usr/lib/kea/hooks/libdhcp_lease_cmds.so"
+      },
+      {
+        "library": "/usr/lib/kea/hooks/libdhcp_ha.so",
+        "parameters": {
+          "high-availability": [
+            {
+              "heartbeat-delay": 10000,
+              "max-ack-delay": 10000,
+              "max-response-delay": 60000,
+              "max-unacked-clients": 5,
+              "mode": "load-balancing",
+              "multi-threading": {
+                "enable-multi-threading": true,
+                "http-client-threads": 4,
+                "http-dedicated-listener": true,
+                "http-listener-threads": 4
+              },
+              "peers": [
+                {
+                  "auto-failover": true,
+                  "name": "kea-1",
+                  "role": "primary",
+                  "url": "http://10.54.0.11:8000/"
+                },
+                {
+                  "auto-failover": true,
+                  "name": "kea-2",
+                  "role": "secondary",
+                  "url": "http://10.54.0.12:8000/"
+                }
+              ],
+              "restrict-commands": true,
+              "this-server-name": "kea-1"
+            }
+          ]
+        }
+      }
+    ],
+    "interfaces-config": {
+      "dhcp-socket-type": "udp",
+      "interfaces": [
+        "*"
+      ]
+    },
+    "lease-database": {
+      "lfc-interval": 3600,
+      "name": "/var/lib/kea/kea-leases4.csv",
+      "persist": true,
+      "type": "memfile"
+    },
+    "loggers": [
+      {
+        "name": "kea-dhcp4",
+        "output_options": [
+          {
+            "output": "stdout"
+          },
+          {
+            "flush": true,
+            "maxsize": 50000000,
+            "maxver": 5,
+            "output": "/var/log/kea/kea-dhcp4.log"
+          }
+        ],
+        "severity": "INFO"
+      }
+    ],
+    "multi-threading": {
+      "enable-multi-threading": true,
+      "packet-queue-size": 1024,
+      "thread-pool-size": 1
+    },
+    "stash-agent-options": true,
+    "store-extended-info": true,
+    "subnet4": [
+      {
+        "id": 1412747254,
+        "option-data": [
+          {
+            "code": 3,
+            "data": "10.54.0.1",
+            "name": "routers",
+            "space": "dhcp4"
+          }
+        ],
+        "pools": [
+          {
+            "client-classes": [
+              "SPATIUM_HA1_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.100 - 10.54.0.100"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.101 - 10.54.0.101"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.102 - 10.54.0.102"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.103 - 10.54.0.103"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.104 - 10.54.0.104"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.105 - 10.54.0.105"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.106 - 10.54.0.106"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.107 - 10.54.0.107"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.108 - 10.54.0.108"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_port-eth0-1-100"
+            ],
+            "pool": "10.54.0.109 - 10.54.0.109"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_switch-aabbcc"
+            ],
+            "pool": "10.54.0.120 - 10.54.0.120"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_switch-aabbcc"
+            ],
+            "pool": "10.54.0.121 - 10.54.0.121"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_switch-aabbcc"
+            ],
+            "pool": "10.54.0.122 - 10.54.0.122"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_switch-aabbcc"
+            ],
+            "pool": "10.54.0.123 - 10.54.0.123"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_switch-aabbcc"
+            ],
+            "pool": "10.54.0.124 - 10.54.0.124"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_switch-aabbcc"
+            ],
+            "pool": "10.54.0.125 - 10.54.0.125"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_switch-aabbcc"
+            ],
+            "pool": "10.54.0.126 - 10.54.0.126"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_switch-aabbcc"
+            ],
+            "pool": "10.54.0.127 - 10.54.0.127"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_switch-aabbcc"
+            ],
+            "pool": "10.54.0.128 - 10.54.0.128"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_switch-aabbcc"
+            ],
+            "pool": "10.54.0.129 - 10.54.0.129"
+          },
+          {
+            "client-classes": [
+              "HA_kea-1",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.200 - 10.54.0.200"
+          },
+          {
+            "client-classes": [
+              "HA_kea-2",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.201 - 10.54.0.201"
+          },
+          {
+            "client-classes": [
+              "HA_kea-1",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.202 - 10.54.0.202"
+          },
+          {
+            "client-classes": [
+              "HA_kea-2",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.203 - 10.54.0.203"
+          },
+          {
+            "client-classes": [
+              "HA_kea-1",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.204 - 10.54.0.204"
+          },
+          {
+            "client-classes": [
+              "HA_kea-2",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.205 - 10.54.0.205"
+          },
+          {
+            "client-classes": [
+              "HA_kea-1",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.206 - 10.54.0.206"
+          },
+          {
+            "client-classes": [
+              "HA_kea-2",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.207 - 10.54.0.207"
+          },
+          {
+            "client-classes": [
+              "HA_kea-1",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.208 - 10.54.0.208"
+          },
+          {
+            "client-classes": [
+              "HA_kea-2",
+              "SPATIUM_HA_REQUEST"
+            ],
+            "pool": "10.54.0.209 - 10.54.0.209"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.130 - 10.54.0.130"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.131 - 10.54.0.131"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.132 - 10.54.0.132"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.133 - 10.54.0.133"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.134 - 10.54.0.134"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.135 - 10.54.0.135"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.136 - 10.54.0.136"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.137 - 10.54.0.137"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA1_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.138 - 10.54.0.138"
+          },
+          {
+            "client-classes": [
+              "SPATIUM_HA2_VENDOR_CLASS_phone"
+            ],
+            "pool": "10.54.0.139 - 10.54.0.139"
+          },
+          {
+            "client-class": "HA_kea-2",
+            "pool": "10.54.0.140 - 10.54.0.149"
+          },
+          {
+            "pool": "10.54.0.150 - 10.54.0.150"
+          }
+        ],
+        "relay": {
+          "ip-addresses": [
+            "10.54.0.1"
+          ]
+        },
+        "reservations": [
+          {
+            "hostname": "cpe-77",
+            "hw-address": "02:00:00:00:54:77",
+            "ip-address": "10.54.0.77"
+          }
+        ],
+        "subnet": "10.54.0.0/24",
+        "valid-lifetime": 3600
+      }
+    ],
+    "t1-percent": 0.5,
+    "t2-percent": 0.875,
+    "valid-lifetime": 3600
+  }
+}

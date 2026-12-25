@@ -514,6 +514,34 @@ async def test_a_check_cut_off_before_its_answer_stays_counted(
         await redis.aclose()
 
 
+async def test_only_a_few_requests_wait_for_checks_that_stall(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A waiting request keeps a database connection, so once the checks ahead
+    stop finishing, only a few wait and the rest are told to come back."""
+    monkeypatch.setattr(throttle, "_STEPUP_CLAIM_WAIT_SECONDS", 4.0)
+    monkeypatch.setattr(throttle, "_STEPUP_STALL_MS", 100, raising=False)
+    monkeypatch.setattr(throttle, "_STEPUP_STALLED_WAITERS_MAX", 2, raising=False)
+    user, headers = await _user(db_session)
+    held = [await throttle.claim_stepup_attempt(user.id) for _ in range(5)]
+    assert all(held)
+    await asyncio.sleep(0.2)
+    app.dependency_overrides[get_db] = _own_sessions
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    waited: list[float] = []
+
+    async def _send() -> None:
+        r = await client.post(_CHANGE, headers=headers, json=_WRONG_CHANGE)
+        assert r.status_code == 503 and r.headers["Retry-After"] == "5", r.text
+        waited.append(loop.time() - started)
+
+    await asyncio.gather(*(_send() for _ in range(6)))
+
+    assert len([t for t in waited if t < 3.0]) == 4, waited
+    assert getattr(throttle, "_stepup_stalled_waiters", 0) == 0
+
+
 # ── nothing else checks a password ────────────────────────────────────
 
 _APP = Path(__file__).resolve().parents[1] / "app"

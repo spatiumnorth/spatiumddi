@@ -278,7 +278,22 @@ api:
   #     dependency and a dead process were indistinguishable to the
   #     kubelet — both read "context deadline exceeded" — and the 503 that
   #     names the failing check never arrived.
+  #
+  # #6289 — ``startup`` is what a start gets. A process on a node short of
+  # CPU took 132-144 s to start (measured), past liveness' 100-130 s, so
+  # the kubelet killed it at about the moment it was ready, again and again.
+  # Until the startup probe has passed once the kubelet runs neither
+  # liveness nor readiness; 5 s x 120 gives 10 minutes, and a process that
+  # hangs during its start is still restarted then. ``enabled: false``
+  # leaves it out (``startup: null`` does not: the template keeps these
+  # numbers for a values set that predates the key).
   probes:
+    startup:
+      enabled: true
+      initialDelaySeconds: 0
+      periodSeconds: 5
+      timeoutSeconds: 5
+      failureThreshold: 120
     liveness:
       initialDelaySeconds: 10
       periodSeconds: 30
@@ -546,9 +561,9 @@ slotImageMirror:
   # (e.g. ``limits: { memory: 2Gi }``); keep its limits at or above the
   # api's, which the Charts job's ``chart-slot-image-mirror.py`` enforces.
   resources: {}
-  # #1174 — empty: the mirror's liveness and readiness probes take
-  # ``api.probes`` (#1051), because they probe the same process. Keys set
-  # here are laid over the api's, e.g. ``liveness: { periodSeconds: 60 }``;
+  # #1174 — empty: the mirror's startup, liveness and readiness probes take
+  # ``api.probes`` (#1051, #6289), because they probe the same process. Keys
+  # set here are laid over the api's, e.g. ``liveness: { periodSeconds: 60 }``;
   # the Charts job refuses a timeout or a failure budget below the api's.
   probes: {}
   nodeSelector: {}

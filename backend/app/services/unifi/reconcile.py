@@ -63,6 +63,7 @@ from app.services.integration_ownership import (
 from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.subnet_placeholders import sync_mirror_gateway_row
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.lock_order import claim_mirror_subnets
 from app.services.router_naming import pick_unique_router_name
 from app.services.unifi.client import (
     UnifiClient,
@@ -549,6 +550,9 @@ async def _apply_blocks_and_subnets(
     vlan_by_tag: dict[int, VLAN],
     summary: ReconcileSummary,
 ) -> None:
+    desired_subnets = await claim_mirror_subnets(  # #6273
+        db, controller.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == controller.ipam_space_id)))
         .scalars()
