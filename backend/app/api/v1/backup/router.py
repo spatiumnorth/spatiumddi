@@ -456,8 +456,10 @@ async def restore_backup(
 ) -> RestoreOutcomeResponse:
     """Apply a backup archive — hard overwrite OR selective per
     sections. It needs the operator step-up (``stepup_password``, or
-    ``stepup_totp_code`` for an account with no local password); nothing of
-    the archive is read without it. The operator must type the literal phrase
+    ``stepup_totp_code`` for an account with no local password). The answer
+    is a form field, so the server has already received the upload when it
+    checks it (the console asks ``/restore/preflight`` first); without it the
+    archive is never opened. The operator must type the literal phrase
     ``RESTORE-FROM-BACKUP`` so accidental drag-and-drops don't
     nuke the install. A pre-restore safety dump is taken before
     any destructive change so botched restores have a recovery

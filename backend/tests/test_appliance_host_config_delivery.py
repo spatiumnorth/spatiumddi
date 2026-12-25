@@ -395,18 +395,27 @@ async def test_heartbeat_install_key_waits_for_approval(
     row.state = "pending_approval"
     await db_session.commit()
 
-    r = await client.post(
-        "/api/v1/appliance/supervisor/heartbeat",
-        json={
-            "appliance_id": str(row.id),
-            "session_token": token,
-            "ssh_install_keys": [_ed25519_key("new@host")],
-        },
-    )
+    body = {
+        "appliance_id": str(row.id),
+        "session_token": token,
+        "ssh_install_keys": [_ed25519_key("new@host")],
+    }
+    r = await client.post("/api/v1/appliance/supervisor/heartbeat", json=body)
     assert r.status_code == 200, r.text
 
     await db_session.refresh(s)
     assert s.ssh_authorized_keys == []
+
+    # The supervisor keeps reporting them, so the first heartbeat after the
+    # approval brings them in.
+    row.state = "approved"
+    await db_session.commit()
+    r = await client.post("/api/v1/appliance/supervisor/heartbeat", json=body)
+    assert r.status_code == 200, r.text
+
+    await db_session.refresh(s)
+    assert [k["public_key"] for k in s.ssh_authorized_keys] == [_ed25519_key("new@host")]
+    assert _ed25519_key("new@host").split()[1] in r.json()["ssh_settings"]["authorized_keys"]
 
 
 async def test_heartbeat_install_key_already_held_is_not_duplicated(
