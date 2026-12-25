@@ -181,7 +181,8 @@ async def _respond_all(
         # The same per-object gate the approve's apply runs (#4382), so a
         # scoped approver is not offered Approve on a target they cannot write.
         refusal = await approval_refusal_at_target(db, viewer, r) if r.state == "pending" else None
-        out.append(_to_response(r, refusal, names.get(tid) if (tid := _template_id(r)) else None))
+        template_name = names.get(tid) if (tid := _template_id(r)) else None
+        out.append(_to_response(r, refusal, viewer, template_name))
     return out
 
 
@@ -189,8 +190,30 @@ async def _respond(db: DB, cr: ChangeRequest, viewer: User) -> ProvisioningReque
     return (await _respond_all(db, [cr], viewer))[0]
 
 
+def _result_for(result: dict[str, Any] | None, viewer: User) -> dict[str, Any] | None:
+    """``result`` as ``viewer`` may read it.
+
+    A record its DNS provider did not take (#6490) is listed with the other
+    warnings. The provider's own words may name its servers, so a viewer
+    without read on DNS server groups gets the sentence without them.
+    """
+    warning = (result or {}).get("provider_warning")
+    if not result or not isinstance(warning, str):
+        return result
+    if not user_has_permission(viewer, "read", "dns_group"):
+        warning = warning.split(": ", 1)[0] + "."
+    return {
+        **result,
+        "provider_warning": warning,
+        "warnings": [*(result.get("warnings") or []), warning],
+    }
+
+
 def _to_response(
-    cr: ChangeRequest, refusal: DecisionError | None, template_name: str | None = None
+    cr: ChangeRequest,
+    refusal: DecisionError | None,
+    viewer: User,
+    template_name: str | None = None,
 ) -> ProvisioningRequestResponse:
     return ProvisioningRequestResponse(
         can_approve=cr.state == "pending" and refusal is None,
@@ -208,7 +231,7 @@ def _to_response(
         decided_by_user_id=cr.decided_by_user_id,
         decided_by_display=cr.decided_by_display,
         decision_note=cr.decision_note,
-        result=cr.result,
+        result=_result_for(cr.result, viewer),
         error=cr.error,
         expires_at=cr.expires_at,
         decided_at=cr.decided_at,

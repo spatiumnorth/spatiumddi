@@ -3110,6 +3110,26 @@ def _zone_records_refusal(user: User, zone_id: object) -> OperationPermissionErr
     return OperationPermissionError("write", "dns_zone", "API token is not scoped to this DNS zone")
 
 
+async def _record_provider_refusal(
+    db: AsyncSession, args: CreateDNSRecordArgs, rtype: str, group_id: UUID
+) -> str | None:
+    """Why the zone's group cannot carry this record, in the REST create's
+    words: the record type, the value or the TTL (#6490)."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns.router import (  # noqa: PLC0415 — avoid cycle
+        _check_driver_gated_record_type,
+        _check_driver_refusals,
+    )
+
+    try:
+        await _check_driver_gated_record_type(rtype, group_id, db)
+        await _check_driver_refusals([(rtype, args.value, args.ttl)], group_id, db)
+    except HTTPException as exc:
+        return str(exc.detail)
+    return None
+
+
 def _record_struct_fields(
     args: CreateDNSRecordArgs, rtype: str
 ) -> tuple[int | None, int | None, int | None]:
@@ -3185,6 +3205,11 @@ async def _preview_create_dns_record(
     name = args.name.strip()
     if not name:
         return PreviewResult(ok=False, detail="name is required (use ``@`` for apex).")
+
+    # #6490 — nor what a provider in the group cannot carry.
+    provider_err = await _record_provider_refusal(db, args, rtype, zone.group_id)
+    if provider_err is not None:
+        return PreviewResult(ok=False, detail=provider_err)
 
     # #1378 — never propose what the group's BIND would refuse; apply
     # refuses it too.
@@ -3301,6 +3326,7 @@ async def _apply_create_dns_record(
     from fastapi import HTTPException
 
     from app.api.v1.dhcp._audit import write_audit  # local import to avoid cycle
+    from app.api.v1.dns.router import _agentless_op_warning  # noqa: PLC0415
     from app.core.agent_wake import dns_group_channel, publish_wake
     from app.models.dns import DNSRecord, DNSZone
     from app.services.dns.cname_conflict import (
@@ -3357,6 +3383,10 @@ async def _apply_create_dns_record(
         else f"{name}.{zone.name}".rstrip(".") + ("." if zone.name.endswith(".") else "")
     )
 
+    # #6490 — the same type / value / TTL refusals as the REST create path.
+    provider_err = await _record_provider_refusal(db, args, rtype, zone.group_id)
+    if provider_err is not None:
+        raise ValueError(provider_err)
     # #1378 — the same check-names refusal as the REST create path.
     names_err = bind_check_names_error(rtype, fqdn, args.value, origin=zone.name)
     if names_err is not None:
@@ -3428,7 +3458,7 @@ async def _apply_create_dns_record(
     # here since this runs outside the router's wake_publishing dependency.
     target_serial = bump_zone_serial(zone)
     await db.flush()
-    await enqueue_record_op(
+    record_op = await enqueue_record_op(
         db,
         zone,
         "create",
@@ -3472,7 +3502,11 @@ async def _apply_create_dns_record(
     # Instant wake (advisory — the ETag compare is still the source of
     # truth; if Redis is down the agent converges on its poll/safety tick).
     await publish_wake(dns_group_channel(zone.group_id))
+    # #1538 — an agentless provider is called by the commit; say when it did
+    # not take the record, as the REST create does (#6490).
+    provider_warning = _agentless_op_warning(record_op)
     return {
+        **({"provider_warning": provider_warning} if provider_warning else {}),
         "id": str(row.id),
         "zone_id": str(zone.id),
         "fqdn": fqdn,
