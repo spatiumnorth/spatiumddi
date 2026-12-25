@@ -6428,6 +6428,16 @@ export interface DaemonStateFields {
   daemon_reported_by?: "agent" | "supervisor" | null;
 }
 
+/** #5941 — an agent's release against the control plane's, as the server
+ * derives it. `unknown`: a dev / nightly build or nothing reported.
+ * `not_applicable`: a driver with no agent. */
+export type VersionSkew =
+  | "same"
+  | "behind"
+  | "ahead"
+  | "unknown"
+  | "not_applicable";
+
 export interface DNSServer {
   id: string;
   group_id: string;
@@ -6464,6 +6474,7 @@ export interface DNSServer {
   last_seen_ip: string | null;
   /** #2078 — the agent's own version; `null` = never reported (unknown). */
   agent_version: string | null;
+  version_skew?: VersionSkew;
   config_apply_status: ConfigApplyStatus | null;
   config_apply_error: string | null;
   config_failed_etag: string | null;
@@ -10212,6 +10223,7 @@ export interface DHCPServer {
   duplicate_agent_last_at: string | null;
   duplicate_agent_ip: string | null;
   agent_version: string | null;
+  version_skew?: VersionSkew;
   config_etag: string | null;
   config_pushed_at: string | null;
   // This server's OWN HA listener URL — empty for standalone servers.

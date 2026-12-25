@@ -120,6 +120,22 @@ A server may belong to only one group but may have **multiple roles** (e.g., bot
 
 For an agent-managed server (BIND9 / PowerDNS / Technitium agent) the roles are **reported by the agent** (`AGENT_ROLES`, default `authoritative`) at registration and are read-only: the Edit dialog shows them with a hint, and `PUT …/servers/{id}` answers 422 for a `roles` value that differs from the stored one (an unchanged value is accepted, so a GET body can be sent back). They are informational and drive no rendering: recursion is decided by the group's recursive setting and the options' recursion switch. Agentless drivers (Windows, cloud, `technitium_api`) have no agent to report them, so the operator-set value stays editable there (#5336).
 
+### Agent version (#5941)
+
+Each server list shows the version its agent reports in an **Agent** column,
+with a `behind` or `ahead` badge when it is another release than the control
+plane's, and a **Version differs** filter. The platform health card on the
+dashboard and the Fleet page say how many agents differ and link to the
+filtered lists. On the API each server row carries `agent_version` and the
+derived `version_skew` (`same` / `behind` / `ahead` / `unknown` /
+`not_applicable`), and the list endpoint takes `?version_skew=` (repeatable).
+`unknown` is a dev or nightly build on either side, or no version reported: it
+is never read as behind. `not_applicable` is a driver without an agent
+(Windows DNS, `technitium_api`, the cloud providers). An older agent may be fine for a while, so this is information;
+the `agent_version_skew` alert rule, disabled by default, turns it into an
+alert after a set number of days (see
+[OBSERVABILITY.md](../OBSERVABILITY.md#9-alerting)).
+
 ### Moving a server between groups (#934)
 
 An auto-registered agent lands in the group its `AGENT_GROUP` names, or in

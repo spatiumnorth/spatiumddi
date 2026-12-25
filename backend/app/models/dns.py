@@ -416,6 +416,12 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Distinct from ``daemon_version`` above. NULL = never reported (an older
     # agent, or an agentless driver): UNKNOWN, never a made-up value.
     agent_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # #5941 — since when an alert pass has found ``agent_version`` to be
+    # another release than the control plane's; NULL while it is not (or is
+    # not known). The clock of the ``agent_version_skew`` rule.
+    version_skew_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # #1171 — this server's agent writes each zone's own SOA timers into its
     # SOA: it sent ``soa-timers`` in ``X-Spatium-Agent-Features`` on its last
     # register or heartbeat. False for an agent of an older release, which

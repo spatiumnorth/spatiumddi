@@ -89,6 +89,13 @@ from app.models.wol_schedule import (
     WolSchedule,
 )
 from app.services import audit_forward, feature_modules
+from app.services.agents.version_skew import (
+    DIFFERS,
+    control_plane_version,
+    dhcp_server_skew,
+    dns_server_skew,
+    stamp_version_skew,
+)
 from app.services.bgp.hijack_monitor import (
     RPKI_INVALID,
     expected_origin_set,
@@ -254,6 +261,11 @@ RULE_TYPE_AGENT_CONFIG_REJECTED = "agent_config_rejected"
 # (query / activity logs, metrics, sniffer telemetry) is a stats gap and a
 # warning.
 RULE_TYPE_AGENT_SPOOL_TRIMMED = "agent_spool_trimmed"
+# #5941 — a DNS / DHCP agent that has stayed on another release than the
+# control plane. Seeded DISABLED by migration: an older agent is often fine
+# for a while, so it is information until an operator arms it.
+RULE_TYPE_AGENT_VERSION_SKEW = "agent_version_skew"
+_AGENT_VERSION_SKEW_DAYS = 1
 
 # Issue #3551 — a BIND9 group's estimated named memory has reached 80 % of the
 # memory limit its agents report. Under split-horizon each view that applies a
@@ -872,6 +884,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_SECRET_EXPIRING,
         RULE_TYPE_AGENT_CONFIG_REJECTED,
         RULE_TYPE_AGENT_SPOOL_TRIMMED,
+        RULE_TYPE_AGENT_VERSION_SKEW,
         RULE_TYPE_DNS_MEMORY_PRESSURE,
         RULE_TYPE_AGENT_DAEMON_DEGRADED,
         RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED,
@@ -4579,6 +4592,50 @@ async def _matching_agent_spool_trimmed_subjects(
                     message,
                     "critical" if critical else "warning",
                 )
+            )
+    return matches
+
+
+async def _matching_agent_version_skew_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime,
+) -> list[tuple[str, str, str, str]]:
+    """``agent_version_skew`` — every DNS / DHCP server whose agent has run
+    another release than the control plane for ``threshold_days`` (#5941).
+
+    The clock is ``version_skew_since``, which every pass stamps
+    (``version_skew.stamp_version_skew``). A dev, nightly or unreported
+    version is never a match, nor is an agentless driver, a server in
+    maintenance mode or one being removed.
+    """
+    from app.models.dhcp import DHCPServer  # noqa: PLC0415
+    from app.models.dns import DNSServer  # noqa: PLC0415
+
+    days = rule.threshold_days or _AGENT_VERSION_SKEW_DAYS
+    cutoff = now - timedelta(days=days)
+    running = control_plane_version()
+    matches: list[tuple[str, str, str, str]] = []
+    for model, kind, skew_of in (
+        (DNSServer, "DNS", dns_server_skew),
+        (DHCPServer, "DHCP", dhcp_server_skew),
+    ):
+        stmt = select(model).where(
+            model.version_skew_since <= cutoff,
+            model.maintenance_mode.is_(False),
+        )
+        for row in (await db.execute(stmt)).scalars().all():
+            skew = skew_of(row.driver, row.agent_version)
+            if skew not in DIFFERS or getattr(row, "removing_at", None) is not None:
+                continue
+            since = row.version_skew_since
+            message = (
+                f"{kind} server '{row.name}' runs agent {row.agent_version}, {skew} of the "
+                f"control plane ({running}), and has for more than {days} day(s) "
+                f"(since {since.isoformat(timespec='seconds')})."
+            )
+            matches.append(
+                (f"{model.__tablename__}:{row.id}", f"{row.name} ({kind})", message, rule.severity)
             )
     return matches
 
@@ -9476,6 +9533,7 @@ _MODULE_EXEMPT_RULE_TYPES: frozenset[str] = frozenset(
         RULE_TYPE_FIREWALL_APPLY_STALLED,
         RULE_TYPE_AGENT_CONFIG_REJECTED,
         RULE_TYPE_AGENT_SPOOL_TRIMMED,
+        RULE_TYPE_AGENT_VERSION_SKEW,  # spans DNS and DHCP
         RULE_TYPE_DNS_MEMORY_PRESSURE,
         RULE_TYPE_AGENT_DAEMON_DEGRADED,
         RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED,
@@ -9550,6 +9608,18 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
       which is safe: by then the events are stored, so a pass starting during
       delivery sees them as already open.
     """
+    # #5941 — the clock of ``agent_version_skew``. Its own savepoint, as each
+    # rule has: a failure here must not stop the rules. Committed on its own,
+    # because the stamped rows are the ones agents' heartbeats update, and after
+    # an upgrade that is the whole fleet at once. Before the lock below, which a
+    # commit would release: two passes may stamp at once, but not evaluate.
+    try:
+        async with db.begin_nested():
+            await stamp_version_skew(db, datetime.now(UTC))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("alert_version_skew_stamp_failed", error=str(exc))
+    await db.commit()
+
     got_lock = (
         await db.execute(text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _EVALUATE_LOCK_KEY})
     ).scalar()
@@ -9856,6 +9926,11 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 trimmed_hits = await _matching_agent_spool_trimmed_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in trimmed_hits]
                 # Same prefixed "<table>:<id>" subject as agent_config_rejected.
+                subject_type = "agent"
+            elif rule.rule_type == RULE_TYPE_AGENT_VERSION_SKEW:
+                skewed = await _matching_agent_version_skew_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in skewed]
+                # Same prefixed subject as the other agent rules.
                 subject_type = "agent"
             elif rule.rule_type == RULE_TYPE_DNS_MEMORY_PRESSURE:
                 pressure = await _matching_dns_memory_pressure_subjects(db, rule)

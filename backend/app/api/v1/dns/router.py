@@ -154,6 +154,7 @@ from app.services.agents.memory_status import (
     memory_history,
 )
 from app.services.agents.spool_status import SpoolStatus
+from app.services.agents.version_skew import VersionSkew, dns_server_skew
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import DeleteZoneArgs
 from app.services.api_token_scopes import read_only_post, token_outbound, token_write
@@ -1164,6 +1165,10 @@ class ServerResponse(BaseModel):
     last_seen_ip: str | None
     # #2078 — the agent's own version; NULL = never reported (UNKNOWN).
     agent_version: str | None = None
+    # #5941 — derived, never stored: ``agent_version`` against the control
+    # plane's release. ``unknown`` for a dev / nightly / unreported version,
+    # ``not_applicable`` for a driver that has no agent.
+    version_skew: VersionSkew
     last_config_etag: str | None
     pending_approval: bool
     # #4173 — a delete was requested and the worker is still removing the
@@ -1276,6 +1281,7 @@ class ServerResponse(BaseModel):
             last_seen_at=s.last_seen_at,
             last_seen_ip=s.last_seen_ip,
             agent_version=s.agent_version,
+            version_skew=dns_server_skew(s.driver, s.agent_version),
             last_config_etag=s.last_config_etag,
             pending_approval=s.pending_approval,
             removing=s.removing_at is not None,
@@ -3186,12 +3192,26 @@ async def delete_group(group_id: uuid.UUID, db: DB, current_user: SuperAdmin) ->
 
 
 @router.get("/groups/{group_id}/servers", response_model=list[ServerResponse])
-async def list_servers(group_id: uuid.UUID, db: DB, _: CurrentUser) -> list[ServerResponse]:
+async def list_servers(
+    group_id: uuid.UUID,
+    db: DB,
+    _: CurrentUser,
+    version_skew: list[VersionSkew] | None = Query(
+        None,
+        description=(
+            "Keep only servers with one of these verdicts (repeatable). "
+            "``behind`` + ``ahead`` is every agent on another release."
+        ),
+    ),
+) -> list[ServerResponse]:
     await _require_group(group_id, db)
     result = await db.execute(
         select(DNSServer).where(DNSServer.group_id == group_id).order_by(DNSServer.name)
     )
-    return [ServerResponse.from_model(s) for s in result.scalars().all()]
+    rows = [ServerResponse.from_model(s) for s in result.scalars().all()]
+    if version_skew:
+        rows = [r for r in rows if r.version_skew in version_skew]
+    return rows
 
 
 async def _validate_driver_credentials(driver: str, creds: dict[str, Any]) -> None:

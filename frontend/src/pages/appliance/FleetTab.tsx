@@ -5,6 +5,7 @@ import { Link, Navigate } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { usePermissions } from "@/hooks/usePermissions";
+import { FleetAgentVersionSummary } from "@/components/AgentVersionSummary";
 import { useSecretCloseGuard } from "@/hooks/useSecretCloseGuard";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1499,6 +1500,7 @@ export function FleetTab({
 
           {view === "appliances" && (
             <>
+              <FleetAgentVersionSummary className="mb-4 rounded-md border bg-card px-3 py-2" />
               <div className="mb-4 flex items-start justify-between gap-4">
                 <div className="min-w-0 flex-1">
                   <h2 className="text-base font-semibold">Appliances</h2>

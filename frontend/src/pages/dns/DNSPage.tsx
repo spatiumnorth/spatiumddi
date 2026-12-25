@@ -31,6 +31,7 @@ import {
 import { useSessionState } from "@/lib/useSessionState";
 import { useRowHighlight } from "@/lib/useRowHighlight";
 import {
+  useQueries,
   useQuery,
   useMutation,
   useQueryClient,
@@ -97,6 +98,11 @@ import { ZoneTemplateModal } from "./ZoneTemplateModal";
 import { ZoneSpreadsheetImportModal } from "./ZoneSpreadsheetImportModal";
 import { ApplyTemplateModal } from "./ApplyTemplateModal";
 import { ServerDetailModal } from "./ServerDetailModal";
+import { AgentVersionCell } from "@/components/AgentVersionCell";
+import { AgentVersionSkewList } from "@/components/AgentVersionSkewList";
+import { VersionDiffersToggle } from "@/components/VersionDiffersToggle";
+import { useVersionDiffersFilter } from "@/hooks/useVersionDiffersFilter";
+import { versionDiffers } from "@/lib/agentVersionSkew";
 import { PauseServerModal } from "@/components/ui/pause-server-modal";
 import { PoolsView } from "./PoolsView";
 import { cascadeList } from "@/lib/delete-cascade";
@@ -7326,6 +7332,10 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
     queryFn: () => dnsApi.listZones(group.id),
   });
 
+  // #5941 — "version differs", from the URL so a summary can link to it.
+  const [onlyDiffers, setOnlyDiffers] = useVersionDiffersFilter();
+  const shownServers = onlyDiffers ? servers.filter(versionDiffers) : servers;
+
   const healthCounts = servers.reduce(
     (acc, s) => {
       acc[s.status] = (acc[s.status] ?? 0) + 1;
@@ -7415,6 +7425,12 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
             the <code className="font-mono">DNS_AGENT_KEY</code> env var.
           </p>
         </div>
+        <div className="ml-auto mr-3">
+          <VersionDiffersToggle
+            checked={onlyDiffers}
+            onChange={setOnlyDiffers}
+          />
+        </div>
         <button
           className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
           onClick={() => setShowAdd(true)}
@@ -7436,10 +7452,15 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
         </p>
       )}
       <div className="space-y-2">
-        {servers.map((s) => (
+        {onlyDiffers && servers.length > 0 && shownServers.length === 0 && (
+          <p className="text-sm italic text-muted-foreground">
+            No agent in this group runs another release than the control plane.
+          </p>
+        )}
+        {shownServers.map((s) => (
           <div
             key={s.id}
-            className="flex items-center justify-between rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
             onClick={() => setDetailServer(s)}
             title="Click to view details"
           >
@@ -7512,7 +7533,8 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
+              <AgentVersionCell server={s} className="mr-3" />
               <AgentMemoryCell server={s} className="mr-2" />
               {isCloudDriver(s.driver) && (
                 <button
@@ -16131,6 +16153,44 @@ export function ZoneTreeRows({
   );
 }
 
+/** #5941 — every group's servers, for the fleet-wide "version differs" list. */
+function DnsVersionSkewList({
+  groups,
+  groupsLoading,
+  groupsError,
+  onOpenGroup,
+  onClear,
+}: {
+  groups: DNSServerGroup[];
+  groupsLoading: boolean;
+  groupsError: unknown;
+  onOpenGroup: (groupId: string) => void;
+  onClear: () => void;
+}) {
+  const queries = useQueries({
+    queries: groups.map((g) => ({
+      queryKey: ["dns-servers", g.id],
+      queryFn: () => dnsApi.listServers(g.id),
+    })),
+  });
+  return (
+    <AgentVersionSkewList
+      kind="DNS"
+      servers={queries.flatMap((q, i) =>
+        (q.data ?? []).map((s) => ({
+          ...s,
+          groupId: groups[i].id,
+          groupName: groups[i].name,
+        })),
+      )}
+      loading={groupsLoading || queries.some((q) => q.isLoading)}
+      error={groupsError ?? queries.find((q) => q.error)?.error}
+      onOpenGroup={onOpenGroup}
+      onClear={onClear}
+    />
+  );
+}
+
 // ── Main DNS Page ─────────────────────────────────────────────────────────────
 
 type Selection =
@@ -16166,6 +16226,9 @@ export function DNSPage() {
   // Zone the deep-link targeted — used below to clear the highlight as
   // soon as the operator switches to a different zone (one-shot).
   const highlightTargetZoneRef = useRef<string | null>(null);
+
+  // #5941 — with no group picked, "version differs" lists every group's.
+  const [onlyDiffers, setOnlyDiffers] = useVersionDiffersFilter();
 
   // Update selection state + URL search params together. Preserves `tab`
   // when staying within the same group; clears it when switching groups.
@@ -16487,7 +16550,21 @@ export function DNSPage() {
 
       {/* ── Main panel ── */}
       <div className="flex-1 overflow-hidden">
-        {!selection && (
+        {!selection && onlyDiffers && (
+          <DnsVersionSkewList
+            groups={groups}
+            groupsLoading={isLoading}
+            groupsError={groupsError}
+            onOpenGroup={(id) => {
+              const group = groups.find((g: DNSServerGroup) => g.id === id);
+              if (!group) return;
+              setExpandedGroups((prev) => new Set([...prev, id]));
+              setSelection({ type: "group", group });
+            }}
+            onClear={() => setOnlyDiffers(false)}
+          />
+        )}
+        {!selection && !onlyDiffers && (
           <div className="flex h-full items-center justify-center">
             <div className="text-center">
               <Globe className="h-12 w-12 text-muted-foreground/20 mx-auto mb-3" />
