@@ -9,7 +9,8 @@ and weaker than the "fresh IdP login" the issue asked for. Now:
 * OIDC / SAML: a forced re-authentication at the IdP (``prompt=login`` +
   ``max_age=0`` / ``ForceAuthn``) whose callback leaves a single-use proof
   bound to the user and the sign-in, taken by ``enroll/begin``;
-* the 10-minute window only for an account whose provider is gone or off.
+* the 10-minute window only for an account whose provider is gone; nothing at
+  all while it is turned off.
 """
 
 from __future__ import annotations
@@ -267,20 +268,17 @@ async def test_a_local_users_password_is_unchanged(client: AsyncClient, db_sessi
 # ── the window survives only where there is nothing stronger to ask ───────
 
 
-async def test_an_account_whose_provider_is_gone_or_off_keeps_the_window(
+async def test_an_account_whose_provider_is_gone_keeps_the_window(
     client: AsyncClient, db_session: AsyncSession
 ):
-    off = await _provider(db_session, "oidc")
-    off.is_enabled = False
-    for provider in (None, off):
-        _, fresh = await _account(db_session, provider, auth_source="oidc")
-        status = (await client.get(STATUS, headers=fresh)).json()
-        assert status["enrol_requires"] == "recent_sign_in"
-        assert (await client.post(BEGIN, headers=fresh)).status_code == 200
-        _, stale = await _account(
-            db_session, provider, auth_source="oidc", signed_in_ago=timedelta(hours=1)
-        )
-        assert (await client.post(BEGIN, headers=stale)).status_code == 403
+    _, fresh = await _account(db_session, None, auth_source="oidc")
+    status = (await client.get(STATUS, headers=fresh)).json()
+    assert status["enrol_requires"] == "recent_sign_in"
+    assert (await client.post(BEGIN, headers=fresh)).status_code == 200
+    _, stale = await _account(
+        db_session, None, auth_source="oidc", signed_in_ago=timedelta(hours=1)
+    )
+    assert (await client.post(BEGIN, headers=stale)).status_code == 403
 
 
 # ── OIDC: prompt=login, max_age=0, and a fresh auth_time ──────────────────

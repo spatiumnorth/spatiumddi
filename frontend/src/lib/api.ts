@@ -2799,13 +2799,16 @@ export interface MfaStatusResponse {
   /** What starting an enrolment asks for (#1241, #1354): the local
    *  password; the password at the account's own LDAP / RADIUS / TACACS+
    *  provider; a forced re-login at its OIDC / SAML IdP; or, only when the
-   *  provider is gone or off, a recent sign-in. */
+   *  provider is gone, a recent sign-in. `provider_disabled` means the
+   *  provider is turned off and no enrolment can be started. */
   enrol_requires:
     | "password"
     | "provider_password"
     | "provider_reauth"
-    | "recent_sign_in";
-  /** The provider named by `provider_password` / `provider_reauth`. */
+    | "recent_sign_in"
+    | "provider_disabled";
+  /** The provider named by `provider_password` / `provider_reauth` /
+   *  `provider_disabled`. */
   enrol_provider_name: string | null;
   /** For `recent_sign_in`: false means sign out and back in first. */
   enrol_sign_in_recent: boolean;
