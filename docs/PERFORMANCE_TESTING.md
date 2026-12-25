@@ -1043,7 +1043,7 @@ authoritative on-LAN); lease→DNS propagation p95 <~10s; SERVFAIL <0.1%; REFUSE
   `(state, expires_at)` composite index**, `models/dhcp.py:634-638` → poor
   selectivity), then for each lease with null `scope_id` does a **full `Subnet`
   table scan + Python longest-prefix match PER LEASE** (`dhcp_lease_cleanup.py:35-64`),
-  all in **one long write transaction**.
+  all in **one long write transaction** (since #6447, one per 25 leases).
 
 ### 5.2 Write-amplification map — one device's full day → rows written
 
@@ -1201,7 +1201,8 @@ duration + rows processed (logged); `pg_stat_activity` for the sweep txn + lock
 waits at each tick; the lease-events bulk-preload SELECT *also* does a full subnet
 load per POST (`pull_leases.py:350`). *Fix (G):* add `(state, expires_at)`
 composite index; cache the subnet list once per sweep run; batch/limit the sweep
-(M leases/tick, commit, repeat).
+(M leases/tick, commit, repeat; done in #6447: 25 leases per transaction, and a
+run stops after 180 s).
 
 ### 5.4 Instrumentation plan
 
