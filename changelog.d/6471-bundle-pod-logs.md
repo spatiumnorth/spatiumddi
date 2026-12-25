@@ -6,4 +6,6 @@
   hold one file per container (`<pod>.log` for the main one,
   `<pod>.<container>.log` for the others, `….previous.log` after a restart),
   a log that cannot be read is listed in the preview, and the appliance's pod
-  log view answers for those pods.
+  log view answers for those pods. The console
+  now waits up to five minutes for the bundle, which reads more logs than it
+  did and can take longer than a minute on a three-node appliance.
