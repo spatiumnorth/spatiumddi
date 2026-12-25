@@ -509,6 +509,30 @@ async def _address_target_refusal(
     return refusal or _static_dhcp_write_refusal(user, args)
 
 
+# The portal request being provisioned, if any. The portal runs the Copilot's
+# operations, and what one person asked for and another approved is not an
+# AI's change (#6503).
+_APPLYING_REQUEST: ContextVar[str | None] = ContextVar("applying_request", default=None)
+
+
+@contextmanager
+def applying_request(request_id: str) -> Iterator[None]:
+    """Run an operation's ``apply`` for the portal request ``request_id``."""
+    token = _APPLYING_REQUEST.set(request_id)
+    try:
+        yield
+    finally:
+        _APPLYING_REQUEST.reset(token)
+
+
+def _provenance() -> dict[str, str]:
+    """How the change in an audit row's ``new_value`` came about."""
+    request_id = _APPLYING_REQUEST.get()
+    if request_id is None:
+        return {"via": "ai_proposal"}
+    return {"via": "request", "request_id": request_id}
+
+
 def expires_at_default() -> datetime:
     """Stamp every new proposal with ``now + PROPOSAL_TTL``."""
     return datetime.now(UTC) + PROPOSAL_TTL
@@ -1194,7 +1218,7 @@ async def _apply_create_ip_address(
             "address": args.address,
             "status": args.status,
             "hostname": args.hostname,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.flush()
@@ -3501,7 +3525,7 @@ async def _apply_create_dns_record(
             "priority": priority,
             "weight": weight,
             "port": port,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.commit()
@@ -4376,7 +4400,7 @@ async def _apply_create_dhcp_static(
             "mac_address": mac,
             "duid": duid,
             "hostname": args.hostname,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.commit()

@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -1443,7 +1443,12 @@ async def approve_change_request(
             async with collecting_wakes():
                 # #6120 - the requester reads the result too, and may not read
                 # what the approver can: a reservation note names no values.
-                with sync_notes.values_hidden(requester_id != approver.id):
+                made_for = (
+                    operations.applying_request(str(cr.id))
+                    if cr.origin == "portal"
+                    else nullcontext()
+                )
+                with sync_notes.values_hidden(requester_id != approver.id), made_for:
                     result = await op.apply(db, approver, args)
     except OperationPermissionError as exc:
         await _safe_rollback(db)
