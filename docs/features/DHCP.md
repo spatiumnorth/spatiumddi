@@ -651,7 +651,22 @@ Either way, the Kea agent picks up the new `ConfigBundle` (a group wake fires +
 the ETag shifts) and renders the host reservation within seconds. The **Static
 Assignments** tab lists every reservation across the group's scopes.
 
-**Deleting a reservation** frees its address (#6134). The IPAM row goes back to
+**An address held by another host asks first (#6488).** IPAM holds it
+(allocated, reserved, deprecated, discovered or leased) with another MAC, or with
+no MAC and another name. The REST create, and an update that moves the
+reservation, answer 409 with `{"warnings": [...], "requires_confirmation":
+true}`; send `"force": true` to go on. The console shows the lines and a **Save
+anyway** button. A request and a Copilot proposal say the same sentence in their
+preview, and approving is the confirmation. A reservation for the same device
+(its MAC or DUID, or its name on a row that has neither) is taken without a
+question. Imports, the Windows pull and a `static_dhcp` status set from IPAM do
+not ask.
+
+**Deleting a reservation** gives back what was there before. A row it took over
+(another host's, or a hand allocation of the same device) returns
+to its earlier status, and for another host its earlier name, MAC and DNS
+records. Any other
+address is freed (#6134): the IPAM row goes back to
 `available` and loses what the reservation put on it (name, MAC, DUID); the
 description, tags, custom fields and owner stay. The A / AAAA and PTR records
 are removed. Where a live lease already holds the address, the row becomes that

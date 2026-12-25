@@ -370,14 +370,21 @@ async def _purge_leases_for_scope_batch(
     rather than hold them through it, and one pass keeps the locks in id order.
     """
     from app.models.dhcp import DHCPScope  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
     from app.services.dhcp.static_ipam import remove_ipam_for_scope_statics  # noqa: PLC0415
 
+    going = {row.obj.id for row in batch.rows if isinstance(row.obj, Subnet)}
     for row in batch.rows:
         if isinstance(row.obj, DHCPScope):
             # A reservation's address an E911 binding names stays while its
             # scope is in the Trash (#4286); the restore finds it where it was.
             await remove_ipam_for_scope_statics(
-                db, row.obj.id, touched_subnets=touched_subnets, keep_bound=True, user=user
+                db,
+                row.obj.id,
+                touched_subnets=touched_subnets,
+                keep_bound=True,
+                user=user,
+                give_back=row.obj.subnet_id not in going,
             )
 
 

@@ -11253,7 +11253,11 @@ export type DHCPStaticAssignmentWrite = Partial<
     | "options_override"
     | "ip_address_id"
   >
-> & { tags?: Record<string, unknown> };
+> & {
+  tags?: Record<string, unknown>;
+  // Take the gateway's address, or one held for another host (#6488, #6489).
+  force?: boolean;
+};
 
 export interface DHCPStaticAssignment {
   id: string;

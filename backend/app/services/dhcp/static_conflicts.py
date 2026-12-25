@@ -4,22 +4,26 @@ One home for the rules the REST ``statics`` router enforces, so the
 operation apply path (request portal + copilot, #2901 / #2902) and a
 submit-time pre-check (#2903) call the same code instead of copies.
 ``check_static_conflicts`` raises a 4xx ``HTTPException`` (409 for a
-duplicate MAC in the group or a duplicate IP in the scope, 422 for a bad or
-out-of-subnet IP).
+duplicate MAC in the group or a duplicate IP in the scope, 422 for a bad or out-of-subnet IP).
+
+``static_takeover_warnings`` is the other half: what a reservation may do but
+only on purpose (an address IPAM holds for another host).
 """
 
 from __future__ import annotations
 
 import ipaddress
 import uuid
+from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.auth import User
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
-from app.models.ipam import Subnet
-from app.services.dhcp.normalize import canonical_duid, canonicalize_mac
+from app.models.ipam import IPAddress, Subnet
+from app.services.dhcp.normalize import canonical_duid, canonicalize_mac, norm_duid, norm_mac
 from app.services.refusal import HTTPRefusal
 
 
@@ -156,7 +160,6 @@ async def check_static_conflicts(
                     "A reservation must fall inside the subnet its scope serves."
                 ),
             )
-
     # NOTE: a reservation whose IP lands inside a *dynamic* pool is explicitly
     # allowed. Pinning a MAC inside the range is the standard idiom on every
     # driver we ship — Kea honours it (default ``reservations-out-of-pool:
@@ -168,3 +171,70 @@ async def check_static_conflicts(
     # a no-op or actively harmful, and it looked like it broke Windows statics
     # outright (#631). Pool occupancy accounts for these reservations separately
     # (``services/dhcp/pool_occupancy.py``).
+
+
+def same_host(row: IPAddress, mac: str | None, duid: str | None, hostname: str | None) -> bool:
+    """Is ``row`` the address of the device being reserved?
+
+    The same MAC or DUID, or, for a row that records neither, the same name.
+    """
+    if row.mac_address or row.duid:
+        return bool(
+            (mac and row.mac_address and norm_mac(str(row.mac_address)) == norm_mac(mac))
+            or (duid and row.duid and norm_duid(row.duid) == norm_duid(duid))
+        )
+    name = (row.hostname or "").strip().rstrip(".").lower()
+    return bool(name) and name == (hostname or "").strip().rstrip(".").lower()
+
+
+async def static_takeover_warnings(
+    db: AsyncSession,
+    scope: DHCPScope,
+    ip: str,
+    mac: str | None,
+    duid: str | None,
+    hostname: str | None,
+    *,
+    user: User,
+    static_id: uuid.UUID | None = None,
+    name_holder: bool = True,
+) -> list[dict[str, Any]]:
+    """What a person has to confirm before a reservation takes ``ip`` (#6488).
+
+    An address IPAM holds for another host: the reservation's mirror replaces
+    that row's name and MAC, and DNS follows. Nothing to confirm for the row the
+    reservation already owns or for the same device (its MAC or DUID; its name
+    where the row records neither).
+
+    The holder is named only to a ``user`` who may see that address, and never
+    with ``name_holder=False`` (text stored on a portal request).
+
+    Only the paths a person drives ask. Imports, the Windows pull and the IPAM
+    side of the mirror call ``upsert_ipam_for_static`` without this.
+    """
+    from app.api.v1.ipam.router import _caller_sees_ip  # noqa: PLC0415
+
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if subnet is None:
+        return []
+    row = await db.scalar(
+        select(IPAddress).where(IPAddress.subnet_id == subnet.id, IPAddress.address == str(ip))
+    )
+    if row is not None and static_id is not None and row.static_assignment_id == str(static_id):
+        return []
+    address = str(ipaddress.ip_address(ip))
+    if row is None or row.status in ("available", "orphan") and row.static_assignment_id is None:
+        return []
+    if same_host(row, mac, duid, hostname):
+        return []
+    who = "another host"
+    warning: dict[str, Any] = {"kind": "address_held", "address": address}
+    if name_holder and await _caller_sees_ip(db, user, row):
+        label = (row.hostname or "").strip() or (str(row.mac_address) if row.mac_address else "")
+        who = f"{label} ({row.status})" if label else f"another host ({row.status})"
+        warning["existing_ip_id"] = str(row.id)
+    warning["message"] = (
+        f"{address} is already held in IPAM by {who}. The reservation takes the address "
+        "over: its name and MAC there are replaced, and DNS follows the reservation."
+    )
+    return [warning]
