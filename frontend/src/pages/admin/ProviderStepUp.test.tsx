@@ -1,8 +1,8 @@
 /**
  * @vitest-environment jsdom
  *
- * A provider edit and a provider link ask for the step-up when the server
- * says they decide who becomes a superadmin.
+ * Adding or editing a provider and linking an account ask for the step-up when
+ * the server says so.
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +24,7 @@ const asks = {
   },
 };
 const update = vi.fn();
+const create = vi.fn();
 const linkProvider = vi.fn();
 const PROVIDER = {
   id: "ap1",
@@ -65,6 +66,7 @@ vi.mock("@/lib/api", async () => {
       list: async () => [PROVIDER],
       listMappings: async () => [],
       update: (...a: unknown[]) => update(...a),
+      create: (...a: unknown[]) => create(...a),
     },
     groupsApi: { ...actual.groupsApi, list: async () => [] },
     usersApi: {
@@ -96,6 +98,7 @@ const { UsersPage } = await import("./UsersPage");
 afterEach(() => {
   cleanup();
   update.mockReset();
+  create.mockReset();
   linkProvider.mockReset();
 });
 
@@ -129,6 +132,28 @@ describe("step-up on changes that decide who is a superadmin", () => {
     await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
     expect(update.mock.calls[1][1]).toEqual({
       priority: 20,
+      stepup_password: "pw",
+      stepup_totp_code: null,
+    });
+  });
+
+  it("asks on adding a provider, then resends it with the password", async () => {
+    create.mockRejectedValueOnce(asks).mockResolvedValue(PROVIDER);
+    show(<AuthProvidersPage />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Add Provider/ }),
+    );
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "dc-new" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText(/handed what was typed at sign-in/);
+    fireEvent.change(password(), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[0][0]).not.toHaveProperty("stepup_password");
+    expect(create.mock.calls[1][0]).toMatchObject({
+      name: "dc-new",
       stepup_password: "pw",
       stepup_totp_code: null,
     });

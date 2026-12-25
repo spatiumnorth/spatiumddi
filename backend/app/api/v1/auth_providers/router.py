@@ -36,16 +36,22 @@ from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.auth import APIToken, Group, User, UserSession
 from app.models.auth_provider import (
+    PASSWORD_PROVIDER_TYPES,
     PROVIDER_TYPES,
     AuthGroupMapping,
     AuthProvider,
 )
 from app.models.settings import PlatformSettings
 from app.services.api_token_revocation import count_live_api_tokens, revoke_user_api_tokens
-from app.services.provider_sign_in import sign_in_settings
+from app.services.provider_sign_in import (
+    SIGN_IN_ORDER,
+    changes_sign_in_order,
+    sign_in_settings,
+)
 from app.services.superadmin_grant import (
     load_model,
     lock_superadmin_changes,
+    password_sign_in_reaches_superadmin,
     provider_reaches_superadmin,
 )
 
@@ -67,6 +73,10 @@ class ProviderCreate(BaseModel):
     secrets: dict[str, Any] | None = None
     auto_create_users: bool = True
     auto_update_users: bool = True
+    # The caller's step-up, needed only for an enabled password-type provider
+    # while the directory reaches superadmin.
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
 
     @field_validator("type")
     @classmethod
@@ -88,7 +98,8 @@ class ProviderUpdate(BaseModel):
     auto_create_users: bool | None = None
     auto_update_users: bool | None = None
     # The caller's step-up, needed only when the edit changes who signs in
-    # through a provider that reaches superadmin (``_changes_who_signs_in``).
+    # through a provider that reaches superadmin (``_changes_who_signs_in``),
+    # or who is handed a password at sign-in (``_changes_who_gets_passwords``).
     stepup_password: str | None = None
     stepup_totp_code: str | None = None
 
@@ -198,9 +209,7 @@ async def _get_provider_or_404(db: DB, provider_id: uuid.UUID) -> AuthProvider:
 @router.get("", response_model=list[ProviderResponse])
 async def list_providers(db: DB, _: SuperAdmin) -> list[ProviderResponse]:
     res = await db.execute(
-        select(AuthProvider)
-        .options(selectinload(AuthProvider.mappings))
-        .order_by(AuthProvider.priority, AuthProvider.name)
+        select(AuthProvider).options(selectinload(AuthProvider.mappings)).order_by(*SIGN_IN_ORDER)
     )
     providers = res.unique().scalars().all()
     now = datetime.now(UTC)
@@ -230,6 +239,23 @@ async def create_provider(body: ProviderCreate, db: DB, user: SuperAdmin) -> Pro
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(status_code=409, detail="A provider with that name already exists")
 
+    # An enabled password-type provider is handed what people type at sign-in,
+    # wherever it sits in the order. Before anything is written, as on update.
+    method: str | None = None
+    if body.is_enabled and body.type in PASSWORD_PROVIDER_TYPES:
+        await lock_superadmin_changes(db)
+        if await password_sign_in_reaches_superadmin(db):
+            method = await require_operator_stepup(
+                db,
+                user,
+                password=body.stepup_password,
+                totp_code=body.stepup_totp_code,
+                action="create",
+                resource_type="auth_provider",
+                resource_id=body.name.strip(),
+                resource_display=f"add sign-in provider {body.name.strip()}",
+            )
+
     provider = AuthProvider(
         name=body.name.strip(),
         type=body.type,
@@ -256,6 +282,7 @@ async def create_provider(body: ProviderCreate, db: DB, user: SuperAdmin) -> Pro
                 "type": provider.type,
                 "is_enabled": provider.is_enabled,
                 "priority": provider.priority,
+                **({"stepup_method": method} if method else {}),
             },
             result="success",
         )
@@ -353,6 +380,11 @@ def _changes_who_signs_in(provider: AuthProvider, body: ProviderUpdate) -> bool:
         return True
     if body.auto_create_users and not provider.auto_create_users:
         return True
+    return _connects_elsewhere(provider, body)
+
+
+def _connects_elsewhere(provider: AuthProvider, body: ProviderUpdate) -> bool:
+    """Whether the edit changes where or how the provider is asked."""
     if body.config is not None and sign_in_settings(provider.type, body.config) != (
         sign_in_settings(provider.type, provider.config or {})
     ):
@@ -366,10 +398,36 @@ def _changes_who_signs_in(provider: AuthProvider, body: ProviderUpdate) -> bool:
     return body.secrets != stored
 
 
+async def _changes_who_gets_passwords(db: DB, provider: AuthProvider, body: ProviderUpdate) -> bool:
+    """Whether the edit changes which providers are handed a password typed at
+    sign-in, or in what order: a password-type provider that is on afterwards
+    is being turned on, connects somewhere else, or changes places with another
+    one that is on. Moving it behind counts, since that moves the other ahead.
+
+    Turning one off (and deleting one) does not: what is left was already
+    tried, and a broken directory has to be easy to take out."""
+    if provider.type not in PASSWORD_PROVIDER_TYPES:
+        return False
+    if not (provider.is_enabled if body.is_enabled is None else body.is_enabled):
+        return False
+    if not provider.is_enabled or _connects_elsewhere(provider, body):
+        return True
+    renamed = body.name is not None and body.name != provider.name
+    return await changes_sign_in_order(
+        db,
+        provider.id,
+        priority=provider.priority if body.priority is None else body.priority,
+        name=body.name.strip() if body.name is not None and renamed else provider.name,
+    )
+
+
 @router.put("/{provider_id}", response_model=ProviderResponse)
 async def update_provider(
     provider_id: uuid.UUID, body: ProviderUpdate, db: DB, user: SuperAdmin
 ) -> ProviderResponse:
+    # Before the row is read: two edits that each leave the order alone can
+    # change it together, so each has to see what the other wrote.
+    await lock_superadmin_changes(db)
     provider = await _get_provider_or_404(db, provider_id)
 
     if body.config is not None:
@@ -405,22 +463,26 @@ async def update_provider(
         )
 
     # A session alone must not point a provider that reaches superadmin at a
-    # directory of its own. Before anything is written: a refused step-up
-    # commits its audit row.
+    # directory of its own, or put another one where a superadmin's password
+    # reaches it. Before anything is written: a refused step-up commits its
+    # audit row.
     method: str | None = None
-    if _changes_who_signs_in(provider, body):
-        await lock_superadmin_changes(db)
-        if await provider_reaches_superadmin(db, provider.id):
-            method = await require_operator_stepup(
-                db,
-                user,
-                password=body.stepup_password,
-                totp_code=body.stepup_totp_code,
-                action="update",
-                resource_type="auth_provider",
-                resource_id=str(provider.id),
-                resource_display=f"change who signs in through {provider.name}",
-            )
+    needs_stepup = _changes_who_signs_in(provider, body) and await provider_reaches_superadmin(
+        db, provider.id
+    )
+    if not needs_stepup and await _changes_who_gets_passwords(db, provider, body):
+        needs_stepup = await password_sign_in_reaches_superadmin(db)
+    if needs_stepup:
+        method = await require_operator_stepup(
+            db,
+            user,
+            password=body.stepup_password,
+            totp_code=body.stepup_totp_code,
+            action="update",
+            resource_type="auth_provider",
+            resource_id=str(provider.id),
+            resource_display=f"change who signs in through {provider.name}",
+        )
 
     changes: dict[str, Any] = {}
     if body.name is not None and body.name != provider.name:

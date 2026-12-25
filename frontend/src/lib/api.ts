@@ -4956,6 +4956,10 @@ export interface AuthProviderCreate {
   secrets?: Record<string, unknown> | null;
   auto_create_users?: boolean;
   auto_update_users?: boolean;
+  // The caller's step-up, asked for when an enabled password-type provider is
+  // added while the directory reaches superadmin.
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
 }
 
 export interface AuthProviderUpdate {
@@ -4968,7 +4972,8 @@ export interface AuthProviderUpdate {
   auto_create_users?: boolean;
   auto_update_users?: boolean;
   // The caller's step-up, asked for when the edit changes who signs in
-  // through a provider that reaches superadmin.
+  // through a provider that reaches superadmin, or who is handed a password
+  // at sign-in, and in what order.
   stepup_password?: string | null;
   stepup_totp_code?: string | null;
 }

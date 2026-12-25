@@ -4,16 +4,38 @@ Pointing a provider somewhere else, or changing how its answer is read,
 changes who the accounts and group mappings behind it belong to. Where those
 reach superadmin, such an edit needs the operator step-up.
 
+The password-type providers are also tried one after another with whatever
+was typed at sign-in, so where the directory reaches superadmin, the order
+they are tried in and which of them are on need the step-up too.
+
 Every config key that ``app.core.auth`` reads is listed here, in
 :data:`SIGN_IN_FIELDS` or in :data:`OTHER_FIELDS`; a test fails for one that
-is in neither. A key listed nowhere (one a client made up) counts.
+is in neither. A key listed nowhere (one a client made up) counts. Every column
+of the provider row is likewise in :data:`SIGN_IN_COLUMNS`,
+:data:`ORDER_COLUMNS` or :data:`OTHER_COLUMNS`.
 """
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
+from sqlalchemy import case, literal, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.auth.backup_list import split_backup_list
+from app.models.auth_provider import PASSWORD_PROVIDER_TYPES, AuthProvider
+
+#: The columns sign-in sorts the password-type providers by.
+ORDER_COLUMNS = ("priority", "name")
+#: That sort, for every query that walks or compares the providers.
+SIGN_IN_ORDER = tuple(getattr(AuthProvider, c) for c in ORDER_COLUMNS)
+#: Columns that decide who signs in through a provider.
+SIGN_IN_COLUMNS = frozenset(
+    {"type", "is_enabled", "config", "secrets_encrypted", "auto_create_users"}
+)
+#: Columns that decide neither that nor the order.
+OTHER_COLUMNS = frozenset({"id", "auto_update_users", "created_at", "modified_at"})
 
 #: Per provider type: the keys that decide who signs in and which groups they
 #: get, each with the value sign-in uses when the key is absent or empty.
@@ -116,4 +138,34 @@ def sign_in_settings(provider_type: str, config: dict[str, Any]) -> dict[str, An
     return out
 
 
-__all__ = ["OTHER_FIELDS", "SIGN_IN_FIELDS", "sign_in_settings"]
+async def changes_sign_in_order(
+    db: AsyncSession, provider_id: uuid.UUID, *, priority: int, name: str
+) -> bool:
+    """Whether giving an enabled password-type provider this priority and name
+    would have the enabled ones tried in another order.
+
+    Asked of the database, so that ties on priority are broken by name exactly
+    as sign-in breaks them, under the database's own collation."""
+    stmt = select(AuthProvider.id).where(
+        AuthProvider.type.in_(PASSWORD_PROVIDER_TYPES),
+        or_(AuthProvider.is_enabled.is_(True), AuthProvider.id == provider_id),
+    )
+    edited = AuthProvider.id == provider_id
+    moved = stmt.order_by(
+        case((edited, literal(priority, AuthProvider.priority.type)), else_=AuthProvider.priority),
+        case((edited, literal(name, AuthProvider.name.type)), else_=AuthProvider.name),
+    )
+    current = (await db.execute(stmt.order_by(*SIGN_IN_ORDER))).scalars().all()
+    return current != (await db.execute(moved)).scalars().all()
+
+
+__all__ = [
+    "ORDER_COLUMNS",
+    "OTHER_COLUMNS",
+    "OTHER_FIELDS",
+    "SIGN_IN_COLUMNS",
+    "SIGN_IN_FIELDS",
+    "SIGN_IN_ORDER",
+    "changes_sign_in_order",
+    "sign_in_settings",
+]

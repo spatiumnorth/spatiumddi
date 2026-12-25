@@ -130,6 +130,7 @@ from app.services.password_policy import (
 from app.services.password_policy import (
     validate as validate_password_policy,
 )
+from app.services.provider_sign_in import SIGN_IN_ORDER
 from app.services.reauth import (
     MFA_ENROL_SIGN_IN_WINDOW,
     ReauthOutcome,
@@ -547,7 +548,7 @@ async def _try_external_password_login(
             AuthProvider.type.in_(PASSWORD_PROVIDER_TYPES),
             AuthProvider.is_enabled.is_(True),
         )
-        .order_by(AuthProvider.priority, AuthProvider.name)
+        .order_by(*SIGN_IN_ORDER)
     )
     providers = list(res.unique().scalars().all())
     if not providers:
