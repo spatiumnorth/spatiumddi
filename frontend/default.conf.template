@@ -85,6 +85,23 @@ map "" $spatium_csp {
     default "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 }
 
+# ── Access log without the ``?token=`` value ───────────────────────
+# A firewall feed is polled, and the nmap scan stream may still be opened,
+# with its token in the query string, and these lines are read back through
+# the product's log views and support bundle. So the value is masked before
+# it is written. A request that names token= twice is cut after the
+# first one; otherwise the parameters after the value are kept. Must match
+# in all three templates (this one, the chart's TLS config and its api TLS
+# sidecar), and the fields are those of the image's own ``main`` format.
+map $request $spatium_logged_request {
+    default $request;
+    "~^(?<spatium_q3>\S+\s+[^?\s]*\?(?:[^&\s]*&)*?token=)[^&\s]*(?:&[^&\s]*)*?&token=" "${spatium_q3}[REDACTED]";
+    "~^(?<spatium_q1>\S+\s+[^?\s]*\?(?:[^&\s]*&)*?token=)[^&\s]*(?<spatium_q2>(?:&(?!token=)[^&\s]*)*(?:\s.*)?)$" "${spatium_q1}[REDACTED]${spatium_q2}";
+}
+log_format spatium_access '$remote_addr - $remote_user [$time_local] "$spatium_logged_request" '
+                          '$status $body_bytes_sent "$http_referer" '
+                          '"$http_user_agent" "$http_x_forwarded_for"';
+
 server {
     listen ${SPATIUM_HTTP_PORT};
     ${SPATIUM_LISTEN6_80}
@@ -95,6 +112,7 @@ server {
     # version on nginx's own error pages: version details are for signed-in
     # users only. Must not diverge from the other template.
     server_tokens off;
+    access_log /dev/stdout spatium_access;
 
     real_ip_header X-Forwarded-For;
     real_ip_recursive on;
