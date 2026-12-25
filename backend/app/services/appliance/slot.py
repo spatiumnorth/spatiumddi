@@ -52,6 +52,8 @@ _UPDATE_LOG = Path("/var/log/spatiumddi-host/slot-upgrade.log")
 # because the boot id changes.
 _FRRK8S_HOLD_FILE = Path("/var/lib/spatiumddi-host/release-state/slot-rollback-frrk8s-hold")
 _BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
+# Not namespaced without lxcfs: a pod reads the host's (#6238).
+_UPTIME_FILE = Path("/proc/uptime")
 # First build whose supervisor writes ``metallb.frrk8s.external`` (#4516).
 # ``-0`` sorts before every pre-release of 1.1.0 (``soak.N``, ``rc.N``), so
 # all of them count as carrying it.
@@ -477,6 +479,48 @@ def get_update_log_tail(lines: int = 120) -> str:
 def is_apply_in_flight() -> bool:
     state, _ = _upgrade_state_now()
     return state == "in-flight"
+
+
+def _stamped_before_this_boot(stamp: str) -> bool:
+    """True when ``stamp`` is older than the host's uptime, so the apply that
+    wrote it ended with that boot (the console's rule, #6220). Unreadable
+    either way: False."""
+    try:
+        written = datetime.fromisoformat(stamp)
+        uptime = float(_UPTIME_FILE.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    if written.tzinfo is None:
+        written = written.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - written).total_seconds() > uptime
+
+
+def apply_running() -> bool | None:
+    """:func:`is_apply_in_flight` for a caller that must not take an unread
+    state as "no" (#6238, the reboot question): None when it could not be read.
+
+    ``_upgrade_state_now`` answers ``ready`` for a release-state directory or
+    ``.state`` file it cannot read, so those are ruled out first. No ``.state``
+    at all is a readable "no": no upgrade has run. An "in-flight" left by a
+    power cut is a "no" too: its runner did not survive the reboot, and the
+    question would otherwise claim a running upgrade until the stamp ages out.
+    """
+    if not settings.appliance_mode:
+        return False
+    try:
+        if not _STATE_FILE.parent.is_dir():
+            return None
+        if _pending_trigger_mtime() is None:
+            words = _STATE_FILE.read_text(encoding="utf-8", errors="replace").split()
+            if words[:1] not in (["ready"], ["in-flight"], ["done"], ["failed"]):
+                return None
+            if words[:1] == ["in-flight"] and _stamped_before_this_boot(" ".join(words[1:2])):
+                return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    return is_apply_in_flight()
 
 
 def schedule_rollback(target_slot: SlotName | None = None) -> None:

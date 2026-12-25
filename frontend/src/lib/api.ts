@@ -16264,6 +16264,9 @@ export interface ApplianceSystemInfo {
   reboot_pending_from_host: boolean;
   reboot_scheduled: boolean;
   reboot_in_progress?: boolean;
+  /** #6238 — that node is writing an OS upgrade to its other slot. null:
+   *  the host state could not be read. */
+  upgrade_running?: boolean | null;
   // #3008 — the node the reboot fields describe (the api pod's own node);
   // null off-appliance.
   node?: string | null;

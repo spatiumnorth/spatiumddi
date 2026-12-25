@@ -26,6 +26,7 @@ from app.services.appliance.setup import (
     get_setup_state,
     mark_setup_complete,
 )
+from app.services.appliance.slot import apply_running
 from app.services.appliance.system import (
     get_system_info,
     request_reboot,
@@ -53,7 +54,11 @@ class MaintenanceRequest(BaseModel):
     summary="Hostname / IPs / uptime / maintenance + reboot status",
 )
 async def info(db: DB) -> dict:
+    """``upgrade_running`` says whether this node is writing an OS upgrade to
+    its other slot, read from the host on each request; ``null`` means it
+    could not be read, not that none runs (#6238)."""
     out = asdict(get_system_info())
+    out["upgrade_running"] = apply_running()
     # #3011 — the local reboot acts on whichever node answers; on a
     # multi-node control plane the UI shows a Fleet link instead.
     nodes = await control_plane_node_count(db)
@@ -138,6 +143,10 @@ async def complete_setup(db: DB, user: CurrentUser) -> dict:
     summary="Schedule a host reboot (10 s grace)",
 )
 async def post_reboot(db: DB, user: CurrentUser) -> dict:
+    """A running OS upgrade does not refuse the reboot: the reboot stops it,
+    and it has to be scheduled again. ``upgrade_running`` on ``GET /info``
+    says whether one runs.
+    """
     await reject_if_clustered(db, "Reboot", _REBOOT_ALTERNATIVE)
     try:
         request_reboot(grace_seconds=10)

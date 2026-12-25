@@ -9046,6 +9046,10 @@ async def schedule_appliance_reboot(
     after a 5s grace. The request stays set until a heartbeat arrives from
     the new boot (#1446).
 
+    A running OS upgrade does not refuse the reboot: the reboot stops it, and
+    it has to be scheduled again. The appliance row's ``last_upgrade_state``
+    reads ``in-flight`` while one runs, as of the node's last heartbeat.
+
     Strict appliance-only — docker / k8s deployments return 409 since
     there's no host to reboot from the supervisor."""
     row = await db.get(Appliance, appliance_id)
