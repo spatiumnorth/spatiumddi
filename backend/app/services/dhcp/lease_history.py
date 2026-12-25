@@ -65,6 +65,7 @@ class RecordedLeaseEnds:
     def __init__(self) -> None:
         self._starts: dict[tuple[Any, ...], set[datetime]] = {}
         self._latest_end: dict[tuple[Any, ...], datetime] = {}
+        self._superseded: dict[tuple[Any, ...], set[datetime]] = {}
 
     @classmethod
     async def load(
@@ -102,6 +103,7 @@ class RecordedLeaseEnds:
                     DHCPLeaseHistory.iaid,
                     DHCPLeaseHistory.started_at,
                     DHCPLeaseHistory.expired_at,
+                    DHCPLeaseHistory.lease_state,
                 ).where(
                     DHCPLeaseHistory.server_id.in_(servers),
                     DHCPLeaseHistory.ip_address.in_(chunk),
@@ -111,13 +113,21 @@ class RecordedLeaseEnds:
                     ),
                 )
             )
-            for server_id, ip, mac, duid, iaid, started_at, expired_at in res.all():
-                ends._add(_key(server_id, ip, mac, duid, iaid), started_at, expired_at)
+            for server_id, ip, mac, duid, iaid, started_at, expired_at, state in res.all():
+                ends._add(_key(server_id, ip, mac, duid, iaid), started_at, expired_at, state)
         return ends
 
-    def _add(self, key: tuple[Any, ...], started_at: datetime | None, expired_at: datetime) -> None:
+    def _add(
+        self,
+        key: tuple[Any, ...],
+        started_at: datetime | None,
+        expired_at: datetime,
+        lease_state: str,
+    ) -> None:
         if started_at is not None:
             self._starts.setdefault(key, set()).add(_utc(started_at))
+            if lease_state == "superseded":
+                self._superseded.setdefault(key, set()).add(_utc(started_at))
         latest = self._latest_end.get(key)
         if latest is None or _utc(expired_at) > latest:
             self._latest_end[key] = _utc(expired_at)
@@ -134,6 +144,19 @@ class RecordedLeaseEnds:
         """Is the end of the lease that started at ``started_at`` recorded?"""
         key = _key(server_id, ip, mac, duid, iaid)
         return _utc(started_at) in self._starts.get(key, ())
+
+    def holds_superseded(
+        self,
+        server_id: Any,
+        ip: Any,
+        mac: Any,
+        duid: str | None,
+        iaid: int | None,
+        started_at: datetime,
+    ) -> bool:
+        """Did another client's grant end the lease that started then?"""
+        key = _key(server_id, ip, mac, duid, iaid)
+        return _utc(started_at) in self._superseded.get(key, ())
 
     def holds(self, lease: DHCPLease, *, mac: str | None = None) -> bool:
         """Is the end of ``lease`` (as it stands) already recorded?"""
@@ -180,6 +203,7 @@ class RecordedLeaseEnds:
             _key(row.server_id, row.ip_address, row.mac_address, row.duid, row.iaid),
             row.started_at,
             row.expired_at,
+            lease_state,
         )
 
 

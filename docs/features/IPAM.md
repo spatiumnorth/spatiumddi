@@ -1028,7 +1028,8 @@ Reconciliation writes (`services/ipam/discovery.reconcile_subnet`):
   filled only when NULL — operator data is never overwritten);
 - live IPs with no row → inserted `status='discovered'`, **unless** the
   IP is in a dynamic DHCP pool (owned by the DHCP server) or is the
-  network / broadcast address.
+  network / broadcast address. A DHCP lease later takes over a `discovered`
+  row nobody has edited ([DHCP.md](DHCP.md), #6392).
 
 Operator-locked rows (`user_modified_at` set) keep their status; a
 sweep only refreshes their `last_seen_at`. Subnets larger than a /20
