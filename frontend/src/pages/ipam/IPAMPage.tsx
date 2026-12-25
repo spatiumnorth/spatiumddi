@@ -5331,6 +5331,7 @@ function ReconciliationModal({
 const NEEDS_SPACE_WRITE = "Requires write permission on IP spaces";
 const NEEDS_BLOCK_WRITE = "Requires write permission on IP blocks";
 const NEEDS_SUBNET_WRITE = "Requires write permission on subnets";
+const NEEDS_ADDRESS_SEARCH = "Requires read permission on IP addresses";
 const NEEDS_ADDRESS_READ_TO_EDIT =
   "Opening an address's edit form needs read permission on IP addresses";
 const NEEDS_ADDRESS_WRITE =
@@ -19148,6 +19149,8 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
 
   const items = data?.items ?? [];
   const total = data?.total ?? 0;
+  // A search that was refused or failed has no count and no "no match" (#6498).
+  const failed = !!error && !data;
 
   const runSearch = () => {
     setOffset(0);
@@ -19289,7 +19292,7 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
             </FormError>
           )}
 
-          {hasQuery && (
+          {hasQuery && !failed && (
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
               <span>
                 {isFetching ? (
@@ -19337,7 +19340,7 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
             <p className="text-xs text-amber-600">{selectAllError}</p>
           )}
 
-          {hasQuery && (
+          {hasQuery && !failed && (
             <div className="max-h-[45vh] overflow-auto rounded-md border">
               {items.length === 0 && !isFetching ? (
                 <p className="px-3 py-6 text-center text-sm text-muted-foreground">
@@ -19514,6 +19517,7 @@ export function IPAMPage() {
   const perms = usePermissions();
   const canWriteSpaces = perms.can("write", "ip_space");
   const canImportSubnets = perms.can("write", "subnet");
+  const canSearchAddresses = perms.can("read", "ip_address");
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   // Location key of the palette navigation already applied. A boolean latch
@@ -19841,9 +19845,12 @@ export function IPAMPage() {
             </button>
             <button
               onClick={() => setShowIpSearch(true)}
-              className="rounded p-1 text-muted-foreground hover:text-foreground"
+              className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-40"
               title="Find IP addresses across all subnets"
               aria-label="Find IP addresses across all subnets"
+              // ``GET /addresses/search`` takes read on IP addresses as a type
+              // (#3058): a grant on one subnet does not open it (#6498).
+              {...permissionGate(canSearchAddresses, NEEDS_ADDRESS_SEARCH)}
             >
               <Search className="h-3.5 w-3.5" />
             </button>
