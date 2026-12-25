@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, cast
@@ -2525,12 +2525,15 @@ async def sync_static_for_ipam_row(
         linked.hostname = (row.hostname or "").strip()
         linked.description = effective_description
         await db.flush()
+        removed: list[str] = []
         if changed:
-            await push_static_change(
+            removed = await push_static_change(
                 db, linked, action="update", prev_mac=prev_mac, prev_ip=prev_ip
             )
             collect_wake(dhcp_group_channel(scope.group_id))
         await upsert_ipam_for_static(db, scope, linked, action="update", user=acting_user)
+        moved = await settle_moved_reservation(db, scope, linked, removed, user=acting_user)
+        notice = " ".join(filter(None, [notice, *moved])) or None
         _audit_static_change(
             db,
             acting_user,
@@ -2642,9 +2645,10 @@ async def sync_static_for_ipam_row(
     )
     db.add(st)
     await db.flush()
-    await push_static_change(db, st, action="create")
+    removed = await push_static_change(db, st, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
     await upsert_ipam_for_static(db, scope, st, action="create", user=acting_user)
+    moved = await settle_moved_reservation(db, scope, st, removed, user=acting_user)
     _audit_static_change(
         db,
         acting_user,
@@ -2654,7 +2658,63 @@ async def sync_static_for_ipam_row(
         ip=str(st.ip_address),
         new_value=_static_audit_value(st, scope.id, row),
     )
-    return IPAMStaticSync(static=st, scope=scope, action="create")
+    return IPAMStaticSync(static=st, scope=scope, action="create", notice=" ".join(moved) or None)
+
+
+async def settle_moved_reservation(
+    db: AsyncSession,
+    scope: DHCPScope,
+    st: DHCPStaticAssignment,
+    removed: Sequence[str],
+    *,
+    user: User | None,
+) -> list[str]:
+    """Say which reservations a Windows write removed, and free their rows (#6481).
+
+    ``removed`` is what ``push_static_change`` returned. An address in IPAM that
+    still reads ``static_dhcp`` for this device, with no reservation behind it
+    any more, becomes ``allocated``. Returns one warning per address.
+    """
+    mac = str(st.mac_address or "").lower()
+    warnings: list[str] = []
+    for address in removed:
+        warning = (
+            f"Windows DHCP held a reservation for this device at {address}; it was removed, "
+            "because Windows keeps one reservation per device in a scope."
+        )
+        row = (
+            await db.execute(
+                select(IPAddress).where(
+                    IPAddress.subnet_id == scope.subnet_id, IPAddress.address == address
+                )
+            )
+        ).scalar_one_or_none()
+        if (
+            row is not None
+            and row.status == "static_dhcp"
+            and str(row.mac_address or "").lower() == mac
+            and not await _reserved_here(db, scope, address)
+        ):
+            before = _mirror_audit_view(row)
+            row.status = "allocated"
+            row.static_assignment_id = None
+            db.add(_audit_mirror(user, "update", row, old=before, new=_mirror_audit_view(row)))
+            warning += " The address is now stored as allocated."
+        warnings.append(warning)
+    if warnings:
+        await db.flush()
+    return warnings
+
+
+async def _reserved_here(db: AsyncSession, scope: DHCPScope, address: str) -> bool:
+    """Whether a live reservation of ``scope`` holds ``address``."""
+    found = await db.execute(
+        select(DHCPStaticAssignment.id).where(
+            DHCPStaticAssignment.scope_id == scope.id,
+            DHCPStaticAssignment.ip_address == address,
+        )
+    )
+    return found.first() is not None
 
 
 async def _mac_clash_warning(

@@ -971,6 +971,16 @@ background teardown still running), the delete answers `409` with
 `Retry-After: 60` and hands the rest to that teardown; retry once it has
 finished.
 
+### A reservation Windows holds at another address (#6481)
+
+Windows keeps one reservation per device (client id) in a scope. Saving a
+reservation in SpatiumDDI for a device that has one on the server at another
+address, for example one made in the Windows console since the last Sync,
+moves it. The save answers with a warning naming the address whose reservation
+was removed (`warnings` on a reservation, `dhcp_static_warning` on an address,
+`dhcp_warnings` on an address import), and an IPAM address left there as
+`static_dhcp` for that device becomes `allocated`.
+
 ### A reservation removed or moved on a Windows server (#620, #6025)
 
 The Windows pull diff-merges a scope's reservations by MAC, so an unchanged one

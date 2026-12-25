@@ -4268,7 +4268,10 @@ async def _apply_create_dhcp_static(
     from app.models.dhcp import DHCPScope, DHCPStaticAssignment
     from app.models.ipam import Subnet
     from app.services.dhcp.static_conflicts import check_static_conflicts  # noqa: PLC0415
-    from app.services.dhcp.static_ipam import upsert_ipam_for_static  # noqa: PLC0415
+    from app.services.dhcp.static_ipam import (  # noqa: PLC0415
+        settle_moved_reservation,
+        upsert_ipam_for_static,
+    )
     from app.services.dhcp.sync_notes import requested_of_new  # noqa: PLC0415
     from app.services.dhcp.windows_writethrough import push_static_change  # noqa: PLC0415
 
@@ -4313,12 +4316,13 @@ async def _apply_create_dhcp_static(
     # Windows / cloud write-through (raises before anything commits), agent
     # wake, the IPAM ``static_dhcp`` mirror, then the cached subnet / block
     # counts. All in this one transaction, committed below.
-    await push_static_change(db, row, action="create")
+    removed = await push_static_change(db, row, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
     notes: list[str] = []
     await upsert_ipam_for_static(
         db, scope, row, user=user, warnings=notes, asked=requested_of_new(row)
     )
+    notes += await settle_moved_reservation(db, scope, row, removed, user=user)
     await _recount_subnet(db, scope.subnet_id)
 
     write_audit(
