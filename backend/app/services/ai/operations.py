@@ -86,6 +86,11 @@ from app.services.time_bound_grants import load_user_with_grants
 PROPOSAL_TTL = timedelta(minutes=30)
 
 
+# Lists the ``null_is_a_value`` fields a stored row holds an explicit null for.
+# The args models ignore unknown keys.
+_GIVEN_NULLS_KEY = "_given_nulls"
+
+
 @dataclass(frozen=True)
 class Operation:
     """One write operation. ``preview`` produces the human-readable
@@ -160,6 +165,36 @@ class Operation:
     target_refusal: (
         Callable[[AsyncSession, User, Any], Awaitable[OperationPermissionError | None]] | None
     ) = None
+    # Fields where an explicit null means something and an omitted field means
+    # "leave it" (#6507). ``apply`` tells the two apart by
+    # ``args.model_fields_set``, so a stored row has to keep the difference:
+    # write it with :meth:`stored_args` and read it with :meth:`load_args`.
+    null_is_a_value: tuple[str, ...] = ()
+    # Rows of this operation have never held an omitted ``null_is_a_value``
+    # field, so a null in a row without the marker was given. False: such a row
+    # came from a full dump, which held a null for every omitted field, and the
+    # null is read as omitted.
+    unmarked_null_was_given: bool = False
+
+    def stored_args(self, args: BaseModel) -> dict[str, Any]:
+        """``args`` as a proposal or change-request row keeps them."""
+        data = args.model_dump(mode="json")
+        for name in self.null_is_a_value:
+            if name not in args.model_fields_set:
+                data.pop(name, None)
+            elif data.get(name) is None:
+                data.setdefault(_GIVEN_NULLS_KEY, []).append(name)
+        return data
+
+    def load_args(self, stored: dict[str, Any] | None) -> Any:
+        """The args model of a stored row, "not given" and null still apart."""
+        data = dict(stored or {})
+        given = data.pop(_GIVEN_NULLS_KEY, [])
+        if not self.unmarked_null_was_given:
+            for name in self.null_is_a_value:
+                if data.get(name) is None and name not in given:
+                    data.pop(name, None)
+        return self.args_model.model_validate(data)
 
 
 @dataclass(frozen=True)
@@ -5883,9 +5918,8 @@ async def _apply_assign_appliance_role_locked(
     row.assigned_roles = list(args.roles)
     # #1562 — same contract as the REST roles endpoint: a group field
     # present in the payload with a null value unassigns the group; an
-    # omitted field leaves the current assignment alone. (Proposals
-    # persist args with exclude_unset=True so the distinction survives
-    # the store/re-validate round-trip.)
+    # omitted field leaves the current assignment alone. (Stored rows
+    # keep the distinction: ``null_is_a_value``.)
     moved_servers: list[dict[str, Any]] = []
     retired_servers: list[str] = []
     if "dns_group_id" in args.model_fields_set:
@@ -5970,6 +6004,9 @@ register(
         category="admin",
         # The REST route takes a superadmin, not only the appliance grant.
         requires_superadmin=True,
+        null_is_a_value=("dns_group_id", "dhcp_group_id"),
+        # Stored without omitted fields since #1562.
+        unmarked_null_was_given=True,
     )
 )
 
@@ -6363,7 +6400,7 @@ async def _preview_approve_change_request(
         return PreviewResult(ok=False, detail=str(refusal))
     # Re-run the underlying op's preview as the stale-state guard.
     try:
-        inner_args = op.args_model.model_validate(cr.args or {})
+        inner_args = op.load_args(cr.args)
     except Exception as exc:  # noqa: BLE001
         return PreviewResult(ok=False, detail=f"Stored args no longer validate: {exc}")
     inner = await op.preview(db, user, inner_args)

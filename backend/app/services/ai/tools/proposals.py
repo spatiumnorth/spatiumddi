@@ -133,7 +133,7 @@ async def propose_create_ip_address(
         db,
         user=user,
         operation="create_ip_address",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -175,7 +175,7 @@ async def propose_allocate_subnet(
         db,
         user=user,
         operation="allocate_subnet",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -220,7 +220,7 @@ async def propose_run_nmap_scan(
         db,
         user=user,
         operation="run_nmap_scan",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -258,7 +258,7 @@ async def propose_wake_host(db: AsyncSession, user: User, args: WakeHostArgs) ->
         db,
         user=user,
         operation="wake_host",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -304,7 +304,7 @@ async def _propose_via(
         db,
         user=user,
         operation=operation_name,
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)

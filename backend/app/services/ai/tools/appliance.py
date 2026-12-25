@@ -1538,7 +1538,7 @@ async def propose_approve_appliance(
         db,
         user=user,
         operation="approve_appliance",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -1612,10 +1612,9 @@ async def propose_assign_role(
         db,
         user=user,
         operation="assign_appliance_role",
-        # exclude_unset (#1562): an explicit null group id means
-        # "unassign", an omitted one means "leave it" — a full dump
-        # would turn every omitted group into an unassign on apply.
-        args=args.model_dump(exclude_unset=True),
+        # An explicit null group id means "unassign", an omitted one means
+        # "leave it" (#1562); the operation declares both as such.
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)

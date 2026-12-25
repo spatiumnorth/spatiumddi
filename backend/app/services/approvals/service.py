@@ -875,7 +875,7 @@ async def requester_preview_text(
         op = get_operation(cr.operation)
         if requester is None or op is None:
             return None
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         with previewing_for_requester(zone_free=zone_free):
             again = await op.preview(db, requester, args)
     except Exception as exc:  # noqa: BLE001 — the caller keeps what it has
@@ -929,7 +929,7 @@ async def _requester_error(
     if requester is None or op is None:
         return _SAFE_FALLBACK
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         hidden = unreadable_target_detail(requester, op, args)
         if hidden is not None:
             return hidden
@@ -1075,7 +1075,7 @@ def approval_refusal(approver: User, cr: ChangeRequest) -> DecisionError | None:
     # request pending for one who may.
     if op.superadmin_when is not None:
         try:
-            step_args = op.args_model.model_validate(cr.args or {})
+            step_args = op.load_args(cr.args)
         except Exception:  # noqa: BLE001 — the approve answers a stale schema itself
             step_args = None
         if step_args is not None and op.superadmin_when(step_args):
@@ -1115,7 +1115,7 @@ async def approval_refusal_at_target(
     if op is None or op.target_refusal is None:
         return None
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
     except Exception:  # noqa: BLE001 — the approve answers a stale schema itself
         return None
     target = await op.target_refusal(db, approver, args)
@@ -1144,7 +1144,7 @@ async def scope_drift_refusal(
     if op is None:
         return None
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         preview = await op.preview(db, approver, args)
     except Exception:  # noqa: BLE001 — the press answers a failing preview itself
         return None
@@ -1218,7 +1218,7 @@ async def approve_change_request(
     # interpolates ``input_value`` (the frozen args). Log the detail
     # server-side and surface a generic message.
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "change_request.args_revalidation_failed",

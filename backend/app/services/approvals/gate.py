@@ -210,7 +210,7 @@ async def gate_or_execute(
         resource_type=resource_type,
         resource_id=_resource_id_from_args(args),
         resource_display=preview.preview_text[:500],
-        args=args.model_dump(mode="json"),
+        args=operation.stored_args(args),
         preview_text=preview.preview_text,
         risk_reason=policy.name or f"{action}:{resource_type}",
         ttl_hours=policy.ttl_hours,
