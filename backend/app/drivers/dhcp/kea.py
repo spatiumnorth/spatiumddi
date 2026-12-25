@@ -270,6 +270,29 @@ _DHCP4_ONLY_OPTION_NAMES: frozenset[str] = frozenset(
 )
 
 
+# #6538: the options whose value is one string. Kea splits ``data`` at every
+# comma and a string option keeps the first piece, so theirs are escaped (see
+# ``_escape_string``). In every other option the comma separates list items.
+_STRING_OPTION_NAMES: frozenset[str] = frozenset(
+    {"tftp-server-name", "boot-file-name", "bootfile-url"}
+)
+_STRING_OPTION_CODES: frozenset[int] = frozenset(
+    code for code, spec in _KEA_VENDOR_OPTION_DEFS.items() if spec["type"] == "string"
+)
+
+
+def _escape_string(value: str) -> str:
+    """``value`` as Kea ``data`` that reaches the client as it was typed (#6538).
+
+    Kea (``isc::util::str::tokens``) splits at an unescaped ``,``, and reads
+    ``\\,`` as a comma and ``\\\\`` as one backslash. A ``\\,`` already in the
+    value is an operator's hand escape, which has always meant a comma and
+    still does. Mirrors ``_escape_string`` in the agent's renderer.
+    """
+    value = value.replace("\\,", ",")
+    return value.replace("\\", "\\\\").replace(",", "\\,")
+
+
 def _render_option_data(
     options: dict[str, Any], *, address_family: str = "ipv4"
 ) -> list[dict[str, Any]]:
@@ -317,9 +340,13 @@ def _render_option_data(
                 code_int = int(key[5:])
             except ValueError:
                 continue
+            if code_int in _STRING_OPTION_CODES:
+                data = _escape_string(data)
             out.append({"code": code_int, "data": data})
             continue
         kea_name = name_map.get(key, key)
+        if kea_name in _STRING_OPTION_NAMES:
+            data = _escape_string(data)
         out.append({"name": kea_name, "data": data})
     return out
 

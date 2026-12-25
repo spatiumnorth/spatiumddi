@@ -230,6 +230,15 @@ class accepts an option either family accepts.
 Raw `option_data` is refused: it is for internal producers such as the
 E911 location options (#972).
 
+**Commas and backslashes (#6538).** Type a string option (`tftp-server-name`,
+`bootfile-name`, `code:132` / `160` / `161` / `176` / `242`) as the client
+should get it: `MCIPADD=192.0.2.10,MCPORT=1719` reaches the phone whole. Kea
+splits option data at commas, so SpatiumDDI escapes them, and backslashes,
+when it renders the value. A comma you escaped yourself (`\,`, which used to
+be the only way to send one) still means a comma. In list options the comma
+keeps separating items. The server's **Config** tab shows the escaped form,
+which is what Kea is given. The Kea importer reads it back unescaped.
+
 `domain-name-servers`, `interface-mtu` and `boot-file-name` are stored as
 their canonical names. The custom-options editor sends a catalogue name
 (`vendor-encapsulated-options`) with its code. It is stored as `code:43`,

@@ -183,12 +183,37 @@ _DHCP4_ONLY_OPTION_NAMES: frozenset[str] = frozenset(
 )
 
 
+# #6538: the options whose value is one string. Kea splits ``data`` at every
+# comma and a string option keeps the first piece, so theirs are escaped (see
+# ``_escape_string``). In every other option the comma separates list items.
+# The codes are the ``string`` entries of the backend's
+# ``_KEA_VENDOR_OPTION_DEFS``; a test there pins the two equal.
+_STRING_OPTION_NAMES: frozenset[str] = frozenset(
+    {"tftp-server-name", "boot-file-name", "bootfile-url"}
+)
+_STRING_OPTION_CODES: frozenset[int] = frozenset({132, 160, 161, 176, 242})
+
+
+def _escape_string(value: str) -> str:
+    """``value`` as Kea ``data`` that reaches the client as it was typed (#6538).
+
+    Kea (``isc::util::str::tokens``) splits at an unescaped ``,``, and reads
+    ``\\,`` as a comma and ``\\\\`` as one backslash. A ``\\,`` already in the
+    value is an operator's hand escape, which has always meant a comma and
+    still does. Mirrors ``_escape_string`` in the backend driver.
+    """
+    value = value.replace("\\,", ",")
+    return value.replace("\\", "\\\\").replace(",", "\\,")
+
+
 def _opt(name: str, value: Any) -> dict[str, Any]:
     """Build one Kea option-data entry."""
     if isinstance(value, list):
         data = ", ".join(str(v) for v in value)
     else:
         data = str(value)
+    if name in _STRING_OPTION_NAMES:
+        data = _escape_string(data)
     entry: dict[str, Any] = {"name": name, "data": data}
     if name in _OPTION_CODES:
         entry["code"] = _OPTION_CODES[name]
@@ -250,6 +275,8 @@ def _options_from_mapping(options: dict[str, Any] | None) -> list[dict[str, Any]
             _log.warning("kea_option_bad_code_key", option=key)
             continue
         data = ", ".join(str(x) for x in val) if isinstance(val, list) else str(val)
+        if code_int in _STRING_OPTION_CODES:
+            data = _escape_string(data)
         out.append({"code": code_int, "data": data})
 
     # Anything else outside the table is still dropped — emitting an option
@@ -359,7 +386,10 @@ def _options_from_mapping_v6(options: dict[str, Any] | None) -> list[dict[str, A
             data = ", ".join(str(v) for v in val)
         else:
             data = str(val)
-        out.append({"name": _KEA_OPTION_NAMES_V6[key], "data": data})
+        name = _KEA_OPTION_NAMES_V6[key]
+        if name in _STRING_OPTION_NAMES:
+            data = _escape_string(data)
+        out.append({"name": name, "data": data})
 
     _put("dns-servers", options.get("dns_servers") or options.get("dns-servers"))
     _put("domain-search", options.get("domain_search") or options.get("domain-search"))
