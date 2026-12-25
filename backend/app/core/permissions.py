@@ -1280,8 +1280,15 @@ def _instance_scoped_admit(
 def _has_any_read_grant(user: User, resource_type: str) -> bool:
     """Any read grant on ``resource_type`` (scoped or not) that a resource-scoped
     API token (#374) does not narrow away, the coarse half of
-    :func:`user_has_permission`."""
-    if not has_any_grant_for(user, "read", resource_type):
+    :func:`user_has_permission`.
+
+    The owner's half counts the ``is_superadmin`` flag, as
+    :func:`_user_rbac_allows` does. :func:`has_any_grant_for` alone does not for
+    a bound token, which is never an effective superadmin, so a flag superadmin
+    with no role lost the rows its own token is bound to (#6393)."""
+    if not user.is_active:
+        return False
+    if not (user.is_superadmin or has_any_grant_for(user, "read", resource_type)):
         return False
     grants = _token_grants_for(user)
     return not grants or _token_grants_allow(grants, "read", resource_type, None)
