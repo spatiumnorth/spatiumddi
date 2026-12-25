@@ -398,8 +398,14 @@ def collect_proc(scrub: Scrubber) -> dict[str, str]:
     return out
 
 
-def collect_container_logs(scrub: Scrubber) -> dict[str, str]:
-    """Per-pod stdout, when kubeapi is reachable.
+def collect_container_logs(scrub: Scrubber, errors: list[str] | None = None) -> dict[str, str]:
+    """Per-container stdout of every product pod, when kubeapi is reachable.
+
+    ``<pod>.log`` is the pod's main container; its other containers, init
+    containers included, are ``<pod>.<container>.log``, and a restarted one's
+    earlier run ``…previous.log`` (:class:`~app.services.appliance.containers.LogSource`).
+    A log that could not be read is also named in ``errors``, so the preview
+    says so.
 
     Unlike the appliance-only endpoint this does not 503 when it is not:
     a compose install has no kubeapi and that is a normal state, not an
@@ -427,11 +433,19 @@ def collect_container_logs(scrub: Scrubber) -> dict[str, str]:
         for container in list_containers():
             if not container.is_spatium:
                 continue
-            try:
-                raw = get_container_logs(container.name, tail=500)
-            except DockerUnavailableError as exc:
-                raw = f"[unable to fetch logs: {exc}]"
-            out[f"{container.name}.log"] = cap(scrub.text(raw), CAP_LOG_BYTES)
+            for source in container.log_sources:
+                filename = f"{container.name}{source.suffix}.log"
+                try:
+                    raw = get_container_logs(container.name, tail=500, **source.read_args())
+                except DockerUnavailableError as exc:
+                    if source.previous:
+                        # The kubelet may have dropped it; that is not a failure.
+                        raw = f"[no previous log: {exc}]"
+                    else:
+                        raw = f"[unable to fetch logs: {exc}]"
+                        if errors is not None:
+                            errors.append(scrub.text(f"pods: {filename}: {exc}"))
+                out[filename] = cap(scrub.text(raw), CAP_LOG_BYTES)
     except DockerUnavailableError as exc:
         out["_error.txt"] = (
             f"Kubernetes API unreachable: {exc}\n"

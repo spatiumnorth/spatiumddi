@@ -1684,6 +1684,12 @@ sizes), `errors/internal-errors.json` (#123), `alerts/events.json`,
 flags), `agents/servers.json`, `system/` (environment, `/proc`), plus
 `containers/` and `logs/` where the deployment exposes them.
 
+`containers/` holds the last 500 lines of every container of every product
+pod. `<pod>.log` is the pod's main container; its other containers, init
+containers included, are `<pod>.<container>.log`, and a restarted
+container's earlier run is `….previous.log`. A log that could not be read is
+also listed under the preview's failed sections.
+
 `logs/install/` carries the disk installer's own logs on a box built from
 the ISO (#995 item 1) — `spatium-install` copies them off the live
 medium's tmpfs before it unmounts the target, which is the only reason
