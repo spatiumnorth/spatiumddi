@@ -121,8 +121,16 @@ not the operator's:
   worker processes); `max_connections` stays at the appliance floor of 200
   until that passes it, then follows it. One node of 8 GiB or more keeps the share
   above; a three-node cluster on a 12 GiB seed gets 3019Mi, a nine-node one
-  4507Mi. A promote or demote that moves the limit is one CloudNativePG
-  rolling restart.
+  4507Mi.
+  A backend grows with the work it has done, so the api closes a pooled
+  connection after 600 seconds and turns PostgreSQL's JIT off on it, and the
+  limit counts ~33 MiB a connection
+  where the node has room for it (#6381): never more than the RAM left beside
+  the 2 GiB reserve and the node's api, worker and frontend pods, and never
+  less than the figures above. That raises it on clusters of large nodes
+  (seven 48 GiB nodes: 9746Mi, from 5264Mi). A single node, and a cluster of
+  nodes under about 22 GiB, keeps the limit it had. A promote or demote
+  that moves the limit is one CloudNativePG rolling restart.
   These limits are keys the supervisor **owns**, so a different value written
   into that HelmChartConfig by hand is put back on the next heartbeat; there
   is no supported per-install override for them today (see "Who owns which
