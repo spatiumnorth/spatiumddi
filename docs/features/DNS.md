@@ -725,6 +725,18 @@ so there is no private-key custody.
   unlimited lifetime — no separate KSK / ZSK and no rollover. (The stored
   0 / 90-day lifetime columns on that row are never sent to BIND; the page
   draws it as "CSK, unlimited".)
+- **A signed zone on BIND9 may hold no TTL over 86400 seconds (one day)**
+  ([#6541](https://github.com/spatiumnorth/spatiumddi/issues/6541)). named
+  does not load a signed zone holding a longer one (`max-zone-ttl`), the
+  zone's default TTL and every record included; the SOA refresh, retry,
+  expire and minimum timers do not count. Signing such a zone is refused and
+  names a record, and so is giving a signed zone a longer TTL. Records that
+  IPAM, DHCP, DDNS and Sync with Servers write themselves are written with
+  86400 instead. PowerDNS and Technitium have no such limit. A zone that
+  breaks it all the same (signed before this check existed) is served
+  unsigned, with a message on the server, until its TTLs are lowered; a
+  served signed zone that gains a longer TTL keeps its last good copy. The
+  other zones of the group keep applying.
 - **Sign a zone** from its DNSSEC card (`POST .../dnssec/sign` with an
   optional `policy_id` — null ⇒ `default`). Signing is **config-driven**:
   flipping `dnssec_enabled` (+ policy) reshapes the agent ConfigBundle, the

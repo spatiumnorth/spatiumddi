@@ -166,6 +166,7 @@ from app.services.dns import (
     dnssec_policy_support,
     dnssec_signers,
     option_support,
+    signed_zone_ttl,
     technitium_api_apex,
     technitium_api_scope,
 )
@@ -9505,6 +9506,10 @@ async def sign_zone_dnssec(
     zone = await _require_zone(group_id, zone_id, db, current_user)
     _reject_if_synthesised_zone(zone, "DNSSEC-sign")
     await _check_driver_gated_operation("dnssec_sign", group_id, db)
+    # #6541 — also on a re-sign, which the flush check does not see.
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
     zone.dnssec_enabled = True
     # Policy semantics: field present + value → set; field present + null →
     # reset to BIND's built-in ``default``; field omitted → leave unchanged
@@ -10451,6 +10456,9 @@ async def _classify_one_template_record(
         )
         await _check_driver_gated_record_type(rec.record_type, zone.group_id, db)
         await _check_driver_refusals([(rec.record_type, rec.value, rec.ttl)], zone.group_id, db)
+        refusal = await signed_zone_ttl.record_refusal(db, zone, rec.name, rec.record_type, rec.ttl)
+        if refusal is not None:
+            return "unsupported", refusal, None
     except HTTPException as exc:
         return "unsupported", str(exc.detail), None
     same = await find_identical_record(
@@ -12323,6 +12331,9 @@ async def _validate_scheduled_create(
     )
     fqdn = f"{body.name}.{zone.name}" if body.name != "@" else zone.name
     _enforce_bind_check_names(body.record_type, fqdn, body.value, zone.name)
+    refusal = await signed_zone_ttl.record_refusal(db, zone, body.name, body.record_type, body.ttl)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
     return body.model_dump(mode="json")
 
 
@@ -12343,6 +12354,12 @@ async def _validate_scheduled_update(
         await _check_driver_refusals(
             [(record.record_type, payload.get("value"), payload.get("ttl"))], group_id, db
         )
+    if "ttl" in payload:
+        refusal = await signed_zone_ttl.record_refusal(
+            db, zone, record.name, record.record_type, payload["ttl"]
+        )
+        if refusal is not None:
+            raise HTTPException(status_code=422, detail=refusal)
     if {"priority", "weight", "port"} & set(payload):
         # #5762 — the same per-type check the immediate edit runs, on the
         # merged fields. Only when one is named, so an unrelated change does
@@ -13334,14 +13351,19 @@ async def _apply_record_rules_to_import(db: DB, zone: DNSZone, diff: ZoneDiff) -
     exists, so its name, type and value are unchanged and are not re-judged
     (the record API's update re-judges only what changes); an update writes
     only the TTL and priority / weight / port, which the parser bounds
-    (``bad_ttl``; the wire format caps the others at 16 bits).
+    (``bad_ttl``; the wire format caps the others at 16 bits). The exception
+    is a signed zone's longest TTL (#6541): a create or an update over it is
+    skipped too.
     """
+    ttl_limited = await _ttl_limited(db, zone)
+    if ttl_limited:
+        _withhold_signed_zone_ttl_updates(zone, diff)
     if not diff.to_create:
         return
     needs_absolute = any(
         dotless_target(c.record_type, c.value) is not None for c in diff.to_create
     ) and await group_needs_absolute_targets(db, zone.group_id)
-    check = _sheet_row_validator(zone, {}, needs_absolute)
+    check = _sheet_row_validator(zone, {}, needs_absolute, ttl_limited)
     keep: list[RecordChange] = []
     for i, c in enumerate(diff.to_create, start=1):
         verdict = check(
@@ -13363,6 +13385,24 @@ async def _apply_record_rules_to_import(db: DB, zone: DNSZone, diff: ZoneDiff) -
         else:
             keep.append(c)
     diff.to_create = keep
+
+
+async def _ttl_limited(db: DB, zone: DNSZone) -> bool:
+    """Whether ``zone`` is held to a signed zone's longest TTL (#6541)."""
+    return bool(zone.dnssec_enabled) and await signed_zone_ttl.limit_applies(db, zone.group_id)
+
+
+def _withhold_signed_zone_ttl_updates(zone: DNSZone, diff: ZoneDiff) -> None:
+    """Take every update that would give a signed zone a TTL named refuses
+    out of ``diff``, each with a skipped line (#6541)."""
+    keep: list[RecordChange] = []
+    for c in diff.to_update:
+        if c.ttl is not None and c.ttl > signed_zone_ttl.SIGNED_ZONE_TTL_MAX:
+            why = signed_zone_ttl.record_refusal_text(zone.name, c.name, c.record_type, c.ttl)
+            diff.skipped.append(f"{c.name} {c.record_type} {c.value}: skipped - {why}")
+        else:
+            keep.append(c)
+    diff.to_update = keep
 
 
 def _skipped_type_notes(parsed: ParsedZone) -> list[str]:
@@ -13973,7 +14013,7 @@ def _same_int(cell: Any, current: int | None) -> bool:
 
 
 def _sheet_row_validator(
-    zone: DNSZone, gated: dict[str, str], needs_absolute: bool
+    zone: DNSZone, gated: dict[str, str], needs_absolute: bool, ttl_limited: bool
 ) -> sheet_io.RowValidator:
     """The record API's checks for one spreadsheet row, as a per-row verdict.
 
@@ -14042,6 +14082,11 @@ def _sheet_row_validator(
             return _validation_message(exc)
         if body.record_type in gated:
             return gated[body.record_type]
+        # #6541 — ``ttl_limited``: the zone is signed and on BIND9.
+        if ttl_limited and (body.ttl or 0) > signed_zone_ttl.SIGNED_ZONE_TTL_MAX:
+            return signed_zone_ttl.record_refusal_text(
+                zone.name, body.name, body.record_type, body.ttl or 0
+            )
         name_changed = target is None or body.name.lower() != (target.name or "").lower()
         value_changed = target is None or body.value.strip() != (target.value or "").strip()
         try:
@@ -14125,7 +14170,7 @@ async def _plan_sheet_import(
         existing,
         views_by_name={v.name: v.id for v in views},
         mode=mode,
-        validate=_sheet_row_validator(zone, gated, needs_absolute),
+        validate=_sheet_row_validator(zone, gated, needs_absolute, await _ttl_limited(db, zone)),
     )
     return fmt, plan, {v.id: v.name for v in views}
 

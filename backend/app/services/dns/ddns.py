@@ -59,6 +59,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dns_names import sanitize_host_label
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.dns.signed_zone_ttl import capped_ttl
 
 logger = structlog.get_logger(__name__)
 
@@ -375,8 +376,12 @@ async def _ddns_records_current(
         generated = (
             (await db.execute(_generated_records_query(DNSRecord, [ipam_row.id]))).scalars().all()
         )
-    if any(rec.ttl != eff.ttl for rec in generated):
-        return False
+    for rec in generated:
+        if rec.ttl == eff.ttl:
+            continue
+        # #6541 — a signed zone holds the record at its own limit instead.
+        if rec.ttl != await capped_ttl(db, await db.get(DNSZone, rec.zone_id), eff.ttl):
+            return False
 
     # The PTR, resolved as ``_sync_dns_record`` resolves it: the reverse zone
     # covering the address, the owner name inside it, and the published

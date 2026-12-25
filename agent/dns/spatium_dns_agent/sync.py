@@ -248,14 +248,21 @@ def _partial_apply_error(held: Sequence[HeldZone], refused: Sequence[str]) -> st
     # no change to its data will load it, so it is worded apart from the zones
     # named-checkzone refused (#1403).
     for group, lead in (
-        ([h for h in held if not h.name_hold], "named-checkzone refused {count}, held back until the data loads"),
+        ([h for h in held if not h.name_hold and not h.unsigned], "named-checkzone refused {count}, held back until the data loads"),
         ([h for h in held if h.name_hold], "the agent holds back {count} whose name is too long for its files"),
+        ([h for h in held if h.unsigned], "BIND9 cannot sign {count} with a TTL over one day, served unsigned until every TTL is 86400 or less"),
     ):
         if not group:
             continue
         zones = "; ".join(
             f"{h.zone}{f' (view {h.view})' if h.view else ''}: {h.reason} ("
-            + ("still served from its last good copy" if h.served else "not served")
+            + (
+                "served unsigned"
+                if h.unsigned
+                else "still served from its last good copy"
+                if h.served
+                else "not served"
+            )
             + ")"
             for h in group
         )
