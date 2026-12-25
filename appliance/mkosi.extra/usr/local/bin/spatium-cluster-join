@@ -1121,7 +1121,11 @@ do_leave() {
 
     log "restarting k3s as a fresh single-node seed"
     clean_k3s_runtime
-    if systemctl start k3s && leave_wait_ready; then
+    # #6399 — wait whatever the start said. One failed first start is not a
+    # failed leave: k3s.service restarts it (Restart=always), and there is
+    # nothing to roll back to once the identity is wiped.
+    systemctl start k3s || log "LEAVE: k3s did not start at once; systemd restarts it, waiting for it to be Ready (#6399)"
+    if leave_wait_ready; then
         log "LEAVE ok — node is a standalone single-node cluster again"
         _drop_backup_image_stores
         write_state left ""

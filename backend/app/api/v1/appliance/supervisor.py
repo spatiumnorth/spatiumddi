@@ -403,6 +403,105 @@ def _transition_age_s(row: Appliance) -> float | None:
     return max(0.0, (datetime.now(UTC) - at).total_seconds())
 
 
+# #6399: how the host runner's reason starts when a leave failed AFTER the
+# reset (spatium-cluster-join do_leave): this node's etcd member is removed and
+# its identity wiped, only its own k3s did not turn Ready in time. A REFUSED
+# leave ("leave refused: ") wiped nothing and stays a member. Must stay the
+# start of that runner's text, which the tests read from the script.
+_LEAVE_WIPED_REASON = "leave failed"
+# #6399 — left on a member's row when clear-cluster-state abandons its demote,
+# for a later Replace. The state is cleared with it, so nothing shows it, and
+# the node's next join report overwrites it.
+_DEMOTE_ABANDONED_REASON = "demote abandoned"
+
+
+def _leave_failed_after_wipe(row: Appliance) -> bool:
+    return row.cluster_join_state == CLUSTER_JOIN_STATE_FAILED and (
+        row.cluster_join_reason or ""
+    ).startswith(_LEAVE_WIPED_REASON)
+
+
+def _wiped_member(row: Appliance) -> bool:
+    """True for a row still counted as a member although its node reset itself
+    out of the cluster (#6399)."""
+    return row.cluster_role == CLUSTER_ROLE_MEMBER and _leave_failed_after_wipe(row)
+
+
+def _hand_leaver_to_seed(row: Appliance) -> None:
+    """#1541 — a node that left has removed its own etcd member, but its k8s
+    Node is still on the seed, and only the seed can say etcd agrees. Hand the
+    row to the seed's eviction (the path Replace uses): it deletes the stale
+    Node, confirms etcd no longer lists the member (#1284), and the row settles
+    on that report.
+
+    ``evict_after_demote`` tells the seed this eviction is a demote's cleanup,
+    not a dead-node Replace: a Replace arms #1059's CNPG size hold until the
+    replacement is promoted, and a demote has no replacement coming — armed on
+    it, the hold kept a cluster demoted to one node at three Postgres instances
+    and three api / frontend / worker / redis replicas for good (#1541 walk,
+    finding 1)."""
+    row.cluster_role = None
+    row.desired_cluster_role = None
+    row.evict_requested = True
+    row.evict_after_demote = True
+    row.cluster_join_state = CLUSTER_JOIN_STATE_EVICTING
+    row.cluster_join_state_at = datetime.now(UTC)
+
+
+async def _name_held_by_another_member(db: AsyncSession, row: Appliance) -> bool:
+    """True when another appliance row under ``row``'s hostname is a member or
+    joining (#6399). A re-installed box pairs as a NEW row, and the seed
+    removes the k8s Node and etcd member by hostname: evicting for the old row
+    would take the live one's."""
+    if not row.hostname:
+        return False
+    others = (
+        (
+            await db.execute(
+                select(Appliance).where(
+                    Appliance.id != row.id,
+                    sa_func.lower(Appliance.hostname) == row.hostname.lower(),
+                    or_(
+                        Appliance.cluster_role.in_((CLUSTER_ROLE_PRIMARY, CLUSTER_ROLE_MEMBER)),
+                        Appliance.desired_cluster_role == DESIRED_CLUSTER_ROLE_MEMBER,
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return any(not _wiped_member(o) for o in others)
+
+
+async def _remove_wiped_member(db: AsyncSession, row: Appliance) -> None:
+    """Take a node that reset itself out of the cluster (#6399): the seed's
+    eviction, unless its hostname is now another member's, where there is
+    nothing under that name the seed may remove."""
+    if not await _name_held_by_another_member(db, row):
+        _hand_leaver_to_seed(row)
+        return
+    row.cluster_role = None
+    row.desired_cluster_role = None
+    row.cluster_join_state = CLUSTER_JOIN_STATE_LEFT
+    row.cluster_join_state_at = datetime.now(UTC)
+    row.cluster_join_reason = None
+    logger.warning(
+        "control_plane_wiped_member_not_evicted",
+        hostname=row.hostname,
+        detail="another member has this hostname; only the old row was dropped",
+    )
+
+
+def _node_is_own_ready_cluster(health: dict[str, Any] | None) -> bool:
+    """PURE (#6399): the node's own kubeapi shows a cluster of this one Node,
+    Ready."""
+    h = health or {}
+    return (
+        h.get("kubeapi_ready") is True and h.get("nodes_total") == 1 and h.get("nodes_ready") == 1
+    )
+
+
 # The last ignored report logged per row (this process), so a node that keeps
 # reporting the same state costs one log line, not one per heartbeat.
 _ignored_join_reports_logged: dict[uuid.UUID, str] = {}
@@ -3425,10 +3524,22 @@ async def _supervisor_heartbeat(
             .all()
         )
         for ev in evicted:
+            failed_leave = ev.evict_after_demote and (ev.cluster_join_reason or "").startswith(
+                _LEAVE_WIPED_REASON
+            )
             ev.evict_requested = False
             ev.evict_after_demote = False
-            ev.cluster_join_state = CLUSTER_JOIN_STATE_LEFT
-            ev.cluster_join_reason = None
+            if failed_leave:
+                # #6399 — etcd agrees the node is out, but its own k3s has not
+                # been seen Ready: not done until it is (below).
+                ev.cluster_join_state = CLUSTER_JOIN_STATE_FAILED
+                ev.cluster_join_reason = (
+                    "leave failed; k3s not Ready. The node is out of the cluster; "
+                    "waiting for its own k3s to be Ready"
+                )
+            else:
+                ev.cluster_join_state = CLUSTER_JOIN_STATE_LEFT
+                ev.cluster_join_reason = None
             logger.info("control_plane_node_evicted", hostname=ev.hostname, by=str(row.id))
     # #1284 — an eviction the seed has not confirmed yet stays ``evicting``,
     # with the seed's reason on the row so the Fleet UI says what it waits on.
@@ -3450,6 +3561,9 @@ async def _supervisor_heartbeat(
         )
         for ev in waiting:
             reason = str(pending_reasons.get(_k8s_node_name(ev.hostname)) or "")[:500]
+            if reason and (ev.cluster_join_reason or "").startswith(_LEAVE_WIPED_REASON):
+                # Keep what the confirm above reads (#6399).
+                reason = f"leave failed; k3s not Ready. The seed is waiting: {reason}"[:500]
             if reason and ev.cluster_join_reason != reason:
                 ev.cluster_join_reason = reason
                 logger.info(
@@ -3546,31 +3660,30 @@ async def _supervisor_heartbeat(
             )
     # Auto-clear the demote desired-state once the leave landed: the
     # supervisor reports ``left`` → the node is back to a plain
-    # application appliance.
+    # application appliance, and the seed cleans up after it (#1541).
     if (
         row.desired_cluster_role == DESIRED_CLUSTER_ROLE_NONE
         and row.cluster_join_state == CLUSTER_JOIN_STATE_LEFT
     ):
-        row.cluster_role = None
-        row.desired_cluster_role = None
-        # #1541 — the node removed its own etcd member before it wiped, but
-        # its k8s Node is still on the seed, and only the seed can say etcd
-        # agrees. Hand the row to the seed's eviction (the path Replace
-        # uses): it deletes the stale Node, confirms etcd no longer lists the
-        # member (#1284), and the row settles ``left`` on that report.
-        #
-        # ``evict_after_demote`` tells the seed this eviction is a demote's
-        # cleanup, not a dead-node Replace: a Replace arms #1059's CNPG size
-        # hold until the replacement is promoted, and a demote has no
-        # replacement coming — armed on it, the hold kept a cluster demoted to
-        # one node at three Postgres instances and three api / frontend /
-        # worker / redis replicas for good (#1541 walk, finding 1).
-        row.evict_requested = True
-        row.evict_after_demote = True
-        row.cluster_join_state = CLUSTER_JOIN_STATE_EVICTING
-        row.cluster_join_state_at = datetime.now(UTC)
+        _hand_leaver_to_seed(row)
         row.cluster_join_reason = None
-    # #590 — and clear it on a failed leave, for the same reason a failed
+    # #6399 — a leave that failed AFTER the reset left too: the node is no etcd
+    # member and cannot become one again without a promote. Kept as a member it
+    # counted as a dead voter (a second demote was refused) and the control
+    # plane stayed sized for it. Read off the row, so a row an older release
+    # left that way is picked up on the node's next heartbeat. The reason is
+    # kept, and the row stays ``evicting`` then ``failed``, not ``left``, until
+    # the node is seen Ready on its own.
+    elif _wiped_member(row):
+        logger.warning(
+            "control_plane_leave_failed",
+            appliance_id=str(row.id),
+            hostname=row.hostname,
+            reason=row.cluster_join_reason,
+            detail="the node had already reset itself; removing it from the cluster",
+        )
+        await _remove_wiped_member(db, row)
+    # #590 — and clear it on a refused leave, for the same reason a failed
     # join clears above: the leave runner also renames its trigger away, so
     # a desired-state left standing re-fires the destructive leave every
     # heartbeat. cluster_role is left as-is (the node did NOT leave).
@@ -3588,6 +3701,22 @@ async def _supervisor_heartbeat(
             reason=row.cluster_join_reason,
             detail="cleared desired-state; re-demote to retry",
         )
+
+    # #6399 — the other half: the node that reset itself has come up as its
+    # own cluster, so the demote is done after all. Its supervisor stops
+    # reporting ``failed`` once it sees no desired role, so this reads the
+    # node's cluster health, not its join state.
+    if (
+        row.cluster_role is None
+        and row.desired_cluster_role is None
+        and not row.evict_requested
+        and _leave_failed_after_wipe(row)
+        and _node_is_own_ready_cluster(body.cluster_health)
+    ):
+        row.cluster_join_state = CLUSTER_JOIN_STATE_LEFT
+        row.cluster_join_state_at = datetime.now(UTC)
+        row.cluster_join_reason = None
+        logger.info("control_plane_failed_leave_recovered", hostname=row.hostname)
 
     # #272 Phase 9b — guided etcd restore. Persist the runner-reported
     # progress, and auto-clear the desired snapshot once it lands ``done``
@@ -6385,7 +6514,8 @@ async def promote_control_plane(
     # #1543 — reshapes the cluster or re-stamps a node: never mid-upgrade.
     await assert_no_upgrade_in_flight(db, operation_hint="a control-plane promote")
 
-    members = await _effective_cp_members(db)
+    # #6399 — a node that reset itself is no member, whatever its row says.
+    members = [m for m in await _effective_cp_members(db) if not _wiped_member(m)]
     primary = await _resolve_primary(db, members)
     if primary is None:
         raise HTTPException(
@@ -6649,6 +6779,7 @@ async def _refuse_demote_without_quorum(db: DB, targets: list[Appliance]) -> Non
         .scalars()
         .all()
     )
+    voter_rows = [r for r in voter_rows if not _wiped_member(r)]  # #6399
     try:
         nodes = await asyncio.to_thread(_node_ready_map)
     except k8s.KubeapiUnavailableError as exc:
@@ -6885,6 +7016,10 @@ async def demote_control_plane(
     etcd guards its removal with a follower's view of the peers, which can
     still count a powered-off peer as active.
 
+    #6399 — a target whose leave already failed after its reset has nothing
+    left to run: it goes straight to the seed's eviction, and is not counted
+    as a member or voter.
+
     #1860 — when the Redis master runs on a leaving member it is moved to a
     node that stays first (:func:`_hand_off_redis_master`), and the demote is
     refused (409) when that cannot be done."""
@@ -6915,8 +7050,14 @@ async def demote_control_plane(
             )
         targets.append(row)
 
-    remaining = current_count - len(targets)
-    if remaining % 2 == 0:
+    # #6399 — a node that already reset itself out of the cluster is no member
+    # or voter any more, whatever its row says: demoting it has nothing for
+    # the node to do, so it neither counts here nor waits for it.
+    wiped = [t for t in targets if _wiped_member(t)]
+    staying_count = current_count - sum(1 for m in members if _wiped_member(m))
+    leavers = [t for t in targets if not _wiped_member(t)]
+    remaining = staying_count - len(leavers)
+    if leavers and remaining % 2 == 0:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"Demoting {len(targets)} appliance(s) would leave the control-plane cluster at "
@@ -6932,7 +7073,12 @@ async def demote_control_plane(
     # the heartbeat names the demote's target (``control_plane_size_target``),
     # before the leavers go, so no commit waits on a departing standby.
     sync = _postgres_sync_of(await db.get(PlatformSettings, 1))
-    if sync.enabled and sync.data_durability == "required" and remaining < sync.number + 1:
+    if (
+        leavers  # #6399 — removing only reset nodes takes no standby away
+        and sync.enabled
+        and sync.data_durability == "required"
+        and remaining < sync.number + 1
+    ):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"Demoting {len(targets)} appliance(s) would leave {remaining} control-plane "
@@ -6946,7 +7092,8 @@ async def demote_control_plane(
     # #1541 (walk finding 2) — never start removing voters while a member is
     # down: the leaver's own etcd may not know, and its removal then costs the
     # survivors their quorum.
-    await _refuse_demote_without_quorum(db, targets)
+    if leavers:
+        await _refuse_demote_without_quorum(db, leavers)
 
     # #1860 — the Redis master moves to a node that stays while every
     # Sentinel is still up to agree on it; once the members leave, the seed's
@@ -6958,14 +7105,17 @@ async def demote_control_plane(
     # node's own k3s teardown and the seed's Node eviction reschedule what
     # runs there, a drain adds a PDB-bounded wait to a request, and the
     # point is only that nothing NEW lands. Undone if the leave fails.
-    for row in targets:
+    for row in leavers:
         await _set_node_schedulable(row.hostname, cordon=True)
 
     for row in targets:
-        row.desired_cluster_role = DESIRED_CLUSTER_ROLE_NONE
-        row.cluster_join_state = CLUSTER_JOIN_STATE_LEAVING
-        row.cluster_join_state_at = datetime.now(UTC)  # #590 staleness clock
-        row.cluster_join_reason = None
+        if row in wiped:
+            await _remove_wiped_member(db, row)
+        else:
+            row.desired_cluster_role = DESIRED_CLUSTER_ROLE_NONE
+            row.cluster_join_state = CLUSTER_JOIN_STATE_LEAVING
+            row.cluster_join_state_at = datetime.now(UTC)  # #590 staleness clock
+            row.cluster_join_reason = None
         # The join coordinates aren't needed for a leave; clear any stale ones.
         row.desired_k3s_server_url = None
         row.desired_k3s_join_token_encrypted = None
@@ -7099,6 +7249,18 @@ async def replace_control_plane_member(
             "replacing a dead member or clearing a failed join's stale etcd member.)",
         )
 
+    # #6399 — a node that was being demoted (still leaving, abandoned with
+    # clear-cluster-state, or reset and then failed) gave its slot up: no
+    # replacement is waited for, so the seed must not hold the size for one.
+    demoted = (
+        row.desired_cluster_role == DESIRED_CLUSTER_ROLE_NONE
+        # Only a leave reports this, also after clear-cluster-state.
+        or row.cluster_join_state == CLUSTER_JOIN_STATE_LEAVING
+        or bool(row.evict_requested and row.evict_after_demote)
+        or row.cluster_join_reason == _DEMOTE_ABANDONED_REASON
+        or _leave_failed_after_wipe(row)
+    )
+
     # Drop the dead member from the cluster accounting + flag it for the
     # seed to evict. Keep the hostname (the seed deletes the Node by
     # name); clear the join coordinates + role.
@@ -7111,9 +7273,8 @@ async def replace_control_plane_member(
     row.cluster_join_reason = None
     row.evict_requested = True
     # A Replace: the seed holds the control plane's size until the
-    # replacement is promoted (#1059). Explicit, in case the row last
-    # carried a demote's cleanup flag.
-    row.evict_after_demote = False
+    # replacement is promoted (#1059). Not after a demote (#6399).
+    row.evict_after_demote = demoted
 
     # Mint a single-use 60-min pairing code for the replacement box.
     code = _generate_code()
@@ -7265,9 +7426,8 @@ async def clear_control_plane_state(
                 "know the node is never coming back.",
             )
 
-    if before["desired_cluster_role"] == DESIRED_CLUSTER_ROLE_NONE and (
-        row.cluster_role == CLUSTER_ROLE_MEMBER
-    ):
+    abandoned_demote = before["desired_cluster_role"] == DESIRED_CLUSTER_ROLE_NONE
+    if abandoned_demote and row.cluster_role == CLUSTER_ROLE_MEMBER:
         # #1750 — an abandoned demote leaves a member that demote cordoned.
         await _set_node_schedulable(row.hostname, cordon=False)
 
@@ -7279,6 +7439,8 @@ async def clear_control_plane_state(
     row.desired_k3s_join_token_encrypted = None
     row.evict_requested = False
     row.evict_after_demote = False
+    if abandoned_demote and row.cluster_role == CLUSTER_ROLE_MEMBER:
+        row.cluster_join_reason = _DEMOTE_ABANDONED_REASON
 
     db.add(
         AuditLog(

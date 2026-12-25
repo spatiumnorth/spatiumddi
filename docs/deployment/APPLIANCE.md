@@ -866,6 +866,19 @@ a live node if the removed node held it. On a one-node control plane the
 api and worker roll out by retiring the old pod first, so each rollout there
 costs a brief api outage.
 
+A leave can also fail **after** the reset, when the node's own k3s does not
+turn Ready in time. A first start that fails is not that: the runner waits
+whatever the start returned, since `k3s.service` restarts itself (#6399). A
+node that reset itself has left etcd, so it is removed from the cluster like
+any other demoted node, and the cluster is sized without it. Its row reads
+`failed` until the node shows itself Ready as a cluster of its own, then
+`left`. A node whose k3s never comes up cannot report anything, so its row
+stays `leaving`: use Replace on it. A Replace of a node that was being
+demoted, also after its cluster state was cleared, waits for no replacement
+and does not hold the old size. When another member
+now has the same hostname (the box was re-installed and promoted), only the
+old row is dropped: the seed removes by hostname and would take the live one.
+
 A member whose leave was refused keeps everything a member has (#5632): its
 `spatium.io/role-control-plane` label, so control-plane pods and its own
 Postgres instance can still be placed on it, the node-local api, and the right

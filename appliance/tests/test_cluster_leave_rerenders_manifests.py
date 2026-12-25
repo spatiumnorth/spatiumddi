@@ -77,7 +77,7 @@ def test_the_render_runs_after_the_restore_and_before_k3s_starts() -> None:
     # The restore would otherwise overwrite the fresh render with the copies.
     assert dl.index('mv -f "$MANIFESTS_ASIDE"/*.yaml* "$K3S_MANIFESTS/"') < render
     assert dl.index('rm -f "$K3S_MANIFESTS/spatium-appliance-tls.yaml.skip"') < render
-    assert render < dl.index("systemctl start k3s && leave_wait_ready")
+    assert render < dl.index("systemctl start k3s || log")
 
 
 def _firstboot_lines() -> list[str]:
