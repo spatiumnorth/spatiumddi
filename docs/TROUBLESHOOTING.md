@@ -45,7 +45,9 @@ bullet below.
   `DHCP_REQUIRE_AGENT_APPROVAL=true` on the control plane). The agent
   re-registers, but the new row comes back **pending approval** and
   the agent gets no config (its config poll answers
-  `pending_approval`) until an operator approves it. For DHCP use
+  `pending_approval`) until an operator approves it. Until then the
+  control plane also stores nothing it reports (leases, logs, zone
+  state); the agent keeps it and sends it after the approval. For DHCP use
   **Approve** on the server in the DHCP page (or
   `POST /api/v1/dhcp/servers/{id}/approve`). The DNS console has no Approve
   button, so approve a DNS server through the API:

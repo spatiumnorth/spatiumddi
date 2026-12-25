@@ -2044,6 +2044,9 @@ async def enqueue_record_op(
                     DNSServer.is_enabled.is_(True),
                     # A server being deleted (#4173) takes no new ops.
                     DNSServer.removing_at.is_(None),
+                    # One waiting for approval is handed nothing; approving it
+                    # re-renders it from the database instead.
+                    DNSServer.pending_approval.is_(False),
                 )
                 .order_by(DNSServer.is_primary.desc(), DNSServer.created_at)
             )
@@ -2210,6 +2213,9 @@ async def _fanout_agent_ops(
                     DNSServer.is_enabled.is_(True),
                     # A server being deleted (#4173) takes no new ops.
                     DNSServer.removing_at.is_(None),
+                    # One waiting for approval is handed nothing; approving it
+                    # re-renders it from the database instead.
+                    DNSServer.pending_approval.is_(False),
                 )
                 .order_by(DNSServer.is_primary.desc(), DNSServer.created_at)
             )

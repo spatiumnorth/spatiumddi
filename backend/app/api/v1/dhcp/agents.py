@@ -59,6 +59,7 @@ from app.models.logs import DHCPLogEntry
 from app.models.metrics import DHCPMetricSample
 from app.models.settings import PlatformSettings
 from app.services import log_stream_forward
+from app.services.agent_hold import held_for_approval
 from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.container_oom import effective_daemon_report, fresh_role_health
 from app.services.agents.daemon_state import apply_reported_daemon_state
@@ -741,9 +742,14 @@ def _require_bootstrap_key(
     return x_dhcp_agent_key
 
 
-async def _auth_agent(
+async def _auth_any_agent(
     db: DB, authorization: str | None = Header(default=None)
 ) -> tuple[DHCPServer, dict[str, Any]]:
+    """Verify the Bearer agent_token, return (server, jwt_payload).
+
+    Takes a server still waiting for approval too: only for the config poll
+    and the heartbeat. Every other agent route uses :func:`_auth_agent`.
+    """
     if not authorization or not authorization.lower().startswith("bearer "):
         raise AgentAuthRefused(401, "Missing Bearer token", agent="dhcp", reason="missing_token")
     token = authorization.split(None, 1)[1].strip()
@@ -776,6 +782,16 @@ async def _auth_agent(
             proven=True,
         )
     return server, payload
+
+
+async def _auth_agent(
+    auth: tuple[DHCPServer, dict[str, Any]] = Depends(_auth_any_agent),
+) -> tuple[DHCPServer, dict[str, Any]]:
+    """:func:`_auth_any_agent`, and the server is approved
+    (:mod:`app.services.agent_hold`)."""
+    if not auth[0].agent_approved:
+        raise held_for_approval()
+    return auth
 
 
 def _reraise_if_database_gone(exc: Exception) -> None:
@@ -1005,7 +1021,7 @@ async def agent_config_longpoll(
     response: Response,
     if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
-    auth: tuple[DHCPServer, dict[str, Any]] = Depends(_auth_agent),
+    auth: tuple[DHCPServer, dict[str, Any]] = Depends(_auth_any_agent),
 ) -> Any:
     """Long-poll for config changes. Returns 304 if unchanged, bundle JSON otherwise.
 
@@ -1403,7 +1419,7 @@ async def agent_heartbeat(
     body: AgentHeartbeatRequest,
     db: DB,
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
-    auth: tuple[DHCPServer, dict[str, Any]] = Depends(_auth_agent),
+    auth: tuple[DHCPServer, dict[str, Any]] = Depends(_auth_any_agent),
 ) -> AgentHeartbeatResponse:
     server, payload = auth
     now = datetime.now(UTC)
@@ -1455,7 +1471,8 @@ async def agent_heartbeat(
             new_value=repair.model_dump(mode="json"),
         )
 
-    for ack in body.ops_ack:
+    # A server waiting for approval was handed no op to acknowledge.
+    for ack in body.ops_ack if server.agent_approved else []:
         op_id = ack.get("op_id")
         result = ack.get("result", "error")
         message = ack.get("message")

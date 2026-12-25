@@ -3834,6 +3834,11 @@ async def approve_server(
     server = await _require_server(group_id, server_id, db)
     was_pending = server.pending_approval
     server.pending_approval = False
+    if was_pending:
+        # Record changes made while it was held were not queued for it, and in
+        # a group without views a record change alone does not make an agent
+        # that already holds the zones render them again.
+        await resync_after_reenable(db, server)
     db.add(
         AuditLog(
             user_id=current_user.id,

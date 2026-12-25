@@ -172,7 +172,9 @@ def test_the_skipped_agent_prefixes_hold_only_agent_routes() -> None:
                 continue
             if not _path_under(c.path_format, AGENT_PREFIXES):
                 continue
-            if c.path_format.endswith("/register") or _depends_on(r.dependant, "_auth_agent"):
+            if c.path_format.endswith("/register") or any(
+                _depends_on(r.dependant, n) for n in ("_auth_agent", "_auth_any_agent")
+            ):
                 continue
             wrong.append(c.path_format)
     assert not wrong, wrong
