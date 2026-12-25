@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Plus, Trash2, Wand2 } from "lucide-react";
 
 import { dhcpApi, formatApiError } from "@/lib/api";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { inputCls } from "./_shared";
 
 /**
@@ -24,12 +25,17 @@ export function VendorPresetPicker({
   const [presetId, setPresetId] = useState("");
   const [ips, setIps] = useState<string[]>([""]);
 
-  const { data: presets = [] } = useQuery({
+  const {
+    data: presetData,
+    error: presetsError,
+    refetch: refetchPresets,
+  } = useQuery({
     queryKey: ["dhcp-vendor-presets"],
     queryFn: () => dhcpApi.listVendorPresets(),
     staleTime: 5 * 60 * 1000,
     enabled: open,
   });
+  const presets = presetData ?? [];
   const preset = presets.find((p) => p.id === presetId);
   const filled = ips.map((i) => i.trim()).filter(Boolean);
 
@@ -66,24 +72,38 @@ export function VendorPresetPicker({
           Close
         </button>
       </div>
-      <label className="block">
-        <span className="mb-1 block text-muted-foreground">Vendor</span>
-        <select
-          className={inputCls}
-          value={presetId}
-          onChange={(e) => {
-            setPresetId(e.target.value);
-            setIps([""]);
-          }}
-        >
-          <option value="">Select a vendor…</option>
-          {presets.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.vendor} — {p.product}
+      {/* #6433 — a list that could not be read is said, not offered as a
+          Vendor list with no vendor in it. */}
+      {!presetData && presetsError ? (
+        <p role="alert">
+          <ListReadError
+            error={presetsError}
+            what="the vendor presets"
+            onRetry={() => void refetchPresets()}
+          />
+        </p>
+      ) : (
+        <label className="block">
+          <span className="mb-1 block text-muted-foreground">Vendor</span>
+          <select
+            className={inputCls}
+            value={presetId}
+            onChange={(e) => {
+              setPresetId(e.target.value);
+              setIps([""]);
+            }}
+          >
+            <option value="">
+              {presetData ? "Select a vendor…" : "Loading…"}
             </option>
-          ))}
-        </select>
-      </label>
+            {presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.vendor} — {p.product}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {preset && (
         <>
           <p className="text-muted-foreground">{preset.description}</p>
