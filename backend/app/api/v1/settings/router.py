@@ -25,7 +25,7 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
@@ -2454,6 +2454,10 @@ def _host_changes_needing_confirmation(
     return asked
 
 
+# Held by a save of ``ssh_*`` / ``apt_*`` settings until it commits.
+_HOST_SETTINGS_LOCK_KEY = 0x53504D484F5354  # "SPMHOST"
+
+
 @router.put("", response_model=SettingsResponse)
 async def update_settings(
     body: SettingsUpdate, request: Request, current_user: CurrentUser, db: DB
@@ -2583,10 +2587,16 @@ async def update_settings(
 
     # Who may reach the appliance hosts, and what they install, outlasts the
     # session that set it: confirm the operator before anything is written.
-    # The row is locked so the comparison is with what this request replaces.
+    # Saves of these settings take turns, so the comparison is with what this
+    # request replaces. Not a row lock on ``platform_settings``: every other
+    # writer of that row takes the audit chain lock first and the row second,
+    # and the two orders deadlock.
     stepup_method: str | None = None
     if any(f.startswith(("ssh_", "apt_")) for f in changes):
-        await db.refresh(settings, with_for_update=True)
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(:k)"), {"k": _HOST_SETTINGS_LOCK_KEY}
+        )
+        await db.refresh(settings)
         guarded = _host_changes_needing_confirmation(settings, body, changes)
         if guarded:
             stepup_method = await require_operator_stepup(
