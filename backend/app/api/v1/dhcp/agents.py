@@ -65,6 +65,7 @@ from app.services.agents.daemon_state import apply_reported_daemon_state
 from app.services.agents.ingest_receipt import (
     BatchId,
     IngestAck,
+    batch_ingested,
     claim_batch,
     duplicate_response,
 )
@@ -124,6 +125,7 @@ from app.services.e911.address_bindings import keep_row_if_bound
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import (
     claim_mirror_inserts,
+    lock_address_rows,
     lock_scope_gates,
     lock_zones_for_addresses,
 )
@@ -144,6 +146,25 @@ LONGPOLL_POLL_INTERVAL = 2.0
 # operator API accepts but no agent can register as; accepting one here
 # only wrote a junk ``active`` server row before the agent crash-looped.
 AGENT_CAPABLE_DRIVERS = frozenset({"kea"})
+
+
+#: How many times a lease batch is run before it is refused, when each run
+#: found a mirror row committed and held under it (#6290).
+_HELD_ROW_TRIES = 3
+
+
+class _MirrorRowHeld(Exception):
+    """Another transaction holds a mirror row this lease batch has to write:
+    the batch is rolled back and run again (#6290)."""
+
+
+def _address_order(ip: str) -> tuple[int, int, str]:
+    """Sort key of an address: version, then its number (#3480's write order)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return (0, 0, ip)
+    return (addr.version, int(addr), ip)
 
 
 def _record_capabilities(server: DHCPServer, reported: list[str]) -> None:
@@ -1507,8 +1528,28 @@ async def agent_lease_events(
 
     server, _ = auth
     server_id, group_id = str(server.id), server.server_group_id
-    with collect_freed_names() as freed:
-        ack = await _ingest_lease_events(body, db, server, freed, x_agent_time)
+    # #6290 — a row the batch could not take out of order is one it must still
+    # write: the agent counts an answered batch as delivered, and a release or
+    # a decline is reported once. So nothing of the batch is committed, and the
+    # next run finds the row and waits for it in id order.
+    for attempt in range(_HELD_ROW_TRIES):
+        try:
+            with collect_freed_names() as freed:
+                ack = await _ingest_lease_events(
+                    body, db, server, freed, x_agent_time, again=attempt > 0
+                )
+            break
+        except _MirrorRowHeld:
+            await db.rollback()
+            logger.debug("dhcp_lease_events_row_held", server=server_id, attempt=attempt + 1)
+            server = await db.get_one(DHCPServer, uuid.UUID(server_id))
+    else:
+        logger.info("dhcp_lease_events_row_held_refused", server=server_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="An address of this batch is being written; retry.",
+            headers={"Retry-After": "1"},
+        )
     try:
         await _publish_freed_names(db, freed, server_id=server_id, group_id=group_id)
     except Exception as exc:  # noqa: BLE001
@@ -1526,8 +1567,14 @@ async def _ingest_lease_events(
     server: DHCPServer,
     freed: set[tuple[str, str]],
     x_agent_time: str | None,
+    *,
+    again: bool = False,
 ) -> dict[str, Any]:
     """Bulk lease ingestion from the agent.
+
+    Raises :class:`_MirrorRowHeld`, having committed nothing. ``again`` says an
+    earlier run of this batch did, and then no renewal's row is left to its
+    holder: that holder may be deleting it.
 
     In addition to upserting the DHCPLease row, we mirror live leases into
     IPAM as ``status='dhcp'`` rows (flagged ``auto_from_lease=True``) so the
@@ -1564,7 +1611,9 @@ async def _ingest_lease_events(
     for event in body.leases:
         bad_field = _unstorable_field(event)
         if bad_field is None:
-            events.append(event)
+            # A copy: a run writes the client's identity into an event that
+            # names none, and a batch can be run again (#6290).
+            events.append(event.model_copy())
         else:
             skipped_fields.append(bad_field)
     unreadable = len(skipped_fields)
@@ -1650,12 +1699,7 @@ async def _ingest_lease_events(
     def _write_order(ev: Any) -> tuple[str, int, int, str]:
         subnet = subnet_for_ip.get(ev.ip_address)
         subnet_key = str(subnet.id) if subnet is not None else ""
-        ip = norm_ip(ev.ip_address)
-        try:
-            addr = ipaddress.ip_address(ip)
-        except ValueError:
-            return (subnet_key, 0, 0, ip)
-        return (subnet_key, addr.version, int(addr), ip)
+        return (subnet_key, *_address_order(norm_ip(ev.ip_address)))
 
     events = sorted(events, key=_write_order)
 
@@ -2224,7 +2268,7 @@ async def _ingest_lease_events(
             continue
         key = (subnet.id, norm_ip(ev.ip_address))
         seen = seen_by_key.get(key)
-        if seen is None or grants_at[key] != 1:
+        if again or seen is None or grants_at[key] != 1:
             continue
         lease = lease_by_key[_lease_identity(ev.ip_address, ev.mac_address, ev.duid, ev.iaid)]
         if lease.state != "active" or not _mirror_unchanged(seen, ev):
@@ -2433,7 +2477,13 @@ async def _ingest_lease_events(
         # savepoint so a unique-violation self-heals into the incumbent row
         # (the pass below then treats it as a row it found) instead of
         # 500-ing on uq_ip_address_subnet_address.
-        ipam_row, created = await insert_ipam_mirror_row(db, _new_mirror_row(subnet, ev, lease))
+        # #6290: an incumbent another transaction holds is not waited for
+        # here; the batch is run again, and waits for it in id order.
+        ipam_row, created = await insert_ipam_mirror_row(
+            db, _new_mirror_row(subnet, ev, lease), incumbent="skip"
+        )
+        if ipam_row is None:
+            raise _MirrorRowHeld
         ipam_by_key[key] = ipam_row
         if created:
             recount_ids.add(subnet.id)
@@ -2538,8 +2588,10 @@ async def _ingest_lease_events(
                 # Only an address whose first event was a release, or a row
                 # this batch already deleted (see the #3480 note above).
                 ipam_row, created = await insert_ipam_mirror_row(
-                    db, _new_mirror_row(subnet, ev, lease)
+                    db, _new_mirror_row(subnet, ev, lease), incumbent="skip"
                 )
+                if ipam_row is None:
+                    raise _MirrorRowHeld
                 ipam_by_key[(subnet.id, norm_ip(ev.ip_address))] = ipam_row
                 if created:
                     recount_ids.add(subnet.id)
@@ -2614,8 +2666,10 @@ async def _ingest_lease_events(
                 if await address_still_held(db, lease, now=now):
                     continue
                 ipam_row, created = await insert_ipam_mirror_row(
-                    db, _new_mirror_row(subnet, ev, lease)
+                    db, _new_mirror_row(subnet, ev, lease), incumbent="skip"
                 )
+                if ipam_row is None:
+                    raise _MirrorRowHeld
                 ipam_by_key[(subnet.id, norm_ip(ev.ip_address))] = ipam_row
                 if created:
                     recount_ids.add(subnet.id)
@@ -3229,6 +3283,7 @@ async def agent_mac_sightings(
     when new-device watch is off, so an agent left sniffing costs nothing
     server-side until the operator arms the feature.
     """
+    from app.api.v1.dhcp._audit import write_audit
     from app.models.ipam import IPAddress
     from app.services.dhcp.pull_leases import (
         _find_containing_subnet,
@@ -3236,72 +3291,107 @@ async def agent_mac_sightings(
         _load_subnet_cache,
     )
     from app.services.feature_modules import is_module_enabled
-
-    server, _ = auth
-    if not await claim_batch(
-        db, server_id=server.id, batch_id=body.batch_id, stream="dhcp.mac_sightings"
-    ):
-        return duplicate_response(recorded=0, new=0)
-    if not body.sightings:
-        return {"recorded": 0, "new": 0}
-    if not await is_module_enabled(db, "security.new_device_watch"):
-        return {"recorded": 0, "new": 0}
-
-    from app.api.v1.dhcp._audit import write_audit
     from app.services.ipam.discovery import record_mac_observation
 
+    server, _ = auth
+    server_id, group_id = server.id, server.server_group_id
     now = datetime.now(UTC)
-    subnets = await _load_subnet_cache(db)
-    # #844 — prefer this server's own scoped subnets over an equal prefix
-    # from an unrelated IP space (same ambiguity as the lease-event path).
-    sighting_preferred = set(await _load_scope_cache(db, server.server_group_id))
-    ips = list({s.ip_address for s in body.sightings})
-    existing = (
-        (await db.execute(select(IPAddress).where(IPAddress.address.in_(ips)))).scalars().all()
-    )
+    # (subnet id, normalised address) -> (address as sent, first MAC seen).
+    targets: dict[tuple[Any, str], tuple[str, str]] = {}
+    keyed: list[tuple[tuple[Any, str], str]] = []
+    if body.sightings and await is_module_enabled(db, "security.new_device_watch"):
+        subnets = await _load_subnet_cache(db)
+        # #844 — prefer this server's own scoped subnets over an equal prefix
+        # from an unrelated IP space (same ambiguity as the lease-event path).
+        sighting_preferred = set(await _load_scope_cache(db, group_id))
+        for s in body.sightings:
+            subnet = _find_containing_subnet(
+                s.ip_address, subnets, preferred_subnet_ids=sighting_preferred
+            )
+            if subnet is None:
+                continue
+            key = (subnet.id, norm_ip(s.ip_address))
+            targets.setdefault(key, (s.ip_address, s.mac_address))
+            keyed.append((key, s.mac_address))
+
     # #2651 — ``IPAddress.address`` decodes to IPv4Address/IPv6Address, the
     # event carries a string; normalise both sides (same as lease-events).
+    at_targets = select(IPAddress).where(
+        IPAddress.subnet_id.in_({subnet_id for subnet_id, _ip in targets}),
+        IPAddress.address.in_(sorted({ip for _subnet_id, ip in targets})),
+    )
+
+    async def _new_row(key: tuple[Any, str]) -> IPAddress | None:
+        """Insert ``key``'s ``discovered`` row, or find the one that got there
+        first. ``None``: another transaction holds that one."""
+        address, mac = targets[key]
+        # #564 — a concurrent lease-event / Sync-DHCP writer may have
+        # already committed this (subnet_id, address). Insert inside a
+        # savepoint so the unique-violation self-heals into the
+        # incumbent instead of poisoning the whole sightings batch.
+        row, _created = await insert_ipam_mirror_row(
+            db,
+            IPAddress(
+                subnet_id=key[0],
+                address=address,
+                status="discovered",
+                mac_address=mac,
+                last_seen_at=now,
+                last_seen_method="l2_sniff",
+            ),
+            incumbent="skip",
+        )
+        return row
+
+    # #6290 — the missing rows go in first, in a transaction of their own and
+    # in the order a lease batch inserts its rows. The pass below then takes
+    # every row in one id-ordered lock and holds no uncommitted address while
+    # it waits. Not for a batch already ingested (#1077), and before the
+    # receipt, which must commit with the sightings.
+    if targets and not await batch_ingested(db, server_id=server_id, batch_id=body.batch_id):
+        have = {
+            (r.subnet_id, norm_ip(str(r.address)))
+            for r in (await db.execute(at_targets)).scalars().all()
+        }
+        missing = [key for key in targets if key not in have]
+        for key in sorted(missing, key=lambda k: (str(k[0]), _address_order(k[1]))):
+            await _new_row(key)
+        await db.commit()
+
+    if not await claim_batch(
+        db, server_id=server_id, batch_id=body.batch_id, stream="dhcp.mac_sightings"
+    ):
+        return duplicate_response(recorded=0, new=0)
+    if not targets:
+        return {"recorded": 0, "new": 0}
+
+    # #6290 — every row, ascending id (``app.services.lock_order``), before the
+    # first write: each observation below flushes the rows stamped so far.
+    await lock_address_rows(
+        db,
+        [r.id for r in (await db.execute(at_targets)).scalars().all()],
+    )
     by_key: dict[tuple[Any, str], IPAddress] = {
-        (r.subnet_id, norm_ip(str(r.address))): r for r in existing
+        (r.subnet_id, norm_ip(str(r.address))): r
+        for r in (await db.execute(at_targets.execution_options(populate_existing=True)))
+        .scalars()
+        .all()
     }
 
-    # (ipam_row, mac) pairs to classify after the flush assigns new-row ids.
+    # (ipam_row, mac) pairs to classify.
     to_observe: list[tuple[IPAddress, str]] = []
-    for s in body.sightings:
-        subnet = _find_containing_subnet(
-            s.ip_address, subnets, preferred_subnet_ids=sighting_preferred
-        )
-        if subnet is None:
-            continue
-        row = by_key.get((subnet.id, norm_ip(s.ip_address)))
-        if row is None:
-            # #564 — a concurrent lease-event / Sync-DHCP writer may have
-            # already committed this (subnet_id, address). Insert inside a
-            # savepoint so the unique-violation self-heals into the
-            # incumbent instead of poisoning the whole sightings batch on
-            # the shared flush below.
-            row, created = await insert_ipam_mirror_row(
-                db,
-                IPAddress(
-                    subnet_id=subnet.id,
-                    address=s.ip_address,
-                    status="discovered",
-                    mac_address=s.mac_address,
-                    last_seen_at=now,
-                    last_seen_method="l2_sniff",
-                ),
-            )
-            by_key[(subnet.id, norm_ip(s.ip_address))] = row
-            if not created:
-                # Lost the race — just bump the sighting timestamp on the
-                # incumbent (don't clobber its status/mac; the observation
-                # below records the MAC either way).
-                row.last_seen_at = now
-                row.last_seen_method = "l2_sniff"
-        else:
-            row.last_seen_at = now
-            row.last_seen_method = "l2_sniff"
-        to_observe.append((row, s.mac_address))
+    for key, mac in keyed:
+        row = by_key.get(key)
+        if row is None:  # deleted since the insert above
+            row = await _new_row(key)
+            if row is None:
+                continue
+            by_key[key] = row
+        # An incumbent's status and MAC are not clobbered; the observation
+        # below records the MAC either way.
+        row.last_seen_at = now
+        row.last_seen_method = "l2_sniff"
+        to_observe.append((row, mac))
 
     recorded = 0
     new_count = 0
@@ -3315,7 +3405,7 @@ async def agent_mac_sightings(
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "dhcp_agent_mac_sighting_failed",
-                    server=str(server.id),
+                    server=str(server_id),
                     ip=str(row.address),
                     error=str(exc),
                 )

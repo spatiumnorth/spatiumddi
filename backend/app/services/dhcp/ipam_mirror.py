@@ -31,7 +31,7 @@ the caller falls through to its update path.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal, overload
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -43,7 +43,21 @@ from app.services.integration_ownership import owning_integration
 DECLINED_NOTE = "Declined by a DHCP client: something else on the network uses this address."
 
 
-async def insert_ipam_mirror_row(db: Any, row: IPAddress) -> tuple[IPAddress, bool]:
+@overload
+async def insert_ipam_mirror_row(
+    db: Any, row: IPAddress, *, incumbent: Literal["wait"] = "wait"
+) -> tuple[IPAddress, bool]: ...
+
+
+@overload
+async def insert_ipam_mirror_row(
+    db: Any, row: IPAddress, *, incumbent: Literal["skip"]
+) -> tuple[IPAddress | None, bool]: ...
+
+
+async def insert_ipam_mirror_row(
+    db: Any, row: IPAddress, *, incumbent: Literal["wait", "skip"] = "wait"
+) -> tuple[IPAddress | None, bool]:
     """INSERT ``row`` idempotently under concurrency.
 
     Adds ``row`` to the session and flushes it inside a SAVEPOINT.
@@ -56,6 +70,12 @@ async def insert_ipam_mirror_row(db: Any, row: IPAddress) -> tuple[IPAddress, bo
       outer session alive, no ``PendingRollbackError`` tail — and the
       incumbent row is re-selected and returned as ``(existing, False)``
       so the caller can fall through to its update path.
+
+    ``incumbent`` says how that row is locked (#6290). This lock is outside
+    the ascending id order of ``app.services.lock_order``, so only a caller
+    that holds no ``ip_address`` row may ``"wait"`` for it. A caller that
+    does passes ``"skip"``: a row another transaction holds is left to it, and
+    ``(None, False)`` comes back.
 
     An ``IntegrityError`` that is *not* our ``(subnet_id, address)``
     tuple (i.e. re-selecting the pair finds nothing) is re-raised
@@ -75,17 +95,18 @@ async def insert_ipam_mirror_row(db: Any, row: IPAddress) -> tuple[IPAddress, bo
     except IntegrityError:
         # Locked (#2580): every caller decides what to do with the incumbent
         # from its status, and that decision has to hold until it commits.
+        at_address = (
+            select(IPAddress)
+            .where(IPAddress.subnet_id == subnet_id, IPAddress.address == address)
+            .execution_options(populate_existing=True)
+        )
         existing = (
-            await db.execute(
-                select(IPAddress)
-                .where(
-                    IPAddress.subnet_id == subnet_id,
-                    IPAddress.address == address,
-                )
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
+            await db.execute(at_address.with_for_update(skip_locked=incumbent == "skip"))
         ).scalar_one_or_none()
+        if existing is None and incumbent == "skip":
+            # Not locked: another transaction holds it, unless there is none.
+            if (await db.execute(at_address)).scalar_one_or_none() is not None:
+                return None, False
         if existing is None:
             # The violation wasn't the (subnet_id, address) tuple we
             # tried to insert — surface it instead of masking an
