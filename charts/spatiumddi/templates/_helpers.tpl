@@ -173,8 +173,16 @@ pod anti-affinity rules" while the old pod held the seed.
 
 So under ``hard`` we invert the knobs — retire one old pod, then schedule its
 replacement onto the node it just freed. Costs one replica of capacity during
-a rollout instead of deadlocking. (frontend's hostNetwork path uses Recreate
+a rollout instead of deadlocking. (frontend's hostNetwork path passes ``hard``
 for the same underlying reason: an exclusive per-node resource.)
+
+#6516 — a copy that has no node is missing before the rollout starts, and
+used that allowance of one up: with three copies and a node lost for good, or
+two copies on the only node, no old copy could stop and the new one waited for
+ever. So the copies without a node may be missing on top. They are counted when
+the chart is rendered (``spatiumddi.copiesWithoutNode``), which is when a
+rollout starts, and only the strategy follows them: the number of copies stays,
+whatever state the nodes are in. Pass ``cluster`` (the chart root) for it.
 
 #1541 — under ``hard`` this holds at ONE replica too, although a one-replica
 render carries no anti-affinity of its own. The pods a rollout replaces were
@@ -192,7 +200,7 @@ offline, so ``hard`` at one replica retires first unconditionally.
 The cost: a one-node control plane takes a brief api / worker outage on
 every rollout, the time a fresh pod takes to become ready. A one-node
 cluster has no second node to surge onto in the shape that matters, and the
-frontend's hostNetwork path already accepts the same trade with Recreate.
+frontend's hostNetwork path makes the same trade for its host ports.
 The opposite direction (1 → 3) is the ``replicas > 1`` case above and is
 unchanged.
 
@@ -237,11 +245,43 @@ strategy:
   rollingUpdate:
   {{- if and (eq $mode "hard") (not $keepServing) }}
     maxSurge: 0
-    maxUnavailable: 1
+    maxUnavailable: {{ add1 (int (include "spatiumddi.copiesWithoutNode" .)) }}
   {{- else }}
     maxSurge: 1
     maxUnavailable: 0
   {{- end }}
+{{- end -}}
+
+{{/*
+#6516 — how many of ``replicas`` copies have no node, where no node takes two of
+a kind. A node that is not Ready still counts for five minutes, so one that
+reboots changes nothing, and never are all copies without one.
+
+Read only on the appliance (``applianceVersion``), whose helm may list the
+nodes: an install into somebody's own namespace may not, and there a lookup that
+is refused fails the render. No answer (``helm template``) counts as a node per
+copy. ``nodes`` replaces the lookup with a given list (the chart tests).
+*/}}
+{{- define "spatiumddi.copiesWithoutNode" -}}
+{{- $nodes := .nodes -}}
+{{- if .cluster -}}
+  {{- if .cluster.Values.applianceVersion -}}
+    {{- $nodes = get (default (dict) (lookup "v1" "Node" "" "")) "items" -}}
+  {{- end -}}
+{{- end -}}
+{{- $copies := int .replicas -}}
+{{- $left := 0 -}}
+{{- range $node := default (list) $nodes -}}
+  {{- $gone := false -}}
+  {{- range $cond := default (list) (dig "status" "conditions" (list) $node) -}}
+    {{- if and (eq (toString $cond.type) "Ready") (ne (toString $cond.status) "True") $cond.lastTransitionTime -}}
+      {{- $since := toDate "2006-01-02T15:04:05Z07:00" (toString $cond.lastTransitionTime) -}}
+      {{- $gone = ge (sub (now | unixEpoch) ($since | unixEpoch)) 300 -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $gone -}}{{- $left = add1 $left -}}{{- end -}}
+{{- end -}}
+{{- if $nodes -}}{{ max 0 (min (sub $copies 1) (sub $copies $left)) }}{{- else -}}0{{- end -}}
 {{- end -}}
 
 {{/*

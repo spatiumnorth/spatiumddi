@@ -4829,6 +4829,33 @@ bootstrap and control charts on this path, and the seed's own boot
 renders them from its new slot: upgrade the members first and the seed
 last, or use the Rolling Upgrade, which holds those too.
 
+**Rollouts while a member is lost (#6516).** The api, the worker and the web
+UI run one copy per control-plane node, and a rollout replaces one copy at a
+time. A copy whose node is gone is missing already. It used to count as the
+one that may be, so no other copy could stop, the new one stayed `Pending`,
+and the cluster never left the old release or the old settings. The same
+happened where the backup of a larger control plane had been restored onto
+one node. Now the control chart counts the nodes each time it is rendered,
+which is when a rollout starts, and lets the rollout do without the copies
+that have none (`maxUnavailable` in the Deployments' strategy). It goes on
+one live node at a time. The supervisors' DaemonSet follows the same rule.
+
+- A node counts as gone once it has not been Ready for five minutes, or
+  has no Node at all. One that only reboots is back before that, and a
+  cordoned one counts as there.
+- The number of copies does not change: it is the number of approved
+  members, whatever state their nodes are in.
+- A node lost in the middle of a rollout, or less than five minutes before
+  it, still holds that rollout up, until the node is back, its replacement
+  has joined, or the next upgrade or change of settings renders the chart
+  again. **Replace** alone renders nothing: the sizes stay as they are while
+  the replacement is awaited.
+- Bring the lost member back, or replace it and let the replacement join,
+  before you upgrade. An upgrade reboots every node, and a cluster that is a
+  member short has nothing to cover for the one that reboots: nobody can sign
+  in until it is back. The DNS and DHCP agents wait for the lost member too
+  (above).
+
 **One DNS server group per cluster (#1427).** The cluster has one
 `spatiumddi-appliance` chart and so one DNS agent group. Giving a
 cluster member (or a joiner) DNS in a group other than the one the
