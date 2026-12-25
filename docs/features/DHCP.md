@@ -1697,10 +1697,11 @@ untouched. A socket that does not open (UDP 67 held by another process) is
 logged as `dhcp_interface_socket_not_added` and tried again, ever more slowly,
 at most five minutes apart. A changed address set still draws a reload (#4428).
 
-Kea 3.2.1 itself uses a full CPU core once an interface it has a socket on is
-set administratively down or removed, and goes on doing so after the interface
-is up again, until a DHCP packet arrives there or Kea reloads. A lost carrier
-(cable out) does not cause it.
+With its default event handler, Kea 3.2.1 uses a full CPU core once an
+interface it has a socket on is set administratively down or removed. The Kea
+image starts Kea with `KEA_EVENT_HANDLER_TYPE=poll` so that it does not (#6224):
+it logs one socket error for the interface and stays idle (see
+[Socket event handler](../drivers/DHCP_DRIVERS.md#socket-event-handler-6224)).
 
 ## 4e. DISCOVER-flood detection (#4737)
 
@@ -2296,12 +2297,13 @@ When two DHCP server containers serve the same pool, they must not hand the same
 
 Kea's load balancing decides which server *answers* a client. It does not decide which addresses that server may offer: with one shared pool, two new clients that arrive together can be offered the same address, and Kea's own manual requires the pool to be divided. The agent does this when it renders the config, so the pool in SpatiumDDI stays one pool, with one occupancy figure:
 
-- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address.
+- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address, over all the pools of a scope that have the same class restriction.
+- **Excluded ranges** are cut out first, and each part that is left is sliced on its own. A part of a single address cannot be sliced, so the single addresses take turns between the two servers, afresh in each block of 16 addresses (#6410). With every second address excluded, the first server offers one of them, the other server the next. Both work this out from the configuration, so there is nothing to set.
 - Why slices and not two halves: a server with one shared pool hands addresses out from the low end, so a pair that has been running has its leases there. Cut in two, the lower half would be full and the upper one empty right after the upgrade. With slices both servers keep about the same number of free addresses however full the pool is.
 - A server only chooses from its own slices when it answers a **DHCPDISCOVER**. A **DHCPREQUEST** (renew, rebind, or a client rebooting with the address it remembers) may use any of them, so a lease taken before the upgrade keeps its address.
 - In `partner-down` or maintenance the surviving server serves both shares and renews every lease.
 
-In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
+In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. **Changing an exclusion** can move the other single addresses of the same block of 16, and one or two addresses higher up that keep the totals level. A part that is divided or joined by the change is sliced afresh at its new size, so up to about half of its addresses can change server. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
 
 What this costs, compared with one shared pool:
 
@@ -2315,11 +2317,11 @@ What this costs, compared with one shared pool:
   | 100 | 75 % | 86 % | 4 |
   | 250 | 85 % | 91 % | 6 |
   | 1,000 | 90 % | 95 % | 13 |
-- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool you resize past one of the sizes above. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
+- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address, or none while that server has no free address in its share. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases whose address changed server because you resized a pool past one of the sizes above or changed an exclusion. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
 
 Pools that are **not** split:
 
-- A pool of one address. Both servers can offer it.
+- A single address that is the only one of its kind: a scope (or a class restriction within a scope) that serves one address in all. Both servers can offer it.
 - A pool you already divided by hand with a client class that is `HA_<server name>`, or that tests `member('HA_<server name>')`. It is rendered as you wrote it.
 - A pool restricted to a class SpatiumDDI cannot combine with the server's: a class with no match expression (assigned only by reservations), or a name that is not one of the group's classes or a Kea built-in. The agent logs `kea_ha_pool_not_split`, and two clients of that class can still be offered one address.
 

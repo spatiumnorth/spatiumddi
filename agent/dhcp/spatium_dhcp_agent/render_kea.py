@@ -1441,6 +1441,15 @@ def _multi_threading(server: dict[str, Any]) -> dict[str, Any]:
 # (``_ha_pool_slices``), so both keep about the same number of free addresses
 # at any fill level.
 #
+# Excluded ranges cut a pool into parts first (#6198), and each part is divided
+# on its own. A part of one address cannot be: the single addresses take turns
+# between the two servers instead, within each block of ``HA_TURN_BLOCK``
+# addresses (#6410). A larger part of an odd size leaves one address over, which
+# goes to a server by the bits of the part's first address. Where that leaves one
+# server more than one address ahead over all the pools of the same restriction
+# in the subnet, the topmost such addresses change hands (``_ha_odd_owners``).
+# Both servers work all of it out from the configuration alone.
+#
 # The split alone would renumber about half of an existing pool: a lease lies in
 # the other server's share as often as not, and Kea NAKs a renewal of an
 # address the client's classes do not allow. A DHCPREQUEST names the address it
@@ -1456,6 +1465,11 @@ HA_SHARE_CLASS_PREFIX = "SPATIUM_HA"
 # but every slice is a pool to Kea: with 2,000 scopes, 32 slices took 2.6 s to
 # reload and 166 MB, 16 took 1.6 s and 107 MB.
 HA_MAX_SLICES = 16
+# Single-address parts take turns within aligned blocks of this many addresses
+# (#6410). A block starts afresh, so editing the exclusions moves single
+# addresses in that block only; a larger block keeps the two more even as a pool
+# fills from the low end, and moves more.
+HA_TURN_BLOCK = 16
 # Classes Kea defines itself, which ``member()`` accepts.
 _KEA_BUILTIN_CLASSES = ("ALL", "KNOWN", "UNKNOWN", "BOOTP")
 
@@ -1537,7 +1551,9 @@ def _share_classes(
     return shares[0], shares[1]
 
 
-def _ha_pool_slices(start: int, end: int) -> list[tuple[int, int, int]]:
+def _ha_pool_slices(
+    start: int, end: int, odd: int | None = None
+) -> list[tuple[int, int, int]]:
     """``(first, last, server)`` runs covering ``start``-``end``, in address
     order; server 0 is the primary (#6262).
 
@@ -1548,6 +1564,8 @@ def _ha_pool_slices(start: int, end: int) -> list[tuple[int, int, int]]:
     addresses with their server unless the pool grows or shrinks past a width
     step. Where the ends leave one server more than one address ahead, the
     difference is taken from the top of the pool, the part handed out last.
+    ``odd`` is the server that gets the one address over of an odd-sized pool,
+    by default ``_ha_odd_owner(start)``; a pool of one address is that address.
     """
     size = end - start + 1
     width = 1 << max(0, (size - 1).bit_length() - (HA_MAX_SLICES.bit_length() - 1))
@@ -1558,9 +1576,8 @@ def _ha_pool_slices(start: int, end: int) -> list[tuple[int, int, int]]:
         runs.append((low, high, (low // width) % 2))
         low = high + 1
     counts = [sum(b - a + 1 for a, b, m in runs if m == server) for server in (0, 1)]
-    # Who gets the odd address of an odd-sized pool: by the bits of the start
-    # address, so that many small pools do not all favour one server.
-    odd = start.bit_count() % 2
+    if odd is None:
+        odd = _ha_odd_owner(start)
     wanted = [size // 2, size // 2]
     wanted[odd] += size % 2
     ahead = 0 if counts[0] > wanted[0] else 1
@@ -1584,6 +1601,51 @@ def _ha_pool_slices(start: int, end: int) -> list[tuple[int, int, int]]:
     return merged
 
 
+def _ha_odd_owner(number: int) -> int:
+    """0 (primary) or 1 by the parity of ``number``'s bits, not of ``number``:
+    with every second address excluded all that is left is even (or all odd),
+    and the bits still alternate."""
+    return number.bit_count() % 2
+
+
+def _ha_odd_owners(parts: list[tuple[int, int]]) -> dict[int, int]:
+    """For each odd-sized ``(start, end)`` part, keyed by its start, the server
+    that gets its one address over (#6410). A part of one address is that
+    address.
+
+    The single addresses of a block of ``HA_TURN_BLOCK`` take turns, and the
+    block's number says which server begins. A larger part goes by its first
+    address, so an odd-sized pool on its own is cut as before. Where that leaves
+    one server two or more addresses ahead over all of ``parts``, the topmost of
+    its odd addresses go to the other: parts of one address first, then larger
+    parts. The totals then differ by at most one. The order of ``parts`` does
+    not matter.
+    """
+    owners: dict[int, int] = {}
+    taken: dict[int, int] = {}
+    for start, end in sorted(parts):
+        if start == end:
+            block = start // HA_TURN_BLOCK
+            owners[start] = (_ha_odd_owner(block) + taken.get(block, 0)) % 2
+            taken[block] = taken.get(block, 0) + 1
+        elif (end - start) % 2 == 0:
+            owners[start] = _ha_odd_owner(start)
+    lead = sum(1 if server == 0 else -1 for server in owners.values())
+    ahead = 0 if lead > 0 else 1
+    movable = sorted((e > s, -s) for s, e in parts if owners.get(s) == ahead)
+    for _, negated in movable[: abs(lead) // 2]:
+        owners[-negated] = 1 - ahead
+    return owners
+
+
+def _pool_part(pool: dict[str, Any]) -> tuple[int, int]:
+    start, _, end = pool["pool"].partition("-")
+    return (
+        int(ipaddress.IPv4Address(start.strip())),
+        int(ipaddress.IPv4Address(end.strip())),
+    )
+
+
 def _split_pools_for_load_balancing(
     subnets: list[dict[str, Any]],
     rendered_classes: list[dict[str, Any]],
@@ -1592,9 +1654,12 @@ def _split_pools_for_load_balancing(
     """Cut every dynamic ``subnet4`` pool into slices that belong to the primary
     and the secondary in turn (#6262). Mutates both lists.
 
-    Both servers render the same slices, whichever of them this is. A pool of
-    one address cannot be cut and stays shared. Hot standby has one active
-    server and is left alone, as is DHCPv6, which has no HA (#1238).
+    Both servers render the same slices, whichever of them this is. The pools
+    of a subnet with the same restriction are balanced together, since they
+    serve the same clients: excluded ranges cut one pool into many (#6410).
+    Where they hold one address between them, it cannot be cut and stays on
+    both. Hot standby has one active server and is left alone, as is DHCPv6,
+    which has no HA (#1238).
     """
     names = _ha_active_names(failover)
     if names is None:
@@ -1605,29 +1670,34 @@ def _split_pools_for_load_balancing(
     classes.update({c["name"]: c for c in rendered_classes})
     split_any = False
     for subnet in subnets:
-        pools: list[dict[str, Any]] = []
+        groups: dict[str | None, list[tuple[int, int]]] = {}
         for pool in subnet.get("pools") or []:
-            start_text, _, end_text = pool["pool"].partition("-")
-            start = ipaddress.IPv4Address(start_text.strip())
-            end = ipaddress.IPv4Address(end_text.strip())
-            shares = (
-                _share_classes(pool.get("client-class"), names, classes)
-                if end > start
-                else None
-            )
-            if shares is None:
+            groups.setdefault(pool.get("client-class"), []).append(_pool_part(pool))
+        divided = {}
+        for restriction, parts in groups.items():
+            if sum(end - start + 1 for start, end in parts) < 2:
+                continue
+            shares = _share_classes(restriction, names, classes)
+            if shares is not None:
+                divided[restriction] = (shares, _ha_odd_owners(parts))
+        if not divided:
+            continue
+        split_any = True
+        pools: list[dict[str, Any]] = []
+        for pool in subnet["pools"]:
+            if pool.get("client-class") not in divided:
                 pools.append(pool)
                 continue
-            split_any = True
-            for low, high, server in _ha_pool_slices(int(start), int(end)):
+            shares, odd = divided[pool.get("client-class")]
+            start, end = _pool_part(pool)
+            for low, high, server in _ha_pool_slices(start, end, odd.get(start)):
                 part = {k: v for k, v in pool.items() if k != "client-class"}
                 part["pool"] = (
                     f"{ipaddress.IPv4Address(low)} - {ipaddress.IPv4Address(high)}"
                 )
                 part["client-classes"] = shares[server]
                 pools.append(part)
-        if pools:
-            subnet["pools"] = pools
+        subnet["pools"] = pools
     if split_any:
         known = {c["name"] for c in rendered_classes}
         rendered_classes.insert(0, request)
