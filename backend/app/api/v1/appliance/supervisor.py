@@ -221,7 +221,7 @@ from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
 from app.services.host_timezone import canonical_host_timezone
 from app.services.upgrades import shared_tags as upgrade_shared_tags
 from app.services.upgrades.safety import assert_no_upgrade_in_flight
-from app.services.upgrades.schema_rollback import check_release_can_run
+from app.services.upgrades.schema_rollback import check_release_can_run, explain_not_converged
 from app.services.upgrades.schema_rollback import enforce as enforce_schema_rollback
 
 logger = structlog.get_logger(__name__)
@@ -3222,7 +3222,10 @@ async def _supervisor_heartbeat(
         # Issue #183 Phase 4 — supervisor's local-k3s health summary.
         # Same overwrite-verbatim shape as role_health. Empty dict
         # is a meaningful signal (legacy compose; clear stale state).
-        row.cluster_health = dict(body.cluster_health)
+        # #6321 — a rolled-back slot's own firstboot cannot say why.
+        row.cluster_health = await explain_not_converged(
+            db, dict(body.cluster_health), row.installed_appliance_version
+        )
     if body.host_interfaces is not None:
         # #59 — host NICs for the appliance-vantage capture picker.
         # Overwrite verbatim (the supervisor sends the current host set

@@ -5344,11 +5344,13 @@ def _draw_confirm(console: Console, question: str, yes_selected: bool) -> None:
         body, box=SQUARE, border_style="yellow", padding=(1, 4),
         title="[bold yellow] Confirm [/bold yellow]",
         title_align="center",
-        width=min(64, console.size.width - 4),
+        width=min(76 if "\n" in question else 64, console.size.width - 4),
     )
 
     console.clear()
-    pad = max(console.size.height // 3, 1)
+    # A long question (#6321) starts higher, so its buttons stay on screen.
+    spare = console.size.height - len(console.render_lines(panel)) - 1
+    pad = max(min(console.size.height // 3, spare), 0)
     for _ in range(pad):
         console.print("")
     console.print(Align.center(panel))
@@ -6454,8 +6456,109 @@ def _run_recovery_cmd(
     return ok, why
 
 
+_CONTROL_API_DEPLOY = "spatium-control-spatiumddi-api"
+
+
+def _schema_kubectl(*args: str) -> str | None:
+    """``k3s kubectl -n spatium`` output, or None when it failed or hung."""
+    try:
+        proc = subprocess.run(
+            ["k3s", "kubectl", "-n", "spatium", "--request-timeout=20s", *args],
+            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+            env={**os.environ, "KUBECONFIG": "/etc/rancher/k3s/k3s.yaml"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def release_schema_check(version: str) -> dict:
+    """#6321 — can ``version`` run on this node's database? The API's own
+    check (#1227), run inside a running api or worker pod: the newer release
+    holds the migration tree, and the console has no API credential.
+
+    ``{"verdict": ...}`` with ``compatible`` / ``incompatible`` (plus
+    ``snapshot``, the pre-upgrade snapshot that goes back to it, or None),
+    ``unknown`` when nothing could answer, or ``none`` on a node that runs no
+    control plane, so has no database of its own."""
+    deploy = _schema_kubectl(
+        "get", "deployment", _CONTROL_API_DEPLOY, "--ignore-not-found", "-o", "name",
+    )
+    if deploy is not None and not deploy.strip():
+        return {"verdict": "none"}
+    for component in ("api", "worker"):
+        names = _schema_kubectl(
+            "get", "pods",
+            "-l", f"app.kubernetes.io/component={component},"
+            "app.kubernetes.io/instance=spatium-control",
+            "--field-selector=status.phase=Running",
+            "-o", "jsonpath={.items[*].metadata.name}",
+        )
+        for name in (names or "").split()[:2]:
+            out = _schema_kubectl(
+                "exec", name, "--",
+                "python", "-m", "app.services.upgrades.schema_rollback", version,
+            )
+            for line in (out or "").splitlines():
+                if not line.startswith("SCHEMA_CHECK "):
+                    continue
+                try:
+                    answer = json.loads(line.removeprefix("SCHEMA_CHECK "))
+                except ValueError:
+                    continue
+                if answer.get("verdict") in ("compatible", "incompatible"):
+                    return answer
+    return {"verdict": "unknown"}
+
+
+def _schema_checked_switch(
+    console: Console, slot: str, version: str | None, question: str, cmd: list[str]
+) -> tuple[str, list[str]]:
+    """#6321 — the question and command for moving to ``slot``, after asking
+    whether its release can run on the database.
+
+    When it cannot, the operator is told, and a switch to it is made the
+    default at once, as the web UI's rollback is: as a one-time trial it
+    could not converge, and whether it stayed depended on when the next
+    reboot came."""
+    if not version:
+        return question, cmd
+    console.clear()
+    console.print(f"Checking whether {version} can run on this database ...")
+    check = release_schema_check(version)
+    name = f"Slot {_slot_letter(slot)} ({version})"
+    if check.get("verdict") == "unknown":
+        return (
+            f"The database schema could not be checked. If a newer release "
+            f"migrated the database, {version} cannot run on it.\n\n{question}"
+        ), cmd
+    if check.get("verdict") != "incompatible":
+        return question, cmd
+    snapshot = check.get("snapshot")
+    finish = (
+        "To finish, put the pre-upgrade snapshot back (later changes are lost):\n"
+        f"{snapshot}\n"
+        "POST /api/v1/backup/pre-upgrade-snapshot/put-back\n"
+        "with confirm_filename and acknowledge_changes_lost: true"
+        if snapshot
+        else "No pre-upgrade snapshot fits this rollback."
+    )
+    if cmd[1] == "set-next-boot":
+        cmd = [cmd[0], "set-default", slot]
+        ask = (
+            f"Slot {_slot_letter(slot)} becomes the DEFAULT, not a one-time trial.\n"
+            "Go back anyway?"
+        )
+    else:
+        ask = "Commit it as the default anyway?"
+    return (
+        f"{name} CANNOT run on this database: a newer release migrated it, "
+        f"and its API will not start.\n\n{finish}\n\n{ask}"
+    ), cmd
+
+
 def do_slot_rollback(console: Console, state: "DashboardState", saved) -> None:
-    """P2.4 'b' — guarded A/B slot switch. In a trial boot: commit the trial
+    """P2.4 'b' — guarded, schema-checked (#6321) A/B switch. In a trial boot: commit the trial
     (set-default current). Otherwise: queue a ONE-SHOT trial of the inactive
     slot (set-next-boot — grub auto-reverts if it fails to boot). NEVER
     reboots; flashes "press F5" after a queued change and the reason after a
@@ -6481,7 +6584,11 @@ def do_slot_rollback(console: Console, state: "DashboardState", saved) -> None:
         q = (f"Trial-boot slot {_slot_letter(other)} ({other_ver}) on next reboot? "
              "(one-shot; auto-reverts if it fails)")
         cmd = ["spatium-upgrade-slot", "set-next-boot", other]
-    if not confirm_modal(console, q):
+    q, cmd = _schema_checked_switch(
+        console, cmd[2], state.slot_a_version if cmd[2] == "slot_a" else state.slot_b_version,
+        q, cmd,
+    )
+    if not confirm_modal(console, q, ttl=120.0 if "\n" in q else 30.0):
         return
     # #3169 — set-next-boot to the other slot first re-copies that slot's
     # baked image tarballs (~1 GB+) into k3s's images dir; 30 s killed it
