@@ -286,7 +286,11 @@ Administration → Identity next to Auth Providers (#5071). It lists, uploads,
 generates CSRs for, issues from Let's Encrypt (when the `security.certificates`
 module is on), activates and deletes certificates, and is the same on Docker
 Compose, Kubernetes and the appliance. Activating a certificate as the Web UI
-certificate is appliance-only. The entry shows to anyone who can read
+certificate is appliance-only, and happens only when asked for: **Activate** on
+a stored certificate, or **Use it as this appliance's Web UI certificate**
+(off by default) when uploading, pasting a signed certificate or issuing from
+Let's Encrypt. An API call that omits `activate` on upload, import or issue
+still activates. The entry shows to anyone who can read
 `certificate_store` (or `appliance`); the module gates only the Let's Encrypt
 client inside the page. DNS server groups pick their DoT / DoH / DoQ
 certificate from this store. Appliance → Fleet → Web UI Certificate keeps a
