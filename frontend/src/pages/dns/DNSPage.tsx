@@ -5553,7 +5553,7 @@ export function ZoneDetailView({
                 });
                 qc.invalidateQueries({ queryKey: ["dns-pools"] });
                 qc.invalidateQueries({
-                  queryKey: ["dns-zone-server-state", zone.id],
+                  queryKey: ["zone-server-state", group.id, zone.id],
                 });
               }}
               disabled={isFetching}
