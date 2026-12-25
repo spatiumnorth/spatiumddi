@@ -621,8 +621,8 @@ class CreateIPAddressArgs(BaseModel):
 
 
 async def _hostname_from_fqdn(
-    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs
-) -> tuple[CreateIPAddressArgs, str | None]:
+    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs, user: User
+) -> tuple[CreateIPAddressArgs, ValueRefusal | None]:
     """The args with the hostname an ``fqdn`` names, or why it names none (#3348).
 
     The REST create takes only a hostname and publishes ``<hostname>.<zone>``
@@ -633,6 +633,9 @@ async def _hostname_from_fqdn(
     ``fqdn`` outside the zone, or in a subnet with no zone, would be replaced
     by a different name (or by none), so it is refused, as is a hostname that
     names a different host than the ``fqdn``.
+
+    As elsewhere here, the zone is named only to a ``user`` who can read it,
+    and never in text stored on a request.
     """
     if not args.fqdn:
         return args, None
@@ -642,24 +645,36 @@ async def _hostname_from_fqdn(
     zone_id = await _resolve_effective_zone(db, subnet)
     zone = await db.get(DNSZone, zone_id) if zone_id else None
     if zone is None:
-        return args, (
+        no_zone = (
             f"fqdn {args.fqdn} cannot be published: subnet {subnet.network} has no "
             "DNS zone. Give a hostname without an fqdn."
         )
+        return args, ValueRefusal(no_zone, requester_text=no_zone)
+    shows_zone = not _PREVIEW_ZONE_FREE.get() and _can_read_target(user, "dns_zone", zone.id)
     zone_name = zone.name.rstrip(".").lower()
     if not args.fqdn.endswith("." + zone_name):
-        return args, (
+        unnamed = (
+            f"fqdn {args.fqdn} is not a name in the DNS zone bound to this subnet. "
+            "Give a hostname, or an fqdn in that zone."
+        )
+        named = (
             f"fqdn {args.fqdn} is not a name in {zone_name}, the DNS zone bound to "
             f"this subnet. Give a hostname, or an fqdn ending in .{zone_name}."
         )
+        return args, ValueRefusal(named if shows_zone else unnamed, requester_text=unnamed)
     hostname = args.fqdn[: -len(zone_name) - 1]
     # Names compare as DNS does (#5335): ``Web1`` and ``web1.<zone>`` are one
     # host, and the hostname keeps the case it was given.
     if args.hostname and args.hostname.lower() != hostname.lower():
-        return args, (
+        unnamed = (
+            f"hostname {args.hostname} and fqdn {args.fqdn} name different hosts. "
+            "Give one of them."
+        )
+        named = (
             f"hostname {args.hostname} and fqdn {args.fqdn} name different hosts: "
             f"the hostname gives {args.hostname}.{zone_name}. Give one of them."
         )
+        return args, ValueRefusal(named if shows_zone else unnamed, requester_text=unnamed)
     return args.model_copy(update={"hostname": args.hostname or hostname}), None
 
 
@@ -710,9 +725,9 @@ async def _preview_create_ip_address(
     if boundary is not None:
         return PreviewResult(ok=False, detail=boundary)
 
-    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args)
+    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args, user)
     if fqdn_err is not None:
-        return PreviewResult(ok=False, detail=fqdn_err)
+        return PreviewResult(ok=False, detail=str(fqdn_err))
 
     # Check for existing allocation — a non-blocking cue that apply
     # will likely 409. The preview deliberately doesn't reject; the
@@ -983,9 +998,9 @@ async def _validate_submit_create_ip_address(
     subnet = await db.get(Subnet, args.subnet_id)
     if subnet is None:  # preview already refused; defensive
         return
-    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args)
+    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args, user)
     if fqdn_err is not None:  # preview already refused; defensive
-        raise HTTPException(status_code=422, detail=fqdn_err)
+        raise HTTPException(status_code=422, detail=str(fqdn_err))
     assert_subnet_takes_addresses(subnet)
     assert_static_dhcp_has_mac(args.status, args.mac_address, args.duid, args.address)
     assert_not_boundary_address(subnet, args.address)
@@ -1053,9 +1068,9 @@ async def _apply_create_ip_address(
 
     # #3348 — an fqdn becomes the hostname that publishes it, re-resolved
     # against the zone as it is now, not as it was when the request was made.
-    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args)
+    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args, user)
     if fqdn_err is not None:
-        raise ValueError(fqdn_err)
+        raise fqdn_err
 
     # Re-check for existing allocation under the apply transaction.
     existing = (
