@@ -1,6 +1,8 @@
 [Unit]
 Description=SpatiumDDI live-mode banner (runs when boot cmdline has spatium-mode=live)
 ConditionKernelCommandLine=spatium-mode=live
+# #6472 — never give up: each shell the operator leaves is one restart.
+StartLimitIntervalSec=0
 # Same gate-on-getty@tty1 pattern as spatium-install.service. See
 # the long comment block there + the drop-in at
 # /etc/systemd/system/getty@tty1.service.d/spatium-mode-skip.conf
@@ -19,7 +21,11 @@ TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
 TTYVTDisallocate=yes
-Restart=on-failure
+# #6472 — ``shell`` execs a login shell, so leaving it ends the unit, with the
+# exit code of the last command typed. on-failure left tty1 black after a
+# clean exit (getty@tty1 is stopped above). Always: the screen comes back.
+Restart=always
+RestartSec=1
 
 [Install]
 WantedBy=multi-user.target

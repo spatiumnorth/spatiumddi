@@ -32,7 +32,8 @@ mkdir -p "$BUILDROOT/etc/systemd/system/multi-user.target.wants"
 #
 # Alt+F2..F6 still spawn getty on demand via systemd-logind's NAutoVTs
 # (Debian default = 6), so the operator always has a shell escape hatch
-# even when spatium-console is on tty1.
+# even when spatium-console is on tty1. On the live ISO that needs
+# ``noautologin`` on the kernel line (scripts/wrap-iso.sh, #6472).
 # Install + Live mode services are kept WantedBy=multi-user.target
 # but gate themselves with ConditionKernelCommandLine=spatium-mode=…
 # so only one runs per boot, depending on the GRUB menu choice.
@@ -323,6 +324,8 @@ echo 'kernel.randomize_va_space = 2' > "$BUILDROOT/etc/sysctl.d/99-spatiumddi.co
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-firstboot"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-stack-status"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-install"
+# ExecStart of spatium-install.service (#6472).
+chmod 0755 "$BUILDROOT/usr/local/bin/spatium-install-console"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-live-banner"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-live-bootstrap"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-slot-upgrade"
