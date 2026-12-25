@@ -9427,6 +9427,9 @@ class ZoneTemplateParameter(BaseModel):
     default: Any = None
     placeholder: str | None = None
     hint: str | None = None
+    #: The text becomes a record's target name, relative to the zone unless it
+    #: ends with a dot (#6425).
+    name_target: bool = False
 
 
 class ZoneTemplate(BaseModel):
@@ -10233,6 +10236,7 @@ async def list_zone_templates(_: CurrentUser) -> ZoneTemplateCatalog:
                             "default": p.default,
                             "placeholder": p.placeholder,
                             "hint": p.hint,
+                            "name_target": p.key in t.name_target_keys,
                         }
                         for p in t.parameters
                     ],

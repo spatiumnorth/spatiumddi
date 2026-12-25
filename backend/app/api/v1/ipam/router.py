@@ -36,6 +36,7 @@ from app.core.dns_names import (
     host_in_zone_error,
     host_in_zone_error_for_user,
     publishable_host_owner_error,
+    same_dns_name,
     validate_fqdn,
     validate_host_label,
     validate_hostname,
@@ -12303,7 +12304,9 @@ async def update_address(
     # hostname, MAC and zone on every Save, so presence alone re-ran every
     # collision check and an untouched Save of a row that already shared a MAC
     # or hostname (stored with a confirmation) was refused again (#2467).
-    hostname_changed = "hostname" in touched and (body.hostname or None) != (ip.hostname or None)
+    # A new case of the same name is no DNS rename (#5335): nothing to collide
+    # with, hold or publish.
+    hostname_changed = "hostname" in touched and not same_dns_name(body.hostname, ip.hostname)
     zone_changed = (
         "dns_zone_id" in touched
         and (uuid.UUID(body.dns_zone_id) if body.dns_zone_id else None) != ip.forward_zone_id
@@ -12521,12 +12524,13 @@ async def update_address(
         and not dns_zone_explicit
         and not extras_changed
         and ip.forward_zone_id is None
-        and not (old["hostname"] != ip.hostname)
+        and same_dns_name(old["hostname"], ip.hostname)
     ):
-        # An address with no forward zone and an unchanged hostname has no DNS
+        # An address with no forward zone that keeps its DNS name has no DNS
         # presence to keep in step — an untouched Save must not resolve the
         # subnet's zone and publish the A / PTR an operator removed with "None"
-        # (#2466). A *changed* hostname still falls through to the sync below.
+        # (#2466), and neither must a change of case (#6424). A new name still
+        # falls through to the sync below.
         pass
     elif subnet and ("hostname" in changes or dns_zone_explicit or extras_changed):
         # zone_cleared is handled above, so an explicit zone here is a real

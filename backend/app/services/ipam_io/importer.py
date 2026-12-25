@@ -37,7 +37,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake
-from app.core.dns_names import validate_fqdn, validate_hostname
+from app.core.dns_names import same_dns_name, validate_fqdn, validate_hostname
 from app.models.audit import AuditLog
 from app.models.dns import DNSZone
 from app.models.ipam import (
@@ -1654,6 +1654,7 @@ async def commit_address_import(
     subnet-wide write).
     """
     from app.api.v1.ipam.router import (
+        _has_host_records,
         _sync_dns_record,
         _update_blocks_utilization,
         _update_utilization,
@@ -1829,7 +1830,19 @@ async def commit_address_import(
                         )
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-                elif had_hostname and "hostname" in fields:
+                elif (
+                    had_hostname
+                    and "hostname" in fields
+                    # #6421 — an address that is out of DNS stays out of it
+                    # unless the file renames it or names its zone.
+                    and not (
+                        same_dns_name(old_snapshot["hostname"], existing_ip.hostname)
+                        and existing_ip.forward_zone_id is None
+                        and not existing_ip.extra_zone_ids
+                        and not await _has_host_records(db, existing_ip)
+                        and _fqdn_zone(row, existing_ip.hostname, zone_names)[0] is None
+                    )
+                ):
                     # Hostname changed — republish (sync handles update via re-create).
                     try:
                         _count_dns_sync(

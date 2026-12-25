@@ -6831,6 +6831,9 @@ export interface ZoneTemplateParameter {
   default: string | null;
   placeholder: string | null;
   hint: string | null;
+  /** The text becomes a name target (SRV / MX / CNAME), relative to the zone
+   * without a final dot (#6425). */
+  name_target: boolean;
 }
 
 export interface ZoneTemplate {

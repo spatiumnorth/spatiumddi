@@ -15,7 +15,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._mac import canonicalize_mac
 from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
-from app.core.dns_names import validate_optional_hostname
+from app.core.dns_names import hostname_text, same_dns_name, validate_optional_hostname
 from app.core.json_equality import json_equal
 from app.core.permissions import (
     require_resource_permission,
@@ -201,9 +201,10 @@ def _comparable(field: str, v: Any) -> Any:
 
     Spellings of one value compare equal: a MAC in any case or separator, an
     address in any IP notation (the column is INET, so it reads back as an
-    ``ipaddress`` object), a hostname with or without its root dot or capitals,
+    ``ipaddress`` object), a hostname with or without its root dot,
     a DUID with or without separators, and ``None`` / ``""`` for the optional
-    text fields.
+    text fields. A hostname's capitals are part of the value: it is stored as
+    typed (#5335), so a new case is a change (#6423).
     """
     if v is None or (isinstance(v, str) and v.strip() == ""):
         return None
@@ -217,7 +218,7 @@ def _comparable(field: str, v: Any) -> Any:
     if field == "duid":
         return norm_duid(text)
     if field == "hostname":
-        return text.rstrip(".").lower()
+        return hostname_text(text)
     return text
 
 
@@ -385,7 +386,9 @@ async def update_static(
         )
         if name_err is not None:
             raise HTTPException(status_code=422, detail=name_err)
-    if {"hostname", "ip_address"} & changes.keys():
+    # A new case of the same name moves no record, so no CNAME can be in its way.
+    renamed = "hostname" in changes and not same_dns_name(st.hostname, changes["hostname"])
+    if renamed or "ip_address" in changes:
         cname_err = await static_hostname_cname_error(
             db, scope, changes.get("hostname", st.hostname), new_ip, user=user
         )

@@ -2230,6 +2230,13 @@ bound to other zones is refused with 403. The preview classifies each record:
 | `conflict` | A CNAME clash at that name (RFC 2181 §10.1, the rule the record API applies), or a second `v=spf1` / `v=DMARC1` / `v=STSv1` / `v=TLSRPTv1` TXT at a name that already holds a different one. Shown with the existing record; never overwritten. |
 | `unsupported` | A DNS server in the zone's group cannot carry it (for example CAA on a provider without it), or it is a LUA record and the caller is not a superadmin. |
 
+A parameter that becomes a record's target name (the domain controller's
+host name, the mail server, the policy web host) follows the zone-file rule:
+without a final dot it is relative to the zone. Both template dialogs show
+under such a field where it will point, and offer **Add the dot** for a dotted
+name without one (#6425). The catalog marks these parameters `name_target`.
+The API takes the value as typed.
+
 Apply refuses with a 409 listing the problems while any record is a
 `conflict` or `unsupported`, unless `skip_conflicts` is true, which writes the
 `add` records and leaves the rest alone. Every record goes through the record
