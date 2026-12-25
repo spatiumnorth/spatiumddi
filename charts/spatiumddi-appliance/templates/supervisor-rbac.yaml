@@ -159,6 +159,16 @@ rules:
   - apiGroups: ["apps"]
     resources: ["replicasets", "controllerrevisions"]
     verbs: ["list", "delete"]
+    # #6325 — k8s_api.repair_join_blocked_primary: while a CloudNativePG
+    # replica ``join`` Job is unfinished the operator creates no pod, so a Job
+    # whose pod cannot start keeps an evicted primary down. One control-plane
+    # node's supervisor deletes that Job (names are per instance, so resourceNames
+    # cannot pin them); the half-made claim it leaves goes, once the primary is
+    # Ready again, through the persistentvolumeclaims rule above. Namespaced
+    # to spatium.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["list", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -18,6 +18,7 @@ import type { DNSServer } from "@/lib/api";
 
 const createServer = vi.fn();
 const updateServer = vi.fn();
+const testWindows = vi.fn();
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
@@ -34,6 +35,7 @@ vi.mock("@/lib/api", async () => {
       listServers: () => Promise.resolve([STORED]),
       createServer: (...a: unknown[]) => createServer(...a),
       updateServer: (...a: unknown[]) => updateServer(...a),
+      testWindowsCredentials: (...a: unknown[]) => testWindows(...a),
     },
   };
 });
@@ -167,5 +169,70 @@ describe("a changed WinRM port asks for the stored password", () => {
     await screen.findByText("WinRM Port", { selector: "label" });
     move("");
     expect(password().required).toBe(false);
+  });
+});
+
+describe("Test Connection tests what the dialog shows (#6300)", () => {
+  const password = () => control<HTMLInputElement>("Password");
+  const button = () =>
+    screen.getByRole<HTMLButtonElement>("button", { name: "Test Connection" });
+  const press = async () => {
+    testWindows.mockResolvedValue({ ok: true, message: "reached" });
+    fireEvent.click(button());
+    await waitFor(() => expect(testWindows).toHaveBeenCalled());
+    return testWindows.mock.calls[0][0];
+  };
+  const shown = {
+    winrm_port: 5986,
+    transport: "credssp",
+    use_tls: true,
+    verify_tls: true,
+  };
+
+  it("an untouched dialog sends the stored settings and no secret", async () => {
+    ui(STORED);
+    await screen.findByText("WinRM Port", { selector: "label" });
+    expect(await press()).toEqual({
+      host: STORED.host,
+      server_id: "s1",
+      credentials: shown,
+    });
+    expect(screen.getByText("will use stored credentials")).toBeTruthy();
+  });
+
+  it("sends the changed transport and TLS boxes", async () => {
+    ui(STORED);
+    await screen.findByText("WinRM Port", { selector: "label" });
+    fireEvent.change(transport(), { target: { value: "ntlm" } });
+    expect((await press()).credentials).toEqual({
+      ...shown,
+      transport: "ntlm",
+    });
+  });
+
+  it("another port waits for the password, then uses the stored user name", async () => {
+    ui(STORED);
+    await screen.findByText("WinRM Port", { selector: "label" });
+    fireEvent.change(port(), { target: { value: "8099" } });
+    expect(password().required).toBe(true);
+    expect(button().disabled).toBe(true);
+    expect(screen.queryByText("will use stored credentials")).toBeNull();
+    fireEvent.change(password(), { target: { value: "typed" } });
+    expect(button().disabled).toBe(false);
+    expect(screen.getByText("will use the stored user name")).toBeTruthy();
+    expect(await press()).toEqual({
+      host: STORED.host,
+      server_id: "s1",
+      credentials: { ...shown, winrm_port: 8099, password: "typed" },
+    });
+  });
+
+  it("a less strict certificate check waits for the password too", async () => {
+    ui(STORED);
+    await screen.findByText("WinRM Port", { selector: "label" });
+    fireEvent.click(verifyTls());
+    expect(button().disabled).toBe(true);
+    fireEvent.change(password(), { target: { value: "typed" } });
+    expect((await press()).credentials.verify_tls).toBe(false);
   });
 });
