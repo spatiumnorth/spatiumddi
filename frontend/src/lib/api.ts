@@ -11864,7 +11864,7 @@ export const authApi = {
       .then((r) => r.data),
   /** #1354 — start the forced IdP re-login an OIDC / SAML account needs
    *  before `mfaEnrollBegin`. Navigate the browser to `authorize_url`; it
-   *  returns to /account?mfa_reauth=ok|failed. */
+   *  returns to /account?mfa_reauth=ok|failed|no_password. */
   mfaEnrollReauth: () =>
     api
       .post<{ authorize_url: string }>("/auth/mfa/enroll/reauth")

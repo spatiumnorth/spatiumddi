@@ -29,6 +29,7 @@ from app.core.auth.radius import RADIUSServiceError, authenticate_radius
 from app.core.auth.saml import (
     SAMLConfig,
     SAMLServiceError,
+    is_no_authn_context,
     sp_metadata_xml,
 )
 from app.core.auth.saml import (
@@ -1867,6 +1868,8 @@ _LOGIN_ERROR_REASONS = frozenset(
         "saml_state_mismatch",
         "saml_assertion_rejected",
         "saml_rejected",
+        "saml_idp_refused",
+        "saml_response_unreadable",
         # Either redirect flow, for an account an admin disabled (#1242)
         "account_disabled",
         # Fallback
@@ -1905,11 +1908,22 @@ _ENROL_FLOW_PURPOSE = "mfa_enrol"
 _ACCOUNT_PATH = "/account"
 
 
-def _enrol_reauth_redirect(ok: bool) -> RedirectResponse:
-    """Back to the Account page. Both targets are literals: no IdP- or
-    exception-supplied string reaches the URL (CWE-601, as ``_login_error_redirect``)."""
-    target = f"{_ACCOUNT_PATH}?mfa_reauth={'ok' if ok else 'failed'}"
-    return RedirectResponse(target, status_code=302)
+# The IdP cannot sign the user in again with a password, which the SAML step-up
+# demands: its own audit reason and Account page text.
+_ENROL_NO_PASSWORD_REASON = "password_sign_in_unavailable"
+
+
+def _enrol_reauth_redirect(reason: str | None) -> RedirectResponse:
+    """Back to the Account page; ``reason`` is why the step-up failed, or None.
+    Every target is a literal: no IdP- or exception-supplied string reaches the
+    URL (CWE-601, as ``_login_error_redirect``)."""
+    if reason is None:
+        outcome = "ok"
+    elif reason == _ENROL_NO_PASSWORD_REASON:
+        outcome = "no_password"
+    else:
+        outcome = "failed"
+    return RedirectResponse(f"{_ACCOUNT_PATH}?mfa_reauth={outcome}", status_code=302)
 
 
 class MfaEnrolReauthResponse(BaseModel):
@@ -2041,7 +2055,7 @@ async def _complete_enrol_reauth(
     await db.commit()
     if reason is not None:
         logger.warning("mfa_enrol_reauth_refused", provider=provider.name, reason=reason)
-    return _enrol_reauth_redirect(reason is None)
+    return _enrol_reauth_redirect(reason)
 
 
 @router.get("/{provider_id}/authorize")
@@ -2337,8 +2351,13 @@ async def _saml_enrol_callback(
                 raise SAMLServiceError("assertion has already been used")
             result = consumed.result
         except SAMLServiceError as exc:
-            logger.warning("saml_enrol_reauth_failed", provider=provider.name, error=str(exc))
-            failure = "idp_rejected"
+            logger.warning(
+                "saml_enrol_reauth_failed",
+                provider=provider.name,
+                error=str(exc),
+                idp_status=list(exc.idp_status),
+            )
+            failure = _ENROL_NO_PASSWORD_REASON if is_no_authn_context(exc) else "idp_rejected"
     return await _complete_enrol_reauth(
         db, request, provider, flow, identity=result, failure=failure
     )
@@ -2412,7 +2431,12 @@ async def saml_callback(
                 "already been used to sign in"
             )
     except SAMLServiceError as exc:
-        logger.warning("saml_assertion_rejected", provider=provider.name, error=str(exc))
+        logger.warning(
+            "saml_assertion_rejected",
+            provider=provider.name,
+            error=str(exc),
+            idp_status=list(exc.idp_status),
+        )
         db.add(
             AuditLog(
                 user_display_name="<unknown>",
@@ -2424,11 +2448,15 @@ async def saml_callback(
                 resource_id=str(provider.id),
                 resource_display=provider.name,
                 result="error",
-                new_value={"reason": "saml_rejected", "detail": str(exc)[:500]},
+                new_value={
+                    "reason": "saml_rejected",
+                    "detail": str(exc)[:500],
+                    **({"idp_status": list(exc.idp_status)} if exc.idp_status else {}),
+                },
             )
         )
         await db.commit()
-        return _login_error_redirect("saml_assertion_rejected")
+        return _login_error_redirect(exc.login_error)
 
     try:
         user = await sync_external_user(db, provider, consumed.result)

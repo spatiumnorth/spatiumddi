@@ -27,6 +27,7 @@ from app.core.auth.ldap import test_connection as ldap_test_connection
 from app.core.auth.oidc import invalidate_caches as oidc_invalidate_caches
 from app.core.auth.oidc import probe_discovery as oidc_probe_discovery
 from app.core.auth.radius import test_connection as radius_test_connection
+from app.core.auth.saml import SAMLServiceError, check_saml_settings
 from app.core.auth.saml import probe_metadata as saml_probe_metadata
 from app.core.auth.tacacs import test_connection as tacacs_test_connection
 from app.core.crypto import decrypt_dict, encrypt_dict
@@ -175,6 +176,24 @@ def _mapping_to_response(m: AuthGroupMapping, group_name: str) -> MappingRespons
     )
 
 
+def _check_saml(
+    config: dict[str, Any],
+    secrets: dict[str, Any] | None,
+    *,
+    old_config: dict[str, Any] | None = None,
+    old_secrets_encrypted: bytes | None = None,
+) -> None:
+    try:
+        check_saml_settings(
+            config,
+            secrets,
+            old_config=old_config,
+            old_secrets_encrypted=old_secrets_encrypted,
+        )
+    except SAMLServiceError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 async def _get_provider_or_404(db: DB, provider_id: uuid.UUID) -> AuthProvider:
     p = await db.get(AuthProvider, provider_id)
     if p is None:
@@ -219,6 +238,8 @@ async def create_provider(body: ProviderCreate, db: DB, user: SuperAdmin) -> Pro
     existing = await db.execute(select(AuthProvider).where(AuthProvider.name == body.name))
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(status_code=409, detail="A provider with that name already exists")
+    if body.type == "saml":
+        _check_saml(body.config, body.secrets or {})
 
     provider = AuthProvider(
         name=body.name.strip(),
@@ -278,7 +299,24 @@ _SECRET_DESTINATION_KEYS = (
 async def update_provider(
     provider_id: uuid.UUID, body: ProviderUpdate, db: DB, user: SuperAdmin
 ) -> ProviderResponse:
+    """Update a provider. ``config`` is replaced whole.
+
+    SAML: changing ``config.nameid_format`` on a provider that has signed
+    users in changes the identifier the IdP sends for them. Their accounts no
+    longer match and their next sign-in is refused (``username_collision``)
+    until an administrator links each account to the provider again (where the
+    username is the NameID itself, a second account is created instead). The
+    IdP also needs the new SP metadata.
+    """
     provider = await _get_provider_or_404(db, provider_id)
+    if provider.type == "saml" and (body.config is not None or body.secrets is not None):
+        old_config = provider.config or {}
+        _check_saml(
+            old_config if body.config is None else body.config,
+            body.secrets,
+            old_config=old_config,
+            old_secrets_encrypted=provider.secrets_encrypted,
+        )
 
     if body.config is not None:
         # Config is replaced whole. The stored bind password / client secret /
