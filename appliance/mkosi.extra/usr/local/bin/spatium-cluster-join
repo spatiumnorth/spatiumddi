@@ -213,6 +213,27 @@ drop_pod_port_rules() {
     done
 }
 
+# #6385: take down the networks of those same pods. A pod has a network
+# namespace of its own (cni-<id>), with an address and a link to the bridge
+# cni0, and loses all of it when containerd tears the pod down. Every join and
+# every leave left them behind until the node was rebooted, and the cluster that
+# came next handed the same addresses out again. Such an address had two owners,
+# and the node talks to the one it heard from first.
+#
+# The link goes first. A pod's own processes outlive its shim until the next
+# kubelet ends them, and the namespace lives as long as one of them runs, with a
+# name or without. With its link gone, nothing answers for the address.
+#
+# A containerd that still knows these pods (a join driven again, a failed join
+# rolled back) finds no namespace for them, as after a reboot, and replaces them.
+drop_pod_networks() {
+    local ns
+    for ns in $(ip netns list 2>/dev/null | awk '$1 ~ /^cni-/ { print $1 }'); do
+        ip -n "$ns" link delete eth0 2>/dev/null || true
+        ip netns delete "$ns" 2>/dev/null || true
+    done
+}
+
 # Clean the k3s runtime before a (re)start. k3s's `systemctl stop`
 # notoriously leaves orphaned containerd-shim processes behind (this is
 # exactly why upstream ships k3s-killall.sh — which the appliance does
@@ -230,6 +251,7 @@ clean_k3s_runtime() {
     pkill -9 -f 'containerd-shim' 2>/dev/null || true
     pkill -9 -f 'k3s/data' 2>/dev/null || true
     drop_pod_port_rules
+    drop_pod_networks
     # Unmount stale kubelet pod + k3s mounts so the next start sees a
     # clean tree (longest paths first).
     awk '$2 ~ "/var/lib/kubelet/pods|/run/k3s|/var/lib/rancher/k3s" {print $2}' /proc/mounts \
