@@ -18,6 +18,7 @@ the *state-machine* invariants (a request only ever transitions out of
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -72,6 +73,16 @@ class ChangeRequestStateError(Exception):
     """
 
 
+# A code span, kept as its content, or a pair of bold marks. One pass, so a
+# ``*`` inside a code span (a wildcard record name) is never read as a mark.
+_MARKDOWN_MARKS = re.compile(r"`([^`]*)`|\*\*(.+?)\*\*")
+
+
+def _plain_text(text: str) -> str:
+    """A preview's Markdown as plain words, as the Requests page draws it."""
+    return _MARKDOWN_MARKS.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), text)
+
+
 def _audit(
     db: AsyncSession,
     *,
@@ -81,8 +92,11 @@ def _audit(
     cr: ChangeRequest,
     old_value: dict[str, Any] | None = None,
     new_value: dict[str, Any] | None = None,
+    error: str | None = None,
 ) -> None:
     """Append an ``audit_log`` row for a change-request transition.
+
+    ``error`` marks the transition as failed (#6504).
 
     ``user`` is the actor (None only for the system-driven expiry sweep,
     which records a synthetic ``system`` actor). ``request`` is None for the
@@ -105,9 +119,12 @@ def _audit(
             action=action,
             resource_type="change_request",
             resource_id=str(cr.id),
-            resource_display=cr.resource_display,
+            # Plain words, also for a request stored before (#6504).
+            resource_display=_plain_text(cr.resource_display),
             old_value=old_value,
             new_value=new_value,
+            result="error" if error else "success",
+            error_detail=error,
         )
     )
 
@@ -175,7 +192,7 @@ async def create_change_request(
         operation=operation,
         resource_type=resource_type,
         resource_id=resource_id,
-        resource_display=resource_display,
+        resource_display=_plain_text(resource_display),
         args=args,
         preview_text=preview_text,
         risk_reason=risk_reason,
@@ -583,6 +600,7 @@ async def mark_failed(
             "requested_by": str(requester_id) if requester_id is not None else None,
         },
         new_value={"state": "failed", "error": audit_error or error},
+        error=audit_error or error,
     )
     logger.warning(
         "change_request.failed",
