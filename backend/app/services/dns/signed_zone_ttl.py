@@ -187,7 +187,9 @@ def _moved_under_the_limit(session: Session, zone: DNSZone) -> bool:
     return not before or session.execute(_bind9_query(before[0])).first() is None
 
 
-def _check_record(session: Session, rec: DNSRecord, *, new: bool) -> None:
+def _check_record(
+    session: Session, rec: DNSRecord, *, new: bool, limited: dict[uuid.UUID, bool]
+) -> None:
     ttl = rec.ttl
     if ttl is None or ttl <= SIGNED_ZONE_TTL_MAX or rec.deleted_at is not None:
         return
@@ -195,11 +197,11 @@ def _check_record(session: Session, rec: DNSRecord, *, new: bool) -> None:
     if not (new or restored or _changed(rec, "ttl")):
         return
     zone = session.get(DNSZone, rec.zone_id) if rec.zone_id else rec.zone
-    if (
-        zone is None
-        or not zone.dnssec_enabled
-        or session.execute(_bind9_query(zone.group_id)).first() is None
-    ):
+    if zone is None or not zone.dnssec_enabled:
+        return
+    if zone.group_id not in limited:
+        limited[zone.group_id] = session.execute(_bind9_query(zone.group_id)).first() is not None
+    if not limited[zone.group_id]:
         return
     machine = bool(rec.auto_generated or rec.pool_member_id or rec.import_source == _MIRROR_SOURCE)
     if machine and (new or restored):
@@ -229,12 +231,17 @@ def check_flush(session: Session) -> None:
     """``before_flush``: refuse (or cap) what would leave a signed zone with
     a TTL named does not load. Only rows being written are looked at, so a
     zone already over the limit still takes every unrelated change."""
-    zones = [o for o in (*session.new, *session.dirty) if isinstance(o, DNSZone)]
-    records = [o for o in (*session.new, *session.dirty) if isinstance(o, DNSRecord)]
+    # Read once: ``session.new`` builds a new set each time, which made a
+    # flush of n records cost n * n.
+    pending = session.new
+    written = (*pending, *session.dirty)
+    zones = [o for o in written if isinstance(o, DNSZone)]
+    records = [o for o in written if isinstance(o, DNSRecord)]
     if not zones and not records:
         return
+    limited: dict[uuid.UUID, bool] = {}
     with session.no_autoflush:
         for zone in zones:
-            _check_zone(session, zone, new=zone in session.new)
+            _check_zone(session, zone, new=zone in pending)
         for rec in records:
-            _check_record(session, rec, new=rec in session.new)
+            _check_record(session, rec, new=rec in pending, limited=limited)

@@ -13,6 +13,7 @@ at the limit instead of failing.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -28,7 +29,7 @@ from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.ai.operations import get_operation
 from app.services.dns.ddns import apply_ddns_for_lease
 from app.services.dns.pull_from_server import _additive_import
-from app.services.dns.signed_zone_ttl import mirror_ttl_cap
+from app.services.dns.signed_zone_ttl import check_flush, mirror_ttl_cap
 
 DAY = 86400
 
@@ -567,7 +568,9 @@ async def test_sheet_row_that_keeps_its_long_ttl_is_still_taken(
 ) -> None:
     _, headers = await _admin(db_session)
     zone, _server = await _over(db_session, "bind9")
-    old = (await db_session.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalar_one()
+    old = (
+        await db_session.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
+    ).scalar_one()
     # Only the comment of ``old`` changes; its TTL stays. The id names the row,
     # as in an exported sheet.
     sheet = (
@@ -588,3 +591,23 @@ async def test_sheet_row_that_keeps_its_long_ttl_is_still_taken(
     errors = body["errors"]
     assert [e["name"] for e in errors] == ["new"], body
     assert "86400" in errors[0]["reason"], body
+
+
+def test_the_flush_check_reads_the_new_set_once() -> None:
+    """``Session.new`` builds a set on every read: read per record, a flush of
+    5,000 records spent two seconds here."""
+
+    class Pending:
+        reads = 0
+        dirty: tuple = ()
+        no_autoflush = contextlib.nullcontext()
+
+        @property
+        def new(self) -> list[DNSRecord]:
+            self.reads += 1
+            return [DNSRecord(name=f"r{i}", ttl=300) for i in range(50)]
+
+    session = Pending()
+    check_flush(session)  # type: ignore[arg-type]
+
+    assert session.reads == 1
