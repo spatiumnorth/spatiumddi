@@ -16,7 +16,7 @@ and offline-resilience spec.
 | `CACHE_DIR` | State directory (default `/var/lib/spatium-dhcp-agent`) |
 | `KEA_CONFIG_PATH` | Kea dhcp4 config path (default `/etc/kea/kea-dhcp4.conf`) |
 | `KEA_CONTROL_SOCKET` | Kea control unix socket (default `/run/kea/kea4-ctrl-socket`) |
-| `KEA_LEASE_FILE` | Kea memfile leases path (default `/var/lib/kea/kea-leases4.csv`) |
+| `KEA_LEASE_FILE` | Kea memfile DHCPv4 leases path (default `/var/lib/kea/kea-leases4.csv`). The DHCPv6 file is beside it: `leases4` in the file name becomes `leases6`, and a name without it gets `-v6` before the extension (`dhcp.csv` → `dhcp-v6.csv`) |
 | `LONGPOLL_TIMEOUT` | Seconds the control plane holds a long-poll (default `30`) |
 | `HEARTBEAT_INTERVAL` | Seconds between heartbeats (default `30`) |
 | `AGENT_GROUP` | Optional DHCP server group a NEW server row joins at registration. An agent on an appliance joins the group its appliance is assigned instead (#3202) |

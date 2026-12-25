@@ -40,6 +40,7 @@ from .heartbeat import (
     heartbeat_once,
     next_heartbeat_delay,
     read_lifecycle_state,
+    repair_join_blocked_primary,
 )
 from .k8s_proxy import start_proxy_thread
 from .identity import (
@@ -552,6 +553,12 @@ def main() -> int:
             liveness_path.touch()
         except OSError as exc:
             log.warning("supervisor.liveness.touch_failed", error=str(exc))
+        # #6325 — before, and whatever becomes of, the heartbeat: when this is
+        # needed the database is down and no heartbeat is answered.
+        try:
+            repair_join_blocked_primary(log)
+        except Exception as exc:  # noqa: BLE001 — never fatal to the loop
+            log.warning("supervisor.postgres_primary_repair_crashed", error=str(exc))
         appliance_id = load_appliance_id(cfg.state_dir)
         # #272 Phase 1 — retry the register path each loop iteration
         # while we haven't successfully registered. Catches the

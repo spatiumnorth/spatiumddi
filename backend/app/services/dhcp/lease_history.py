@@ -122,6 +122,19 @@ class RecordedLeaseEnds:
         if latest is None or _utc(expired_at) > latest:
             self._latest_end[key] = _utc(expired_at)
 
+    def holds_start(
+        self,
+        server_id: Any,
+        ip: Any,
+        mac: Any,
+        duid: str | None,
+        iaid: int | None,
+        started_at: datetime,
+    ) -> bool:
+        """Is the end of the lease that started at ``started_at`` recorded?"""
+        key = _key(server_id, ip, mac, duid, iaid)
+        return _utc(started_at) in self._starts.get(key, ())
+
     def holds(self, lease: DHCPLease, *, mac: str | None = None) -> bool:
         """Is the end of ``lease`` (as it stands) already recorded?"""
         key = _key(
