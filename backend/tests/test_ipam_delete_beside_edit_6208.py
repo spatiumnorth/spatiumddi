@@ -264,9 +264,13 @@ async def test_edit_of_an_address_a_running_delete_takes(
             router.IPAddressBulkDeleteRequest(ip_ids=ids, permanent=kind == "bulk"), user, db
         )
 
-    # Held at the delete's second ``db.delete``: it is part of the way through,
-    # and one address at least is still to go. Both are edited in turn.
-    race.hold(AsyncSession, "delete", nth=2)
+    # Held part of the way through. A permanent delete and a purge delete in
+    # sets, so at the mark between the records and the addresses; marking
+    # orphans still works row by row, so at its second ``db.delete``.
+    if kind == "bulk-orphan":
+        race.hold(AsyncSession, "delete", nth=2)
+    else:
+        race.hold(router, "mark_bundles_dirty")
 
     async def _edit(db: AsyncSession, user: User) -> Any:
         return await edit(ids[1])(db, user)

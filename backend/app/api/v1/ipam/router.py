@@ -98,6 +98,7 @@ from app.services.dns.alias_targets import (
     hand_edited_values,
     host_names,
 )
+from app.services.dns.bundle_dirty import mark_bundles_dirty
 from app.services.dns.ddns import (
     EffectiveDDNS,
     resolve_effective_ddns,
@@ -3175,14 +3176,28 @@ async def _purge_withdrawn_aliases(db: AsyncSession, ip_ids: list[uuid.UUID]) ->
         )
 
 
-async def _delete_in_batches(db: AsyncSession, rows: Sequence[DNSRecord | IPAddress]) -> None:
-    """``db.delete`` the rows and flush them ``DELETE_BATCH`` at a time, in id
-    order, the order one flush of them all would take them in."""
-    ordered = sorted(rows, key=lambda r: r.id)
-    for i in range(0, len(ordered), DELETE_BATCH):
-        for row in ordered[i : i + DELETE_BATCH]:
-            await db.delete(row)
-        await db.flush()
+async def _delete_in_batches(
+    db: AsyncSession,
+    model: type[DNSRecord] | type[IPAddress],
+    rows: Sequence[DNSRecord | IPAddress],
+) -> None:
+    """Delete the rows, one statement for each ``DELETE_BATCH`` of them, in id
+    order.
+
+    A statement per batch and not ``db.delete``, which sends a row at a time:
+    the zones of a large delete stay locked until its commit, and a write
+    waiting for one has ``command_timeout`` to get it. A Core delete, so the
+    bundle-dirty listener does not see it: a caller deleting records marks
+    their zones (``mark_bundles_dirty``).
+    """
+    ids = sorted(r.id for r in rows)
+    for i in range(0, len(ids), DELETE_BATCH):
+        await db.execute(
+            sa_delete(model).where(model.id.in_(ids[i : i + DELETE_BATCH]))
+            # "fetch" drops the returned rows from the session by key; the
+            # default checks every loaded object against each statement.
+            .execution_options(synchronize_session="fetch")
+        )
 
 
 async def _delete_address_rows(db: AsyncSession, rows: list[IPAddress]) -> None:
@@ -3223,8 +3238,10 @@ async def _delete_address_rows(db: AsyncSession, rows: list[IPAddress]) -> None:
                     record.ttl,
                     record_id=record.id,
                 )
-    await _delete_in_batches(db, records)
-    await _delete_in_batches(db, rows)
+    zone_ids = {record.zone_id for record in records}
+    await _delete_in_batches(db, DNSRecord, records)
+    await mark_bundles_dirty(db, zone_ids=zone_ids)
+    await _delete_in_batches(db, IPAddress, rows)
 
 
 def _invalidate_ip_dns_cache(rec: DNSRecord, ip: IPAddress | None) -> None:
