@@ -203,7 +203,8 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
     # do-not-probe scope before anything is persisted or dispatched.
     # nmap targets can be a CIDR, so the check covers overlap in both
     # directions (see services/ipam/probe_policy).
-    await enforce_probe_target(
+    # A blocked verdict that comes back is an override that was accepted.
+    probe = await enforce_probe_target(
         db,
         target=target_ip,
         tool="nmap",
@@ -242,6 +243,9 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
             "port_spec": body.port_spec,
             "extra_args": body.extra_args,
             "target_ip": target_ip,
+            # The runner reads this back: without it, a mark on the target
+            # stops the scan (#6363).
+            **({"override_do_not_probe": True} if probe.blocked else {}),
         },
     )
     await db.commit()
@@ -502,6 +506,7 @@ async def stamp_discovered(
     bumped = 0  # status flipped to discovered
     refreshed = 0  # last_seen stamped, status preserved
     skipped_no_subnet = 0
+    skipped_no_reply = 0
     skipped_address: list[str] = []
     skipped_ambiguous: list[str] = []
     counted_subnets: list[uuid.UUID] = []  # rows that now count toward utilization
@@ -511,6 +516,10 @@ async def stamp_discovered(
             continue
         addr = host.get("address")
         if not addr:
+            continue
+        # A -Pn scan lists silent addresses as up; they were not seen.
+        if host.get("replied") is False:
+            skipped_no_reply += 1
             continue
         try:
             # Validate the address parses as IP — nmap can in theory
@@ -601,6 +610,7 @@ async def stamp_discovered(
             "bumped": bumped,
             "refreshed": refreshed,
             "skipped_no_subnet": skipped_no_subnet,
+            "skipped_no_reply": skipped_no_reply,
             "skipped_addresses": skipped_address[:50],
             "skipped_ambiguous": skipped_ambiguous[:50],
             "space_id": str(context_space_id) if context_space_id else None,
@@ -613,6 +623,7 @@ async def stamp_discovered(
         "bumped": bumped,
         "refreshed": refreshed,
         "skipped_no_subnet": skipped_no_subnet,
+        "skipped_no_reply": skipped_no_reply,
         "skipped_addresses": skipped_address,
         "skipped_ambiguous": skipped_ambiguous,
         # Which space the hosts were stamped into, and why: ``requested``

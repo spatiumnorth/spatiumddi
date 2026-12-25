@@ -55,12 +55,13 @@ _REAL_READ = appliance_state.read_cluster_join_state
 
 def _runner_failures() -> list[str]:
     """Every reason the runner writes with ``failed``, as the script spells it:
-    the literals, and what its join classifier prints."""
+    the literals, what its join classifier prints, and what the join says when
+    the classifier knows nothing."""
     text = RUNNER.read_text(encoding="utf-8")
     written = re.findall(r'write_state failed "([^"]*)"', text)
     classifier = text[text.index("classify_join_failure() {") : text.index("_k3s_log_since() {")]
     printed = [r for r in re.findall(r"printf '%s' \"([^\"]*)\"", classifier) if r]
-    fallback = re.findall(r'\|\| reason="([^"]*)"', text)
+    fallback = re.findall(r'\breason="([^"$][^"]*)"', text)
     assert "$reason" in written and printed and fallback, "the runner's failure texts moved"
     return [r for r in written if r != "$reason"] + printed + fallback
 

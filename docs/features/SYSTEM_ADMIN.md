@@ -286,7 +286,11 @@ Administration → Identity next to Auth Providers (#5071). It lists, uploads,
 generates CSRs for, issues from Let's Encrypt (when the `security.certificates`
 module is on), activates and deletes certificates, and is the same on Docker
 Compose, Kubernetes and the appliance. Activating a certificate as the Web UI
-certificate is appliance-only. The entry shows to anyone who can read
+certificate is appliance-only, and happens only when asked for: **Activate** on
+a stored certificate, or **Use it as this appliance's Web UI certificate**
+(off by default) when uploading, pasting a signed certificate or issuing from
+Let's Encrypt. An API call that omits `activate` on upload, import or issue
+still activates. The entry shows to anyone who can read
 `certificate_store` (or `appliance`); the module gates only the Let's Encrypt
 client inside the page. DNS server groups pick their DoT / DoH / DoQ
 certificate from this store. Appliance → Fleet → Web UI Certificate keeps a
@@ -1679,6 +1683,12 @@ sizes), `errors/internal-errors.json` (#123), `alerts/events.json`,
 `config/` (feature modules, sanitised platform settings, integration
 flags), `agents/servers.json`, `system/` (environment, `/proc`), plus
 `containers/` and `logs/` where the deployment exposes them.
+
+`containers/` holds the last 500 lines of every container of every product
+pod. `<pod>.log` is the pod's main container; its other containers, init
+containers included, are `<pod>.<container>.log`, and a restarted
+container's earlier run is `….previous.log`. A log that could not be read is
+also listed under the preview's failed sections.
 
 `logs/install/` carries the disk installer's own logs on a box built from
 the ISO (#995 item 1) — `spatium-install` copies them off the live

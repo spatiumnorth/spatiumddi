@@ -33,6 +33,7 @@ from app.api.tenant_binding import tenant_aware
 from app.core.agent_wake import publish_wake
 from app.core.auth_throttle import login_rate_limited, record_stepup_password_failure
 from app.core.demo_mode import DEMO_RESTRICTED_MODULES, is_demo_mode
+from app.core.denial_audit import note_denial_audited
 from app.core.permissions import is_effective_superadmin
 from app.core.request_meta import get_trusted_client_ip
 from app.models.audit import AuditLog
@@ -417,6 +418,9 @@ def _break_glass_audit(
     failures pass ``action=_BREAK_GLASS_ACTION_DENIED`` so they stay
     distinguishable from genuine successes for SIEM rules.
     """
+    if result == "forbidden":
+        # This is the refusal's row: the 403 handler must not add another.
+        note_denial_audited()
     db.add(
         AuditLog(
             user_id=user.id,

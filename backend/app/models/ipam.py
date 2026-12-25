@@ -732,6 +732,14 @@ class Subnet(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     last_discovery_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # #6268 — the latest sweep, while it has not finished: ``running`` from its
+    # first ping (``discovery_unfinished_at`` is then its start), or why it was
+    # stopped or withheld (and when). Both NULL once a sweep finishes;
+    # ``last_discovery_at`` above keeps the last one that did.
+    discovery_unfinished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    discovery_unfinished_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     # ── Fragile-device probe suppression (issue #722) ─────────────────
     # "Do not send SpatiumDDI's own active probes at anything in here."

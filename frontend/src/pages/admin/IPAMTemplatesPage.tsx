@@ -6,8 +6,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LayoutTemplate, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   ipamApi,
-  dnsApi,
-  dhcpApi,
   type IPAMTemplate,
   type IPAMTemplateAppliesTo,
   type IPAMTemplateCreate,
@@ -22,6 +20,9 @@ import {
   permissionGate,
   usePermissions,
 } from "@/hooks/usePermissions";
+import { MissingGroupOption } from "@/components/MissingGroupOption";
+import { useServerGroupLists } from "@/hooks/useServerGroupLists";
+import { groupName } from "@/lib/groupName";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
@@ -222,18 +223,9 @@ function TemplateEditor({
   // edit, while core.dns is off. The stored values stay in the form state
   // and are sent back unchanged on save.
   const dnsOn = useModuleOn("core.dns");
-  const dnsGroupsQ = useQuery({
-    queryKey: ["dns-groups"],
-    queryFn: dnsApi.listGroups,
-    enabled: dnsOn,
-  });
   // #2130 — no DHCP server groups to pick while core.dhcp is off.
   const dhcpOn = useModuleOn("core.dhcp");
-  const dhcpGroupsQ = useQuery({
-    queryKey: ["dhcp-groups"],
-    queryFn: dhcpApi.listGroups,
-    enabled: dhcpOn,
-  });
+  const { dnsGroupsQ, dhcpGroupsQ } = useServerGroupLists(dnsOn, dhcpOn);
 
   function set<K extends keyof TemplateForm>(key: K, v: TemplateForm[K]) {
     setForm((p) => ({ ...p, [key]: v }));
@@ -421,6 +413,10 @@ function TemplateEditor({
                     className={inputCls}
                   >
                     <option value="">— none —</option>
+                    <MissingGroupOption
+                      groupId={initial.dns_group_id}
+                      list={dnsGroupsQ}
+                    />
                     {(dnsGroupsQ.data ?? []).map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
@@ -444,6 +440,10 @@ function TemplateEditor({
                     className={inputCls}
                   >
                     <option value="">— none —</option>
+                    <MissingGroupOption
+                      groupId={initial.dhcp_group_id}
+                      list={dhcpGroupsQ}
+                    />
                     {(dhcpGroupsQ.data ?? []).map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
@@ -744,6 +744,8 @@ export function ReapplyConfirmModal({
 export function IPAMTemplatesPage() {
   const dhcpOn = useModuleOn("core.dhcp");
   const dnsOn = useModuleOn("core.dns");
+  // The table's group names.
+  const { dnsGroupsQ, dhcpGroupsQ } = useServerGroupLists(dnsOn, dhcpOn);
   // #1341 — a read-only user is offered no write it would be refused:
   // the router asks write (delete) on 'manage_ipam_templates'.
   const perms = usePermissions();
@@ -1014,13 +1016,13 @@ export function IPAMTemplatesPage() {
                     {APPLIES_TO_LABEL[t.applies_to]}
                   </td>
                   {dnsOn && (
-                    <td className="px-3 py-2 text-xs font-mono">
-                      {t.dns_group_id ? t.dns_group_id.slice(0, 8) : "—"}
+                    <td className="px-3 py-2 text-xs break-words">
+                      {groupName(t.dns_group_id, dnsGroupsQ)}
                     </td>
                   )}
                   {dhcpOn && (
-                    <td className="px-3 py-2 text-xs font-mono">
-                      {t.dhcp_group_id ? t.dhcp_group_id.slice(0, 8) : "—"}
+                    <td className="px-3 py-2 text-xs break-words">
+                      {groupName(t.dhcp_group_id, dhcpGroupsQ)}
                     </td>
                   )}
                   <td className="px-3 py-2 text-xs">

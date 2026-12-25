@@ -134,9 +134,26 @@ def _resource_type_matches(granted: str, requested: str) -> bool:
     return granted == "*" or granted == requested
 
 
+def is_any_instance(resource_id: object) -> bool:
+    """Whether a stored ``resource_id`` means every instance of the type:
+    absent, ``""`` or ``"*"``."""
+    return resource_id is None or resource_id in ("", "*")
+
+
+def is_full_grant(action: str, resource_type: str, resource_id: str | None) -> bool:
+    """Whether one permission or grant makes its holder a superadmin: it
+    answers the ``*`` / ``*`` check of :func:`is_effective_superadmin`, read
+    with the same matchers as the gate."""
+    return (
+        _action_matches(action, "*")
+        and _resource_type_matches(resource_type, "*")
+        and _resource_id_matches(resource_id, None)
+    )
+
+
 def _resource_id_matches(granted: str | None, requested: str | None) -> bool:
-    """Granted=None means any instance. Otherwise must be equal."""
-    if granted is None or granted == "" or granted == "*":
+    """A granted id meaning any instance matches. Otherwise must be equal."""
+    if is_any_instance(granted):
         return True
     if requested is None:
         # Can't match a scoped grant when the check is unscoped — this
@@ -432,25 +449,36 @@ def _user_rbac_allows(
     return False
 
 
-#: Resource types a wildcard grant does NOT reach. Reading one needs a superadmin
+#: Resource types a wildcard grant does NOT reach. Using one needs a superadmin
 #: or a grant that names the type itself, so the builtin Viewer (``read *``) and
-#: any other wildcard role is refused. The E911 resolution trail holds per-call
-#: location history about named people (#3598), which a blanket read must not
-#: open.
-EXPLICIT_GRANT_ONLY_TYPES: frozenset[str] = frozenset({"e911_resolution_log"})
+#: any other wildcard-type role is refused. The E911 resolution trail holds
+#: per-call location history about named people (#3598), and a packet capture
+#: holds whatever crossed the interface, which a blanket read must not open.
+EXPLICIT_GRANT_ONLY_TYPES: frozenset[str] = frozenset(
+    {"e911_resolution_log", "manage_packet_capture"}
+)
+
+#: The :data:`EXPLICIT_GRANT_ONLY_TYPES` an RBAC superadmin (a ``*`` / ``*``
+#: role, such as the builtin ``Superadmin``) reaches as the ``is_superadmin``
+#: column does. The E911 trail is not one: it asks for the column or the name.
+_SUPERADMIN_ROLE_TYPES: frozenset[str] = frozenset({"manage_packet_capture"})
 
 
 def explicit_grant_allows(user: User, action: str, resource_type: str) -> bool:
     """``user_has_permission`` without wildcard ``resource_type`` matching.
 
-    A superadmin passes. Anyone else needs a role permission or live time-bound
+    A superadmin passes (for :data:`_SUPERADMIN_ROLE_TYPES`, one by a ``*`` /
+    ``*`` role too). Anyone else needs a role permission or live time-bound
     grant whose ``resource_type`` is exactly ``resource_type`` (a ``"*"``
     resource type never counts) and whose action covers ``action``. An API
     token's narrowing is still applied on top, via :func:`user_has_permission`.
     """
     if not user.is_active:
         return False
-    if not user.is_superadmin:
+    superadmin = user.is_superadmin or (
+        resource_type in _SUPERADMIN_ROLE_TYPES and is_effective_superadmin(user)
+    )
+    if not superadmin:
         named = False
         for group in user.groups:
             for role in group.roles:
@@ -472,6 +500,27 @@ def explicit_grant_allows(user: User, action: str, resource_type: str) -> bool:
         if not named:
             return False
     return user_has_permission(user, action, resource_type)
+
+
+def require_explicit_permission(action: str, resource_type: str) -> Callable[..., Awaitable[User]]:
+    """:func:`require_permission` for an :data:`EXPLICIT_GRANT_ONLY_TYPES` type:
+    the grant must name ``resource_type`` (see :func:`explicit_grant_allows`)."""
+
+    async def _dep(
+        request: Request,
+        current_user: CurrentUser,
+        db: Annotated[AsyncSession, Depends(get_db)],
+    ) -> User:
+        if explicit_grant_allows(current_user, action, resource_type):
+            return current_user
+        await _record_denial(db, current_user, request, action, resource_type, None)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permission denied: need '{action}' on '{resource_type}'",
+        )
+
+    _dep.spatium_requires = ("exact", [(action, resource_type)])  # type: ignore[attr-defined]
+    return _dep
 
 
 def require_explicit_resource_permission(resource_type: str) -> Callable[..., Awaitable[User]]:
@@ -635,7 +684,7 @@ def _perm_triple(perm: object) -> tuple[str, str, str | None] | None:
         resource_id = getattr(perm, "resource_id", None)
     if not isinstance(action, str) or not isinstance(resource_type, str):
         return None
-    rid = resource_id if isinstance(resource_id, str) and resource_id not in ("", "*") else None
+    rid = resource_id if isinstance(resource_id, str) and not is_any_instance(resource_id) else None
     return (action, resource_type, rid)
 
 
@@ -1257,8 +1306,15 @@ def _instance_scoped_admit(
 def _has_any_read_grant(user: User, resource_type: str) -> bool:
     """Any read grant on ``resource_type`` (scoped or not) that a resource-scoped
     API token (#374) does not narrow away, the coarse half of
-    :func:`user_has_permission`."""
-    if not has_any_grant_for(user, "read", resource_type):
+    :func:`user_has_permission`.
+
+    The owner's half counts the ``is_superadmin`` flag, as
+    :func:`_user_rbac_allows` does. :func:`has_any_grant_for` alone does not for
+    a bound token, which is never an effective superadmin, so a flag superadmin
+    with no role lost the rows its own token is bound to (#6393)."""
+    if not user.is_active:
+        return False
+    if not (user.is_superadmin or has_any_grant_for(user, "read", resource_type)):
         return False
     grants = _token_grants_for(user)
     return not grants or _token_grants_allow(grants, "read", resource_type, None)
@@ -1501,6 +1557,7 @@ __all__ = [
     "require_any_permission",
     "require_certificate_store",
     "require_any_resource_permission",
+    "require_explicit_permission",
     "require_permission",
     "require_permission_or_scoped",
     "require_type_level",

@@ -41,10 +41,15 @@ options always match what the filter can actually act on.
 ## Authorization
 
 Each table contributes only for a caller who may read its rows through
-that table's own router (``_TABLE_READ_TYPES``), so the autocomplete never
-offers a tag the caller could not already see on a row. A caller who can
-read none of them gets an empty list rather than a 403, so the chip simply
-offers nothing.
+that table's own router (``_TABLE_READ_TYPES``), and only its rows outside
+the Trash, so the autocomplete never offers a tag the caller could not
+already see on a row. A caller who can read none of them gets an empty list
+rather than a 403, so the chip simply offers nothing.
+
+The queries are raw SQL, so neither the soft-delete nor the tenant filter
+reaches them: the first is written out in :func:`_live_from`, and tenant
+users and resource-bound tokens are refused at the door (this router
+declares neither).
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ from sqlalchemy import text
 
 from app.api.deps import DB, CurrentUser
 from app.core.permissions import user_has_permission
+from app.models.base import Base
 
 router = APIRouter()
 
@@ -81,10 +87,10 @@ _TAGGED_TABLES: tuple[str, ...] = (
 )
 
 
-# The resource types whose ``read`` opens each table's own router; any one
-# of them is enough, as it is there. The IPAM router admits a reader of any
-# of its four types; each DNS route needs its own type (#3073).
-_IPAM = ("ip_space", "ip_block", "subnet", "ip_address")
+# The resource types whose ``read`` opens a route that shows the table's rows;
+# any one of them is enough. Each IPAM (#3058) and DNS (#3073) route needs its
+# own type. Addresses have two doors: by id (``ip_address``) and a subnet's own
+# address list (``subnet``).
 _TABLE_READ_TYPES: dict[str, tuple[str, ...]] = {
     "asn": ("manage_asns",),
     "circuit": ("circuit",),
@@ -93,13 +99,13 @@ _TABLE_READ_TYPES: dict[str, tuple[str, ...]] = {
     "dns_record": ("dns_record",),
     "dns_zone": ("dns_zone",),
     "domain": ("manage_domains",),
-    "ip_address": _IPAM,
-    "ip_block": _IPAM,
-    "ip_space": _IPAM,
+    "ip_address": ("ip_address", "subnet"),
+    "ip_block": ("ip_block",),
+    "ip_space": ("ip_space",),
     "network_device": ("manage_network_devices",),
     "network_service": ("network_service",),
     "overlay_network": ("overlay_network",),
-    "subnet": _IPAM,
+    "subnet": ("subnet",),
     "vrf": ("vrf",),
 }
 
@@ -116,15 +122,29 @@ def _readable_tables(user: object) -> list[str]:
 # the column), but `jsonb_object_keys(NULL)` raises, so the IS NOT NULL
 # guard costs nothing and keeps the query safe if a future migration ever
 # loosens the column. Table names come from ``_TAGGED_TABLES`` only.
+def _live_from(table: str) -> str:
+    """``FROM … WHERE`` over the rows of ``table`` that are not in the Trash."""
+    if table == "ip_address":
+        # An address has no Trash of its own: it goes with its subnet.
+        return (
+            "ip_address JOIN subnet ON subnet.id = ip_address.subnet_id "
+            "WHERE subnet.deleted_at IS NULL AND "
+        )
+    if "deleted_at" in Base.metadata.tables[table].c:
+        return f"{table} WHERE {table}.deleted_at IS NULL AND "
+    return f"{table} WHERE "
+
+
 def _keys_union_sql(tables: list[str]) -> str:
     return " UNION ALL ".join(
-        f"SELECT jsonb_object_keys(tags) AS key FROM {t} WHERE tags IS NOT NULL" for t in tables
+        f"SELECT jsonb_object_keys({t}.tags) AS key FROM {_live_from(t)}{t}.tags IS NOT NULL"
+        for t in tables
     )
 
 
 def _values_union_sql(tables: list[str]) -> str:
     return " UNION ALL ".join(
-        f"SELECT tags ->> :key AS value FROM {t} WHERE tags ? :key" for t in tables
+        f"SELECT {t}.tags ->> :key AS value FROM {_live_from(t)}{t}.tags ? :key" for t in tables
     )
 
 

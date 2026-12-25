@@ -20,10 +20,14 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 SCRIPT = (
     Path(__file__).parent.parent / "mkosi.extra" / "usr" / "local" / "bin" / "spatium-etcd-evict"
@@ -110,8 +114,9 @@ def _run(tmp_path: Path, members: list[dict], request: str | None,
         del env["SPATIUM_ETCD_REMOVE_CMD"]
         env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
         env["FAKE_CURL_HEADERS"] = curl
-    subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True,
-                   check=False)
+    ran = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True,
+                         check=False)
+    (tmp_path / "rc").write_text(str(ran.returncode))  # the unit fails on non-zero
     answer = (rs / "etcd-evict.state").read_text() if (rs / "etcd-evict.state").exists() else ""
     results = {}
     for line in answer.splitlines()[1:]:
@@ -418,3 +423,113 @@ def test_an_uppercase_own_hostname_never_removes_its_own_member(tmp_path: Path) 
             os.environ["SPATIUM_NODE_NAME"] = old
     assert "ddipg-seed" in mine
     assert mod.node_members([SEED], "ddipg-seed", [], mine) == []
+
+
+# ---- #6283: a re-check of a node etcd already dropped ------------------------------
+# The supervisor asks about a confirmed name again every heartbeat for 5 minutes.
+# One of those fell while k3s restarted, and the unit stayed failed for good.
+
+EVICT_M3 = ("ddipg-member-3", "192.168.122.86")
+
+
+def _rc(tmp_path: Path) -> int:
+    return int((tmp_path / "rc").read_text())
+
+
+def _kept(tmp_path: Path) -> dict[str, str]:
+    """{outcome: request id} of the requests left in release-state."""
+    rs = tmp_path / "release-state"
+    return {
+        p.name.removeprefix("etcd-evict-pending").lstrip("."):
+            p.read_text().splitlines()[1].removeprefix("id ")
+        for p in rs.glob("etcd-evict-pending*")
+    }
+
+
+def test_a_recheck_that_cannot_reach_etcd_leaves_the_result_and_succeeds(tmp_path: Path) -> None:
+    _run(tmp_path, [SEED, M1, GHOST], _request(EVICT_M3, rid="first"))
+    assert _rc(tmp_path) == 0
+    # k3s restarting: two re-checks in a row, so the second cannot lean on the
+    # first one's `absent`.
+    for rid in ("again1", "again2"):
+        results, answer, _ = _run(tmp_path, [SEED, M1], _request(EVICT_M3, rid=rid),
+                                  unreadable=True)
+        assert _rc(tmp_path) == 0
+        # the supervisor still gets an answer to ITS request, and asks again
+        assert answer.startswith(f"id {rid}\n")
+        assert results["ddipg-member-3"][0] == "error"
+        assert _kept(tmp_path) == {"done": "first"}
+
+
+def test_a_late_member_is_still_removed_after_a_failed_recheck(tmp_path: Path) -> None:
+    _run(tmp_path, [SEED, M1, GHOST], _request(EVICT_M3, rid="first"))
+    _run(tmp_path, [SEED, M1], _request(EVICT_M3, rid="blip"), unreadable=True)
+    late = _m(4242, "ddipg-member-3-0a1b2c3d", "192.168.122.86")
+    results, _, etcd = _run(tmp_path, [SEED, M1, late], _request(EVICT_M3, rid="late"))
+    assert results["ddipg-member-3"] == ("removed", "4242 ddipg-member-3-0a1b2c3d")
+    assert etcd["removed"] == [4242]
+    assert _kept(tmp_path) == {"done": "late"}
+
+
+def test_a_first_eviction_still_fails_beside_an_earlier_done(tmp_path: Path) -> None:
+    """member-3 is confirmed, member-4 never was: the request is not only a
+    re-check, so it ends failed, and the earlier .done does not stand beside it.
+    The next good answer replaces .failed the same way."""
+    both = (EVICT_M3, ("ddipg-member-4", "192.168.122.87"))
+    _run(tmp_path, [SEED, M1, GHOST], _request(EVICT_M3, rid="first"))
+    _run(tmp_path, [SEED, M1], _request(*both, rid="second"), unreadable=True)
+    assert _rc(tmp_path) == 1
+    assert _kept(tmp_path) == {"failed": "second"}
+    _run(tmp_path, [SEED, M1], _request(*both, rid="third"))
+    assert _rc(tmp_path) == 0
+    assert _kept(tmp_path) == {"done": "third"}
+
+
+def test_a_node_whose_member_is_still_listed_is_not_a_recheck(tmp_path: Path) -> None:
+    _run(tmp_path, [SEED, M1, GHOST], _request(EVICT_M3), refuse=[GHOST["ID"]])
+    _run(tmp_path, [SEED, M1, GHOST], _request(EVICT_M3, rid="next"), unreadable=True)
+    assert _rc(tmp_path) == 1
+    assert _kept(tmp_path) == {"failed": "next"}
+
+
+def test_an_old_confirmation_does_not_excuse_a_failure(tmp_path: Path) -> None:
+    """Past RECHECK_S the supervisor's watch is over, so a request naming the
+    node is a new eviction (the same hostname, replaced again)."""
+    _run(tmp_path, [SEED, M1, GHOST], _request(EVICT_M3, rid="first"))
+    state = tmp_path / "release-state" / "etcd-evict.state"
+    old = int(time.time() - _module().RECHECK_S - 60)
+    text, n = re.subn(r"(?m)^gone \d+ ", f"gone {old} ", state.read_text())
+    assert n == 1
+    state.write_text(text)
+    _run(tmp_path, [SEED, M1], _request(EVICT_M3, rid="much-later"), unreadable=True)
+    assert _rc(tmp_path) == 1
+    assert _kept(tmp_path) == {"failed": "much-later"}
+
+
+@pytest.mark.parametrize("plant", ["fifo", "symlink"])
+def test_a_planted_state_file_is_not_read(tmp_path: Path, plant: str) -> None:
+    """The api and the supervisor can create names in release-state. A FIFO there
+    must not hold the run, and a link must not be followed: here it would hand
+    the runner a confirmation that excuses the failure."""
+    rs = tmp_path / "release-state"
+    rs.mkdir()
+    state = rs / "etcd-evict.state"
+    if plant == "fifo":
+        os.mkfifo(state)
+    else:
+        planted = tmp_path / "planted"
+        planted.write_text(f"id x\ngone {int(time.time())} ddipg-member-3\n")
+        state.symlink_to(planted)
+
+    def hung(signum, frame):
+        raise AssertionError("the runner blocked on the planted state file")
+
+    before = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(20)
+    try:
+        _run(tmp_path, [SEED, M1], _request(EVICT_M3), unreadable=True)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    assert _rc(tmp_path) == 1
+    assert not state.is_symlink() and state.is_file()

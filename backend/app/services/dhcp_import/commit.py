@@ -495,8 +495,9 @@ class _OverwritePlan:
     """What an Overwrite does with each IPAM row of the old reservations.
 
     A row is in exactly one of: ``taken`` (the file's reservation takes it
-    over), ``to_settle`` (something hangs off it and the file has no
-    reservation for it, ``settle_planned_rows``) or neither (deleted).
+    over), ``to_settle`` (the file has no reservation for it, and something
+    hangs off it or another scope reserves the address,
+    ``settle_planned_rows``) or neither (deleted).
     """
 
     kept_statics: dict[tuple[str, str], uuid.UUID]
@@ -1075,6 +1076,9 @@ async def _commit_one_scope(
             user=current_user,
             audits=ip_audits,
             keep=set(overwrite.kept_statics.values()),
+            # Another scope's reservation takes these: settled below (#6079).
+            keep_rows={p.row.id for p in overwrite.plan if p.fate == "hand_over"},
+            hand_over=False,
         )
         if not enable:
             is_active = existing.is_active

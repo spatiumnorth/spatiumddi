@@ -251,7 +251,8 @@ bmc, lb, ...). An ordinary host with an unknown class gets no icon rather than a
   entry you changed, so a later change to a shipped mapping still reaches entries you never
   touched. Changing a mapping needs the `icon` permission (superadmin by default).
 * The explicit icon is in the IPAM CSV / JSON / XLSX export and import (`icon` column); an
-  unknown name skips that row with the reason. A column toggle hides the icon column per user.
+  unknown name skips that row with the reason. A column toggle hides the icon column; the choice is kept
+  in the browser, not with the user account, and the DNS record list shares it.
 * Copilot: `find_icons` searches the catalog, `propose_set_icon` stages a change (you click
   Apply), and `find_ip` / `find_ip_addresses` return `effective_icon`.
 
@@ -984,7 +985,9 @@ range import above. See `docs/features/MIGRATION.md` § "NetBox → IPAM importe
 > un-set it — deliberately unlike the DDNS fields it otherwise mirrors,
 > because a safety constraint must not be overridable from below. A
 > superadmin can proceed per-request with `override_do_not_probe`,
-> which is audited. Passive collection (PCAP, DHCP fingerprinting, ARP
+> which is audited. An nmap scan looks again when it starts and while it runs,
+> so a mark set after it was asked for, also while it waited its turn, fails it
+> with the reason (#6363). Passive collection (PCAP, DHCP fingerprinting, ARP
 > reads) is unaffected. Resolve the effective verdict with
 > `GET /api/v1/ipam/subnets/{id}/probe-policy`; the full design is in
 > `docs/features/VERTICALS.md` § "Fragile-device probe suppression".
@@ -1027,7 +1030,8 @@ Reconciliation writes (`services/ipam/discovery.reconcile_subnet`):
   filled only when NULL — operator data is never overwritten);
 - live IPs with no row → inserted `status='discovered'`, **unless** the
   IP is in a dynamic DHCP pool (owned by the DHCP server) or is the
-  network / broadcast address.
+  network / broadcast address. A DHCP lease later takes over a `discovered`
+  row nobody has edited ([DHCP.md](DHCP.md), #6392).
 
 Operator-locked rows (`user_modified_at` set) keep their status; a
 sweep only refreshes their `last_seen_at`. Subnets larger than a /20
@@ -1063,10 +1067,33 @@ answering /20 takes under half a minute.
 
 **Many subnets.** The dispatcher keeps at most two scheduled sweeps queued or
 running, longest-unswept first, so a backlog never fills the queue or the
-worker. When there are more subnets than the budget can cover in the interval,
-each is simply swept less often. A killed worker's places are free again within
-about two minutes, and one held for a lost queue message within five. **Discover now** is not counted in the two and
-gets the next free part of the budget, so it does not wait behind the schedule.
+worker. When there are more subnets than can be covered in the interval, each is
+simply swept less often; every one still gets its turn. A killed worker's places
+are free again within about two minutes, and one held for a lost queue message
+within five. **Discover now** is not counted and gets the next free part of the
+budget, so it does not wait behind the schedule.
+
+**Small workers (#6268).** Scheduled sweeps and nmap scans of a subnet in several
+parts together leave one worker process free, so that **Discover now** starts at
+once:
+
+| Worker processes (`--concurrency`) | Scheduled sweeps at a time | A subnet scan in parts beside them |
+|---|---|---|
+| 1 | 1 | no |
+| 2 (appliance nodes up to 12 GB RAM) | 1 | no |
+| 3 | 2 | only beside one sweep |
+| 4 (default) or more | 2 | yes |
+
+- On a worker of two processes a subnet scan waits, `queued`, for the running
+  sweep to end, and no scheduled sweep starts while it waits or runs (at most 30
+  minutes).
+- The number is the pool size of the worker that dispatches. It is not
+  multiplied by the number of workers: three api/worker replicas of two
+  processes each still run one scheduled sweep at a time between them.
+- With **one** process there is none to leave free: **Discover now** waits for
+  whatever sweep or scan is running (with a full /20 at a budget of 512, about 6
+  minutes). Run at least two.
+
 The budget cannot tell a subnet behind a router (which takes no entries) from
 one on the node's own network, so it limits both. As a guide, with 40 % of each
 /24 answering:
@@ -1076,8 +1103,26 @@ one on the node's own network, so it limits both. As a guide, with 40 % of each
 | 300 | about 1 hour | about 7 minutes |
 | 1000 | about 3 hours | about 25 minutes |
 
-A sweep stops before its next step when the subnet is marked do-not-probe or
-deleted, or, for a scheduled one, when its discovery is switched off.
+A sweep stops before its next step when the subnet is marked do-not-probe,
+deleted or resized, or, for a scheduled one, when its discovery is switched off.
+
+**A sweep that does not finish (#6268)** records nothing it saw. The
+reconciliation report gives it as `unfinished_sweep` (`at`, `reason`), and the
+panel says it; `last_discovery_at` stays the time of the last sweep that did
+finish.
+
+| `reason` | Meaning |
+|---|---|
+| `running` | A sweep is under way |
+| `interrupted` | The worker stopped, or the sweep failed, before the end |
+| `do_not_probe` | The subnet is marked do-not-probe: stopped, or not started |
+| `discovery_disabled` | Discovery was turned off under a scheduled sweep |
+| `subnet_missing` | The subnet was deleted (shown once it is restored) |
+| `subnet_resized` | The subnet was resized under the sweep |
+
+While it is set to anything but `running`, **Allocated but not seen** cannot be
+relied on: it may list addresses that nothing has looked at since the last
+complete sweep. The next sweep that finishes clears it.
 
 **Nmap subnet scans** (#6130) draw on the same budget, whatever the preset. A
 CIDR target is handed to nmap in parts of up to 256 addresses (a quarter of the
@@ -1121,7 +1166,8 @@ A /24 is one part, and nmap runs as it always did.
   minutes rather than seconds. Raise the budget (below) if every subnet you scan
   is routed.
 - Cancelling a scan stops it within seconds. A subnet marked do-not-probe while
-  the scan runs is not probed by the parts that follow.
+  the scan runs ends it within seconds too, and the scan is marked failed with
+  the reason.
 - A killed worker's share of the budget is free again within a minute.
 
 **Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
@@ -2874,6 +2920,14 @@ on-demand scans from the browser.
   /16 worth of hosts), UDP top-1000, aggressive, custom
 - Live SSE output streams while the scan runs; results render
   single-host or multi-host (CIDR) summaries
+- An IPv6 address or range gets `-6` by itself (a name that resolves
+  to IPv6 too). A scan in which nmap scanned no address is marked
+  failed (#6371): an IPv6 target on a worker with no IPv6 route, as on
+  the default Compose network, or `-6` against an IPv4 target
+- A single address that does not answer reads host state **down** (under
+  `-Pn`, which probes nothing first, it can read **unknown**). Stamp alive
+  hosts skips an address a `-Pn` scan listed as up that never answered
+- An IPv4-mapped target (`::ffff:a.b.c.d`) is refused; scan the IPv4 address
 - A multi-host summary shows nmap's own count of addresses probed,
   up and down. Only the hosts that answered are listed. A scan that
   did not complete says what its counts cover, or that they are not

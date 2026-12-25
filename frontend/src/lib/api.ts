@@ -862,7 +862,19 @@ export interface SubnetReconciliation {
   network: string;
   generated_at: string;
   stale_minutes: number;
+  /** When a sweep last finished. */
   last_discovery_at: string | null;
+  /** The latest sweep, when it did not finish (#6268). */
+  unfinished_sweep?: {
+    at: string;
+    reason:
+      | "running"
+      | "interrupted"
+      | "do_not_probe"
+      | "discovery_disabled"
+      | "subnet_missing"
+      | "subnet_resized";
+  } | null;
   /** Addresses the latest sweep could not ping (#6038). */
   not_probed: number;
   counts: {
@@ -2904,11 +2916,17 @@ export const usersApi = {
   /** Link an external account to its provider (#1235). Clears the stored
    *  external id; the next sign-in through that provider with the
    *  account's username claims it. */
-  linkProvider: (id: string, authProviderId: string, revokeApiTokens = false) =>
+  linkProvider: (
+    id: string,
+    authProviderId: string,
+    revokeApiTokens = false,
+    stepUp?: StepUp,
+  ) =>
     api
       .post<AppUser>(`/users/${id}/link-provider`, {
         auth_provider_id: authProviderId,
         revoke_api_tokens: revokeApiTokens,
+        ...stepUp,
       })
       .then((r) => r.data),
   delete: (id: string) => api.delete(`/users/${id}`),
@@ -4963,6 +4981,10 @@ export interface AuthProviderUpdate {
   secrets?: Record<string, unknown> | null;
   auto_create_users?: boolean;
   auto_update_users?: boolean;
+  // The caller's step-up, asked for when the edit changes who signs in
+  // through a provider that reaches superadmin.
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
 }
 
 export interface AuthGroupMapping {
@@ -16242,6 +16264,9 @@ export interface ApplianceSystemInfo {
   reboot_pending_from_host: boolean;
   reboot_scheduled: boolean;
   reboot_in_progress?: boolean;
+  /** #6238 — that node is writing an OS upgrade to its other slot. null:
+   *  the host state could not be read. */
+  upgrade_running?: boolean | null;
   // #3008 — the node the reboot fields describe (the api pod's own node);
   // null off-appliance.
   node?: string | null;
@@ -19239,6 +19264,8 @@ export const nmapApi = {
         bumped: number;
         refreshed: number;
         skipped_no_subnet: number;
+        /** Listed as up by a ``-Pn`` scan without having answered. */
+        skipped_no_reply: number;
         skipped_addresses: string[];
         /** Hosts inside subnets of several IP spaces, skipped because no
          *  space was chosen (#2577). */

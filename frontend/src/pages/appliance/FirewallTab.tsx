@@ -47,6 +47,7 @@ import {
   type FirewallScopeKind,
   type FirewallSourceKind,
 } from "@/lib/api";
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { WebUIAccessCard } from "@/components/WebUIAccessCard";
@@ -1070,16 +1071,18 @@ function emptyRow(seq: number): EditRow {
 
 function rowsToRules(rows: EditRow[]): FirewallRuleInput[] {
   return rows.map((r) => ({
-    seq: Number(r.seq) || 0,
+    seq: readWholeNumber("Seq", r.seq, 0) ?? 0,
     action: r.action,
     protocol: r.protocol,
     // A stored icmp row may still carry ports; the API refuses them.
     ports:
       r.protocol === "icmp" || r.protocol === "icmpv6"
         ? []
-        : parseList(r.ports)
-            .map((p) => Number(p))
-            .filter((n) => !Number.isNaN(n)),
+        : // A port that is no number is refused, never dropped: a rule left
+          // with no ports matches all of them (#6434).
+          parseList(r.ports).map(
+            (p) => readWholeNumber("Each port", p, 0, 65535) as number,
+          ),
     source_kind: r.source_kind,
     source_cidrs: r.source_kind === "cidr" ? parseList(r.source) : [],
     source_alias: r.source_kind === "alias" ? r.source.trim() || null : null,

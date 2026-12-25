@@ -32,6 +32,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -54,6 +55,7 @@ except ImportError:  # pragma: no cover - runtime-optional
     dns = None  # type: ignore[assignment]
 
 from ..blocklist_entries import entry_count, iter_entries
+from ..blocklist_names import exception_name, max_rendered_length, render_name
 from ..ingest import read_seen_keys as _read_seen_keys
 from ..oom_watch import cgroup_memory_limit_bytes as _cgroup_memory_limit_bytes
 from ._forwarders import bind_zone_forwarder as _bind_zone_forwarder
@@ -649,10 +651,10 @@ def _redirect_rdata(target: str) -> str | None:
     someone queries the domain.
 
     Returns None for a target that cannot be a domain name, so the
-    caller can drop the entry. ``target`` is free-form on the API and
-    reaches here unvalidated; whitespace would split the rdata into
-    extra fields and an empty label is malformed, and either makes BIND
-    refuse the whole zone rather than just that record. Same
+    caller can drop the entry. ``target`` is free-form on the API and a
+    stored row may hold anything; whitespace would split the rdata into
+    extra fields, an empty or over-long label is malformed, and any of
+    them makes BIND refuse the whole zone rather than just that record. Same
     defend-at-the-render-boundary reasoning as ``strip_control_chars``
     on the domain side (#597). Note that odd-but-parseable targets — a
     pasted URL, ``host:8080`` — do load, so they are left alone here
@@ -665,8 +667,9 @@ def _redirect_rdata(target: str) -> str | None:
     try:
         ip = ipaddress.ip_address(text)
     except ValueError:
-        name = text.rstrip(".")
-        if not name or any(c.isspace() for c in name) or ".." in name:
+        # The rendered form, not the text: the A-label of a non-ASCII target.
+        name = render_name(text.rstrip("."))
+        if name is None:
             return None
         return f"CNAME {name}."
     return f"{'AAAA' if ip.version == 6 else 'A'} {ip}"
@@ -824,6 +827,10 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
         if val is not None:
             lines.append(f"    {directive} {int(val)};")
     if opts.get("serve_stale_enabled"):
+        # ``stale-cache-enable`` (BIND's default: no) is what keeps expired
+        # records at all. Without it nothing stale is ever served and
+        # ``max-stale-ttl`` has no effect (#6419).
+        lines.append("    stale-cache-enable yes;")
         lines.append("    stale-answer-enable yes;")
         if opts.get("stale_answer_ttl") is not None:
             lines.append(f"    stale-answer-ttl {int(opts['stale_answer_ttl'])};")
@@ -2584,7 +2591,10 @@ def _zone_label(zname: str, view: str | None) -> str:
 #: stops a #2157 agent's dropping file from being linked forward.
 #:
 #: 3 (#4191): a ``*.N`` owner is written once however many entries name it.
-_RPZ_RENDER_REVISION = 3
+#:
+#: 4 (#6418): a row named cannot load is left out, and a ``*.N`` exception
+#: renders as ``N``.
+_RPZ_RENDER_REVISION = 4
 _RPZ_HASH_SUFFIX = ".sha256"
 
 
@@ -3162,7 +3172,88 @@ def _rendered_rrset_keys(lines: Iterable[str], origin: str) -> set[str]:
     return {k for k in (_render_line_key(line, origin) for line in lines) if k}
 
 
-_OWNED_LINE = re.compile(r"^[+-]\S+ [A-Z0-9-]+$")
+# No control characters either: a file that lost power can hold NUL bytes.
+_OWNED_LINE = re.compile(r"^[+-][^\x00-\x20\x7f]+ [A-Z0-9-]+$")
+# Ends a half line before the next one is added (#6445). Its first byte alone
+# makes that line invalid, so a short write of the mark itself does too.
+_OWNED_TORN = b"!torn\n"
+
+
+def _append_owned(sidecar: Path, lines: str) -> None:
+    """Add ``lines`` to an ``.owned`` sidecar, durably.
+
+    A power cut or a full disk can leave the file ending in half a line (or
+    empty, or in NUL bytes). Written straight behind that, the next line would
+    make one that reads as valid, or a list that reads as complete while it
+    names only the latest records. It is marked first, so that the list stays
+    recognisably damaged until a render replaces it (#6445)."""
+    with sidecar.open("ab+") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        if size:
+            fh.seek(size - 1)
+        whole = size > 0 and fh.read(1) == b"\n"
+        fh.write((b"" if whole else _OWNED_TORN) + lines.encode())
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _owned_key(line: str, origin: str | None, rendered: AbstractSet[str]) -> str | None:
+    """The ``"<owner> <TYPE>"`` of a sidecar line the agent wrote, else None.
+
+    With ``origin``, the owner must be in the zone. A half line glued to the
+    next one before #6445 ends in the zone's name too, so it is also told by
+    what no record name holds: a ``+``, a leading ``-``, or a label starting
+    with ``-`` behind the zone's name. A key in ``rendered``, the lines of a
+    render, is real however it is spelled."""
+    if not _OWNED_LINE.match(line):
+        return None
+    key = line[1:]
+    if origin is None or origin == "." or key in rendered:
+        return key
+    owner = key.rsplit(" ", 1)[0]
+    if owner != origin and not owner.endswith("." + origin):
+        return None
+    if "+" in owner or owner.startswith("-") or f"{origin}-" in owner:
+        return None
+    return key
+
+
+def _salvage_owned(
+    sidecar: Path, origin: str, base: set[str], rendered: AbstractSet[str]
+) -> set[str]:
+    """``base`` with the whole lines of a damaged sidecar applied, so that the
+    records added by op since the last render stay known (#6445).
+
+    What the render and the earlier ops wrote was fsynced, so a tear costs
+    only the line being added. Of a line glued from two, only an addition is
+    recovered: the second one.
+
+    A ``+`` line that only its spelling rejects is taken as owned as well. It
+    may be a name an earlier render held (a mirrored or older row), not a
+    glued line, and owning one name too many brings nothing back."""
+    owned = set(base)
+    known = rendered | base
+    try:
+        text = sidecar.read_text(errors="replace")
+    except OSError:
+        return owned
+    # The last piece is what follows the final newline: nothing, or half a line.
+    for line in text.split("\n")[:-1]:
+        key = _owned_key(line, origin, known)
+        if key is not None:
+            if line[0] == "+":
+                owned.add(key)
+            else:
+                owned.discard(key)
+            continue
+        if line.startswith("+") and _OWNED_LINE.match(line):
+            owned.add(line[1:])
+        at = line.rfind("+")
+        if at > 0:
+            key = _owned_key(line[at:], origin, known)
+            if key is not None:
+                owned.add(key)
+    return owned
 
 
 def _write_durable(path: Path, data: bytes) -> None:
@@ -3175,7 +3266,9 @@ def _write_durable(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _read_owned(sidecar: Path) -> set[str] | None:
+def _read_owned(
+    sidecar: Path, origin: str | None = None, rendered: AbstractSet[str] = frozenset()
+) -> set[str] | None:
     """The RRsets an ``.owned`` sidecar says the control plane owns, or None
     when that is unknown.
 
@@ -3187,9 +3280,10 @@ def _read_owned(sidecar: Path) -> set[str] | None:
 
     The caller tells the two apart. No sidecar at all is the first start
     after the upgrade into #2850, and everything the render lacks is carried.
-    A damaged one is read from the previous render's own lines instead
-    (``_owned_from_render``), so nothing the control plane deleted comes
-    back."""
+    A damaged one is read line by line instead, on top of the previous
+    render's own lines (``_salvage_owned``, ``_owned_from_render``), so
+    nothing the control plane deleted comes back. ``origin`` and ``rendered``
+    are ``_owned_key``'s."""
     try:
         text = sidecar.read_text()
     except (OSError, UnicodeDecodeError):
@@ -3197,17 +3291,18 @@ def _read_owned(sidecar: Path) -> set[str] | None:
     lines = text.splitlines()
     if not lines or not text.endswith("\n"):
         return None
-    if not all(_OWNED_LINE.match(line) for line in lines):
-        return None
-    if not any(line[0] == "+" for line in lines):
-        return None
     owned: set[str] = set()
+    added = False
     for line in lines:
+        key = _owned_key(line, origin, rendered)
+        if key is None:
+            return None
         if line[0] == "+":
-            owned.add(line[1:])
+            added = True
+            owned.add(key)
         else:
-            owned.discard(line[1:])
-    return owned
+            owned.discard(key)
+    return owned if added else None
 
 
 def _restage_owned(live_file: Path, staged_file: Path) -> None:
@@ -5131,12 +5226,13 @@ class Bind9Driver(DriverBase):
         collisions: list[str] = []
         bad_targets: list[str] = []
         bad_sinkholes: set[str] = set()
+        unloadable: set[str] = set()
         # A temp file renamed into place, so the file is always a NEW inode
         # (#2157): ``path`` may be a name another tree hard-links.
         tmp = path.with_name(path.name + ".tmp")
         with tmp.open("w", encoding="utf-8", buffering=1 << 20) as fh:
             for line in self._rpz_zone_lines(
-                bl, seen, collisions, bad_targets, bad_sinkholes
+                bl, seen, collisions, bad_targets, unloadable, bad_sinkholes
             ):
                 fh.write(line)
                 fh.write("\n")
@@ -5144,6 +5240,18 @@ class Bind9Driver(DriverBase):
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        if unloadable:
+            log.warning(
+                "bind9_rpz_rows_skipped",
+                zone=zname,
+                count=len(unloadable),
+                sample=sorted(x[:80] for x in unloadable)[:5],
+                detail=(
+                    "These blocklist rows are not domain names named can load, "
+                    "so they were left out of the zone; correct or remove them "
+                    "in the list."
+                ),
+            )
         if bad_sinkholes:
             log.warning(
                 "bind9_rpz_sinkhole_ip_unusable",
@@ -5164,7 +5272,7 @@ class Bind9Driver(DriverBase):
                 sample=sorted(set(bad_targets))[:5],
                 detail=(
                     "A redirect entry's target cannot be a domain name "
-                    "(whitespace or an empty label). Those entries were "
+                    "(whitespace, or an empty or over-long label). Those entries were "
                     "dropped; rendering them would make BIND reject the "
                     "whole zone."
                 ),
@@ -5196,25 +5304,39 @@ class Bind9Driver(DriverBase):
         seen: dict[str, tuple[str, ...]],
         collisions: list[str],
         bad_targets: list[str],
+        unloadable: set[str],
         bad_sinkholes: set[str] | None = None,
     ) -> Iterator[str]:
         """Yield the RPZ zone file's lines; see ``_write_rpz_zone_file``."""
         yield "$TTL 60"
         yield f"@ IN SOA localhost. root.localhost. ( {_rpz_serial(bl)} 3600 600 86400 60 )"
         yield "@ IN NS localhost."
+        # Every name goes through ``render_name`` first (#6418): named
+        # refuses the whole zone for one line it cannot parse.
+        max_len = max_rendered_length(str(bl.get("rpz_zone_name") or ""))
+        exceptions: dict[str, str] = {}
+        for x in bl.get("exceptions") or []:
+            if not x:
+                continue
+            d = render_name(exception_name(str(x)), max_len)
+            if d is None:
+                unloadable.add(str(x))
+            else:
+                exceptions.setdefault(d.lower(), d)
         # Exceptions are emitted as passthru below, so an entry for the
         # same name must not also be emitted. Matches the control-plane
         # renderer, which already skips excluded domains.
-        excluded = {
-            str(x).rstrip(".").lower() for x in (bl.get("exceptions") or []) if x
-        }
+        excluded = set(exceptions)
         # First writer of an owner name wins. The choice between two
         # disagreeing lists is arbitrary — what is NOT arbitrary is that
         # the zone must load, since the alternative is enforcing nothing
         # at all. Collisions are logged so the operator can reconcile the
         # lists rather than wonder which one is in effect.
         for e in iter_entries(bl):
-            domain = e["domain"].rstrip(".")
+            domain = render_name(e["domain"], max_len)
+            if domain is None:
+                unloadable.add(e["domain"])
+                continue
             key = domain.lower()
             # An exception emits ``N`` and ``*.N`` as passthru, so a
             # subdomains-only entry ``*.N`` (adblock ``.N^``, #4037) would
@@ -5272,12 +5394,7 @@ class Bind9Driver(DriverBase):
         # Exceptions → passthrough (never blocked even if a broader rule
         # matches). Deduped on the same lowercased key so two spellings of
         # one name cannot land twice either.
-        emitted_exceptions: set[str] = set()
-        for exc in bl.get("exceptions") or []:
-            d = str(exc).rstrip(".")
-            if not d or d.lower() in emitted_exceptions:
-                continue
-            emitted_exceptions.add(d.lower())
+        for d in exceptions.values():
             yield f"{d} CNAME rpz-passthru."
             yield f"*.{d} CNAME rpz-passthru."
 
@@ -6431,23 +6548,27 @@ class Bind9Driver(DriverBase):
             # Our own render: its record lines say what it holds.
             staged_keys = _rendered_rrset_keys(staged.read_text().splitlines(), origin)
         live_sidecar = _owned_sidecar(live)
-        owned = _read_owned(live_sidecar)
+        owned = _read_owned(live_sidecar, origin, staged_keys)
         if owned is None and live_sidecar.exists():
             # A damaged sidecar is not "no sidecar": carrying everything
-            # would bring back what the control plane deleted. The previous
-            # render's own lines are the best record of what it shipped;
-            # failing that (named rewrote the file), everything named holds
-            # is taken as owned, so nothing is carried back that may have
-            # been deleted.
-            owned = _owned_from_render(live, origin)
-            if owned is None:
+            # would bring back what the control plane deleted. Its whole
+            # lines still say what was shipped, on top of the previous
+            # render's own lines where the file is still ours. Where named
+            # rewrote the file and the sidecar lost the render's lines too
+            # (no SOA), everything named holds is taken as owned, so nothing
+            # is carried back that may have been deleted.
+            previous = _owned_from_render(live, origin)
+            owned = _salvage_owned(
+                live_sidecar, origin, previous or set(), staged_keys
+            )
+            if previous is None and f"{origin} SOA" not in owned:
                 owned = {key for key, _line in state.records}
             log.error(
                 "bind9_owned_sidecar_damaged",
                 zone=zname,
                 view=view,
-                detail="read what the control plane owns from the previous "
-                "render instead",
+                detail="read what the control plane owns from its whole lines "
+                "and the previous render instead",
             )
         withdrawn = self._withdrawn_mirrors(
             staged, zname, view, state, staged_keys, owned
@@ -6474,10 +6595,9 @@ class Bind9Driver(DriverBase):
             )
             # Named's copy wins for these: not the control plane's to keep, so
             # a third party that adds one back is carried, not dropped.
-            with _owned_sidecar(staged).open("a") as fh:
-                fh.write("".join(f"-{k}\n" for k in sorted(withdrawn)))
-                fh.flush()
-                os.fsync(fh.fileno())
+            _append_owned(
+                _owned_sidecar(staged), "".join(f"-{k}\n" for k in sorted(withdrawn))
+            )
             log.info(
                 "bind9_deleted_mirrors_withdrawn",
                 zone=zname,
@@ -6766,10 +6886,7 @@ class Bind9Driver(DriverBase):
             mark = "-"
         origin = zname.lower() + "."
         key = f"{_canon_owner(str(rec.get('name') or '@'), origin)} {str(rec['type']).upper()}"
-        with sidecar.open("a") as fh:
-            fh.write(f"{mark}{key}\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        _append_owned(sidecar, f"{mark}{key}\n")
 
     def _live_owned_sidecar(self, zname: str) -> Path | None:
         """The live ``.owned`` of zone ``zname`` (no views), matched without
@@ -7988,11 +8105,16 @@ class Bind9Driver(DriverBase):
             # or the key is an operator's (no group key, so no ``ANY``). The
             # records still land; named numbers them itself, as before #2835.
             # Not tried again for this zone until the next render.
-            log.info("bind9_record_op_soa_refused", zone=zone)
-            refused.add(key)
             upd.update.remove(soa_rrset)
             resp = dns.query.tcp(upd, "127.0.0.1", timeout=10)
             rcode = resp.rcode()
+            # #6387 — only when the message is taken without the SOA was the
+            # SOA the reason. named also refuses a change for itself (an apex
+            # NS left without an address), and remembering the zone then
+            # would leave its serial behind the control plane's.
+            if rcode == 0:
+                log.info("bind9_record_op_soa_refused", zone=zone)
+                refused.add(key)
         if rcode != 0:  # NOERROR
             raise RuntimeError(
                 f"nsupdate returned rcode={rcode} "
@@ -8028,6 +8150,7 @@ class Bind9Driver(DriverBase):
         relevant = _apex_address_names(origin, zone.get("primary_ns"))
         ns: list[str] = []
         addressed: set[str] = set()
+        address_types: dict[str, set[str]] = {}
         for r in zone.get("records") or []:
             rtype = str(r.get("type") or "").upper()
             owner = _zone_file_name(str(r.get("name") or ""), origin)
@@ -8035,6 +8158,7 @@ class Bind9Driver(DriverBase):
                 ns.append(_zone_file_name(str(r.get("value") or ""), origin))
             elif rtype in {"A", "AAAA"} and owner.lower() in relevant:
                 addressed.add(owner.lower())
+                address_types.setdefault(owner.lower(), set()).add(rtype)
         state = {
             "name": name,
             "primary_ns": zone.get("primary_ns"),
@@ -8042,6 +8166,7 @@ class Bind9Driver(DriverBase):
             "ttl": zone.get("ttl", 3600),
             "ns": ns,
             "addressed": sorted(addressed),
+            "address_types": {k: sorted(v) for k, v in address_types.items()},
             "signed": bool(zone.get("dnssec_enabled")),
         }
         lines.append(f"{key}\t{json.dumps(state, separators=(',', ':'))}")
@@ -8173,12 +8298,21 @@ class Bind9Driver(DriverBase):
         elif rtype in {"A", "AAAA"} and owner in _apex_address_names(
             origin, state.get("primary_ns")
         ):
-            addressed = set(state.get("addressed") or [])
+            # An op carries one type's RRset: the owner stays addressed while
+            # the other type has members.
+            address_types = dict(state.get("address_types") or {})
+            held = set(address_types.get(owner) or ())
             if members:
+                held.add(rtype)
+            else:
+                held.discard(rtype)
+            address_types[owner] = sorted(held)
+            addressed = set(state.get("addressed") or [])
+            if held:
                 addressed.add(owner)
             else:
                 addressed.discard(owner)
-            new = {**state, "addressed": sorted(addressed)}
+            new = {**state, "addressed": sorted(addressed), "address_types": address_types}
         else:
             return
         overlay = getattr(self, "_apex_overlay", None)
@@ -8193,7 +8327,10 @@ class Bind9Driver(DriverBase):
         if after.placeholder_glue and not before.placeholder_glue:
             upd.add(glue, ttl, "A", _PLACEHOLDER_NS_ADDRESS)
         if rtype != "NS":
-            # An op on ``ns1``'s own A RRset replaced any glue already.
+            # An op on ``ns1``'s own A RRset replaced any glue already; an
+            # AAAA op leaves the A glue for us to take out.
+            if rtype == "AAAA" and before.placeholder_glue and not after.placeholder_glue:
+                upd.delete(glue, "A", _PLACEHOLDER_NS_ADDRESS)
             return
         desired = list(new["ns"]) or list(after.ns)
         if not members:

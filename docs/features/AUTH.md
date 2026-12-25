@@ -71,7 +71,9 @@ unknown name, whose time also includes the round trips to the providers.
   refresh cookie AFTER the grace window below means a second holder of the
   cookie (RFC 9700 §4.14). The live end of that rotation chain is revoked, so
   neither holder keeps a session, a `session.refresh_reuse_detected` audit row
-  is written (result `denied`), and the request gets a 401. Inside the grace
+  is written (result `denied`), and the request gets a 401. If the live end
+  cannot be found (the chain's rows are damaged), every live session of the
+  account is revoked and the audit row says `chain_broken`. Inside the grace
   window it is treated as two tabs racing, not theft. Trade-off: a client
   that loses a refresh response and retries after more than 10 seconds is
   signed out and must sign in again.
@@ -114,7 +116,12 @@ unknown name, whose time also includes the round trips to the providers.
     one at the same moment either finishes first (and its successor is
     revoked with the rest) or waits and is refused. A force-logout from the
     session viewer follows a row that was rotated after the list was
-    fetched to its live successor, and revokes that.
+    fetched to its live successor, however many rotations later, and
+    revokes that; a refresh of the same user waits for it, and it waits
+    for one already running. When the successor cannot be followed (the
+    rows are damaged) it answers `409`, records a `session.revoked` audit
+    row with result `failure`, and revokes nothing: reload the list and
+    revoke the user's sessions shown there.
 - **A password change or an admin reset revokes sessions, not API tokens**
   (#1359). API tokens are long-lived credentials separate from the password,
   so a self-service change (`POST /auth/change-password`) and an admin reset
@@ -359,7 +366,9 @@ session alone doesn't prove and an SSO account has no local password.
   hold, or a `*` / `*` grant. The check is on the effect, computed before
   anything is written (`app.services.superadmin_grant`), so an edit that
   touches only existing superadmins needs none, and one that reaches fifty
-  users needs one. Superadmin status here ignores `is_active`: judged the
+  users needs one. Full rights that a group holds only through time-bound
+  grants lapse, so a longer `*` / `*` grant, or a `*` / `*` role given to that
+  group, is judged as if it held none and asks for the time it adds. Superadmin status here ignores `is_active`: judged the
   active-only way, a stolen session could disable a role-only superadmin,
   reset its password with no step-up, and re-enable it. The dialogs learn
   that a step-up is needed from the server — a `403` carrying
@@ -371,7 +380,22 @@ session alone doesn't prove and an SSO account has no local password.
   and who that is cannot be known when the mapping is saved. So the check
   there is on the target group: creating such a mapping, re-pointing one at
   such a group, or renaming the external group of one that targets it. A
-  priority change needs none, since every matching mapping applies.
+  priority change needs none, since every matching mapping applies. The other
+  order asks too: a group that any provider mapping targets, a disabled
+  provider's included, counts as populated, so giving it `*` / `*` needs the
+  step-up before anyone has signed in to it.
+
+  Two more changes decide who holds superadmin and ask as well. Editing a
+  provider asks when one of its mappings feeds a group granting `*` / `*`, or
+  an account linked to it holds superadmin, and the edit changes who signs in
+  through it: its connection or attribute settings, its secrets, turning it on,
+  or letting it create accounts (`app.services.provider_sign_in` lists the
+  fields; name, priority, timeouts, retries and profile fields ask nothing).
+  Linking a superadmin account to a provider asks, as resetting its password
+  does. An administrator without a local password needs an enrolled
+  authenticator for these; turning a provider off asks nothing. If no
+  superadmin can confirm while a directory is broken, sign in with a local
+  superadmin ([recovery](../TROUBLESHOOTING.md#resetting-the-admin-password)).
 
 ## External identity providers
 

@@ -147,3 +147,29 @@ async def test_stamp_recounts_subnet_and_block(
     assert sub.allocated_ips == 2
     # A block counts its subnets' network + broadcast too (#2982).
     assert blk.allocated_ips == 4
+
+
+async def test_stamp_skips_a_silent_address_a_pn_scan_listed_as_up(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Under -Pn nmap reports every address up; only one that answered was seen."""
+    silent = (
+        '<host><status state="up" reason="user-set"/>'
+        '<address addr="10.0.0.3" addrtype="ipv4"/></host>'
+    )
+    answered = (
+        '<host><status state="up" reason="user-set"/>'
+        '<address addr="10.0.0.4" addrtype="ipv4"/><ports><port protocol="tcp" portid="80">'
+        '<state state="closed" reason="conn-refused"/></port></ports></host>'
+    )
+    token, scan = await _setup(db_session, parse_nmap_xml(_xml(silent, answered), sweep=True))
+
+    r = await client.post(
+        f"/api/v1/nmap/scans/{scan.id}/stamp-discovered",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert r.status_code == 200, r.text
+    assert (r.json()["created"], r.json()["skipped_no_reply"]) == (1, 1)
+    rows = (await db_session.execute(select(IPAddress.address))).scalars().all()
+    assert [str(a) for a in rows] == ["10.0.0.4"]

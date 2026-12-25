@@ -138,7 +138,7 @@ from typing import Any
 
 import structlog
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -164,11 +164,18 @@ async def lock_lease_rows(db: AsyncSession, *conds: Any) -> list[uuid.UUID]:
 
 
 async def lock_mirror_rows(
-    db: AsyncSession, keys: set[tuple[Any, str]], *, chunk: int = _CHUNK
+    db: AsyncSession,
+    keys: set[tuple[Any, str]],
+    *,
+    chunk: int = _CHUNK,
+    discovered: bool = False,
 ) -> list[Any]:
     """Step 2 for lease mirrors: the ``auto_from_lease`` rows at ``keys``
     ((subnet id, normalised address)), row-locked in ascending id order, with
     their subnets loaded.
+
+    ``discovered`` adds the ``discovered`` rows there, for a writer that may
+    take them over (#6392); one ascending pass over both.
 
     The ids are read first and locked in ascending chunks, which keeps the
     whole lock order ascending however many chunks it takes (#3605). A row
@@ -179,6 +186,10 @@ async def lock_mirror_rows(
 
     from app.models.ipam import IPAddress  # noqa: PLC0415
     from app.services.dhcp.normalize import norm_ip  # noqa: PLC0415
+
+    wanted: Any = IPAddress.auto_from_lease.is_(True)
+    if discovered:
+        wanted = or_(wanted, IPAddress.status == "discovered")
 
     by_subnet: dict[Any, list[str]] = {}
     for subnet_id, address in keys:
@@ -191,7 +202,7 @@ async def lock_mirror_rows(
                 select(IPAddress.id).where(
                     IPAddress.subnet_id == subnet_id,
                     IPAddress.address.in_(addresses[i : i + chunk]),
-                    IPAddress.auto_from_lease.is_(True),
+                    wanted,
                 )
             )
             ids.update(id_res.scalars().all())
@@ -202,7 +213,7 @@ async def lock_mirror_rows(
             select(IPAddress)
             .where(
                 IPAddress.id.in_(ordered[i : i + chunk]),
-                IPAddress.auto_from_lease.is_(True),
+                wanted,
             )
             .options(selectinload(IPAddress.subnet))
             .order_by(IPAddress.id)

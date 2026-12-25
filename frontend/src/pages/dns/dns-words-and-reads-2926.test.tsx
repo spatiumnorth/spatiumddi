@@ -58,6 +58,8 @@ vi.mock("@/hooks/usePermissions", async () => {
     usePermissions: () => ({
       can: (action: string, resourceType: string) =>
         grants.some(([a, r]) => a === action && r === resourceType),
+      hasAnyGrantFor: (action: string, resourceType: string) =>
+        grants.some(([a, r]) => a === action && r === resourceType),
       isSuperadmin: false,
       isLoading: false,
     }),

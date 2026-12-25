@@ -1,0 +1,3 @@
+### Fixed
+
+- **A very long import is far less likely to run the database primary out of memory** (#6381). The api now closes a database connection once it is 10 minutes old, so the Postgres process behind it does not go on growing, and it runs its queries without PostgreSQL's JIT compiler, which left some 17 MB behind in each connection that ran the tag search. On appliance control planes of several large nodes, the Postgres memory limit also rises, as far as the node has free memory; Postgres restarts once there after the upgrade. Single nodes, smaller nodes and the Helm chart keep their limit.

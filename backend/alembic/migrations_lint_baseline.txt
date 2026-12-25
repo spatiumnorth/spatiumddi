@@ -296,6 +296,8 @@ backend/alembic/versions/b7d21c9e4f06_agent_daemon_state.py:drop_column:64
 backend/alembic/versions/b7d21c9e4f06_agent_daemon_state.py:drop_column:65
 backend/alembic/versions/b7d2e4f81c59_dns_group_max_cache_size.py:drop_column:32
 backend/alembic/versions/b7d2e4f91a08_dhcp_queue_evicted_metric.py:drop_column:43
+backend/alembic/versions/b7d2f4a91c36_subnet_discovery_unfinished.py:drop_column:32
+backend/alembic/versions/b7d2f4a91c36_subnet_discovery_unfinished.py:drop_column:33
 backend/alembic/versions/b7d4e1a93c52_dhcp_server_discover_watch_state.py:drop_column:34
 backend/alembic/versions/b7e29c4f5d18_dns_dhcp_tags.py:drop_column:63
 backend/alembic/versions/b7e2a4f91d35_vrf_phase2.py:drop_column:60
@@ -347,6 +349,7 @@ backend/alembic/versions/b9c3f5e1a8d4_dns_rrl_amplification.py:drop_column:96
 backend/alembic/versions/b9c3f5e1a8d4_dns_rrl_amplification.py:drop_column:97
 backend/alembic/versions/b9c3f5e1a8d4_dns_rrl_amplification.py:drop_column:98
 backend/alembic/versions/b9c3f5e1a8d4_dns_rrl_amplification.py:drop_column:99
+backend/alembic/versions/b9d4f1a6c372_alert_rule_scanned_audit_seq.py:drop_column:28
 backend/alembic/versions/b9e1c43f7d28_pairing_code_auto_approve.py:drop_column:44
 backend/alembic/versions/b9e4d2a17c83_network_neighbour.py:drop_column:112
 backend/alembic/versions/b9e4d2a17c83_network_neighbour.py:drop_column:113

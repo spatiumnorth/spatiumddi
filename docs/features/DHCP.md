@@ -923,6 +923,19 @@ server) still holds an active lease on the address, in which case the shared
 mirror and DNS stay. The hourly mirror sweep also frees any `status="dhcp"`
 mirror that no lease row backs, healing servers deleted before this fix.
 
+### One address reserved by two server groups (#6079)
+
+A subnet can have a scope in two server groups, for example while it moves from
+one group to the other, and both can reserve the same address. IPAM has one row
+for it, which carries the reservation written last. When that reservation goes
+(its scope is deleted, it is deleted on its own or moved to another address, an
+import overwrites its scope, or the Windows server no longer lists it), the row
+goes to the other reservation: its MAC and host name, with the DNS records
+republished under that name. Aliases and device records stay on the row. A
+reservation in the Trash, or in a trashed scope, does not count, and neither does
+one whose scope goes in the same delete. Restoring the deleted scope does not
+take the address back; the restore says so.
+
 ### The IPAM mirror is released on wholesale deletes (#618)
 
 A reservation owns an `ip_address` row at `status="static_dhcp"`, back-linked via
@@ -975,12 +988,12 @@ finished.
 
 The Windows pull diff-merges a scope's reservations by MAC, so an unchanged one
 keeps its row and its IPAM mirror. A reservation the server no longer lists is
-deleted with its mirror row, **unless something hangs off the address**: a DNS
-alias, OT device, BACnet/IP device, multicast membership or DICOM AE. That
-address is kept, as Delete Scope keeps it: `allocated` with no reservation, or
-taken over by another reservation that names it (a new client on the same
-address, or another scope's reservation). An address only an E911 binding names
-is freed and the binding deactivated (#3964).
+deleted with its mirror row, **unless another scope reserves the address** (see
+above, #6079) **or something hangs off it**: a DNS alias, OT device, BACnet/IP
+device, multicast membership or DICOM AE. That address is kept, as Delete Scope
+keeps it: `allocated` with no reservation, or taken over by a new client's
+reservation of the same address. An address only an E911 binding names, which
+nothing reserves any more, is freed and the binding deactivated (#3964).
 
 A reservation that **moves** to another address takes its aliases and device
 records with it (an A / AAAA alias is published again at the new address). If
@@ -1097,8 +1110,9 @@ encoded bytes, and on **Use this value** writes a `43` row into the option set
 option 60 match so the option is offered to that vendor's devices only. The
 value is stored as the plain hex the option library already uses for a binary
 option, so Kea renders it as class-scoped `option-data` with the `binary`
-definition for code 43; Windows DHCP follows the same rules as any other phone
-profile option.
+definition for code 43. Phone profiles, and so these presets, are for Kea
+server groups only: the console shows the **Phone Profiles** tab on a Kea group,
+and no profile is written to a Windows DHCP or FortiGate server.
 
 | Preset | Bytes | Option 60 | Source |
 |---|---|---|---|
@@ -1683,10 +1697,11 @@ untouched. A socket that does not open (UDP 67 held by another process) is
 logged as `dhcp_interface_socket_not_added` and tried again, ever more slowly,
 at most five minutes apart. A changed address set still draws a reload (#4428).
 
-Kea 3.2.1 itself uses a full CPU core once an interface it has a socket on is
-set administratively down or removed, and goes on doing so after the interface
-is up again, until a DHCP packet arrives there or Kea reloads. A lost carrier
-(cable out) does not cause it.
+With its default event handler, Kea 3.2.1 uses a full CPU core once an
+interface it has a socket on is set administratively down or removed. The Kea
+image starts Kea with `KEA_EVENT_HANDLER_TYPE=poll` so that it does not (#6224):
+it logs one socket error for the interface and stays idle (see
+[Socket event handler](../drivers/DHCP_DRIVERS.md#socket-event-handler-6224)).
 
 ## 4e. DISCOVER-flood detection (#4737)
 
@@ -1779,6 +1794,11 @@ leaves `.2` or `.completed` empty or all zeros, the container puts the kept
 files back before it starts Kea and logs
 `kea_lease_file_restored`.
 
+A cut can also leave the live file ending in zero bytes. Kea would write its
+next row behind them, on the same line, and discard both at the following
+start, so before each start of Kea the container ends that line with a newline
+(`kea_lease_file_line_ended`, #6394). Nothing else in the file changes.
+
 The syncing runs in a thread of its own, so a slow or hung disk does not delay
 Kea or the agent's other work; `kea_lease_file_sync_failed` is logged once when
 a sync fails, and `kea_lease_file_keep_failed` once when the filesystem refuses
@@ -1839,6 +1859,12 @@ DHCPLease (not persisted long-term — cached in Redis, written to DB for histor
   task pulls leases through the driver API on the interval set in
   `dhcp_pull_leases_interval_seconds` (see §15)
 - Leases are used to update `IPAddress.status`, `IPAddress.last_seen`, and trigger DDNS
+
+### Which IPAM row a lease takes
+
+A lease creates the address's IPAM row, or takes over an `available` row, an earlier lease's mirror, or a `discovered` row nobody has edited (#6392): no name other than a reverse-DNS one, no description, tags, custom fields, owner, role, DNS records or registry record on it, and no audit-log entry by a person. Any other row is left as it is.
+
+A grant of an address to another client ends the earlier client's lease on the reporting server (#6391): Kea holds one lease per address, and a member of an HA pair that was away while the address changed hands gets the current lease from its partner, not the end it missed. Start times are Kea's clock, so a replayed grant whose end is already in history ends only leases that have ended too. A lease released while a member was away, whose address no other client took, stays on that member's list until it expires.
 
 ### DDNS on renewal (#3776)
 
@@ -2271,12 +2297,13 @@ When two DHCP server containers serve the same pool, they must not hand the same
 
 Kea's load balancing decides which server *answers* a client. It does not decide which addresses that server may offer: with one shared pool, two new clients that arrive together can be offered the same address, and Kea's own manual requires the pool to be divided. The agent does this when it renders the config, so the pool in SpatiumDDI stays one pool, with one occupancy figure:
 
-- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address.
+- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address, over all the pools of a scope that have the same class restriction.
+- **Excluded ranges** are cut out first, and each part that is left is sliced on its own. A part of a single address cannot be sliced, so the single addresses take turns between the two servers, afresh in each block of 16 addresses (#6410). With every second address excluded, the first server offers one of them, the other server the next. Both work this out from the configuration, so there is nothing to set.
 - Why slices and not two halves: a server with one shared pool hands addresses out from the low end, so a pair that has been running has its leases there. Cut in two, the lower half would be full and the upper one empty right after the upgrade. With slices both servers keep about the same number of free addresses however full the pool is.
 - A server only chooses from its own slices when it answers a **DHCPDISCOVER**. A **DHCPREQUEST** (renew, rebind, or a client rebooting with the address it remembers) may use any of them, so a lease taken before the upgrade keeps its address.
 - In `partner-down` or maintenance the surviving server serves both shares and renews every lease.
 
-In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
+In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. **Changing an exclusion** can move the other single addresses of the same block of 16, and one or two addresses higher up that keep the totals level. A part that is divided or joined by the change is sliced afresh at its new size, so up to about half of its addresses can change server. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
 
 What this costs, compared with one shared pool:
 
@@ -2290,11 +2317,11 @@ What this costs, compared with one shared pool:
   | 100 | 75 % | 86 % | 4 |
   | 250 | 85 % | 91 % | 6 |
   | 1,000 | 90 % | 95 % | 13 |
-- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool you resize past one of the sizes above. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
+- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address, or none while that server has no free address in its share. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases whose address changed server because you resized a pool past one of the sizes above or changed an exclusion. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
 
 Pools that are **not** split:
 
-- A pool of one address. Both servers can offer it.
+- A single address that is the only one of its kind: a scope (or a class restriction within a scope) that serves one address in all. Both servers can offer it.
 - A pool you already divided by hand with a client class that is `HA_<server name>`, or that tests `member('HA_<server name>')`. It is rendered as you wrote it.
 - A pool restricted to a class SpatiumDDI cannot combine with the server's: a class with no match expression (assigned only by reservations), or a name that is not one of the group's classes or a Kea built-in. The agent logs `kea_ha_pool_not_split`, and two clients of that class can still be offered one address.
 
@@ -2423,7 +2450,7 @@ Per poll:
 1. Enumerate agentless DHCP servers (`DHCPServer.driver in AGENTLESS_DRIVERS`).
 2. For each, call `driver.get_leases(server)` over WinRM.
 3. Upsert the lease into `DHCPLease` by `(server_id, ip_address)`. One pull per server runs at a time: the scheduled pass and the manual Sync share a per-server Postgres advisory lock, so a server another pull is already reconciling is skipped for that pass (#2262). If an address already carries more than one row (left by overlapping pulls before that lock existed), the pull keeps the most recently seen row and deletes the rest instead of failing.
-4. If the lease's IP falls inside a known subnet, mirror it into `IPAddress` with `status="dhcp"` and `auto_from_lease=True`.
+4. If the lease's IP falls inside a known subnet, mirror it into `IPAddress` with `status="dhcp"` and `auto_from_lease=True`. A `discovered` row nobody has edited is taken over (#6392); other rows that are not lease mirrors are left as they are.
 
    **Windows host names (#6196).** Windows reports `HostName` fully qualified. A lease keeps the first label only, whatever the domain, and DDNS publishes it in the subnet's zone. A reservation's name is free text, so only a domain comes off it: the scope's option 15, the subnet's domain name, DDNS override or DNS zone. When Windows renames a reservation to the client's full name and that is the held name plus a domain, the held name stays. A name in another domain with nothing held for it is taken as reported. Names stored in full by an earlier release are corrected, and their DNS records replaced, at the next poll.
 

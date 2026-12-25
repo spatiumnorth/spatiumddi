@@ -333,6 +333,12 @@ function StampDiscoveredModal({
                 <strong>{result.skipped_no_subnet}</strong>
               </div>
             )}
+            {result.skipped_no_reply > 0 && (
+              <div className="text-muted-foreground">
+                Skipped (listed by -Pn, but never answered):{" "}
+                <strong>{result.skipped_no_reply}</strong>
+              </div>
+            )}
             {result.skipped_ambiguous?.length > 0 && (
               <details className="text-[11px] text-amber-700 dark:text-amber-400">
                 <summary className="cursor-pointer">

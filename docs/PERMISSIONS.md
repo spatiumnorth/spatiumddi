@@ -94,7 +94,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `firewall_feed` | Firewall block-list feeds (`/firewall-feeds`) |
 | `ddi_mirror_target` | Commercial DDI mirror sources — Infoblox live mirror + cutover rehearsal (`/migration/ddi-mirror`) |
 | `conformity`      | Conformity policies + results + auditor PDF export (#106) |
-| `manage_packet_capture` | On-demand packet capture (tcpdump) — start / read / download / delete captures (#59). High-sensitivity (captured bytes can contain plaintext creds/PII); granted to `Network Editor`, not `Viewer`. Download is audited. |
+| `manage_packet_capture` | On-demand packet capture (tcpdump) — start / read / download / delete captures (#59). High-sensitivity (captured bytes can contain plaintext creds/PII); granted to `Network Editor`, not `Viewer`. Every use needs a superadmin (the `is_superadmin` flag or a `*` / `*` role) or a grant that names `manage_packet_capture` itself: a wildcard resource type, such as the Viewer's `read` on `*`, does not reach it, over REST or the Copilot tools. Download is audited. |
 | `manage_block_sync` | Active block sync / write-back enforcement (#601) — create/lift SpatiumDDI-owned IP/MAC blocks, arm per-target OPNsense/UniFi enforcement + write-scoped creds, reveal + reconcile. High blast-radius (pushes a real firewall/gateway block that can lock devices out); granted to `Network Editor`, not `Viewer`. Every push is audited and eligible for two-person approval (`admin:manage_block_sync`). |
 | `manage_firewall_enforcement` | Arming the *off-prem / broad-blast-radius* firewall write-back targets (#605 / #606) — Palo Alto Dynamic Address Group tag register (User-ID API) and Meraki per-client `Blocked` device policy (cloud Dashboard API). Required **in addition to** `manage_block_sync`. Unlike an OPNsense alias or a UniFi L2 quarantine, these push through a vendor cloud / User-ID surface with a separate write-scoped credential, so it is deliberately granted to **no built-in role** — Superadmin bypasses, and any other grant must be made on purpose. |
 | `address_set`     | Named IP range within a subnet carrying its own RBAC scope — delegates edit of a slice without subnet-wide write (#103). Creating a set / resizing its range additionally requires write on the parent subnet. |
@@ -137,6 +137,10 @@ Two paths grant superadmin-level access (#190):
 - **RBAC wildcard** — the user is a member of a group whose role
   carries a `{action: "*", resource_type: "*"}` permission (the
   built-in `Superadmin` role or any clone of it).
+
+Giving a group full rights asks for the confirmation (the step-up) also when a
+directory group is mapped into it, even while it has no member (see
+[Authentication](features/AUTH.md)).
 
 Both pass `require_permission` gates identically. For endpoints with
 `Depends(require_superadmin)` (or an inline `is_effective_superadmin`
@@ -529,8 +533,9 @@ tabs, the DNS / DHCP traffic series) needs `read` on at least one of the types
 it summarises, and fills only the panels whose type the caller can read, so it
 never shows more than the resources' own routes would. The tag autocomplete
 (`GET /tags/keys`, `/tags/values`) follows the same rule per table: it offers
-tags only from the tables whose rows the caller can read, and an empty list
-when there are none.
+tags only from the tables whose rows the caller can read, each type on its own
+(address tags take `read` on `ip_address` or `subnet`, the two routes that show
+them), never from a row in the Trash, and an empty list when there are none.
 
 ## Refusals are audited
 

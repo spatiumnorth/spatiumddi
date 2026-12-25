@@ -26,6 +26,9 @@ vi.mock("@/lib/api", async () => {
           {
             get: (_t, method) => {
               if (typeof method === "symbol") return undefined;
+              if (name === "authApi" && method === "myPermissions")
+                return () =>
+                  Promise.resolve({ is_superadmin: true, grants: [] });
               if (name !== "domainsApi") return pending;
               if (method === "get") return () => Promise.resolve(rows[0]);
               if (method === "list")

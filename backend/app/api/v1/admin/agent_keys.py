@@ -37,6 +37,7 @@ from pydantic import BaseModel
 from app.api.deps import DB, CurrentUser
 from app.api.stepup import require_operator_stepup
 from app.config import settings
+from app.core.denial_audit import note_denial_audited
 from app.core.permissions import is_effective_superadmin
 from app.models.audit import AuditLog
 
@@ -94,6 +95,7 @@ async def reveal_agent_keys(
                 new_value={"reason": "non_superadmin"},
             )
         )
+        note_denial_audited()
         await db.commit()
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
