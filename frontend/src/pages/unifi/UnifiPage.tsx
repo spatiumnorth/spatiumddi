@@ -39,6 +39,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // One-shot snippet operators can paste into Settings → Control
 // Plane → Integrations on UniFi OS to mint an API key with the
@@ -452,7 +453,6 @@ export function ControllerModal({
   );
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
-  const [testResult, setTestResult] = useState<UnifiTestResult | null>(null);
 
   // TS narrows ``controller`` past undefined inside a few JSX expressions
   // (the `!editing && !controller?.foo` pattern triggers a discriminated
@@ -500,22 +500,25 @@ export function ControllerModal({
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const testBody = {
+    controller_id: controller?.id,
+    mode,
+    host: host || null,
+    port,
+    cloud_host_id: cloudHostId || null,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundle || undefined,
+    auth_kind: authKind,
+    api_key: apiKey || undefined,
+    username: username || undefined,
+    password: password || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<UnifiTestResult>(testBody);
+
   const testMut = useMutation({
-    mutationFn: () =>
-      unifiApi.testConnection({
-        controller_id: controller?.id,
-        mode,
-        host: host || null,
-        port,
-        cloud_host_id: cloudHostId || null,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundle || undefined,
-        auth_kind: authKind,
-        api_key: apiKey || undefined,
-        username: username || undefined,
-        password: password || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => unifiApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
