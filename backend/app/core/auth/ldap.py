@@ -335,7 +335,23 @@ def test_connection(
     """Structured probe for the admin "Test connection" button.
 
     Never raises — returns ``{ok, message, details}``.
+    ``details["user_bind"]`` is ``"rejected"`` only when the server itself
+    refused the tested user's password, which is what the caller counts as a
+    wrong answer.
     """
+    try:
+        return _probe(provider, username, password)
+    except LDAPException as exc:
+        return {"ok": False, "message": f"LDAP error: {exc}", "details": {}}
+    except LDAPServiceError as exc:
+        return {"ok": False, "message": str(exc), "details": {}}
+    except Exception as exc:  # noqa: BLE001 — e.g. a user_filter with stray braces
+        # The type only: some of these errors quote the value they choked on.
+        logger.warning("ldap_probe_failed", error_type=type(exc).__name__)
+        return {"ok": False, "message": f"probe failed: {type(exc).__name__}", "details": {}}
+
+
+def _probe(provider: AuthProvider, username: str | None, password: str | None) -> dict[str, Any]:
     try:
         cfg = LDAPConfig.from_provider(provider)
     except LDAPServiceError as exc:
@@ -392,9 +408,17 @@ def test_connection(
                 user_conn.unbind()
                 details["user_bind"] = "ok"
             except (LDAPInvalidCredentialsResult, LDAPBindError):
+                details["user_bind"] = "rejected"
                 return {
                     "ok": False,
                     "message": "user password rejected",
+                    "details": details,
+                }
+            except LDAPException as exc:
+                # The server went away or would not try: no answer either way.
+                return {
+                    "ok": False,
+                    "message": f"the user's password could not be checked: {exc}",
                     "details": details,
                 }
 

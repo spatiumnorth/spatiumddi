@@ -295,6 +295,7 @@ session alone doesn't prove and an SSO account has no local password.
   | Approval-control break-glass | `403` | the break-glass row |
   | MFA enrolment begin, disable, recovery-code regeneration | `403` | `mfa.enrol_begin`, `mfa.disable`, `mfa.recovery_regenerate` |
   | MFA enrolment verify (the first code) | `403` | none |
+  | A provider test with a user name and password (LDAP), saved or unsaved | `200` with `ok: false` | `test` on `auth_provider` |
 
   Once the budget is spent each of them answers `429` with `Retry-After`,
   without checking anything. An attempt is claimed before the answer is
@@ -765,6 +766,22 @@ discovery fetch / metadata fetch; for RADIUS + TACACS+ it sends a stub
 Access-Request — a `Reject` for the bogus credentials still proves the
 server is reachable and the shared secret is correct (the MAC would not
 validate otherwise).
+
+**Limit on the LDAP user test.** A test with a user name and a password says
+whether the password is right, so it spends the calling administrator's
+password-check budget above: after 5 wrong answers in 15 minutes it answers
+`429`. Only a password the directory refused counts; a right one, a user that
+is not found and a server that cannot be reached do not. A test without a
+password is not limited. The count is per administrator, not per tested user
+or provider, so one administrator cannot block another. Several accounts
+therefore get several budgets; what each of them tried is in the audit log.
+
+**Audit.** Every test, saved or unsaved, writes one row (`action="test"`,
+`resource_type="auth_provider"`; `resource_id` is `unsaved` for a provider not
+saved yet): the administrator, the provider, the address tested (host, ports,
+URLs without user info or query, and the LDAP bind DN), the tested user name,
+the DN it matched and the result. A refusal by the limit is a `denied` row. No password or
+secret is recorded, and an unsaved test records no server message.
 
 ## Provider priority
 

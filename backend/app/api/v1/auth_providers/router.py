@@ -14,6 +14,7 @@ import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import structlog
 from fastapi import APIRouter, HTTPException, Response, status
@@ -22,7 +23,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
-from app.api.stepup import require_operator_stepup
+from app.api.stepup import require_operator_stepup, stepup_attempt
 from app.core.auth.backup_list import split_backup_list
 from app.core.auth.ldap import test_connection as ldap_test_connection
 from app.core.auth.oidc import invalidate_caches as oidc_invalidate_caches
@@ -713,6 +714,135 @@ async def _run_probe(
     )
 
 
+#: The config keys that say which server a test went to. Nothing else of the
+#: form is recorded: an unsaved one may hold anything.
+_TESTED_ADDRESS_KEYS = (
+    "host",
+    "port",
+    "backup_hosts",
+    "server",
+    "backup_servers",
+    "discovery_url",
+    "idp_metadata_url",
+    "idp_sso_url",
+    "bind_dn",
+)
+
+
+def _audit_text(value: Any) -> str:
+    """``value`` as text the audit row can always store (no NUL, no lone
+    surrogate), cut to a sane length."""
+    text = str(value).replace("\x00", "\\0")
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")[:500]
+
+
+def _without_url_secrets(value: str) -> str:
+    """A URL without its user info, query and fragment, any of which may hold
+    a password or token. Anything that is not a URL comes back unchanged."""
+    if "://" not in value:
+        return value
+    try:
+        parts = urlsplit(value)
+        netloc = parts.netloc.rsplit("@", 1)[-1]
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        return "(unreadable URL)"
+
+
+def _tested_address(config: dict[str, Any]) -> dict[str, str]:
+    address: dict[str, str] = {}
+    for key in _TESTED_ADDRESS_KEYS:
+        value = config.get(key)
+        if value in (None, "", []):
+            continue
+        if isinstance(value, list):
+            value = ", ".join(_without_url_secrets(str(v)) for v in value)
+        address[key] = _audit_text(_without_url_secrets(str(value)))
+    return address
+
+
+async def _test_provider(
+    db: DB,
+    user: User,
+    provider: AuthProvider,
+    username: str | None,
+    password: str | None,
+    *,
+    saved: bool,
+) -> TestConnectionResponse:
+    """Run one test, under the attempt limit and with its audit row.
+
+    Testing a user name with a password says whether that password is right, so
+    at most five wrong ones per 15 minutes are tried. The count is the calling
+    administrator's own, shared with every other password check inside their
+    session (#6465): a count on the tested name or on the provider would let one
+    administrator block another. What several accounts try is in the audit log,
+    which names each caller and each tested name, refused attempts included.
+    A test that sends no user password is not limited.
+    """
+    display = provider.name if saved else f"unsaved {provider.type} provider"
+    address = _tested_address(provider.config or {})
+    # The entry the search matched. The filter comes from the settings tested,
+    # so the typed name alone need not say whose password was checked.
+    tested_dn: str | None = None
+
+    def audit(result: str, *, message: str | None = None, error: str | None = None) -> None:
+        detail: dict[str, Any] = {
+            "tested_user": bool(username),
+            "tested_username": _audit_text(username) if username else None,
+            "tested_dn": tested_dn,
+            "provider_type": provider.type,
+            "address": address,
+        }
+        # A probe's message can quote what an unsaved form held.
+        if saved and message is not None:
+            detail["message"] = message[:500]
+        db.add(
+            AuditLog(
+                user_id=user.id,
+                user_display_name=user.display_name,
+                auth_source=user.auth_source,
+                action="test",
+                resource_type="auth_provider",
+                resource_id=str(provider.id) if saved else "unsaved",
+                resource_display=display,
+                result=result,
+                error_detail=error,
+                new_value=detail,
+            )
+        )
+
+    if provider.type == "ldap" and username is not None and password:
+
+        async def refused() -> None:
+            audit("denied", error="stepup_blocked")
+            await db.commit()
+
+        async with stepup_attempt(user, on_blocked=refused) as attempt:
+            report = await _run_probe(provider, username, password, db)
+            rejected = (report.get("details") or {}).get("user_bind") == "rejected"
+            if not rejected:
+                attempt.passed()
+    else:
+        report = await _run_probe(provider, username, password, db)
+        rejected = False
+
+    dn = (report.get("details") or {}).get("dn")
+    tested_dn = _audit_text(dn) if dn else None
+    audit(
+        "success" if report.get("ok") else "failure",
+        message=str(report.get("message", "")),
+        error="bad_credential" if rejected else None,
+    )
+    await db.commit()
+
+    return TestConnectionResponse(
+        ok=bool(report.get("ok", False)),
+        message=str(report.get("message", "")),
+        details=dict(report.get("details") or {}),
+    )
+
+
 @router.post("/test", response_model=TestConnectionResponse)
 async def test_unsaved_provider(
     body: TestUnsavedRequest,
@@ -720,9 +850,9 @@ async def test_unsaved_provider(
     user: SuperAdmin,
 ) -> TestConnectionResponse:
     """Dry-run "Test connection" against an unsaved provider config. Builds
-    an in-memory ``AuthProvider`` from the request body — **nothing is
-    persisted**, no audit row is written (caller has no resource id to bind
-    to), and the encrypted-secrets blob is discarded after the probe runs.
+    an in-memory ``AuthProvider`` from the request body — **no provider is
+    persisted** and the encrypted-secrets blob is discarded after the probe
+    runs. The test itself is audited, without the form's secrets.
     """
     transient = AuthProvider(
         name="__dry_run__",
@@ -734,12 +864,7 @@ async def test_unsaved_provider(
         auto_create_users=False,
         auto_update_users=False,
     )
-    report = await _run_probe(transient, body.username, body.password, db)
-    return TestConnectionResponse(
-        ok=bool(report.get("ok", False)),
-        message=str(report.get("message", "")),
-        details=dict(report.get("details") or {}),
-    )
+    return await _test_provider(db, user, transient, body.username, body.password, saved=False)
 
 
 @router.post("/{provider_id}/test", response_model=TestConnectionResponse)
@@ -750,31 +875,7 @@ async def test_provider(
     user: SuperAdmin,
 ) -> TestConnectionResponse:
     provider = await _get_provider_or_404(db, provider_id)
-    report = await _run_probe(provider, body.username, body.password, db)
-
-    db.add(
-        AuditLog(
-            user_id=user.id,
-            user_display_name=user.display_name,
-            auth_source=user.auth_source,
-            action="test",
-            resource_type="auth_provider",
-            resource_id=str(provider.id),
-            resource_display=provider.name,
-            result="success" if report.get("ok") else "failure",
-            new_value={
-                "message": str(report.get("message", ""))[:500],
-                "tested_user": bool(body.username),
-            },
-        )
-    )
-    await db.commit()
-
-    return TestConnectionResponse(
-        ok=bool(report.get("ok", False)),
-        message=str(report.get("message", "")),
-        details=dict(report.get("details") or {}),
-    )
+    return await _test_provider(db, user, provider, body.username, body.password, saved=True)
 
 
 class RevealSecretsRequest(BaseModel):
