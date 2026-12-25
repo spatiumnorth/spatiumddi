@@ -102,6 +102,11 @@ beforeEach(() => {
   calls.length = 0;
   localStorage.clear();
   sessionStorage.clear();
+  // The reads wait for the permissions (#6365): answered in every case, or
+  // "asks nothing while off" would hold for the wrong reason.
+  answer("authApi", "myPermissions", () =>
+    Promise.resolve({ is_superadmin: true, grants: [] }),
+  );
 });
 
 afterEach(() => {

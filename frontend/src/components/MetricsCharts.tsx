@@ -16,6 +16,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { formatApiError } from "@/lib/api";
 import { isRefused, pollUnlessRefused } from "@/lib/refusal";
+import { usePermissions } from "@/hooks/usePermissions";
 import {
   Area,
   AreaChart,
@@ -137,12 +138,26 @@ export function DNSQueryRateCard({
   const [win, setWin] = useState<MetricsWindow>("24h");
   const [serverId, setServerId] = useState<string>(ALL_SERVERS);
   const scopedId = serverId === ALL_SERVERS ? undefined : serverId;
-  const { data, isLoading, isError, error } = useQuery({
+  // The route takes read on `dns_group`; without it nothing is asked, since each
+  // refusal writes a `denied` audit row (#6365). A failed permissions read
+  // says nothing about the role, so then the server is asked.
+  const perms = usePermissions();
+  const may = perms.isError || perms.can("read", "dns_group");
+  const {
+    data,
+    isLoading: reading,
+    isError,
+    error,
+  } = useQuery({
     queryKey: ["metrics", "dns", win, scopedId ?? ""],
     queryFn: () =>
       metricsApi.dnsTimeseries({ window: win, server_id: scopedId }),
     refetchInterval: pollUnlessRefused(60_000),
+    enabled: may,
   });
+  const withheld = !may && !perms.isLoading;
+  // Still "Loading…", not "no data", until the permissions answer.
+  const isLoading = reading || (!may && perms.isLoading);
 
   const points = (data?.points ?? []).map((p) => ({
     t: formatT(p.t, win),
@@ -206,9 +221,9 @@ export function DNSQueryRateCard({
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
             Loading…
           </div>
-        ) : isError ? (
+        ) : isError || withheld ? (
           <div className="text-xs text-muted-foreground">
-            {isRefused(error)
+            {withheld || isRefused(error)
               ? "DNS query rate is unavailable. Your role may not include read access to DNS."
               : `DNS query rate couldn't be loaded: ${formatApiError(error, "the request failed")}`}
           </div>
@@ -295,12 +310,26 @@ export function DHCPTrafficCard({
   const [serverId, setServerId] = useState<string>(ALL_SERVERS);
   const scopedId =
     pinnedServerId ?? (serverId === ALL_SERVERS ? undefined : serverId);
-  const { data, isLoading, isError, error } = useQuery({
+  // The route takes read on `dhcp_server`; without it nothing is asked, since each
+  // refusal writes a `denied` audit row (#6365). A failed permissions read
+  // says nothing about the role, so then the server is asked.
+  const perms = usePermissions();
+  const may = perms.isError || perms.can("read", "dhcp_server");
+  const {
+    data,
+    isLoading: reading,
+    isError,
+    error,
+  } = useQuery({
     queryKey: ["metrics", "dhcp", win, scopedId ?? ""],
     queryFn: () =>
       metricsApi.dhcpTimeseries({ window: win, server_id: scopedId }),
     refetchInterval: pollUnlessRefused(60_000),
+    enabled: may,
   });
+  const withheld = !may && !perms.isLoading;
+  // Still "Loading…", not "no data", until the permissions answer.
+  const isLoading = reading || (!may && perms.isLoading);
 
   const points = (data?.points ?? []).map((p) => ({
     t: formatT(p.t, win),
@@ -356,9 +385,9 @@ export function DHCPTrafficCard({
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
             Loading…
           </div>
-        ) : isError ? (
+        ) : isError || withheld ? (
           <div className="text-xs text-muted-foreground">
-            {isRefused(error)
+            {withheld || isRefused(error)
               ? "DHCP traffic is unavailable. Your role may not include read access to DHCP servers."
               : `DHCP traffic couldn't be loaded: ${formatApiError(error, "the request failed")}`}
           </div>

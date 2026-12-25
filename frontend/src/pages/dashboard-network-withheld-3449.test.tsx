@@ -26,7 +26,12 @@ vi.mock("@/lib/api", async () => {
               if (typeof method === "symbol") return undefined;
               if (name === "authApi" && method === "myPermissions")
                 return () =>
-                  Promise.resolve({ is_superadmin: false, grants: [] });
+                  Promise.resolve({
+                    is_superadmin: false,
+                    grants: [
+                      { action: "read", resource_type: "*", resource_id: null },
+                    ],
+                  });
               const k = `${name}.${String(method)}`;
               if (calls[k]) return calls[k];
               return pending;
@@ -84,6 +89,10 @@ async function show() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  // The permissions answer first, then the reads it allows (#6365).
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
   await act(async () => {
     await new Promise((r) => setTimeout(r, 400));
   });
