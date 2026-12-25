@@ -307,6 +307,19 @@ def _no_bundle_render_enqueue() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_port_43(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#6190 — a domain refresh can fall back to port-43 WHOIS. No test may
+    query a real registry, so names do not resolve unless a test says where to."""
+    from app.services import whois
+
+    async def _nowhere(_host: str) -> list[str]:
+        return []
+
+    monkeypatch.setattr(whois, "_resolve", _nowhere)
+    whois.reset_caches()
+
+
+@pytest.fixture(autouse=True)
 def _all_feature_modules_enabled() -> Iterator[None]:
     """Treat every catalog module as default-ENABLED for the suite.
 

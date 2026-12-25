@@ -25,7 +25,12 @@ from app.models.av import AVFlowProfile, AVReservedRange
 from app.models.backup import BackupTarget, RestoreDrill
 from app.models.bacnet import BACnetDevice
 from app.models.base import Base
-from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    BGPLGBMPRouter,
+    BGPLGPeer,
+    BGPLGRoute,
+    LookingGlassCollector,
+)
 from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
 from app.models.block_sync import NetworkBlock, NetworkBlockPush
 from app.models.change_request import ApprovalPolicy, ChangeRequest
@@ -226,6 +231,7 @@ __all__ = [
     "NetworkBlock",
     "NetworkBlockPush",
     "LookingGlassCollector",
+    "BGPLGBMPRouter",
     "BGPLGPeer",
     "BGPLGRoute",
     "User",

@@ -551,6 +551,7 @@ _PERMISSION_RESOURCE_TYPES = [
     "audit_log",
     "alert",
     "conformity",
+    "handbook",
 ]
 _PERMISSION_ACTIONS = ["*", "read", "write", "admin"]
 

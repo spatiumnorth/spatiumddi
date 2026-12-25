@@ -36,6 +36,7 @@ from app.services.ai.tools import (  # noqa: F401, E402
     dnsbl,
     e911,
     firewall,
+    handbook,
     icons,
     imports,
     integrations,

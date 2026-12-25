@@ -1175,6 +1175,35 @@ export interface MacHistoryEntry {
   vendor?: string | null;
 }
 
+/** One entry of an address's merged history (#4733). */
+export type TimelineSource = "ipam" | "dns" | "dhcp" | "discovery";
+
+export interface TimelineEvent {
+  id: string;
+  timestamp: string;
+  source: TimelineSource;
+  kind: string;
+  title: string;
+  actor: string | null;
+  detail: Record<string, unknown>;
+  link: { type: string; id: string } | null;
+}
+
+export interface TimelinePage {
+  items: TimelineEvent[];
+  next_cursor: string | null;
+  /** Sources the caller may read; the rest are not offered. */
+  sources_available: TimelineSource[];
+}
+
+export interface TimelineQuery {
+  source?: TimelineSource[];
+  since?: string;
+  until?: string;
+  cursor?: string;
+  limit?: number;
+}
+
 export interface SubnetAlias {
   id: string;
   zone_id: string;
@@ -1648,6 +1677,60 @@ export interface TemplateReapplyAllResponse {
   instances_remaining: number;
   cap_reached: boolean;
   skipped: { target_id: string; network: string; reason: string }[];
+}
+
+/** One row of a host's footprint (#4493): what IPAM, DNS and DHCP hold for it. */
+export interface HostFootprintItem {
+  kind: "ip_address" | "dns_record" | "dhcp_static" | "dhcp_mac_block";
+  id: string;
+  label: string;
+  detail: string;
+  /** Why the row is listed ("same MAC", "CNAME pointing at the host", ...). */
+  relation: string;
+  /** Echo back on commit; the commit refuses a row that moved since. */
+  version: string;
+  /** The address row whose delete removes this one too, else null. */
+  implicit_with: string | null;
+  selectable: boolean;
+  refusal: string | null;
+  refusal_kind: "locked" | "permission" | null;
+  /** False for reservations and MAC blocks, which their delete routes remove
+   *  outright. True otherwise: an address (and the records it published) comes
+   *  back with its Restore, any other DNS record from the Trash. */
+  recoverable: boolean;
+  context: Record<string, string>;
+  /** Ticked at first. False for rows the shared-MAC / name expansion or a pointing record pulled in. */
+  default_selected: boolean;
+  /** Why the row is not ticked by default; shown beside it. */
+  warning: string | null;
+}
+
+export interface HostFootprint {
+  items: HostFootprintItem[];
+  truncated: boolean;
+  note: string | null;
+}
+
+export interface HostFootprintAnchor {
+  address_id?: string;
+  ip?: string;
+  mac?: string;
+  hostname?: string;
+}
+
+export interface DecommissionHostResult {
+  kind: string;
+  id: string;
+  label: string;
+  status: "deleted" | "removed_with_address" | "remains" | "failed";
+  detail: string;
+}
+
+export interface DecommissionHostResponse {
+  correlation_id: string | null;
+  deleted: number;
+  failed: number;
+  results: DecommissionHostResult[];
 }
 
 export const ipamApi = {
@@ -2125,6 +2208,22 @@ export const ipamApi = {
     api.delete(`/ipam/addresses/${id}`, {
       params: permanent ? { permanent: true } : undefined,
     }),
+  /** Decommission host (#4493) — read-only preview of everything tied to the host. */
+  hostFootprint: (anchor: HostFootprintAnchor) =>
+    api
+      .get<HostFootprint>("/ipam/host-footprint", { params: anchor })
+      .then((r) => r.data),
+  /** Remove the ticked footprint rows through the normal delete paths. */
+  decommissionHost: (
+    anchor: HostFootprintAnchor,
+    items: { kind: string; id: string; version: string }[],
+  ) =>
+    api
+      .post<DecommissionHostResponse>("/ipam/host-footprint/decommission", {
+        ...anchor,
+        items,
+      })
+      .then((r) => r.data),
   /** Operator-triggered "Re-profile now" — bypasses the subnet's
    *  refresh-window dedupe but still respects the per-subnet
    *  concurrency cap (returns 429 when full). */
@@ -2199,6 +2298,39 @@ export const ipamApi = {
     api
       .get<MacHistoryEntry[]>(`/ipam/addresses/${addressId}/mac-history`)
       .then((r) => r.data),
+  /** One merged, newest-first history of the address (#4733). */
+  getTimeline: (addressId: string, query: TimelineQuery = {}) =>
+    api
+      .get<TimelinePage>(`/ipam/addresses/${addressId}/timeline`, {
+        params: query,
+        paramsSerializer: { indexes: null },
+      })
+      .then((r) => r.data),
+  /** Download the (filtered) timeline as CSV or JSON. */
+  exportTimeline: async (
+    addressId: string,
+    format: "csv" | "json",
+    query: Pick<TimelineQuery, "source" | "since" | "until"> = {},
+  ) => {
+    const res = await api
+      .get(`/ipam/addresses/${addressId}/timeline/export`, {
+        params: { ...query, format },
+        paramsSerializer: { indexes: null },
+        responseType: "blob",
+      })
+      .catch(rethrowBlobError);
+    const disp = (res.headers["content-disposition"] as string) || "";
+    const match = disp.match(/filename="?([^";]+)"?/i);
+    const filename = match ? match[1] : `ip-timeline-${addressId}.${format}`;
+    const url = URL.createObjectURL(new Blob([res.data as BlobPart]));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  },
   addAlias: (
     addressId: string,
     data: { name: string; record_type: "CNAME" | "A" },
@@ -7283,6 +7415,10 @@ export interface DNSSimulation {
   steps: DNSSimulationStep[];
   view_trace: { view: string; matched: boolean; reason: string }[];
   notes: string[];
+  /** ``answers`` holds only the part computed from stored data. */
+  partial: boolean;
+  /** The part looked up elsewhere passes the view's rebinding protection. */
+  answer_filtered: boolean;
 }
 
 /** One DNSSEC key's public state (issue #49). No private material. */
@@ -11870,7 +12006,7 @@ export const authApi = {
       .then((r) => r.data),
   /** #1354 — start the forced IdP re-login an OIDC / SAML account needs
    *  before `mfaEnrollBegin`. Navigate the browser to `authorize_url`; it
-   *  returns to /account?mfa_reauth=ok|failed. */
+   *  returns to /account?mfa_reauth=ok|failed|no_password. */
   mfaEnrollReauth: () =>
     api
       .post<{ authorize_url: string }>("/auth/mfa/enroll/reauth")
@@ -13321,9 +13457,8 @@ export const reportSchedulesApi = {
 // ── Domain registration (RDAP / WHOIS tracking) ─────────────────────────────
 
 export type DomainWhoisState =
-  // "n/a" (#986) — the name is not under a delegated TLD, so there is no
-  // registry to query and the refresh skips it rather than reporting the
-  // registry as unreachable.
+  // "n/a" (#986, #6190) — there is nothing to ask, or nothing SpatiumDDI
+  // can read, so it is not reported as an unreachable registry.
   "n/a" | "ok" | "drift" | "expiring" | "expired" | "unreachable" | "unknown";
 
 export interface Domain {
@@ -13348,6 +13483,25 @@ export interface Domain {
   registrar_provider_id: string | null;
   /** #986 — TLD scope of the name; non-public means RDAP is skipped. */
   name_scope?: ZoneNameScope;
+  /** Why the state is "n/a"; null otherwise. */
+  whois_na_reason?:
+    | "reserved"
+    | "reverse"
+    | "undelegated"
+    | "no_rdap_service"
+    | "whois_unsupported_format"
+    | "whois_terms_forbid"
+    | null;
+  /** #6190 — where the registration facts came from, and when. */
+  data_source?: "rdap" | "whois" | null;
+  data_fetched_at?: string | null;
+  /** Why the last WHOIS attempt produced nothing. */
+  lookup_error?: string | null;
+  lookup_server?: string | null;
+  /** Fields this registry's answers never carry. */
+  unpublished_fields?: string[];
+  /** The registry forbids automated lookups: only Refresh updates the row. */
+  manual_refresh_only?: boolean;
   created_at: string;
   modified_at: string;
 }
@@ -13397,8 +13551,15 @@ export const domainsApi = {
   update: (id: string, body: DomainUpdate) =>
     api.put<Domain>(`/domains/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/domains/${id}`),
-  refreshWhois: (id: string) =>
-    api.post<Domain>(`/domains/${id}/refresh-whois`).then((r) => r.data),
+  /** ``bulk``: one of a batch, so a manual-only registry is not asked. */
+  refreshWhois: (id: string, opts: { bulk?: boolean } = {}) =>
+    api
+      .post<Domain>(
+        `/domains/${id}/refresh-whois`,
+        undefined,
+        opts.bulk ? { params: { bulk: true } } : undefined,
+      )
+      .then((r) => r.data),
   bulkDelete: (ids: string[]) =>
     api
       .post<{ deleted: number }>("/domains/bulk-delete", { ids })
@@ -20363,7 +20524,45 @@ export type BGPLGSessionState =
   | "active"
   | "opensent"
   | "openconfirm"
-  | "established";
+  | "established"
+  // A BMP neighbour whose router is not connected (#4625).
+  | "unknown";
+
+/** Which table a route came from: ``bgp`` = learned by a peering session,
+ *  the others are reported by a router over BMP (#4625). */
+export type BGPLGRibView = "bgp" | "pre_policy" | "post_policy" | "loc_rib";
+export type BGPLGBMPView = Exclude<BGPLGRibView, "bgp">;
+
+export interface BGPLGBMPRouter {
+  id: string;
+  name: string;
+  collector_id: string;
+  source_address: string;
+  enabled: boolean;
+  views: BGPLGBMPView[];
+  max_routes: number;
+  description: string;
+  state: "never" | "connected" | "disconnected";
+  sys_name: string | null;
+  sys_descr: string | null;
+  connected_at: string | null;
+  disconnected_at: string | null;
+  last_error: string | null;
+  route_count: number;
+  stats: Record<string, number> | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface BGPLGBMPRouterCreate {
+  name: string;
+  collector_id: string;
+  source_address: string;
+  enabled?: boolean;
+  views?: BGPLGBMPView[];
+  max_routes?: number;
+  description?: string;
+}
 
 export type BGPLGRpkiStatus = "valid" | "invalid" | "unknown";
 
@@ -20454,6 +20653,12 @@ export interface BGPLGPeer {
   last_flap_at: string | null;
   rpki_invalid_count: number;
   down_since: string | null;
+  /** ``bmp`` rows are neighbours a monitored router reported: read-only. */
+  source: "bgp" | "bmp";
+  bmp_router_id: string | null;
+  bmp_peer_type: number | null;
+  peer_distinguisher: string;
+  last_down_reason: string | null;
   created_at: string;
   modified_at: string;
 }
@@ -20478,6 +20683,13 @@ export interface BGPLGSession {
   last_flap_at: string | null;
   rpki_invalid_count: number;
   down_since: string | null;
+  source: "bgp" | "bmp";
+  bmp_router_id: string | null;
+  bmp_router_name: string | null;
+  bmp_router_state: string | null;
+  bmp_peer_type: number | null;
+  peer_distinguisher: string;
+  last_down_reason: string | null;
 }
 
 export interface BGPLGRoute {
@@ -20495,6 +20707,9 @@ export interface BGPLGRoute {
   /** Route Distinguisher (RFC 4364) — non-empty only for vpnv4/vpnv6
    *  paths; part of the row's identity server-side (issue #566 Phase 6). */
   route_distinguisher: string;
+  rib_view: BGPLGRibView;
+  /** BGP ADD-PATH identifier; 0 when the session does not use it. */
+  path_id: number;
   rpki_status: BGPLGRpkiStatus;
   is_best: boolean;
   matched_block_id: string | null;
@@ -20536,6 +20751,8 @@ export interface BGPLGRouteQuery {
   best_path_only?: boolean;
   /** Withdrawn routes are hidden by default. */
   withdrawn?: boolean;
+  /** Omitted: every table except BMP pre-policy. */
+  rib_view?: BGPLGRibView | "all";
   /** AS-path regex ('_' boundary convention), matched against the
    *  space-joined AS path — e.g. '_65001_' (anywhere) or '65001_$'-style
    *  (near the end, i.e. toward the origin AS). See the Query tab's
@@ -20677,6 +20894,8 @@ export interface BGPLGRouteDetailPath {
   large_communities: string[];
   ext_communities: string[];
   route_distinguisher: string;
+  rib_view: BGPLGRibView;
+  path_id: number;
   rpki_status: BGPLGRpkiStatus;
   is_best: boolean;
   first_seen_at: string;
@@ -20752,6 +20971,20 @@ export const lookingGlassApi = {
       .then((r) => r.data),
   deletePeer: (id: string) => api.delete(`/looking-glass/peers/${id}`),
 
+  // BMP routers — who may report its tables to a collector (#4625).
+  listBmpRouters: () =>
+    api.get<BGPLGBMPRouter[]>("/looking-glass/bmp-routers").then((r) => r.data),
+  createBmpRouter: (data: BGPLGBMPRouterCreate) =>
+    api
+      .post<BGPLGBMPRouter>("/looking-glass/bmp-routers", data)
+      .then((r) => r.data),
+  updateBmpRouter: (id: string, data: Partial<BGPLGBMPRouterCreate>) =>
+    api
+      .patch<BGPLGBMPRouter>(`/looking-glass/bmp-routers/${id}`, data)
+      .then((r) => r.data),
+  deleteBmpRouter: (id: string) =>
+    api.delete(`/looking-glass/bmp-routers/${id}`),
+
   // Sessions — read-only per-peer runtime-state rollup (collector + peer
   // joined). Not paginated — peer counts are bounded (a handful per
   // collector), unlike the RIB.
@@ -20803,7 +21036,10 @@ export const lookingGlassApi = {
   /** Rich rollup backing the Routes-tab detail modal — every path for the
    *  exact prefix across every peer, enriched with peer/collector names +
    *  a server-computed multi-origin/anycast summary + IPAM context. */
-  getRouteDetail: (prefix: string, params?: { withdrawn?: boolean }) =>
+  getRouteDetail: (
+    prefix: string,
+    params?: { withdrawn?: boolean; pre_policy?: boolean },
+  ) =>
     api
       .get<BGPLGRouteDetail>("/looking-glass/routes/detail", {
         params: { prefix, ...params },
@@ -24787,4 +25023,88 @@ export const iconsApi = {
   }) => api.put<IconDefault>("/icons/defaults", data).then((r) => r.data),
   resetDefault: (kind: IconDefaultKind, match_value: string) =>
     api.delete("/icons/defaults", { params: { kind, match_value } }),
+};
+
+// ── Network handbook (#6031) ─────────────────────────────────────────
+
+export type HandbookFormat = "pdf" | "md" | "zip";
+
+export interface HandbookOptions {
+  scope: "all" | "site" | "customer";
+  site_id?: string;
+  customer_id?: string;
+  include_child_sites?: boolean;
+  chapters?: string[];
+  detail: "auto" | "summary" | "full";
+  page_size?: "letter" | "a4";
+  include_customer_notes?: boolean;
+  include_costs?: boolean;
+}
+
+export interface HandbookChapter {
+  key: string;
+  title: string;
+  state: "included" | "empty" | "no_permission" | "module_off" | "not_selected";
+  reason: string;
+  count_label: string;
+  omitted: string[];
+  pages: number;
+}
+
+/** ``null``: the caller may not read them, or the feature is off. */
+export interface HandbookTotals {
+  sites: number | null;
+  subnets: number | null;
+  addresses: number | null;
+  zones: number | null;
+  scopes: number | null;
+  servers: number | null;
+  devices: number | null;
+}
+
+export interface HandbookOutline {
+  title: string;
+  scope_label: string;
+  chapters: HandbookChapter[];
+  totals: HandbookTotals;
+  estimated_pages: number;
+  redacted: number;
+}
+
+/** FastAPI reads a list as a repeated key, which axios does not do itself. */
+function handbookQuery(options: HandbookOptions): URLSearchParams {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(options)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) value.forEach((v) => query.append(key, v));
+    else query.set(key, String(value));
+  }
+  return query;
+}
+
+export const handbookApi = {
+  outline: (options: HandbookOptions) =>
+    api
+      .get<HandbookOutline>(`/handbook/outline?${handbookQuery(options)}`)
+      .then((r) => r.data),
+  download: async (
+    format: HandbookFormat,
+    options: HandbookOptions,
+  ): Promise<void> => {
+    const res = await api
+      .get<Blob>(`/handbook/export.${format}?${handbookQuery(options)}`, {
+        responseType: "blob",
+      })
+      .catch(rethrowBlobError);
+    const disposition = String(res.headers["content-disposition"] ?? "");
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const url = URL.createObjectURL(res.data);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = match?.[1] ?? `spatiumddi-handbook.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  },
 };

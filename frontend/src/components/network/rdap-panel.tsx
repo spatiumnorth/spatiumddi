@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { formatRegistryDate } from "@/lib/domainWhois";
 
 /** ── RDAP payload helpers ──────────────────────────────────────────────
  *
@@ -85,10 +86,10 @@ function flattenEntities(entities: unknown): RdapEntityFlat[] {
     .filter((x): x is RdapEntityFlat => x !== null);
 }
 
-function fmtIso(iso: unknown): string {
+function fmtIso(iso: unknown, source: unknown): string {
   if (typeof iso !== "string" || !iso) return "—";
   try {
-    return new Date(iso).toLocaleString();
+    return formatRegistryDate(iso, source);
   } catch {
     return iso;
   }
@@ -248,7 +249,7 @@ export function RdapPanel({ payload, kind, emptyMessage }: RdapPanelProps) {
                   {asString(e.eventAction) ?? "—"}
                 </span>
                 <span className="text-muted-foreground tabular-nums">
-                  {fmtIso(e.eventDate)}
+                  {fmtIso(e.eventDate, payload.source)}
                 </span>
               </li>
             ))}
@@ -318,7 +319,14 @@ export function RdapPanel({ payload, kind, emptyMessage }: RdapPanelProps) {
         ) : (
           <ChevronRight className="h-3 w-3" />
         )}
-        {showRaw ? "Hide raw RDAP JSON" : "Show raw RDAP JSON"}
+        {/* #6190 — a row with a ``source`` holds parsed facts, not the
+            registry's answer. */}
+        {showRaw ? "Hide" : "Show"}{" "}
+        {payload.source === "whois"
+          ? "parsed WHOIS data"
+          : payload.source === "rdap"
+            ? "parsed RDAP data"
+            : "raw RDAP JSON"}
       </button>
       {showRaw && (
         <pre className="overflow-auto max-h-96 rounded-md border bg-muted/30 p-3 text-[11px] font-mono whitespace-pre-wrap">

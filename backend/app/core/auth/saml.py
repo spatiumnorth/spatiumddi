@@ -10,6 +10,8 @@ no ``SingleLogoutService``, because no route serves one (#1420).
 from __future__ import annotations
 
 import base64
+import hashlib
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +19,10 @@ from urllib.parse import urlsplit
 
 import httpx
 import structlog
+from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from onelogin.saml2.auth import OneLogin_Saml2_Auth
 from onelogin.saml2.constants import OneLogin_Saml2_Constants
 from onelogin.saml2.idp_metadata_parser import OneLogin_Saml2_IdPMetadataParser
@@ -42,8 +48,35 @@ _REPLAY_DRIFT_SECONDS = 300
 _REPLAY_FALLBACK_SECONDS = 24 * 3600
 
 
+# The NameID formats a provider can ask its IdP for (``config.nameid_format``).
+# Anything else stored there reads as ``emailAddress``, which is what every
+# provider asked for before the choice existed.
+NAMEID_FORMATS = {
+    "emailAddress": OneLogin_Saml2_Constants.NAMEID_EMAIL_ADDRESS,
+    "persistent": OneLogin_Saml2_Constants.NAMEID_PERSISTENT,
+}
+
+_PEM_CERT = re.compile(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", re.S)
+
+
 class SAMLServiceError(Exception):
-    """Raised on SAML configuration / network / validation failures."""
+    """Raised on SAML configuration / network / validation failures.
+
+    ``login_error`` is the reason code the login page is sent for a refused
+    Response: an anonymous visitor gets the code only, never the message.
+    ``idp_status`` holds the IdP's status codes (top level, then second
+    level) when the Response itself reported a failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        login_error: str = "saml_assertion_rejected",
+        idp_status: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.login_error = login_error
+        self.idp_status = idp_status
 
 
 @dataclass
@@ -65,6 +98,8 @@ class SAMLConfig:
     attr_groups: str
     # Optional metadata URL for auto-refreshing IdP config (not yet used)
     idp_metadata_url: str | None
+    # A key of ``NAMEID_FORMATS``: the NameID format asked of the IdP.
+    nameid_format: str = "emailAddress"
 
     @classmethod
     def from_provider(cls, provider: AuthProvider, base_url: str) -> SAMLConfig:
@@ -101,10 +136,126 @@ class SAMLConfig:
             attr_display_name=str(cfg.get("attr_display_name") or "displayName"),
             attr_groups=str(cfg.get("attr_groups") or "groups"),
             idp_metadata_url=str(cfg.get("idp_metadata_url") or "").strip() or None,
+            nameid_format=(
+                "persistent" if cfg.get("nameid_format") == "persistent" else "emailAddress"
+            ),
         )
 
 
-def _settings_dict(cfg: SAMLConfig) -> dict[str, Any]:
+def parse_certificates(value: str) -> list[x509.Certificate]:
+    """Every certificate in a certificate field: one or more PEM blocks, or
+    one bare base64 body. Raises ``SAMLServiceError`` naming the block that
+    does not load, and refuses anything around the blocks, so that a damaged
+    second block is not silently left untrusted."""
+    text = value.strip()
+    if "-----" in text:
+        bodies = _PEM_CERT.findall(text)
+        if not bodies or _PEM_CERT.sub("", text).strip():
+            raise SAMLServiceError(
+                "expected only complete '-----BEGIN CERTIFICATE-----' ... "
+                "'-----END CERTIFICATE-----' blocks"
+            )
+    else:
+        bodies = [text]
+    certs = []
+    for number, body in enumerate(bodies, 1):
+        try:
+            der = base64.b64decode("".join(body.split()), validate=True)
+            certs.append(x509.load_der_x509_certificate(der))
+        except (ValueError, x509.InvalidVersion):
+            raise SAMLServiceError(
+                f"certificate {number} of {len(bodies)} is not a valid X.509 certificate"
+            ) from None
+    return certs
+
+
+def _fingerprint(der: bytes) -> str:
+    return hashlib.sha256(der).digest().hex(":").upper()
+
+
+def _sp_pair_matches(cert: str, key: str) -> bool:
+    """True when ``key`` is the RSA private key of ``cert``, in any of the
+    forms python3-saml accepts. Only then can we decrypt what an IdP encrypts
+    to ``cert``."""
+    try:
+        public = x509.load_pem_x509_certificate(
+            OneLogin_Saml2_Utils.format_cert(cert).encode()
+        ).public_key()
+        private = serialization.load_pem_private_key(
+            OneLogin_Saml2_Utils.format_private_key(key).encode(), password=None
+        )
+        return (
+            isinstance(private, rsa.RSAPrivateKey)
+            and isinstance(public, rsa.RSAPublicKey)
+            and private.public_key().public_numbers() == public.public_numbers()
+        )
+    except (ValueError, TypeError, UnsupportedAlgorithm, x509.InvalidVersion):
+        return False
+
+
+def check_saml_settings(
+    config: dict[str, Any],
+    secrets: dict[str, Any] | None,
+    *,
+    old_config: dict[str, Any] | None = None,
+    old_secrets_encrypted: bytes | None = None,
+) -> None:
+    """Refuse, at save, settings that could only fail at sign-in.
+
+    Only what this save changes is checked, so a provider saved before these
+    checks existed can still be edited. ``secrets`` is None when the save
+    leaves the stored ones alone."""
+    old = old_config or {}
+
+    def _text(source: dict[str, Any], key: str) -> str:
+        return str(source.get(key) or "").strip()
+
+    idp_cert = _text(config, "idp_x509_cert")
+    if idp_cert and idp_cert != _text(old, "idp_x509_cert"):
+        try:
+            parse_certificates(idp_cert)
+        except SAMLServiceError as exc:
+            raise SAMLServiceError(f"IdP signing certificate: {exc}") from None
+
+    nameid_format = config.get("nameid_format")
+    if nameid_format != old.get("nameid_format") and nameid_format not in (
+        None,
+        "",
+        *NAMEID_FORMATS,
+    ):
+        raise SAMLServiceError(f"nameid_format must be one of {', '.join(NAMEID_FORMATS)}")
+
+    sp_cert = _text(config, "sp_x509_cert")
+    if not sp_cert or (sp_cert == _text(old, "sp_x509_cert") and secrets is None):
+        return
+    try:
+        if len(parse_certificates(sp_cert)) != 1:
+            raise SAMLServiceError("expected exactly one certificate")
+    except SAMLServiceError as exc:
+        raise SAMLServiceError(f"SP certificate: {exc}") from None
+    if secrets is None:
+        try:
+            secrets = decrypt_dict(old_secrets_encrypted) if old_secrets_encrypted else {}
+        except ValueError:
+            return
+    key = _text(secrets, "sp_private_key")
+    if key and not _sp_pair_matches(sp_cert, key):
+        raise SAMLServiceError(
+            "SP private key is not the unencrypted RSA private key of the SP certificate"
+        )
+
+
+def _idp_certs(value: str) -> dict[str, Any]:
+    """The IdP signing certificate settings. Several PEM blocks are all
+    trusted for signatures (an IdP key rollover); a single value is passed
+    through as it was entered."""
+    blocks = [m.group(0) for m in _PEM_CERT.finditer(value)]
+    if len(blocks) < 2:
+        return {"x509cert": value}
+    return {"x509cert": blocks[0], "x509certMulti": {"signing": blocks}}
+
+
+def _settings_dict(cfg: SAMLConfig, *, require_password: bool = False) -> dict[str, Any]:
     return {
         "strict": True,
         "debug": False,
@@ -118,7 +269,7 @@ def _settings_dict(cfg: SAMLConfig) -> dict[str, Any]:
             # logout endpoint, and the SP metadata is built from these
             # settings, so advertising one sent every IdP's LogoutRequests to
             # a 404 and left the user's SpatiumDDI session standing.
-            "NameIDFormat": "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+            "NameIDFormat": NAMEID_FORMATS[cfg.nameid_format],
             "x509cert": cfg.sp_x509_cert or "",
             "privateKey": cfg.sp_private_key or "",
         },
@@ -132,7 +283,7 @@ def _settings_dict(cfg: SAMLConfig) -> dict[str, Any]:
                 "url": cfg.idp_slo_url or "",
                 "binding": "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
             },
-            "x509cert": cfg.idp_x509_cert,
+            **_idp_certs(cfg.idp_x509_cert),
         },
         "security": {
             "authnRequestsSigned": False,
@@ -140,6 +291,13 @@ def _settings_dict(cfg: SAMLConfig) -> dict[str, Any]:
             "wantMessagesSigned": False,
             "wantNameId": True,
             "wantAttributeStatement": False,
+            # A sign-in asks for no authentication context. python3-saml's
+            # default demands PasswordProtectedTransport exactly, which an IdP
+            # that signs the user in with MFA, Kerberos or a certificate
+            # refuses. The MFA-enrolment step-up (#1354) still demands it, so
+            # that the IdP asks the person for their password again instead of
+            # answering from the machine's own sign-in.
+            "requestedAuthnContext": require_password,
         },
     }
 
@@ -172,8 +330,11 @@ def build_authorize_url(
     parameter, and that AuthnRequest's ID. ``relay_state`` is the CSRF-like
     token we round-trip; the ID is what the Response must answer (#1335).
     ``force_authn`` sets ``ForceAuthn="true"`` for the MFA-enrolment step-up
-    (#1354): the IdP must authenticate the user again, not reuse its session."""
-    settings = OneLogin_Saml2_Settings(_settings_dict(cfg), sp_validation_only=False)
+    (#1354): the IdP must authenticate the user again, not reuse its session,
+    and is asked to do so with a password."""
+    settings = OneLogin_Saml2_Settings(
+        _settings_dict(cfg, require_password=force_authn), sp_validation_only=False
+    )
     saml_auth = OneLogin_Saml2_Auth(
         _request_data(base_url, "/api/v1/auth/authorize"), old_settings=settings
     )
@@ -207,6 +368,15 @@ class SAMLConsumeResult:
 AUTHN_INSTANT_LEEWAY_SECONDS = 30
 
 
+_STATUS_NO_AUTHN_CONTEXT = "urn:oasis:names:tc:SAML:2.0:status:NoAuthnContext"
+
+
+def is_no_authn_context(exc: SAMLServiceError) -> bool:
+    """True when the IdP answered that it cannot authenticate the user the way
+    the request asked (``NoAuthnContext``, at either status level)."""
+    return _STATUS_NO_AUTHN_CONTEXT in exc.idp_status
+
+
 def _authn_instant(saml_auth: OneLogin_Saml2_Auth) -> int | None:
     """The signed Assertion's ``AuthnStatement/@AuthnInstant`` as epoch
     seconds. Read from the Response's own direct-child Assertion, which
@@ -224,6 +394,28 @@ def _authn_instant(saml_auth: OneLogin_Saml2_Auth) -> int | None:
         return int(OneLogin_Saml2_Utils.parse_SAML_to_time(str(found[0])))
     except Exception:  # noqa: BLE001 — unreadable means "no instant", which fails closed
         return None
+
+
+def _idp_failure_status(saml_auth: OneLogin_Saml2_Auth) -> tuple[str, ...]:
+    """The Response's StatusCode values, outermost first, when it reports a
+    failure; empty for a successful one or one that cannot be read. For the
+    log and the audit row only: nothing is decided on these values."""
+    xml = saml_auth.get_last_response_xml()
+    if not xml:
+        return ()
+    try:
+        doc = OneLogin_Saml2_XML.to_etree(xml)
+        path = "/samlp:Response/samlp:Status/samlp:StatusCode"
+        codes = [
+            str(value)[:200]
+            for xpath in (path, f"{path}/samlp:StatusCode")
+            for value in OneLogin_Saml2_XML.query(doc, f"{xpath}/@Value")[:1]
+        ]
+    except Exception:  # noqa: BLE001 — diagnostics only
+        return ()
+    if not codes or codes[0] == OneLogin_Saml2_Constants.STATUS_SUCCESS:
+        return ()
+    return tuple(codes)
 
 
 def consume_assertion(
@@ -246,7 +438,6 @@ def consume_assertion(
     future, and one with no ``AuthnInstant`` is refused. An IdP that ignored
     ``ForceAuthn`` and vouched for its old session proves nothing new.
     """
-    settings = OneLogin_Saml2_Settings(_settings_dict(cfg), sp_validation_only=False)
     # Validate the Response as received at ``cfg.sp_acs_url`` (#1335): the ACS
     # the metadata and every AuthnRequest advertise, and the route the IdP
     # posts to. Strict mode checks the Response's ``Destination`` and its
@@ -254,15 +445,33 @@ def consume_assertion(
     # the advertised ACS, so any other URL here refuses every sign-in. The ACS
     # is split as a whole, so a base URL's path prefix stays in the path.
     acs = urlsplit(cfg.sp_acs_url)
-    saml_auth = OneLogin_Saml2_Auth(
-        _request_data(f"{acs.scheme}://{acs.netloc}", acs.path, post=post_data),
-        old_settings=settings,
-    )
-    saml_auth.process_response(request_id=request_id)
+    try:
+        settings = OneLogin_Saml2_Settings(_settings_dict(cfg), sp_validation_only=False)
+        saml_auth = OneLogin_Saml2_Auth(
+            _request_data(f"{acs.scheme}://{acs.netloc}", acs.path, post=post_data),
+            old_settings=settings,
+        )
+        saml_auth.process_response(request_id=request_id)
+    except Exception as exc:  # noqa: BLE001 — python3-saml raises plain Exception
+        # Not every refusal lands in get_errors(): an Assertion that does not
+        # decrypt, or has no NameID, raises instead.
+        raise SAMLServiceError(
+            f"SAML response rejected: it could not be read: {exc}",
+            login_error="saml_response_unreadable",
+        ) from exc
 
     errors = saml_auth.get_errors()
     if errors:
         reason = saml_auth.get_last_error_reason() or ", ".join(errors)
+        status = _idp_failure_status(saml_auth)
+        if status:
+            # python3-saml names the second-level code only when the IdP
+            # sends no StatusMessage, and it is the one that says why.
+            raise SAMLServiceError(
+                f"SAML response rejected: {reason} (IdP status: {' / '.join(status)})",
+                login_error="saml_idp_refused",
+                idp_status=status,
+            )
         raise SAMLServiceError(f"SAML response rejected: {reason}")
     # python3-saml refuses an InResponseTo that names another request, but
     # lets a Response without one through. A Response to this sign-in's
@@ -381,12 +590,55 @@ async def claim_assertion(consumed: SAMLConsumeResult) -> bool:
 
 
 def sp_metadata_xml(cfg: SAMLConfig) -> str:
-    settings = OneLogin_Saml2_Settings(_settings_dict(cfg), sp_validation_only=True)
-    metadata = settings.get_sp_metadata()
-    errors = settings.validate_metadata(metadata)
+    data = _settings_dict(cfg)
+    # No validUntil: python3-saml's default is two days out, and an IdP that
+    # loaded a saved copy stops knowing this application after that.
+    data["security"]["metadataValidUntil"] = ""
+    # Offer the SP certificate for encryption too, when we hold its key. In
+    # the metadata only: the ACS settings keep accepting an unencrypted
+    # Assertion, from an IdP that does not encrypt.
+    if cfg.sp_x509_cert and cfg.sp_private_key:
+        if _sp_pair_matches(cfg.sp_x509_cert, cfg.sp_private_key):
+            data["security"]["wantAssertionsEncrypted"] = True
+        else:
+            logger.warning("saml_sp_key_does_not_match_certificate", entity_id=cfg.sp_entity_id)
+    try:
+        settings = OneLogin_Saml2_Settings(data, sp_validation_only=True)
+        metadata = settings.get_sp_metadata()
+        errors = settings.validate_metadata(metadata)
+    except Exception as exc:  # noqa: BLE001 — python3-saml raises plain Exception
+        logger.warning("saml_sp_metadata_build_failed", error=str(exc))
+        raise SAMLServiceError(
+            "SP metadata could not be built; check the provider's SP settings"
+        ) from exc
     if errors:
         raise SAMLServiceError(f"SP metadata invalid: {errors}")
     return metadata.decode() if isinstance(metadata, bytes) else metadata
+
+
+def _idp_entity(xml: bytes, wanted: str) -> bytes:
+    """The one identity provider's EntityDescriptor in ``xml`` that "Test"
+    reports: the configured entity ID's, or the only one there is. A
+    federation aggregate lists many, and the first is rarely the right one."""
+    root = OneLogin_Saml2_XML.to_etree(xml)
+    found = OneLogin_Saml2_XML.query(root, "//md:EntityDescriptor[md:IDPSSODescriptor]")
+    if not found:
+        raise SAMLServiceError("the metadata lists no identity provider")
+    if wanted:
+        # Compared here, not in the XPath: an entity ID may hold quotes.
+        matching = [e for e in found if e.get("entityID") == wanted]
+        if not matching:
+            raise SAMLServiceError(
+                f"the configured IdP entity ID {wanted!r} is not in this metadata "
+                f"({len(found)} identity provider(s) listed)"
+            )
+        return OneLogin_Saml2_XML.to_string(matching[0])
+    if len(found) > 1:
+        raise SAMLServiceError(
+            f"the metadata lists {len(found)} identity providers; set the IdP entity ID "
+            "to the one to use"
+        )
+    return OneLogin_Saml2_XML.to_string(found[0])
 
 
 async def probe_metadata(provider: AuthProvider, base_url: str) -> dict[str, Any]:
@@ -400,12 +652,22 @@ async def probe_metadata(provider: AuthProvider, base_url: str) -> dict[str, Any
             async with httpx.AsyncClient(timeout=10) as client:
                 r = await client.get(metadata_url)
                 r.raise_for_status()
-                xml = r.text
+                xml = r.content
         except httpx.HTTPError as exc:
             return {"ok": False, "message": f"metadata fetch failed: {exc}", "details": {}}
 
         try:
-            parsed = OneLogin_Saml2_IdPMetadataParser.parse(xml)
+            entity = _idp_entity(xml, str(cfg_src.get("idp_entity_id") or "").strip())
+            parsed = OneLogin_Saml2_IdPMetadataParser.parse(entity)
+            idp = (parsed or {}).get("idp") or {}
+            # One certificate comes back as ``x509cert``, several (or a
+            # separate encryption one) as ``x509certMulti``.
+            certs = (idp.get("x509certMulti") or {}).get("signing") or (
+                [idp["x509cert"]] if idp.get("x509cert") else []
+            )
+            fingerprints = [_fingerprint(base64.b64decode(c)) for c in certs]
+        except SAMLServiceError as exc:
+            return {"ok": False, "message": str(exc), "details": {}}
         except Exception as exc:  # noqa: BLE001 — python3-saml raises plain Exception
             return {
                 "ok": False,
@@ -413,7 +675,6 @@ async def probe_metadata(provider: AuthProvider, base_url: str) -> dict[str, Any
                 "details": {},
             }
 
-        idp = (parsed or {}).get("idp") or {}
         sso = idp.get("singleSignOnService") or {}
         slo = idp.get("singleLogoutService") or {}
         return {
@@ -423,7 +684,8 @@ async def probe_metadata(provider: AuthProvider, base_url: str) -> dict[str, Any
                 "idp_entity_id": idp.get("entityId"),
                 "idp_sso_url": sso.get("url") if isinstance(sso, dict) else None,
                 "idp_slo_url": slo.get("url") if isinstance(slo, dict) else None,
-                "idp_cert_fingerprint_prefix": (idp.get("x509cert") or "")[:60],
+                "idp_cert_fingerprint_prefix": certs[0][:60] if certs else "",
+                "idp_signing_cert_sha256": fingerprints,
             },
         }
 
@@ -432,7 +694,21 @@ async def probe_metadata(provider: AuthProvider, base_url: str) -> dict[str, Any
         cfg = SAMLConfig.from_provider(provider, base_url)
     except SAMLServiceError as exc:
         return {"ok": False, "message": str(exc), "details": {}}
-    # Try to instantiate settings — catches malformed certs etc.
+    try:
+        certs = parse_certificates(cfg.idp_x509_cert)
+    except SAMLServiceError as exc:
+        return {"ok": False, "message": f"IdP signing certificate: {exc}", "details": {}}
+    if (
+        cfg.sp_x509_cert
+        and cfg.sp_private_key
+        and not _sp_pair_matches(cfg.sp_x509_cert, cfg.sp_private_key)
+    ):
+        return {
+            "ok": False,
+            "message": "SP private key is not the key of the SP certificate",
+            "details": {},
+        }
+    # Try to instantiate settings — catches malformed URLs etc.
     try:
         OneLogin_Saml2_Settings(_settings_dict(cfg), sp_validation_only=False)
     except Exception as exc:  # noqa: BLE001
@@ -445,6 +721,9 @@ async def probe_metadata(provider: AuthProvider, base_url: str) -> dict[str, Any
             "idp_sso_url": cfg.idp_sso_url,
             "sp_acs_url": cfg.sp_acs_url,
             "sp_entity_id": cfg.sp_entity_id,
+            "idp_signing_cert_sha256": [
+                _fingerprint(c.public_bytes(serialization.Encoding.DER)) for c in certs
+            ],
         },
     }
 

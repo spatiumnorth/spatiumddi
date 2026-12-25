@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 import { ConfigApplyBanner } from "@/components/ConfigApplyChip";
 
 import { FreshEdit } from "@/components/FreshEdit";
+import { BMPRouters } from "./BMPRouters";
 import { PeerFormModal, SessionsTab } from "./SessionsTab";
 import { RoutesTab } from "./RoutesTab";
 import { QueryTab } from "./QueryTab";
@@ -142,9 +143,9 @@ export function LookingGlassPage() {
             </h1>
             <p className="mt-1 max-w-3xl text-xs text-muted-foreground">
               A receive-only BGP collector — peers passively with your edge /
-              core routers and shows the live routing table it learns.
-              SpatiumDDI never advertises routes to your network from these
-              sessions.
+              core routers, or takes their BMP reports, and shows the live
+              routing tables. SpatiumDDI never advertises routes to your
+              network.
             </p>
           </div>
           <div className="flex flex-shrink-0 items-center gap-2">
@@ -211,11 +212,14 @@ export function LookingGlassPage() {
             </div>
           ))}
         {tab === "sessions" ? (
-          <SessionsTab
-            collectors={collectors}
-            onEdit={openEditPeer}
-            onViewRoutes={viewPeerRoutes}
-          />
+          <div className="space-y-6">
+            <SessionsTab
+              collectors={collectors}
+              onEdit={openEditPeer}
+              onViewRoutes={viewPeerRoutes}
+            />
+            {collectors.length > 0 && <BMPRouters collectors={collectors} />}
+          </div>
         ) : tab === "routes" ? (
           <RoutesTab initialPeerId={routesPeerFilter} />
         ) : (
