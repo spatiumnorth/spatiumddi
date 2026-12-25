@@ -16,10 +16,13 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
 
+import structlog
 from sqlalchemy import case, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.blocklist_names import dedupe_domains, exception_name, render_name
+from app.core.dns_names import MAX_NAME_LEN
 from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
@@ -34,7 +37,6 @@ from app.models.dns import (
 from app.services.dns_blocklist_parse import (  # noqa: F401
     FeedSkipCounts,
     ParsedFeed,
-    dedupe_domains,
     looks_like_html,
     parse_feed,
     parse_feed_detailed,
@@ -52,11 +54,29 @@ __all__ = [
     "effective_lists_for_view",
     "exception_domains",
     "has_entries",
+    "log_skipped",
     "parse_feed",
     "looks_like_html",
     "parse_feed_detailed",
     "stream_entries",
 ]
+
+
+logger = structlog.get_logger(__name__)
+
+
+def log_skipped(list_id: uuid.UUID, list_name: str, skipped: list[str], count: int) -> None:
+    """Name the stored rows a render left out (#6418), so an operator can find
+    them: they are listed but block and allow nothing."""
+    if count:
+        logger.warning(
+            "dns_blocklist_rows_not_rendered",
+            list_id=str(list_id),
+            list_name=list_name,
+            count=count,
+            sample=[s[:80] for s in skipped[:5]],
+            reason="not a domain name a DNS server can load; correct or remove them",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,38 +430,49 @@ async def exception_domains(db: AsyncSession, lists: list[DNSBlockList]) -> set[
             DNSBlockListException.source,
         ).where(DNSBlockListException.list_id.in_([bl.id for bl in enabled]))
     )
+    skipped: dict[uuid.UUID, list[str]] = {}
     for list_id, domain, source in rows.tuples():
-        name = domain.lower().rstrip(".")
-        if source == "feed":
+        name = render_name(exception_name(domain.lower()))
+        if name is None:
+            skipped.setdefault(list_id, []).append(domain)
+        elif source == "feed":
             feed.setdefault(list_id, set()).add(name)
         else:
-            out.add(domain.lower())
+            out.add(name)
+    for bl in enabled:
+        rows_skipped = skipped.get(bl.id, [])
+        log_skipped(bl.id, bl.name, rows_skipped, len(rows_skipped))
     if feed:
         out |= await _pooled_feed_exceptions(db, enabled, feed)
     return out
 
 
 async def stream_entries(
-    db: AsyncSession, lists: list[DNSBlockList], batch: int
+    db: AsyncSession, lists: list[DNSBlockList], batch: int, max_len: int = MAX_NAME_LEN
 ) -> AsyncGenerator[list[RenderEntry], None]:
     """Every entry ``_collect_lists`` collects for ``lists``, in the same order,
     at most ``batch`` at a time: one server-side cursor per list, so neither
-    the driver nor this process ever holds more than a batch of a list."""
+    the driver nor this process ever holds more than a batch of a list.
+
+    A row no DNS server could load is left out, and counted in the log
+    (#6418); ``max_len`` is the zone's :func:`max_rendered_length`."""
     for bl in _enabled(lists):
         block_mode, sinkhole_ip = bl.block_mode, bl.sinkhole_ip
         result = await db.stream(_entry_rows(bl.id).execution_options(yield_per=batch))
+        skipped: list[str] = []
+        n_skipped = 0
         try:
             async for rows in result.partitions():
-                yield [
-                    (
-                        domain.lower(),
-                        entry_type,
-                        block_mode,
-                        target,
-                        is_wildcard,
-                        sinkhole_ip,
-                    )
-                    for domain, entry_type, target, is_wildcard in rows
-                ]
+                out: list[RenderEntry] = []
+                for domain, entry_type, target, is_wildcard in rows:
+                    name = render_name(domain.lower(), max_len)
+                    if name is None:
+                        n_skipped += 1
+                        if len(skipped) < 5:
+                            skipped.append(domain)
+                        continue
+                    out.append((name, entry_type, block_mode, target, is_wildcard, sinkhole_ip))
+                yield out
         finally:
             await result.close()
+        log_skipped(bl.id, bl.name, skipped, n_skipped)

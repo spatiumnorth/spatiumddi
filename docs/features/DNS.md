@@ -1382,6 +1382,36 @@ DNSBlockListException
   its subdomains", so an adblock feed on a list set to apex-only logs the
   same override warning a `*.`-prefixed feed does (#894).
 
+### What a list may hold
+
+An entry or an exception is a domain name
+([#6418](https://github.com/spatiumnorth/spatiumddi/issues/6418)). All the
+lists a group or view applies are written into one policy zone there, and
+BIND refuses a zone as a whole for one line it cannot read.
+
+- A name has at least two labels of letters, digits, `-` and `_`, each at
+  most 63 characters and none starting or ending with `-`, 253 characters in
+  total. It is stored lowercased, without a trailing dot; an internationalised
+  name is stored in its `xn--` form.
+- An entry may also be `*.name`: the subdomains only, not the name itself
+  (`*.zip` covers everything under a top-level domain).
+- An exception always covers the name and everything under it, so a `*.` in
+  front of one is taken off: `*.good.example.com` is stored as
+  `good.example.com`, which allows that name too.
+- **Bulk add** reads the name out of a hosts-file line
+  (`0.0.0.0 ads.example.com`) and drops a `#` or `!` comment behind a name.
+  Any other line that is not a name is skipped and counted. The single add and
+  edit answer 422 and say why.
+- A row stored by an earlier release that no server could load is still
+  listed, but left out of what the servers get, and named with its list in the
+  API or worker log (`dns_blocklist_rows_not_rendered`). An exception stored as
+  `*.name` is sent as `name`. The upgrade re-renders the
+  affected groups by itself; correct or remove the row at leisure.
+
+On a server whose entry would not fit in a DNS name once the policy zone's
+name is appended (over about 220 characters), the entry is left out the same
+way.
+
 ### Block Response Modes
 
 | Mode | DNS Response | Use Case |
@@ -1416,7 +1446,7 @@ lists to `nxdomain`, which changes nothing they answer.
 - Per-list enable/disable toggle
 - Allow-list exceptions (whitelist specific domains)
 - Manual domain addition to block list
-- "Test a domain" — `GET /api/v1/dns/blocklists/match?domain=&group_id=&view_id=` (#4250) reports which lists hold an entry or exception covering a name and whether it is blocked for that group / view. A wildcard entry covers its subdomains, an exact entry only itself, and the most specific of entry and exception wins: an exception for `a.example.com` carves it (and what is under it) out of a wildcard entry for `example.com`, which keeps blocking the rest. A manual exception applies to every list assigned to the same group / view, not only the list it was added to. The DNS Queries details modal uses it for **Block domain…**, **Allow domain…** and the "Blocked by" line
+- "Test a domain" — `GET /api/v1/dns/blocklists/match?domain=&group_id=&view_id=` (#4250) reports which lists hold an entry or exception covering a name and whether it is blocked for that group / view. A wildcard entry covers its subdomains, an exact entry only itself, a `*.name` entry the subdomains and not the name, and the most specific of entry and exception wins: an exception for `a.example.com` carves it (and what is under it) out of a wildcard entry for `example.com`, which keeps blocking the rest. A manual exception applies to every list assigned to the same group / view, not only the list it was added to. The DNS Queries details modal uses it for **Block domain…**, **Allow domain…** and the "Blocked by" line
 
 ### Scoping — where a list applies (issue #876)
 

@@ -18,6 +18,7 @@ dependencies = [
   "dnspython>=2.9.2",
   "cryptography>=42",
   "pydantic>=2.6",
+  "idna>=3.21",
 ]
 
 [project.optional-dependencies]

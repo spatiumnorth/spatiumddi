@@ -22,6 +22,7 @@ from typing import Any
 import structlog
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
+from app.core.blocklist_names import exception_name, max_rendered_length, render_name
 from app.core.dns_names import strip_control_chars
 from app.drivers.dns._axfr import resolve_server_address, send_rfc2136_update
 from app.drivers.dns._caa import caa_presentation
@@ -145,8 +146,9 @@ def _redirect_rdata(target: str) -> str | None:
     try:
         ip = ipaddress.ip_address(text)
     except ValueError:
-        name = strip_control_chars(text.rstrip("."))
-        if not name or any(c.isspace() for c in name) or ".." in name:
+        # The rendered form, not the text: the A-label of a non-ASCII target.
+        name = render_name(strip_control_chars(text.rstrip(".")))
+        if name is None:
             return None
         return f"CNAME {name}."
     return f"{'AAAA' if ip.version == 6 else 'A'} {ip}"
@@ -436,7 +438,12 @@ class BIND9Driver(DNSDriver):
         tmpl = env.get_template("rpz.zone.j2")
 
         rendered: list[str] = []
-        excluded = {d.lower() for d in blocklist.exceptions}
+        max_len = max_rendered_length(blocklist.rpz_zone_name)
+        excluded = {
+            name
+            for d in blocklist.exceptions
+            if (name := render_name(exception_name(d.lower()), max_len)) is not None
+        }
         # One record per owner name, first writer wins. Two CNAMEs at one
         # owner is "multiple RRs of singleton type" and BIND then refuses
         # the ENTIRE zone, so a single collision disables every other
@@ -447,7 +454,11 @@ class BIND9Driver(DNSDriver):
         for e in blocklist.entries:
             # Feed-sourced domains are untrusted; neutralize control chars
             # so a malformed feed entry can't inject a zone-file line (#597).
-            dom = strip_control_chars(e.domain.lower().rstrip("."))
+            raw = strip_control_chars(e.domain.lower().rstrip("."))
+            # #6418 — one owner named cannot parse refuses the whole zone.
+            dom = render_name(raw, max_len)
+            if dom is None:
+                continue
             # An exception emits ``N`` and ``*.N`` as passthru, so a subdomains-
             # only entry ``*.N`` (adblock ``.N^``, #4037) is the same owner.
             if dom in excluded or dom in seen or dom.removeprefix("*.") in excluded:
