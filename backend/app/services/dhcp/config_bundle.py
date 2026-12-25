@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.drivers.dhcp.base import (
+    IPXE_USER_CLASS_TEST,
     ClientClassDef,
     ConfigBundle,
     DevicePolicyClassDef,
@@ -64,6 +65,7 @@ from app.services.dhcp.option_validation import (
     option_key_code,
     options_for_family,
     phone_options_loadable,
+    pxe_vendor_class_match,
     relay_info_retention,
     vendor_class_match_renderable,
     vendor_class_match_test,
@@ -577,23 +579,30 @@ def _incremental_block(
 
 
 def _build_pxe_match_expression(
-    vendor_class_match: str | None, arch_codes: list[int] | None
+    vendor_class_match: str | None,
+    arch_codes: list[int] | None,
+    match_kind: str = "first_stage",
 ) -> str:
     """Compose the Kea ``test`` expression for a PXE arch-match row.
 
     Rules:
       * vendor-class: ``substring(option[60].hex,0,N)=='<lit>'`` —
         Kea's ``hex`` repr is the raw bytes; option 60 carries
-        ``PXEClient`` / ``iPXE`` / ``HTTPClient`` as plain ASCII so
-        a substring compare is the right shape.
+        ``PXEClient`` / ``HTTPClient`` as plain ASCII so a substring
+        compare is the right shape.
+      * ``ipxe_chain``: the user class (option 77) is ``iPXE``, so the
+        rule answers iPXE and nobody else (#6539).
       * arch-code: ``option[93].hex == '0007'`` — option 93 is a
         2-byte big-endian unsigned int. We zero-pad to 4 hex chars.
         A list of arch codes joins with ``or``.
       * Both null = empty string (always-match — pair with low
-        priority for a fallthrough).
+        priority for a fallthrough). A chain rule is never empty.
       * Both set = ``(vendor_test) and (arch_test)``.
     """
     parts: list[str] = []
+    if match_kind == "ipxe_chain":
+        parts.append(IPXE_USER_CLASS_TEST)
+    vendor_class_match = pxe_vendor_class_match(vendor_class_match, match_kind)
     if vendor_class_match:
         # Bytes, not characters (#1357): Kea's `hex` for option 60 is the
         # literal byte string. The caller has already dropped a match that
@@ -617,9 +626,13 @@ async def _assemble_pxe_classes(
     where the suffixes are the first 8 hex chars of each UUID. Stable
     across runs, unique across profiles.
 
-    Sorted by (priority ASC, profile_id ASC, match_id ASC) so Kea's
-    declared-order evaluation puts most-specific matches first when
-    the operator orders priorities right.
+    Chain rules come first, then (priority ASC, profile_id ASC,
+    match_id ASC), so Kea's declared-order evaluation puts most-specific
+    matches first when the operator orders priorities right. iPXE also
+    matches the first-stage rules, so a chain rule goes before them
+    whatever its priority says, and they are marked ``excludes_ipxe``
+    (#6539). Only iPXE matches a chain rule, so no other client sees the
+    order.
 
     Also returns each profile's class names, in that same order (#2731).
     The scopes bound to a profile list them, and Kea evaluates them for
@@ -649,7 +662,10 @@ async def _assemble_pxe_classes(
     out: list[PXEClassDef] = []
     names: dict[uuid.UUID, list[str]] = {}
     seen_names: set[str] = set()
-    for m in matches:
+    chained: set[uuid.UUID] = set()
+    # Stable sort: priority order holds within each kind. An agent from
+    # before ``excludes_ipxe`` follows this order too.
+    for m in sorted(matches, key=lambda m: m.match_kind != "ipxe_chain"):
         prof = m.profile
         if prof is None or not prof.enabled:
             continue
@@ -674,12 +690,18 @@ async def _assemble_pxe_classes(
         out.append(
             PXEClassDef(
                 name=name,
-                match_expression=_build_pxe_match_expression(m.vendor_class_match, m.arch_codes),
+                match_expression=_build_pxe_match_expression(
+                    m.vendor_class_match, m.arch_codes, m.match_kind
+                ),
                 next_server=str(prof.next_server),
                 boot_file_name=m.boot_filename,
                 is_ipxe_chain=(m.match_kind == "ipxe_chain"),
+                # Chain rules sort first, so ``chained`` is complete here.
+                excludes_ipxe=(m.match_kind != "ipxe_chain" and prof.id in chained),
             )
         )
+        if m.match_kind == "ipxe_chain":
+            chained.add(prof.id)
         names.setdefault(prof.id, []).append(name)
     return tuple(out), {pid: tuple(n) for pid, n in names.items()}
 

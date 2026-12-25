@@ -2694,12 +2694,19 @@ server in the group.
 to `pxe_profile`. The scope create / edit modal surfaces a "PXE
 profile" picker; null = no PXE on this scope.
 
-**Kea render.** When a scope has a PXE profile attached, the agent
-renders one `client-class` per arch-match (matching DHCP option 93
-via `option dhcp.client-arch`) plus one `iPXE` class guarded by a
-substring match on `option dhcp.user-class` so legacy PXE clients
-see the BIOS bootfile and iPXE clients (which loop back with the
-`iPXE` user-class set) jump straight to the chained iPXE script.
+**Kea render.** When a scope has a PXE profile attached, each rule
+(arch-match) selects its clients by vendor class (option 60) and
+architecture (option 93). A rule of the kind `ipxe_chain` also requires the
+user class `iPXE` (option 77), so it answers iPXE and nobody else (#6539).
+iPXE sends the same vendor class and architecture as the firmware that loaded
+it, so in a profile that has a chain rule no `first_stage` rule gives iPXE its
+boot fields, whatever the priorities say: the firmware is offered its iPXE
+binary, and iPXE is offered the script URL. Priority orders rules of the same
+kind. A pool restricted to a `first_stage` rule's class still serves iPXE; one
+restricted to a chain rule's class serves iPXE only. An `iPXE` vendor class on
+a chain rule, which the form once suggested, is ignored: iPXE never sends it
+in option 60. In a profile with a chain rule for one architecture only, iPXE
+of another architecture is offered no boot file.
 
 **Admin UI.** New `/dhcp/groups/{id}/pxe` page lists profiles for a
 group with create / edit / delete + an in-line preview of the

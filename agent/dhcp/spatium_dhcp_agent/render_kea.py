@@ -520,6 +520,11 @@ def _pxe_class(p: dict[str, Any], *, additional: bool = False) -> dict[str, Any]
 PXE_BOOT_CLASS_SUFFIX = "-boot"
 
 
+# #6539: true for iPXE and nothing else (it sends the four letters as its
+# user class, option 77, with no length byte). Mirrors the backend's.
+IPXE_USER_CLASS_TEST = "substring(option[77].hex,0,4) == 'iPXE'"
+
+
 def pxe_boot_class_name(name: str) -> str:
     """The name of the class that carries PXE rule ``name``'s boot fields (#3404)."""
     return f"{name}{PXE_BOOT_CLASS_SUFFIX}"
@@ -564,6 +569,11 @@ def _pxe_classes(p: dict[str, Any], *, additional: bool = False) -> list[dict[st
     boot["name"] = pxe_boot_class_name(name)
     if p.get("match_expression"):
         boot["test"] = f"member('{name}')"
+    # #6539: a first-stage rule of a profile that has a chain rule gives iPXE
+    # no boot fields. Only the boot class says so: the selector still matches
+    # iPXE, so a pool restricted to the rule keeps serving it.
+    if p.get("excludes_ipxe"):
+        boot["test"] = f"member('{name}') and not ({IPXE_USER_CLASS_TEST})"
     return [selector, boot]
 
 

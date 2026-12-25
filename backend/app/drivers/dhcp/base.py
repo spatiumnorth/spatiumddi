@@ -100,6 +100,11 @@ class ClientClassDef:
         return self.address_family in (family, "dual")
 
 
+# #6539: true for iPXE and nothing else (it sends the four letters as its
+# user class, option 77, with no length byte). The agent renderer has a copy.
+IPXE_USER_CLASS_TEST = "substring(option[77].hex,0,4) == 'iPXE'"
+
+
 @dataclass(frozen=True)
 class PXEClassDef:
     """A rendered PXE / iPXE client class (issue #51).
@@ -109,14 +114,19 @@ class PXEClassDef:
     relying on Kea's global option-data — the boot file the client
     pulls is what differentiates BIOS / UEFI / HTTP-boot
     architectures, so each match must override these fields. Kea
-    evaluates classes in declared order; we render in (priority ASC,
-    profile_id ASC, match_id ASC) so config diffs stay stable.
+    evaluates classes in declared order; we render chain rules first
+    (#6539), then in (priority ASC, profile_id ASC, match_id ASC) so
+    config diffs stay stable.
 
     ``match_expression`` is the Kea ``test`` expression composed
     from the operator's ``vendor_class_match`` (option 60 substring)
     and ``arch_codes`` (option 93 enumeration) on
-    ``DHCPPXEArchMatch``. Empty match = always match (paired with a
-    low priority so it acts as a fallthrough).
+    ``DHCPPXEArchMatch``, plus the iPXE user class for a chain rule.
+    Empty match = always match (paired with a low priority so it acts
+    as a fallthrough).
+
+    ``excludes_ipxe`` is set on a first-stage rule of a profile that has
+    a chain rule: its boot fields are not for iPXE (#6539).
     """
 
     name: str
@@ -124,6 +134,7 @@ class PXEClassDef:
     next_server: str
     boot_file_name: str
     is_ipxe_chain: bool = False
+    excludes_ipxe: bool = False
 
 
 @dataclass(frozen=True)
@@ -292,6 +303,15 @@ class FailoverConfig:
     tls_key_pem: str | None = field(default=None, repr=False)
 
 
+def _pxe_payload(p: PXEClassDef) -> dict[str, Any]:
+    """``asdict(p)`` for the ETag, without ``excludes_ipxe`` (#6539) when it is
+    false, so a profile with no chain rule keeps its etag."""
+    payload = asdict(p)
+    if not p.excludes_ipxe:
+        del payload["excludes_ipxe"]
+    return payload
+
+
 @dataclass
 class ConfigBundle:
     """Everything an agent needs to configure and run a DHCP daemon.
@@ -386,7 +406,7 @@ class ConfigBundle:
             "scopes": [asdict(s) for s in self.scopes],
             "client_classes": [asdict(c) for c in self.client_classes],
             "mac_blocks": [asdict(m) for m in self.mac_blocks],
-            "pxe_classes": [asdict(p) for p in self.pxe_classes],
+            "pxe_classes": [_pxe_payload(p) for p in self.pxe_classes],
             "phone_classes": [asdict(c) for c in self.phone_classes],
             "device_policy_classes": [asdict(c) for c in self.device_policy_classes],
             "failover": asdict(self.failover) if self.failover else None,

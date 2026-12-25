@@ -10,10 +10,12 @@ existing match list (mirrors how ``dhcp_pool`` / ``dhcp_static``
 PUT semantics work — operators get an atomic replace, not a
 partial patch). Saves a round-trip on rebuilds.
 
-Standard vendor-class strings:
-  * ``PXEClient``  — first-stage TFTP boot
-  * ``iPXE``       — chained iPXE config GET
+Standard vendor-class strings (DHCP option 60):
+  * ``PXEClient``  — PXE firmware, and iPXE loaded by it
   * ``HTTPClient`` — UEFI HTTP boot
+
+iPXE is told apart by its user class (option 77), not by option 60: a rule of
+the kind ``ipxe_chain`` answers it and nobody else (#6539).
 
 Standard arch-codes (DHCP option 93):
   0  BIOS / Legacy x86
@@ -54,7 +56,7 @@ from app.services.dhcp.class_refs import (
     pxe_pool_refs,
     trash_hint,
 )
-from app.services.dhcp.option_validation import check_vendor_class_match
+from app.services.dhcp.option_validation import check_vendor_class_match, pxe_vendor_class_match
 
 router = APIRouter(
     tags=["dhcp"],
@@ -377,11 +379,17 @@ async def refuse_if_pxe_pools_lose_class(
         )
 
 
-def _clients_selected(vendor_class_match: str | None, arch_codes: list[int] | None) -> Any:
+def _clients_selected(
+    vendor_class_match: str | None, arch_codes: list[int] | None, match_kind: str
+) -> Any:
     """Which clients a rule's rendered ``test`` matches
-    (``_build_pxe_match_expression``): the vendor class and the SET of arch
-    codes. ``match_kind`` and priority never reach the test."""
-    return (vendor_class_match or None, frozenset(arch_codes or ()))
+    (``_build_pxe_match_expression``): whether it is for iPXE only, the vendor
+    class and the SET of arch codes. Priority never reaches the test."""
+    return (
+        match_kind == "ipxe_chain",
+        pxe_vendor_class_match(vendor_class_match, match_kind),
+        frozenset(arch_codes or ()),
+    )
 
 
 def _reject_duplicate_selectors(
@@ -389,25 +397,26 @@ def _reject_duplicate_selectors(
 ) -> None:
     """422 on two rules selecting the same clients (#3388): Kea takes the boot
     fields from the first matching class, so the second rule never boots anything.
-    Two rules differing only in ``match_kind`` or priority still collide.
+    Two rules differing only in priority still collide; a first-stage and a
+    chain rule do not, since the chain rule answers iPXE only (#6539).
 
     A duplicate the profile already ``stored`` (saved before this check) is
     let through rather than failing every later Save of it (#3367); adding a
     new one is not."""
     allowed: dict[Any, int] = {}
     for m in stored or ():
-        sel = _clients_selected(m.vendor_class_match, m.arch_codes)
+        sel = _clients_selected(m.vendor_class_match, m.arch_codes, m.match_kind)
         allowed[sel] = allowed.get(sel, 0) + 1
     seen: dict[Any, int] = {}
     for r in rows:
-        sel = _clients_selected(r.vendor_class_match, r.arch_codes)
+        sel = _clients_selected(r.vendor_class_match, r.arch_codes, r.match_kind)
         seen[sel] = seen.get(sel, 0) + 1
         if seen[sel] > max(1, allowed.get(sel, 0)):
             raise HTTPException(
                 status_code=422,
                 detail=(
                     "Two boot rules in this profile select the same clients "
-                    "(same vendor class and architecture codes)"
+                    "(same match kind, vendor class and architecture codes)"
                 ),
             )
 

@@ -20,6 +20,7 @@ from typing import Any
 import structlog
 
 from app.drivers.dhcp.base import (
+    IPXE_USER_CLASS_TEST,
     ClientClassDef,
     ConfigBundle,
     DevicePolicyClassDef,
@@ -592,6 +593,11 @@ def _render_pxe_classes(p: PXEClassDef) -> list[dict[str, Any]]:
     }
     if p.match_expression:
         boot["test"] = f"member('{p.name}')"
+    # #6539: a first-stage rule of a profile that has a chain rule gives iPXE
+    # no boot fields. Only the boot class says so: the selector still matches
+    # iPXE, so a pool restricted to the rule keeps serving it.
+    if p.excludes_ipxe:
+        boot["test"] = f"member('{p.name}') and not ({IPXE_USER_CLASS_TEST})"
     return [selector, boot]
 
 
