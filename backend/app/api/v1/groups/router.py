@@ -175,10 +175,13 @@ def _audit(
         resource_type="group",
         resource_id=str(group.id),
         resource_display=summary,
-        # #1412 — a change that made users superadmins records how many, and
+        # #1412 — a change that needed the step-up records how many users it
+        # made superadmins (none yet for a group only a directory fills), and
         # the step-up that allowed it.
         new_value=(
-            {"granted_superadmin": granted, "stepup_method": stepup_method} if granted else None
+            {"granted_superadmin": granted, "stepup_method": stepup_method}
+            if stepup_method
+            else None
         ),
     )
 

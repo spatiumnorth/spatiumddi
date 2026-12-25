@@ -134,9 +134,26 @@ def _resource_type_matches(granted: str, requested: str) -> bool:
     return granted == "*" or granted == requested
 
 
+def is_any_instance(resource_id: object) -> bool:
+    """Whether a stored ``resource_id`` means every instance of the type:
+    absent, ``""`` or ``"*"``."""
+    return resource_id is None or resource_id in ("", "*")
+
+
+def is_full_grant(action: str, resource_type: str, resource_id: str | None) -> bool:
+    """Whether one permission or grant makes its holder a superadmin: it
+    answers the ``*`` / ``*`` check of :func:`is_effective_superadmin`, read
+    with the same matchers as the gate."""
+    return (
+        _action_matches(action, "*")
+        and _resource_type_matches(resource_type, "*")
+        and _resource_id_matches(resource_id, None)
+    )
+
+
 def _resource_id_matches(granted: str | None, requested: str | None) -> bool:
-    """Granted=None means any instance. Otherwise must be equal."""
-    if granted is None or granted == "" or granted == "*":
+    """A granted id meaning any instance matches. Otherwise must be equal."""
+    if is_any_instance(granted):
         return True
     if requested is None:
         # Can't match a scoped grant when the check is unscoped — this
@@ -658,7 +675,7 @@ def _perm_triple(perm: object) -> tuple[str, str, str | None] | None:
         resource_id = getattr(perm, "resource_id", None)
     if not isinstance(action, str) or not isinstance(resource_type, str):
         return None
-    rid = resource_id if isinstance(resource_id, str) and resource_id not in ("", "*") else None
+    rid = resource_id if isinstance(resource_id, str) and not is_any_instance(resource_id) else None
     return (action, resource_type, rid)
 
 

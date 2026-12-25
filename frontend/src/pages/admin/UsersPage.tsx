@@ -31,7 +31,7 @@ import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { StepUpSection } from "@/components/StepUpSection";
-import { stepUpBody } from "@/lib/stepup";
+import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
 import { parsePasswordError } from "@/lib/password-policy";
 import { FormError } from "@/components/ui/form-error";
 import { FreshRowError } from "@/components/FreshRowError";
@@ -416,13 +416,31 @@ function ProviderLink({ user }: { user: AppUser }) {
   // #1359 — a link ends the account's sessions, not its API tokens, unless
   // asked.
   const [revokeTokens, setRevokeTokens] = useState(false);
+  // Shown once the server says the account holds superadmin.
+  const [needsStepUp, setNeedsStepUp] = useState(false);
+  const [stepPassword, setStepPassword] = useState("");
+  const [stepTotp, setStepTotp] = useState("");
   const link = useMutation({
-    mutationFn: () => usersApi.linkProvider(user.id, providerId, revokeTokens),
+    mutationFn: () =>
+      usersApi.linkProvider(
+        user.id,
+        providerId,
+        revokeTokens,
+        needsStepUp ? stepUpBody(stepPassword, stepTotp) : undefined,
+      ),
     onSuccess: () => {
       setError(null);
+      setNeedsStepUp(false);
+      setStepPassword("");
+      setStepTotp("");
       qc.invalidateQueries({ queryKey: ["users"] });
     },
     onError: (err: unknown) => {
+      if (isStepUpRequired(err)) {
+        setNeedsStepUp(true);
+        setError(null);
+        return;
+      }
       setError(userDialogError(err, "Failed to link"));
     },
   });
@@ -458,6 +476,15 @@ function ProviderLink({ user }: { user: AppUser }) {
         />
         <span>Also revoke all of this user's API tokens</span>
       </label>
+      {needsStepUp && (
+        <StepUpSection
+          reason="This account is a superadmin, and whoever signs in as it at the chosen provider gets it. Confirm it's you to link it."
+          password={stepPassword}
+          onPassword={setStepPassword}
+          totp={stepTotp}
+          onTotp={setStepTotp}
+        />
+      )}
       <div className="flex flex-col gap-2 sm:flex-row">
         <select
           className={inputCls}
@@ -473,7 +500,11 @@ function ProviderLink({ user }: { user: AppUser }) {
         </select>
         <button
           onClick={() => link.mutate()}
-          disabled={!providerId || link.isPending}
+          disabled={
+            !providerId ||
+            link.isPending ||
+            (needsStepUp && !stepPassword && !stepTotp)
+          }
           className="shrink-0 rounded-md border px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-50"
         >
           {link.isPending ? "Linking…" : "Link"}
