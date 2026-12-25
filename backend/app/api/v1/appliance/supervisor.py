@@ -764,9 +764,10 @@ class SupervisorRegisterRequest(BaseModel):
         # (frontend chunks the code as ``1234-5678`` for
         # readability); strip every non-digit before validating so
         # ``1234-5678`` / ``1234 5678`` / ``12345678`` all
-        # resolve to the same canonical hash.
+        # resolve to the same canonical hash. ``isdigit`` is true for
+        # non-ASCII digits too, which no code holds (#6454).
         cleaned = "".join(ch for ch in v if ch.isdigit())
-        if len(cleaned) != 8:
+        if len(cleaned) != 8 or not cleaned.isascii():
             raise ValueError("Pairing code must be 8 decimal digits.")
         return cleaned
 
