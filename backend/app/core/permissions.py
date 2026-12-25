@@ -249,6 +249,31 @@ def token_scoped_resource_ids(user: User, resource_type: str) -> set[str] | None
     return ids
 
 
+def readable_resource_ids(user: User, resource_type: str) -> set[str] | None:
+    """The ``resource_type`` rows ``user`` may read, for a query that has to
+    narrow before it counts or cuts (#6497).
+
+    ``None`` when the user holds a type-level read, so the query runs
+    unfiltered. Otherwise the ids named by grants scoped to one row, each
+    checked with :func:`user_has_permission`. A resource-scoped API token's
+    binding on a type the owner reads whole is not expressed here: intersect
+    with :func:`token_scoped_resource_ids`.
+    """
+    if user_has_permission(user, "read", resource_type):
+        return None
+    perms: list[object] = []
+    for group in user.groups:
+        for role in group.roles:
+            perms.extend(role.permissions or [])
+    perms.extend(getattr(user, "_active_time_bound_grants", None) or [])
+    named: set[str] = set()
+    for perm in perms:
+        triple = _perm_triple(perm)
+        if triple is not None and triple[2] and _resource_type_matches(triple[1], resource_type):
+            named.add(str(triple[2]))
+    return {rid for rid in named if user_has_permission(user, "read", resource_type, rid)}
+
+
 def is_effective_superadmin(user: User) -> bool:
     """Whether the user is a superadmin for gate-style checks.
 

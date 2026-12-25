@@ -1351,6 +1351,11 @@ request rather than rejected, so a stale scope chip returns nothing for
 that scope instead of failing the whole search. `user` is superadmin-only,
 matching `/api/v1/users`.
 
+A grant scoped to one subnet, block, space or site, and a resource-scoped API
+token's binding, are part of each type's query, ahead of its cap of 100 rows:
+such a caller finds its row however many others match, and `total` and
+`total_capped` count only rows it may read.
+
 **Indexing.** `pg_trgm` GIN indexes back the leading-wildcard `ILIKE`
 matches on the tables that grow large — `ip_address`, `dns_record`,
 `dns_zone`, `subnet`, `dhcp_static_assignment` (migration
