@@ -159,6 +159,25 @@ describe("step-up on changes that decide who is a superadmin", () => {
     });
   });
 
+  it("saves a new provider without a password once it is switched off", async () => {
+    create.mockRejectedValueOnce(asks).mockResolvedValue(PROVIDER);
+    show(<AuthProvidersPage />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Add Provider/ }),
+    );
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "dc-new" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText(/handed what was typed at sign-in/);
+    fireEvent.click(screen.getByLabelText("Enabled"));
+    expect(screen.queryByText(/handed what was typed at sign-in/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[1][0]).toMatchObject({ is_enabled: false });
+    expect(create.mock.calls[1][0]).not.toHaveProperty("stepup_password");
+  });
+
   it("asks on a provider link, then resends it with the password", async () => {
     linkProvider.mockRejectedValueOnce(asks).mockResolvedValue(USER);
     show(<UsersPage />);

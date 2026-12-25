@@ -1983,6 +1983,15 @@ function ProviderModal({
     }));
   }
 
+  // A new provider that is off, or a redirect one, is handed no password, so a
+  // prompt the server raised before that no longer applies.
+  const askStepUp =
+    needsStepUp &&
+    !(
+      mode === "create" &&
+      (!form.is_enabled || form.type === "oidc" || form.type === "saml")
+    );
+
   function handleSubmit() {
     if (mustEnterSecret) {
       setJsonError(`Secrets: ${reask.hint}`);
@@ -1995,7 +2004,7 @@ function ProviderModal({
       return;
     }
     setJsonError("");
-    onSave(form, needsStepUp ? stepUpBody(stepPassword, stepTotp) : undefined);
+    onSave(form, askStepUp ? stepUpBody(stepPassword, stepTotp) : undefined);
   }
 
   const typeHint = null;
@@ -2333,7 +2342,7 @@ function ProviderModal({
             </div>
           )}
 
-          {needsStepUp && (
+          {askStepUp && (
             <StepUpSection
               reason={stepUpReason(form.type)}
               password={stepPassword}
@@ -2363,7 +2372,7 @@ function ProviderModal({
               saving ||
               !form.name.trim() ||
               mustEnterSecret ||
-              (needsStepUp && !stepPassword && !stepTotp)
+              (askStepUp && !stepPassword && !stepTotp)
             }
             className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
