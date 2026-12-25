@@ -203,3 +203,86 @@ def test_an_unsigned_hold_is_reported_apart_from_a_refused_file() -> None:
     assert "BIND9 cannot sign a zone" in message
     assert "b.test: bad dotted quad (still served from its last good copy)" in message
     assert "a.test: TTL 172800 (served unsigned)" in message
+
+
+@pytest.mark.parametrize(
+    "returncode, output",
+    [
+        # Killed (an OOM kill, say): no verdict in words at all.
+        (-9, ""),
+        # A checker without -l, or anything else that is not the TTL verdict.
+        (1, "named-checkzone: invalid argument -l\n"),
+        (1, "zone a.test/IN: loading from master file failed: file not found\n"),
+    ],
+)
+def test_a_failing_check_that_says_nothing_about_ttls_never_unsigns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int, output: str
+) -> None:
+    """A signed zone that loses its signing breaks every validating resolver
+    where a DS is published: only the TTL verdict may take it away."""
+
+    def run(cmd: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess:
+        if Path(cmd[0]).name == "named-checkzone" and "-l" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode, output, "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(bind9.shutil, "which", lambda name: f"/usr/sbin/{name}")
+    live, new = tmp_path / "rendered", tmp_path / "rendered.new"
+    _tree(live, {"a.test": (SHORT, True)})
+    _tree(new, {"a.test": (SHORT, True)})
+
+    drv = Bind9Driver(tmp_path)
+    drv.validate()
+
+    assert _signed_in_conf(new, "a.test")
+    assert [(h.zone, h.served, h.unsigned) for h in drv.held_back] == [
+        ("a.test", True, False)
+    ]
+
+
+def test_new_signing_refused_for_bad_data_is_not_reported_as_a_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run(cmd: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess:
+        if Path(cmd[0]).name == "named-checkzone":
+            return subprocess.CompletedProcess(cmd, 1, "bad dotted quad\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(bind9.shutil, "which", lambda name: f"/usr/sbin/{name}")
+    live, new = tmp_path / "rendered", tmp_path / "rendered.new"
+    _tree(live, {"a.test": (SHORT, False)})
+    _tree(new, {"a.test": (SHORT, True)})
+
+    drv = Bind9Driver(tmp_path)
+    drv.validate()
+
+    assert _signed_in_conf(new, "a.test")
+    assert [h.unsigned for h in drv.held_back] == [False]
+
+
+def test_a_view_served_signed_and_loadable_keeps_its_signing(
+    tmp_path: Path, checker: Checker
+) -> None:
+    """One view's live copy is over the limit, the other's loads: only the
+    first loses its signing, and a view whose new file is fine is not touched."""
+    live, new = tmp_path / "rendered", tmp_path / "rendered.new"
+    for root, records in ((live, (LONG, SHORT)), (new, (LONG, SHORT))):
+        conf = ["options {};"]
+        for view, text in zip(("one", "two"), records):
+            path = root / f"zones/{view}/a.test.db"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            conf += [
+                f'view "{view}" {{',
+                f'    zone "a.test." {{ type master; file "/x"; {SIGNING}}};',
+                "};",
+            ]
+        (root / "named.conf").write_text("\n".join(conf) + "\n")
+
+    drv = Bind9Driver(tmp_path)
+    drv.validate()
+
+    assert [(h.view, h.unsigned) for h in drv.held_back] == [("one", True)]
+    assert (new / "named.conf").read_text().count(SIGNING) == 1

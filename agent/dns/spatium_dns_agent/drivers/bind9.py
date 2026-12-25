@@ -2317,6 +2317,8 @@ def _view_share_key(
 # ``named-checkconf`` nor a plain ``named-checkzone`` knows about the policy.
 
 _SIGNED_ZONE_MAX_TTL = 86400
+#: What ``named-checkzone -l`` (and named's own load) says of a TTL over it.
+_TTL_OVER_VERDICT = "exceeds configured max-zone-ttl"
 _ZONE_STANZA_LINE = re.compile(r'^\s*zone "([^"]+)" \{ type ')
 _SIGNING_CLAUSE = re.compile(r'dnssec-policy "[^"]*"; inline-signing yes; ')
 
@@ -5155,28 +5157,40 @@ class Bind9Driver(DriverBase):
         """Leave unsigned each zone whose signing is what named would refuse
         (#6541); returns their holds and takes them out of ``refused``.
 
-        A refused signed zone that named serves signed from a file it can
-        load keeps that copy, as any refused zone does (it stays in
-        ``refused``). Any other has no good signed state to keep: the live
-        file carries the same TTL, or the signing is new. named would drop
-        the zone, so its stanza loses the signing and the new file is served
-        unsigned. A file refused for something else as well stays in
-        ``refused`` too.
+        Taking a zone's signing away breaks every validating resolver when a
+        DS is published, so it is done only on the checker's TTL verdict, and
+        only where named cannot be serving a signed copy. A refused signed
+        zone that named serves signed from a file it can load keeps that copy,
+        as any refused zone does (it stays in ``refused``). So does one
+        refused for anything else (bad data, a checker that was killed). The
+        signing goes where the live file carries a TTL over the limit too
+        (named does not load it), or the zone is not being signed yet and the
+        new file is refused for its TTL: the stanza loses the signing and the
+        new file is served unsigned. A file refused for something else as
+        well stays in ``refused`` too.
         """
 
-        def good_signed(zv: tuple[str, str | None]) -> bool:
+        def over(reason: str | None) -> bool:
+            return reason is not None and _TTL_OVER_VERDICT in reason
+
+        def served_signed(zv: tuple[str, str | None]) -> bool:
             return (
                 _stanza_signed(live_stanzas.get(zv))
                 and (live / _zone_rel(*zv)).is_file()
-                and self._checkzone(live, zv, signed=True) is None
             )
 
-        names = {zv[0] for zv in refused if zv in signed and not good_signed(zv)}
+        def may_unsign(zv: tuple[str, str | None]) -> bool:
+            if not served_signed(zv):
+                return zv not in refused or over(refused[zv])
+            return zv in refused and over(self._checkzone(live, zv, signed=True))
+
+        unsignable = {zv: may_unsign(zv) for zv in signed}
+        names = {zv[0] for zv in refused if unsignable.get(zv)}
         if not names:
             return []
         # Every copy of the name not already served signed: one zone, one
         # set of keys, so no view starts signing while another cannot.
-        unsign = {zv for zv in signed if zv[0] in names and not good_signed(zv)}
+        unsign = {zv for zv in signed if zv[0] in names and unsignable[zv]}
         _unsign_stanzas(new_dir, unsign)
         self._unsigned_zones = frozenset(names)
         held: list[HeldZone] = []
