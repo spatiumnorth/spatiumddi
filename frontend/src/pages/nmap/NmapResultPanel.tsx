@@ -24,8 +24,8 @@ import { FormError } from "@/components/ui/form-error";
  *
  *   - Single-host: host_state header + port table + OS guess (the
  *     legacy SummaryPanel that lived inline in NmapScanLiveViewer).
- *   - Multi-host (``summary.hosts != null``): a counter strip + a
- *     collapsible alive-hosts list. Each host renders the same
+ *   - Multi-host (``summary.hosts != null``): a counter strip (from nmap's
+ *     own ``host_counts``) + a collapsible alive-hosts list. Each host renders the same
  *     port/OS detail when expanded.
  */
 export function NmapResultPanel({ scan }: { scan: NmapScanRead }) {
@@ -73,21 +73,37 @@ function MultiHostResult({
     }
   };
   const [confirmStamp, setConfirmStamp] = useState(false);
+  // nmap lists no silent address, so only its own counts say how many were
+  // probed and how many are down.
+  const counts = scan.summary?.host_counts ?? null;
+  const up = counts?.up ?? alive.length;
+  const notes = countNotes(scan, counts, hosts.length);
+  const emptyText = noAliveText(scan, counts);
+  // A scan that did not complete and saved nothing does not know that no host
+  // is alive, so it shows no figure.
+  const showAlive = !!counts || alive.length > 0 || scan.status === "completed";
   return (
     <div className="space-y-2 rounded-md border bg-muted/20 p-3">
       <div className="flex flex-wrap items-center gap-3 text-xs">
-        <span>
-          Hosts probed: <strong>{hosts.length}</strong>
-        </span>
-        <span>
-          Alive:{" "}
-          <strong className="text-emerald-700 dark:text-emerald-400">
-            {alive.length}
-          </strong>
-        </span>
-        <span>
-          Down: <strong>{hosts.length - alive.length}</strong>
-        </span>
+        {counts && (
+          <span>
+            {scan.status === "completed" ? "Hosts probed" : "Addresses covered"}
+            : <strong>{counts.total}</strong>
+          </span>
+        )}
+        {showAlive && (
+          <span>
+            Alive:{" "}
+            <strong className="text-emerald-700 dark:text-emerald-400">
+              {up}
+            </strong>
+          </span>
+        )}
+        {counts && (
+          <span>
+            Down: <strong>{counts.down}</strong>
+          </span>
+        )}
         {scan.duration_seconds !== null && (
           <span>Duration: {scan.duration_seconds.toFixed(1)}s</span>
         )}
@@ -118,10 +134,16 @@ function MultiHostResult({
         </div>
       </div>
 
-      {alive.length === 0 ? (
-        <p className="text-xs text-muted-foreground">
-          No alive hosts in the swept range.
+      {notes.map((note) => (
+        <p key={note} className="text-xs text-amber-700 dark:text-amber-400">
+          {note}
         </p>
+      ))}
+
+      {alive.length === 0 ? (
+        emptyText && (
+          <p className="text-xs text-muted-foreground">{emptyText}</p>
+        )
       ) : (
         <div className="overflow-hidden rounded-md border bg-background">
           <ul>
@@ -142,6 +164,65 @@ function MultiHostResult({
       )}
     </div>
   );
+}
+
+type HostCounts = NonNullable<
+  NonNullable<NmapScanRead["summary"]>["host_counts"]
+>;
+
+/** What the counter strip cannot say by itself. */
+function countNotes(
+  scan: NmapScanRead,
+  counts: HostCounts | null,
+  listed: number,
+): string[] {
+  const args = scan.command_line?.split(" ") ?? [];
+  const notes: string[] = [];
+  if (!counts) {
+    notes.push(
+      scan.status === "completed"
+        ? "This scan was stored without nmap's host counts: only the hosts that answered are known, not how many were probed or were down."
+        : "This scan did not complete and left no host counts: how many addresses were probed is not known.",
+    );
+  } else if (scan.status !== "completed") {
+    notes.push(
+      "This scan did not complete. The counts cover only what nmap finished, which may not be the whole target.",
+    );
+  }
+  if (counts && counts.total > 0 && counts.up + counts.down === 0) {
+    notes.push(
+      "nmap listed these addresses without probing them, so none is known to be up or down.",
+    );
+  }
+  // --open drops every host with no open port from nmap's list, not its count.
+  if (counts && args.includes("--open") && counts.up > listed) {
+    notes.push(
+      `Hosts that are up but not listed: ${counts.up - listed}. --open leaves out a host with no open port.`,
+    );
+  }
+  if (args.includes("-Pn")) {
+    notes.push(
+      "-Pn skips the check for whether a host is up: an address can be counted as alive without having answered.",
+    );
+  }
+  return notes;
+}
+
+/** The line shown in place of an empty host list, or null when the notes
+ *  already say why it is empty. */
+function noAliveText(
+  scan: NmapScanRead,
+  counts: HostCounts | null,
+): string | null {
+  if (scan.status !== "completed") {
+    return counts ? "No alive hosts among the addresses covered." : null;
+  }
+  if (!counts) return "No alive hosts in the swept range.";
+  if (counts.total === 0) {
+    return "nmap scanned no addresses. The scan output says why.";
+  }
+  if (counts.up > 0 || counts.down === 0) return null;
+  return "No alive hosts in the swept range.";
 }
 
 function StampDiscoveredModal({

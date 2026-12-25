@@ -24,7 +24,7 @@ All other drivers (currently just `kea`) are agented: the control plane renders 
 Today's drivers split into three shapes (Kea agented; Windows agentless with per-object WinRM write-through; FortiGate agentless with whole-scope REST push):
 
 <p align="center">
-  <img src="../assets/diagrams/dhcp-driver-shapes.svg" alt="DHCP driver shapes — agented vs agentless, read-only vs write" width="900"/>
+  <img src="../assets/diagrams/dhcp-driver-shapes.svg" alt="DHCP driver shapes — agented vs agentless, and how writes reach each" width="900"/>
 </p>
 
 The abstract base (`DHCPDriver`) has methods for both halves. Windows DHCP implements the read methods plus per-object writes (`apply_scope`, `apply_reservation(s)`, `apply_exclusion(s)`, driven by `services/dhcp/windows_writethrough.py`), and stubs the bundle-push methods `apply_config` / `reload` / `restart` / `validate_config` to raise; the API layer consults `READ_ONLY_DRIVERS` before offering bundle-push / config-sync endpoints. Cloud agentless drivers (FortiGate) are write-capable but push the **whole scope object** synchronously over a REST API instead of rendering a daemon config bundle — see §5.
@@ -318,15 +318,16 @@ Identical pattern to the DNS agent ([`DNS_AGENT.md`](../deployment/DNS_AGENT.md)
 
 ---
 
-## 4. Windows DHCP driver (agentless + read-only, Path A)
+## 4. Windows DHCP driver (agentless, WinRM)
 
-Located at [`app/drivers/dhcp/windows.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dhcp/windows.py). Class: `WindowsDHCPReadOnlyDriver`.
+Located at [`app/drivers/dhcp/windows.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dhcp/windows.py). Class: `WindowsDHCPReadOnlyDriver` (the name is historical: the driver writes to the server).
 
 ### Capabilities
 
 | Operation | Status | How |
 |---|---|---|
 | `get_leases` | ✅ | `Get-DhcpServerv4Scope` → `Get-DhcpServerv4Lease` per scope via WinRM. |
+| `get_scope_leases` | ✅ | `Get-DhcpServerv4Lease -ScopeId` for one scope, for the cutover's lease handover (#6193). |
 | `get_scopes` | ✅ | `Get-DhcpServerv4Scope` + options + exclusions + reservations in one PowerShell call, JSON-serialised back. |
 | `apply_scope` / `remove_scope` | ✅ | `Add-DhcpServerv4Scope` / `Remove-DhcpServerv4Scope`. Called per-object from the API — not via a bundle push. |
 | `apply_reservation` / `remove_reservation` | ✅ | `Add-DhcpServerv4Reservation` / `Remove-DhcpServerv4Reservation`. |
@@ -339,7 +340,7 @@ Located at [`app/drivers/dhcp/windows.py`](https://github.com/spatiumnorth/spati
 
 **Scope options Windows keeps for itself.** Option 51 is how Windows stores `-LeaseDuration`: it is written only through the scope's lease time, and is never imported, set or removed as an option (#6178; an `opt-51` row from an earlier import is ignored and dropped by the next save or sync). Option 81 holds the scope's DNS dynamic-update settings and is never removed by a save. A scope Windows reports with a lease time of 0, or with an unlimited lease (which the lease time field cannot hold), keeps its stored value on sync, with a warning; saving it writes the stored value to Windows. A scope imported in that state gets 86400 seconds, with a warning. Option values are written with `-Force`, so Windows does not query DNS server addresses before accepting them (#6173).
 
-The `/sync` endpoint (bundle push) rejects read-only drivers; the `/{server_id}/sync-leases` endpoint and per-object CRUD drive all writes instead.
+The `/sync` endpoint (bundle push) rejects this driver (it is listed in `READ_ONLY_DRIVERS`, which means "no config push"; the API reports it as `is_read_only`); the `/{server_id}/sync-leases` endpoint and per-object CRUD drive all writes instead.
 
 ### Credentials
 
@@ -356,7 +357,7 @@ Stored on `DHCPServer.credentials_encrypted` as a Fernet-encrypted JSON dict:
 }
 ```
 
-The service account needs to be in the Windows `DHCP Users` local group (read-only) or `DHCP Administrators` (for per-object writes). See [WINDOWS.md](../deployment/WINDOWS.md) for the account setup and WinRM configuration.
+The service account needs to be in the Windows `DHCP Users` local group (reads only; Windows refuses its writes) or `DHCP Administrators` (for per-object writes). See [WINDOWS.md](../deployment/WINDOWS.md) for the account setup and WinRM configuration.
 
 ### PowerShell calls
 
@@ -533,12 +534,12 @@ For WinRM drivers, `pywinrm` errors get caught and re-raised as `DriverConnectio
 
 ## 7. Adding a new driver
 
-1. Subclass `DHCPDriver`. Implement all abstract methods. If read-only, raise `NotImplementedError` on writes.
+1. Subclass `DHCPDriver`. Implement all abstract methods. If it takes no whole-config push, raise `NotImplementedError` from the config methods.
 2. Register in `app/drivers/dhcp/registry.py`:
    ```python
    _DRIVERS["my_driver"] = MyDriverClass
    ```
-3. If agentless, add to `AGENTLESS_DRIVERS`. If read-only, add to `READ_ONLY_DRIVERS`.
+3. If agentless, add to `AGENTLESS_DRIVERS`. If it takes no config push, add to `READ_ONLY_DRIVERS`.
 4. Add the driver name to the enum in `DHCPServer.driver` (Alembic migration).
 5. Update the UI's server create modal to render the right credential fields (see how `windows_dhcp` conditionally shows WinRM fields in `frontend/src/pages/dhcp/CreateServerModal.tsx`).
 6. Add a "Test Connection" PowerShell / API probe (e.g. `POST /dhcp/servers/test-windows-credentials`) so operators can validate before saving.
@@ -574,7 +575,7 @@ per-scope savepoint pattern.
   shape. `hooks-libraries` / `control-socket` / `lease-database` /
   `loggers` are listed unsupported.
 - `windows_dhcp_pull.py` — reuses `WindowsDHCPReadOnlyDriver.get_scopes()`
-  (the same Path A read path the Logs surface uses), reshaping its
+  (the same read path the Logs surface uses), reshaping its
   neutral dicts. IPv4 only; option names already arrive canonical.
 - `isc_dhcp_parser.py` — a self-contained tokeniser (comment- +
   string-aware) → recursive-descent statement tree → walker.

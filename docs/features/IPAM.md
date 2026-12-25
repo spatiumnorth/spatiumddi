@@ -904,6 +904,7 @@ Import behavior:
 - **Dry run first**: always show a preview table of what will be created/updated before committing
 - **Conflict handling**: `skip` / `overwrite` / `fail` on existing networks (selectable per import)
 - **Parent detection**: automatically places imported subnets under the correct block in the hierarchy
+- **While a subnet import runs** ([#6312](https://github.com/spatiumnorth/spatiumddi/issues/6312)): a write that adds or widens a range in the same IP space waits its turn (423 after 20 s, retry). Other writes and logins go on until the import's final write, when it takes the audit log's lock; with `overwrite` that write includes the changes to existing subnets, which is long when the file moves many gateways. A block or subnet the import writes into that is deleted or moved to another space meanwhile makes the import answer 409 and change nothing, as does a change to the same blocks or subnets that collides with the final write. A permanent delete of a block or space waits for the import like any write that adds a range
 - **Custom fields**: mapped by column name / JSON key
 
 ### IP Range Export
@@ -1968,11 +1969,17 @@ the zone). Bulk allocate counts such a name as a name collision.
 What cannot be asked (a bulk zone change, an import, a DHCP pull or cutover, a
 lease, a restore from Trash) keeps the address's records, PTR and aliases on
 the **old name** until the new one can be published, and reports it where it
-has a result to report it in. Delete the CNAME and the next Sync DNS,
-auto-sync or save publishes the new name and removes the old records. An
-address with nothing published yet publishes nothing, neither A / AAAA nor PTR.
+has a result to report it in. Delete the CNAME and the next Sync DNS or
+auto-sync, or a save that changes the hostname, the zone or the additional
+zones, publishes the new name and removes the old records; a save of another
+field does not. An address with nothing published yet publishes nothing,
+neither A / AAAA nor PTR.
 A lease whose client asks for a CNAME's name keeps the name the address is
 already published under.
+
+The old name stays taken while DNS still has it: creating, Next available,
+renaming or bulk allocating another address at it answers the same name
+collision as before (`force` still goes past it).
 
 The address's own CNAME alias is treated the same way. Delete the alias and the
 next sync publishes the new name. A CNAME alias you pointed somewhere else is
@@ -1999,7 +2006,10 @@ gets the reason in `errors`, and the rest of the request is applied (#6306).
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)
 points it at the current name. It lists an address whose name a CNAME holds
 under **Name held by a CNAME**, with the reason, and offers nothing to create,
-change or remove for it.
+change or remove for it at that name. The address list reads it as out of sync,
+with the reason on hover, and the subnet's out-of-sync line and **Sync All**
+count it. `GET /ipam/subnets/{id}/dns-sync/summary` reports these in `blocked`,
+and includes them in `total` and `has_drift`.
 
 ### ✅ 15.7 IP Alias Refresh + Delete Confirmation
 
@@ -2120,7 +2130,7 @@ and ``resource_display`` ``"{old_cidr} → {new_cidr}"``.
 - For every agent-based DHCP server with a scope on the resized subnet,
   the control plane rebuilds the ``ConfigBundle``, bumps
   ``config_etag``, and enqueues a pending ``apply_config`` op (mirroring
-  the subnet-delete path). Agentless drivers (Windows DHCP read-only)
+  the subnet-delete path). Agentless drivers (Windows DHCP)
   are skipped — they have no write surface.
 - ``ensure_reverse_zones_for_subnet`` runs after the CIDR mutation so the
   reverse zones for the new range are created. Idempotent for the zones
@@ -2520,6 +2530,9 @@ A carrier gets that link only when the caller could make the forced
 stamp themselves (and, for a block layout, the carve); otherwise the
 apply or create still writes what it was allowed to and the apply
 response says ``instance_recorded: false``.
+Saving a template checks the editor's rights on what it names, changes
+or removes: zones, server groups, DDNS settings and child layout (see
+``docs/PERMISSIONS.md``).
 Block templates with ``child_layout`` carve sub-subnets sequentially
 on apply (and on create); idempotent — sub-subnets already at a
 target CIDR are skipped. Admin → Platform → IPAM Templates page
@@ -2572,7 +2585,9 @@ already wires this up for every delete / allocate / create flow.
   block holds. Only the permanent delete (`?permanent=true`, super-admin
   only) answers `409` while blocks or subnets remain, rows in the Trash
   included (*"Block 10.0.0.0/8 still contains 3 child block(s) and 5
-  subnet(s)"*). `backend/app/api/v1/ipam/router.py`;
+  subnet(s)"*). Before that check it waits for a create or an import running
+  in the same space, whose rows it cannot see yet (`423` after 20 s, retry).
+  `backend/app/api/v1/ipam/router.py`;
   `backend/app/services/ai/operations_risky.py` (`delete_space`,
   `delete_block`).
 - **Re-provision a lease-mirror row to static (#1287).** A
@@ -2856,9 +2871,14 @@ on-demand scans from the browser.
   uses (see *Pacing: the neighbour table* above)
 - Presets: quick, service+version, **service+OS**, OS,
   default-scripts, **subnet_sweep** (-sn ping sweep capped at
-  /16 worth of hosts), UDP top-100, aggressive, custom
+  /16 worth of hosts), UDP top-1000, aggressive, custom
 - Live SSE output streams while the scan runs; results render
   single-host or multi-host (CIDR) summaries
+- A multi-host summary shows nmap's own count of addresses probed,
+  up and down. Only the hosts that answered are listed. A scan that
+  did not complete says what its counts cover, or that they are not
+  known, and a scan stored before the counts were kept shows only how
+  many answered
 - **Stamp alive hosts → IPAM** action on a CIDR scan claims
   responding IPs as `discovered` rows with `last_seen_at` set;
   `Copy alive IPs` for clipboard handoff

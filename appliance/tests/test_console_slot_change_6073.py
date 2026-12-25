@@ -80,7 +80,8 @@ def _switch(rc: int, *, slots=("slot_a", "slot_a"), b: str | None = "1.1.0"):
         subprocess=fake,
         input=lambda: "",
         slot_info=lambda: slots,
-        confirm_modal=lambda *_a: True,
+        confirm_modal=lambda *_a, **_kw: True,
+        _schema_checked_switch=lambda _c, _s, _v, q, cmd: (q, cmd),
         _slot_letter=lambda s: s[-1].upper(),
     )
     state = _State(b)

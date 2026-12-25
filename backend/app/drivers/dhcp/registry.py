@@ -7,8 +7,8 @@ Mirrors ``app.drivers.dns`` for the ``AGENTLESS_DRIVERS`` concept: drivers
 whose calls run from the control plane directly (no co-located agent).
 ``windows_dhcp`` (WinRM) and ``fortigate`` (FortiOS REST) are agentless;
 the scheduled lease-pull task and sync-leases-now endpoint call the driver
-directly instead of enqueueing a config op. ``windows_dhcp`` is read-only
-for the bundle-push flow (its writes ride per-object write-through);
+directly instead of enqueueing a config op. ``windows_dhcp`` takes no
+bundle push (its writes ride per-object write-through);
 ``fortigate`` supports a synchronous full reconcile on ``/sync``.
 """
 
@@ -28,11 +28,11 @@ _DRIVERS: dict[str, type[DHCPDriver]] = {
 # Drivers that run from the control plane without a co-located agent.
 AGENTLESS_DRIVERS: frozenset[str] = frozenset({"windows_dhcp", "fortigate"})
 
-# Drivers that only support reads (lease monitoring) — never participate
-# in config-push flows. UI hides the "Sync / Push config" actions for
-# these and substitutes the read-only lease-sync actions instead.
-# ``fortigate`` is agentless but NOT read-only: it supports a full
-# synchronous reconcile on /sync.
+# Drivers that take no whole-config push. UI hides the "Force Sync" action
+# for these and offers "Sync Leases" instead. The name is historical (#6201):
+# ``windows_dhcp`` is still written to, per object, by the write-through.
+# ``fortigate`` is agentless too but supports a full synchronous reconcile on
+# /sync.
 READ_ONLY_DRIVERS: frozenset[str] = frozenset({"windows_dhcp"})
 
 # Agentless drivers driven over a cloud/REST API (subclass

@@ -96,7 +96,7 @@ async def _resolve_failover(
     ``peers`` array carries an entry for every such participant regardless
     of this server's role; ``this_server_name`` tells Kea which one is
     "us". Both are the names Kea can take (``kea_peer_names``, #6272), not
-    always the server's own. Non-Kea servers in the group (e.g. Windows DHCP read-only)
+    always the server's own. Non-Kea servers in the group (e.g. Windows DHCP)
     are ignored for HA purposes — Kea HA only speaks to Kea.
 
     Kea's ``libdhcp_ha.so`` requires ``this-server-name`` to match an
