@@ -57,6 +57,12 @@ def _appliance(monkeypatch):
 
 
 async def _match(monkeypatch, snap, rule=None):
+    """The matcher on its own, with no event open (#6356 reads them)."""
+
+    async def no_open_events(db, rule):
+        return {}
+
+    monkeypatch.setattr(alerts, "_open_event_texts", no_open_events)
     monkeypatch.setattr("app.services.appliance.cluster_health.get_cluster_health", lambda: snap)
     return await alerts._matching_node_pressure_subjects(None, rule or _rule())
 
