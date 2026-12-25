@@ -509,3 +509,82 @@ async def test_a_record_in_the_trash_does_not_block_signing(
     resp = await client.post(_url(zone, "/dnssec/sign"), headers=headers)
 
     assert resp.status_code == 200, resp.text
+
+
+# ── A zone already over the limit, and what only touches it ──────────────────
+
+
+async def _over(db: AsyncSession, driver: str) -> tuple[DNSZone, DNSServer]:
+    """A signed zone holding a long record in a group then turned ``bind9``:
+    what an install looks like after the upgrade."""
+    grp = await _group(db, "powerdns")
+    zone = await _zone(db, grp, signed=True)
+    await _record(db, zone)
+    server = (await db.execute(select(DNSServer).where(DNSServer.group_id == grp.id))).scalar_one()
+    server.driver = driver
+    await db.commit()
+    return zone, server
+
+
+async def _move(client: AsyncClient, headers: dict[str, str], zone: DNSZone, grp: DNSServerGroup):
+    return await client.post(
+        _url(zone, "/move/commit"),
+        headers=headers,
+        json={
+            "target_group_id": str(grp.id),
+            "confirmation_zone_name": zone.name,
+            "acknowledgements": ["dnssec_rollover"],
+        },
+    )
+
+
+async def test_a_zone_already_over_the_limit_still_moves_between_bind9_groups(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, headers = await _admin(db_session)
+    zone, _server = await _over(db_session, "bind9")
+    target = await _group(db_session)
+    await db_session.commit()
+
+    moved = await _move(client, headers, zone, target)
+
+    assert moved.status_code == 200, moved.text
+
+
+async def test_a_move_that_brings_a_zone_under_the_limit_is_refused(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, headers = await _admin(db_session)
+    zone, _server = await _over(db_session, "powerdns")
+    target = await _group(db_session)
+    await db_session.commit()
+
+    _refused(await _move(client, headers, zone, target), "172800")
+
+
+async def test_sheet_row_that_keeps_its_long_ttl_is_still_taken(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, headers = await _admin(db_session)
+    zone, _server = await _over(db_session, "bind9")
+    old = (await db_session.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalar_one()
+    # Only the comment of ``old`` changes; its TTL stays. The id names the row,
+    # as in an exported sheet.
+    sheet = (
+        "id,name,type,value,ttl,comment\n"
+        f"{old.id},old,A,192.0.2.10,172800,still here\n"
+        ",new,A,192.0.2.98,172800,\n"
+    )
+
+    preview = await client.post(
+        _url(zone, "/import/spreadsheet/preview"),
+        headers=headers,
+        files={"file": ("records.csv", sheet.encode(), "text/csv")},
+        data={"mode": "replace"},
+    )
+
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    errors = body["errors"]
+    assert [e["name"] for e in errors] == ["new"], body
+    assert "86400" in errors[0]["reason"], body

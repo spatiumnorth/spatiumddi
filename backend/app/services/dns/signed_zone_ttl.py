@@ -178,6 +178,15 @@ def _turned_on(zone: DNSZone) -> bool:
     return bool(zone.dnssec_enabled) and True in history.added and True not in history.deleted
 
 
+def _moved_under_the_limit(session: Session, zone: DNSZone) -> bool:
+    """Whether a group move is what first holds ``zone`` to the limit. From a
+    group already held to it, a zone over it moves like any other."""
+    before = inspect(zone).attrs.group_id.history.deleted
+    if not _changed(zone, "group_id"):
+        return False
+    return not before or session.execute(_bind9_query(before[0])).first() is None
+
+
 def _check_record(session: Session, rec: DNSRecord, *, new: bool) -> None:
     ttl = rec.ttl
     if ttl is None or ttl <= SIGNED_ZONE_TTL_MAX or rec.deleted_at is not None:
@@ -202,7 +211,7 @@ def _check_record(session: Session, rec: DNSRecord, *, new: bool) -> None:
 def _check_zone(session: Session, zone: DNSZone, *, new: bool) -> None:
     if not zone.dnssec_enabled or zone.deleted_at is not None:
         return
-    turned_on = new or _turned_on(zone) or _changed(zone, "group_id")
+    turned_on = new or _turned_on(zone) or _moved_under_the_limit(session, zone)
     long_default = zone.ttl is not None and zone.ttl > SIGNED_ZONE_TTL_MAX
     if not turned_on and not (long_default and _changed(zone, "ttl")):
         return
