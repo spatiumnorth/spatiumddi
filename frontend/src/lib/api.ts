@@ -5154,12 +5154,15 @@ export const authProvidersApi = {
     api
       .post<AuthProviderTestResult>(`/auth-providers/${id}/test`, body)
       .then((r) => r.data),
-  // Dry-run test against an unsaved provider config. Nothing is persisted —
-  // lets admins iterate on config + secrets before committing a row.
+  // Dry-run test against unsaved provider settings. Nothing is persisted —
+  // lets admins iterate on config + secrets before saving. With `provider_id`,
+  // empty `secrets` means that provider's stored ones, which the server only
+  // uses at the address they were entered for.
   testUnsaved: (body: {
     type: AuthProviderType;
     config: Record<string, unknown>;
     secrets: Record<string, unknown>;
+    provider_id?: string;
     username?: string;
     password?: string;
   }) =>

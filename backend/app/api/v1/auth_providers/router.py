@@ -373,6 +373,46 @@ def _ldap_tls(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _require_secret_for_new_address(
+    provider: AuthProvider, config: dict[str, Any], secrets: dict[str, Any] | None
+) -> None:
+    """422 when ``config`` sends the provider's stored secret somewhere else,
+    or over a weaker connection, and ``secrets`` does not give it again.
+
+    For an edit and for a test of unsaved settings alike. The config is taken
+    whole: the stored bind password / client secret / shared secret goes with
+    the server it was entered for.
+    """
+    old_cfg = provider.config or {}
+    require_secret_with_destination_change(
+        SimpleNamespace(
+            **{k: _destination_value(k, old_cfg.get(k)) for k in _SECRET_DESTINATION_KEYS}
+        ),
+        {
+            **{k: _destination_value(k, config.get(k)) for k in _SECRET_DESTINATION_KEYS},
+            "secrets": secrets,
+        },
+        destination=_SECRET_DESTINATION_KEYS,
+        secrets={"secrets": provider.secrets_encrypted},
+    )
+    if provider.type == "ldap":
+        require_secret_with_destination_change(
+            SimpleNamespace(**_ldap_tls(old_cfg)),
+            {**_ldap_tls(config), "secrets": secrets},
+            destination=(),
+            secrets={"secrets": provider.secrets_encrypted},
+            labels=_LDAP_TLS_KEYS,
+        )
+    # After the TLS rule, so turning TLS off is named as that even where it
+    # also moves the default port.
+    require_secret_with_destination_change(
+        SimpleNamespace(port=_secret_port(provider.type, old_cfg)),
+        {"port": _secret_port(provider.type, config), "secrets": secrets},
+        destination=("port",),
+        secrets={"secrets": provider.secrets_encrypted},
+    )
+
+
 def _changes_who_signs_in(provider: AuthProvider, body: ProviderUpdate) -> bool:
     """Whether the edit changes who can sign in through the provider, or what
     groups they get: where and how it authenticates, its secrets, turning it
@@ -432,36 +472,7 @@ async def update_provider(
     provider = await _get_provider_or_404(db, provider_id)
 
     if body.config is not None:
-        # Config is replaced whole. The stored bind password / client secret /
-        # shared secret goes with the server it was entered for.
-        old_cfg = provider.config or {}
-        require_secret_with_destination_change(
-            SimpleNamespace(
-                **{k: _destination_value(k, old_cfg.get(k)) for k in _SECRET_DESTINATION_KEYS}
-            ),
-            {
-                **{k: _destination_value(k, body.config.get(k)) for k in _SECRET_DESTINATION_KEYS},
-                "secrets": body.secrets,
-            },
-            destination=_SECRET_DESTINATION_KEYS,
-            secrets={"secrets": provider.secrets_encrypted},
-        )
-        if provider.type == "ldap":
-            require_secret_with_destination_change(
-                SimpleNamespace(**_ldap_tls(old_cfg)),
-                {**_ldap_tls(body.config), "secrets": body.secrets},
-                destination=(),
-                secrets={"secrets": provider.secrets_encrypted},
-                labels=_LDAP_TLS_KEYS,
-            )
-        # After the TLS rule, so turning TLS off is named as that even where
-        # it also moves the default port.
-        require_secret_with_destination_change(
-            SimpleNamespace(port=_secret_port(provider.type, old_cfg)),
-            {"port": _secret_port(provider.type, body.config), "secrets": body.secrets},
-            destination=("port",),
-            secrets={"secrets": provider.secrets_encrypted},
-        )
+        _require_secret_for_new_address(provider, body.config, body.secrets)
 
     # A session alone must not point a provider that reaches superadmin at a
     # directory of its own, or put another one where a superadmin's password
@@ -637,13 +648,17 @@ class TestUnsavedRequest(BaseModel):
     """Dry-run form for the "Test connection" button BEFORE saving the
     provider, so admins can iterate on config + secrets without creating
     a broken row. Body mirrors ``ProviderCreate`` plus optional probe
-    credentials for the LDAP "Test as user" path."""
+    credentials for the LDAP "Test as user" path.
+
+    ``provider_id`` says these are unsaved settings of that saved provider:
+    ``secrets`` left empty then means its stored ones, as on save."""
 
     model_config = {"extra": "ignore"}
 
     type: str
     config: dict[str, Any] = Field(default_factory=dict)
     secrets: dict[str, Any] = Field(default_factory=dict)
+    provider_id: uuid.UUID | None = None
     username: str | None = None
     password: str | None = None
 
@@ -768,9 +783,13 @@ async def _test_provider(
     username: str | None,
     password: str | None,
     *,
-    saved: bool,
+    saved: AuthProvider | None,
+    form: bool,
 ) -> TestConnectionResponse:
     """Run one test, under the attempt limit and with its audit row.
+
+    ``saved`` is the stored provider the test is about, if any, and ``form``
+    says the settings probed came from the request rather than from it.
 
     Testing a user name with a password says whether that password is right, so
     at most five wrong ones per 15 minutes are tried. The count is the calling
@@ -780,7 +799,7 @@ async def _test_provider(
     which names each caller and each tested name, refused attempts included.
     A test that sends no user password is not limited.
     """
-    display = provider.name if saved else f"unsaved {provider.type} provider"
+    display = saved.name if saved else f"unsaved {provider.type} provider"
     address = _tested_address(provider.config or {})
     # The entry the search matched. The filter comes from the settings tested,
     # so the typed name alone need not say whose password was checked.
@@ -793,9 +812,10 @@ async def _test_provider(
             "tested_dn": tested_dn,
             "provider_type": provider.type,
             "address": address,
+            "unsaved_settings": form,
         }
         # A probe's message can quote what an unsaved form held.
-        if saved and message is not None:
+        if not form and message is not None:
             detail["message"] = message[:500]
         db.add(
             AuditLog(
@@ -804,7 +824,7 @@ async def _test_provider(
                 auth_source=user.auth_source,
                 action="test",
                 resource_type="auth_provider",
-                resource_id=str(provider.id) if saved else "unsaved",
+                resource_id=str(saved.id) if saved else "unsaved",
                 resource_display=display,
                 result=result,
                 error_detail=error,
@@ -849,22 +869,41 @@ async def test_unsaved_provider(
     db: DB,
     user: SuperAdmin,
 ) -> TestConnectionResponse:
-    """Dry-run "Test connection" against an unsaved provider config. Builds
+    """Dry-run "Test connection" against settings that are not saved. Builds
     an in-memory ``AuthProvider`` from the request body — **no provider is
-    persisted** and the encrypted-secrets blob is discarded after the probe
+    written** and the encrypted-secrets blob is discarded after the probe
     runs. The test itself is audited, without the form's secrets.
+
+    With ``provider_id`` and no ``secrets``, the stored secret is used, but
+    only where an edit could keep it: 422 if the address moved or the
+    connection is checked less strictly.
     """
+    saved = None
+    secrets_encrypted = encrypt_dict(body.secrets) if body.secrets else None
+    if body.provider_id is not None:
+        saved = await _get_provider_or_404(db, body.provider_id)
+        if saved.type != body.type:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Provider {saved.name!r} is of type {saved.type!r}, not {body.type!r}",
+            )
+        if not body.secrets:
+            _require_secret_for_new_address(saved, body.config, None)
+            secrets_encrypted = saved.secrets_encrypted
     transient = AuthProvider(
-        name="__dry_run__",
+        id=saved.id if saved else None,
+        name=saved.name if saved else "__dry_run__",
         type=body.type,
         is_enabled=True,
         priority=0,
         config=body.config,
-        secrets_encrypted=encrypt_dict(body.secrets) if body.secrets else None,
+        secrets_encrypted=secrets_encrypted,
         auto_create_users=False,
         auto_update_users=False,
     )
-    return await _test_provider(db, user, transient, body.username, body.password, saved=False)
+    return await _test_provider(
+        db, user, transient, body.username, body.password, saved=saved, form=True
+    )
 
 
 @router.post("/{provider_id}/test", response_model=TestConnectionResponse)
@@ -875,7 +914,9 @@ async def test_provider(
     user: SuperAdmin,
 ) -> TestConnectionResponse:
     provider = await _get_provider_or_404(db, provider_id)
-    return await _test_provider(db, user, provider, body.username, body.password, saved=True)
+    return await _test_provider(
+        db, user, provider, body.username, body.password, saved=provider, form=False
+    )
 
 
 class RevealSecretsRequest(BaseModel):

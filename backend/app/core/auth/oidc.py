@@ -294,14 +294,18 @@ async def exchange_code(
 async def probe_discovery(
     provider: AuthProvider,
 ) -> dict[str, Any]:
-    """Admin "test connection" probe — returns a structured report."""
+    """Admin "test connection" probe — returns a structured report.
+
+    Always fetches: the cache is keyed on the provider, not on the URL, so it
+    would answer for a ``discovery_url`` other than the one being tested."""
     try:
         cfg = OIDCConfig.from_provider(provider)
     except OIDCServiceError as exc:
         return {"ok": False, "message": str(exc), "details": {}}
 
     try:
-        doc = await _fetch_discovery(cfg, str(provider.id))
+        # An empty id neither reads nor fills the cache.
+        doc = await _fetch_discovery(cfg, "")
     except OIDCServiceError as exc:
         return {"ok": False, "message": str(exc), "details": {}}
 

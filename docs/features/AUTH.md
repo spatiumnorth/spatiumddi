@@ -759,9 +759,12 @@ exhaust=True)`:
 Every provider type exposes a probe under `backend/app/core/auth/` that
 returns `{ok, message, details}` without raising — `test_connection` for
 LDAP / RADIUS / TACACS+, `probe_discovery` for OIDC, and `probe_metadata`
-for SAML. The admin UI's "Test" button hits
-`POST /api/v1/auth-providers/{id}/test` to run the
-probe. For LDAP + OIDC + SAML the probe does a real service bind /
+for SAML. The admin UI's "Test" button tests what the dialog shows: it sends the
+form to `POST /api/v1/auth-providers/test`, with `provider_id` for a saved
+provider. A secret field left blank then means the stored secret, under the
+rule an edit follows (`422` when the host, port, discovery URL or TLS checking
+changed and the secret was not entered again). `POST
+/api/v1/auth-providers/{id}/test` tests the stored settings. For LDAP + OIDC + SAML the probe does a real service bind /
 discovery fetch / metadata fetch; for RADIUS + TACACS+ it sends a stub
 Access-Request — a `Reject` for the bogus credentials still proves the
 server is reachable and the shared secret is correct (the MAC would not
