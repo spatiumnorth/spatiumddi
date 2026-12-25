@@ -917,7 +917,7 @@ or API port is reachable.
 > emitted in `backend/app/metrics.py` via a Starlette middleware on every
 > request, plus the **DNS / DHCP / IPAM business families** (#2146) in the
 > next section. The `spatiumddi_auth_*` counters are *declared* in
-> `metrics.py` but not yet incremented by any call site, so they read zero,
+> `metrics.py` but not yet incremented by any call site, so they carry no samples,
 > and the families under "planned" further down are not emitted. For the
 > agent-driven dashboard metrics path, see **Built-in Dashboard
 > Time-Series** below.
@@ -1002,7 +1002,7 @@ The DNS agent config long-poll (#1111) adds three counters, labelled
 `family="dns"` (the DHCP long-poll does not count yet):
 
 ```
-spatiumddi_agent_bundle_served_total{family, outcome}   # full / not_modified / client_gone
+spatiumddi_agent_bundle_served_total{family, outcome}   # full / ops_only / not_modified / client_gone
 spatiumddi_agent_bundle_inline_renders_total{family}
 spatiumddi_agent_bundle_inline_failures_total{family}
 ```
@@ -1589,11 +1589,14 @@ automatically. MCP: `find_bgp_hijacks` / `count_bgp_hijacks` /
 
 ### 9.2 Prometheus alerting rules (external)
 
-The control plane's `/metrics` registry declares eight `spatiumddi_*` series
-(beside the client library's standard `process_*` and `python_*`). Six carry
-samples today; the two `auth` counters are declared but nothing increments
-them yet, so they carry no samples, and the agent-bundle counters only ever
-see `family="dns"`:
+`/metrics` carries two sets of `spatiumddi_*` series (beside the client
+library's standard `process_*` and `python_*`): the process's own registry
+and the DNS / DHCP / IPAM business series. § 6 says who may scrape them.
+
+The registry declares ten series. The two `auth` counters are declared but
+nothing increments them yet, so they carry no samples; the agent-bundle
+counters only ever see `family="dns"`; and the two log-stream counters carry
+samples only once events have been forwarded to a target or dropped:
 
 | Series | Type | Labels |
 |---|---|---|
@@ -1605,21 +1608,35 @@ see `family="dns"`:
 | `spatiumddi_agent_bundle_served_total` | counter | `family`, `outcome` |
 | `spatiumddi_agent_bundle_inline_renders_total` | counter | `family` |
 | `spatiumddi_agent_bundle_inline_failures_total` | counter | `family` |
+| `spatiumddi_log_stream_sent_total` | counter | `stream`, `target` |
+| `spatiumddi_log_stream_dropped_total` | counter | `stream`, `target` |
 
-For example, an API error-rate alert is
-`sum(rate(spatiumddi_api_requests_total{status_code=~"5.."}[5m])) / sum(rate(spatiumddi_api_requests_total[5m])) > 0.05`
-(a perf-testing Prometheus config already lives under
-`perf/dashboards/prometheus/`).
+The business series (server up and config apply, pool occupancy, scope
+leases, subnet utilization, open alerts, appliance disks and more) are listed
+in § 6, *DNS / DHCP / IPAM business metrics*. They are served **only on an
+authenticated scrape**: with `PROMETHEUS_METRICS_REQUIRE_AUTH=false`, or
+`PROMETHEUS_BUSINESS_METRICS_ENABLED=false`, they are absent, and a rule over
+them then never fires. An API token also reads only the families its owner
+may read; the scrape token reads all of them.
+
+Example rules:
+
+| Condition | Expression |
+|---|---|
+| API 5xx rate above 5 % | `sum(rate(spatiumddi_api_requests_total{status_code=~"5.."}[5m])) / sum(rate(spatiumddi_api_requests_total[5m])) > 0.05` |
+| DNS server not active | `spatiumddi_dns_server_up == 0` |
+| DHCP server not active | `spatiumddi_dhcp_server_up == 0` |
+| Dynamic DHCP pool over 90 % full | `spatiumddi_dhcp_pool_occupancy_ratio > 0.9` |
+| Subnet over 90 % used | `spatiumddi_subnet_utilization_percent > 90` |
+
+A perf-testing Prometheus config lives under `perf/dashboards/prometheus/`.
 
 **Planned, not emitted yet.** There are no Prometheus series for DHCP / DNS
-server status, DHCP sync age, pool or subnet utilization, database
-replication lag, Celery queue length or task failures, so the usual rules
-over them (server offline, pool near exhaustion, replication lag, queue
-backlog, failed backups) cannot be written against `/metrics` today. Use
-the in-product alert rules above (`server_unreachable`, `subnet_utilization`,
-`dhcp_pool_exhaustion`, `backup_failed`, ...) for those conditions. Exporting
-them as series is tracked in
-[#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146) and
+sync age, database replication lag or connection pool, Celery queue length or
+task failures, or backup results, so rules over those cannot be written
+against `/metrics` today. Use the in-product alert rules above
+(`backup_failed`, ...) where one covers the condition. Exporting them as
+series is tracked in
 [#1267](https://github.com/spatiumnorth/spatiumddi/issues/1267).
 
 
@@ -1638,7 +1655,7 @@ are on the server row in the console and in the API: heartbeat age and
 status, the applied config etag and apply status, per-server zone serials
 (`DNSServerZoneState`) and queued record ops. Agents are egress-only and do
 **not** expose a scrape endpoint; the control plane derives everything from
-the heartbeat body. Agent-level series are part of #2146.
+the heartbeat body. Agent-level series are not emitted (#1267).
 
 ### Logs
 

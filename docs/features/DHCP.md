@@ -1097,8 +1097,9 @@ encoded bytes, and on **Use this value** writes a `43` row into the option set
 option 60 match so the option is offered to that vendor's devices only. The
 value is stored as the plain hex the option library already uses for a binary
 option, so Kea renders it as class-scoped `option-data` with the `binary`
-definition for code 43; Windows DHCP follows the same rules as any other phone
-profile option.
+definition for code 43. Phone profiles, and so these presets, are for Kea
+server groups only: the console shows the **Phone Profiles** tab on a Kea group,
+and no profile is written to a Windows DHCP or FortiGate server.
 
 | Preset | Bytes | Option 60 | Source |
 |---|---|---|---|
