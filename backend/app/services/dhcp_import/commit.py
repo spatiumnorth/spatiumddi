@@ -35,6 +35,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
+from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -73,7 +74,7 @@ from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.lock_order import lock_ipam_spaces
+from app.services.lock_order import lock_ipam_spaces, share_ipam_hold
 
 from .canonical import (
     ConflictAction,
@@ -337,8 +338,15 @@ def _scope_error(exc: Exception) -> str:
     """Operator-facing reason a scope failed. A statement error's own text
     (a driver error, or a bind value SQLAlchemy could not process) carries
     the SQL statement and bound values, so it never goes out."""
+    if isinstance(exc, HTTPException):
+        return str(exc.detail)
     if isinstance(exc, StatementError):
         logger.warning("dhcp_import_scope_db_error", error=str(exc.orig))
+        if getattr(exc.orig, "sqlstate", None) == "40P01":  # deadlock_detected
+            return (
+                "another change to the same data ran at the same moment; nothing was "
+                "imported for this scope, run the import again"
+            )
         return (
             "the database refused this scope's data (a value is not valid for its "
             "column); check the scope's pools, reservations and options"
@@ -351,6 +359,29 @@ async def _find_subnet(db: AsyncSession, cidr: str, space_id: uuid.UUID | None) 
     if space_id is not None:
         stmt = stmt.where(Subnet.space_id == space_id)
     return (await db.execute(stmt.limit(1))).scalars().first()
+
+
+async def _hold_subnet(db: AsyncSession, cidr: str, space_id: uuid.UUID | None) -> Subnet | None:
+    """The subnet for ``cidr``, held to the end of this scope's transaction
+    (#6396): a delete, split, merge or resize of it waits, then finds the scope
+    that was written. ``None`` when there is none to hold.
+
+    Raises ValueError when the subnet found was gone by the time it was held,
+    so the scope is not written somewhere else without saying so."""
+    if space_id is not None:
+        await share_ipam_hold(db, [space_id])
+        return await _find_subnet(db, cidr, space_id)
+    found = await _find_subnet(db, cidr, None)
+    if found is None:
+        return None
+    await share_ipam_hold(db, [found.space_id])
+    held = await _find_subnet(db, cidr, found.space_id)
+    if held is None or held.id != found.id:
+        raise ValueError(
+            f"the subnet {cidr} was deleted, merged, split or resized while the import ran. "
+            "Nothing was imported for this scope; run the import again."
+        )
+    return held
 
 
 async def _existing_scope(
@@ -967,7 +998,7 @@ async def _commit_one_scope(
     rollback so a failed scope doesn't poison the next one."""
     cidr = _canonical_cidr(parsed.subnet_cidr)
 
-    subnet = await _find_subnet(db, cidr, ipam_space_id)
+    subnet = await _hold_subnet(db, cidr, ipam_space_id)
     subnet_created = False
     if subnet is None:
         if ipam_space_id is None or ipam_block_id is None:

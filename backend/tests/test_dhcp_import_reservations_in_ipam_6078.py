@@ -340,7 +340,8 @@ async def test_commit_takes_the_audit_lock_after_the_addresses(
     finally:
         event.remove(Engine, "before_cursor_execute", _record)
 
-    locked = next(i for i, q in enumerate(statements) if "pg_advisory_xact_lock" in q)
+    # The audit chain's lock, not the shared IPAM structure hold taken first.
+    locked = next(i for i, q in enumerate(statements) if "pg_advisory_xact_lock(" in q)
     written = max(
         i
         for i, q in enumerate(statements)

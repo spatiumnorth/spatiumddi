@@ -254,6 +254,12 @@ matching subnet report an actionable per-scope error rather than
 silently creating something. The auto-created (or linked) subnet gets
 its `dhcp_server_group_id` set so IPAM reflects DHCP ownership.
 
+While a scope is being written, a delete, split, merge, resize or block move of
+subnets and blocks in its IP space waits (`423` after 20 s, retry). A scope
+whose subnet was deleted, merged or split before the import got to it fails
+with a message saying so, or is matched like any scope whose subnet does not
+exist yet.
+
 Per-scope conflict actions when the target group **already serves a
 scope on the matched subnet**: **skip** (default) or **overwrite**
 (delete the existing scope — cascading its pools + statics — and
