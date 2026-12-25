@@ -371,6 +371,9 @@ OLD_MAC = "aa:bb:cc:dd:ee:51"
 NEW_MAC = "aa:bb:cc:dd:ee:52"
 
 
+_GRANTED_AGO = {OLD_MAC: 10, NEW_MAC: 1}
+
+
 def _ev(mac: str, state: str) -> dict[str, Any]:
     end = datetime.now(UTC) + (timedelta(hours=1) if state == "active" else timedelta(0))
     return {
@@ -378,7 +381,9 @@ def _ev(mac: str, state: str) -> dict[str, Any]:
         "mac_address": mac,
         "hostname": f"h-{mac[-2:]}",
         "state": state,
-        "starts_at": datetime.now(UTC).isoformat(),
+        # Kea's start time stays with the lease, replayed or not, so the old
+        # client's grant reads as the earlier one (#6391).
+        "starts_at": (datetime.now(UTC) - timedelta(minutes=_GRANTED_AGO[mac])).isoformat(),
         "ends_at": end.isoformat(),
         "expires_at": end.isoformat(),
     }

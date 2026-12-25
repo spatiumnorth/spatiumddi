@@ -144,6 +144,7 @@ def test_fire_does_not_stack_on_pending_trigger(tmp_path: Path) -> None:
     trigger = tmp_path / "ntp-config-pending"
     applied = tmp_path / "ntp-config-hash"
     trigger.write_text("old\n")  # path unit hasn't consumed it yet
+    appliance_state.record_trigger_boot(trigger)  # written in this boot (#6298)
     assert appliance_state._fire_host_config(trigger, applied, "h2", "new\n") is False
     assert trigger.read_text() == "old\n"
 

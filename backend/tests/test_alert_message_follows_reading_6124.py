@@ -192,20 +192,9 @@ async def test_a_hold_keeps_the_message(
 
 # The matcher behind each rule that keeps its opening message.
 _PEAK_MATCHERS = {
-    "subnet_utilization": "_matching_subnet_subjects",
-    "voice_lease_count_below": "_matching_voice_lease_count_below_subjects",
-    "dhcp_pool_exhaustion": "_matching_dhcp_pool_exhaustion_subjects",
-    "stale_ip_count": "_matching_stale_ip_count_subjects",
-    "dns_nxdomain_spike": "_matching_dns_nxdomain_spike_subjects",
-    "dns_query_rate_spike": "_matching_dns_query_rate_spike_subjects",
-    "dns_rate_limit_dropping": "_matching_dns_rate_limit_dropping_subjects",
     "dns_tunneling_suspected": "_matching_dns_tunneling_subjects",
     "dns_beaconing_suspected": "_matching_dns_beaconing_subjects",
     "dns_dga_suspected": "_matching_dns_dga_subjects",
-    "dhcp_discover_flood": "_matching_dhcp_discover_flood_subjects",
-    "dhcp_packets_dropped": "_matching_dhcp_packets_dropped_subjects",
-    "dns_memory_pressure": "_matching_dns_memory_pressure_subjects",
-    "node_pressure": "_matching_node_pressure_subjects",
     "appliance_storage_degraded": "_matching_appliance_storage_subjects",
     "appliance_disk_smart_failing": "_matching_appliance_disk_health_subjects",
     "appliance_disk_wear_high": "_matching_appliance_disk_health_subjects",

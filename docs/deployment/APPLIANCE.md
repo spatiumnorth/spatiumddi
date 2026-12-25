@@ -121,8 +121,16 @@ not the operator's:
   worker processes); `max_connections` stays at the appliance floor of 200
   until that passes it, then follows it. One node of 8 GiB or more keeps the share
   above; a three-node cluster on a 12 GiB seed gets 3019Mi, a nine-node one
-  4507Mi. A promote or demote that moves the limit is one CloudNativePG
-  rolling restart.
+  4507Mi.
+  A backend grows with the work it has done, so the api closes a pooled
+  connection after 600 seconds and turns PostgreSQL's JIT off on it, and the
+  limit counts ~33 MiB a connection
+  where the node has room for it (#6381): never more than the RAM left beside
+  the 2 GiB reserve and the node's api, worker and frontend pods, and never
+  less than the figures above. That raises it on clusters of large nodes
+  (seven 48 GiB nodes: 9746Mi, from 5264Mi). A single node, and a cluster of
+  nodes under about 22 GiB, keeps the limit it had. A promote or demote
+  that moves the limit is one CloudNativePG rolling restart.
   These limits are keys the supervisor **owns**, so a different value written
   into that HelmChartConfig by hand is put back on the next heartbeat; there
   is no supported per-install override for them today (see "Who owns which
@@ -851,7 +859,9 @@ the row. A promoted node's row reads `joining` the same way, ignoring a
 A demoted node leaves etcd **before** it resets itself (#1541). Its leave
 runner removes its own etcd member while the node still votes, stops k3s,
 and asks the node it joined whether the member is gone; only then does it
-wipe and come back as a standalone appliance. If etcd refuses the removal,
+wipe and come back as a standalone appliance. A removal etcd answers with
+"unhealthy cluster", which it can do for a moment while its members are not
+all connected, is asked again for about a minute first (#6374). If etcd refuses the removal,
 or the node it joined answers and still lists the member, the leave fails
 and the node is left as it was, still a member; a survivor that cannot be
 reached does not fail it, since etcd accepting the removal is the removal.
@@ -863,6 +873,19 @@ replacement is promoted), and re-creates the slot-image mirror's volume on
 a live node if the removed node held it. On a one-node control plane the
 api and worker roll out by retiring the old pod first, so each rollout there
 costs a brief api outage.
+
+A leave can also fail **after** the reset, when the node's own k3s does not
+turn Ready in time. A first start that fails is not that: the runner waits
+whatever the start returned, since `k3s.service` restarts itself (#6399). A
+node that reset itself has left etcd, so it is removed from the cluster like
+any other demoted node, and the cluster is sized without it. Its row reads
+`failed` until the node shows itself Ready as a cluster of its own, then
+`left`. A node whose k3s never comes up cannot report anything, so its row
+stays `leaving`: use Replace on it. A Replace of a node that was being
+demoted, also after its cluster state was cleared, waits for no replacement
+and does not hold the old size. When another member
+now has the same hostname (the box was re-installed and promoted), only the
+old row is dropped: the seed removes by hostname and would take the live one.
 
 A member whose leave was refused keeps everything a member has (#5632): its
 `spatium.io/role-control-plane` label, so control-plane pods and its own
@@ -883,6 +906,23 @@ provably older than the promote; anything ambiguous, such as a node whose join a
 older supervisor fired before being upgraded, is reported and not re-fired. On a
 box that still holds the seed's join drop-in, the fired join re-drives without
 wiping k3s (#1052) and settles once the node is Ready.
+
+The join does not start until the node's own firewall opens the etcd ports to
+its peers (#6252). One heartbeat carries both the join order and the peer list,
+and the join stops k3s with the supervisor's pod inside it, so the supervisor
+hands the ruleset to the host first and writes the join trigger only once
+`firewall-applied-hash` and `firewall-applied-status` say it is loaded. It waits
+a few seconds in the same heartbeat, then looks again on each later one. It
+never joins over a ruleset that is not loaded: after 5 minutes the row reads
+`failed` with the reason and the last firewall status, nothing on the node has
+changed, and the join still starts if the ruleset loads while the control plane
+is retrying.
+
+The host starts each runner from a `.path` unit watching its trigger file. A
+file written while systemd is in a `daemon-reload` is missed by that watch, so
+`spatiumddi-trigger-rearm.timer` looks every 20 s for a trigger at least 30 s old
+whose runner has not been started since it was written, and starts it (#6253). A
+trigger left by an earlier boot is not started.
 
 A demote is refused (409) while any control-plane member is unhealthy — no
 heartbeat for 90 s, or a k8s Node that is NotReady or missing — and the
@@ -3008,7 +3048,7 @@ something lesser:**
   disk can wear two different names);
 * the **live install medium**, the same #554 guard the target gets — a
   preseed naming the USB as `mirror_disk` is that bug through a new door;
-* a member that is already an md member or one path of a multipath map.
+* a member of somebody else's md array, or one path of a multipath map.
 
 The mirror is **not offered on the reinstall-keeping-`/var` path**:
 `KEEP_VAR` reuses the existing partition table, and converting to a
@@ -3018,7 +3058,35 @@ takes the full-wipe path — its disks are tagged `[RAID member — mirror
 destroyed]` in the picker rather than refused, because the installer
 stops and zeroes its own arrays before the wipe. Somebody else's array
 is still refused outright: wiping one member of it degrades it
-silently, which is what #995 filed the refusal for.
+silently, which is what #995 filed the refusal for. Every array on a
+disk has to be the installer's own, not only one of them.
+
+**What counts as the installer's own array.** Every member is a
+partition holding a raid1 named `any:state`, `any:root_a`, `any:root_b`
+or `any:var`, and one of these is true:
+
+* the array carries one of those names as its filesystem label. A label
+  alone is not enough: a `var` volume on somebody's raid0 or raid5 is
+  refused;
+* an install stopped after creating the arrays and before formatting
+  them (#6284): each member is on the partition number its name belongs
+  to, and partition 2 of its disk is still named `spatium-incomplete`;
+* the array is not started, as with one disk of a mirror whose other
+  disk failed or was replaced (#6284): no label can be read, so each
+  member has to be on its own partition number of a disk whose partition
+  table is the mirror layout, name for name. Such a disk still counts as
+  an existing install, so an unattended run needs `replace_existing: true`.
+
+Anything else is refused, and the message names the array and the
+`mdadm --stop` / `mdadm --zero-superblock` commands that remove it. Disks
+left unformatted by an installer from before 1.1.2 have no
+`spatium-incomplete` mark, so those commands are the way through for
+them too.
+
+**Reinstalling over a mirror (#6335).** The new partition table puts the
+partitions where the old one had them, so each new partition is cleared
+of its old RAID superblock before the arrays are created. An array that
+cannot be stopped ends the install before that disk is wiped.
 
 **The survivor has to boot, which takes three things beyond the array
 itself**, each of which fails differently and quietly:
@@ -3899,7 +3967,7 @@ TO:
 - **2026.10.02-1 and earlier**: the newer api keeps serving, as for
   1.0.0-rc.1.
 
-**What is checked before you go back.** Every path that moves a
+**What is checked before you go back.** Every API path that moves a
 control-plane node to an older release first compares the database's
 schema revision with the one that release was built with:
 
@@ -3909,7 +3977,8 @@ schema revision with the one that release was built with:
 - **Fleet → Schedule OS upgrade** with an image older than the one
   running (`/appliances/{id}/upgrade`).
 
-When the older release cannot run on the database, the request is
+The node's console checks too (below). When the older release cannot
+run on the database, the API request is
 refused with a 409 whose `detail.code` is `schema_rollback_unsafe`,
 naming both revisions. The Fleet UI shows that as a confirmation. To go
 ahead anyway, resend with `acknowledge_schema_rollback: true`. That is
@@ -3986,6 +4055,32 @@ for them rather than starting without a key. An api that does start with an
 empty key while a DNS or DHCP role is assigned logs
 `agent_key_missing_for_assigned_role`; restart the api and worker pods.
 
+**At the node's console (#6321).** **F7**, then **b** asks the same
+question before it switches: the console runs the API's check inside a
+running api or worker pod, which is the newer release and so knows both
+schemas.
+
+- When the other slot's release cannot run on the database, the console
+  says so and names the pre-upgrade snapshot that goes back to it, if one
+  does. On **Yes** that slot becomes the durable default at once, as with
+  the rollback in the web UI, and is not armed as a one-time boot: every
+  later reboot takes it until you switch back, so finish with the
+  put-back below, or boot the newer slot again.
+- A release that can run on the database keeps the one-time trial boot.
+- When no pod can answer (k3s or the pods are down), the console says
+  that the schema could not be checked and arms the one-time trial boot.
+
+`spatium-upgrade-slot` run by hand does not check.
+
+A release from 1.1.2 on that is booted **on trial** onto a database it
+cannot run on (Fleet's set next boot, or an upgrade to an older image)
+does not commit its slot: the next reboot boots the other slot again,
+however long the node has been up. To stay, put the snapshot back and
+then commit the slot (**Approve trial**). Releases before 1.1.2 commit
+such a slot by themselves after about 15 minutes. Either way the node's
+"control plane not converged" note in Fleet says that the release cannot
+run on the database.
+
 **What is not covered.** The trial-boot auto-revert (step 8 above)
 happens on the host with no operator involved, so nothing can refuse
 it. Nothing restores the database automatically yet.
@@ -4024,8 +4119,11 @@ back to the older release that keeps the appliance:
    and everything written since the snapshot is gone. A backup taken now
    keeps the way forward open.
 2. Roll back with the acknowledgement, as above
-   (`acknowledge_schema_rollback: true`). The older slot boots, and its
-   api, worker and beat wait for a schema they can read.
+   (`acknowledge_schema_rollback: true`), or answer **Yes** at the
+   console. The older slot boots, and its api, worker and beat wait for a
+   schema they can read. If the slot was only armed for one boot (set
+   next boot, or an upgrade to an older image), commit it after step 4
+   (**Approve trial**).
 3. Once the older slot has booted, call
    `POST /api/v1/backup/pre-upgrade-snapshot/put-back` as a superadmin
    from the console that is still serving, with
@@ -4055,12 +4153,38 @@ usual. A rolling upgrade stopped this way can leave a node cordoned, as an
 operator's Abort can; uncordon it by hand. If the drop itself fails, the restore
 still completes and its warnings say to check Fleet before you reboot.
 
-Cluster membership is **not** covered: an archive taken while a promote, a
-demote or a node replacement was under way still asks for it, so check Fleet
-after restoring such an archive. It is the release that
-**runs** the restore that does this, so after a put-back served by 1.1.1 or
-earlier, cancel the scheduled upgrade in Fleet and check the next boot slot
-before you reboot.
+**Cluster membership stays as it is now (#6256).** Which nodes are in the
+control plane is a fact about the nodes, not configuration, so a restore does
+not take it from the archive. Without this, an archive taken during a demote
+told a healthy member to leave and wipe itself, and one taken during a node
+replacement told the seed to evict it.
+
+- An appliance this install already has keeps its current membership, whatever
+  the archive says: member or not, and a promote, demote or replacement that
+  was under way when you restored. The warnings name each node whose role in
+  the archive differs, and each change the archive held as pending.
+- An appliance only the archive has loses its pending promote, demote or
+  replacement. If this install has a formed control plane, it is not restored
+  as a member of it; a node that is one after all is taken back on its next
+  heartbeat.
+- With no cluster to compare with (a fresh appliance, or a lost database) the
+  archive's members stay members, so the database is not sized down on a guess.
+  They count towards the control-plane size and quorum, and the database is
+  asked for a copy on each, so on a rebuilt single node the extra pods stay
+  pending. The warnings name them. **Replace** on a row in Fleet takes a node
+  that no longer exists out of the count, but the database keeps asking for its
+  copy until another appliance is promoted in its place. If the archive has
+  synchronous replication turned on, the database stops accepting writes until
+  a standby exists, and nothing in the web UI can undo it. The archive's seed,
+  under a hostname this install does not use, is named too: it stays recorded as
+  the seed, and Fleet can neither replace nor revoke it.
+- While a restore runs, supervisor heartbeats are answered 503 and retried, so
+  no node is told a control-plane size worked out from a half-restored table.
+
+It is the release that **runs** the restore that does all of this, so after a
+put-back served by 1.1.1 or earlier, cancel the scheduled upgrade in Fleet,
+check the next boot slot before you reboot, and check the control plane in
+Fleet if the upgrade was scheduled while a promote, demote or replacement ran.
 
 The put-back answers 409 with a `code` unless every one of these holds:
 `no_pre_upgrade_snapshot`, `pre_upgrade_snapshot_incomplete`,
@@ -4373,7 +4497,12 @@ those two screens can read and the alert, evaluated in the worker, cannot.
 **Cached images are cleaned up.** `spatium-upgrade-slot` removes its
 staged copy in `/var/lib/spatiumddi/slot-staging/` as soon as the slot
 write is over, success or failure (a failed run's copy was never reused:
-the next apply discards it before fetching). On the control plane, a
+the next apply discards it before fetching). A kill (power loss, the
+runner's time limit, a signal) skips that step, so
+`spatium-upgrade-slot clean-staging` also runs at every boot and when the
+slot-upgrade unit ends; it removes nothing while an apply runs (#6216).
+An `apply` run by hand from a shell and killed is cleared at the next boot
+or by the next apply. On the control plane, a
 periodic task (every 10 minutes, on the worker) deletes a stored upgrade
 image, audited as `appliance.upgrade_image_reclaimed`, once:
 

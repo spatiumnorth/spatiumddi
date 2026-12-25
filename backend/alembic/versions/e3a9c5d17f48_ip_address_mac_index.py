@@ -16,7 +16,7 @@ guard retries) leaves an INVALID index of that name, which ``IF NOT EXISTS``
 would keep: it is dropped first.
 
 Revision ID: e3a9c5d17f48
-Revises: c4a8e1f7b2d9
+Revises: b9d4f1a6c372
 Create Date: 2026-12-24 12:30:00.000000
 """
 
@@ -25,7 +25,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "e3a9c5d17f48"
-down_revision = "c4a8e1f7b2d9"
+down_revision = "b9d4f1a6c372"
 branch_labels = None
 depends_on = None
 

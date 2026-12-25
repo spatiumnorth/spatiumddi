@@ -37,6 +37,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.models.ipam import IPAddress
+from app.services.integration_ownership import owning_integration
 
 # What a mirror row says while its address is held for a declined lease (#6096).
 DECLINED_NOTE = "Declined by a DHCP client: something else on the network uses this address."
@@ -91,6 +92,80 @@ async def insert_ipam_mirror_row(db: Any, row: IPAddress) -> tuple[IPAddress, bo
             # unrelated integrity error.
             raise
         return existing, False
+
+
+def _nothing_typed_on(row: IPAddress) -> bool:
+    """Is a ``discovered`` row still only what discovery wrote on it?
+
+    ``user_modified_at`` alone does not say: bulk edit, CSV import and the
+    fields that are not a row's name, status or MAC leave it null. The one name
+    discovery writes is the reverse-DNS sweep's, which puts the FQDN in the
+    description and its first label in the host name.
+    """
+    name, note = row.hostname or "", row.description or ""
+    from_ptr = "." in note and name == note.split(".", 1)[0]
+    return (
+        row.status == "discovered"
+        and not row.auto_from_lease
+        and row.user_modified_at is None
+        and (from_ptr or not (name or note))
+        # A MAC on a row nothing has seen came from a person.
+        and (row.mac_address is None or row.last_seen_at is not None)
+        and owning_integration(row) is None
+        and not (row.tags or row.custom_fields or row.extra_zone_ids)
+        and all(
+            value is None
+            for value in (
+                row.static_assignment_id,
+                row.import_source,
+                row.duid,
+                row.role,
+                row.icon,
+                row.managed_by,
+                row.owner_user_id,
+                row.owner_group_id,
+                row.reserved_until,
+                row.decom_date,
+                row.forward_zone_id,
+                row.dns_record_id,
+            )
+        )
+    )
+
+
+async def discovered_rows_a_lease_may_take(db: Any, rows: list[IPAddress]) -> set[Any]:
+    """The ids of the ``discovered`` rows among ``rows`` a lease may take over
+    (#6392).
+
+    A discovery sweep, the SNMP ARP poll and the L2 sniffer write such a row
+    for an address they saw. No person made it, so it must not keep the
+    device's lease, and with it its DNS name, off the address. One that carries
+    anything of an operator's stays as it is: a lease mirror is deleted when
+    its lease ends. So does one the audit log says a person wrote to, as a bulk
+    edit that added a tag and took it off again leaves nothing on the row.
+    """
+    from app.services.dhcp.static_ipam import _rows_with_dependants  # noqa: PLC0415
+    from app.services.e911.address_bindings import bound_ip_ids  # noqa: PLC0415
+    from app.services.integration_ownership import _operator_touched  # noqa: PLC0415
+
+    candidates = [row.id for row in rows if _nothing_typed_on(row)]
+    takeable: set[Any] = set()
+    # In chunks: a first pull after a sweep can ask about a whole estate, and
+    # asyncpg refuses a statement with more than 32,767 parameters.
+    for start in range(0, len(candidates), 5000):
+        ids = candidates[start : start + 5000]
+        touched = await db.execute(
+            select(IPAddress.id).where(
+                IPAddress.id.in_(ids), _operator_touched("ip_address", IPAddress.id)
+            )
+        )
+        takeable |= (
+            set(ids)
+            - set(touched.scalars().all())
+            - await _rows_with_dependants(db, ids)
+            - set(await bound_ip_ids(db, ids))
+        )
+    return takeable
 
 
 async def lease_hostname_suppressed_subnets(

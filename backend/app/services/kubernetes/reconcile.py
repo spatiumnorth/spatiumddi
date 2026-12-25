@@ -76,6 +76,7 @@ from app.services.kubernetes.client import (
     KubernetesClient,
     KubernetesClientError,
 )
+from app.services.lock_order import claim_mirror_subnets
 
 logger = structlog.get_logger(__name__)
 
@@ -427,6 +428,9 @@ async def _apply_blocks_and_subnets(
     After subnets are in place, delete cluster-owned wrapper blocks
     that no longer have any cluster-owned subnets referencing them.
     """
+    desired_subnets = await claim_mirror_subnets(  # #6273
+        db, cluster.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    )
     # Load every block in the space so we can do enclosing lookups.
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == cluster.ipam_space_id)))

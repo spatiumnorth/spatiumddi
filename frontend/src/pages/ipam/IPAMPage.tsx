@@ -5147,6 +5147,46 @@ function SyncMenu({
 // "Discover now" trigger that queues an on-demand sweep. The sweep is
 // async (Celery), so after triggering we tell the operator to Refresh
 // in a moment rather than blocking on it.
+const SWEEP_STOPPED_BECAUSE: Record<string, string> = {
+  interrupted: "the worker stopped or the sweep failed",
+  do_not_probe: "the subnet is marked Do not probe",
+  discovery_disabled: "IP discovery was turned off",
+  subnet_missing: "the subnet was deleted",
+  subnet_resized: "the subnet was resized",
+};
+
+// #6268 — the latest sweep did not finish. It wrote nothing, so the buckets
+// below rest on what was seen before it.
+function UnfinishedSweepNotice({
+  sweep,
+  everSwept,
+}: {
+  sweep: NonNullable<SubnetReconciliation["unfinished_sweep"]>;
+  everSwept: boolean;
+}) {
+  const at = new Date(sweep.at).toLocaleString();
+  if (sweep.reason === "running") {
+    return (
+      <p className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
+        A sweep has been running since {at}. Its results show here when it
+        finishes.
+      </p>
+    );
+  }
+  const why = SWEEP_STOPPED_BECAUSE[sweep.reason] ?? sweep.reason;
+  return (
+    <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+      {sweep.reason === "interrupted"
+        ? `The sweep started at ${at} did not finish: ${why}.`
+        : `The last sweep was stopped at ${at}: ${why}.`}{" "}
+      Nothing from it was recorded.{" "}
+      {everSwept
+        ? "Allocated but not seen cannot be relied on: it may list addresses that nothing has looked at since the last complete sweep."
+        : "Allocated but not seen cannot be relied on: no sweep has finished, so it may list addresses that nothing has looked at."}
+    </p>
+  );
+}
+
 function ReconciliationModal({
   subnet,
   canDiscover,
@@ -5223,8 +5263,8 @@ function ReconciliationModal({
         <div className="flex items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground">
             {report?.last_discovery_at
-              ? `Last sweep: ${new Date(report.last_discovery_at).toLocaleString()}`
-              : "No sweep has run yet for this subnet."}
+              ? `Last complete sweep: ${new Date(report.last_discovery_at).toLocaleString()}`
+              : "No sweep has finished yet for this subnet."}
           </p>
           <div className="flex items-center gap-2">
             <HeaderButton
@@ -5255,6 +5295,12 @@ function ReconciliationModal({
         )}
         {isLoading && (
           <p className="text-sm text-muted-foreground">Loading report…</p>
+        )}
+        {report?.unfinished_sweep && (
+          <UnfinishedSweepNotice
+            sweep={report.unfinished_sweep}
+            everSwept={!!report.last_discovery_at}
+          />
         )}
         {!!report?.not_probed && (
           <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
@@ -6262,7 +6308,13 @@ export function SubnetDetail({
     // Sync DNS is about to delete these records, so the row is not "in sync"
     // (#2101). ``ip_id`` is null for records whose address is gone.
     ...(dnsDrift?.stale.flatMap((s) => (s.ip_id ? [s.ip_id] : [])) ?? []),
+    // A CNAME holds the name, so its record is not published (#6205).
+    ...(dnsDrift?.blocked?.map((b) => b.ip_id) ?? []),
   ]);
+  // Sync DNS applies nothing for these, so the row says why instead.
+  const heldReasons = new Map(
+    dnsDrift?.blocked?.map((b) => [b.ip_id, b.reason]),
+  );
   const subnetHasDnsZone = !!(
     dnsDrift?.forward_zone_id ||
     dnsDrift?.reverse_zone_id ||
@@ -6980,6 +7032,8 @@ export function SubnetDetail({
                     ` · ${dnsDriftSummary.mismatched} mismatched`}
                   {dnsDriftSummary.missing > 0 &&
                     ` · ${dnsDriftSummary.missing} missing`}
+                  {!!dnsDriftSummary.blocked &&
+                    ` · ${dnsDriftSummary.blocked} held by a CNAME`}
                 </span>
               </div>
               <button
@@ -8035,7 +8089,10 @@ export function SubnetDetail({
                                   ) : dnsState === "out-of-sync" ? (
                                     <span
                                       className="inline-flex items-center gap-1 text-xs text-amber-600"
-                                      title={`DNS records are missing or differ${canDnsSync ? " — open Sync DNS to reconcile" : ""}`}
+                                      title={
+                                        heldReasons.get(addr.id) ??
+                                        `DNS records are missing or differ${canDnsSync ? " — open Sync DNS to reconcile" : ""}`
+                                      }
                                     >
                                       <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-500" />
                                       out of sync
@@ -8912,7 +8969,10 @@ export function DnsSyncModal({
                   </p>
                   <ul className="mt-1 space-y-1">
                     {data.blocked!.map((b) => (
-                      <li key={`${b.ip_id}:${b.zone_id}`} className="break-all">
+                      <li
+                        key={`${b.ip_id}:${b.zone_id}`}
+                        className="break-words"
+                      >
                         <span className="font-mono">{b.ip_address}</span>{" "}
                         {b.reason}
                       </li>
@@ -10734,6 +10794,8 @@ export function SyncAllModal({
               <p className="mt-1 text-muted-foreground">
                 {dnsSummary.missing} missing · {dnsSummary.mismatched}{" "}
                 mismatched · {dnsSummary.stale} stale
+                {!!dnsSummary.blocked &&
+                  ` · ${dnsSummary.blocked} held by a CNAME`}
               </p>
               <p className="mt-2 text-muted-foreground">
                 DNS sync needs per-record confirmation — open the detail view to

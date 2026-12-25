@@ -51,6 +51,7 @@ from app.core.mac import canonicalize_mac
 from app.models.address_set import AddressSet, validate_address_set_shape
 from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
+from app.services.ai.uuid_args import OptionalUuidArg, UuidArg
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns.name_targets import absolute_target_error
@@ -244,6 +245,8 @@ def enforce_operation_permission(user: User, op: Operation) -> None:
     ``archive_session``, which check ownership inside their own apply).
     """
     from app.core.permissions import (  # noqa: PLC0415 — avoid cycle
+        EXPLICIT_GRANT_ONLY_TYPES,
+        explicit_grant_allows,
         has_any_grant_for,
         is_effective_superadmin,
         user_has_permission,
@@ -258,7 +261,10 @@ def enforce_operation_permission(user: User, op: Operation) -> None:
     if op.required_permission is None:
         return
     action, resource_type = op.required_permission
-    if user_has_permission(user, action, resource_type):
+    allows = (
+        explicit_grant_allows if resource_type in EXPLICIT_GRANT_ONLY_TYPES else user_has_permission
+    )
+    if allows(user, action, resource_type):
         return
     # An instance-scoped grant on a ``scoped_grant_types`` type passes here as
     # it passes the REST twin's router gate; the apply's per-resource gate
@@ -520,7 +526,7 @@ def expires_at_default() -> datetime:
 class CreateIPAddressArgs(BaseModel):
     """Args for the ``create_ip_address`` operation."""
 
-    subnet_id: str = Field(
+    subnet_id: UuidArg = Field(
         description="UUID of the subnet to create the address in",
         # #759 — marks this as a resource reference. The requests portal
         # renders a permission-filtered picker off this annotation (the value
@@ -1625,7 +1631,7 @@ class CreateWolScheduleArgs(BaseModel):
             "Fleet 'appliance' NIC (prefer an on-segment appliance)."
         ),
     )
-    vantage_appliance_id: str | None = Field(
+    vantage_appliance_id: OptionalUuidArg = Field(
         default=None,
         description="Appliance UUID — required when vantage_kind is 'appliance'.",
     )
@@ -2421,7 +2427,7 @@ register(
 class AllocateSubnetArgs(BaseModel):
     """Args for the ``allocate_subnet`` operation."""
 
-    block_id: str = Field(
+    block_id: UuidArg = Field(
         description="UUID of the parent IP block to carve the subnet from",
         # #759 — resource reference; see CreateIPAddressArgs.subnet_id.
         json_schema_extra={"x-resource": "ip_block"},
@@ -3805,11 +3811,32 @@ async def _resolve_group_for_zone(
     )
 
 
+def _create_zone_superadmin_refusal(
+    user: User, args: CreateDNSZoneArgs
+) -> OperationPermissionError | None:
+    """The REST zone create's refusal of a superadmin-only zone field (#1861),
+    by the router's own rule so the two cannot drift. Shared by preview and
+    apply."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns.router import _refuse_superadmin_zone_fields  # noqa: PLC0415
+
+    try:
+        _refuse_superadmin_zone_fields(user, args.model_dump(), None)
+    except HTTPException as exc:
+        return OperationPermissionError("superadmin", "dns_zone", str(exc.detail))
+    return None
+
+
 async def _preview_create_dns_zone(
     db: AsyncSession, user: User, args: CreateDNSZoneArgs
 ) -> PreviewResult:
     from app.api.v1.dns.router import VALID_ZONE_TYPES, resolved_zone_kind  # noqa: PLC0415
     from app.services.dns.zone_guards import soa_field_error, zone_name_taken  # noqa: PLC0415
+
+    refusal = _create_zone_superadmin_refusal(user, args)
+    if refusal is not None:
+        return PreviewResult(ok=False, detail=str(refusal), forbidden_detail=str(refusal))
 
     name = _normalize_zone_name(args.name)
     if not name:
@@ -3911,6 +3938,9 @@ async def _apply_create_dns_zone(
     # SECURITY (#400, C2): RBAC backstop — matches the DNS router's
     # require_any_resource_permission("dns_zone", ...) write gate.
     enforce_operation_permission(user, _OPERATIONS["create_dns_zone"])
+    refusal = _create_zone_superadmin_refusal(user, args)
+    if refusal is not None:
+        raise refusal
 
     name = _normalize_zone_name(args.name)
     # #1310 — re-checked at apply, like the driver gate below.
@@ -4062,7 +4092,7 @@ register(
 class CreateDHCPStaticArgs(BaseModel):
     """Args for the ``create_dhcp_static`` operation."""
 
-    scope_id: str = Field(
+    scope_id: UuidArg = Field(
         description="UUID of the parent DHCP scope.",
         # #759 — resource reference; see CreateIPAddressArgs.subnet_id.
         json_schema_extra={"x-resource": "dhcp_scope"},
@@ -4587,7 +4617,7 @@ register(
 class ArchiveSessionArgs(BaseModel):
     """Args for the ``archive_session`` operation."""
 
-    session_id: str = Field(description="UUID of the AI chat session to archive.")
+    session_id: UuidArg = Field(description="UUID of the AI chat session to archive.")
 
 
 async def _preview_archive_session(
@@ -4668,7 +4698,7 @@ class CreateMulticastGroupArgs(BaseModel):
     enforces, surfaced here for clean preview rejection.
     """
 
-    space_id: str = Field(description="UUID of the parent IPSpace that hosts this group.")
+    space_id: UuidArg = Field(description="UUID of the parent IPSpace that hosts this group.")
     address: str = Field(
         description=(
             "Multicast address. IPv4 inside 224.0.0.0/4 (e.g. "
@@ -4684,7 +4714,7 @@ class CreateMulticastGroupArgs(BaseModel):
             "'AAPL options L2'."
         ),
     )
-    domain_id: str | None = Field(
+    domain_id: OptionalUuidArg = Field(
         default=None,
         description=(
             "Optional PIM domain UUID. When supplied, the group "
@@ -4857,7 +4887,7 @@ class AllocateMulticastGroupsArgs(BaseModel):
     learns one grammar that maps cleanly onto operator muscle
     memory."""
 
-    space_id: str = Field(description="UUID of the parent IPSpace.")
+    space_id: UuidArg = Field(description="UUID of the parent IPSpace.")
     count: int = Field(
         ge=1,
         le=_MULTICAST_BULK_MAX,
@@ -4893,7 +4923,7 @@ class AllocateMulticastGroupsArgs(BaseModel):
         default="",
         description="Free-text application label applied to every group (e.g. 'SMPTE 2110 video').",
     )
-    domain_id: str | None = Field(
+    domain_id: OptionalUuidArg = Field(
         default=None,
         description="Optional PIM domain UUID to bind every new group to.",
     )
@@ -5158,8 +5188,8 @@ async def _apply_approve_appliance(
     )
 
     # SECURITY (#400, C2): RBAC backstop — matches the REST approve
-    # route's require_permission("admin", "appliance"). High-blast-
-    # radius (mints a cert), so the gate is mandatory at apply.
+    # route, which takes a superadmin. High-blast-radius (mints a cert),
+    # so the gate is mandatory at apply.
     enforce_operation_permission(user, _OPERATIONS["approve_appliance"])
 
     appliance_uuid = UUID(args.appliance_id)
@@ -5229,7 +5259,8 @@ register(
         preview=_preview_approve_appliance,
         apply=_apply_approve_appliance,
         category="admin",
-        required_permission=("admin", "appliance"),
+        # The REST route takes a superadmin, not only the appliance grant.
+        requires_superadmin=True,
     )
 )
 
@@ -5673,7 +5704,7 @@ async def _apply_assign_appliance_role(
     from app.models.appliance import Appliance  # noqa: PLC0415
 
     # SECURITY (#400, C2): RBAC backstop — matches the REST role-assign
-    # route's require_permission("admin", "appliance").
+    # route, which takes a superadmin.
     enforce_operation_permission(user, _OPERATIONS["assign_appliance_role"])
 
     appliance_uuid = UUID(args.appliance_id)
@@ -5814,7 +5845,8 @@ register(
         preview=_preview_assign_appliance_role,
         apply=_apply_assign_appliance_role,
         category="admin",
-        required_permission=("admin", "appliance"),
+        # The REST route takes a superadmin, not only the appliance grant.
+        requires_superadmin=True,
     )
 )
 

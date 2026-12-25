@@ -698,7 +698,8 @@ async def test_open_drop_event_follows_the_current_count_and_time_4720(
     row = await db_session.get(AuditForwardTarget, tid)
     assert row is not None
     row.log_stream_dropped_total = 480
-    row.log_stream_last_drop_at = datetime.now(UTC)
+    last_drop = datetime.now(UTC)
+    row.log_stream_last_drop_at = last_drop
     await db_session.commit()
     await alerts.evaluate_all(db_session)
 
@@ -711,6 +712,6 @@ async def test_open_drop_event_follows_the_current_count_and_time_4720(
     assert len(events) == 1 and events[0].resolved_at is None
     msg = events[0].message
     assert "480 dropped in total" in msg and "84 dropped" not in msg
-    assert f"{datetime.now(UTC):%Y-%m-%d %H:%M} UTC" in msg
+    assert f"{last_drop:%Y-%m-%d %H:%M} UTC" in msg
     assert "[now:" not in msg
     assert len(sent) == 1

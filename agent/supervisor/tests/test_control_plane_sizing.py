@@ -140,6 +140,8 @@ def _bash_sizing(mem_mib: int) -> dict[str, int]:
     assert req, "could not find firstboot's Postgres request floor"
     thr = re.search(r'\[ "\$MEM_TOTAL_MIB" -le (\d+) \]; then WORKER_CONCURRENCY=(\d+); else WORKER_CONCURRENCY=(\d+)', src)
     assert thr, "could not find firstboot's concurrency threshold"
+    limit = re.search(r"^[ \t]*_pg_limit_mib\(\) \{.*?^[ \t]*\}", src, re.S | re.MULTILINE)
+    assert limit, "firstboot no longer defines _pg_limit_mib"
     # #2156 — the connection budget and the limit it raises, taken whole: the
     # lines from PG_CONNECTIONS to the max_connections clamp ARE the copy.
     conns = re.search(
@@ -154,6 +156,7 @@ def _bash_sizing(mem_mib: int) -> dict[str, int]:
     script = f"""
         set -euo pipefail
         {textwrap.dedent(clamp.group(0))}
+        {textwrap.dedent(limit.group(0))}
         MEM_TOTAL_MIB={mem_mib}
         BUDGET_MIB=$(( MEM_TOTAL_MIB - {reserve.group(1)} ))
         if [ "$BUDGET_MIB" -lt 0 ]; then BUDGET_MIB=0; fi
@@ -240,6 +243,27 @@ def test_bash_and_python_agree(mem_mib: int) -> None:
     assert py["postgresql"]["cnpg"]["parameters"]["max_connections"] == str(
         sh["max_connections"]
     )
+
+
+@pytest.mark.parametrize("cp_size", [1, 2, 3, 5, 7, 9])
+def test_bash_and_python_agree_on_the_postgres_limit(cp_size: int) -> None:
+    """#6381 — firstboot's ``_pg_limit_mib`` and ``postgres_limit_mib`` over a
+    range of MemTotal and node counts, the cap included."""
+    src = FIRSTBOOT.read_text(encoding="utf-8")
+    fn = re.search(r"^[ \t]*_pg_limit_mib\(\) \{.*?^[ \t]*\}", src, re.S | re.MULTILINE)
+    assert fn, "firstboot no longer defines _pg_limit_mib"
+    cases, expected = [], []
+    for mem in [*_SIZES, *range(2048, 98304, 1999)]:
+        s = k8s_api.control_plane_sizing(mem, cp_size)
+        share = int(min(max(max(mem - 2048, 0) * 0.25, 1024), 4096))
+        cases.append(
+            f"_pg_limit_mib {mem} {cp_size} {share} {s['api']} {s['worker']} "
+            f"{s['shared_buffers']} {s['postgres_connections']}; echo"
+        )
+        expected.append(s["postgres"])
+    script = "\n".join(["set -euo pipefail", textwrap.dedent(fn.group(0)), *cases])
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    assert [int(v) for v in out.stdout.split()] == expected
 
 
 _AWK = "awk '/^MemTotal:/ {print int($2/1024); exit}' /proc/meminfo 2>/dev/null || true"

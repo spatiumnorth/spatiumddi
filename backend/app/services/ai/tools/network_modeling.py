@@ -43,6 +43,13 @@ def _try_uuid(value: str) -> uuid.UUID | None:
         return None
 
 
+async def _asn_by_number(db: AsyncSession, number: int) -> ASN | None:
+    # AS numbers are 32-bit; a larger one overflows the column's parameter.
+    if not 0 <= number <= 0xFFFFFFFF:
+        return None
+    return (await db.execute(select(ASN).where(ASN.number == number))).scalar_one_or_none()
+
+
 # ── list_asns ─────────────────────────────────────────────────────────
 
 
@@ -142,8 +149,7 @@ async def get_asn(db: AsyncSession, user: User, args: GetASNArgs) -> dict[str, A
     row: ASN | None = None
     # Try numeric AS number first; fall back to UUID.
     try:
-        n = int(ref)
-        row = (await db.execute(select(ASN).where(ASN.number == n))).scalar_one_or_none()
+        row = await _asn_by_number(db, int(ref))
     except ValueError:
         pass
     if row is None:
@@ -320,8 +326,7 @@ async def list_vrfs(
         if u is None:
             # Allow passing an AS number: resolve to UUID first.
             try:
-                n = int(args.asn_id)
-                row = (await db.execute(select(ASN).where(ASN.number == n))).scalar_one_or_none()
+                row = await _asn_by_number(db, int(args.asn_id))
                 u = row.id if row else None
             except ValueError:
                 pass

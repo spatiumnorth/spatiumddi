@@ -71,7 +71,9 @@ unknown name, whose time also includes the round trips to the providers.
   refresh cookie AFTER the grace window below means a second holder of the
   cookie (RFC 9700 §4.14). The live end of that rotation chain is revoked, so
   neither holder keeps a session, a `session.refresh_reuse_detected` audit row
-  is written (result `denied`), and the request gets a 401. Inside the grace
+  is written (result `denied`), and the request gets a 401. If the live end
+  cannot be found (the chain's rows are damaged), every live session of the
+  account is revoked and the audit row says `chain_broken`. Inside the grace
   window it is treated as two tabs racing, not theft. Trade-off: a client
   that loses a refresh response and retries after more than 10 seconds is
   signed out and must sign in again.
@@ -114,7 +116,12 @@ unknown name, whose time also includes the round trips to the providers.
     one at the same moment either finishes first (and its successor is
     revoked with the rest) or waits and is refused. A force-logout from the
     session viewer follows a row that was rotated after the list was
-    fetched to its live successor, and revokes that.
+    fetched to its live successor, however many rotations later, and
+    revokes that; a refresh of the same user waits for it, and it waits
+    for one already running. When the successor cannot be followed (the
+    rows are damaged) it answers `409`, records a `session.revoked` audit
+    row with result `failure`, and revokes nothing: reload the list and
+    revoke the user's sessions shown there.
 - **A password change or an admin reset revokes sessions, not API tokens**
   (#1359). API tokens are long-lived credentials separate from the password,
   so a self-service change (`POST /auth/change-password`) and an admin reset

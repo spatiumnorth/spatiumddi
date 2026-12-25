@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { lookingGlassApi, type BGPLGRoute } from "@/lib/api";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { cn } from "@/lib/utils";
 
 // Issue #566 Phase 3 — per-space-scoped shared route fetch backing the
@@ -74,7 +75,7 @@ function worstRpki(routes: BGPLGRoute[]): string {
  *  when the row has at least one active advertised route, colour-coded
  *  by the worst RPKI status among its matched routes. Renders null when
  *  the network.looking_glass module is off, the user may not read the
- *  Looking Glass, or nothing matches. */
+ *  Looking Glass or is a tenant user, or nothing matches. */
 export function BgpAdvertisedChip({
   spaceId,
   subnetId,
@@ -91,7 +92,9 @@ export function BgpAdvertisedChip({
   // not asked, so opening a space no longer costs a 403 and a denied audit
   // row per space (#2745, the class of #2704).
   const canRead = usePermissions().can("read", "bgp_lg_peer");
-  const lgEnabled = enabled("network.looking_glass") && canRead;
+  // A tenant user is refused the search whatever their roles grant (#6365).
+  const tenantUser = useTenantUser();
+  const lgEnabled = enabled("network.looking_glass") && canRead && !tenantUser;
   const { bySubnet, byBlock } = useBgpLgSpaceRoutes(spaceId, lgEnabled);
   if (!lgEnabled) return null;
   const routes = subnetId

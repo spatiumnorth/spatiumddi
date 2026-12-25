@@ -12,7 +12,6 @@ and avoids leaking secrets / large blobs.
 
 from __future__ import annotations
 
-import ipaddress
 import uuid
 from typing import Any
 
@@ -39,9 +38,11 @@ from app.models.network import NetworkDevice
 from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.vrf import VRF
+from app.services.ai.address_args import normalise_ip
 from app.services.ai.operations_writes import PopulateIpamFromDnsArgs
 from app.services.ai.tools.base import register_tool, tool_permission_allows
 from app.services.ai.tools.scope import token_allows_subnet, token_subnet_ids, token_zone_ids
+from app.services.ai.uuid_args import UuidArg
 from app.services.icons import refresh_overrides, resolve_ip_icon
 from app.services.integration_ownership import owning_integration
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
@@ -469,7 +470,7 @@ async def find_subnet_forecasts(
 
 
 class SubnetSummaryArgs(BaseModel):
-    subnet_id: str = Field(description="Subnet UUID.")
+    subnet_id: UuidArg = Field(description="Subnet UUID.")
 
 
 @register_tool(
@@ -552,8 +553,11 @@ class SubnetReconciliationArgs(BaseModel):
         "'available' are actually active right now (status mismatch). Use "
         "when the operator asks 'what's stale in X?', 'what did discovery "
         "find in X?', or 'is anything using IPs we think are free?'. "
-        "Read-only — reflects the last sweep; trigger a fresh sweep from "
-        "the subnet's Reconciliation panel."
+        "Read-only — reflects the last sweep that finished "
+        "(last_discovery_at). When unfinished_sweep is set, the latest one "
+        "was stopped or is still running and wrote nothing: say so, and do "
+        "not report in_ipam_not_seen as confirmed absent. Trigger a fresh "
+        "sweep from the subnet's Reconciliation panel."
     ),
     args_model=SubnetReconciliationArgs,
     category="ipam",
@@ -764,11 +768,11 @@ class FindIPArgs(BaseModel):
 )
 async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, Any]:
     try:
-        ipaddress.ip_address(args.address.split("/", 1)[0])
+        address = normalise_ip(args.address)
     except ValueError:
         return {"error": f"invalid IP address: {args.address!r}"}
     stmt = select(IPAddress).where(
-        func.host(IPAddress.address) == func.host(cast(literal(args.address), INET)),
+        func.host(IPAddress.address) == func.host(cast(literal(address), INET)),
         live_subnet_clause(),  # #3537: not an address under a trashed subnet
     )
     rows = [

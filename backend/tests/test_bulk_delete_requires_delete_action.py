@@ -127,7 +127,12 @@ async def _headers(db: AsyncSession, actions: list[str]) -> dict[str, str]:
     role = Role(
         name=f"r-{tag}",
         description="",
-        permissions=[{"action": a, "resource_type": "*"} for a in actions],
+        # Packet captures are not reached by a wildcard type; the grant names them.
+        permissions=[
+            {"action": a, "resource_type": rt}
+            for a in actions
+            for rt in ("*", "manage_packet_capture")
+        ],
     )
     group = Group(name=f"g-{tag}", description="")
     group.roles = [role]
