@@ -34,7 +34,9 @@ spec:
   # on any template/env change. maxUnavailable:1 means one node at a
   # time: the old hostNetwork:53 pod terminates (releasing the port)
   # before the new one binds, and the cluster's other DNS nodes keep
-  # serving during the brief per-node gap.
+  # serving during the brief per-node gap. The pod of a node that is gone
+  # counts as that one too, until the supervisor takes it out of the list
+  # (#6563, lost_agent_pods.py). So the number stays 1.
   minReadySeconds: {{ include "spatiumddi-appliance.dnsMinReadySeconds" . }}
   updateStrategy:
     type: RollingUpdate

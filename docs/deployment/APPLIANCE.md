@@ -3480,7 +3480,8 @@ picks it up rather than only fresh installs.
 To change an agent key (`DNS_AGENT_KEY`, `DHCP_AGENT_KEY`, `LG_AGENT_KEY`), edit it in
 `/etc/spatiumddi/.env` on the control-plane node the appliance was installed on first, then reboot
 that node. The boot writes the new key into the cluster, and the api and worker restart once by
-themselves to read it (#6218). An agent that registers with the key from its own settings needs the
+themselves to read it (#6218). So do the cluster's own agents, one node at a time, also while a
+member is lost (#6563). An agent that registers with the key from its own settings needs the
 new key too.
 
 Recipe, schema table, and Azure / AWS / Proxmox / PXE examples:
@@ -4836,6 +4837,22 @@ cluster's other DNS members serve is refused with 422, whether through
 the Fleet roles save, the Operator Copilot, a DNS server move or a
 control-plane promote. Re-saving an existing assignment and taking DNS
 off a member are never refused.
+
+**The agents' rollouts while a member is lost (#6563).** A new agent key, a
+changed value of the `spatiumddi-appliance` chart and a restart from the
+console replace the DNS, DHCP and Looking Glass pods one node at a time.
+Kubernetes counts the pod of a lost node as the one that may be missing, for as
+long as that pod is listed, and replaces no other. So once a node has not been
+Ready for five minutes and a change waits, the supervisor of the first Ready
+control-plane node by name takes the lost node's pod out of the list, and
+Kubernetes goes on with the live nodes. The log says
+`supervisor.agents.lost_pod_removed`. The lost node gets a new pod when it is
+back. Where the loss leaves one DNS or DHCP server, that service is away while
+its pod restarts, as on an appliance with a single node. A DHCP server whose
+hot-standby partner is lost gives new leases again about a minute after its
+start: Kea waits that long for the partner. On an older release,
+`kubectl -n spatium delete pod <the pod on the lost node> --force` does the
+same by hand.
 
 **When a node's upgrade fails.** If a step fails after the run has
 cordoned the node or set the CNPG maintenance window, the orchestrator

@@ -53,6 +53,7 @@ from .identity import (
     save_session_token,
 )
 from .log import configure_logging
+from .lost_agent_pods import remove_lost_agent_pods
 from .nettools_proxy import start_nettool_thread
 from .register import (
     RegisterCodeRejected,
@@ -657,6 +658,12 @@ def main() -> int:
                 # effective_url is empty here only when this is a
                 # remote agent with no configured CONTROL_PLANE_URL.
             )
+        # #6563: whatever became of the heartbeat. While a lost node's agent is
+        # still listed, Kubernetes replaces no agent on the others.
+        try:
+            remove_lost_agent_pods(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.agents.lost_pod_check_crashed", error=str(exc))
         # #358 Phase 1b — when the control plane long-poll-held this
         # heartbeat it already blocked ~heartbeat_interval server-side, so
         # re-arm the hold after a short floor instead of sleeping the full
