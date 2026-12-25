@@ -2634,6 +2634,24 @@ an empty `test`: a Kea client class with no test matches every packet,
 which would hand a quarantine's option set and lease time to the whole
 network. The agent renderer fails closed the same way.
 
+**Which value wins (#6540).** A device a policy matches gets the policy's
+value of an option even where the scope or the pool sets that option too. A
+host reservation's own option still wins over the policy. Kea takes an option
+from the pool and the subnet before any class, so SpatiumDDI also writes the
+policy's value into each subnet and pool that sets the option, tagged with the
+policy's class (`client-classes` on the `option-data` entry). Where several
+enabled policies match one device and set the same option, the one with the
+lower `priority` number wins, then the name that sorts first; the same order
+decides the lease time. Kea does not promise an order between tagged entries,
+so a later policy's entry is tagged with a helper class,
+`spatium-device-<slug>-over-<hash>`, which matches the policy's devices that
+no earlier policy setting that option matches. Policies are group-wide, so
+this applies in every DHCPv4 scope of the group. Hand-written client classes
+and phone profiles do not do this. A scope's or pool's own option still wins
+over theirs, and where neither sets the option they are evaluated before
+policies. So for a device that matches both, the policy's value wins where
+the scope sets the option, and the class's or profile's where it does not.
+
 The maximum number of signature terms in one expression is 128. Kea's
 parser is not the constraint (a 1024-term / 32 KB expression loads
 fine); per-packet evaluation cost and operator legibility are. Hitting

@@ -627,6 +627,89 @@ def _device_policy_class(c: dict[str, Any]) -> dict[str, Any] | None:
     return out
 
 
+# Codes of the options emitted by name, so that one option given by name and by
+# code (``tftp-server-address`` / ``code:150``) is one option (#6540).
+_CODE_BY_OPTION_NAME: dict[str, int] = {
+    "time-offset": 2,
+    "routers": 3,
+    "domain-name-servers": 6,
+    "domain-name": 15,
+    "interface-mtu": 26,
+    "broadcast-address": 28,
+    "ntp-servers": 42,
+    "tftp-server-name": 66,
+    "boot-file-name": 67,
+    "domain-search": 119,
+    "tftp-server-address": 150,
+}
+
+
+def _option_ident(entry: dict[str, Any]) -> int | str | None:
+    """Which option an ``option-data`` entry sets."""
+    code = entry.get("code")
+    if isinstance(code, int):
+        return code
+    name = entry.get("name")
+    return _CODE_BY_OPTION_NAME.get(name, name) if isinstance(name, str) else None
+
+
+def _apply_device_policy_precedence(
+    subnets: list[dict[str, Any]], policy_classes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Give a device policy's options precedence over a scope's and pool's (#6540).
+
+    Kea takes an option from the pool and the subnet before it looks at any
+    class, so a class's ``option-data`` alone never reaches a client of a
+    subnet that sets the same option. Each subnet and pool that sets an option
+    some policy also sets therefore gets the policy's value too, tagged with
+    the policy's class (Kea "option class tagging"). An untagged entry, the
+    scope's own, is what every other client gets; a host reservation's option
+    still comes before both.
+
+    Where several policies set one option, the first of ``policy_classes``
+    (priority, then name) wins, as it does for the class options and the lease
+    time. Kea does not say in which order it tries tagged entries, so the tags
+    must not overlap: a later policy's entry is tagged with a class of its own,
+    ``member()`` of its policy and of none before it. Those classes depend on
+    the policies alone, so editing a scope does not change the class list.
+
+    Returns those extra classes; they must be declared after the policies'.
+    Mirrors ``_apply_device_policy_precedence`` in the backend driver.
+    """
+    tagged: dict[int | str, list[dict[str, Any]]] = {}
+    setters: dict[int | str, list[str]] = {}
+    extra: dict[str, dict[str, Any]] = {}
+    for cls in policy_classes:
+        name = cls["name"]
+        for entry in cls.get("option-data") or []:
+            ident = _option_ident(entry)
+            if ident is None:
+                continue
+            higher = setters.setdefault(ident, [])
+            if name in higher:
+                continue
+            tag = name
+            if higher:
+                digest = hashlib.sha256("\n".join(higher).encode()).hexdigest()[:8]
+                tag = f"{name}-over-{digest}"
+                test = [f"member('{name}')"] + [f"not member('{h}')" for h in higher]
+                extra[tag] = {"name": tag, "test": " and ".join(test)}
+            higher.append(name)
+            tagged.setdefault(ident, []).append({**entry, "client-classes": [tag]})
+
+    if tagged:
+        for subnet in subnets:
+            for node in [subnet, *(subnet.get("pools") or [])]:
+                own = node.get("option-data")
+                if not own:
+                    continue
+                idents = dict.fromkeys(_option_ident(e) for e in own)
+                first = [t for i in idents if i is not None for t in tagged.get(i, [])]
+                if first:
+                    node["option-data"] = first + own
+    return list(extra.values())
+
+
 def _dynamic_pool(p: dict[str, Any], *, address_family: str) -> dict[str, Any]:
     """Render one dynamic address pool, with its per-pool option overrides.
 
@@ -1836,7 +1919,7 @@ def render(
     # #700 — device policies last, matching the backend driver's order, so an
     # operator's own class of the same shape is evaluated first. Kea stops at
     # the first match, so this is precedence rather than presentation.
-    rendered_classes += [
+    policy_classes = [
         rc
         for rc in (
             _device_policy_class(c)
@@ -1844,6 +1927,7 @@ def render(
         )
         if rc is not None
     ]
+    rendered_classes += policy_classes
 
     # MAC blocklist — render as Kea's reserved ``DROP`` class. Any packet
     # whose hardware address matches the OR-ed expression is silently
@@ -1857,6 +1941,9 @@ def render(
 
     # #6262 — after every other class, so a pool's restriction is defined.
     _split_pools_for_load_balancing(dhcp4["subnet4"], rendered_classes, failover)
+
+    # #6540 — after the split, so every slice of a pool is tagged.
+    rendered_classes += _apply_device_policy_precedence(dhcp4["subnet4"], policy_classes)
 
     if rendered_classes:
         dhcp4["client-classes"] = rendered_classes

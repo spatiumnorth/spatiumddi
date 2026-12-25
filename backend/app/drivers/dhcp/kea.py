@@ -12,6 +12,7 @@ for *shape* (valid JSON) and *auditing*, not daemon transport.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 from collections.abc import Iterable
@@ -352,6 +353,89 @@ def _render_option_data(
     return out
 
 
+# Codes of the options emitted by name, so that one option given by name and by
+# code (``tftp-server-address`` / ``code:150``) is one option (#6540).
+_CODE_BY_OPTION_NAME: dict[str, int] = {
+    "time-offset": 2,
+    "routers": 3,
+    "domain-name-servers": 6,
+    "domain-name": 15,
+    "interface-mtu": 26,
+    "broadcast-address": 28,
+    "ntp-servers": 42,
+    "tftp-server-name": 66,
+    "boot-file-name": 67,
+    "domain-search": 119,
+    "tftp-server-address": 150,
+}
+
+
+def _option_ident(entry: dict[str, Any]) -> int | str | None:
+    """Which option an ``option-data`` entry sets."""
+    code = entry.get("code")
+    if isinstance(code, int):
+        return code
+    name = entry.get("name")
+    return _CODE_BY_OPTION_NAME.get(name, name) if isinstance(name, str) else None
+
+
+def _apply_device_policy_precedence(
+    subnets: list[dict[str, Any]], policy_classes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Give a device policy's options precedence over a scope's and pool's (#6540).
+
+    Kea takes an option from the pool and the subnet before it looks at any
+    class, so a class's ``option-data`` alone never reaches a client of a
+    subnet that sets the same option. Each subnet and pool that sets an option
+    some policy also sets therefore gets the policy's value too, tagged with
+    the policy's class (Kea "option class tagging"). An untagged entry, the
+    scope's own, is what every other client gets; a host reservation's option
+    still comes before both.
+
+    Where several policies set one option, the first of ``policy_classes``
+    (priority, then name) wins, as it does for the class options and the lease
+    time. Kea does not say in which order it tries tagged entries, so the tags
+    must not overlap: a later policy's entry is tagged with a class of its own,
+    ``member()`` of its policy and of none before it. Those classes depend on
+    the policies alone, so editing a scope does not change the class list.
+
+    Returns those extra classes; they must be declared after the policies'.
+    Mirrors ``_apply_device_policy_precedence`` in the agent's renderer.
+    """
+    tagged: dict[int | str, list[dict[str, Any]]] = {}
+    setters: dict[int | str, list[str]] = {}
+    extra: dict[str, dict[str, Any]] = {}
+    for cls in policy_classes:
+        name = cls["name"]
+        for entry in cls.get("option-data") or []:
+            ident = _option_ident(entry)
+            if ident is None:
+                continue
+            higher = setters.setdefault(ident, [])
+            if name in higher:
+                continue
+            tag = name
+            if higher:
+                digest = hashlib.sha256("\n".join(higher).encode()).hexdigest()[:8]
+                tag = f"{name}-over-{digest}"
+                test = [f"member('{name}')"] + [f"not member('{h}')" for h in higher]
+                extra[tag] = {"name": tag, "test": " and ".join(test)}
+            higher.append(name)
+            tagged.setdefault(ident, []).append({**entry, "client-classes": [tag]})
+
+    if tagged:
+        for subnet in subnets:
+            for node in [subnet, *(subnet.get("pools") or [])]:
+                own = node.get("option-data")
+                if not own:
+                    continue
+                idents = dict.fromkeys(_option_ident(e) for e in own)
+                first = [t for i in idents if i is not None for t in tagged.get(i, [])]
+                if first:
+                    node["option-data"] = first + own
+    return list(extra.values())
+
+
 def _render_pool(pool: PoolDef, *, address_family: str = "ipv4") -> dict[str, Any]:
     # Kea expresses "excluded" / "reserved" pools indirectly via
     # reservations + pool boundaries. We emit dynamic pools only; excluded
@@ -648,6 +732,9 @@ class KeaDriver(DHCPDriver):
 
         out: dict[str, Any] = {}
         if v4_scopes or not v6_scopes:
+            subnet4 = [_render_scope(s) for s in v4_scopes]
+            policy_classes = [_render_device_policy_class(p) for p in bundle.device_policy_classes]
+            policy_classes += _apply_device_policy_precedence(subnet4, policy_classes)
             out["Dhcp4"] = {
                 "valid-lifetime": bundle.options.lease_time,
                 # #637 — group-wide Kea lease cache, rendered explicitly because
@@ -675,7 +762,7 @@ class KeaDriver(DHCPDriver):
                     "persist": True,
                     "name": "/var/lib/kea/kea-leases4.csv",
                 },
-                "subnet4": [_render_scope(s) for s in v4_scopes],
+                "subnet4": subnet4,
                 "client-classes": [
                     _render_client_class(c, address_family="ipv4")
                     for c in bundle.client_classes
@@ -686,7 +773,7 @@ class KeaDriver(DHCPDriver):
                 # #700 — last, so an operator's hand-written class of the
                 # same shape is evaluated first. Kea stops at the first
                 # match, so declaration order is precedence.
-                + [_render_device_policy_class(p) for p in bundle.device_policy_classes],
+                + policy_classes,
                 "option-data": _render_option_data(bundle.options.options, address_family="ipv4"),
                 **_relay_info_retention(bundle),
                 **_packet_logging_override(bundle, "kea-dhcp4"),
