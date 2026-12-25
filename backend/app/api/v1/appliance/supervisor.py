@@ -5005,6 +5005,33 @@ def _mtu_fleet(rows: Sequence[Appliance]) -> MtuFleet:
     return MtuFleet(**asdict(fleet_summary_for_appliances(rows)))
 
 
+# #6514: a join restarts the node's k3s, and with it the supervisor that sends the
+# heartbeats, so a few minutes of silence belong to a join that works.
+_JOIN_SILENT_AFTER = timedelta(minutes=5)
+
+
+def _join_reason(row: Appliance) -> str | None:
+    """The reason shown beside the row's join state.
+
+    A reason comes from the node, with its verdict. A promoted node that is switched
+    off, or whose k3s does not run, sends none, so its row read ``joining`` with nothing
+    beside it for as long as that lasted (#6514). Say then that the node is silent.
+    Read side only: nothing is stored, and it goes with the node's next heartbeat."""
+    if row.cluster_join_reason or row.cluster_join_state != CLUSTER_JOIN_STATE_JOINING:
+        return row.cluster_join_reason
+    now = datetime.now(UTC)
+    if row.last_seen_at is None or any(
+        at is not None and now - at < _JOIN_SILENT_AFTER
+        for at in (row.last_seen_at, row.cluster_join_state_at)
+    ):
+        return None
+    minutes = int((now - row.last_seen_at).total_seconds() // 60)
+    return (
+        f"no heartbeat from this node for {minutes} minutes: it joins by itself once it is "
+        "switched on and reaches the control plane"
+    )
+
+
 def _row_to_schema(row: Appliance) -> ApplianceRow:
     return ApplianceRow(
         id=row.id,
@@ -5084,7 +5111,7 @@ def _row_to_schema(row: Appliance) -> ApplianceRow:
         cluster_role=row.cluster_role,
         desired_cluster_role=row.desired_cluster_role,
         cluster_join_state=row.cluster_join_state,
-        cluster_join_reason=row.cluster_join_reason,
+        cluster_join_reason=_join_reason(row),
         cluster_join_state_at=row.cluster_join_state_at,
         revoked_at=row.revoked_at,
         created_at=row.created_at,

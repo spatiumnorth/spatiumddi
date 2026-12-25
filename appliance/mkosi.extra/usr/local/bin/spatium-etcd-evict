@@ -8,7 +8,8 @@ evicts, on the seed (#1284).
 │ (<hostname>-<8 hex>, exactly), or no name yet and a peer URL on one  │
 │ of that node's addresses. Never this node's own member — except      │
 │ --leave-self (#1541), which removes exactly that one, and is run     │
-│ only by the leave runner on a demoted node.                          │
+│ only by the leave runner on a demoted node. --member-removed (#6514) │
+│ removes nothing: it only answers a question.                         │
 └─────────────────────────────────────────────────────────────────────┘
 
 Flow (the host-runner pattern of spatium-cluster-join / -restore):
@@ -137,6 +138,16 @@ LEAD_HANDOFF_S = float(os.environ.get("SPATIUM_LEAD_HANDOFF_S", "30"))
 METRICS_URL = os.environ.get("SPATIUM_ETCD_METRICS_URL", "http://127.0.0.1:2381/metrics")
 # appliance/tests replace the MoveLeader call as they replace the removal.
 MOVE_LEADER_CMD = os.environ.get("SPATIUM_ETCD_MOVE_LEADER_CMD", "")
+# --member-removed (#6514). etcd's health answer is on the same listener as its
+# metrics. The error is etcd's own (rafthttp.ErrMemberRemoved), in the line its
+# main loop logs when it ends on it (etcd v3.6, etcdserver/server.go, run()).
+HEALTH_URL = os.environ.get("SPATIUM_ETCD_HEALTH_URL", "http://127.0.0.1:2381/health")
+REMOVED_ERROR = "the member has been permanently removed from the cluster"
+# appliance/tests feed a canned log, as they do for spatium-cluster-join.
+K3S_LOG_CMD = os.environ.get("SPATIUM_K3S_LOG_CMD", "")
+# k3s acts on its tombstone within seconds of a start, a slow node a little later. No
+# yes sooner than this after a start, or such a node is restarted over and over.
+K3S_START_S = 120.0
 # --leave-self's first read of this node's own member list is retried this long
 # before the leave is refused (#5613): k3s answers HTTP 500 when its own
 # MemberList misses its 2 s deadline, which a loaded seed or a slow link does.
@@ -850,5 +861,136 @@ def leave_self() -> int:
         time.sleep(LEAVE_POLL_S)
 
 
+# ---- --member-removed (#6514) ---------------------------------------------------------
+#
+# Replace removes a member on the seed's word, and the node can be running, or come
+# back later. etcd tells it: a peer that has applied the removal turns the old
+# member's id away, and etcd stops on that. The way back is k3s's own. It writes a
+# tombstone, and its next start moves the old datastore aside and joins as a NEW
+# member. A node that was promoted again did not get there, for two reasons:
+# - nothing started k3s again. It says "please restart k3s to rejoin the cluster" and
+#   stays up without etcd, or, while it is starting, waits for its etcd for good;
+# - the tombstone can be missing. Two readers wait for that error, etcd's main loop and
+#   k3s, and one of them gets it. When etcd's main loop does, k3s writes no tombstone,
+#   and every later start runs the removed member again.
+#
+# This mode says whether this node is in that place. It changes nothing.
+# `spatium-cluster-join rejoin`, which a timer runs, acts on it.
+
+
+def etcd_healthy() -> bool:
+    """This node's etcd answers that it is healthy: it has a leader and a read
+    through it came back. A member that works is never asked anything else."""
+    try:
+        with urllib.request.urlopen(HEALTH_URL, timeout=5) as resp:
+            return resp.status == 200
+    except Exception:  # noqa: BLE001 (a 503, a closed port, a timeout: not healthy)
+        return False
+
+
+def logged_removed(text: str) -> bool:
+    """etcd's own line, among k3s's log lines, that its member was removed. The same
+    words also stand in lines about a peer ("peer became inactive"), so the line must be
+    the one etcd's main loop ends on."""
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and entry.get("msg") == "server error"
+                and entry.get("error") == REMOVED_ERROR
+                and str(entry.get("caller", "")).startswith("etcdserver/server.go:")):
+            return True
+    return False
+
+
+def _output(*cmd: str) -> str:
+    """What a read-only host command printed; '' when it cannot be run."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                              check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def k3s_just_started() -> bool:
+    """k3s started less than K3S_START_S ago. Both clocks are CLOCK_MONOTONIC, so a
+    step of the wall clock after a boot changes nothing."""
+    started = _output("systemctl", "show", "k3s", "-p", "ExecMainStartTimestampMonotonic",
+                      "--value")
+    return started.isdigit() and time.monotonic() - int(started) / 1e6 < K3S_START_S
+
+
+def k3s_run_log() -> str:
+    """The lines with REMOVED_ERROR that k3s's current run logged; '' when there is
+    none to read. An earlier run's lines say nothing about the member k3s has now."""
+    if K3S_LOG_CMD:
+        return _output("sh", "-c", K3S_LOG_CMD)
+    run_id = _output("systemctl", "show", "k3s", "-p", "InvocationID", "--value")
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        return ""
+    return _output("journalctl", "--quiet", "--no-pager", "--output=cat",
+                   f"--grep={REMOVED_ERROR}", f"_SYSTEMD_INVOCATION_ID={run_id}")
+
+
+def told_removed() -> str:
+    """How this node's etcd was told that its own member is gone; '' when it was not.
+
+    Only a committed removal of this member's id says it: this node's etcd applied it,
+    or a peer that applied it answered 410 to that id. A seed that cannot be reached, a
+    cluster without a quorum (it can remove nobody) and a control plane restored from a
+    snapshot (it starts with no list of removed members, so other errors) leave neither
+    sign. `k3s server --cluster-reset` without a snapshot does: etcd then commits the
+    removal of every other member, and k3s asks to rejoin those nodes the same way."""
+    if TOMBSTONE.exists():
+        return f"k3s left its tombstone {TOMBSTONE}"
+    if logged_removed(k3s_run_log()):
+        return "etcd logged it in k3s's current run"
+    return ""
+
+
+def member_removed() -> int:
+    """0, and the member's name on stdout: this node was a member of the cluster it is
+    configured to join, etcd told it that this member was removed, and the node it
+    joined answers now and lists no member of this node. 3, and the name: it was told so,
+    but that node does not answer it. 1 in every other case. The reason is on stderr.
+
+    Both must hold. The seed's list alone would also miss a node that is just joining,
+    and what this node was told can be old. A replaced node cannot ask the seed: its
+    firewall closes to it in the second of the removal, and opens when the node is
+    promoted again. So a node that nobody promoted is left as it is."""
+    server, name = survivor_url(), etcd_name()
+    if not server or not name:
+        return _not_removed("this node joined nobody, or its k3s has no etcd member yet")
+    if etcd_healthy():
+        return _not_removed(f"its etcd member {name} is healthy")
+    if k3s_just_started():
+        return _not_removed("k3s has just started, and acts on a tombstone by itself")
+    told = told_removed()
+    if not told:
+        return _not_removed(f"nothing told this node that its etcd member {name} was removed")
+    try:
+        members = list_members(url=server, cmd=SURVIVOR_MEMBERS_CMD)
+    except Exception as exc:  # noqa: BLE001 (closed to this node, or down: ask again later)
+        _not_removed(f"{told}, but {server} does not answer this node, as until it is "
+                     f"promoted again: {exc}")
+        print(name)
+        return 3
+    mine = own_members(members)
+    if mine:
+        return _not_removed(f"{told}, but {server} lists " + "; ".join(describe(m) for m in mine))
+    log(f"member-removed: {told}, and {server} lists no member of this node: {name} is gone")
+    print(name)
+    return 0
+
+
+def _not_removed(why: str) -> int:
+    print(f"member-removed: no: {why}"[:400], file=sys.stderr)
+    return 1
+
+
 if __name__ == "__main__":
-    sys.exit(leave_self() if sys.argv[1:] == ["--leave-self"] else run())
+    modes = {"--leave-self": leave_self, "--member-removed": member_removed}
+    sys.exit(modes.get(" ".join(sys.argv[1:]), run)())
