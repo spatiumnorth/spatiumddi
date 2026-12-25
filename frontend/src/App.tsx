@@ -68,6 +68,7 @@ import { NmapToolsPage } from "@/pages/nmap/NmapToolsPage";
 import { PacketCapturePage } from "@/pages/pcap/PacketCapturePage";
 import { NetworkToolsPage } from "@/pages/tools/NetworkToolsPage";
 import { CidrCalculatorPage } from "@/pages/tools/CidrCalculatorPage";
+import { DnsSimulatorPage } from "@/pages/tools/DnsSimulatorPage";
 import { WakeSchedulesPage } from "@/pages/tools/WakeSchedulesPage";
 import { NewDevicesPage } from "@/pages/security/NewDevicesPage";
 import { BlockSyncPage } from "@/pages/security/BlockSyncPage";
@@ -243,6 +244,7 @@ export default function App() {
         <Route path="tools/pcap" element={<PacketCapturePage />} />
         <Route path="tools/network" element={<NetworkToolsPage />} />
         <Route path="tools/cidr" element={<CidrCalculatorPage />} />
+        <Route path="tools/dns-simulator" element={<DnsSimulatorPage />} />
         <Route path="tools/wake-schedules" element={<WakeSchedulesPage />} />
         <Route path="security/new-devices" element={<NewDevicesPage />} />
         <Route path="security/block-sync" element={<BlockSyncPage />} />

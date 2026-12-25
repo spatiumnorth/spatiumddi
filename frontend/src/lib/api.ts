@@ -7409,6 +7409,10 @@ export interface DNSSimulation {
   steps: DNSSimulationStep[];
   view_trace: { view: string; matched: boolean; reason: string }[];
   notes: string[];
+  /** ``answers`` holds only the part computed from stored data. */
+  partial: boolean;
+  /** The part looked up elsewhere passes the view's rebinding protection. */
+  answer_filtered: boolean;
 }
 
 /** One DNSSEC key's public state (issue #49). No private material. */

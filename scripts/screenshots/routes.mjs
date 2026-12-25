@@ -69,6 +69,7 @@ export const routes = [
   { name: "dns", path: "/dns", waitFor: "h1, h2" },
   { name: "dhcp", path: "/dhcp", waitFor: "h1, h2" },
   { name: "vlans", path: "/vlans", waitFor: "h1, h2" },
+  { name: "dns-simulator", path: "/tools/dns-simulator", waitFor: "h1" },
 
   // ── Operator surfaces (post-2026.04.26) ────────────────────────────
   { name: "logs", path: "/logs", waitFor: "h1, h2" },
