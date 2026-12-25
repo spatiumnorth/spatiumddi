@@ -17,7 +17,28 @@ them takes its locks in ONE order:
    commit, so "locking a zone" and "writing a record into it" are the same
    event as far as other writers are concerned;
 4. the audit-chain advisory lock, at commit (#3389, #3503 — see
-   ``app.services.audit_chain.LOCKED_BEFORE_AUDIT_TABLES``).
+   ``app.services.audit_chain.LOCKED_BEFORE_AUDIT_TABLES``);
+5. ``dhcp_server`` rows. They come last: a commit that changes anything an
+   agent bundle reads bumps every agent server's row, in id order
+   (``services.dhcp.agent_bundle``, #4980), after its audit row is written. So
+   no transaction may hold a server row and then wait for anything above: a
+   lease pull writes its server's columns as its last statements, and a writer
+   of an agent server's row that also audits takes the chain lock first
+   (#6480).
+
+A reservation row (``dhcp_static_assignment``) has no step of its own: it is
+written by whoever holds its address rows (step 2), since an address delete
+takes them and then, through the ``ip_address_id`` foreign key, the
+reservation.
+
+The **reservation gate** of a server group (#6208,
+:func:`lock_reservation_gate`) is step 0 too: shared for a create or an edit
+of one reservation (held over the push to the server), exclusive for a writer
+of many (the Windows lease pull, a DHCP import). A pull that reads a
+reservation off the server before its create has committed waits here, holding
+no row, instead of inserting a twin and waiting on the unique index with rows
+the create wants. The per-server pull lock and the MAC block sync lock (#6281)
+are only ever tried, never waited for, so they are in no order.
 
 A zone's **sync gate** (#3724, :func:`lock_zone_gate`) comes before all four:
 a transaction-scoped advisory lock per zone, shared by a long writer that
@@ -334,6 +355,25 @@ async def claim_mirror_subnets[T](
         f"{len(new)} new subnet(s) deferred to the next pass: the IP space is being changed"
     )
     return [item for item in desired if cidr_of(item) not in new]
+
+
+#: Advisory-lock namespace of the per-group reservation gate (#6208), "DRSV".
+RESERVATION_GATE_NS = 0x44525356
+
+
+async def lock_reservation_gate(db: AsyncSession, group_id: Any, *, exclusive: bool) -> None:
+    """Step 0 (#6208): take the reservation gate of a DHCP server group, shared
+    (one reservation's create or edit) or ``exclusive`` (a lease pull or an
+    import, which write many), to the end of the transaction. Call it before
+    any row lock. A group with no id takes nothing."""
+    if group_id is None:
+        return
+    key = zlib.crc32(str(group_id).encode("utf-8"))
+    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    await db.execute(
+        text(f"SELECT {fn}(:ns, :key)"),
+        {"ns": RESERVATION_GATE_NS, "key": key - 2**32 if key >= 2**31 else key},
+    )
 
 
 #: Advisory-lock namespace of the per-zone sync gate (#3724), "ZSYN".

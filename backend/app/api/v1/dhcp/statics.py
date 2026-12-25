@@ -41,6 +41,7 @@ from app.services.dhcp.static_ipam import (
 )
 from app.services.dhcp.sync_notes import requested_labels, requested_of_new
 from app.services.dhcp.windows_writethrough import push_static_change
+from app.services.lock_order import lock_reservation_gate
 from app.services.tags import apply_tag_filter
 
 router = APIRouter(
@@ -294,6 +295,9 @@ async def create_static(
     )
     if cname_err is not None:
         raise HTTPException(status_code=409, detail=cname_err)
+    # #6208 — before the row is inserted, so a lease pull that reads this
+    # reservation off the server waits for the commit (``lock_order``).
+    await lock_reservation_gate(db, scope.group_id, exclusive=False)
     st = DHCPStaticAssignment(
         scope_id=scope_id,
         created_by_user_id=user.id,
@@ -393,6 +397,7 @@ async def update_static(
         if cname_err is not None:
             raise HTTPException(status_code=409, detail=cname_err)
     if changes:
+        await lock_reservation_gate(db, scope.group_id, exclusive=False)
         # #6208 — the address rows before the reservation, the order every
         # delete takes them in. A delete that got there first has removed both.
         await lock_reservation_rows(db, scope.subnet_id, [st.id], [str(new_ip)])

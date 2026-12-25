@@ -1452,6 +1452,11 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             detail="A lease pull for this server is already running; try again shortly.",
         )
 
+    # #6208 — commit before the next call to the server: the pull holds its
+    # addresses, reservations and zones, and a delete beside it would wait out
+    # the WinRM round trip for them. The recount below takes a second commit.
+    await db.commit()
+
     # Reconcile the server's MAC deny-filter list against the group's
     # active blocks while we're already holding the WinRM session up.
     # Any driver error here is reported as an extra entry in `errors`

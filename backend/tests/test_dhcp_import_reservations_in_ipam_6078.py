@@ -340,7 +340,10 @@ async def test_commit_takes_the_audit_lock_after_the_addresses(
     finally:
         event.remove(Engine, "before_cursor_execute", _record)
 
-    locked = next(i for i, q in enumerate(statements) if "pg_advisory_xact_lock" in q)
+    # The chain lock has one key; the advisory gates taken earlier have two.
+    locked = next(
+        i for i, q in enumerate(statements) if "pg_advisory_xact_lock(" in q and "," not in q
+    )
     written = max(
         i
         for i, q in enumerate(statements)

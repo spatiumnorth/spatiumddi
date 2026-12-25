@@ -62,6 +62,7 @@ from app.services.dhcp.option_validation import (
 )
 from app.services.dhcp.static_ipam import (
     PlannedRow,
+    lock_reservation_rows,
     plan_scope_overwrite,
     remove_ipam_for_scope_statics,
     settle_planned_rows,
@@ -73,7 +74,7 @@ from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.lock_order import lock_ipam_spaces
+from app.services.lock_order import lock_ipam_spaces, lock_reservation_gate
 
 from .canonical import (
     ConflictAction,
@@ -966,6 +967,9 @@ async def _commit_one_scope(
     the scope + pools + reservations. Caller wraps in try/except +
     rollback so a failed scope doesn't poison the next one."""
     cidr = _canonical_cidr(parsed.subnet_cidr)
+    # #6208 — this writes many reservations, so no pull of the group and no
+    # reservation form write beside it (``lock_order``).
+    await lock_reservation_gate(db, target_group_id, exclusive=True)
 
     subnet = await _find_subnet(db, cidr, ipam_space_id)
     subnet_created = False
@@ -1048,6 +1052,12 @@ async def _commit_one_scope(
         await db.delete(existing)
         await db.flush()
         overwrote = True
+    else:
+        # #6208 — the addresses that already have a row, in id order and before
+        # the reservations, as an address delete takes them (``lock_order``).
+        await lock_reservation_rows(
+            db, subnet.id, [], [r.ip_address for r in _stored_reservations(parsed)]
+        )
 
     scope = DHCPScope(
         **_scope_kwargs(
