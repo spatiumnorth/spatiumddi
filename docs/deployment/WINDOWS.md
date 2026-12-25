@@ -15,7 +15,7 @@ This page is the **Windows-side checklist**. The SpatiumDDI-side config is cover
 
 ## TL;DR — the minimum
 
-Both DNS Path B and DHCP Path A use WinRM, so they share most of the setup:
+Both DNS Path B and Windows DHCP use WinRM, so they share most of the setup:
 
 1. **Enable WinRM** on the Windows server (`winrm quickconfig` — usually already on for domain controllers).
 2. **Open the firewall** — TCP 5985 (HTTP) or 5986 (HTTPS) from the SpatiumDDI host.
@@ -148,7 +148,7 @@ AD-integrated zones in "Secure only" mode require GSS-TSIG (Kerberos-signed RFC 
 
 ## 3. DHCP — Windows Server side
 
-### Path A (WinRM, read-only)
+### Agentless (WinRM)
 
 SpatiumDDI polls each Windows DHCP server for its leases and scopes and mirrors them into IPAM. With a `DHCP Administrators` account it also **writes through**: creating or editing a scope, pool or reservation in SpatiumDDI runs the matching `*-DhcpServerv4*` cmdlet on the server before the change is committed, so a WinRM failure rolls the change back instead of leaving SpatiumDDI and Windows disagreeing.
 

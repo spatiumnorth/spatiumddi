@@ -425,10 +425,10 @@ function GroupSidebar({
  * groups are single-vendor today (Kea OR Windows, not mixed), so the
  * `kea_member_count >= 1` test is sufficient.
  */
-/** A lease's client identity (#1141): the MAC for DHCPv4 (and for the
- * DHCPv6 leases Kea could derive one for), otherwise the DHCPv6 DUID. DUIDs
- * run to 40+ characters, so the cell truncates and the tooltip carries the
- * whole value and the IAID. */
+/** A lease's client identity (#1141): the MAC where there is one, otherwise
+ * the DUID (DHCPv6, and DHCPv4 clients that send one, #6194) or, for a DHCPv4
+ * client with neither, its client id. These run to 40+ characters, so the cell
+ * truncates and the tooltip carries the whole value and the IAID. */
 function LeaseClientId({
   mac,
   duid,
@@ -440,13 +440,15 @@ function LeaseClientId({
 }) {
   if (mac) return <>{mac}</>;
   if (!duid) return <span className="text-muted-foreground">—</span>;
-  const title = `DHCPv6 DUID ${duid}${iaid != null ? ` · IAID ${iaid}` : ""}`;
+  // A DUID comes with an IAID; a bare client id does not.
+  const label = iaid != null ? "DUID" : "Client ID";
+  const title = `${label} ${duid}${iaid != null ? ` · IAID ${iaid}` : ""}`;
   return (
     <span
       title={title}
       className="inline-block max-w-[16rem] truncate align-bottom"
     >
-      <span className="text-muted-foreground">DUID </span>
+      <span className="text-muted-foreground">{label} </span>
       {duid}
     </span>
   );
@@ -3428,7 +3430,7 @@ export function ServerDetailView({
                   leaseSyncMut.mutate();
                 }}
                 disabled={leaseSyncMut.isPending}
-                title="Poll this server for active leases and mirror them into DHCP + IPAM"
+                title="Read this server's leases, scopes and reservations into SpatiumDDI, and write the group's MAC blocks to it"
                 {...superadminGate}
               >
                 Sync Leases
@@ -3459,9 +3461,10 @@ export function ServerDetailView({
         </div>
         {server.driver === "windows_dhcp" && (
           <div className="mt-3 rounded border border-sky-500/30 bg-sky-500/5 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-400">
-            Scope / pool / reservation edits on this server push to Windows DHCP
-            via WinRM as you save. Source of truth lives on the DC; SpatiumDDI
-            is a controller + mirror.
+            Saving or deleting a scope, pool or reservation in SpatiumDDI
+            changes this Windows DHCP server at once, over WinRM. A lease sync
+            reads its scopes and reservations back, so changes made on the
+            server itself are copied into SpatiumDDI.
           </div>
         )}
         {groupOwnsConfig && group && (
@@ -3624,8 +3627,8 @@ export function ServerDetailView({
           <div className="rounded-lg border p-6 text-sm text-muted-foreground">
             Server-level default options (global pool, renew times, reservation
             defaults) are managed via the driver.
-            {/* A read-only server has no Force Sync, and it takes a
-                superadmin (#5928). */}
+            {/* A server with no config push (``is_read_only``) has no Force
+                Sync, and Force Sync takes a superadmin (#5928). */}
             {!server.is_read_only &&
               (superadminGate.disabled
                 ? " A superadmin pushes changes with Force Sync."

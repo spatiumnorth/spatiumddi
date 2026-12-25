@@ -3944,7 +3944,7 @@ TO:
 - **2026.10.02-1 and earlier**: the newer api keeps serving, as for
   1.0.0-rc.1.
 
-**What is checked before you go back.** Every path that moves a
+**What is checked before you go back.** Every API path that moves a
 control-plane node to an older release first compares the database's
 schema revision with the one that release was built with:
 
@@ -3954,7 +3954,8 @@ schema revision with the one that release was built with:
 - **Fleet → Schedule OS upgrade** with an image older than the one
   running (`/appliances/{id}/upgrade`).
 
-When the older release cannot run on the database, the request is
+The node's console checks too (below). When the older release cannot
+run on the database, the API request is
 refused with a 409 whose `detail.code` is `schema_rollback_unsafe`,
 naming both revisions. The Fleet UI shows that as a confirmation. To go
 ahead anyway, resend with `acknowledge_schema_rollback: true`. That is
@@ -4031,6 +4032,32 @@ for them rather than starting without a key. An api that does start with an
 empty key while a DNS or DHCP role is assigned logs
 `agent_key_missing_for_assigned_role`; restart the api and worker pods.
 
+**At the node's console (#6321).** **F7**, then **b** asks the same
+question before it switches: the console runs the API's check inside a
+running api or worker pod, which is the newer release and so knows both
+schemas.
+
+- When the other slot's release cannot run on the database, the console
+  says so and names the pre-upgrade snapshot that goes back to it, if one
+  does. On **Yes** that slot becomes the durable default at once, as with
+  the rollback in the web UI, and is not armed as a one-time boot: every
+  later reboot takes it until you switch back, so finish with the
+  put-back below, or boot the newer slot again.
+- A release that can run on the database keeps the one-time trial boot.
+- When no pod can answer (k3s or the pods are down), the console says
+  that the schema could not be checked and arms the one-time trial boot.
+
+`spatium-upgrade-slot` run by hand does not check.
+
+A release from 1.1.2 on that is booted **on trial** onto a database it
+cannot run on (Fleet's set next boot, or an upgrade to an older image)
+does not commit its slot: the next reboot boots the other slot again,
+however long the node has been up. To stay, put the snapshot back and
+then commit the slot (**Approve trial**). Releases before 1.1.2 commit
+such a slot by themselves after about 15 minutes. Either way the node's
+"control plane not converged" note in Fleet says that the release cannot
+run on the database.
+
 **What is not covered.** The trial-boot auto-revert (step 8 above)
 happens on the host with no operator involved, so nothing can refuse
 it. Nothing restores the database automatically yet.
@@ -4069,8 +4096,11 @@ back to the older release that keeps the appliance:
    and everything written since the snapshot is gone. A backup taken now
    keeps the way forward open.
 2. Roll back with the acknowledgement, as above
-   (`acknowledge_schema_rollback: true`). The older slot boots, and its
-   api, worker and beat wait for a schema they can read.
+   (`acknowledge_schema_rollback: true`), or answer **Yes** at the
+   console. The older slot boots, and its api, worker and beat wait for a
+   schema they can read. If the slot was only armed for one boot (set
+   next boot, or an upgrade to an older image), commit it after step 4
+   (**Approve trial**).
 3. Once the older slot has booted, call
    `POST /api/v1/backup/pre-upgrade-snapshot/put-back` as a superadmin
    from the console that is still serving, with
@@ -4100,12 +4130,38 @@ usual. A rolling upgrade stopped this way can leave a node cordoned, as an
 operator's Abort can; uncordon it by hand. If the drop itself fails, the restore
 still completes and its warnings say to check Fleet before you reboot.
 
-Cluster membership is **not** covered: an archive taken while a promote, a
-demote or a node replacement was under way still asks for it, so check Fleet
-after restoring such an archive. It is the release that
-**runs** the restore that does this, so after a put-back served by 1.1.1 or
-earlier, cancel the scheduled upgrade in Fleet and check the next boot slot
-before you reboot.
+**Cluster membership stays as it is now (#6256).** Which nodes are in the
+control plane is a fact about the nodes, not configuration, so a restore does
+not take it from the archive. Without this, an archive taken during a demote
+told a healthy member to leave and wipe itself, and one taken during a node
+replacement told the seed to evict it.
+
+- An appliance this install already has keeps its current membership, whatever
+  the archive says: member or not, and a promote, demote or replacement that
+  was under way when you restored. The warnings name each node whose role in
+  the archive differs, and each change the archive held as pending.
+- An appliance only the archive has loses its pending promote, demote or
+  replacement. If this install has a formed control plane, it is not restored
+  as a member of it; a node that is one after all is taken back on its next
+  heartbeat.
+- With no cluster to compare with (a fresh appliance, or a lost database) the
+  archive's members stay members, so the database is not sized down on a guess.
+  They count towards the control-plane size and quorum, and the database is
+  asked for a copy on each, so on a rebuilt single node the extra pods stay
+  pending. The warnings name them. **Replace** on a row in Fleet takes a node
+  that no longer exists out of the count, but the database keeps asking for its
+  copy until another appliance is promoted in its place. If the archive has
+  synchronous replication turned on, the database stops accepting writes until
+  a standby exists, and nothing in the web UI can undo it. The archive's seed,
+  under a hostname this install does not use, is named too: it stays recorded as
+  the seed, and Fleet can neither replace nor revoke it.
+- While a restore runs, supervisor heartbeats are answered 503 and retried, so
+  no node is told a control-plane size worked out from a half-restored table.
+
+It is the release that **runs** the restore that does all of this, so after a
+put-back served by 1.1.1 or earlier, cancel the scheduled upgrade in Fleet,
+check the next boot slot before you reboot, and check the control plane in
+Fleet if the upgrade was scheduled while a promote, demote or replacement ran.
 
 The put-back answers 409 with a `code` unless every one of these holds:
 `no_pre_upgrade_snapshot`, `pre_upgrade_snapshot_incomplete`,
