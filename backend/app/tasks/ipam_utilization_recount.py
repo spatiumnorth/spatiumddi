@@ -51,6 +51,7 @@ from app.services.ipam.utilization import (
     block_allocated,
     block_subnet_contribution_sql,
     block_utilization_percent,
+    disable_jit_for_transaction,
 )
 
 logger = structlog.get_logger(__name__)
@@ -150,6 +151,7 @@ async def _recount_blocks(db: AsyncSession) -> int:
     # non-deleted subnets only), the same expression as the router's
     # recursive CTE, which guards ``s.deleted_at IS NULL``.
     subtree: dict[str, int] = {key: 0 for key in current}
+    await disable_jit_for_transaction(db)
     for bid, direct in (
         await db.execute(
             text(

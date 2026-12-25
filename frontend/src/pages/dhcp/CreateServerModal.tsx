@@ -99,13 +99,30 @@ function ServerModalForm({
     message: string;
   } | null>(null);
 
-  const hasExistingCreds = !!server?.has_credentials;
+  // A driver switch drops the stored credential, so the new driver has none.
+  const hasExistingCreds =
+    !!server?.has_credentials && server.driver === driver;
 
+  // The port WinRM will use: the typed one, else the default for TLS.
+  const winEffectivePort = (port: string, useTls: boolean) =>
+    parseInt(port, 10) || (useTls ? 5986 : 5985);
   // #4135 — a moved host / port needs the stored credential entered again
   // (or cleared).
   const reask = useCredentialReask(
-    { host, port },
-    server && { host: server.host, port: server.port },
+    {
+      host,
+      port,
+      ...(winSeed && driver === "windows_dhcp"
+        ? { winrmPort: winEffectivePort(winPort, winUseTLS) }
+        : {}),
+    },
+    server && {
+      host: server.host,
+      port: server.port,
+      ...(winSeed && driver === "windows_dhcp"
+        ? { winrmPort: winEffectivePort(winSeed.port, winSeed.useTls) }
+        : {}),
+    },
     () => {
       setFgToken("");
       setWinPassword("");
@@ -136,49 +153,37 @@ function ServerModalForm({
 
   const testMut = useMutation({
     mutationFn: () => {
-      // Two modes — mirrors the backend endpoints:
-      //  * Plaintext form values (pre-save probe before the user hits Save).
-      //  * server_id-only (use stored Fernet-encrypted creds; only makes
-      //    sense when editing a server that already has creds and the
-      //    user hasn't typed new ones).
+      // The settings as the dialog shows them. A blank secret (or WinRM user
+      // name) is left out, so the API fills it from the stored credential
+      // named by ``server_id``, and asks for the secret where that may not be
+      // sent to this address (#6300).
+      const stored =
+        editing && hasExistingCreds ? { server_id: server!.id } : {};
       if (driver === "fortigate") {
-        const useStored = editing && hasExistingCreds && !fgToken;
-        if (useStored) {
-          return dhcpApi.testFortigateCredentials({
-            host,
-            port: parseInt(port, 10) || 443,
-            server_id: server!.id,
-          });
-        }
         return dhcpApi.testFortigateCredentials({
           host,
           port: parseInt(port, 10) || 443,
           credentials: {
-            api_token: fgToken,
+            ...(fgToken ? { api_token: fgToken } : {}),
             vdom: fgVdom || "root",
             verify_tls: fgVerifyTLS,
             ...(fgCaBundle.trim() ? { ca_bundle_pem: fgCaBundle.trim() } : {}),
           },
+          ...stored,
         });
       }
-      const useStored =
-        editing && hasExistingCreds && !winPassword && !winUsername;
-      if (useStored) {
-        return dhcpApi.testWindowsCredentials({
-          host,
-          server_id: server!.id,
-        });
-      }
+      const creds: Partial<WindowsDHCPCredentials> = winrmSettingsPayload({
+        port: winPort,
+        transport: winTransport ?? "ntlm",
+        useTls: winUseTLS,
+        verifyTls: winVerifyTLS,
+      });
+      if (winUsername) creds.username = winUsername;
+      if (winPassword) creds.password = winPassword;
       return dhcpApi.testWindowsCredentials({
         host,
-        credentials: {
-          username: winUsername,
-          password: winPassword,
-          winrm_port: parseInt(winPort, 10) || 5985,
-          transport: winTransport,
-          use_tls: winUseTLS,
-          verify_tls: winVerifyTLS,
-        },
+        credentials: creds,
+        ...stored,
       });
     },
     onSuccess: setTestResult,
@@ -589,13 +594,14 @@ function ServerModalForm({
                 disabled={
                   testMut.isPending ||
                   !host ||
+                  mustEnterFgToken ||
                   (!fgToken && !(editing && hasExistingCreds))
                 }
                 className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
               >
                 {testMut.isPending ? "Testing…" : "Test Connection"}
               </button>
-              {editing && hasExistingCreds && !fgToken && (
+              {editing && hasExistingCreds && !mustEnterFgToken && !fgToken && (
                 <span className="text-[11px] text-muted-foreground">
                   will use stored token
                 </span>
@@ -902,21 +908,28 @@ function ServerModalForm({
                 disabled={
                   testMut.isPending ||
                   !host ||
-                  // Either the form has fresh creds, or we'll fall through
-                  // to server_id (which only exists for an already-saved
-                  // server with has_credentials=true).
-                  (!winUsername &&
-                    !(editing && hasExistingCreds && !winPassword))
+                  mustEnterWinPassword ||
+                  // Either the form has fresh creds, or the stored ones fill
+                  // the blanks (only for an already-saved server with
+                  // has_credentials=true).
+                  (!winUsername && !(editing && hasExistingCreds))
                 }
                 className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
               >
                 {testMut.isPending ? "Testing…" : "Test Connection"}
               </button>
-              {editing && hasExistingCreds && !winUsername && !winPassword && (
-                <span className="text-[11px] text-muted-foreground">
-                  will use stored credentials
-                </span>
-              )}
+              {editing &&
+                hasExistingCreds &&
+                !mustEnterWinPassword &&
+                !(winUsername && winPassword) && (
+                  <span className="text-[11px] text-muted-foreground">
+                    {winUsername
+                      ? "will use the stored password"
+                      : winPassword
+                        ? "will use the stored user name"
+                        : "will use stored credentials"}
+                  </span>
+                )}
               {testResult && (
                 <span
                   role={testResult.ok ? "status" : "alert"}

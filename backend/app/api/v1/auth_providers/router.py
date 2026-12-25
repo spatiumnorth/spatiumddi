@@ -25,6 +25,7 @@ from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
 from app.core.auth.backup_list import split_backup_list
 from app.core.auth.ldap import test_connection as ldap_test_connection
+from app.core.auth.number_config import number_field_errors
 from app.core.auth.oidc import invalidate_caches as oidc_invalidate_caches
 from app.core.auth.oidc import probe_discovery as oidc_probe_discovery
 from app.core.auth.radius import test_connection as radius_test_connection
@@ -183,6 +184,13 @@ async def _get_provider_or_404(db: DB, provider_id: uuid.UUID) -> AuthProvider:
     return p
 
 
+def _refuse_bad_numbers(provider_type: str, config: dict[str, Any]) -> None:
+    """422 naming each number setting that sign-in could not use (#6302)."""
+    errors = number_field_errors(provider_type, config)
+    if errors:
+        raise HTTPException(status_code=422, detail="; ".join(errors))
+
+
 # ── Provider endpoints ────────────────────────────────────────────────────────
 
 
@@ -220,6 +228,7 @@ async def create_provider(body: ProviderCreate, db: DB, user: SuperAdmin) -> Pro
     existing = await db.execute(select(AuthProvider).where(AuthProvider.name == body.name))
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(status_code=409, detail="A provider with that name already exists")
+    _refuse_bad_numbers(body.type, body.config)
 
     provider = AuthProvider(
         name=body.name.strip(),
@@ -299,6 +308,26 @@ _SECRET_DESTINATION_KEYS = (
 )
 
 
+def _secret_port(provider_type: str, config: dict[str, Any]) -> Any:
+    """The port sign-in sends the stored secret to: the configured one, else
+    the type's default (as ``core/auth`` reads it). ``None`` for a type whose
+    config has no port of its own."""
+    defaults = {
+        "ldap": 636 if config.get("use_ssl", True) else 389,
+        "radius": 1812,
+        "tacacs": 49,
+    }
+    if provider_type not in defaults:
+        return None
+    raw = config.get("port")
+    if raw is None:
+        return defaults[provider_type]
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
 #: The LDAP config keys behind each TLS setting, for the refusal text.
 _LDAP_TLS_KEYS = {
     "use_tls": "use_ssl / start_tls",
@@ -323,6 +352,7 @@ async def update_provider(
     provider = await _get_provider_or_404(db, provider_id)
 
     if body.config is not None:
+        _refuse_bad_numbers(provider.type, body.config)
         # Config is replaced whole. The stored bind password / client secret /
         # shared secret goes with the server it was entered for.
         old_cfg = provider.config or {}
@@ -345,6 +375,14 @@ async def update_provider(
                 secrets={"secrets": provider.secrets_encrypted},
                 labels=_LDAP_TLS_KEYS,
             )
+        # After the TLS rule, so turning TLS off is named as that even where
+        # it also moves the default port.
+        require_secret_with_destination_change(
+            SimpleNamespace(port=_secret_port(provider.type, old_cfg)),
+            {"port": _secret_port(provider.type, body.config), "secrets": body.secrets},
+            destination=("port",),
+            secrets={"secrets": provider.secrets_encrypted},
+        )
 
     changes: dict[str, Any] = {}
     if body.name is not None and body.name != provider.name:

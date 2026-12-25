@@ -126,9 +126,11 @@ const SECRETS_EXAMPLES: Record<AuthProviderType, string> = {
 }`,
 };
 
+// No ``port``: the structured form spreads these under the stored config, and
+// without one sign-in takes 389 or 636 by ``use_ssl`` (#6301). The box shows
+// that; the config gets a port only when somebody types one.
 const LDAP_DEFAULTS = {
   host: "",
-  port: 636,
   backup_hosts: "",
   use_ssl: true,
   start_tls: false,
@@ -188,6 +190,38 @@ const TACACS_DEFAULTS = {
 
 type ModalMode = "create" | "edit";
 
+// A number setting of a password provider. An emptied box stays empty while it
+// has the focus, so that a new number can be typed; the config then has no
+// value for it, which sign-in reads as the default (#6302). It never writes 0
+// for an empty box: the API refuses that.
+function ConfigNumberInput({
+  id,
+  value,
+  className,
+  onChange,
+}: {
+  id: string;
+  value: unknown;
+  className: string;
+  onChange: (value: number | undefined) => void;
+}) {
+  const [cleared, setCleared] = useState(false);
+  return (
+    <input
+      id={id}
+      type="number"
+      value={cleared ? "" : String(value ?? "")}
+      onChange={(e) => {
+        const typed = e.target.value;
+        setCleared(!typed);
+        onChange(typed ? Number(typed) : undefined);
+      }}
+      onBlur={() => setCleared(false)}
+      className={className}
+    />
+  );
+}
+
 // The config keys that decide where a provider's stored secret is sent (#4135).
 const SECRET_DESTINATION_KEYS = [
   "host",
@@ -197,7 +231,23 @@ const SECRET_DESTINATION_KEYS = [
   "discovery_url",
 ];
 
-function destinationOf(configJson: string): Record<string, unknown> | null {
+// The port sign-in uses when the config carries none, per type, as the API
+// reads it. LDAP's depends on ``use_ssl`` (absent means on).
+function secretPortOf(
+  type: AuthProviderType,
+  cfg: Record<string, unknown>,
+): unknown {
+  const ssl = cfg.use_ssl === undefined || !!cfg.use_ssl;
+  const fallback = { ldap: ssl ? 636 : 389, radius: 1812, tacacs: 49 }[
+    type as "ldap" | "radius" | "tacacs"
+  ];
+  return fallback === undefined ? "" : (cfg.port ?? fallback);
+}
+
+function destinationOf(
+  configJson: string,
+  type: AuthProviderType,
+): Record<string, unknown> | null {
   let cfg: Record<string, unknown>;
   try {
     cfg = JSON.parse(configJson || "{}") ?? {};
@@ -206,9 +256,12 @@ function destinationOf(configJson: string): Record<string, unknown> | null {
   }
   // The structured fields write the backup lists as newline-joined text where
   // the stored config may hold arrays or nothing.
-  return Object.fromEntries(
-    SECRET_DESTINATION_KEYS.map((k) => [k, destinationText(k, cfg[k])]),
-  );
+  return {
+    ...Object.fromEntries(
+      SECRET_DESTINATION_KEYS.map((k) => [k, destinationText(k, cfg[k])]),
+    ),
+    port: String(secretPortOf(type, cfg) ?? "").trim(),
+  };
 }
 
 /** An LDAP config's TLS settings, as the API compares them. */
@@ -356,8 +409,7 @@ function LdapConfigFields({
       return { ...LDAP_DEFAULTS };
     }
   }, [form.config_json]);
-
-  function setCfg(patch: Partial<typeof LDAP_DEFAULTS>) {
+  function setCfg(patch: Partial<typeof LDAP_DEFAULTS> & { port?: number }) {
     const next = { ...cfg, ...patch };
     setForm((prev) => ({
       ...prev,
@@ -387,11 +439,10 @@ function LdapConfigFields({
           <label htmlFor="auth-providers-port" className={label}>
             Port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-port"
-            type="number"
-            value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            value={secretPortOf("ldap", cfg)}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1003,11 +1054,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-auth-port" className={label}>
             Auth port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-auth-port"
-            type="number"
             value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1035,11 +1085,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-timeout-seconds" className={label}>
             Timeout (seconds)
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-timeout-seconds"
-            type="number"
             value={cfg.timeout}
-            onChange={(e) => setCfg({ timeout: Number(e.target.value) || 0 })}
+            onChange={(timeout) => setCfg({ timeout })}
             className={input}
           />
         </div>
@@ -1047,11 +1096,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-retries" className={label}>
             Retries
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-retries"
-            type="number"
             value={cfg.retries}
-            onChange={(e) => setCfg({ retries: Number(e.target.value) || 0 })}
+            onChange={(retries) => setCfg({ retries })}
             className={input}
           />
         </div>
@@ -1174,11 +1222,10 @@ function TacacsConfigFields({
           <label htmlFor="auth-providers-port-2" className={label}>
             Port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-port-2"
-            type="number"
             value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1205,11 +1252,10 @@ function TacacsConfigFields({
         <label htmlFor="auth-providers-timeout-seconds-2" className={label}>
           Timeout (seconds)
         </label>
-        <input
+        <ConfigNumberInput
           id="auth-providers-timeout-seconds-2"
-          type="number"
           value={cfg.timeout}
-          onChange={(e) => setCfg({ timeout: Number(e.target.value) || 0 })}
+          onChange={(timeout) => setCfg({ timeout })}
           className={input}
         />
       </div>
@@ -1839,7 +1885,7 @@ function ProviderModal({
   // Invalid JSON while typing keeps the last valid destination, so a stray
   // brace does not read as "moved".
   const lastDestination = useRef<Record<string, unknown>>({});
-  const parsedDestination = destinationOf(form.config_json);
+  const parsedDestination = destinationOf(form.config_json, form.type);
   if (parsedDestination) lastDestination.current = parsedDestination;
   const storedTls =
     mode === "edit" && form.type === "ldap"
@@ -1851,7 +1897,7 @@ function ProviderModal({
   const formTls = lastTls.current;
   const reask = useCredentialReask(
     lastDestination.current,
-    mode === "edit" ? destinationOf(initial.config_json) : null,
+    mode === "edit" ? destinationOf(initial.config_json, initial.type) : null,
     (moved) =>
       setForm((prev) => ({
         ...prev,

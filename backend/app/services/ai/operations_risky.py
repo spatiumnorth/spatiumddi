@@ -75,6 +75,7 @@ from app.services.ai.operations import (
     register,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.lock_order import lock_ipam_spaces
 from app.services.log_stream_forward import prune_filter_ids
 
 logger = structlog.get_logger(__name__)
@@ -883,6 +884,9 @@ async def _apply_delete_block(
 
     if args.permanent:
         ensure_superadmin_step(user, "A permanent block delete")
+        # A create or an import still running has rows the check below cannot
+        # see yet, and the delete would take or deadlock with them (#6312).
+        await lock_ipam_spaces(db, [block.space_id])
         detail = await _block_not_empty_detail(db, args.block_id, block.network)
         if detail is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
@@ -1112,6 +1116,7 @@ async def _apply_delete_space(
 
     if args.permanent:
         ensure_superadmin_step(user, "A permanent space delete")
+        await lock_ipam_spaces(db, [args.space_id])  # as for a block
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
         if detail is None:
             # The RESTRICT foreign key would otherwise surface as a 500 (#5817).

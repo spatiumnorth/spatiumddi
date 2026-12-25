@@ -88,6 +88,7 @@ from app.services.backup.rewrap import (
     rewrap_secrets,
 )
 from app.services.backup.targets.base import PRE_RESTORE_KEEP_LAST_N, PRE_RESTORE_PREFIX
+from app.services.domain_refresh import forget_unanswered_dnssec
 
 logger = structlog.get_logger(__name__)
 
@@ -1563,6 +1564,14 @@ async def _apply_backup_restore_inner(
         await drop_readded_unmapped_columns(db_url)
     except Exception as exc:  # noqa: BLE001
         logger.error("backup_restore_unmapped_columns_drop_failed", error=str(exc))
+
+    # #6255 — an older archive stores "unsigned" for domains nothing had
+    # looked up. Non-fatal; a put-back restores an older schema.
+    if not put_back and (restored_tables is None or "domain" in restored_tables):
+        try:
+            await forget_unanswered_dnssec(db_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("backup_restore_domain_dnssec_reset_failed", error=str(exc))
 
     # #6036 — a forwarding target's stored delivery result is the archive's,
     # not this install's. Non-fatal; a put-back restores an older schema.

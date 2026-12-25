@@ -16,13 +16,14 @@ import time
 
 import structlog
 
+from . import lease_sync
 from .bootstrap import ensure_token
 from .config import AgentConfig
 from .dhcp_fingerprint import DhcpFingerprintShipper
 from .discover_watch import DiscoverWatchController
 from .rogue_probe import RogueProbeShipper
 from .ha_status import HAStatusPoller
-from .iface_watch import InterfaceAddressWatcher
+from .iface_watch import InterfaceAddressWatcher, SkippedSocketWatcher
 from .heartbeat import HeartbeatClient
 from .leases import LeaseWatcher
 from .log_shipper import LogShipper
@@ -95,6 +96,10 @@ def run(cfg: AgentConfig) -> int:
     if tls_warning:
         log.warning("control_plane_tls", detail=tls_warning)
 
+    # #6347 — before the bootstrap, which can wait on the control plane while
+    # Kea is already writing leases.
+    lease_sync.start((cfg.kea_lease_file, cfg.kea_lease_file_v6))
+
     _agent_id, token = ensure_token(cfg)
     token_ref = [token]
 
@@ -150,6 +155,14 @@ def run(cfg: AgentConfig) -> int:
     # #4428 — Kea binds a socket per interface address at load time and never
     # again; re-open them when a served interface's address changes.
     iface_watch = InterfaceAddressWatcher(cfg.kea_config_path, syncer.reopen_sockets)
+    # #6154 — and the interfaces Kea skipped as down when it last loaded one.
+    skipped_watch = SkippedSocketWatcher(
+        {
+            "dhcp4": (cfg.kea_control_socket, cfg.kea_config_path),
+            "dhcp6": (cfg.kea_control_socket_v6, cfg.kea_config_path_v6),
+        },
+        syncer.add_interface,
+    )
     leases = LeaseWatcher(cfg, token_ref, heartbeat, spool=spools.get("lease_events"))
     heartbeat.pending_provider = leases.pending_status
     metrics = MetricsPoller(cfg, token_ref, spool=spools.get("metrics"))
@@ -212,6 +225,7 @@ def run(cfg: AgentConfig) -> int:
         threading.Thread(target=ha_poller.run, name="ha-status", daemon=True),
         threading.Thread(target=peer_watcher.run, name="peer-resolve", daemon=True),
         threading.Thread(target=iface_watch.run, name="iface-watch", daemon=True),
+        threading.Thread(target=skipped_watch.run, name="skipped-watch", daemon=True),
         threading.Thread(target=metrics.run, name="metrics", daemon=True),
         threading.Thread(target=log_shipper.run, name="log-shipper", daemon=True),
     ]
@@ -257,6 +271,7 @@ def run(cfg: AgentConfig) -> int:
         ha_poller.stop()
         peer_watcher.stop()
         iface_watch.stop()
+        skipped_watch.stop()
         metrics.stop()
         log_shipper.stop()
         if fingerprint_shipper is not None:

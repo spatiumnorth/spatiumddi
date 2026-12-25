@@ -174,7 +174,13 @@ async def test_apply_still_refuses_a_cname_alias_at_the_name(db_session: AsyncSe
     ip.hostname = "www"
     await _drop_host_rows(db_session, ip)
     report = await compute_subnet_dns_drift(db_session, subnet.id)
-    errors = await _apply_report(db_session, subnet, report)
+    # #6090 — listed with the reason rather than offered and refused each run.
+    assert _fwd_missing(report) == []
+    assert [b.ip_id for b in report.blocked] == [ip.id]
+    assert await _apply_report(db_session, subnet, report) == []
+    # Asked for outright, the apply still refuses.
+    body = DnsSyncCommitRequest(create_for_ip_ids=[ip.id])
+    _c, _u, _d, errors = await _apply_dns_sync(db_session, body, restrict_subnet_id=subnet.id)
     assert len(errors) == 1 and "CNAME alias" in errors[0]
 
 

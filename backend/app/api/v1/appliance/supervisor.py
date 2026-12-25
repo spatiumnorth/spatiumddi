@@ -186,6 +186,7 @@ from app.services.appliance.removable import (
 )
 from app.services.appliance.resolver import resolver_bundle
 from app.services.appliance.slot import (
+    INCOMPLETE_SLOT_VERSION,
     frrk8s_hold_active,
     release_lacks_frrk8s_external,
     set_frrk8s_hold,
@@ -221,7 +222,7 @@ from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
 from app.services.host_timezone import canonical_host_timezone
 from app.services.upgrades import shared_tags as upgrade_shared_tags
 from app.services.upgrades.safety import assert_no_upgrade_in_flight
-from app.services.upgrades.schema_rollback import check_release_can_run
+from app.services.upgrades.schema_rollback import check_release_can_run, explain_not_converged
 from app.services.upgrades.schema_rollback import enforce as enforce_schema_rollback
 
 logger = structlog.get_logger(__name__)
@@ -3227,7 +3228,10 @@ async def _supervisor_heartbeat(
         # Issue #183 Phase 4 — supervisor's local-k3s health summary.
         # Same overwrite-verbatim shape as role_health. Empty dict
         # is a meaningful signal (legacy compose; clear stale state).
-        row.cluster_health = dict(body.cluster_health)
+        # #6321 — a rolled-back slot's own firstboot cannot say why.
+        row.cluster_health = await explain_not_converged(
+            db, dict(body.cluster_health), row.installed_appliance_version
+        )
     if body.host_interfaces is not None:
         # #59 — host NICs for the appliance-vantage capture picker.
         # Overwrite verbatim (the supervisor sends the current host set
@@ -3664,35 +3668,41 @@ async def _supervisor_heartbeat(
         ):
             row.frrk8s_hold_boot_id = body.boot_id
         row.desired_default_slot = None
+        row.trial_approval = None
+
+    _expire_trial_approval(db, row, body.boot_id)
 
     # #5971 — a switch accepted after the upgrade was scheduled but before the
     # host reported its apply. The apply undoes it, so it never reads as landed
     # and would be fired again once the new image is in, skipping its trial.
-    if _slot_write_running(row):
-        dropped_switch = _drop_superseded_switch(row)
-        if dropped_switch:
-            logger.warning(
-                "appliance_slot_switch_superseded",
-                appliance_id=str(row.id),
-                hostname=row.hostname,
-                dropped=dropped_switch,
+    # #6071 — and one to a slot whose image write did not complete: the host
+    # refuses it, and after the next write it would skip the new trial.
+    dropped_switch = _drop_superseded_switch(row) if _slot_write_running(row) else {}
+    dropped_switch.update(_drop_switch_to_incomplete_slot(row))
+    if dropped_switch:
+        logger.warning(
+            "appliance_slot_switch_superseded",
+            appliance_id=str(row.id),
+            hostname=row.hostname,
+            dropped=dropped_switch,
+        )
+        db.add(
+            AuditLog(
+                user_id=None,
+                user_display_name=row.hostname,
+                auth_source="supervisor",
+                action="appliance.slot_switch_superseded",
+                resource_type="appliance",
+                resource_id=str(row.id),
+                resource_display=row.hostname,
+                result="failed",
+                new_value={
+                    "dropped_slot_switch": dropped_switch,
+                    "detail": "the node's OS upgrade is overwriting that slot, or a write to "
+                    "it did not complete",
+                },
             )
-            db.add(
-                AuditLog(
-                    user_id=None,
-                    user_display_name=row.hostname,
-                    auth_source="supervisor",
-                    action="appliance.slot_switch_superseded",
-                    resource_type="appliance",
-                    resource_id=str(row.id),
-                    resource_display=row.hostname,
-                    result="failed",
-                    new_value={
-                        "dropped_slot_switch": dropped_switch,
-                        "detail": "the node's OS upgrade is overwriting that slot",
-                    },
-                )
-            )
+        )
 
     # #1446 — retire reboot_requested on PROOF it landed, not on a clock.
     # It used to clear 15 s after the stamp. A node with an upgrade staged
@@ -8644,6 +8654,7 @@ async def schedule_appliance_set_next_boot(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
     _check_appliance_slot_action_allowed(row)
     _refuse_switch_to_slot_being_written(row, body.slot)
+    _refuse_switch_to_incomplete_slot(row, body.slot)
     schema_check = await _schema_check_for_slot(db, row, body)
     row.desired_next_boot_slot = body.slot
     db.add(
@@ -8682,6 +8693,72 @@ def _slot_write_running(row: Appliance) -> bool:
     in-flight one with no stamp never does (neither side can age it), so
     trusting it would bar the operator from switching slots for good."""
     return row.last_upgrade_state_at is not None and host_upgrade_activity(row) == "applying"
+
+
+def _slot_version(row: Appliance, slot: str) -> str | None:
+    return row.slot_a_version if slot == "slot_a" else row.slot_b_version
+
+
+def _drop_switch_to_incomplete_slot(row: Appliance) -> dict[str, str]:
+    """#6071 — clear a pending switch to a slot reported as incompletely
+    written. Returns what was dropped, for the audit row."""
+    dropped: dict[str, str] = {}
+    for column in ("desired_default_slot", "desired_next_boot_slot"):
+        slot = getattr(row, column)
+        if (
+            slot is not None
+            and slot != row.current_slot
+            and _slot_version(row, slot) == INCOMPLETE_SLOT_VERSION
+        ):
+            dropped[column] = slot
+            setattr(row, column, None)
+    return dropped
+
+
+def _refuse_switch_to_incomplete_slot(row: Appliance, slot: str) -> None:
+    """#6071 — a half-written slot is neither a default nor a trial target."""
+    if slot != row.current_slot and _slot_version(row, slot) == INCOMPLETE_SLOT_VERSION:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"The last image write to {slot} did not complete. Run an OS upgrade to "
+            "write it again.",
+        )
+
+
+def _expire_trial_approval(db: AsyncSession, row: Appliance, boot_id: str | None) -> None:
+    """#6074 — a trial approval the node has not carried out stays pending only
+    while that trial runs. Once the node left the slot, rebooted, or the slot
+    was rewritten, it is dropped: it must never commit a different trial."""
+    slot = row.desired_default_slot
+    approval = row.trial_approval
+    if slot is None or approval is None:
+        row.trial_approval = None
+        return
+    approved_boot = approval.get("boot_id")
+    version = approval.get("version")
+    if not (
+        row.current_slot != slot
+        or (approved_boot and boot_id and boot_id != approved_boot)
+        or (version and _slot_version(row, slot) != version)
+    ):
+        if not approved_boot and boot_id:
+            row.trial_approval = {**approval, "boot_id": boot_id}
+        return
+    row.desired_default_slot = None
+    row.trial_approval = None
+    db.add(
+        AuditLog(
+            user_id=None,
+            user_display_name=row.hostname,
+            auth_source="supervisor",
+            action="appliance.trial_approval_expired",
+            resource_type="appliance",
+            resource_id=str(row.id),
+            resource_display=row.hostname,
+            result="failed",
+            new_value={"slot": slot, "version": version},
+        )
+    )
 
 
 def _drop_superseded_switch(row: Appliance) -> dict[str, str]:
@@ -8777,8 +8854,15 @@ async def schedule_appliance_set_default_slot(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
     _check_appliance_slot_action_allowed(row)
     _refuse_switch_to_slot_being_written(row, body.slot)
+    _refuse_switch_to_incomplete_slot(row, body.slot)
     schema_check = await _schema_check_for_slot(db, row, body)
     row.desired_default_slot = body.slot
+    # #6074 — an approval of the running trial is bound to that trial.
+    row.trial_approval = (
+        {"version": _slot_version(row, body.slot), "boot_id": None}
+        if body.slot == row.current_slot and row.is_trial_boot
+        else None
+    )
     # #5702 — pointing the default somewhere else retires a hold left by an
     # earlier, unrebooted switch, whether the column one left by a set-default
     # or the marker file left by ``slot-upgrade/rollback``; the heartbeat

@@ -57,7 +57,7 @@ from app.services.dhcp.device_policy import (
     compile_device_policy,
     load_fingerprint_snapshot,
 )
-from app.services.dhcp.ha_members import kea_ha_members
+from app.services.dhcp.ha_members import kea_ha_members, kea_peer_names
 from app.services.dhcp.ha_peer_auth import current_peer_credential
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
@@ -68,6 +68,7 @@ from app.services.dhcp.option_validation import (
     vendor_class_match_renderable,
     vendor_class_match_test,
 )
+from app.services.dhcp.pool_ranges import cut_pools
 from app.services.dhcp.radvd import (
     build_ra_config,
     render_radvd_conf,
@@ -94,7 +95,8 @@ async def _resolve_failover(
     that carry an ``ha_peer_url`` (``services/dhcp/ha_members``). The
     ``peers`` array carries an entry for every such participant regardless
     of this server's role; ``this_server_name`` tells Kea which one is
-    "us". Non-Kea servers in the group (e.g. Windows DHCP read-only)
+    "us". Both are the names Kea can take (``kea_peer_names``, #6272), not
+    always the server's own. Non-Kea servers in the group (e.g. Windows DHCP read-only)
     are ignored for HA purposes — Kea HA only speaks to Kea.
 
     Kea's ``libdhcp_ha.so`` requires ``this-server-name`` to match an
@@ -124,6 +126,7 @@ async def _resolve_failover(
     if not any(s.id == server.id for s in kea_peers):
         return None
 
+    names = kea_peer_names(kea_peers)
     secondary_role = "standby" if group.mode == "hot-standby" else "secondary"
     peers: list[dict] = []
     for index, peer in enumerate(kea_peers):
@@ -135,7 +138,7 @@ async def _resolve_failover(
             role = "backup"
         peers.append(
             {
-                "name": peer.name,
+                "name": names[peer.id],
                 "url": peer.ha_peer_url,
                 "role": role,
                 "auto-failover": group.auto_failover,
@@ -158,7 +161,7 @@ async def _resolve_failover(
         channel_id=str(group.id),
         channel_name=group.name,
         mode=group.mode,
-        this_server_name=server.name,
+        this_server_name=names[server.id],
         peers=tuple(peers),
         heartbeat_delay_ms=group.heartbeat_delay_ms,
         max_response_delay_ms=group.max_response_delay_ms,
@@ -342,7 +345,7 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         if subnet is None:
             continue
         subnet_cidr = str(subnet.network) if subnet.network else ""
-        pools = tuple(
+        stored_pools = tuple(
             PoolDef(
                 start_ip=str(p.start_ip),
                 end_ip=str(p.end_ip),
@@ -357,12 +360,19 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
             )
             for p in sc.pools
         )
+        # #6198 — cut here and not only in the renderers, so an agent older
+        # than the control plane (and an HA partner of a newer one) does not
+        # lease from an excluded range.
+        pools = tuple(cut_pools(stored_pools))
         statics = tuple(
             StaticAssignmentDef(
                 ip_address=str(s.ip_address),
                 mac_address=str(s.mac_address) if s.mac_address is not None else None,
                 hostname=s.hostname or "",
-                client_id=s.client_id,
+                # #6199 — one identifier per reservation. Dropped here too, so
+                # an agent older than the renderer fix gets a config Kea loads,
+                # and the ETag moves off a bundle it has already refused.
+                client_id=None if s.mac_address is not None else s.client_id,
                 options_override=canonical_domain_options(s.options_override) or None,
                 duid=getattr(s, "duid", None),
             )
@@ -560,15 +570,15 @@ def _incremental_block(
         return {"ok": True, "role": "standalone", "partner_applied_subnet_ids": None}
     if group is None or failover.mode != "hot-standby" or len(failover.peers) != 2:
         return None
-    partner_name = next((p["name"] for p in failover.peers if p["name"] != server.name), None)
-    partner = next((s for s in group.servers if s.name == partner_name), None)
+    participants = kea_ha_members(group.mode, group.servers).participants
+    partner = next((s for s in participants if s.id != server.id), None)
     if partner is None or INCREMENTAL_CAPABILITY not in (partner.agent_capabilities or []):
         return None
     reported = partner.applied_subnet_ids
     seen = partner.last_health_check_at
     if reported is None or seen is None or datetime.now(UTC) - seen > PARTNER_REPORT_MAX_AGE:
         return None
-    role = next(p["role"] for p in failover.peers if p["name"] == server.name)
+    role = next(p["role"] for p in failover.peers if p["name"] == failover.this_server_name)
     return {
         "ok": True,
         "role": "primary" if role == "primary" else "standby",

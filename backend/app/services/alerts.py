@@ -580,9 +580,9 @@ RULE_TYPE_DNS_RATE_LIMIT_DROPPING = "dns_rate_limit_dropping"
 # #2889 — it also fires on ``queue_evicted``: DHCPv4 requests Kea read and
 # then evicted from its full multi-threading packet queue during a burst.
 # That is the same failure one stage later (a worker that cannot keep up
-# instead of a receive thread), it is never deliberate either, and no other
-# counter records it — ``socket_drop`` is before Kea reads, and
-# ``receive_drop`` is counted by the worker, after the queue.
+# instead of a receive thread), and it is never deliberate either. Kea 3.2.1
+# counts it in ``pkt4-receive-drop`` too, which the agent takes out of
+# ``receive_drop`` before shipping (#6297), so it is counted once.
 RULE_TYPE_DHCP_PACKETS_DROPPED = "dhcp_packets_dropped"
 
 # Issue #4737 — one client MAC sending DHCPDISCOVERs at a rate no real client
@@ -1170,6 +1170,37 @@ async def _open_subject_ids(db: AsyncSession, rule: AlertRule) -> set[str]:
 
 
 # ── Subject evaluation ─────────────────────────────────────────────────────
+
+
+async def _open_event_texts(db: AsyncSession, rule: AlertRule) -> dict[str, list[str]]:
+    """``subject_id`` → the stored texts of its unresolved event of ``rule``:
+    the message and, for an event opened before #6350, the peak beside it."""
+    from app.models.alerts import AlertEvent  # noqa: PLC0415
+
+    events = (
+        await db.execute(
+            select(AlertEvent).where(
+                AlertEvent.rule_id == rule.id,
+                AlertEvent.resolved_at.is_(None),
+                AlertEvent.subject_type != "conformity",
+            )
+        )
+    ).scalars()
+    return {
+        ev.subject_id: [ev.message, str((ev.last_observed_value or {}).get("peak_message") or "")]
+        for ev in events
+    }
+
+
+def _worst_reading(texts: list[str], pattern: str, now: int) -> int:
+    """The highest value an open event has read, this pass's ``now`` included.
+
+    For the rules that count over a trailing window (#6350): their message
+    follows the latest reading and names the worst beside it. ``pattern``
+    matches that sentence in a stored message, its groups being the reading
+    and the worst already named, so the message is the only record needed."""
+    seen = [int(n) for t in texts for m in re.finditer(pattern, t) for n in m.groups() if n]
+    return max([now, *seen])
 
 
 async def _matching_subnet_subjects(
@@ -2253,6 +2284,7 @@ async def _matching_dns_nxdomain_spike_subjects(
     if not rows:
         return []
     names = await _dns_server_names(db, [r.server_id for r in rows])
+    open_texts = await _open_event_texts(db, rule)
     win_min = int(_DNS_ANOMALY_WINDOW.total_seconds() // 60)
     matches: list[tuple[str, str, str]] = []
     for r in rows:
@@ -2264,9 +2296,16 @@ async def _matching_dns_nxdomain_spike_subjects(
         if ratio < ratio_threshold:
             continue
         name = names.get(r.server_id) or str(r.server_id)
+        worst = _worst_reading(
+            open_texts.get(str(r.server_id), []),
+            r"(\d+) NXDOMAIN responses \(\d+% of \d+ queries\) in the last \d+ min"
+            r"(?:, (\d+) at its worst)?",
+            nx,
+        )
+        at_worst = f", {worst} at its worst" if worst > nx else ""
         message = (
             f"DNS server {name} — {nx} NXDOMAIN responses ({ratio:.0f}% of {q} "
-            f"queries) in the last {win_min} min (threshold {_thr(ratio_threshold)}% / "
+            f"queries) in the last {win_min} min{at_worst} (threshold {_thr(ratio_threshold)}% / "
             f"floor {_thr(min_count)}). Possible DGA beacon, broken client, or "
             f"mistyped-search-domain storm."
         )
@@ -2309,6 +2348,7 @@ async def _matching_dns_query_rate_spike_subjects(
         return []
     prev = await _sums(prev_since, cur_since)
     names = await _dns_server_names(db, list(cur.keys()))
+    open_texts = await _open_event_texts(db, rule)
     win_min = int(_DNS_ANOMALY_WINDOW.total_seconds() // 60)
     matches: list[tuple[str, str, str]] = []
     for sid, q_cur in cur.items():
@@ -2321,15 +2361,21 @@ async def _matching_dns_query_rate_spike_subjects(
         if q_cur < threshold_val:
             continue
         name = names.get(sid) or str(sid)
+        worst = _worst_reading(
+            open_texts.get(str(sid), []),
+            r"(\d+) queries in the last \d+ min(?: \((\d+) at its worst\))?",
+            q_cur,
+        )
+        at_worst = f" ({worst} at its worst)" if worst > q_cur else ""
         if q_prev > 0:
             message = (
                 f"DNS server {name} — query-rate spike: {q_cur} queries in the "
-                f"last {win_min} min vs {q_prev} in the prior {win_min} min "
+                f"last {win_min} min{at_worst} vs {q_prev} in the prior {win_min} min "
                 f"(+{(q_cur / q_prev - 1) * 100:.0f}%, threshold +{_thr(pct)}%)."
             )
         else:
             message = (
-                f"DNS server {name} — {q_cur} queries in the last {win_min} min "
+                f"DNS server {name} — {q_cur} queries in the last {win_min} min{at_worst} "
                 f"from a cold prior window (floor {_thr(floor)})."
             )
         matches.append((str(sid), name, message))
@@ -2363,13 +2409,20 @@ async def _matching_dns_rate_limit_dropping_subjects(
     if not hits:
         return []
     names = await _dns_server_names(db, list(hits.keys()))
+    open_texts = await _open_event_texts(db, rule)
     win_min = int(_DNS_ANOMALY_WINDOW.total_seconds() // 60)
     matches: list[tuple[str, str, str]] = []
     for sid, (dropped, slipped) in hits.items():
         name = names.get(sid) or str(sid)
+        worst = _worst_reading(
+            open_texts.get(str(sid), []),
+            r"dropped (\d+) responses in the last \d+ min|, (\d+) dropped at its worst",
+            dropped,
+        )
+        at_worst = f", {worst} dropped at its worst" if worst > dropped else ""
         message = (
             f"DNS server {name} — Response Rate Limiting dropped {dropped} "
-            f"responses in the last {win_min} min ({slipped} slipped/truncated); "
+            f"responses in the last {win_min} min ({slipped} slipped/truncated){at_worst}; "
             f"the server is shedding a query flood (floor {_thr(floor)}). Investigate a "
             "possible amplification attempt or misbehaving client."
         )
@@ -2411,6 +2464,7 @@ async def _matching_dhcp_discover_flood_subjects(
         else _DHCP_DISCOVER_PER_MIN_DEFAULT
     )
     relay_macs = rule.min_free_addresses
+    open_texts = await _open_event_texts(db, rule)
     matches: list[tuple[str, str, str]] = []
     for reading in await discover_rates.list_readings(db):
         rate = reading.rate
@@ -2421,12 +2475,20 @@ async def _matching_dhcp_discover_flood_subjects(
         if rate.kind == discover_rates.KIND_MAC:
             if reading.per_minute < per_min:
                 continue
+            sid = f"mac:{server.id}:{rate.subject}"
+            per_now = round(reading.per_minute)
+            worst = _worst_reading(
+                open_texts.get(sid, []),
+                r"\((\d+)/min(?:, (\d+) at its worst)?, threshold",
+                per_now,
+            )
+            at_worst = f", {worst} at its worst" if worst > per_now else ""
             matches.append(
                 (
-                    f"mac:{server.id}:{rate.subject}",
+                    sid,
                     f"{rate.subject} — {where}",
                     f"Client {rate.subject} sent {rate.discovers} DHCPDISCOVERs in "
-                    f"{rate.window_seconds} s ({reading.per_minute:.0f}/min, threshold "
+                    f"{rate.window_seconds} s ({per_now}/min{at_worst}, threshold "
                     f"{_thr(per_min)}/min) to {where}. A real client stops once it is "
                     "offered an address; a device that does not, or one rotating its MAC, "
                     "drains the pool.",
@@ -2435,12 +2497,20 @@ async def _matching_dhcp_discover_flood_subjects(
         elif rate.kind == discover_rates.KIND_RELAY and relay_macs is not None:
             if (rate.distinct_macs or 0) < relay_macs:
                 continue
+            sid = f"relay:{server.id}:{rate.subject}"
+            macs = rate.distinct_macs or 0
+            worst = _worst_reading(
+                open_texts.get(sid, []),
+                r"for (\d+) distinct client MACs(?:, (\d+) at its worst,)? in",
+                macs,
+            )
+            at_worst = f", {worst} at its worst," if worst > macs else ""
             matches.append(
                 (
-                    f"relay:{server.id}:{rate.subject}",
+                    sid,
                     f"relay {rate.subject} — {where}",
                     f"Relay {rate.subject} forwarded DHCPDISCOVERs for {rate.distinct_macs} "
-                    f"distinct client MACs in {rate.window_seconds} s ({rate.discovers} "
+                    f"distinct client MACs{at_worst} in {rate.window_seconds} s ({rate.discovers} "
                     f"DISCOVERs, threshold {_thr(relay_macs)} MACs) to {where}. Many "
                     "MACs from one port is the signature of a MAC-rotating flood.",
                 )
@@ -2458,10 +2528,12 @@ async def _matching_dhcp_packets_dropped_subjects(
     Kea's receive buffer was full, so Kea never read them, and requests Kea
     read and then evicted from its full packet queue before its worker got
     to them. Both are loss nobody asked for, which is why a floor of one
-    packet is reasonable. ``queue_evicted`` is derived by the agent from
-    three counters (see ``spatium_dhcp_agent.intake``), reporting only an
-    eviction a second sample has confirmed, so a backlog merely in flight
-    at one read does not fire it.
+    packet is reasonable. ``queue_evicted`` is Kea's ``pkt4-queue-full``
+    where it has one, which also counts requests over Kea's parked-packet
+    limit (an HA pair with a stalled partner). On a Kea without it, the agent derives it from three
+    counters (see ``spatium_dhcp_agent.intake``), reporting only an eviction
+    a second sample has confirmed, so a backlog merely in flight at one read
+    does not fire it.
 
     **``receive_drop`` is deliberately not part of the test**, though the
     message reports it when present. Kea's ``pkt4-receive-drop`` counts
@@ -2483,7 +2555,9 @@ async def _matching_dhcp_packets_dropped_subjects(
     ``receive_drop`` always arrives from a #980 agent, so a combined test
     would read an unmeasurable server as measured-and-clean.
 
-    Open-while-true: auto-resolves once a window passes with no loss.
+    Open-while-true: auto-resolves once a window passes with less loss than
+    the floor. While open the message gives the current window's numbers and,
+    when an earlier pass read more, the worst loss beside them (#6350).
     """
     floor = (
         rule.min_free_addresses
@@ -2532,16 +2606,25 @@ async def _matching_dhcp_packets_dropped_subjects(
     ).all()
     names: dict[uuid.UUID, str] = {row[0]: row[1] for row in name_rows}
 
+    open_texts = await _open_event_texts(db, rule)
     win_min = int(_DHCP_PACKET_LOSS_WINDOW.total_seconds() // 60)
     matches: list[tuple[str, str, str]] = []
     for sid, (sock, evicted, recv, disc) in hits.items():
         name = names.get(sid) or str(sid)
+        lost = sock + evicted
+        worst = _worst_reading(
+            open_texts.get(str(sid), []),
+            r"lost (\d+) packet\(s\) in the last \d+ min(?:, (\d+) at its worst)?",
+            lost,
+        )
+        at_worst = f", {worst} at its worst" if worst > lost else ""
         if not evicted:
             # Kernel drops only — the #980 message, byte for byte, so a server
             # whose evictions are unmeasured (NULL) or measured at zero reads
             # exactly as it did before #2889.
             message = (
-                f"DHCP server {name} lost {sock} packet(s) in the last {win_min} min: "
+                f"DHCP server {name} lost {sock} packet(s) in the last {win_min} "
+                f"min{at_worst}: "
                 "the kernel discarded them because the server's receive buffer was "
                 "full, so it never read them. Usually means the node is short of "
                 f"CPU. It answered {disc} DISCOVER(s) over the same window, so every "
@@ -2555,17 +2638,22 @@ async def _matching_dhcp_packets_dropped_subjects(
                     f"{sock} discarded by the kernel because the server's receive "
                     "buffer was full, so it never read them"
                 )
+            # #6297 — ``pkt4-queue-full`` also counts Kea's parked-packet
+            # limit, which an HA pair reaches when its partner stalls, so the
+            # message must not name the queue and the CPU as the only cause.
             parts.append(
                 f"{evicted} read and then evicted from the server's full packet "
-                "queue during a burst, before its worker reached them"
+                "queue during a burst, before its worker reached them (on an HA "
+                "pair this can also be requests thrown away because too many were "
+                "already waiting for the partner to take a lease update)"
             )
             message = (
-                f"DHCP server {name} lost {sock + evicted} packet(s) in the last "
-                f"{win_min} min: {'; '.join(parts)}. Usually means the node is short "
-                f"of CPU for the load's bursts. It answered {disc} DISCOVER(s) over "
-                "the same window, so every server-side counter reads healthy — the "
-                "loss is upstream of them and costs each affected client a full "
-                "retransmit round."
+                f"DHCP server {name} lost {lost} packet(s) in the last "
+                f"{win_min} min{at_worst}: {'; '.join(parts)}. Usually means the node is short "
+                "of CPU for the load's bursts, or that an HA partner is slow to "
+                f"answer. It answered {disc} DISCOVER(s) over "
+                "the same window, so the server looks healthy by its other checks, "
+                "while each affected client pays a full retransmit round."
             )
         if recv:
             # Reported, never alerted on: this number legitimately includes
@@ -3014,21 +3102,19 @@ _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 # with no words ("[now: 58.986019]", #4720, #4934). Following is the default so
 # a new rule cannot do that by omission; a rule added here must not print a
 # time in its message (test_alert_message_follows_reading_6124). Text only:
-# delivery is by severity and dedup / closing by subject.
+# delivery is by severity and dedup / closing by subject. The rules that count
+# over a trailing window (packet loss, DNS rates, DISCOVER floods) are not
+# here: the joined digits read as the current loss (#6350), so their matchers
+# name the worst reading in words (``_worst_reading``).
 _PEAK_READING_RULES = frozenset(
     {
         RULE_TYPE_SUBNET_UTILIZATION,
         RULE_TYPE_VOICE_LEASE_COUNT_BELOW,
         RULE_TYPE_DHCP_POOL_EXHAUSTION,
         RULE_TYPE_STALE_IP_COUNT,
-        RULE_TYPE_DNS_NXDOMAIN_SPIKE,
-        RULE_TYPE_DNS_QUERY_RATE_SPIKE,
-        RULE_TYPE_DNS_RATE_LIMIT_DROPPING,
         RULE_TYPE_DNS_TUNNELING,
         RULE_TYPE_DNS_BEACONING,
         RULE_TYPE_DNS_DGA,
-        RULE_TYPE_DHCP_DISCOVER_FLOOD,
-        RULE_TYPE_DHCP_PACKETS_DROPPED,
         RULE_TYPE_DNS_MEMORY_PRESSURE,
         RULE_TYPE_NODE_PRESSURE,
         # Also: what these print while a reading is missing ("can no longer be
@@ -3576,6 +3662,10 @@ async def _evaluate_domain_transition_rule(
     for d in rows:
         subject_id = str(d.id)
         current_value = getattr(d, field_name)
+        # #6255 — NULL dnssec_signed is "no registry has answered": neither a
+        # baseline nor, against an earlier value, a change.
+        if field_name == "dnssec_signed" and current_value is None:
+            continue
         # Bool / nullable string both serialise into JSON cleanly.
         if open_by_subject.get(subject_id) is not None:
             # Already an open transition for this domain — wait it
@@ -7669,12 +7759,12 @@ async def seed_dhcp_packets_dropped_alert_rule() -> None:
     non-zero ``socket_drop`` is not an inference from a threshold, it is the
     kernel saying it threw a packet away.
 
-    #2889 added ``queue_evicted``, which IS an inference: arrivals less
-    the two counters that account for them. It joins the test anyway because
-    it is the same loss one stage later and nothing else reports it, and the
-    agent reports only an eviction a second sample has confirmed, so a backlog
-    in flight at one read does not reach this rule. Its residual false
-    positives are documented in ``docs/features/DHCP.md``.
+    #2889 added ``queue_evicted``, the same loss one stage later. Kea 3.2.1
+    counts it itself (#6297). On a Kea that does not, it IS an inference:
+    arrivals less the two counters that account for them, reported only once
+    a second sample has confirmed it, so a backlog in flight at one read does
+    not reach this rule. Its residual false positives are documented in
+    ``docs/features/DHCP.md``.
 
     "Cannot false-fire" is only true because the evaluator never reads
     ``receive_drop``. Counting ``receive_drop`` as well would make a
@@ -7713,7 +7803,9 @@ async def seed_dhcp_packets_dropped_alert_rule() -> None:
                     "Fires when the kernel discarded DHCP packets before the server "
                     "could read them — its receive buffer filled, usually because the "
                     "node is short of CPU — or when the server read DHCPv4 requests and "
-                    "then evicted them from its full packet queue during a burst. "
+                    "then evicted them from its full packet queue during a burst, "
+                    "or, on an HA pair, dropped them while too many waited for the "
+                    "partner. "
                     "Invisible to every other signal: the server "
                     "stays reachable and healthy and answers 100% of what reaches it, "
                     "while clients wait out retransmit rounds. Does NOT fire on packets "

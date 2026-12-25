@@ -27,6 +27,7 @@ from app.core.auth.oidc import build_authorize_url as oidc_authorize_url
 from app.core.auth.oidc import exchange_code as oidc_exchange_code
 from app.core.auth.radius import RADIUSServiceError, authenticate_radius
 from app.core.auth.saml import (
+    SAMLAutomaticSignInError,
     SAMLConfig,
     SAMLServiceError,
     sp_metadata_xml,
@@ -1904,11 +1905,22 @@ _ENROL_FLOW_PURPOSE = "mfa_enrol"
 _ACCOUNT_PATH = "/account"
 
 
-def _enrol_reauth_redirect(ok: bool) -> RedirectResponse:
-    """Back to the Account page. Both targets are literals: no IdP- or
-    exception-supplied string reaches the URL (CWE-601, as ``_login_error_redirect``)."""
-    target = f"{_ACCOUNT_PATH}?mfa_reauth={'ok' if ok else 'failed'}"
-    return RedirectResponse(target, status_code=302)
+# The IdP signed the user in without their doing anything: its own audit reason
+# and Account page text.
+_ENROL_AUTOMATIC_REASON = "automatic_sign_in"
+
+
+def _enrol_reauth_redirect(reason: str | None) -> RedirectResponse:
+    """Back to the Account page; ``reason`` is why the step-up failed, or None.
+    Every target is a literal: no IdP- or exception-supplied string reaches the
+    URL (CWE-601, as ``_login_error_redirect``)."""
+    if reason is None:
+        outcome = "ok"
+    elif reason == _ENROL_AUTOMATIC_REASON:
+        outcome = "automatic"
+    else:
+        outcome = "failed"
+    return RedirectResponse(f"{_ACCOUNT_PATH}?mfa_reauth={outcome}", status_code=302)
 
 
 class MfaEnrolReauthResponse(BaseModel):
@@ -1974,12 +1986,14 @@ async def _complete_enrol_reauth(
     *,
     identity: ExternalAuthResult | None,
     failure: str | None,
+    authn_context: str | None = None,
 ) -> RedirectResponse:
     """The tail of an MFA-enrolment round trip: bind the IdP's answer to the
     user and session that started it, and leave the proof.
 
     ``identity`` is the IdP's verified answer (None when it was refused, with
-    ``failure`` saying why). Nothing here creates a session or touches the
+    ``failure`` saying why). ``authn_context`` is the SAML class that got it
+    refused, for the audit row. Nothing here creates a session or touches the
     user's groups: a step-up is not a login."""
     reason = failure
     session_ok = False
@@ -2034,13 +2048,17 @@ async def _complete_enrol_reauth(
             resource_display=user.username if user is not None else provider.name,
             result="success" if reason is None else "denied",
             error_detail=reason,
-            new_value={"provider": provider.name, "provider_type": provider.type},
+            new_value={
+                "provider": provider.name,
+                "provider_type": provider.type,
+                **({"authn_context": authn_context} if authn_context else {}),
+            },
         )
     )
     await db.commit()
     if reason is not None:
         logger.warning("mfa_enrol_reauth_refused", provider=provider.name, reason=reason)
-    return _enrol_reauth_redirect(reason is None)
+    return _enrol_reauth_redirect(reason)
 
 
 @router.get("/{provider_id}/authorize")
@@ -2313,9 +2331,11 @@ async def _saml_enrol_callback(
 ) -> RedirectResponse:
     """SAML ACS for an MFA-enrolment re-authentication (#1354): the Response
     answers this flow's ForceAuthn AuthnRequest, its Assertion is spent once,
-    and its ``AuthnInstant`` must be recent."""
+    its ``AuthnInstant`` must be recent, and its authentication context must
+    not be an automatic sign-in."""
     failure = await _spend_enrol_flow(flow)
     result: ExternalAuthResult | None = None
+    authn_context: str | None = None
     if failure is None:
         try:
             cfg = SAMLConfig.from_provider(provider, base)
@@ -2331,9 +2351,19 @@ async def _saml_enrol_callback(
             result = consumed.result
         except SAMLServiceError as exc:
             logger.warning("saml_enrol_reauth_failed", provider=provider.name, error=str(exc))
-            failure = "idp_rejected"
+            if isinstance(exc, SAMLAutomaticSignInError):
+                failure = _ENROL_AUTOMATIC_REASON
+                authn_context = exc.authn_context
+            else:
+                failure = "idp_rejected"
     return await _complete_enrol_reauth(
-        db, request, provider, flow, identity=result, failure=failure
+        db,
+        request,
+        provider,
+        flow,
+        identity=result,
+        failure=failure,
+        authn_context=authn_context,
     )
 
 
