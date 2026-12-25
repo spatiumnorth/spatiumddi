@@ -22,7 +22,7 @@ from app.core.blocklist_names import (
 )
 from app.core.security import create_access_token, hash_password
 from app.drivers.dns.base import BlocklistEntry, EffectiveBlocklistData
-from app.drivers.dns.bind9 import BIND9Driver
+from app.drivers.dns.bind9 import BIND9Driver, _redirect_rdata
 from app.models.auth import User
 from app.models.dns import (
     DNSBlockList,
@@ -308,3 +308,10 @@ async def test_lookup_idn_and_skipped_rows(db_session: AsyncSession) -> None:
     for asked in ("www.xn--bcher-kva.example", "bücher.example"):
         res = await match_domain(db_session, asked, group_id=grp.id, view_id=None)
         assert res.effective == "blocked", asked
+
+
+def test_control_plane_writes_the_redirect_target_it_checked() -> None:
+    """63 characters and a zero-width space passed as typed, and named refused
+    the zone: the A-label form is what is checked, so it is what is written."""
+    assert _redirect_rdata("a" * 63 + "\u200b.example") == f"CNAME {'a' * 63}.example."
+    assert _redirect_rdata("bücher.example") == "CNAME xn--bcher-kva.example."
