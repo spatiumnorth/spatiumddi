@@ -2593,9 +2593,7 @@ async def update_settings(
     # and the two orders deadlock.
     stepup_method: str | None = None
     if any(f.startswith(("ssh_", "apt_")) for f in changes):
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(:k)"), {"k": _HOST_SETTINGS_LOCK_KEY}
-        )
+        await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _HOST_SETTINGS_LOCK_KEY})
         await db.refresh(settings)
         guarded = _host_changes_needing_confirmation(settings, body, changes)
         if guarded:
