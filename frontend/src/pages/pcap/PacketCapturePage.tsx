@@ -71,6 +71,7 @@ function isSettled(s: PcapCaptureRead): boolean {
   // wait out the grace window for the partial to land. Everything else
   // (completed, failed, cancelled-with-artifact) is fully settled.
   if (s.status === "cancelled" && !s.has_artifact) {
+    if (!s.started_at) return true; // stopped while queued: there is no file
     const fin = s.finished_at ? Date.parse(s.finished_at) : 0;
     return fin > 0 && Date.now() - fin > CANCEL_ARTIFACT_GRACE_MS;
   }
@@ -577,7 +578,7 @@ function StatusPill({ status }: { status: PcapCaptureRead["status"] }) {
   );
 }
 
-function LiveTab({
+export function LiveTab({
   captureId,
   onComplete,
 }: {
@@ -605,9 +606,18 @@ function LiveTab({
   useEffect(() => {
     // Only hand off to the Result tab once settled, so we never switch to
     // a "no artifact" view a beat before the partial .pcap lands.
-    if (data && isSettled(data)) {
+    if (!data) return;
+    const handOff = () => {
       qc.invalidateQueries({ queryKey: ["pcap-captures"] });
       onComplete(data.id);
+    };
+    if (isSettled(data)) {
+      handOff();
+    } else if (isTerminal(data)) {
+      // The grace window ends by the clock, not by a change in the data, so
+      // nothing else would look again once the file never arrives.
+      const timer = setTimeout(handOff, CANCEL_ARTIFACT_GRACE_MS);
+      return () => clearTimeout(timer);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data?.status, data?.has_artifact]);
@@ -644,7 +654,7 @@ function LiveTab({
           filter: {data.bpf_filter}
         </p>
       )}
-      {data.status === "running" && (
+      {!isTerminal(data) && (
         <button
           type="button"
           onClick={() => cancel.mutate(data.id)}

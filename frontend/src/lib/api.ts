@@ -19397,7 +19397,9 @@ export const pcapApi = {
     api.get<PcapCaptureRead>(`/pcap/captures/${id}`).then((r) => r.data),
   createCapture: (body: PcapCaptureCreate) =>
     api.post<PcapCaptureRead>("/pcap/captures", body).then((r) => r.data),
-  cancelCapture: (id: string) => api.delete(`/pcap/captures/${id}`),
+  /** Stop only: a capture that has already ended is left as it is. */
+  cancelCapture: (id: string) =>
+    api.delete(`/pcap/captures/${id}`, { params: { stop: true } }),
   /** Cancel + delete up to 500 captures; returns `{deleted, cancelled}`. */
   bulkDeleteCaptures: (captureIds: string[]) =>
     api
