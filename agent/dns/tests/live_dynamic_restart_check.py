@@ -21,7 +21,9 @@ named did the same through the freeze it takes before the swap. Here:
   record the third party deleted stays deleted;
 * where the control plane takes over a name, its record wins;
 * a record the ingest mirrored and the third party then deleted is not
-  brought back from the mirror row by a start before the next sweep.
+  brought back from the mirror row by a start before the next sweep;
+* a record added after the ``.owned`` list was left ending in half a line or
+  in NUL bytes is not brought back once deleted (#6445).
 
 Exits non-zero on the first failed expectation. Never skips.
 """
@@ -363,6 +365,73 @@ def views(state: Path) -> None:
     _stop(driver)
 
 
+def torn_list(state: Path) -> None:
+    """#6445: the ``.owned`` list ends in half a line (a power cut, a full
+    disk) and record ops follow. A record one of them added, then deleted in
+    a full write, must not be carried back as a third party's."""
+    from spatium_dns_agent.drivers.bind9 import Bind9Driver
+
+    def add(driver, name: str) -> None:
+        member = {"value": "192.0.2.3"}
+        op = {
+            "op": "create",
+            "op_id": f"live-{name}",
+            "zone_name": _ZONE.rstrip("."),
+            "record": {
+                "name": name,
+                "type": "A",
+                "value": "192.0.2.3",
+                "ttl": 300,
+                "rrset": {"ttl": 300, "members": [member]},
+            },
+        }
+        driver.apply_record_op(op)
+        note = getattr(driver, "note_record_op_applied", None)
+        if callable(note):
+            note(op)
+        check(f"{name} is added by record op", _q(name) == "192.0.2.3", _q(name))
+
+    base = [("www", "A", "192.0.2.1")]
+    for n, (label, tail) in enumerate(
+        (
+            ("half a line", b"+www.exa"),
+            ("NUL bytes", b"\0" * 16),
+            ("a line glued before the upgrade", b"+www.exa"),
+        )
+    ):
+        print(f"\n=== the .owned list ends in {label} ===")
+        st = state / str(n)
+        st.mkdir()
+        _rndc_keys(st)
+        driver = Bind9Driver(state_dir=st)
+        driver.apply_config(_bundle(base))
+        check(
+            "a third party adds dc01",
+            _nsupdate(adds=[("dc01", 600, "A", "10.9.9.9")]) == "NOERROR",
+        )
+        [sidecar] = (st / driver.rendered_dir_name / "zones").glob("*.owned")
+        with sidecar.open("ab") as fh:
+            fh.write(tail)
+        if "glued" in label:
+            # What an agent without the fix left: the next op's line behind
+            # the half one.
+            add(driver, "api")
+            text = sidecar.read_bytes().replace(b"!torn\n+api", b"+api")
+            sidecar.write_bytes(text)
+        else:
+            add(driver, "api")
+        add(driver, "later")
+        print("--- the control plane deletes api in a full write")
+        driver.apply_config(_bundle([*base, ("later", "A", "192.0.2.3")], ttl=1800))
+        check("api does not come back", _q("api") == "NXDOMAIN", _q("api"))
+        check("the third party's dc01 stays", _q("dc01") == "10.9.9.9", _q("dc01"))
+        _stop(driver)
+        driver = Bind9Driver(state_dir=st)
+        driver.apply_config(_bundle([*base, ("later", "A", "192.0.2.3")], ttl=1800))
+        check("api stays deleted over a restart", _q("api") == "NXDOMAIN", _q("api"))
+        _stop(driver)
+
+
 def serial_stable(state: Path) -> None:
     from spatium_dns_agent.drivers import bind9
     from spatium_dns_agent.drivers.bind9 import Bind9Driver
@@ -545,6 +614,7 @@ def main() -> int:
         lambda s: flat(s, signal.SIGKILL),
         mirror_deleted,
         views,
+        torn_list,
         serial_stable,
         races,
         start_serial,

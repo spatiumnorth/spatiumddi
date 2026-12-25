@@ -32,6 +32,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -3162,7 +3163,88 @@ def _rendered_rrset_keys(lines: Iterable[str], origin: str) -> set[str]:
     return {k for k in (_render_line_key(line, origin) for line in lines) if k}
 
 
-_OWNED_LINE = re.compile(r"^[+-]\S+ [A-Z0-9-]+$")
+# No control characters either: a file that lost power can hold NUL bytes.
+_OWNED_LINE = re.compile(r"^[+-][^\x00-\x20\x7f]+ [A-Z0-9-]+$")
+# Ends a half line before the next one is added (#6445). Its first byte alone
+# makes that line invalid, so a short write of the mark itself does too.
+_OWNED_TORN = b"!torn\n"
+
+
+def _append_owned(sidecar: Path, lines: str) -> None:
+    """Add ``lines`` to an ``.owned`` sidecar, durably.
+
+    A power cut or a full disk can leave the file ending in half a line (or
+    empty, or in NUL bytes). Written straight behind that, the next line would
+    make one that reads as valid, or a list that reads as complete while it
+    names only the latest records. It is marked first, so that the list stays
+    recognisably damaged until a render replaces it (#6445)."""
+    with sidecar.open("ab+") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        if size:
+            fh.seek(size - 1)
+        whole = size > 0 and fh.read(1) == b"\n"
+        fh.write((b"" if whole else _OWNED_TORN) + lines.encode())
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _owned_key(line: str, origin: str | None, rendered: AbstractSet[str]) -> str | None:
+    """The ``"<owner> <TYPE>"`` of a sidecar line the agent wrote, else None.
+
+    With ``origin``, the owner must be in the zone. A half line glued to the
+    next one before #6445 ends in the zone's name too, so it is also told by
+    what no record name holds: a ``+``, a leading ``-``, or a label starting
+    with ``-`` behind the zone's name. A key in ``rendered``, the lines of a
+    render, is real however it is spelled."""
+    if not _OWNED_LINE.match(line):
+        return None
+    key = line[1:]
+    if origin is None or origin == "." or key in rendered:
+        return key
+    owner = key.rsplit(" ", 1)[0]
+    if owner != origin and not owner.endswith("." + origin):
+        return None
+    if "+" in owner or owner.startswith("-") or f"{origin}-" in owner:
+        return None
+    return key
+
+
+def _salvage_owned(
+    sidecar: Path, origin: str, base: set[str], rendered: AbstractSet[str]
+) -> set[str]:
+    """``base`` with the whole lines of a damaged sidecar applied, so that the
+    records added by op since the last render stay known (#6445).
+
+    What the render and the earlier ops wrote was fsynced, so a tear costs
+    only the line being added. Of a line glued from two, only an addition is
+    recovered: the second one.
+
+    A ``+`` line that only its spelling rejects is taken as owned as well. It
+    may be a name an earlier render held (a mirrored or older row), not a
+    glued line, and owning one name too many brings nothing back."""
+    owned = set(base)
+    known = rendered | base
+    try:
+        text = sidecar.read_text(errors="replace")
+    except OSError:
+        return owned
+    # The last piece is what follows the final newline: nothing, or half a line.
+    for line in text.split("\n")[:-1]:
+        key = _owned_key(line, origin, known)
+        if key is not None:
+            if line[0] == "+":
+                owned.add(key)
+            else:
+                owned.discard(key)
+            continue
+        if line.startswith("+") and _OWNED_LINE.match(line):
+            owned.add(line[1:])
+        at = line.rfind("+")
+        if at > 0:
+            key = _owned_key(line[at:], origin, known)
+            if key is not None:
+                owned.add(key)
+    return owned
 
 
 def _write_durable(path: Path, data: bytes) -> None:
@@ -3175,7 +3257,9 @@ def _write_durable(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _read_owned(sidecar: Path) -> set[str] | None:
+def _read_owned(
+    sidecar: Path, origin: str | None = None, rendered: AbstractSet[str] = frozenset()
+) -> set[str] | None:
     """The RRsets an ``.owned`` sidecar says the control plane owns, or None
     when that is unknown.
 
@@ -3187,9 +3271,10 @@ def _read_owned(sidecar: Path) -> set[str] | None:
 
     The caller tells the two apart. No sidecar at all is the first start
     after the upgrade into #2850, and everything the render lacks is carried.
-    A damaged one is read from the previous render's own lines instead
-    (``_owned_from_render``), so nothing the control plane deleted comes
-    back."""
+    A damaged one is read line by line instead, on top of the previous
+    render's own lines (``_salvage_owned``, ``_owned_from_render``), so
+    nothing the control plane deleted comes back. ``origin`` and ``rendered``
+    are ``_owned_key``'s."""
     try:
         text = sidecar.read_text()
     except (OSError, UnicodeDecodeError):
@@ -3197,17 +3282,18 @@ def _read_owned(sidecar: Path) -> set[str] | None:
     lines = text.splitlines()
     if not lines or not text.endswith("\n"):
         return None
-    if not all(_OWNED_LINE.match(line) for line in lines):
-        return None
-    if not any(line[0] == "+" for line in lines):
-        return None
     owned: set[str] = set()
+    added = False
     for line in lines:
+        key = _owned_key(line, origin, rendered)
+        if key is None:
+            return None
         if line[0] == "+":
-            owned.add(line[1:])
+            added = True
+            owned.add(key)
         else:
-            owned.discard(line[1:])
-    return owned
+            owned.discard(key)
+    return owned if added else None
 
 
 def _restage_owned(live_file: Path, staged_file: Path) -> None:
@@ -6431,23 +6517,27 @@ class Bind9Driver(DriverBase):
             # Our own render: its record lines say what it holds.
             staged_keys = _rendered_rrset_keys(staged.read_text().splitlines(), origin)
         live_sidecar = _owned_sidecar(live)
-        owned = _read_owned(live_sidecar)
+        owned = _read_owned(live_sidecar, origin, staged_keys)
         if owned is None and live_sidecar.exists():
             # A damaged sidecar is not "no sidecar": carrying everything
-            # would bring back what the control plane deleted. The previous
-            # render's own lines are the best record of what it shipped;
-            # failing that (named rewrote the file), everything named holds
-            # is taken as owned, so nothing is carried back that may have
-            # been deleted.
-            owned = _owned_from_render(live, origin)
-            if owned is None:
+            # would bring back what the control plane deleted. Its whole
+            # lines still say what was shipped, on top of the previous
+            # render's own lines where the file is still ours. Where named
+            # rewrote the file and the sidecar lost the render's lines too
+            # (no SOA), everything named holds is taken as owned, so nothing
+            # is carried back that may have been deleted.
+            previous = _owned_from_render(live, origin)
+            owned = _salvage_owned(
+                live_sidecar, origin, previous or set(), staged_keys
+            )
+            if previous is None and f"{origin} SOA" not in owned:
                 owned = {key for key, _line in state.records}
             log.error(
                 "bind9_owned_sidecar_damaged",
                 zone=zname,
                 view=view,
-                detail="read what the control plane owns from the previous "
-                "render instead",
+                detail="read what the control plane owns from its whole lines "
+                "and the previous render instead",
             )
         withdrawn = self._withdrawn_mirrors(
             staged, zname, view, state, staged_keys, owned
@@ -6474,10 +6564,9 @@ class Bind9Driver(DriverBase):
             )
             # Named's copy wins for these: not the control plane's to keep, so
             # a third party that adds one back is carried, not dropped.
-            with _owned_sidecar(staged).open("a") as fh:
-                fh.write("".join(f"-{k}\n" for k in sorted(withdrawn)))
-                fh.flush()
-                os.fsync(fh.fileno())
+            _append_owned(
+                _owned_sidecar(staged), "".join(f"-{k}\n" for k in sorted(withdrawn))
+            )
             log.info(
                 "bind9_deleted_mirrors_withdrawn",
                 zone=zname,
@@ -6766,10 +6855,7 @@ class Bind9Driver(DriverBase):
             mark = "-"
         origin = zname.lower() + "."
         key = f"{_canon_owner(str(rec.get('name') or '@'), origin)} {str(rec['type']).upper()}"
-        with sidecar.open("a") as fh:
-            fh.write(f"{mark}{key}\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        _append_owned(sidecar, f"{mark}{key}\n")
 
     def _live_owned_sidecar(self, zname: str) -> Path | None:
         """The live ``.owned`` of zone ``zname`` (no views), matched without

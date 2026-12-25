@@ -3236,7 +3236,15 @@ that name and type (its copy wins, as in the conflict rule above), or the
 control plane once shipped it to this server and has stopped: each dynamic
 zone's file has a `<zone>.db.owned` sidecar listing what the render wrote,
 which applied record ops then update. That second half is what keeps a record
-the control plane deleted while the agent was down from coming back. A name
+the control plane deleted while the agent was down from coming back. A power
+cut or a full disk can leave that list ending in half a line (or empty, or in
+NUL bytes). The next record op marks it before adding its own line, and the
+next render reads it as damaged: it takes the list's whole lines on top of the
+previous render's records, and where named has rewritten the zone file and the
+list has lost even its SOA line, it carries nothing back
+(`bind9_owned_sidecar_damaged`, #6445). The one record whose own line was cut
+short is not in those lines: if the control plane never sends it again and
+later deletes it in a full write, it is carried as a third party's. A name
 the render holds a CNAME for, or a third-party CNAME at a name the render
 uses, is left out and logged (`bind9_dynamic_records_not_carried`). The
 agent fails closed. If `named-checkzone` refuses the merge, if named's copy
