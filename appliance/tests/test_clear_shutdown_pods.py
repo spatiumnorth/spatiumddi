@@ -378,7 +378,6 @@ REFUSED_STAYS = [
     _refused("dns-bind9-rf4ds", owner="DaemonSet"),
     _refused("spatium-control-spatiumddi-redis-1", owner="StatefulSet"),
     _refused("spatium-control-spatiumddi-postgresql-2", owner="Cluster"),
-    _refused("helm-install-spatium-control-rf5jb", ns="kube-system", owner="Job"),
     _refused("debug-shell-rf6x", owner=None),
     _refused("spatium-control-spatiumddi-frontend-676c9d5975-rf7tz", deleting=True),
 ]
@@ -387,6 +386,26 @@ REFUSED_STAYS = [
 def test_a_refused_pod_is_only_taken_from_a_replicaset() -> None:
     mod = _module()
     assert mod.leftovers(REFUSED_STAYS, NODE) == []
+
+
+def test_a_jobs_failed_pod_a_shutdown_left_is_selected(tmp_path: Path) -> None:
+    """#6323: the install Job of a chart, started just as the node went down,
+    had its pod refused; the Job completed with a second pod after the boot and
+    the refused one stayed, so the console read CRITICAL for good. A Job's
+    Succeeded pod is its record, and one that failed by itself is an error to
+    read: both stay."""
+    refused = _refused("helm-install-spatium-bootstrap-ztttb", ns="kube-system", owner="Job")
+    ended = _pod("helm-install-spatium-control-en4d1", ns="kube-system", owner="Job",
+                 phase="Failed", cond=_shutdown())
+    done = _pod("helm-install-spatium-control-dn7e2", ns="kube-system", owner="Job",
+                cond=_shutdown())
+    broken = _pod("spatium-control-spatiumddi-migrate-r3-br0ke", owner="Job", phase="Failed")
+    res, st = _run(tmp_path, [refused, ended, done, broken])
+    assert res.returncode == 0, res.stderr
+    assert _names(st["pods"]) == _names([done, broken])
+    assert {d["body"]["preconditions"]["uid"] for d in st["deletes"]} == {
+        refused["metadata"]["uid"], ended["metadata"]["uid"]}
+    assert "Job/helm-install-spatium-bootstrap" in res.stdout
 
 
 def test_it_deletes_the_refused_pods_by_their_uid(tmp_path: Path) -> None:

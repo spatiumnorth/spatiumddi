@@ -187,6 +187,32 @@ mkdir -p "$LOG_DIR" "$RELEASE_STATE"
 # (#551). tee still mirrors everything into $LOG.
 log() { printf '[%s] %s\n' "$(date -Iseconds)" "$*" | tee -a "$LOG" >&2; }
 
+# #6332: drop the port rules of the pods clean_k3s_runtime reaps. The portmap
+# network plugin publishes a pod's hostPort with a rule in the nat table's
+# CNI-HOSTPORT-DNAT chain that jumps to a chain of the pod's own, CNI-DN-<hash>,
+# and removes both when containerd tears the pod down. Nothing tears these pods
+# down: their shims are killed, and a join or a leave sets aside the state
+# containerd would know them by. Their rule stayed first, the new pod's rule
+# for the same port came after it, and every connection went to a pod address
+# that no longer existed, until the node was rebooted.
+#
+# k3s is stopped, and every caller starts it with new pods, so each of these
+# rules is stale. Nothing else goes: the plugin's shared chains stay for its
+# next pod, and so do kube-proxy's, flannel's and the firewall's rules (never
+# `flush ruleset`, #379). A node that never published a port has no such chain.
+drop_pod_port_rules() {
+    local family
+    for family in ip ip6; do
+        # This frees the ports. The pods' own chains are unused from here on.
+        nft flush chain "$family" nat CNI-HOSTPORT-DNAT 2>/dev/null || continue
+        nft list chains "$family" 2>/dev/null \
+            | awk -v nat="$family nat" '$1 == "chain" && $2 ~ /^CNI-DN-/ {
+                print "flush chain " nat " " $2
+                print "delete chain " nat " " $2 }' \
+            | nft -f - 2>/dev/null || true
+    done
+}
+
 # Clean the k3s runtime before a (re)start. k3s's `systemctl stop`
 # notoriously leaves orphaned containerd-shim processes behind (this is
 # exactly why upstream ships k3s-killall.sh — which the appliance does
@@ -203,6 +229,7 @@ clean_k3s_runtime() {
     # containerd). Safe because k3s is stopped at every call site.
     pkill -9 -f 'containerd-shim' 2>/dev/null || true
     pkill -9 -f 'k3s/data' 2>/dev/null || true
+    drop_pod_port_rules
     # Unmount stale kubelet pod + k3s mounts so the next start sees a
     # clean tree (longest paths first).
     awk '$2 ~ "/var/lib/kubelet/pods|/run/k3s|/var/lib/rancher/k3s" {print $2}' /proc/mounts \

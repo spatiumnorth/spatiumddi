@@ -358,6 +358,8 @@ kea-dhcp6 answers nothing. The host's own DHCPv6-client return
 one.
 
 **Leases (#1141).** The agent tails `kea-leases6.csv` beside the v4 file
+(with a `KEA_LEASE_FILE` of your own, `leases4` in its name becomes
+`leases6`; a name without it gets `-v6`, `dhcp.csv` → `dhcp-v6.csv`)
 and walks `lease6-get-page` on start and after an outage. A v6 lease is
 identified by **DUID + IAID**, so `dhcp_lease.mac_address` is nullable,
 `duid` / `iaid` are stored, and a CHECK requires one identity or the other.
@@ -1838,7 +1840,18 @@ DHCPLease (not persisted long-term — cached in Redis, written to DB for histor
   stamps each request with its host's clock (`X-Agent-Time`), so a Kea host
   whose clock is off, or a renewal replayed after an outage, is dated in the
   control plane's time. Without the header (an older agent) a renewal is dated
-  at the report
+  at the report. A release, expiry or decline is never a sighting
+- **Releases sent again (#6251).** Kea's lease file is a log, so after a start
+  the agent sends a release it has sent before, between the grant it ended and
+  the next one. It applies nothing that way: an end that lease history already
+  holds takes nothing from a lease that is over, or from a later grant to the
+  same client, and the IPAM address and its DNS records follow each lease's
+  last event in a batch. A declined lease is not over until Kea removes it, so
+  that removal is applied. The agent sends the rows of one address in one batch,
+  leaves out renewals that a later one replaces, and sends a deletion with the
+  start of the lease it ended. An older agent sends no such start; the control
+  plane takes it from the grant before the deletion, so only a batch cut
+  between those two rows can still apply that release again
 - **Agentless (Windows DHCP, FortiGate)**: the `auto_pull_dhcp_leases` Celery
   task pulls leases through the driver API on the interval set in
   `dhcp_pull_leases_interval_seconds` (see §15)
