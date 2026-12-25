@@ -62,6 +62,7 @@ import httpx
 
 from app.core.exc_text import describe_exc
 from app.core.header_credentials import header_credential_problem
+from app.core.safe_fetch import CREDENTIAL_MASK
 from app.core.ssrf import SSRFBlockedError, assert_safe_target
 from app.services.backup.targets.base import (
     ArchiveListing,
@@ -74,7 +75,6 @@ from app.services.backup.targets.base import (
     safe_url,
     scrub_url,
 )
-from app.core.safe_fetch import CREDENTIAL_MASK
 from app.services.forward_secrets import is_masked_address
 
 #: Generous, matching the WebDAV driver: a multi-GB archive over a slow

@@ -341,9 +341,7 @@ def _copy_unescape(raw: str) -> str:
 
 
 def _copy_escape(value: str) -> str:
-    return (
-        value.replace("\\", r"\\").replace("\t", r"\t").replace("\n", r"\n").replace("\r", r"\r")
-    )
+    return value.replace("\\", r"\\").replace("\t", r"\t").replace("\n", r"\n").replace("\r", r"\r")
 
 
 def _mask_copy_field(raw: str, plain: Any, row: dict[str, str]) -> str:

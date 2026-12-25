@@ -65,6 +65,7 @@ from app.models.wol_schedule import (
 )
 from app.services import wol
 from app.services.api_token_scopes import read_only_post
+from app.services.forward_secrets import redact, url_display
 from app.services.wol_scheduler.gating import gate_verdict, load_gate_calendar_events
 from app.services.wol_scheduler.resolver import (
     SKIP_NO_MAC,
@@ -79,7 +80,6 @@ from app.services.wol_scheduler.schedule import (
     compute_next_run,
 )
 from app.services.wol_scheduler.verify import auto_stagger_ms
-from app.services.forward_secrets import redact, url_display
 
 from .schemas import (
     CalendarEventRead,

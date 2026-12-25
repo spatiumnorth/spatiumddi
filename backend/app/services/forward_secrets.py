@@ -40,9 +40,7 @@ logger = structlog.get_logger(__name__)
 REDACTED = "[redacted]"
 
 #: What a sender records for a target whose address a restore left masked.
-MASKED_ADDRESS_MESSAGE = (
-    "the address was masked in an exclude-secrets backup; enter it again"
-)
+MASKED_ADDRESS_MESSAGE = "the address was masked in an exclude-secrets backup; enter it again"
 
 
 def apply_write_only(current: bytes | None, incoming: str | None) -> bytes | None:

@@ -102,6 +102,7 @@ from app.core.permissions import is_effective_superadmin, require_permission
 from app.core.request_meta import sidecar_client_ip
 from app.core.responses import PlainTextStreamResponse
 from app.core.restore_gate import defer_if_restoring
+from app.core.safe_fetch import mask_url_credentials
 from app.core.versions import includes_release, is_installed_target, upgrade_direction
 from app.models.appliance import (
     APPLIANCE_STATE_APPROVED,
@@ -224,7 +225,6 @@ from app.services.upgrades import shared_tags as upgrade_shared_tags
 from app.services.upgrades.safety import assert_no_upgrade_in_flight
 from app.services.upgrades.schema_rollback import check_release_can_run, explain_not_converged
 from app.services.upgrades.schema_rollback import enforce as enforce_schema_rollback
-from app.core.safe_fetch import mask_url_credentials
 
 logger = structlog.get_logger(__name__)
 

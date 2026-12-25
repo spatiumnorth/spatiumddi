@@ -20,6 +20,7 @@ from sqlalchemy import update
 from app.api.deps import DB, CurrentUser
 from app.config import settings
 from app.core.permissions import require_permission
+from app.core.safe_fetch import mask_url_credentials
 from app.models.appliance import Appliance
 from app.models.audit import AuditLog
 from app.services.appliance.cluster_guard import reject_if_clustered
@@ -39,7 +40,6 @@ from app.services.upgrades.schema_rollback import (
     check_release_can_run,
     enforce,
 )
-from app.core.safe_fetch import mask_url_credentials
 
 logger = structlog.get_logger(__name__)
 

@@ -24,10 +24,15 @@ from app.models.dns import DNSBlockList, DNSBlockListEntry, DNSBlockListExceptio
 from app.services.agents.daemon_state import forget_stale_ok
 from app.services.dns_blocklist import looks_like_html, parse_feed_detailed
 from app.services.feature_modules import is_module_enabled
-from app.services.forward_secrets import redact, secret_url_in_flight, url_display
+from app.services.forward_secrets import (
+    MASKED_ADDRESS_MESSAGE,
+    is_masked_address,
+    redact,
+    secret_url_in_flight,
+    url_display,
+)
 from app.tasks._system_audit import add_system_audit
 from app.tasks.module_gate import module_gated
-from app.services.forward_secrets import MASKED_ADDRESS_MESSAGE, is_masked_address
 
 # If an agent hasn't heartbeat'd in this long, the server is unreachable.
 AGENT_STALE_AFTER = timedelta(seconds=120)

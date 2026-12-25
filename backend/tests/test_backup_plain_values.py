@@ -19,11 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.models  # noqa: F401 — register every model on the metadata
 from app.models.backup import BackupTarget
+from app.models.base import Base
 from app.models.dns import DNSBlockList
 from app.models.event_subscription import EventSubscription
 from app.models.settings import PlatformSettings
 from app.models.wol_schedule import WolCalendar
-from app.models.base import Base
 from app.services import event_delivery
 from app.services.appliance.apt import render_proxy_conf, render_sources_list
 from app.services.backup import archive as archive_mod
@@ -170,7 +170,9 @@ async def _restore(data: bytes, url: str, monkeypatch: pytest.MonkeyPatch) -> No
 
 @pytest.mark.skipif(not _HAVE_PG_TOOLS, reason="needs the PostgreSQL client tools")
 async def test_a_masked_archive_holds_no_planted_value_and_restores(
-    db_session: AsyncSession, scratch_db: str, monkeypatch: pytest.MonkeyPatch
+    db_session: AsyncSession,
+    scratch_db: str,  # noqa: F811 — the imported fixture
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_session.add_all(_rows())
     await db_session.commit()
@@ -210,14 +212,14 @@ async def test_a_masked_archive_holds_no_planted_value_and_restores(
 
 @pytest.mark.skipif(not _HAVE_PG_TOOLS, reason="needs the PostgreSQL client tools")
 async def test_a_full_archive_restores_every_value(
-    db_session: AsyncSession, scratch_db: str, monkeypatch: pytest.MonkeyPatch
+    db_session: AsyncSession,
+    scratch_db: str,  # noqa: F811 — the imported fixture
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_session.add_all(_rows())
     await db_session.commit()
 
-    await _restore(
-        await _archive(db_session, monkeypatch, masked=False), scratch_db, monkeypatch
-    )
+    await _restore(await _archive(db_session, monkeypatch, masked=False), scratch_db, monkeypatch)
     conn = await asyncpg.connect(_dsn(scratch_db))
     try:
         for query in (
@@ -318,7 +320,5 @@ async def test_a_masked_feed_and_calendar_are_not_fetched(
     assert result["status"] == "error"
     summary = await calendar_sync.sync_calendar(db_session, calendar, force=True)
     assert summary["error"] == MASKED_ADDRESS_MESSAGE
-    stored = (
-        await db_session.execute(select(DNSBlockList.last_sync_error))
-    ).scalar_one()
+    stored = (await db_session.execute(select(DNSBlockList.last_sync_error))).scalar_one()
     assert MASKED_ADDRESS_MESSAGE in stored
