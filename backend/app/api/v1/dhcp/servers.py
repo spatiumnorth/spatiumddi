@@ -134,7 +134,7 @@ class FortiGateCredentialsInput(BaseModel):
     """FortiGate API-token credentials (for driver='fortigate').
 
     Stored Fernet-encrypted on ``DHCPServer.credentials_encrypted`` as
-    ``{api_token, vdom, verify_tls}``. The token is never returned; the
+    ``{api_token, vdom, verify_tls, ca_bundle_pem}``. The token is never returned; the
     response echoes only ``has_credentials`` + the non-secret ``vdom``.
 
     All fields optional to support partial edits (change ``vdom`` /
@@ -145,6 +145,8 @@ class FortiGateCredentialsInput(BaseModel):
     api_token: str | None = None
     vdom: str | None = None
     verify_tls: bool | None = None
+    # Without the field a bundle sent to the test endpoint is dropped unread.
+    ca_bundle_pem: str | None = None
 
 
 class ServerCreate(BaseModel):
@@ -466,7 +468,8 @@ class TestFortiGateCredentialsRequest(BaseModel):
     * **Post-save** — pass ``server_id`` only; stored Fernet-encrypted
       credentials are decrypted and used. A partial ``credentials`` dict
       (e.g. a new ``vdom`` without the token) is merged with the stored
-      blob when ``server_id`` is also supplied.
+      blob when ``server_id`` is also supplied. With a token, ``server_id``
+      supplies only the stored CA bundle, when the request carries none.
     """
 
     host: str | None = None
@@ -645,11 +648,24 @@ async def list_servers(db: DB, _: CurrentUser) -> list[ServerResponse]:
     return [ServerResponse.from_model(s) for s in res.scalars().all()]
 
 
-@router.post("", response_model=ServerResponse, status_code=status.HTTP_201_CREATED)
-async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerResponse:
-    existing = await db.execute(select(DHCPServer).where(DHCPServer.name == body.name))
+async def _checked_server_name(db: DB, name: str) -> str:
+    """A name typed for a server, trimmed: 422 when blank, 409 when taken.
+
+    #6272: a space left at either end is never meant, and Kea cannot take one in
+    a failover pair's peer names.
+    """
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="A DHCP server needs a name")
+    existing = await db.execute(select(DHCPServer).where(DHCPServer.name == name))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="A DHCP server with that name exists")
+    return name
+
+
+@router.post("", response_model=ServerResponse, status_code=status.HTTP_201_CREATED)
+async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerResponse:
+    body = body.model_copy(update={"name": await _checked_server_name(db, body.name)})
 
     await _assert_driver_mix_allowed(db, body.server_group_id, body.driver)
     await _assert_group_options_servable(db, body.server_group_id, body.driver)
@@ -800,6 +816,13 @@ async def update_server(
     clear_group = "server_group_id" in body.model_fields_set and body.server_group_id is None
     if clear_group:
         changes["server_group_id"] = None
+    # #6272 — only a name that changes is checked, so an edit of another field
+    # sends a stored name back as it is, whatever it holds.
+    if body.name is not None and body.name != s.name:
+        if body.name.strip() == s.name:
+            del changes["name"]
+        else:
+            changes["name"] = await _checked_server_name(db, body.name)
     target_group = changes.get("server_group_id", s.server_group_id)
     target_driver = changes.get("driver", s.driver)
     if target_group != s.server_group_id or target_driver != s.driver:
@@ -960,6 +983,8 @@ async def update_server(
     )
     if clear_group:
         audit_payload["server_group_id"] = None
+    if "name" in changes:
+        audit_payload["name"] = changes["name"]
     if appliance_repointed_id is not None:
         audit_payload["appliance_repointed_id"] = str(appliance_repointed_id)
     if "windows_credentials_set" in changes:
@@ -1146,6 +1171,7 @@ async def test_windows_credentials_endpoint(
     from app.core.crypto import decrypt_dict  # noqa: PLC0415
 
     if body.credentials is not None:
+        host = body.host
         creds = body.credentials.model_dump(exclude_none=True)
         if not creds.get("username") or not creds.get("password"):
             # Partial credentials (e.g. transport-only tweak) — merge with
@@ -1179,13 +1205,13 @@ async def test_windows_credentials_endpoint(
             )
             existing.update(creds)
             creds = existing
+            host = host or s.host
         creds.setdefault("transport", "ntlm")
         creds.setdefault("use_tls", False)
         creds.setdefault("verify_tls", False)
         # #426: HTTPS WinRM listens on 5986, not 5985 — derive the port
         # default from the (now-resolved) use_tls flag.
         creds.setdefault("winrm_port", 5986 if creds.get("use_tls") else 5985)
-        host = body.host
     elif body.server_id is not None:
         s = await db.get(DHCPServer, body.server_id)
         if s is None:
@@ -1206,6 +1232,8 @@ async def test_windows_credentials_endpoint(
             detail="Provide either 'credentials' (dry-run) or 'server_id' (stored)",
         )
 
+    if not host:
+        raise HTTPException(status_code=400, detail="host is required")
     ok, msg = await test_winrm_credentials(host, creds)
     return TestResult(ok=ok, message=msg)
 
@@ -1249,6 +1277,20 @@ async def test_fortigate_credentials_endpoint(
             creds = existing
             host = host or s.host
             port = body.port or s.port
+        elif body.server_id is not None and creds.get("ca_bundle_pem") is None:
+            # A newly typed token, the CA bundle box left blank: blank keeps
+            # the stored bundle on Save, so the test uses it too. Only the
+            # bundle is taken from the stored blob, never the stored token.
+            s = await db.get(DHCPServer, body.server_id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="Server not found")
+            if s.credentials_encrypted:
+                try:
+                    bundle = decrypt_dict(s.credentials_encrypted).get("ca_bundle_pem")
+                except ValueError:
+                    bundle = None  # unreadable blob: a new token must still be testable
+                if bundle:
+                    creds["ca_bundle_pem"] = bundle
         creds.setdefault("vdom", "root")
         creds.setdefault("verify_tls", True)
     elif body.server_id is not None:

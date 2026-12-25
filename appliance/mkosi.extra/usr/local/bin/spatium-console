@@ -3711,6 +3711,11 @@ def upgrade_status() -> tuple[str, str] | None:
         # rolls up to whatever state_val we managed to read above.
         pass
 
+    # #6220 — a power loss leaves the trigger and "in-flight" behind until the
+    # supervisor reaps them; nothing is applying after a reboot.
+    if state_val == "in-flight" and _from_an_earlier_boot(_state_stamp_age(state_text)):
+        return ("Upgrade interrupted — run it again", "bold red")
+
     # In-flight beats everything else — the trigger file's still
     # present so the runner hasn't completed (or is currently
     # mid-dd). ``state=in-flight`` confirms it.
@@ -3734,23 +3739,43 @@ def upgrade_status() -> tuple[str, str] | None:
 
 
 # P1.6 — slot-upgrade step → ordinal, for the "step N/5" progress label.
-# The host-side spatium-upgrade-slot runner writes a step name into
-# ``slot-upgrade.progress``; map the known names to a 1-based ordinal.
+# The host-side runners write a step name into ``slot-upgrade.progress``
+# (spatium-upgrade-slot: downloading / verifying / writing / bootloader;
+# spatiumddi-slot-upgrade: queued / arming); map them to a 1-based ordinal.
+# A step not listed here ("queued") is shown by name, without a number.
 _SLOT_STEPS = {
     "download": 1, "downloading": 1,
     "verify": 2, "checksum": 2, "verifying": 2,
     "writing": 3, "dd": 3,
-    "uuid": 4, "grub": 4,
-    "sync": 5, "sync-versions": 5, "finalize": 5,
+    "uuid": 4, "grub": 4, "bootloader": 4,
+    "sync": 5, "sync-versions": 5, "finalize": 5, "arming": 5,
 }
 _SLOT_STEP_COUNT = 5
+# The runner re-stamps "in-flight" every 60 s for as long as it lives.
+_SLOT_STAMP_MAX_AGE_S = 300
+UPTIME_FILE = Path("/proc/uptime")
+
+
+def _state_stamp_age(state_line: str) -> float | None:
+    """Seconds since the stamp in ``<word> <ISO time>``; None if unreadable."""
+    try:
+        return time.time() - datetime.fromisoformat(state_line.split()[1]).timestamp()
+    except (IndexError, ValueError):
+        return None
+
+
+def _from_an_earlier_boot(age: float | None) -> bool:
+    try:
+        uptime = float(UPTIME_FILE.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    return age is not None and age > uptime
 
 
 def read_slot_upgrade_progress() -> dict:
     """P1.6 — slot-upgrade progress from ``slot-upgrade.progress`` JSON
-    (``{"step": "writing", "pct": 62, "at": <unix ts>}``). {} when the file
-    is absent / unreadable / malformed. Pure file read; safe on the data
-    tier (NEVER the render path)."""
+    (``{"step": "writing", "pct": null, "at": "<ISO time>"}``). {} when the
+    file is absent / unreadable / malformed. Pure file read."""
     try:
         raw = (_RELEASE_STATE_DIR / "slot-upgrade.progress").read_text(encoding="utf-8")
         out = json.loads(raw)
@@ -3760,18 +3785,20 @@ def read_slot_upgrade_progress() -> dict:
 
 
 def active_slot_upgrade() -> dict | None:
-    """P1.6 — the progress dict IFF a slot apply is actively in flight: the
-    progress file exists and its ``at`` timestamp is fresh (<5 min). Returns
-    None when there's no file or it's stale — a crashed / finished apply
-    leaves a stale file behind, and we must not show a permanent
-    "Upgrading…" on a box that's actually idle."""
-    p = read_slot_upgrade_progress()
-    at = p.get("at")
-    if not p or not isinstance(at, (int, float)):
+    """P1.6 — the progress dict ({} if unreadable) IFF a slot apply is running,
+    else None.
+
+    #6220 — judged by the runner's ``slot-upgrade-pending.state``, not by the
+    progress file: ``at`` there is written once per step, and the write step
+    lasts minutes. "in-flight" counts while its stamp is fresh and from this
+    boot, so a killed apply does not leave a permanent "Upgrading…"."""
+    line = _read_state_line("slot-upgrade-pending.state")
+    age = _state_stamp_age(line)
+    if line.split()[:1] != ["in-flight"] or age is None:
         return None
-    if time.time() - float(at) > 300:
+    if age > _SLOT_STAMP_MAX_AGE_S or _from_an_earlier_boot(age):
         return None
-    return p
+    return read_slot_upgrade_progress()
 
 
 def _etc_overlay_missing() -> bool:
@@ -4737,6 +4764,16 @@ def render_kpi_slot(state: "DashboardState") -> Panel:
     ver_a = "incomplete write" if ver_a == "incomplete" else ver_a
     ver_b = "incomplete write" if ver_b == "incomplete" else ver_b
 
+    # #6220 — the slot carries the incomplete-write record for as long as it
+    # is being written; while the apply runs that is not a failure.
+    prog = active_slot_upgrade()
+    target = "B" if cur == "A" else "A"
+    if prog is not None:
+        if target == "A" and ver_a == "incomplete write":
+            ver_a = "being written"
+        elif target == "B" and ver_b == "incomplete write":
+            ver_b = "being written"
+
     def slot_row(letter: str, ver: str) -> Text:
         booted = letter == cur
         t = Text()
@@ -4754,15 +4791,16 @@ def render_kpi_slot(state: "DashboardState") -> Panel:
     rows = [slot_row("A", ver_a), slot_row("B", ver_b)]
 
     border = "green"
-    prog = active_slot_upgrade()
     ustatus = upgrade_status() if state.role in ("appliance", "application") else None
     nxt = state.slot_next_entry
+    # #6220 — the runner's "done" stays until the trial is committed, and its
+    # "reboot to activate" would revert the slot that is already running.
+    if ustatus and durable and durable != current and ustatus[0].startswith("Upgrade ready"):
+        ustatus = None
     if prog is not None:
-        # P1.6 — a slot apply is dd'ing right now. Show which slot, the
-        # step ordinal, and a live % bar (dropped when pct is absent, e.g.
-        # a bootloader/sync step with no byte count). The target is the
-        # inactive slot.
-        target = "B" if cur == "A" else "A"
+        # P1.6 — a slot apply is running. Show which slot (the inactive
+        # one), the step ordinal, and a live % bar (dropped when pct is
+        # absent: only the download has a byte count).
         step = str(prog.get("step", "")).lower()
         step_n = _SLOT_STEPS.get(step)
         pct = prog.get("pct")
@@ -5306,11 +5344,13 @@ def _draw_confirm(console: Console, question: str, yes_selected: bool) -> None:
         body, box=SQUARE, border_style="yellow", padding=(1, 4),
         title="[bold yellow] Confirm [/bold yellow]",
         title_align="center",
-        width=min(64, console.size.width - 4),
+        width=min(76 if "\n" in question else 64, console.size.width - 4),
     )
 
     console.clear()
-    pad = max(console.size.height // 3, 1)
+    # A long question (#6321) starts higher, so its buttons stay on screen.
+    spare = console.size.height - len(console.render_lines(panel)) - 1
+    pad = max(min(console.size.height // 3, spare), 0)
     for _ in range(pad):
         console.print("")
     console.print(Align.center(panel))
@@ -5473,13 +5513,20 @@ def _start_power_action(console: Console, state: "DashboardState | None", action
         console.print(f"\n\n[bold yellow]{msg}[/bold yellow]\n")
 
 
+def _power_question(question: str) -> str:
+    """#6220 — say so when the reboot or power-off would cut an upgrade off."""
+    if active_slot_upgrade() is None:
+        return question
+    return f"An OS upgrade is running and will not finish. {question}"
+
+
 def do_reboot(console: Console, state: "DashboardState | None" = None) -> None:
-    if confirm_modal(console, "Reboot the appliance now?"):
+    if confirm_modal(console, _power_question("Reboot the appliance now?")):
         _start_power_action(console, state, "reboot", "Rebooting")
 
 
 def do_shutdown(console: Console, state: "DashboardState | None" = None) -> None:
-    if confirm_modal(console, "Power off the appliance now?"):
+    if confirm_modal(console, _power_question("Power off the appliance now?")):
         _start_power_action(console, state, "poweroff", "Powering off")
 
 
@@ -6409,8 +6456,109 @@ def _run_recovery_cmd(
     return ok, why
 
 
+_CONTROL_API_DEPLOY = "spatium-control-spatiumddi-api"
+
+
+def _schema_kubectl(*args: str) -> str | None:
+    """``k3s kubectl -n spatium`` output, or None when it failed or hung."""
+    try:
+        proc = subprocess.run(
+            ["k3s", "kubectl", "-n", "spatium", "--request-timeout=20s", *args],
+            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+            env={**os.environ, "KUBECONFIG": "/etc/rancher/k3s/k3s.yaml"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def release_schema_check(version: str) -> dict:
+    """#6321 — can ``version`` run on this node's database? The API's own
+    check (#1227), run inside a running api or worker pod: the newer release
+    holds the migration tree, and the console has no API credential.
+
+    ``{"verdict": ...}`` with ``compatible`` / ``incompatible`` (plus
+    ``snapshot``, the pre-upgrade snapshot that goes back to it, or None),
+    ``unknown`` when nothing could answer, or ``none`` on a node that runs no
+    control plane, so has no database of its own."""
+    deploy = _schema_kubectl(
+        "get", "deployment", _CONTROL_API_DEPLOY, "--ignore-not-found", "-o", "name",
+    )
+    if deploy is not None and not deploy.strip():
+        return {"verdict": "none"}
+    for component in ("api", "worker"):
+        names = _schema_kubectl(
+            "get", "pods",
+            "-l", f"app.kubernetes.io/component={component},"
+            "app.kubernetes.io/instance=spatium-control",
+            "--field-selector=status.phase=Running",
+            "-o", "jsonpath={.items[*].metadata.name}",
+        )
+        for name in (names or "").split()[:2]:
+            out = _schema_kubectl(
+                "exec", name, "--",
+                "python", "-m", "app.services.upgrades.schema_rollback", version,
+            )
+            for line in (out or "").splitlines():
+                if not line.startswith("SCHEMA_CHECK "):
+                    continue
+                try:
+                    answer = json.loads(line.removeprefix("SCHEMA_CHECK "))
+                except ValueError:
+                    continue
+                if answer.get("verdict") in ("compatible", "incompatible"):
+                    return answer
+    return {"verdict": "unknown"}
+
+
+def _schema_checked_switch(
+    console: Console, slot: str, version: str | None, question: str, cmd: list[str]
+) -> tuple[str, list[str]]:
+    """#6321 — the question and command for moving to ``slot``, after asking
+    whether its release can run on the database.
+
+    When it cannot, the operator is told, and a switch to it is made the
+    default at once, as the web UI's rollback is: as a one-time trial it
+    could not converge, and whether it stayed depended on when the next
+    reboot came."""
+    if not version:
+        return question, cmd
+    console.clear()
+    console.print(f"Checking whether {version} can run on this database ...")
+    check = release_schema_check(version)
+    name = f"Slot {_slot_letter(slot)} ({version})"
+    if check.get("verdict") == "unknown":
+        return (
+            f"The database schema could not be checked. If a newer release "
+            f"migrated the database, {version} cannot run on it.\n\n{question}"
+        ), cmd
+    if check.get("verdict") != "incompatible":
+        return question, cmd
+    snapshot = check.get("snapshot")
+    finish = (
+        "To finish, put the pre-upgrade snapshot back (later changes are lost):\n"
+        f"{snapshot}\n"
+        "POST /api/v1/backup/pre-upgrade-snapshot/put-back\n"
+        "with confirm_filename and acknowledge_changes_lost: true"
+        if snapshot
+        else "No pre-upgrade snapshot fits this rollback."
+    )
+    if cmd[1] == "set-next-boot":
+        cmd = [cmd[0], "set-default", slot]
+        ask = (
+            f"Slot {_slot_letter(slot)} becomes the DEFAULT, not a one-time trial.\n"
+            "Go back anyway?"
+        )
+    else:
+        ask = "Commit it as the default anyway?"
+    return (
+        f"{name} CANNOT run on this database: a newer release migrated it, "
+        f"and its API will not start.\n\n{finish}\n\n{ask}"
+    ), cmd
+
+
 def do_slot_rollback(console: Console, state: "DashboardState", saved) -> None:
-    """P2.4 'b' — guarded A/B slot switch. In a trial boot: commit the trial
+    """P2.4 'b' — guarded, schema-checked (#6321) A/B switch. In a trial boot: commit the trial
     (set-default current). Otherwise: queue a ONE-SHOT trial of the inactive
     slot (set-next-boot — grub auto-reverts if it fails to boot). NEVER
     reboots; flashes "press F5" after a queued change and the reason after a
@@ -6436,7 +6584,11 @@ def do_slot_rollback(console: Console, state: "DashboardState", saved) -> None:
         q = (f"Trial-boot slot {_slot_letter(other)} ({other_ver}) on next reboot? "
              "(one-shot; auto-reverts if it fails)")
         cmd = ["spatium-upgrade-slot", "set-next-boot", other]
-    if not confirm_modal(console, q):
+    q, cmd = _schema_checked_switch(
+        console, cmd[2], state.slot_a_version if cmd[2] == "slot_a" else state.slot_b_version,
+        q, cmd,
+    )
+    if not confirm_modal(console, q, ttl=120.0 if "\n" in q else 30.0):
         return
     # #3169 — set-next-boot to the other slot first re-copies that slot's
     # baked image tarballs (~1 GB+) into k3s's images dir; 30 s killed it

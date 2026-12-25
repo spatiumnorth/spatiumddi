@@ -38,7 +38,8 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { ZoneSerialsLine } from "./ZoneSerialsLine";
-import { servedApexWords } from "./servedApexWords";
+import { servedApexWords, type ZoneServing } from "./servedApexWords";
+import { RefusedChanges, ZoneWarning } from "./ZoneWarnings";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import {
   Globe,
@@ -902,6 +903,7 @@ function ImportZoneModal({
   );
   const [preview, setPreview] = useState<DNSImportPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [zoneWarning, setZoneWarning] = useState("");
   // #2167 — the import works on the shared records only (no view picker), so
   // a group with split-horizon views says so before anything is replaced.
   const { data: views } = useQuery({
@@ -934,9 +936,14 @@ function ImportZoneModal({
         zone_name: zone.name,
         conflict_strategy: strategy,
       }),
-    onSuccess: () => {
+    onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });
+      if (res.zone_warning) {
+        setZoneWarning(res.zone_warning);
+        setPreview(null);
+        return;
+      }
       onClose();
     },
     onError: (err: ApiError) => {
@@ -1037,6 +1044,7 @@ function ImportZoneModal({
             " This group has split-horizon views: the import works on the shared records (those with no view) only, and leaves every view's records alone."}
         </p>
 
+        {zoneWarning && <ZoneWarning text={zoneWarning} />}
         {error && (
           <FormError className="rounded border border-destructive/40 bg-destructive/10 px-3 py-2">
             {error}
@@ -1798,24 +1806,21 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
 
   const testMut = useMutation({
     mutationFn: () => {
-      const useStored =
-        editing && hasExistingCreds && !winPassword && !winUsername;
-      if (useStored) {
-        return dnsApi.testWindowsCredentials({
-          host,
-          server_id: server!.id,
-        });
-      }
+      // The settings as the dialog shows them. A blank user name or password
+      // is left out, so the API fills it from the stored credential (and asks
+      // for the password where that may not be sent to this address, #6300).
+      const creds: Partial<WindowsDNSCredentials> = winrmSettingsPayload({
+        port: winPort,
+        transport: winTransport ?? "ntlm",
+        useTls: winUseTLS,
+        verifyTls: winVerifyTLS,
+      });
+      if (winUsername) creds.username = winUsername;
+      if (winPassword) creds.password = winPassword;
       return dnsApi.testWindowsCredentials({
         host,
-        credentials: {
-          username: winUsername,
-          password: winPassword,
-          winrm_port: parseInt(winPort, 10) || 5985,
-          transport: winTransport,
-          use_tls: winUseTLS,
-          verify_tls: winVerifyTLS,
-        },
+        credentials: creds,
+        ...(editing && hasExistingCreds ? { server_id: server!.id } : {}),
       });
     },
     onSuccess: setTestResult,
@@ -2517,18 +2522,25 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                 disabled={
                   testMut.isPending ||
                   !host ||
-                  (!winUsername &&
-                    !(editing && hasExistingCreds && !winPassword))
+                  mustEnterWinPassword ||
+                  (!winUsername && !(editing && hasExistingCreds))
                 }
                 className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
               >
                 {testMut.isPending ? "Testing…" : "Test Connection"}
               </button>
-              {editing && hasExistingCreds && !winUsername && !winPassword && (
-                <span className="text-[11px] text-muted-foreground">
-                  will use stored credentials
-                </span>
-              )}
+              {editing &&
+                hasExistingCreds &&
+                !mustEnterWinPassword &&
+                !(winUsername && winPassword) && (
+                  <span className="text-[11px] text-muted-foreground">
+                    {winUsername
+                      ? "will use the stored password"
+                      : winPassword
+                        ? "will use the stored user name"
+                        : "will use stored credentials"}
+                  </span>
+                )}
               {testResult && (
                 <span
                   role={testResult.ok ? "status" : "alert"}
@@ -4013,6 +4025,8 @@ function RecordModalForm({
   // #5022 - the explicit icon; null = automatic (the linked IP's icon, if any).
   const [icon, setIcon] = useState<string | null>(record?.icon ?? null);
   const [error, setError] = useState("");
+  // #6242 — saved, but BIND9 will not serve it until an address exists.
+  const [zoneWarning, setZoneWarning] = useState("");
   // #3637 — a LUA snippet runs inside pdns_server, so writing one is
   // superadmin-only on the server (create and change of its value).
   const { isSuperadmin: canWriteLua } = usePermissions();
@@ -4064,11 +4078,13 @@ function RecordModalForm({
       record
         ? dnsApi.updateRecord(groupId, zoneId, record.id, d)
         : dnsApi.createRecord(groupId, zoneId, d),
-    onSuccess: () => {
+    onSuccess: (saved) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zoneId] });
+      qc.invalidateQueries({ queryKey: ["zone-server-state"] });
       // An apex NS change alters what Delegate would create (#4310).
       qc.invalidateQueries({ queryKey: ["dns-delegation-preview"] });
-      onClose();
+      if (saved.zone_warning) setZoneWarning(saved.zone_warning);
+      else onClose();
     },
     onError: (e: ApiError) => setError(formatApiError(e)),
   });
@@ -4125,6 +4141,22 @@ function RecordModalForm({
     }
     mut.mutate(diff);
   }
+
+  if (zoneWarning)
+    return (
+      <Modal title={record ? "Edit Record" : "Add Record"} onClose={onClose}>
+        <ZoneWarning text={zoneWarning} />
+        <div className="flex justify-end pt-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md border px-3 py-1.5 text-sm hover:bg-accent"
+          >
+            Close
+          </button>
+        </div>
+      </Modal>
+    );
 
   return (
     <Modal title={record ? "Edit Record" : "Add Record"} onClose={onClose}>
@@ -5199,6 +5231,7 @@ export function ZoneDetailView({
       const skipped: { record_id: string; reason: string }[] = [];
       const batches: string[] = [];
       const providerWarnings: string[] = [];
+      let zoneWarning = "";
       for (let i = 0; i < ids.length; i += BULK_DELETE_CHUNK) {
         const res = await dnsApi.bulkDeleteRecords(
           group.id,
@@ -5210,11 +5243,13 @@ export function ZoneDetailView({
         skipped.push(...res.skipped);
         if (res.deletion_batch_id) batches.push(res.deletion_batch_id);
         if (res.provider_warning) providerWarnings.push(res.provider_warning);
+        // The last chunk's answer describes the zone as it was left.
+        zoneWarning = res.zone_warning ?? "";
       }
-      return { deleted, skipped, batches, providerWarnings };
+      return { deleted, skipped, batches, providerWarnings, zoneWarning };
     },
     onSuccess: (
-      { deleted, skipped, batches, providerWarnings },
+      { deleted, skipped, batches, providerWarnings, zoneWarning },
       { permanent: bulkPermanent },
     ) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
@@ -5231,15 +5266,18 @@ export function ZoneDetailView({
         providerWarnings.length > 0
           ? ` The DNS provider has not removed them yet and will be retried: ${providerWarnings[0]}`
           : "";
-      setBulkDeleteNoticeIsAlert(skipped.length > 0 || provider !== "");
+      const zoneNote = zoneWarning ? ` ${zoneWarning}` : "";
+      setBulkDeleteNoticeIsAlert(
+        skipped.length > 0 || provider !== "" || zoneNote !== "",
+      );
       if (skipped.length > 0) {
         const reasons = Array.from(new Set(skipped.map((s) => s.reason)));
         setBulkDeleteNotice(
-          `${deleted} record${deleted === 1 ? "" : "s"} ${bulkPermanent ? "deleted" : "moved to the trash"}${spread}; ${skipped.length} skipped — ${reasons.join("; ")}.${provider}`,
+          `${deleted} record${deleted === 1 ? "" : "s"} ${bulkPermanent ? "deleted" : "moved to the trash"}${spread}; ${skipped.length} skipped — ${reasons.join("; ")}.${provider}${zoneNote}`,
         );
-      } else if (spread || provider) {
+      } else if (spread || provider || zoneNote) {
         setBulkDeleteNotice(
-          `${deleted} record${deleted === 1 ? "" : "s"} ${bulkPermanent ? "deleted" : "moved to the trash"}${spread}.${provider}`,
+          `${deleted} record${deleted === 1 ? "" : "s"} ${bulkPermanent ? "deleted" : "moved to the trash"}${spread}.${provider}${zoneNote}`,
         );
       } else {
         setBulkDeleteNotice(null);
@@ -6072,6 +6110,7 @@ export function ZoneDetailView({
               </p>
             </div>
           )}
+          <RefusedChanges servers={serverState?.servers} />
           {servedApex && !servedApex.driver_applies && (
             <p
               className="px-5 py-2 text-xs text-muted-foreground"
@@ -6244,6 +6283,7 @@ export function ZoneDetailView({
                       <ServedApexRows
                         key={a.view ?? ""}
                         apex={a}
+                        serving={serverState?.servers}
                         viewName={a.view}
                         zoneName={zone.name}
                         onEditZone={() => setShowEditZone(true)}
@@ -7034,7 +7074,9 @@ function ServedApexRows({
   onEditZone,
   editDisabledReason,
   iconCol = false,
+  serving,
 }: {
+  serving?: ZoneServing;
   apex: Pick<
     ServedApex,
     | "soa"
@@ -7082,7 +7124,7 @@ function ServedApexRows({
   // The placeholder is ``ns1.<zone>`` (glued to loopback unless the zone
   // holds its own address for ns1), or ``invalid.`` for a zone whose name is
   // not a host name, which never resolves.
-  const { warning, unaddressed } = servedApexWords(apex, zoneName);
+  const { warning, unaddressed } = servedApexWords(apex, zoneName, serving);
   // A declared apex draws no NS rows of ours, so its warning gets its own row.
   const declaredWarning =
     apex.source === "declared"
