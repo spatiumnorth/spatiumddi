@@ -146,7 +146,7 @@ export function CertificatesTab() {
 
   return (
     <div className="mx-auto max-w-4xl space-y-4">
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <h2 className="flex items-center gap-2 text-base font-semibold">
             <ShieldCheck className="h-4 w-4 text-muted-foreground" />
@@ -180,7 +180,7 @@ export function CertificatesTab() {
             canWrite={!writeGate.disabled}
           />
         </div>
-        <div className="flex shrink-0 flex-wrap justify-end gap-2">
+        <div className="flex flex-wrap gap-2 sm:shrink-0 sm:justify-end">
           {acmeModuleOn && (
             <HeaderButton
               icon={ShieldCheck}
