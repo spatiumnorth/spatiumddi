@@ -215,10 +215,13 @@ _SECRET_VALUE_PATTERNS: tuple[
     # A credential as a URL query parameter whose name the keyword rule below
     # does not end in: ``?token=``, ``&session_token=``, ``&key=``. A bare
     # ``key`` needs a long value, so ``?key=env`` (a tag name in an access
-    # line) is left alone.
+    # line) is left alone. So is a paging marker (``page_token=``), which is
+    # no credential.
     (
         "url-token",
-        re.compile(r"(?i)([?&](?:[\w.-]*[_-])?token=)[^&#\s\"'<>\\\[\]]+"),
+        re.compile(
+            r"(?i)([?&](?!(?:next_)?page_token=|next_token=)(?:[\w.-]*[_-])?token=)[^&#\s\"'<>\\\[\]]+"
+        ),
         rf"\1{_REDACTED}",
     ),
     (
