@@ -62,3 +62,27 @@ def test_the_server_logs_in_the_masked_format(path: Path) -> None:
     assert '"$spatium_logged_request"' in text
     assert re.search(r"^\s*access_log /dev/stdout spatium_access;", text, re.M)
     assert not re.search(r"^\s*log_format .*\$request\b", text, re.M)
+
+
+def _quiet_locations(path: Path) -> list[re.Pattern[str]]:
+    """The patterns of the regex locations that write no error log."""
+    text = path.read_text(encoding="utf-8")
+    return [
+        re.compile(m.group(2))
+        for m in re.finditer(r"^([ ]*)location ~ (\S+) \{\n(.*?)\n\1\}$", text, re.M | re.S)
+        if re.search(r"^[ ]*error_log +stderr emerg;$", m.group(3), re.M)
+    ]
+
+
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda p: p.name)
+@pytest.mark.parametrize("uri", [POLL, "/api/v1/nmap/scans/1/stream"])
+def test_the_error_log_never_quotes_a_token_request(path: Path, uri: str) -> None:
+    """nginx quotes the raw request line in its error log, and no map reaches
+    it: a poll buffered to disk, or one made while the api is down."""
+    assert any(p.search(uri) for p in _quiet_locations(path))
+
+
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda p: p.name)
+def test_other_requests_keep_their_error_log(path: Path) -> None:
+    for uri in ("/api/v1/ipam/spaces", "/api/v1/firewall-feeds/feeds/1", "/health/live"):
+        assert not any(p.search(uri) for p in _quiet_locations(path))
