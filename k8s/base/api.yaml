@@ -162,6 +162,17 @@ spec:
           # saw it as recurring ~1 min windows of bare nginx 502s. Every other
           # workload in this chart already sets timeoutSeconds; the api was
           # the one omission.
+          #
+          # #6289 — neither probe below runs until the startup probe has
+          # passed once, so a start slowed by a busy node gets 10 minutes
+          # (5 s x 120) instead of being killed by liveness.
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 8000
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 120
           livenessProbe:
             httpGet:
               path: /health/live

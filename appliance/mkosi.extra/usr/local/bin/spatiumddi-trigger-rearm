@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""spatiumddi-trigger-rearm — start a runner whose trigger nobody picked up.
+
+The host runners are started by ``.path`` units with ``PathChanged=``. A
+trigger written while systemd is in a ``daemon-reload`` is never seen: the
+reload sets the watches up again, and ``PathChanged=`` does not fire for a
+file that is already there (systemd.path(5)). The writer then waits on a file
+that stays for good, a promoted node reading ``joining`` (#6253). #1825 fixed
+this for the slot upgrade alone.
+
+``spatiumddi-trigger-rearm.timer`` runs this every 20 s. It takes each
+``PathChanged=`` file of the ``spatium*.path`` units and, for one that is there
+and whose path unit is active, starts the runner when all of these hold:
+
+* the file is at least ``GRACE_S`` old (the watch starts a runner within
+  milliseconds);
+* the runner is not running or waiting to;
+* the runner has not been started since the file was written. One that ran and
+  left its trigger, was stopped by a cancel, or failed, is not run again;
+* the file was not left by an earlier boot (#3283). ``--boot`` records those
+  before any watch or writer is up.
+
+``PathExistsGlob=`` units (pcap, storage actions) are level-triggered and need
+none of this.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+GRACE_S = 30
+#: Starts per trigger. A runner that cannot be started at all (a failed
+#: dependency) leaves no start stamp, so this is what ends the retries.
+MAX_STARTS = 3
+SYSTEMCTL = os.environ.get("SPATIUM_REARM_SYSTEMCTL", "systemctl")
+RUN_DIR = Path(os.environ.get("SPATIUM_REARM_RUN_DIR", "/run/spatiumddi-trigger-rearm"))
+UNIT_DIR = Path(os.environ.get("SPATIUM_REARM_UNIT_DIR", "/etc/systemd/system"))
+PROC_STAT = Path(os.environ.get("SPATIUM_REARM_PROC_STAT", "/proc/stat"))
+_WATCHES = ("PathChanged", "PathModified")
+
+
+def say(message: str) -> None:
+    # "<4>" is warning: the unit's LogLevelMax=notice keeps it.
+    print(f"<4>spatiumddi-trigger-rearm: {message}", flush=True)
+
+
+def systemctl(*args: str) -> str:
+    return subprocess.run(
+        [SYSTEMCTL, *args], check=True, capture_output=True, text=True, timeout=30
+    ).stdout
+
+
+def identity(path: str) -> tuple[str, float] | None:
+    """``(one write of this file, its mtime)``; None when there is no regular
+    file there. A symlink is not a trigger."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    return f"{path}:{st.st_ino}:{st.st_mtime_ns}", st.st_mtime
+
+
+def load(name: str) -> dict | None:
+    try:
+        data = json.loads((RUN_DIR / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def save(name: str, data: dict) -> None:
+    RUN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = RUN_DIR / f"{name}.new"
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(RUN_DIR / name)
+
+
+def boot_time() -> float:
+    for line in PROC_STAT.read_text(encoding="utf-8").splitlines():
+        if line.startswith("btime "):
+            return float(line.split()[1])
+    raise OSError(f"no btime in {PROC_STAT}")
+
+
+def unit_files() -> list[tuple[str, str, list[str]]]:
+    """``(path unit, its service, the files it watches)`` as the units ship.
+    Read from the files, not from systemd: at ``--boot`` the units are not up
+    yet, and a tick that finds no trigger then costs no ``systemctl`` at all."""
+    found = []
+    for unit in sorted(UNIT_DIR.glob("spatium*.path")):
+        service, files = f"{unit.stem}.service", []
+        try:
+            lines = unit.read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError) as exc:
+            say(f"{unit.name}: {exc}")
+            continue
+        for line in lines:
+            key, _, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if key == "Unit":
+                service = value
+            elif key in _WATCHES and value:
+                files.append(value)
+        found.append((unit.name, service, files))
+    return found
+
+
+def record_boot_leftovers() -> None:
+    if load("leftovers.json") is not None:
+        return  # once per boot: a later run would call a waiting trigger old
+    found = [identity(path) for _unit, _service, files in unit_files() for path in files]
+    save("leftovers.json", {item[0]: True for item in found if item})
+
+
+def runner(service: str) -> tuple[str, float | None]:
+    """``(ActiveState, when the runner was last started)``; "queued" for a
+    runner whose start is waiting, e.g. on the ``After=`` of a unit that is
+    still starting."""
+    out = systemctl(
+        "show",
+        service,
+        "--timestamp=us+utc",
+        "-p",
+        "ActiveState",
+        "-p",
+        "InactiveExitTimestamp",
+        "-p",
+        "Job",
+    )
+    values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    stamp = values.get("InactiveExitTimestamp", "")
+    started = None
+    if stamp:
+        # "Wed 2026-12-23 06:00:23.123456 UTC"
+        started = (
+            datetime.strptime(stamp.split(" ", 1)[1], "%Y-%m-%d %H:%M:%S.%f UTC")
+            .replace(tzinfo=UTC)
+            .timestamp()
+        )
+    state = "queued" if values.get("Job") else values.get("ActiveState", "")
+    return state, started
+
+
+def active(unit: str) -> bool:
+    """Whether the watch is meant to be running: a stopped or masked path unit
+    starts nothing, and neither does this."""
+    return systemctl("show", unit, "-p", "ActiveState").strip() == "ActiveState=active"
+
+
+def tick() -> None:
+    leftovers = load("leftovers.json")
+    starts = load("starts.json") or {}
+    pending: dict[str, int] = {}
+    now = time.time()
+    for unit, service, files in unit_files():
+        for path in files:
+            try:
+                item = identity(path)
+                if item is None:
+                    continue
+                key, mtime = item
+                count = int(starts.get(key, 0))
+                if count:
+                    pending[key] = count
+                if now - mtime < GRACE_S or count >= MAX_STARTS:
+                    continue
+                if leftovers is not None:
+                    if key in leftovers:
+                        continue
+                elif mtime < boot_time():
+                    # --boot did not run; the clock is all there is.
+                    continue
+                if not active(unit):
+                    continue
+                state, started = runner(service)
+                if state not in ("inactive", "failed"):
+                    continue
+                if started is not None and started >= mtime:
+                    # Picked up, and left in place: this write is done with.
+                    # The k3s token stays for good; asking about it every 20 s
+                    # would be most of what this costs.
+                    pending[key] = MAX_STARTS
+                    continue
+                say(f"{path} was not picked up in {int(now - mtime)}s; starting {service}")
+                systemctl("start", "--no-block", service)
+                pending[key] = count + 1
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                # One unit that cannot be read must not stop the others.
+                say(f"{unit}: {exc}")
+    if pending != starts:
+        save("starts.json", pending)
+
+
+def main(argv: list[str]) -> int:
+    if "--boot" in argv:
+        record_boot_leftovers()
+    else:
+        tick()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

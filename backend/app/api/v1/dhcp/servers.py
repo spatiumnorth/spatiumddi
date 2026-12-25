@@ -68,7 +68,11 @@ from app.services.appliance.ownership import owning_appliance_for_dhcp_server
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
-from app.services.dhcp.deny_filter import deny_state, other_entries_warning
+from app.services.dhcp.deny_filter import (
+    deny_state,
+    other_entries_warning,
+    try_lock_deny_sync,
+)
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.stats import (
@@ -134,7 +138,7 @@ class FortiGateCredentialsInput(BaseModel):
     """FortiGate API-token credentials (for driver='fortigate').
 
     Stored Fernet-encrypted on ``DHCPServer.credentials_encrypted`` as
-    ``{api_token, vdom, verify_tls}``. The token is never returned; the
+    ``{api_token, vdom, verify_tls, ca_bundle_pem}``. The token is never returned; the
     response echoes only ``has_credentials`` + the non-secret ``vdom``.
 
     All fields optional to support partial edits (change ``vdom`` /
@@ -145,6 +149,8 @@ class FortiGateCredentialsInput(BaseModel):
     api_token: str | None = None
     vdom: str | None = None
     verify_tls: bool | None = None
+    # Without the field a bundle sent to the test endpoint is dropped unread.
+    ca_bundle_pem: str | None = None
 
 
 class ServerCreate(BaseModel):
@@ -256,7 +262,15 @@ class ServerResponse(BaseModel):
     config_pushed_at: datetime | None
     has_credentials: bool
     is_agentless: bool
-    is_read_only: bool
+    # The name predates per-object writes (#6201). Kept, with its value, for
+    # the clients that read it.
+    is_read_only: bool = Field(
+        description=(
+            "True when the server takes no whole-configuration push (`/sync` refuses it). "
+            "It does NOT mean SpatiumDDI leaves the server unchanged: for `windows_dhcp`, "
+            "saving or deleting a scope, pool or reservation writes to the server at once."
+        ),
+    )
     # Non-secret FortiGate VDOM, echoed back from the decrypted credential
     # dict for cloud drivers so the edit modal can show / change it without
     # re-entering the token. Null for non-cloud drivers.
@@ -466,7 +480,8 @@ class TestFortiGateCredentialsRequest(BaseModel):
     * **Post-save** — pass ``server_id`` only; stored Fernet-encrypted
       credentials are decrypted and used. A partial ``credentials`` dict
       (e.g. a new ``vdom`` without the token) is merged with the stored
-      blob when ``server_id`` is also supplied.
+      blob when ``server_id`` is also supplied. With a token, ``server_id``
+      supplies only the stored CA bundle, when the request carries none.
     """
 
     host: str | None = None
@@ -1065,7 +1080,8 @@ async def sync_server(
     Coalesces consecutive clicks: if an ``apply_config`` op is already
     pending for this server, reuse it instead of queueing another reload.
 
-    Rejects read-only drivers (windows_dhcp): there's no config to push.
+    Rejects windows_dhcp: it has no whole-config push. Scope, pool and
+    reservation edits are written to it as they are saved.
 
     ``adopt_existing`` (cloud/FortiGate only) opts in to overwriting a
     pre-existing provider DHCP object SpatiumDDI never created; without it a
@@ -1115,7 +1131,10 @@ async def sync_server(
     if is_read_only(s.driver):
         raise HTTPException(
             status_code=400,
-            detail=f"driver {s.driver!r} is read-only; use /sync-leases instead",
+            detail=(
+                f"driver {s.driver!r} takes no config push: scope, pool and reservation edits "
+                "are written to the server as they are saved. Use /sync-leases to read from it."
+            ),
         )
     bundle = await build_config_bundle(db, s)
     s.config_etag = bundle.etag
@@ -1168,6 +1187,7 @@ async def test_windows_credentials_endpoint(
     from app.core.crypto import decrypt_dict  # noqa: PLC0415
 
     if body.credentials is not None:
+        host = body.host
         creds = body.credentials.model_dump(exclude_none=True)
         if not creds.get("username") or not creds.get("password"):
             # Partial credentials (e.g. transport-only tweak) — merge with
@@ -1201,13 +1221,13 @@ async def test_windows_credentials_endpoint(
             )
             existing.update(creds)
             creds = existing
+            host = host or s.host
         creds.setdefault("transport", "ntlm")
         creds.setdefault("use_tls", False)
         creds.setdefault("verify_tls", False)
         # #426: HTTPS WinRM listens on 5986, not 5985 — derive the port
         # default from the (now-resolved) use_tls flag.
         creds.setdefault("winrm_port", 5986 if creds.get("use_tls") else 5985)
-        host = body.host
     elif body.server_id is not None:
         s = await db.get(DHCPServer, body.server_id)
         if s is None:
@@ -1228,6 +1248,8 @@ async def test_windows_credentials_endpoint(
             detail="Provide either 'credentials' (dry-run) or 'server_id' (stored)",
         )
 
+    if not host:
+        raise HTTPException(status_code=400, detail="host is required")
     ok, msg = await test_winrm_credentials(host, creds)
     return TestResult(ok=ok, message=msg)
 
@@ -1271,6 +1293,20 @@ async def test_fortigate_credentials_endpoint(
             creds = existing
             host = host or s.host
             port = body.port or s.port
+        elif body.server_id is not None and creds.get("ca_bundle_pem") is None:
+            # A newly typed token, the CA bundle box left blank: blank keeps
+            # the stored bundle on Save, so the test uses it too. Only the
+            # bundle is taken from the stored blob, never the stored token.
+            s = await db.get(DHCPServer, body.server_id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="Server not found")
+            if s.credentials_encrypted:
+                try:
+                    bundle = decrypt_dict(s.credentials_encrypted).get("ca_bundle_pem")
+                except ValueError:
+                    bundle = None  # unreadable blob: a new token must still be testable
+                if bundle:
+                    creds["ca_bundle_pem"] = bundle
         creds.setdefault("vdom", "root")
         creds.setdefault("verify_tls", True)
     elif body.server_id is not None:
@@ -1459,7 +1495,17 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     # job; mac-block reconciliation is a best-effort piggy-back.
     mac_added = 0
     mac_removed = 0
-    if s.server_group_id is not None:
+    # #6281 — one deny-list sync per server at a time, locked before the
+    # blocks are read. The lock lasts until this request commits.
+    sync_mac = s.server_group_id is not None
+    if sync_mac and not await try_lock_deny_sync(db, s.id):
+        result.warnings.append(
+            f"{s.name}: a MAC block sync is already running, so this Sync left the Deny list to it."
+        )
+        sync_mac = False
+    if sync_mac:
+        # The sync that held the lock may have written these since the row was read.
+        await db.refresh(s, ["mac_blocks_pushed", "deny_filter_state", "deny_legacy_blocks"])
         now = datetime.now(UTC)
         mb_rows = list(
             (
@@ -1838,7 +1884,7 @@ class DHCPRenderedConfigResponse(BaseModel):
     driver: str
     etag: str
     rendered_at: datetime
-    # Kea config as JSON text. Empty for read-only drivers (windows_dhcp)
+    # Kea config as JSON text. Empty for drivers with no config push (windows_dhcp)
     # which have no on-disk config we render.
     config: str
 
@@ -1860,7 +1906,7 @@ async def get_server_rendered_config(
     on its own. Useful for checking a setting took without SSHing into the
     agent; not for diffing against ``kea-dhcp4.conf``.
 
-    Read-only drivers (``windows_dhcp``) return an empty ``config``
+    Drivers with no config push (``windows_dhcp``) return an empty ``config``
     payload since there's no rendered config to show; the UI tab handles
     that case.
     """

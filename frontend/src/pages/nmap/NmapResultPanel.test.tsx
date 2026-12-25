@@ -60,7 +60,7 @@ describe("NmapResultPanel sweep shape (#2581)", () => {
   it("offers Stamp for a sweep that found one host", async () => {
     renderPanel(scan([host("10.0.0.5")]));
     await screen.findByText(/Stamp alive hosts/);
-    expect(document.body.textContent).toContain("Hosts probed: 1");
+    expect(document.body.textContent).toContain("Alive: 1");
   });
 
   it("says nothing answered for an empty sweep, with no Stamp", () => {
@@ -71,7 +71,7 @@ describe("NmapResultPanel sweep shape (#2581)", () => {
 
   it("keeps the single-host panel for a single-address scan", () => {
     renderPanel(scan(null));
-    expect(document.body.textContent).not.toContain("Hosts probed");
+    expect(document.body.textContent).not.toContain("Alive:");
     expect(document.body.textContent).not.toContain("Stamp alive hosts");
   });
 });

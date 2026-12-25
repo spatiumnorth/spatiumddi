@@ -1410,13 +1410,24 @@ webhook targets — one SIEM destination for both audit and alerts.
 
 While an event stays open its `message` is kept current, without
 notifying again (delivery happens on open and on a severity raise).
-For a rule that judges a magnitude against a threshold or a score (subnet
-and pool occupancy, packet and query rates, node pressure, the DNS threat
-rules, the appliance disk and storage rules and the like) the message stays
-as it was when the event opened or last escalated, and ends in
-`[now: ...]` with what has changed since (#2839). For every other rule the
-message is the latest one in full, so a time such as "answered on the wire
-at ..." is the latest answer (#4720, #4934, #6124).
+For most rules the message is the latest one in full, so a time such as
+"answered on the wire at ..." is the latest answer (#4720, #4934, #6124).
+
+Some of those also name the worst reading since the event opened when it was
+worse than the current one:
+
+- `subnet_utilization`, `dhcp_pool_exhaustion`, `voice_lease_count_below`,
+  `stale_ip_count` and `node_pressure`, as in "utilisation 85.0%, 93.0% at its
+  worst (threshold 80%)", or "at its lowest" where fewer is worse (#6356).
+  For `stale_ip_count` the worst starts again when the rule's day count is
+  edited.
+- The rules that count over a trailing window (`dhcp_packets_dropped`,
+  `dhcp_discover_flood` and the NXDOMAIN, query-rate and rate-limit rules), as
+  in "lost 2100 packet(s) in the last 15 min, 5125 at its worst" (#6350).
+
+The DNS tunneling, beaconing and DGA rules and the appliance disk and storage
+rules are different: their message stays as it was when the event opened or
+last escalated, and ends in `[now: ...]` with what has changed since (#2839).
 
 A pass is built to fail safely (#2261). Each rule runs in its own
 savepoint, so a rule whose query errors or times out is logged as
