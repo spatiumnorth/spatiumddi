@@ -95,6 +95,7 @@ from app.services.dhcp.lease_history import RecordedLeaseEnds
 from app.services.dhcp.normalize import norm_ip, norm_mac
 from app.services.dhcp.static_ipam import (
     exchange_mirror_rows,
+    lock_reservation_rows,
     remove_ipam_for_gone_statics,
     upsert_ipam_for_static,
 )
@@ -1923,6 +1924,14 @@ async def _apply_moves(
     # its far end: B's row must hand what hangs off it to B's new address
     # before A takes the row over (#6025).
     sources = {id(st): norm_ip(str(st.ip_address)) for st, _ in landable}
+    # #6208 — the address rows before the reservations are written below, the
+    # order an address delete takes them in.
+    await lock_reservation_rows(
+        db,
+        scope.subnet_id,
+        [st.id for st, _ in landable],
+        [str(wstatic["ip_address"]) for _, wstatic in landable],
+    )
     lifted_at = datetime.now(UTC)
     for st, _ in landable:
         st.deleted_at = lifted_at

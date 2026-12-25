@@ -82,6 +82,7 @@ from app.services.ipam.subnet_placeholders import (
     address_delete_audit,
     registry_referenced_ip_ids,
 )
+from app.services.lock_order import lock_subnet_allocation
 
 logger = structlog.get_logger(__name__)
 
@@ -572,6 +573,8 @@ async def commit_subnet_split(
             "Another operation is already in progress for this subnet. " "Retry once it completes.",
             status_code=423,
         )
+    # #6334: a bulk allocate in the subnet commits first, so its rows move too.
+    await lock_subnet_allocation(db, subnet.id)
 
     parent = _parse_cidr(str(subnet.network), label="subnet")
     _validate_split(parent, new_prefix_length)

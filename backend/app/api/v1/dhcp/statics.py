@@ -32,6 +32,7 @@ from app.services.dhcp.static_conflicts import check_static_conflicts as _confli
 from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dhcp.static_ipam import (
     detach_ipam_for_static,
+    lock_reservation_rows,
     publish_handover_ddns,
     static_aliases,
     static_hostname_cname_error,
@@ -321,8 +322,10 @@ async def create_static(
         resource_display=f"{body.mac_address or body.duid}->{body.ip_address}",
         new_value=body.model_dump(mode="json"),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(st)
+    await db.commit()
     st.warnings = notes
     return st
 
@@ -391,13 +394,23 @@ async def update_static(
         )
         if cname_err is not None:
             raise HTTPException(status_code=409, detail=cname_err)
+    if changes:
+        # #6208 — the address rows before the reservation, the order every
+        # delete takes them in. A delete that got there first has removed both.
+        await lock_reservation_rows(db, scope.subnet_id, [st.id], [str(new_ip)])
+        if (
+            await db.scalar(
+                select(DHCPStaticAssignment.id).where(DHCPStaticAssignment.id == static_id)
+            )
+            is None
+        ):
+            raise HTTPException(status_code=404, detail="Static assignment not found")
     before = snapshot(st, changes)
     for k, v in changes.items():
         setattr(st, k, v)
     await db.flush()
     if not changes:
         # Nothing differs from what is stored: no push, no IPAM / DNS write.
-        await db.refresh(st)
         return st
     await push_static_change(db, st, action="update", prev_mac=prev_mac, prev_ip=prev_ip)
     collect_wake(dhcp_group_channel(scope.group_id))
@@ -422,8 +435,10 @@ async def update_static(
         changed_fields=changed_keys(before, changes),
         new_value=body.model_dump(mode="json", exclude_unset=True),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(st)
+    await db.commit()
     st.warnings = notes
     return st
 

@@ -573,8 +573,10 @@ async def update_pool(
         changed_fields=changed_keys(before, changes),
         new_value=body.model_dump(mode="json", exclude_unset=True),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(pool)
+    await db.commit()
     resp = PoolResponse.model_validate(pool, from_attributes=True)
     # #4027 — same notice as create (#2445), when the edit moved the range or
     # made the pool dynamic; a rename of an unchanged range stays quiet.

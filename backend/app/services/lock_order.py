@@ -9,7 +9,9 @@ them takes its locks in ONE order:
 
 1. ``dhcp_lease`` rows, ascending ``id``;
 2. ``ip_address`` rows (the lease mirrors and any other address the work
-   touches), ascending ``id``;
+   touches), ascending ``id``. A writer of a reservation takes its address
+   rows here, before it writes the reservation row
+   (``static_ipam.lock_reservation_rows``, #6208), as an address delete does;
 3. ``dns_zone`` rows, ascending ``id``, forward and reverse alike. A DNS
    write bumps its zone's serial, an UPDATE that holds the zone row until
    commit, so "locking a zone" and "writing a record into it" are the same
@@ -29,6 +31,20 @@ batch at the commit boundary (which had it wait a second whole batch).
 Any new taker must take the gate before its first row lock, or it creates a
 cycle; so a writer that deletes several zones one after another in one
 transaction (the trash sweep, a subnet purge's reverse zones) takes none.
+
+A bulk allocate also holds a per-subnet **allocation gate** (#6334,
+:func:`lock_subnet_allocation`), taken before its first row lock: its lock on
+the subnet row is only ``FOR KEY SHARE``, so that a delete of an address, which
+recounts the subnet under the audit-chain lock, does not wait for it. A request
+that deletes or rewrites the subnet itself (delete, block delete, space delete,
+split, merge, edit, resize, block move) takes the gate too, also before its
+first row lock: without it it deadlocks on the audit-chain lock and the subnet
+row, or (split, merge) does not see the rows the allocate has not committed and
+drops them with the old subnet. The two writers that also take a space's write
+lock (below), a subnet resize and a block move, take their gates **first**: a
+resize holds its subnet's gate when it waits for the space, so a move that held
+the space and then waited for that gate would deadlock with it. A writer that
+holds a space's write lock takes no gate.
 
 Why this order: it is the one the hottest writer already had. A lease-events
 batch upserts its lease rows first (one flush, which writes the rows of one
@@ -355,6 +371,22 @@ async def lock_zone_gate(db: AsyncSession, zone_ids: Iterable[Any], *, exclusive
     fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
     for key in sorted({_zone_gate_key(z) for z in zone_ids if z is not None}):
         await db.execute(text(f"SELECT {fn}(:ns, :key)"), {"ns": ZONE_SYNC_GATE_NS, "key": key})
+
+
+#: Advisory-lock namespace of the per-subnet allocation gate (#6334), "BALC".
+SUBNET_ALLOCATION_NS = 0x42414C43
+
+
+async def lock_subnet_allocation(db: AsyncSession, *subnet_ids: Any) -> None:
+    """Take the allocation gate of each subnet (#6334), in ascending key order,
+    to the end of the transaction. Call it before any row lock. Two subnets
+    whose ids collide on the crc32 share a gate, which only costs a wait."""
+    keys = {zlib.crc32(str(s).encode("utf-8")) for s in subnet_ids}
+    for key in sorted(k - 2**32 if k >= 2**31 else k for k in keys):
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(:ns, :key)"),
+            {"ns": SUBNET_ALLOCATION_NS, "key": key},
+        )
 
 
 #: Advisory-lock namespace of the provider zone-name gate (#3888), "DPZN".

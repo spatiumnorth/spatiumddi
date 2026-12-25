@@ -15,6 +15,7 @@
  */
 
 import { countNoun, pluralize } from "@/lib/count-noun";
+import { WORK_GOES_ON, workGoesOn } from "@/lib/long-write";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -386,20 +387,30 @@ export function BulkAllocateModal({
     onError: (err) => setServerError(formatApiError(err)),
   });
 
+  const refreshLists = () => {
+    qc.invalidateQueries({ queryKey: ["addresses", subnet.id] });
+    qc.invalidateQueries({ queryKey: ["subnets"] });
+    qc.invalidateQueries({ queryKey: ["blocks"] });
+    qc.invalidateQueries({ queryKey: ["dns-records"] });
+    qc.invalidateQueries({ queryKey: ["dns-zones"] });
+  };
+  // #6334 — after a 504 the allocation is still running: no second run.
+  const [stillRunning, setStillRunning] = useState(false);
+
   const commitMut = useMutation({
     mutationFn: () => ipamApi.bulkAllocateCommit(subnet.id, buildBody()),
     onSuccess: (data) => {
       setCommitData(data);
       setPhase("committed");
       setServerError(null);
-      qc.invalidateQueries({ queryKey: ["addresses", subnet.id] });
-      qc.invalidateQueries({ queryKey: ["subnets"] });
-      qc.invalidateQueries({ queryKey: ["blocks"] });
-      qc.invalidateQueries({ queryKey: ["dns-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      refreshLists();
       onCommitted?.();
     },
-    onError: (err) => setServerError(formatApiError(err)),
+    onError: (err) => {
+      const running = workGoesOn(err, refreshLists);
+      setStillRunning(running);
+      setServerError(running ? WORK_GOES_ON : formatApiError(err));
+    },
   });
 
   const formInvalid =
@@ -454,6 +465,7 @@ export function BulkAllocateModal({
           type="button"
           disabled={
             commitMut.isPending ||
+            stillRunning ||
             !previewData ||
             previewData.will_create === 0 ||
             (onCollision === "abort" &&

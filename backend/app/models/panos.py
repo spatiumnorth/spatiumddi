@@ -229,6 +229,12 @@ class FirewallObject(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Index("ix_firewall_object_fortinet_firewall_id", "fortinet_firewall_id"),
         Index("ix_firewall_object_meraki_org_id", "meraki_org_id"),
         Index("ix_firewall_object_value", "value"),
+        # The foreign key's own lookup when the row pointed at is deleted (#6277).
+        Index(
+            "ix_firewall_endpoint_object_ip_address_id",
+            "ip_address_id",
+            postgresql_where=sa_text("ip_address_id IS NOT NULL"),
+        ),
     )
 
     # ── Owner (exactly one non-NULL, per the CHECK above) ────────────
