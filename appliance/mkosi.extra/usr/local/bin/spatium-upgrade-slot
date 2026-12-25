@@ -14,6 +14,7 @@ Subcommands:
   set-next-boot <slot>   — Mark slot A or B as the next-boot target
                            (requires Phase 8c grub-flip — stubbed here)
   rollback               — Set inactive slot as next boot (Phase 8c)
+  clean-staging          — Remove the download a killed apply left on /var
 
 The current slot is detected from /proc/cmdline's root=UUID=... by
 looking up the matching partition via lsblk. Inactive slot is the
@@ -2156,11 +2157,11 @@ def _refuse_incomplete(entry: str) -> int | None:
 
 
 def cmd_set_next_boot(args) -> int:
-    """Set the inactive slot as the next boot's default — ONE SHOT.
+    """Boot a slot on the next start — ONE SHOT.
 
-    Uses `grub-reboot` which sets saved_entry to the target for the
-    next boot only; after that boot, grub auto-reverts to the previous
-    saved_entry. The safety net: if the new slot fails to boot (kernel
+    Uses `grub-reboot`, which sets ``next_entry`` to the target; grub
+    clears it on that boot, and ``saved_entry`` (the durable default) is
+    untouched, so the boot after it takes the default again. The safety net: if the new slot fails to boot (kernel
     panic, k3s never ready, a baked image missing, etc.) the system falls
     back to the last-good slot automatically — no operator intervention
     needed.
@@ -2225,7 +2226,8 @@ def cmd_set_next_boot(args) -> int:
     # #999 Part C2 — grubenv lives on the ESP, which is NOT mirrored.
     # Without this the mirror member would boot the previously-armed slot.
     _sync_mirror_esp()
-    print(f"  grubenv saved_entry now = {current} (next boot only)")
+    # #6322 — next_entry is the slot that boots next; saved_entry is not.
+    print(f"  grubenv next_entry = {target} (next boot only); saved_entry stays {current}")
     print()
     print(f"Active slot stays {active['partlabel']} until you `reboot`.")
     print(f"On reboot you'll boot into {target}; once k3s is ready with every baked image,")
@@ -2284,12 +2286,17 @@ def cmd_rollback(_args) -> int:
 
 
 def _clear_unstored_commit_record() -> None:
-    """Remove firstboot's record that this trial's commit was not stored: it
-    just was, so its warning about the next reboot no longer holds (#5973). A
-    record of a chart that never applied stays."""
+    """Remove firstboot's record that this slot was not committed, now that it
+    is: its warning about the next reboot no longer holds. That is a commit
+    grubenv did not take (#5973), or a release that could not run on the
+    database until the snapshot was put back (#6321). A record of a chart that
+    never applied stays."""
     try:
         record = json.loads(_NOT_CONVERGED_FILE.read_text(encoding="utf-8"))
-        if isinstance(record, dict) and record.get("reason") == "commit-not-stored":
+        if isinstance(record, dict) and record.get("reason") in (
+            "commit-not-stored",
+            "release-cannot-run",
+        ):
             _NOT_CONVERGED_FILE.unlink()
     except (OSError, ValueError):
         pass  # no record, or not one to judge; the next converged boot removes it
@@ -2377,14 +2384,16 @@ _OP_LOCK_WAIT_S = 900  # a switch copying the slot's image tarballs
 
 
 @contextlib.contextmanager
-def _slot_lock(*, exclusive: bool, wait_s: float = 0):
+def _slot_lock(*, exclusive: bool, wait_s: float = 0, required: bool = False):
     """Yield False when another operation holds the slots, else True. A lock
-    file that cannot be opened never blocks an upgrade or a rollback."""
+    file that cannot be opened never blocks an upgrade or a rollback; with
+    ``required`` it yields False instead."""
     try:
         fh = open(_OP_LOCK, "a")
     except OSError as exc:
-        print(f"WARN: cannot open {_OP_LOCK}: {exc}; continuing unlocked", file=sys.stderr)
-        yield True
+        then = "leaving things alone" if required else "continuing unlocked"
+        print(f"WARN: cannot open {_OP_LOCK}: {exc}; {then}", file=sys.stderr)
+        yield not required
         return
     with fh:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
@@ -2399,6 +2408,35 @@ def _slot_lock(*, exclusive: bool, wait_s: float = 0):
                     return
                 time.sleep(1)
         yield True
+
+
+def cmd_clean_staging(args=None) -> int:
+    """Remove the download a killed apply left in _STAGING_DIR (#6216).
+
+    ``apply`` removes it in a ``finally``, which a power loss, a signal or
+    the runner's time limit skips. The next apply would throw it away, but
+    the control plane checks /var's free space first, with the file still
+    counted, and refused the retry on a small node. Run at every boot and
+    when the slot-upgrade unit ends.
+
+    Never while an apply runs: it holds the lock for as long as it does. A
+    lock file that cannot be opened removes nothing either.
+    """
+    with _slot_lock(exclusive=True, required=True) as free:
+        if not free:
+            print("  staged download left alone: a slot operation holds the slots")
+            return 0
+        for name in ("slot.raw.xz", "slot.sha256"):
+            leftover = _STAGING_DIR / name
+            try:
+                leftover.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                print(f"ERROR: could not remove {leftover}: {exc}", file=sys.stderr)
+                return 1
+            print(f"  removed {leftover}, left by an apply that did not finish")
+    return 0
 
 
 def _run_apply(args) -> int:
@@ -2534,6 +2572,10 @@ def main() -> int:
                         "(the image tag each slot runs, #1202). Called by "
                         "spatiumddi-firstboot at every boot + at the end of apply.")
 
+    sub.add_parser("clean-staging",
+                   help="remove the staged download a killed apply left on /var "
+                        "(does nothing while an apply runs)")
+
     args = parser.parse_args()
     switch = {
         "set-next-boot": cmd_set_next_boot,
@@ -2546,6 +2588,7 @@ def main() -> int:
         "status": cmd_status,
         "apply": _run_apply,
         "sync-versions": cmd_sync_versions,
+        "clean-staging": cmd_clean_staging,
     }[args.cmd](args)
 
 

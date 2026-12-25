@@ -46,7 +46,7 @@ from app.services.dns_import import (
     test_powerdns_connection,
     test_technitium_connection,
 )
-from app.services.dns_import.apex_ns import annotate_apex_ns
+from app.services.dns_import.apex_ns import annotate_apex_ns, annotate_unaddressed_ns
 from app.services.dns_import.canonical import (
     ConflictAction,
     ImportedRecord,
@@ -534,6 +534,7 @@ async def bind9_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, target_group_id)
+    await annotate_unaddressed_ns(db, preview, target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
@@ -699,6 +700,7 @@ async def windows_dns_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, body.target_group_id)
+    await annotate_unaddressed_ns(db, preview, body.target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
@@ -848,6 +850,7 @@ async def powerdns_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, body.target_group_id)
+    await annotate_unaddressed_ns(db, preview, body.target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
@@ -987,6 +990,7 @@ async def technitium_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, body.target_group_id)
+    await annotate_unaddressed_ns(db, preview, body.target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
@@ -1123,6 +1127,7 @@ async def cloud_dns_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, body.target_group_id)
+    await annotate_unaddressed_ns(db, preview, body.target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)

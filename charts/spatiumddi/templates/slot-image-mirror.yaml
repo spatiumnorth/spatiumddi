@@ -187,8 +187,11 @@ spec:
           # liveness that killed it ~40 s after a start that had not bound
           # yet, and the kubelet's 1 s timeout on both probes) killed a cold
           # boot on a busy node: #1174's pod logged 12 liveness kills before
-          # its OOMKills.
+          # its OOMKills. #6289: the api's startup probe too.
           {{- $probes := mergeOverwrite (deepCopy (.Values.api.probes | default dict)) (deepCopy (.Values.slotImageMirror.probes | default dict)) }}
+          {{- with (include "spatiumddi.apiStartupProbe" $probes) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           {{- with $probes.liveness }}
           livenessProbe:
             httpGet:

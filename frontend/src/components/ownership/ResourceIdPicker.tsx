@@ -25,9 +25,10 @@ interface PickerOption {
  *  DNS zones need a router/group id this picker doesn't have, so they fall
  *  through to the raw text input below.
  *
- *  The query keys are shared with the ownership pickers in `pickers.tsx`
- *  (`customers-picker` / `sites-picker` / `providers-picker`) so caches are
- *  reused rather than duplicated. */
+ *  Every key here is this picker's own. It caches plain `{ id, label }` lists,
+ *  so it must not share a key with the ownership pickers in `pickers.tsx`,
+ *  which cache the server's `{ items, total }` page under
+ *  `customers-picker` / `sites-picker` / `providers-picker` (#6422). */
 const RESOURCE_TYPE_LIST_QUERY: Record<
   string,
   { queryKey: unknown[]; queryFn: () => Promise<PickerOption[]> }
@@ -60,14 +61,14 @@ const RESOURCE_TYPE_LIST_QUERY: Record<
       ),
   },
   customer: {
-    queryKey: ["customers-picker"],
+    queryKey: ["resource-id-picker", "customer"],
     queryFn: () =>
       customersApi
         .list({ limit: 500 })
         .then((r) => r.items.map((c) => ({ id: c.id, label: c.name }))),
   },
   site: {
-    queryKey: ["sites-picker"],
+    queryKey: ["resource-id-picker", "site"],
     queryFn: () =>
       sitesApi.list({ limit: 500 }).then((r) =>
         r.items.map((s) => ({
@@ -77,7 +78,7 @@ const RESOURCE_TYPE_LIST_QUERY: Record<
       ),
   },
   provider: {
-    queryKey: ["providers-picker"],
+    queryKey: ["resource-id-picker", "provider"],
     queryFn: () =>
       providersApi
         .list({ limit: 500 })

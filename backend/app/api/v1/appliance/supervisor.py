@@ -101,6 +101,7 @@ from app.core.denial_audit import AgentAuthRefused, note_denial_audited
 from app.core.permissions import is_effective_superadmin, require_permission
 from app.core.request_meta import sidecar_client_ip
 from app.core.responses import PlainTextStreamResponse
+from app.core.restore_gate import defer_if_restoring
 from app.core.versions import includes_release, is_installed_target, upgrade_direction
 from app.models.appliance import (
     APPLIANCE_STATE_APPROVED,
@@ -221,7 +222,7 @@ from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
 from app.services.host_timezone import canonical_host_timezone
 from app.services.upgrades import shared_tags as upgrade_shared_tags
 from app.services.upgrades.safety import assert_no_upgrade_in_flight
-from app.services.upgrades.schema_rollback import check_release_can_run
+from app.services.upgrades.schema_rollback import check_release_can_run, explain_not_converged
 from app.services.upgrades.schema_rollback import enforce as enforce_schema_rollback
 
 logger = structlog.get_logger(__name__)
@@ -2713,6 +2714,11 @@ async def supervisor_heartbeat(
 
     response.headers[SIGNATURE_VERSIONS_HEADER] = SIGNATURE_VERSION
     try:
+        # #6256 — the replay commits before the identity carry (#4677) puts
+        # back an appliance the archive does not have, so a control-plane size
+        # or peer list computed in between leaves it out. Answer nothing while
+        # the restore lock is held; the supervisor retries a 503.
+        await defer_if_restoring(db, "the heartbeat")
         return await _supervisor_heartbeat(body, request, db)
     except HTTPException as exc:
         # #4677 — a restore replays the appliance registry and only then puts
@@ -3222,7 +3228,10 @@ async def _supervisor_heartbeat(
         # Issue #183 Phase 4 — supervisor's local-k3s health summary.
         # Same overwrite-verbatim shape as role_health. Empty dict
         # is a meaningful signal (legacy compose; clear stale state).
-        row.cluster_health = dict(body.cluster_health)
+        # #6321 — a rolled-back slot's own firstboot cannot say why.
+        row.cluster_health = await explain_not_converged(
+            db, dict(body.cluster_health), row.installed_appliance_version
+        )
     if body.host_interfaces is not None:
         # #59 — host NICs for the appliance-vantage capture picker.
         # Overwrite verbatim (the supervisor sends the current host set
@@ -3906,6 +3915,9 @@ async def _supervisor_heartbeat(
             # reported again next beat, never lost.
             answered_at = datetime.now(UTC)
             fresh = await db.get(Appliance, held_appliance_id, populate_existing=True)
+            # #6256 — a restore may have started during the hold. Asked after
+            # the read, so a row read in mid-restore is never answered from.
+            await defer_if_restoring(db, "the heartbeat")
             refusal = _heartbeat_refusal(fresh, body.appliance_id)
             if refusal is not None:
                 logger.info(
@@ -8983,8 +8995,6 @@ async def _cert_principal(request: Request, db: AsyncSession, *, body_streamed: 
         # for this certificate. Not a verdict on it: 503, and the supervisor
         # backs off without a strike. A replay (401) stays a refusal.
         if exc.status_code == status.HTTP_403_FORBIDDEN:
-            from app.core.restore_gate import defer_if_restoring  # noqa: PLC0415
-
             await defer_if_restoring(db, "the request")
         logger.warning("appliance.k8s_proxy.cert_auth_failed", reason=exc.reason)
         raise AgentAuthRefused(
