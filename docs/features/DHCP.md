@@ -623,6 +623,12 @@ changing its MAC / hostname updates the reservation in place, and flipping
 it away (or clearing the reservation state) removes the reservation. A save
 never overwrites a reservation's description with the IPAM row's empty one.
 
+**A status change that gets no reservation says so (#6492).** Setting
+`static_dhcp` from the address table or by Bulk edit shows why none was made (no
+scope or several, a MAC clash, no `dhcp_static` grant, or no MAC): in
+`dhcp_static_warning` on a single edit, in `warnings` on a bulk edit. The DHCP
+Pool cell reads **No reservation** for such a row.
+
 **A save says what it changed on the other side (#6120).** An address and its
 reservation can be out of step: an edit the acting user had no `dhcp_static`
 grant to carry over, a MAC clash, or a Restore from the Trash that kept an

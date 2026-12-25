@@ -14935,7 +14935,8 @@ class IPAddressBulkEditResponse(BaseModel):
     # Updated addresses whose DNS could not follow the edit, one line each: a
     # CNAME holds the name in the new zone (#6090).
     # What the edit changed on the addresses' DHCP reservations beyond what was
-    # asked for, one sentence each (#6120).
+    # asked for, one sentence each (#6120), and why a status change made or
+    # removed none (#6492).
     warnings: list[str] = []
 
 
@@ -15194,8 +15195,9 @@ async def bulk_edit_addresses(
             # row bulk-set away from it kept serving its reservation in
             # Kea. Run the same per-row sync the single edit runs. A sync
             # warning (no grant / ambiguous scope / conflict) is logged
-            # with the address; what the sync changed beyond the edit is
-            # returned in ``warnings`` (#6120).
+            # with the address and, when this edit set the status, returned
+            # in ``warnings`` (#6492), as is what the sync changed beyond the
+            # edit (#6120).
             dhcp_sync = await sync_static_for_ipam_row(
                 db, ip, created_by_user_id=current_user.id, user=current_user, was=was
             )
@@ -15207,6 +15209,16 @@ async def bulk_edit_addresses(
                     address=str(ip.address),
                     warning=dhcp_sync.warning,
                 )
+            # #6492: only for a status this edit set, so a tags edit of a row
+            # that has long had no reservation says nothing.
+            if "status" in scalar_changes:
+                reason = dhcp_sync.warning
+                if reason is None and ip.status == "static_dhcp":
+                    if not (ip.mac_address or ip.duid):
+                        reason = "No MAC address or DUID, so no DHCP reservation was created."
+                if reason is not None:
+                    named = str(ip.address) in reason
+                    sync_notices.append(reason if named else f"{ip.address}: {reason}")
             updated += 1
 
     db.add_all(audit_rows)

@@ -258,6 +258,38 @@ async def test_a_request_says_it_to_requester_and_approver_and_approval_goes_thr
     assert _state(await _row(db_session, subnet, HOST))[1] == "camera-9"
 
 
+@pytest.mark.asyncio
+async def test_bulk_edit_says_why_no_reservation_was_made(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, scope, subnet = await _estate(db_session)
+    bare = IPAddress(subnet_id=subnet.id, address=FREE, status="allocated", hostname="bare")
+    db_session.add(bare)
+    await db_session.commit()
+    host = await _row(db_session, subnet, HOST)
+    assert host is not None
+
+    await db_session.delete(scope)
+    await db_session.commit()
+    r = await client.post(
+        "/api/v1/ipam/addresses/bulk-edit",
+        headers=headers,
+        json={"ip_ids": [str(host.id), str(bare.id)], "changes": {"status": "static_dhcp"}},
+    )
+    assert r.status_code == 200, r.text
+    lines = " | ".join(r.json()["warnings"])
+    assert "No DHCP scope serves 10.77.0.5" in lines
+    assert f"{FREE}: No MAC address" in lines
+
+    # A later edit of another field says nothing about it.
+    r = await client.post(
+        "/api/v1/ipam/addresses/bulk-edit",
+        headers=headers,
+        json={"ip_ids": [str(host.id)], "changes": {"description": "x"}},
+    )
+    assert r.json()["warnings"] == []
+
+
 async def test_reprovision_does_not_pick_a_gateway_with_no_row(db_session: AsyncSession) -> None:
     from app.services.dhcp.reprovision import _taken_addresses
 
