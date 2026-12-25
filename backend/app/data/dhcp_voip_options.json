@@ -1,5 +1,5 @@
 {
-  "source": "Curated per-vendor VoIP DHCP-option roster (issue #112). Each vendor entry lists the DHCP options that vendor's phones look for when bootstrapping their TFTP / HTTP provisioning server. The match_hint is the DHCP option-60 (vendor-class-id) substring that operators most commonly use to fence the matching client-class.",
+  "source": "Curated per-vendor VoIP DHCP-option roster (issue #112). Each vendor entry lists the DHCP options that vendor's phones look for when bootstrapping their TFTP / HTTP provisioning server. The match_hint is the text the vendor's phones start their DHCP option 60 (vendor-class-id) with, used to fence the matching client-class.",
   "vendors": [
     {
       "vendor": "Polycom",
@@ -31,7 +31,7 @@
     },
     {
       "vendor": "Cisco IP Phone",
-      "match_hint": "Cisco IP Phone",
+      "match_hint": "Cisco Systems, Inc. IP Phone",
       "description": "Cisco IP Phone 7800/8800 series (Enterprise CallManager-registered).",
       "options": [
         { "code": 150, "name": "tftp-server-address", "kind": "ipv4-list",    "use": "TFTP server IP list (CallManager TFTP)." }
@@ -39,16 +39,16 @@
     },
     {
       "vendor": "Mitel",
-      "match_hint": "Mitel",
-      "description": "Mitel phones (Aastra heritage). Uses option 43 vendor-specific sub-options.",
+      "match_hint": "ipphone.mitel.com",
+      "description": "Mitel phones with the MiNet firmware (6900 series among them). Phones with the SIP firmware send AastraIPPhone: use the vendor Aastra for those. Uses option 43 vendor-specific sub-options.",
       "options": [
         { "code": 43,  "name": "vendor-encapsulated-options", "kind": "binhex", "use": "Vendor sub-option bundle — encode call server / TFTP / image URL per Mitel docs." }
       ]
     },
     {
       "vendor": "Avaya",
-      "match_hint": "Avaya",
-      "description": "Avaya 9600 / J-series phones. Modern firmware reads option 242; legacy firmware reads option 176.",
+      "match_hint": "ccp.avaya.com",
+      "description": "Avaya 9600 / J-series phones. The match is the 9600 series default; check what a J-series phone sends. Modern firmware reads option 242; legacy firmware reads option 176.",
       "options": [
         { "code": 242, "name": "avaya-call-server",   "kind": "string",       "use": "Comma-separated call-server config string (modern Avaya)." },
         { "code": 176, "name": "avaya-call-server-legacy", "kind": "string",  "use": "Legacy call-server config string." }
@@ -73,7 +73,7 @@
     {
       "vendor": "Aastra",
       "match_hint": "AastraIPPhone",
-      "description": "Aastra phones (now Mitel — kept separate for older firmware that still identifies as Aastra).",
+      "description": "Aastra phones, and Mitel phones with the SIP firmware: both identify as AastraIPPhone. Mitel phones with the MiNet firmware are under the vendor Mitel.",
       "options": [
         { "code": 43,  "name": "vendor-encapsulated-options", "kind": "binhex", "use": "Aastra sub-option bundle." },
         { "code": 66,  "name": "tftp-server-name",    "kind": "string",       "use": "Provisioning server hostname (newer firmware)." }
