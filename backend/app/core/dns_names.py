@@ -183,6 +183,20 @@ def validate_hostname(name: str, *, field: str = "hostname", preserve_case: bool
     return normalized
 
 
+def hostname_text(name: str | None) -> str:
+    """A host name as it is stored: no surrounding space, no root dot."""
+    return (name or "").strip().rstrip(".")
+
+
+def same_dns_name(a: str | None, b: str | None) -> bool:
+    """True when DNS cannot tell ``a`` and ``b`` apart: case and a final dot
+    aside. Two such spellings publish the same records, so renaming one to the
+    other is no DNS change, though IPAM and a reservation store the new
+    spelling (#5335). No name at all equals no name.
+    """
+    return hostname_text(a).lower() == hostname_text(b).lower()
+
+
 def validate_dns_label(label: str, *, field: str = "name", allow_wildcard: bool = False) -> str:
     """Validate a single RFC 2181 owner label (permits ``_``; optional ``*``).
 

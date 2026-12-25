@@ -533,7 +533,8 @@ async def commit_reprovision(
     )
     db.add(row)
     await db.flush()
-    result = await sync_static_for_ipam_row(db, row, user=user)
+    # Nothing has published this new row: its A and PTR come from here.
+    result = await sync_static_for_ipam_row(db, row, user=user, publish=True)
     if result.static is None or result.action != "create":
         await db.rollback()
         raise ReprovisionError(
