@@ -439,6 +439,8 @@ services:
       # KEA_CONFIG_PATH: /etc/kea/kea-dhcp4.conf
       # KEA_CONTROL_SOCKET: /run/kea/kea4-ctrl-socket
       # KEA_LEASE_FILE: /var/lib/kea/kea-leases4.csv
+      #   The DHCPv6 file is beside it: kea-leases6.csv (a name without
+      #   "leases4" gets "-v6": dhcp.csv -> dhcp-v6.csv).
     volumes:
       - dhcp_kea_state:/var/lib/spatium-dhcp-agent
       - dhcp_kea_leases:/var/lib/kea

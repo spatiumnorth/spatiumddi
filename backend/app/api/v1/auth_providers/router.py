@@ -25,6 +25,7 @@ from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
 from app.core.auth.backup_list import split_backup_list
 from app.core.auth.ldap import test_connection as ldap_test_connection
+from app.core.auth.number_config import number_field_errors
 from app.core.auth.oidc import invalidate_caches as oidc_invalidate_caches
 from app.core.auth.oidc import probe_discovery as oidc_probe_discovery
 from app.core.auth.radius import test_connection as radius_test_connection
@@ -183,6 +184,13 @@ async def _get_provider_or_404(db: DB, provider_id: uuid.UUID) -> AuthProvider:
     return p
 
 
+def _refuse_bad_numbers(provider_type: str, config: dict[str, Any]) -> None:
+    """422 naming each number setting that sign-in could not use (#6302)."""
+    errors = number_field_errors(provider_type, config)
+    if errors:
+        raise HTTPException(status_code=422, detail="; ".join(errors))
+
+
 # ── Provider endpoints ────────────────────────────────────────────────────────
 
 
@@ -220,6 +228,7 @@ async def create_provider(body: ProviderCreate, db: DB, user: SuperAdmin) -> Pro
     existing = await db.execute(select(AuthProvider).where(AuthProvider.name == body.name))
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(status_code=409, detail="A provider with that name already exists")
+    _refuse_bad_numbers(body.type, body.config)
 
     provider = AuthProvider(
         name=body.name.strip(),
@@ -343,6 +352,7 @@ async def update_provider(
     provider = await _get_provider_or_404(db, provider_id)
 
     if body.config is not None:
+        _refuse_bad_numbers(provider.type, body.config)
         # Config is replaced whole. The stored bind password / client secret /
         # shared secret goes with the server it was entered for.
         old_cfg = provider.config or {}
