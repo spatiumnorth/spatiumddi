@@ -26586,8 +26586,8 @@ js-yaml). The only schema changes are the additive
   read) gates every endpoint, and every start / download / cancel /
   delete is audit-logged. Operator Copilot gets read tools
   (``find_packet_captures`` / ``count_packet_captures`` /
-  ``get_packet_capture`` — metadata only, never bytes) + a gated
-  ``propose_run_packet_capture`` write. **Appliance-host vantage (Phase 2)**
+  ``get_packet_capture`` — metadata only, never bytes). The Copilot has no
+  tool that starts a capture. **Appliance-host vantage (Phase 2)**
   adds capture on an appliance's *real NICs*: the operator picks the
   appliance from a vantage dropdown (or the Fleet drilldown's "Packet
   capture" link), the supervisor's ``pcap_proxy`` long-polls a cert-authed

@@ -2393,8 +2393,7 @@ register(
         name="run_packet_capture",
         description=(
             "Start an on-demand packet capture (tcpdump) on the "
-            "control-plane vantage. Always go through "
-            "propose_run_packet_capture — never call this directly. "
+            "control-plane vantage. No Copilot tool stages this yet. "
             "Capturing raw traffic is sensitive, so operator approval is "
             "required before each apply."
         ),
