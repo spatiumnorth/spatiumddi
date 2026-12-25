@@ -2817,21 +2817,17 @@ async def supervisor_heartbeat(
 
     response.headers[SIGNATURE_VERSIONS_HEADER] = SIGNATURE_VERSION
     try:
-<<<<<<< HEAD
         # #6256 — the replay commits before the identity carry (#4677) puts
         # back an appliance the archive does not have, so a control-plane size
         # or peer list computed in between leaves it out. Answer nothing while
         # the restore lock is held; the supervisor retries a 503.
         await defer_if_restoring(db, "the heartbeat")
-        return await _supervisor_heartbeat(body, request, db)
-=======
         answer = await _supervisor_heartbeat(body, request, db)
         if isinstance(answer, JSONResponse):
             # FastAPI does not add the headers set on ``response`` to a
             # response returned directly.
             answer.headers.raw.extend(response.headers.raw)
         return answer
->>>>>>> origin/release/1.1.1
     except HTTPException as exc:
         # #4677 — a restore replays the appliance registry and only then puts
         # the running appliance back, under the install-wide restore lock. A
