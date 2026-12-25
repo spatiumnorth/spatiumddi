@@ -48,6 +48,7 @@ from sqlalchemy.util import await_only
 
 from app.core.agent_wake import collect_wake, dns_group_channel
 from app.core.permissions import user_has_permission
+from app.drivers._winrm import ps_error_text
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from app.models.audit import AuditLog
@@ -1042,10 +1043,11 @@ async def _dispatch_claimed(
                 if zone_error is None:
                     kept.append((oid, change))
                 else:
-                    errors[oid] = (
+                    errors[oid] = ps_error_text(
                         f"zone {by_id[oid].zone_name} could not be created at the provider: "
-                        f"{zone_error}"
-                    )[:500]
+                        f"{zone_error}",
+                        500,
+                    )
             pairs = kept
     if pairs:
         try:
@@ -1053,7 +1055,7 @@ async def _dispatch_claimed(
             if batched:
                 results = await driver.apply_record_changes(server, [c for _i, c in pairs])
                 for (oid, _c), res in zip(pairs, results, strict=True):
-                    errors[oid] = None if res.ok else (res.error or "unknown")[:500]
+                    errors[oid] = None if res.ok else ps_error_text(res.error or "unknown", 500)
             else:
                 for oid, change in pairs:
                     try:
@@ -1068,7 +1070,7 @@ async def _dispatch_claimed(
                             op=change.op,
                             error=str(exc),
                         )
-                        errors[oid] = str(exc)[:500]
+                        errors[oid] = ps_error_text(str(exc), 500)
         except Exception as exc:  # noqa: BLE001 — whole-batch wire/auth failure
             logger.warning(
                 "record_op_batch_failed",
@@ -1078,7 +1080,7 @@ async def _dispatch_claimed(
                 error=str(exc),
             )
             for oid, _c in pairs:
-                errors.setdefault(oid, str(exc)[:500])
+                errors.setdefault(oid, ps_error_text(str(exc), 500))
 
     now = datetime.now(UTC)
     ids = [r.id for r in rows]
@@ -1397,7 +1399,7 @@ async def _create_zone_at_provider(server: DNSServer, zone: DNSZone) -> tuple[st
             "dns.zone.provision_agentless_exists",
             server=str(server.id),
             zone=zone.name,
-            detail=str(exc)[:500],
+            detail=ps_error_text(str(exc), 500),
         )
         return None, False
     except Exception as exc:  # noqa: BLE001 — post-commit; retried
@@ -1405,9 +1407,9 @@ async def _create_zone_at_provider(server: DNSServer, zone: DNSZone) -> tuple[st
             "dns.zone.provision_agentless_failed",
             server=str(server.id),
             zone=zone.name,
-            error=str(exc)[:500],
+            error=ps_error_text(str(exc), 500),
         )
-        return str(exc)[:500] or exc.__class__.__name__, False
+        return ps_error_text(str(exc), 500) or exc.__class__.__name__, False
     # A driver that reports nothing (None) counts as having changed the
     # provider, as ``_push_zone_to_agentless_servers`` reads it (#1537).
     return None, changed is not False
@@ -1473,13 +1475,15 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                         "dns.zone.provision_agentless_apex_failed",
                         server=str(server.id),
                         zone=zone.name,
-                        error=str(exc)[:500],
+                        error=ps_error_text(str(exc), 500),
                     )
-                    outcomes[server.id] = str(exc)[:500] or exc.__class__.__name__
+                    outcomes[server.id] = ps_error_text(str(exc), 500) or exc.__class__.__name__
     done = len(outcomes) == len(servers) and all(e is None for e in outcomes.values())
     names = {srv.id: srv.name for srv in servers}
     failures = "; ".join(
-        f"{names[sid]}: {' '.join(e.split())[:300]}" for sid, e in outcomes.items() if e is not None
+        f"{names[sid]}: {ps_error_text(' '.join(e.split()), 300)}"
+        for sid, e in outcomes.items()
+        if e is not None
     )
     # #6157 — NULL: not created yet. "": every enabled server holds the zone and
     # only a paused one is still owed it, so there is nothing to report. With
@@ -1546,7 +1550,9 @@ async def note_zones_seen_at_provider(
     clears = targets == {server.id} and server.driver != technitium_api_apex.DRIVER
     for zone, error, created in pending:
         if error is not None:
-            zone.agentless_create_error = f"{server.name}: {' '.join(error.split())[:300]}"
+            zone.agentless_create_error = (
+                f"{server.name}: {ps_error_text(' '.join(error.split()), 300)}"
+            )
             continue
         if created:
             zone.agentless_created_server_ids = sorted(

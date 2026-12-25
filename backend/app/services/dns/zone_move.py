@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.agent_wake import collect_wake, dns_group_channel
+from app.drivers._winrm import ps_error_text
 from app.models.acme import ACMEAccount
 from app.models.dns import (
     DNSAcl,
@@ -388,7 +389,7 @@ async def _unread_source_refusal(
         except Exception as exc:  # noqa: BLE001 — unknown contents are not deleted
             return (
                 f"The move deletes this zone from '{server.name}', and its records could "
-                f"not be read from there to check what would be lost: {str(exc)[:200]}"
+                f"not be read from there to check what would be lost: {ps_error_text(str(exc), 200)}"
             )
         rel = targets_are_relative(server)
         known = {_key(r, zone.name, relative_targets=rel) for r in rows}
