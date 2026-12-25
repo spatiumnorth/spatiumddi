@@ -3475,10 +3475,16 @@ async def _supervisor_heartbeat(
     # deliberately evicting must not re-add itself. (#1317 — nor once the
     # eviction settled: an evicted row's ``ready`` report is not applied
     # above, so a row that reads ``left`` never reaches this block.)
+    # #6269 — without a promote behind it, ``ready`` counts only from a node
+    # this cluster has: a restore onto a rebuilt cluster takes the role from
+    # the old members, and one still running reports ``ready`` for ever.
     if (
         row.cluster_join_state == CLUSTER_JOIN_STATE_READY
         and not row.evict_requested
-        and (row.desired_cluster_role == DESIRED_CLUSTER_ROLE_MEMBER or row.cluster_role is None)
+        and (
+            row.desired_cluster_role == DESIRED_CLUSTER_ROLE_MEMBER
+            or (row.cluster_role is None and not await _cluster_lacks_node(row))
+        )
     ):
         row.cluster_role = CLUSTER_ROLE_MEMBER
         row.desired_cluster_role = None
@@ -6616,6 +6622,19 @@ def _node_ready_map() -> dict[str, bool] | None:
     return out
 
 
+async def _cluster_lacks_node(row: Appliance) -> bool:
+    """True when this cluster's Node list was read and none is ``row``'s, as for
+    a member a restore brought onto a rebuilt cluster (#6269). False when the
+    Nodes cannot be read."""
+    from app.services.appliance import k8s  # noqa: PLC0415
+
+    try:
+        nodes = await asyncio.to_thread(_node_ready_map)
+    except k8s.KubeapiUnavailableError:
+        return False
+    return bool(nodes) and _k8s_node_name(row.hostname) not in (nodes or {})
+
+
 async def _refuse_demote_without_quorum(db: DB, targets: list[Appliance]) -> None:
     """409 when demoting ``targets`` could leave the survivors without an etcd
     quorum (#1541, walk finding 2), naming every unhealthy member.
@@ -7062,6 +7081,7 @@ async def replace_control_plane_member(
 
     from app.api.v1.appliance.pairing import _generate_code, _hash_code  # noqa: PLC0415
     from app.models.appliance import PairingCode  # noqa: PLC0415
+    from app.services.appliance.agent_cmd import appliance_ready  # noqa: PLC0415
 
     row = await db.get(Appliance, appliance_id)
     if row is None:
@@ -7099,6 +7119,15 @@ async def replace_control_plane_member(
             "replacing a dead member or clearing a failed join's stale etcd member.)",
         )
 
+    # Silent and without a Node: a node that merely died keeps its Node.
+    never_joined = (
+        row.cluster_role == CLUSTER_ROLE_MEMBER
+        and not appliance_ready(
+            state=row.state, last_seen_at=row.last_seen_at, now=datetime.now(UTC)
+        )
+        and await _cluster_lacks_node(row)
+    )
+
     # Drop the dead member from the cluster accounting + flag it for the
     # seed to evict. Keep the hostname (the seed deletes the Node by
     # name); clear the join coordinates + role.
@@ -7112,8 +7141,10 @@ async def replace_control_plane_member(
     row.evict_requested = True
     # A Replace: the seed holds the control plane's size until the
     # replacement is promoted (#1059). Explicit, in case the row last
-    # carried a demote's cleanup flag.
-    row.evict_after_demote = False
+    # carried a demote's cleanup flag. A member this cluster never had a
+    # node for is evicted as a demote's cleanup is, so the seed brings the
+    # database's size down with the count (#6269).
+    row.evict_after_demote = never_joined
 
     # Mint a single-use 60-min pairing code for the replacement box.
     code = _generate_code()

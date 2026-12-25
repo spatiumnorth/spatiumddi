@@ -14,7 +14,7 @@ import type { ApplianceRow } from "@/lib/api";
 
 afterEach(cleanup);
 
-function setup(variant: string) {
+function setup(variant: string, others: Partial<ApplianceRow>[] = []) {
   const onDelete = vi.fn();
   const noop = () => {};
   const row = {
@@ -29,6 +29,7 @@ function setup(variant: string) {
       <MemoryRouter>
         <ApplianceDrilldownModal
           row={row}
+          rows={[row, ...(others as ApplianceRow[])]}
           onClose={noop}
           onApprove={noop}
           approving={false}
@@ -61,5 +62,23 @@ describe("drilldown Delete on a control-plane row (#4613)", () => {
     expect((btn as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(btn);
     expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("drilldown Delete on a leftover control-plane row (#6270)", () => {
+  it("is enabled when another row is the etcd seed", () => {
+    const onDelete = setup("control-plane", [
+      { id: "a2", cluster_role: "primary" },
+    ]);
+    const btn = screen.getByRole("button", { name: /delete/i });
+    expect((btn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(btn);
+    expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays disabled while no row is the seed", () => {
+    setup("control-plane", [{ id: "a2", cluster_role: null }]);
+    const btn = screen.getByRole("button", { name: /delete/i });
+    expect((btn as HTMLButtonElement).disabled).toBe(true);
   });
 });

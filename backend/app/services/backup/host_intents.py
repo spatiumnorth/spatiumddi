@@ -26,9 +26,11 @@ wipe itself. So the replay reads the live appliance rows before it clears them
 * a row only the archive has loses its pending promote / demote / eviction. It
   also loses its ``cluster_role`` when the live install has a formed cluster (a
   seed), which therefore does not include it. A node that is a member after all
-  says so: its ``ready`` report settles the row again. With no live cluster to
-  compare with (a fresh or lost database) the role is kept, so the control plane
-  is never sized down on a guess, and the warnings name the node.
+  says so: its ``ready`` report settles the row again, if the cluster has a Node
+  for it (#6269). With no live cluster to
+  compare with (a fresh or lost database) the role is kept here, so the control
+  plane is never sized down on a guess; :mod:`.cluster_nodes` then compares it
+  with the Nodes of the cluster restored onto (#6269).
 """
 
 from __future__ import annotations
@@ -352,6 +354,16 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
     return sql
 
 
+# How the two warnings about roles nothing could vouch for start.
+_UNCHECKED = "The archive lists "
+
+
+def is_unchecked(warning: str) -> bool:
+    """Whether :mod:`.cluster_nodes`, having compared the roles with the
+    cluster's own nodes, has answered this one of :func:`restore_warnings`."""
+    return warning.startswith(_UNCHECKED)
+
+
 def restore_warnings(replay_stderr: str) -> list[str]:
     """What the restore answer says about :func:`replay_postlude`, read off the
     replay's stderr. Empty when the archive held nothing pending."""
@@ -404,15 +416,14 @@ def restore_warnings(replay_stderr: str) -> list[str]:
         )
     if found.get("unproven"):
         warnings.append(
-            f"The archive lists {', '.join(found['unproven'])} as control-plane members, and "
+            f"{_UNCHECKED}{', '.join(found['unproven'])} as control-plane members, and "
             "this install had no cluster to check that against. They count towards the "
             "control-plane size and quorum. Replace on a row in Fleet takes a node that no "
-            "longer exists out of the count, but the database keeps asking for its copy "
-            "until another appliance is promoted in its place."
+            "longer exists out of the count."
         )
     if found.get("seed"):
         warnings.append(
-            f"The archive lists {', '.join(found['seed'])} as the control-plane seed, and it "
+            f"{_UNCHECKED}{', '.join(found['seed'])} as the control-plane seed, and it "
             "is still recorded as that. If that appliance no longer exists, its row counts "
             "towards the control-plane size and Fleet cannot replace or revoke it."
         )

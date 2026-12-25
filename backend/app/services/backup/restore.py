@@ -60,7 +60,7 @@ import structlog
 
 from app.core.restore_gate import RESTORE_LOCK_HOLDERS_SQL, RESTORE_LOCK_KEY
 from app.services import forward_status
-from app.services.backup import appliance_identity, host_intents
+from app.services.backup import appliance_identity, cluster_nodes, host_intents
 from app.services.backup.archive import (
     BackupArchiveError,
     _pg_env_from_url,
@@ -160,6 +160,9 @@ class RestoreOutcome:
     sessions_ended: int | None = None
     # Appliance rows of this install kept across the restore (#4677).
     adopted_appliances: list[dict[str, Any]] = field(default_factory=list)
+    # Rows that lost their control-plane role because this cluster has no node
+    # of their name (#6269).
+    set_aside_appliances: list[dict[str, str]] = field(default_factory=list)
 
 
 async def _terminate_other_db_connections(pg_env: dict[str, str]) -> None:
@@ -1645,6 +1648,21 @@ async def _apply_backup_restore_inner(
                 "will be refused by the control plane until it is paired again."
             )
 
+    # Phase 7c (#6269): a control-plane member this cluster has no node for is
+    # not one. After the identity carry, so the running node's row is its own.
+    cluster = cluster_nodes.ClusterOutcome()
+    if restored_tables is None or "appliance" in restored_tables:
+        try:
+            cluster = await cluster_nodes.settle(db_url)
+        except Exception as exc:  # noqa: BLE001 — the data is in
+            logger.error("backup_restore_cluster_nodes_not_settled", error=str(exc))
+            cluster.warnings.append(
+                f"Could not check the control-plane members against this cluster ({exc}). "
+                "Restore the same backup again."
+            )
+    if cluster.checked:
+        host_warnings = [w for w in host_warnings or [] if not host_intents.is_unchecked(w)]
+
     # Phase 4d (issue #127): scan the restored DB for PowerDNS
     # DNSSEC-enabled zones and surface a registrar-republish
     # advisory. Failure here is non-fatal — the data is in.
@@ -1705,6 +1723,7 @@ async def _apply_backup_restore_inner(
     # #6151 — what the replay found pending in the archive and dropped. The
     # ``or []`` is for tests that stand a replay in with a stub.
     post_warnings.extend(host_warnings or [])
+    post_warnings.extend(cluster.warnings)
 
     # Say plainly that the restore reached past the ticked sections.
     # An operator who picked "DNS" and finds their IPAM rows reverted
@@ -1771,4 +1790,5 @@ async def _apply_backup_restore_inner(
         reconciled_backup_targets=reconciled,
         sessions_ended=sessions_ended,
         adopted_appliances=adoption.adopted,
+        set_aside_appliances=cluster.set_aside,
     )

@@ -511,6 +511,7 @@ async def restore_backup(
                     "reconciled_backup_targets": outcome.reconciled_backup_targets,
                     "sessions_ended": outcome.sessions_ended,
                     "adopted_appliances": outcome.adopted_appliances,
+                    "set_aside_appliances": outcome.set_aside_appliances,
                 },
             )
         )
