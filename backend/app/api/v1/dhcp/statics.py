@@ -102,7 +102,8 @@ class StaticCreate(BaseModel):
     ip_address_id: uuid.UUID | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
 
-    # #6488: take the address although IPAM holds it for another host. Not stored.
+    # #6488 / #6489: take the address although it is the subnet's gateway or
+    # IPAM holds it for another host. Not stored.
     force: bool = False
 
     # Declared only so a body ``scope_id`` is REJECTED rather than silently
@@ -147,7 +148,7 @@ class StaticUpdate(BaseModel):
     options_override: dict[str, Any] | None = None
     ip_address_id: uuid.UUID | None = None
     tags: dict[str, Any] | None = None
-    # #6488: as on create, for a move to another address. Not stored.
+    # #6488 / #6489: as on create, for a move to another address. Not stored.
     force: bool = False
 
     # A reservation cannot be re-pointed at another scope: the scope is part of
@@ -242,7 +243,7 @@ async def _confirm_takeover(
     user: CurrentUser,
     static_id: uuid.UUID | None = None,
 ) -> None:
-    """The address form's "save anyway" 409 for a reservation (#6488)."""
+    """The address form's "save anyway" 409 for a reservation (#6488, #6489)."""
     warnings = await static_takeover_warnings(
         db, scope, ip, mac, duid, hostname, user=user, static_id=static_id
     )

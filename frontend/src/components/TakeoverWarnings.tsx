@@ -1,5 +1,5 @@
-// The "save anyway" 409 of a DHCP reservation on an address
-// IPAM holds for another host (#6488). The server words each line.
+// The "save anyway" 409 of a DHCP reservation on the gateway or on an address
+// IPAM holds for another host (#6488, #6489). The server words each line.
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function takeoverWarnings(err: unknown): string[] | null {

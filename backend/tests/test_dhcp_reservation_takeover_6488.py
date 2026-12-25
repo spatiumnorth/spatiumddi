@@ -159,6 +159,50 @@ async def test_a_move_onto_a_held_address_is_asked_about_and_moving_off_gives_it
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ip", ["10.77.0.0", "10.77.0.15"])
+async def test_network_and_broadcast_are_refused(
+    client: AsyncClient, db_session: AsyncSession, ip: str
+) -> None:
+    headers, scope, _ = await _estate(db_session)
+    r = await _create(client, headers, scope, ip, force=True)
+    assert r.status_code == 409, r.text
+    assert "network or broadcast address" in r.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_is_asked_about_stays_the_gateway_and_is_never_offered(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, scope, subnet = await _estate(db_session)
+    before = _state(await _row(db_session, subnet, GATEWAY))
+
+    r = await _create(client, headers, scope, GATEWAY)
+    assert r.status_code == 409, r.text
+    assert [w["kind"] for w in r.json()["detail"]["warnings"]] == ["gateway_address"]
+    r = await _create(client, headers, scope, GATEWAY, force=True)
+    assert r.status_code == 201, r.text
+    r = await client.delete(f"/api/v1/dhcp/statics/{r.json()['id']}", headers=headers)
+    assert r.status_code == 204, r.text
+    assert _state(await _row(db_session, subnet, GATEWAY)) == before
+
+
+@pytest.mark.asyncio
+async def test_next_available_skips_a_gateway_left_available(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """An install where the bug already freed the router's address."""
+    headers, _, subnet = await _estate(db_session)
+    row = await _row(db_session, subnet, GATEWAY)
+    assert row is not None
+    row.status, row.hostname = "available", ""
+    await db_session.commit()
+
+    r = await client.get(f"/api/v1/ipam/subnets/{subnet.id}/next-ip-preview", headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["address"] == "10.77.0.2"
+
+
+@pytest.mark.asyncio
 async def test_a_request_says_it_to_requester_and_approver_and_approval_goes_through(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -192,6 +236,9 @@ async def test_a_request_says_it_to_requester_and_approver_and_approval_goes_thr
             },
         )
 
+    r = await _submit("10.77.0.15")
+    assert r.status_code in (400, 409), r.text
+
     r = await _submit(HOST)
     assert r.status_code == 201, r.text
     body = r.json()
@@ -209,3 +256,11 @@ async def test_a_request_says_it_to_requester_and_approver_and_approval_goes_thr
     assert r.status_code == 200, r.text
     assert r.json()["state"] == "executed", r.text
     assert _state(await _row(db_session, subnet, HOST))[1] == "camera-9"
+
+
+async def test_reprovision_does_not_pick_a_gateway_with_no_row(db_session: AsyncSession) -> None:
+    from app.services.dhcp.reprovision import _taken_addresses
+
+    subnet = Subnet(gateway="10.9.9.1")
+    scope = DHCPScope()
+    assert "10.9.9.1" in await _taken_addresses(db_session, scope, subnet)

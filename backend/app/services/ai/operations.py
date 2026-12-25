@@ -4162,6 +4162,17 @@ async def _preview_create_dhcp_static(
         canonical_mac, canonical = resolve_static_identity(scope, args.mac_address, args.duid)
     except HTTPException as exc:
         return PreviewResult(ok=False, detail=str(exc.detail))
+    # #6489: refused at apply, so say so here. Worded without the network for
+    # a reader of the scope alone.
+    if boundary_address_refusal(subnet, args.ip_address) is not None:
+        named = f"of {subnet.network}" if shows_network else "of the scope's subnet"
+        return PreviewResult(
+            ok=False,
+            detail=(
+                f"Address {args.ip_address} is the network or broadcast address {named} "
+                "and cannot hold a host"
+            ),
+        )
     # #5258 — a name the zone cannot hold is refused at apply, as by REST.
     from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
 
@@ -4206,7 +4217,7 @@ async def _preview_create_dhcp_static(
         parts.append(f"desc={d!r}")
     # #2901 — apply mirrors the reservation into IPAM, as the REST create does.
     parts.append("mirrors into IPAM as a static_dhcp address")
-    # #6488: what the REST create asks the person to confirm. Here the
+    # #6488 / #6489: what the REST create asks the person to confirm. Here the
     # confirmation is the approval, so it is said before the press. The text
     # stored on a portal request names nobody.
     takeover = await static_takeover_warnings(

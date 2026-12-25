@@ -651,21 +651,23 @@ Either way, the Kea agent picks up the new `ConfigBundle` (a group wake fires +
 the ETag shifts) and renders the host reservation within seconds. The **Static
 Assignments** tab lists every reservation across the group's scopes.
 
-**An address held by another host asks first (#6488).** IPAM holds it
-(allocated, reserved, deprecated, discovered or leased) with another MAC, or with
-no MAC and another name. The REST create, and an update that moves the
-reservation, answer 409 with `{"warnings": [...], "requires_confirmation":
-true}`; send `"force": true` to go on. The console shows the lines and a **Save
-anyway** button. A request and a Copilot proposal say the same sentence in their
-preview, and approving is the confirmation. A reservation for the same device
-(its MAC or DUID, or its name on a row that has neither) is taken without a
-question. Imports, the Windows pull and a `static_dhcp` status set from IPAM do
-not ask.
+**Addresses a reservation asks about, or is refused (#6488, #6489).** The
+network and broadcast address of an IPv4 subnet are refused (409), as Allocate IP
+refuses them. Two cases need a confirmation: the subnet's **gateway**, and an
+address IPAM holds for **another host** (allocated, reserved, deprecated,
+discovered or leased, with another MAC, or with no MAC and another name). The
+REST create, and an update that moves the reservation, answer 409 with
+`{"warnings": [...], "requires_confirmation": true}`; send `"force": true` to go
+on. The console shows the lines and a **Save anyway** button. A request and a
+Copilot proposal say the same sentence in their preview, and approving is the
+confirmation. A reservation for the same device (its MAC or DUID, or its name on
+a row that has neither) is taken without a question. Imports, the Windows pull
+and a `static_dhcp` status set from IPAM do not ask.
 
 **Deleting a reservation** gives back what was there before. A row it took over
-(another host's, or a hand allocation of the same device) returns
+(another host's, a hand allocation of the same device, or the gateway's) returns
 to its earlier status, and for another host its earlier name, MAC and DNS
-records. Any other
+records. The gateway, network and broadcast rows stay what they are. Any other
 address is freed (#6134): the IPAM row goes back to
 `available` and loses what the reservation put on it (name, MAC, DUID); the
 description, tags, custom fields and owner stay. The A / AAAA and PTR records

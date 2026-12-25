@@ -83,8 +83,14 @@ from app.services.dhcp.sync_notes import (
 )
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
+from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.orphan_aliases import freed_alias_batch_id
+from app.services.ipam.subnet_placeholders import (
+    GATEWAY_DESCRIPTION,
+    GATEWAY_HOSTNAME,
+    GATEWAY_STATUS,
+)
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import lock_zones_for_addresses
 
@@ -139,8 +145,8 @@ _OPERATOR_MIRROR_FIELDS: tuple[str, ...] = (
 # ``ip_address`` column, so ``_restore_operator_fields`` ignores it.
 _MAC_HISTORY_KEY = "mac_history"
 
-# Snapshot key holding the row a reservation took over, as it was before
-# (#6488): what releasing the reservation gives back. Lives as long as the
+# Snapshot key holding the row a reservation took over, as it was before (#6488,
+# #6489): what releasing the reservation gives back. Lives as long as the
 # reservation, unlike the Trash round trip's operator columns beside it.
 _TAKEN_OVER_KEY = "taken_over"
 
@@ -541,12 +547,18 @@ async def upsert_ipam_for_static(
         if refusal is not None:
             return refusal
     audit_before = None if created else _mirror_audit_view(row)
-    # What releasing the reservation has to give back (#6488).
+    # What releasing the reservation has to give back (#6488, #6489).
     taken: dict[str, Any] | None = None
     subnet_row = await db.get(Subnet, scope.subnet_id)
     mine = prior if prior is not None and prior.get("address") == norm_ip(ip_str) else None
     if created:
-        taken = mine  # re-created after a Trash round trip
+        if mine is not None:
+            taken = mine  # re-created after a Trash round trip
+        elif subnet_row is not None and (
+            _is_gateway(subnet_row, ip_str)
+            or boundary_address_refusal(subnet_row, ip_str) is not None
+        ):
+            taken = {"address": norm_ip(ip_str), "created": True}
     elif row.static_assignment_id == str(st.id):
         taken = mine
         if taken is not None and taken.get("same_device"):
@@ -589,9 +601,9 @@ async def upsert_ipam_for_static(
         if str(old.address) == ip_str:
             continue
         if old.status == "static_dhcp":
-            # A row taken over from another host goes back
+            # A row taken over from another host, or the gateway's, goes back
             # to what it was, with everything that hangs off it.
-            state = _state_to_give_back(st, old, moving=True)
+            state = _state_to_give_back(st, old, subnet_row, moving=True)
             if state is not None and subnet_row is not None:
                 await _give_back(db, old, subnet_row, state, user=user, audits=new_audits)
                 continue
@@ -710,7 +722,7 @@ async def upsert_ipam_for_static(
     return None
 
 
-# ── What a reservation took over (#6488) ────────────────────────────────
+# ── What a reservation took over (#6488, #6489) ────────────────────────────────
 
 
 def _taken_over(st: DHCPStaticAssignment | None) -> dict[str, Any] | None:
@@ -737,26 +749,51 @@ def _row_before(row: IPAddress, st: DHCPStaticAssignment) -> dict[str, Any]:
     }
 
 
+def _is_gateway(subnet: Subnet, address: str) -> bool:
+    return subnet.gateway is not None and norm_ip(str(subnet.gateway)) == norm_ip(address)
+
+
 def _state_to_give_back(
     st: DHCPStaticAssignment | None,
     row: IPAddress,
+    subnet: Subnet | None,
     *,
     moving: bool = False,
 ) -> dict[str, Any] | None:
     """The state a ``static_dhcp`` row goes back to when its reservation leaves
-    it, as recorded at the takeover, or ``None`` when the address is freed.
+    it, or ``None`` when the address was the reservation's alone and is freed.
 
-    ``moving`` (the reservation goes to another address): a same-device record is
-    not given back, the device has left.
+    What was there before, as recorded at the takeover. ``moving`` (the
+    reservation goes to another address): a same-device record is not given back,
+    the device has left, except on the gateway. With no record (a reservation
+    made before #6489, or one set from the IPAM side) the gateway, network and
+    broadcast addresses still get their own rows back.
     """
-    if row.status != "static_dhcp":
+    if row.status != "static_dhcp" or subnet is None:
         return None
+    address = norm_ip(str(row.address))
+    gateway = _is_gateway(subnet, address)
     before = _taken_over(st)
-    if before is None or before.get("address") != norm_ip(str(row.address)):
-        return None
-    if moving and before.get("same_device"):
-        return None
-    return before
+    if before is not None and before.get("address") == address:
+        if before.get("created") or (moving and before.get("same_device") and not gateway):
+            return None
+        return before
+    if gateway:
+        return {
+            "status": GATEWAY_STATUS,
+            "hostname": GATEWAY_HOSTNAME,
+            "description": GATEWAY_DESCRIPTION,
+            "published": True,
+        }
+    if boundary_address_refusal(subnet, address) is not None:
+        network = ipaddress.ip_network(str(subnet.network), strict=False)
+        first = ipaddress.ip_address(address) == network.network_address
+        return {
+            "status": "network" if first else "broadcast",
+            "hostname": "",
+            "description": "Network address" if first else "Broadcast address",
+        }
+    return None
 
 
 async def _give_back(
@@ -1160,7 +1197,7 @@ async def detach_ipam_for_static(
     await lock_zones_for_addresses(db, retracting=rows)
     for row in rows:
         subnet_row = await db.get(Subnet, row.subnet_id)
-        state = _state_to_give_back(st, row) if to_status == "available" else None
+        state = _state_to_give_back(st, row, subnet_row) if to_status == "available" else None
         # A row the reservation took over keeps its aliases: they are its own.
         if state is not None and subnet_row is not None:
             if _taken_over(st) is None:
@@ -1563,7 +1600,8 @@ async def _delete_mirror_row(
 ) -> None:
     """Tear down a mirror row's DNS and delete it.
 
-    A row the reservation had taken over is given back instead (``_state_to_give_back``), unless ``give_back``
+    A row the reservation had taken over, or the gateway / network / broadcast
+    row, is given back instead (``_state_to_give_back``), unless ``give_back``
     is off (the caller has decided the address is being left).
 
     The delete's audit row goes onto ``audits`` for the caller to add once its
@@ -1576,7 +1614,7 @@ async def _delete_mirror_row(
     from app.api.v1.ipam.router import _sync_dns_record  # noqa: PLC0415
 
     subnet_row = await db.get(Subnet, row.subnet_id)
-    state = _state_to_give_back(st, row) if give_back else None
+    state = _state_to_give_back(st, row, subnet_row) if give_back else None
     if state is not None and subnet_row is not None:
         if st is not None and st.ip_address_id == row.id:
             st.ip_address_id = None

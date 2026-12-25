@@ -71,7 +71,7 @@ function StaticModalForm({
   const isV6 = scope.address_family === "ipv6";
   const [duid, setDuid] = useState(staticAssignment?.duid ?? "");
   const [error, setError] = useState("");
-  // #6488 — the address is another host's; the next
+  // #6488 / #6489 — the address is the gateway's or another host's; the next
   // Save takes it anyway.
   const [warnings, setWarnings] = useState<string[] | null>(null);
   // A warning belongs to the reservation it was given for.

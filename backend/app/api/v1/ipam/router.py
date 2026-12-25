@@ -2168,6 +2168,10 @@ async def _pick_next_available_ip(
     used: set[str] = {str(row[0]) for row in used_result}
     # A live reservation holds its address with no IPAM row too (#6078).
     used.update(str(ip) for ip in await db.scalars(reserved_addresses(subnet.id)))
+    # #6489: the router's address is never offered, whatever its row says (an
+    # install that already freed it keeps an ``available`` row there).
+    if subnet.gateway is not None:
+        used.add(str(subnet.gateway).split("/")[0])
 
     dynamic_ranges = await _load_dynamic_pool_ranges(db, subnet.id)
 
