@@ -10,6 +10,7 @@ import {
   type ZoneTemplate,
 } from "@/lib/api";
 import { FormError } from "@/components/ui/form-error";
+import { NameTargetHint } from "./NameTargetHint";
 
 /**
  * Zone-template starter wizard.
@@ -57,6 +58,8 @@ export function ZoneTemplateModal({
       if (p.default) seed[p.key] = p.default;
     }
     setParams(seed);
+    // A refusal of the last template's fields is not about these ones.
+    createMut.reset();
   }
 
   const createMut = useMutation({
@@ -89,8 +92,8 @@ export function ZoneTemplateModal({
 
   return (
     <Modal title="Create zone from template" onClose={onClose} wide>
-      <div className="grid grid-cols-[260px_1fr] gap-3 text-sm">
-        <div className="max-h-[60vh] overflow-y-auto rounded border bg-muted/20 p-1">
+      <div className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-[260px_minmax(0,1fr)]">
+        <div className="max-h-40 overflow-y-auto rounded border bg-muted/20 p-1 sm:max-h-[60vh]">
           {isLoading && (
             <p className="px-2 py-2 text-xs text-muted-foreground">
               <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
@@ -220,6 +223,15 @@ export function ZoneTemplateModal({
                     <p className="mt-0.5 text-[11px] text-muted-foreground">
                       {p.hint}
                     </p>
+                  )}
+                  {p.name_target && (
+                    <NameTargetHint
+                      value={params[p.key] ?? ""}
+                      zoneName={zoneName.trim() || undefined}
+                      onAddDot={(next) =>
+                        setParams((prev) => ({ ...prev, [p.key]: next }))
+                      }
+                    />
                   )}
                 </div>
               ))}
