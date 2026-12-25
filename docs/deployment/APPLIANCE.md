@@ -4130,12 +4130,38 @@ usual. A rolling upgrade stopped this way can leave a node cordoned, as an
 operator's Abort can; uncordon it by hand. If the drop itself fails, the restore
 still completes and its warnings say to check Fleet before you reboot.
 
-Cluster membership is **not** covered: an archive taken while a promote, a
-demote or a node replacement was under way still asks for it, so check Fleet
-after restoring such an archive. It is the release that
-**runs** the restore that does this, so after a put-back served by 1.1.1 or
-earlier, cancel the scheduled upgrade in Fleet and check the next boot slot
-before you reboot.
+**Cluster membership stays as it is now (#6256).** Which nodes are in the
+control plane is a fact about the nodes, not configuration, so a restore does
+not take it from the archive. Without this, an archive taken during a demote
+told a healthy member to leave and wipe itself, and one taken during a node
+replacement told the seed to evict it.
+
+- An appliance this install already has keeps its current membership, whatever
+  the archive says: member or not, and a promote, demote or replacement that
+  was under way when you restored. The warnings name each node whose role in
+  the archive differs, and each change the archive held as pending.
+- An appliance only the archive has loses its pending promote, demote or
+  replacement. If this install has a formed control plane, it is not restored
+  as a member of it; a node that is one after all is taken back on its next
+  heartbeat.
+- With no cluster to compare with (a fresh appliance, or a lost database) the
+  archive's members stay members, so the database is not sized down on a guess.
+  They count towards the control-plane size and quorum, and the database is
+  asked for a copy on each, so on a rebuilt single node the extra pods stay
+  pending. The warnings name them. **Replace** on a row in Fleet takes a node
+  that no longer exists out of the count, but the database keeps asking for its
+  copy until another appliance is promoted in its place. If the archive has
+  synchronous replication turned on, the database stops accepting writes until
+  a standby exists, and nothing in the web UI can undo it. The archive's seed,
+  under a hostname this install does not use, is named too: it stays recorded as
+  the seed, and Fleet can neither replace nor revoke it.
+- While a restore runs, supervisor heartbeats are answered 503 and retried, so
+  no node is told a control-plane size worked out from a half-restored table.
+
+It is the release that **runs** the restore that does all of this, so after a
+put-back served by 1.1.1 or earlier, cancel the scheduled upgrade in Fleet,
+check the next boot slot before you reboot, and check the control plane in
+Fleet if the upgrade was scheduled while a promote, demote or replacement ran.
 
 The put-back answers 409 with a `code` unless every one of these holds:
 `no_pre_upgrade_snapshot`, `pre_upgrade_snapshot_incomplete`,
