@@ -3217,7 +3217,11 @@ def _salvage_owned(
 
     What the render and the earlier ops wrote was fsynced, so a tear costs
     only the line being added. Of a line glued from two, only an addition is
-    recovered: the second one."""
+    recovered: the second one.
+
+    A ``+`` line that only its spelling rejects is taken as owned as well. It
+    may be a name an earlier render held (a mirrored or older row), not a
+    glued line, and owning one name too many brings nothing back."""
     owned = set(base)
     known = rendered | base
     try:
@@ -3233,6 +3237,8 @@ def _salvage_owned(
             else:
                 owned.discard(key)
             continue
+        if line.startswith("+") and _OWNED_LINE.match(line):
+            owned.add(line[1:])
         at = line.rfind("+")
         if at > 0:
             key = _owned_key(line[at:], origin, known)

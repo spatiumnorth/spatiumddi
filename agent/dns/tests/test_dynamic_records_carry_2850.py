@@ -788,3 +788,17 @@ def test_a_rendered_name_with_a_plus_is_no_damage(tmp_path: Path) -> None:
     sidecar.write_text("+dyn.test. SOA\n+a+b.dyn.test. A\n")
     known = {"a+b.dyn.test. A"}
     assert _read_owned(sidecar, ORIGIN, known) == {"dyn.test. SOA", *known}
+
+
+@pytest.mark.parametrize("name", ["a+b", "-old"])
+def test_an_odd_name_the_render_held_can_still_be_deleted(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A mirrored or older row can hold a name no new record may have. Gone
+    from the render, its line reads like a glued one: it stays the control
+    plane's all the same, after named has rewritten the zone too."""
+    live_file = _previous_tree(driver, [*WWW, (name, "A", "192.0.2.3")])
+
+    served = _render_after(driver, monkeypatch, live_file, WWW, (name,), dumped=True)
+    assert f"{name}.dyn.test." not in served
+    assert "dc01.dyn.test. 600 IN A 10.9.9.9" in served
