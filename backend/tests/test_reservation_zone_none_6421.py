@@ -321,9 +321,7 @@ async def test_an_imported_new_reservation_publishes(
     group_id = str(scope.group_id)
     subnet = await db_session.get(Subnet, uuid.UUID(subnet_id))
     assert subnet is not None
-    resp = await client.delete(
-        f"/api/v1/dhcp/scopes/{scope_id}?permanent=true", headers=headers
-    )
+    resp = await client.delete(f"/api/v1/dhcp/scopes/{scope_id}?permanent=true", headers=headers)
     assert resp.status_code == 204, resp.text
     cidr = f"{_PREFIX}.0/24"
     reservation = {
