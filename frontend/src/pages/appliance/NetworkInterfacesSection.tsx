@@ -11,6 +11,7 @@ import {
 } from "@/lib/api";
 import { countNoun } from "@/lib/count-noun";
 import { pollUnlessRefused } from "@/lib/refusal";
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { parseRoutes } from "./networkInterfaces";
 import { cn } from "@/lib/utils";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -176,8 +177,12 @@ function InterfaceModal({
   function submit() {
     setError(null);
     let parsedRoutes;
+    let vlan: number | null = null;
+    let parsedMtu: number | null;
     try {
       parsedRoutes = parseRoutes(routes);
+      if (kind === "vlan") vlan = readWholeNumber("VLAN ID", vlanId, 1, 4094);
+      parsedMtu = readWholeNumber("MTU", mtu, 576, 9216);
     } catch (e) {
       setError((e as Error).message);
       return;
@@ -186,12 +191,12 @@ function InterfaceModal({
       kind,
       name: kind === "ethernet" ? port : vlanName.trim() || null,
       parent: kind === "vlan" ? parent : null,
-      vlan_id: kind === "vlan" ? Number(vlanId) : null,
+      vlan_id: vlan,
       addresses: addresses
         .split("\n")
         .map((a) => a.trim())
         .filter(Boolean),
-      mtu: mtu.trim() ? Number(mtu) : null,
+      mtu: parsedMtu,
       up,
       routes: parsedRoutes,
       description: description.trim() || null,
@@ -201,7 +206,7 @@ function InterfaceModal({
 
   const canSubmit =
     !save.isPending &&
-    (kind === "ethernet" ? !!port : !!parent && Number(vlanId) > 0);
+    (kind === "ethernet" ? !!port : !!parent && vlanId.trim() !== "");
 
   return (
     <Modal
