@@ -12,6 +12,7 @@ from celery.exceptions import Reject
 from celery.schedules import crontab, schedule
 from celery.signals import (
     beat_init,
+    celeryd_after_setup,
     setup_logging,
     task_failure,
     task_postrun,
@@ -1457,6 +1458,16 @@ if settings.celery_broker_url.startswith(
 # Use import_module (not a bound ``import … as _x``) so static analysis
 # doesn't flag a side-effect-only import as unused.
 importlib.import_module("app.tasks.schema_check")
+
+
+@celeryd_after_setup.connect
+def _note_pool_size(instance: Any = None, **_: object) -> None:
+    """#6268 — how many processes this worker's pool has, for the bound on
+    discovery sweeps (``services.ipam.sweep_queue``). Sent in the prefork main
+    process before the pool forks, so every child inherits it."""
+    size = getattr(instance, "max_concurrency", None) or getattr(instance, "concurrency", None)
+    if isinstance(size, int):
+        importlib.import_module("app.services.ipam.sweep_queue").set_pool_size(size)
 
 
 @worker_init.connect

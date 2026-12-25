@@ -64,6 +64,11 @@ from app.services.ipam.utilization import recount_subnets_and_blocks
 
 logger = structlog.get_logger(__name__)
 
+# Namespace for the per-subnet discovery advisory lock (#515). The second key
+# is hashtext(subnet_id); this int just separates the keyspace from any other
+# two-int advisory lock in the app.
+DISCOVERY_LOCK_NS = 0x1DA_D15C  # "IPAM DISC"
+
 # Hard ceiling on hosts swept in one pass. A /20 (4094 hosts) is plenty
 # for a LAN; anything bigger is almost certainly a mistake (or a routed
 # supernet) and would hammer the network. Larger subnets are skipped
@@ -510,6 +515,39 @@ async def _last_sweep_not_probed(db: AsyncSession, subnet: Subnet) -> list[tuple
     return runs
 
 
+async def _sweep_unfinished(db: AsyncSession, subnet: Subnet) -> str | None:
+    """Why the subnet's latest sweep has not finished, or None if it did.
+
+    ``running`` is what a sweep leaves behind from its first ping. If no worker
+    holds the subnet's sweep lock any more, it ended without finishing (killed,
+    or it failed): ``interrupted``."""
+    reason = subnet.discovery_unfinished_reason
+    if reason != "running":
+        return reason
+    held = await db.scalar(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted "
+            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+            "AND objsubid = 2 AND classid::bigint = :ns "
+            "AND objid::bigint = (hashtext(:sid)::bigint & 4294967295))"
+        ),
+        {"ns": DISCOVERY_LOCK_NS, "sid": str(subnet.id)},
+    )
+    if held:
+        return "running"
+    # It may have finished since the caller read the row, and another may have
+    # started, so read the row again before calling it cut off.
+    started = subnet.discovery_unfinished_at
+    await db.refresh(
+        subnet,
+        ["last_discovery_at", "discovery_unfinished_at", "discovery_unfinished_reason"],
+    )
+    reason = subnet.discovery_unfinished_reason
+    if reason == "running" and subnet.discovery_unfinished_at == started:
+        return "interrupted"
+    return reason
+
+
 # ── Reconciliation writer ───────────────────────────────────────────
 
 
@@ -738,6 +776,10 @@ async def build_reconciliation_report(
     now = datetime.now(UTC)
     stale_cutoff = now - timedelta(minutes=max(1, stale_minutes))
 
+    # Before the addresses: a sweep that ends while they load would otherwise
+    # read as cut off, or put its time on addresses read before it finished.
+    unfinished = await _sweep_unfinished(db, subnet)
+
     rows = list(
         (await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet.id)))
         .scalars()
@@ -781,6 +823,16 @@ async def build_reconciliation_report(
         "last_discovery_at": (
             subnet.last_discovery_at.isoformat() if subnet.last_discovery_at else None
         ),
+        # The latest sweep when it did not finish; its results were discarded,
+        # and the buckets rest on what was seen before it.
+        "unfinished_sweep": (
+            {
+                "at": subnet.discovery_unfinished_at.isoformat(),
+                "reason": unfinished,
+            }
+            if unfinished and subnet.discovery_unfinished_at
+            else None
+        ),
         "counts": {
             "in_ipam_not_seen": len(in_ipam_not_seen),
             "discovered_not_allocated": len(discovered_not_allocated),
@@ -793,6 +845,7 @@ async def build_reconciliation_report(
 
 
 __all__ = [
+    "DISCOVERY_LOCK_NS",
     "MAX_SWEEP_HOSTS",
     "SweepResult",
     "build_reconciliation_report",

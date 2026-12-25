@@ -552,8 +552,11 @@ class SubnetReconciliationArgs(BaseModel):
         "'available' are actually active right now (status mismatch). Use "
         "when the operator asks 'what's stale in X?', 'what did discovery "
         "find in X?', or 'is anything using IPs we think are free?'. "
-        "Read-only — reflects the last sweep; trigger a fresh sweep from "
-        "the subnet's Reconciliation panel."
+        "Read-only — reflects the last sweep that finished "
+        "(last_discovery_at). When unfinished_sweep is set, the latest one "
+        "was stopped or is still running and wrote nothing: say so, and do "
+        "not report in_ipam_not_seen as confirmed absent. Trigger a fresh "
+        "sweep from the subnet's Reconciliation panel."
     ),
     args_model=SubnetReconciliationArgs,
     category="ipam",
