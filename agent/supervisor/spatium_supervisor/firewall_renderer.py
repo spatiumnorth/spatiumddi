@@ -281,6 +281,32 @@ def _dhcp_ha_rule(
     return port, v4, v6
 
 
+def _bmp_rule(
+    role_assignment: dict[str, Any], roles: list[str]
+) -> tuple[int, list[str], list[str]] | None:
+    """#4625 — the collector's BMP listener: ``(port, v4, v6 routers)``, or None.
+
+    Scoped to the configured routers' addresses, never ``any``: BMP has no
+    authentication. Ignored without the looking-glass role, a valid port or a
+    single valid source. Keep byte-identical across the three renderers.
+    """
+    if "looking-glass" not in roles:
+        return None
+    raw = role_assignment.get("bmp_port")
+    if raw is None:
+        return None
+    try:
+        port = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    v4, v6 = _split_families(role_assignment.get("bmp_source_cidrs") or [])
+    if not (v4 or v6):
+        return None
+    return port, v4, v6
+
+
 def render_drop_in(
     role_assignment: dict[str, Any] | None,
     cluster_peer_cidrs: list[Any] | None = None,
@@ -454,6 +480,15 @@ def render_drop_in(
             lines, ha_v4, ha_v6, f"tcp dport {ha_port} accept", "role:dhcp-ha"
         )
         tcp_ports.add(ha_port)
+    # #4625 — BMP listener, scoped to the configured routers.
+    bmp = _bmp_rule(role_assignment, roles)
+    if bmp is not None:
+        bmp_port, bmp_v4, bmp_v6 = bmp
+        if not (role_udp or role_tcp or ha):
+            lines.append("")
+            lines.append("# ── Per-role service ports ─────────────────────────────")
+        _emit_family_rule(lines, bmp_v4, bmp_v6, f"tcp dport {bmp_port} accept", "role:lg-bmp")
+        tcp_ports.add(bmp_port)
     tcp_ports.update(role_tcp)
     udp_ports.update(role_udp)
 

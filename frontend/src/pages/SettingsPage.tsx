@@ -2642,7 +2642,7 @@ export function SettingsPage() {
             {activeId === "network-domains" && (
               <Field
                 label="Domain WHOIS / RDAP refresh interval"
-                description="How often each tracked domain re-queries RDAP for registrar / expiry / nameserver data. Per-domain gating on next_check_at; one-off refresh is on the per-row button. 1–168 h range."
+                description="How often each tracked domain re-queries its registry (RDAP, or port-43 WHOIS; a registry outside IANA's RDAP list is never asked more than daily, and .edu only by Refresh) for registrar / expiry / nameserver data. Per-domain gating on next_check_at; one-off refresh is on the per-row button. 1–168 h range."
               >
                 <div className="flex items-center gap-2">
                   <input

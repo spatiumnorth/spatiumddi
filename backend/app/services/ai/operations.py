@@ -6793,6 +6793,8 @@ async def _preview_create_lg_peer(
             select(BGPLGPeer).where(
                 BGPLGPeer.collector_id == args.collector_id,
                 BGPLGPeer.peer_address == args.peer_address,
+                # A BMP neighbour is observed, not a session to collide with.
+                BGPLGPeer.source == "bgp",
             )
         )
     ).scalar_one_or_none()

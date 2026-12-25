@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from app.services.appliance.firewall import (
+    _bmp_rule,
     _dhcp_ha_rule,
     _emit_family_rule,
     _profile_name,
@@ -766,6 +767,14 @@ def compile_firewall_from_policies(
             lines.append("")
             lines.append("# ── Per-role service ports ─────────────────────────────")
         _emit_family_rule(lines, ha_v4, ha_v6, f"tcp dport {ha_port} accept", "role:dhcp-ha")
+    # #4625 — BMP listener, scoped to the configured routers.
+    bmp = _bmp_rule(ra, list(ctx.roles))
+    if bmp is not None:
+        bmp_port, bmp_v4, bmp_v6 = bmp
+        if not (role_udp or role_tcp or role_scoped or ha):
+            lines.append("")
+            lines.append("# ── Per-role service ports ─────────────────────────────")
+        _emit_family_rule(lines, bmp_v4, bmp_v6, f"tcp dport {bmp_port} accept", "role:lg-bmp")
 
     # ── Control-plane derived (STRUCTURAL emit, byte-identical). ──
     if ctx.is_cp:

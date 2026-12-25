@@ -318,6 +318,7 @@ from app.services.dns.tsig import (
 from app.services.dns.tsig_algorithms import key_refusal as tsig_key_refusal
 from app.services.dns.view_collisions import RenderGuard
 from app.services.dns.zone_apex import apex_name_length_error, served_apex_for_zones
+from app.services.dns.zone_citations import ZONE_CITING_FIELDS
 from app.services.dns.zone_forward_transport import zone_forward_transport_refusal
 from app.services.dns.zone_guards import soa_field_error, zone_name_taken
 from app.services.dns.zone_move import (
@@ -1411,6 +1412,8 @@ class ServerOptionsUpdate(BaseModel):
     allow_query_cache: list[str] | None = None
     allow_transfer: list[str] | None = None
     blackhole: list[str] | None = None
+    # #3570: BIND address-match list; empty = unset (BIND's own ``none``)
+    allow_update_forwarding: list[str] | None = None
     query_log_enabled: bool | None = None
     # Issue #914 — BIND9 only, and only alongside query logging (see the
     # 422 in ``update_options``).
@@ -1447,6 +1450,9 @@ class ServerOptionsUpdate(BaseModel):
     ixfr_from_differences: str | None = None
     max_journal_size: int | None = Field(default=None, ge=4096, le=1099511627776)
     notify_defer: int | None = Field(default=None, ge=1, le=86400)
+    stale_refresh_time: int | None = Field(default=None, ge=0, le=86400)
+    max_recursion_queries: int | None = Field(default=None, ge=1, le=1000)
+    max_query_count: int | None = Field(default=None, ge=1, le=10000)
     # dnsdist front for PowerDNS (#146 Phase 2)
     dnsdist_enabled: bool | None = None
     dnsdist_max_qps_per_client: int | None = Field(default=None, ge=1, le=1000000)
@@ -1581,6 +1587,7 @@ class ServerOptionsResponse(BaseModel):
     allow_query_cache: list[str]
     allow_transfer: list[str]
     blackhole: list[str]
+    allow_update_forwarding: list[str]
     dnstap: DnstapSettings | None = None
     query_log_enabled: bool
     response_log_enabled: bool
@@ -1609,6 +1616,9 @@ class ServerOptionsResponse(BaseModel):
     ixfr_from_differences: str | None
     max_journal_size: int | None
     notify_defer: int | None
+    stale_refresh_time: int | None
+    max_recursion_queries: int | None
+    max_query_count: int | None
     dnsdist_enabled: bool
     dnsdist_max_qps_per_client: int | None
     dnsdist_action: str
@@ -2042,6 +2052,9 @@ class ZoneCreate(BaseModel):
     allow_transfer: list[str] | None = None
     also_notify: list[str] | None = None
     notify_enabled: str | None = None
+    # #3570: BIND address-match list; a secondary zone's own update-forwarding
+    # grant (null inherits the group's).
+    allow_update_forwarding: list[str] | None = None
     # Forward-zone fields. Required when ``zone_type == "forward"``;
     # ignored otherwise.
     forwarders: list[str] = []
@@ -2155,6 +2168,9 @@ class ZoneUpdate(BaseModel):
     allow_transfer: list[str] | None = None
     also_notify: list[str] | None = None
     notify_enabled: str | None = None
+    # #3570: BIND address-match list; a secondary zone's own update-forwarding
+    # grant (null inherits the group's).
+    allow_update_forwarding: list[str] | None = None
     # Dynamic-update (RFC 2136) ACL toggle (issue #641). The ACL rows
     # themselves are managed through the dedicated
     # ``/zones/{id}/update-acl`` endpoint; this flag gates whether they
@@ -2286,6 +2302,7 @@ class ZoneResponse(BaseModel):
     allow_transfer: list[str] | None
     also_notify: list[str] | None
     notify_enabled: str | None
+    allow_update_forwarding: list[str] | None
     forwarders: list[str]
     forward_only: bool
     # #2121 — the forward zone's own upstream transport; not the group's.
@@ -5297,7 +5314,13 @@ async def _validated_option_changes(
 #: ``forwarders`` is checked separately, and only on a BIND9 group (#1357): a
 #: Technitium forward zone may carry a hostname or DoH URL there, which the
 #: BIND ``ip[@port]`` grammar refuses.
-_ZONE_NAMED_CONF_FIELDS = ("allow_query", "allow_transfer", "also_notify", "notify_enabled")
+_ZONE_NAMED_CONF_FIELDS = (
+    "allow_query",
+    "allow_transfer",
+    "also_notify",
+    "notify_enabled",
+    "allow_update_forwarding",
+)
 
 
 async def _validated_zone_named_conf_fields(
@@ -5372,7 +5395,24 @@ async def _validated_zone_named_conf_fields(
             422,
             f"This group has a Technitium server, which cannot apply this zone's {problem}.",
         )
+    # #3570: only the BIND9 agent renders a zone's ``allow-update-forwarding``;
+    # a PowerDNS or Technitium member would store the grant and ignore it.
+    if "allow_update_forwarding" in cleaned and (
+        other := sorted(set(await _group_driver_names(db, group_id)) - {"bind9"})
+    ):
+        raise HTTPException(
+            422,
+            "allow_update_forwarding is applied by BIND9 only; this group has a "
+            f"{', '.join(other)} server. Move that server to its own group.",
+        )
     zone_type = changes.get("zone_type") or (zone.zone_type if zone is not None else None)
+    # BIND's named-checkconf refuses the clause in any zone but a secondary.
+    if "allow_update_forwarding" in cleaned and zone_type not in ("secondary", "slave"):
+        raise HTTPException(
+            422,
+            "allow_update_forwarding applies to secondary zones only: it lets a "
+            "secondary forward dynamic updates to its primary.",
+        )
     if zone_type != "forward":
         return cleaned
     stored = list(zone.forwarders or []) if zone is not None else None
@@ -5536,6 +5576,9 @@ NULLABLE_OPTION_FIELDS = (
     "ixfr_from_differences",
     "max_journal_size",
     "notify_defer",
+    "stale_refresh_time",
+    "max_recursion_queries",
+    "max_query_count",
     "dnsdist_max_qps_per_client",
     "dnsdist_dynblock_qps",
     "tls_certificate_id",
@@ -6024,7 +6067,7 @@ async def _assert_acl_is_unreferenced(
         )
         .scalars()
         .all()
-        for f in ("allow_query", "allow_transfer", "also_notify")
+        for f in ZONE_CITING_FIELDS
         if any(is_name_reference(str(el)) == acl.name for el in getattr(z, f) or [])
     )
     if not citing_acls and not citing_views and not citing_options and not citing_zones:
@@ -6463,7 +6506,7 @@ async def _assert_tsig_key_is_unreferenced(
             .execution_options(include_deleted=True)
         )
     ).scalars():
-        for f in ("allow_query", "allow_transfer", "also_notify"):
+        for f in ZONE_CITING_FIELDS:
             if cites(getattr(z, f)):
                 in_trash = z.deleted_at is not None
                 trashed_zone = trashed_zone or in_trash
@@ -8488,6 +8531,7 @@ async def update_zone(
             "allow_query",
             "allow_transfer",
             "also_notify",
+            "allow_update_forwarding",
             "forward_tls_hostname",
         },
         non_nullable={

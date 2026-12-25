@@ -899,6 +899,11 @@ DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl"
 DNSServerOptions.ixfr_from_differences: str | null  -- optional; yes|no|primary|secondary, "ixfr-from-differences" (IXFR to external secondaries)
 DNSServerOptions.max_journal_size: int | null       -- optional; bytes (4096..1 TiB), "max-journal-size" for DDNS-heavy zones
 DNSServerOptions.notify_defer: int | null           -- optional; seconds (1..86400), "notify-defer" to batch NOTIFY after bulk imports
+DNSServerOptions.stale_refresh_time: int | null     -- optional; "stale-refresh-time", only rendered while serve-stale is on
+DNSServerOptions.max_recursion_queries: int | null  -- optional; "max-recursion-queries"
+DNSServerOptions.max_query_count: int | null        -- optional; "max-query-count"
+DNSServerOptions.allow_update_forwarding: list[str] -- default []; "allow-update-forwarding" (a grant: a secondary relays these clients' DDNS to the primary; the primary sees the secondary's address, so `any` or a wide range defeats an address-based `allow-update` there, prefer a narrow range or `key <name>`)
+DNSZone.allow_update_forwarding: list[str] | null   -- secondary zones only; null inherits the group's list
 ```
 
 - **BIND9:** renders into `options {}`:
@@ -3994,6 +3999,12 @@ counts these under `skipped_no_registry`, never under `unreachable` —
 folding them together would report every `.lan` row as a broken registry
 on every tick, which is the mislabelling this exists to remove.
 
+A *public* name whose TLD IANA lists no RDAP server for is not one of
+these: it is asked at the registry's own RDAP server (`.io`, `.de`) or over
+port-43 WHOIS (#6190, `docs/features/IPAM.md`), and reads `n/a` only when
+the registry offers no WHOIS server or one SpatiumDDI cannot read, or its
+terms forbid storing the data.
+
 **The decision is made in two stages, and the split is load-bearing.**
 
 A `reserved` or `reverse` name is settled locally: those namespaces have
@@ -4117,13 +4128,15 @@ deletes its rows and closes its alerts.
 
 `GET /api/v1/dns/tools/simulate?group_id=…&client_ip=…&name=…&record_type=A`
 (optionally `tsig_key` and `destination_ip`), the **What does this client
-see?** button on a server group's page, and the `simulate_dns_query` Copilot
-tool answer a split-horizon support question from the control plane's own
+see?** button on a server group's page, **Tools, DNS Simulator**, and the
+`simulate_dns_query` Copilot tool answer a split-horizon support question from the control plane's own
 state, **without sending a query**. It needs read on DNS groups, zones, records and
 blocking lists (the response names list rules); a resource-bound API token is refused.
 
 The result names, in order, each with a one-line reason:
 
+* **blackhole** — a client the group's `blackhole` list matches gets no
+  response at all, before any view is considered.
 * **view** — views are tried in `(order, name)` order and a view needs both
   `match-clients` and `match-destinations` (pass `destination_ip` to evaluate
   the latter) to match; the first match wins. Address-match lists follow BIND:
@@ -4141,7 +4154,11 @@ The result names, in order, each with a one-line reason:
   list assigned to a view applies only to that view's clients. BIND applies
   response policy only to queries it would recurse for, so in a `recursion no`
   view, or for a client outside `allow-recursion` / `allow-query-cache`, no
-  rule acts, even on a name a local zone holds.
+  rule acts, even on a name a local zone holds, unless a list sets
+  `recursive-only` to no (section on per-list RPZ options). A list's policy
+  override (`nxdomain` / `nodata` / `drop`) is applied, and a rewritten record
+  carries TTL 5 (BIND's default `max-policy-ttl`) unless a list sets another,
+  never more than the policy zone's 60.
 * **answer** — the authoritative RRset (relative CNAME / NS / MX targets read
   relative to the apex, a CNAME into another zone of the same view chased when
   the client may recurse), NODATA, NXDOMAIN, a delegation referral (followed
@@ -4151,12 +4168,46 @@ The result names, in order, each with a one-line reason:
   excludes the client, and a referral to the root hints when only
   `allow-recursion` excludes it.
 
+Along a CNAME chain the first name a blocking rule covers decides the answer,
+and an exception on any name ends policy for the rest of the chain. The name a
+rewrite points at is not checked again. A geo-steering view gets no blocking
+list when the group also has operator views: none is rendered for it. When part
+of an answer has to be looked up elsewhere (a CNAME or DNAME target outside the
+zones held here), the response is marked `partial`.
+
+A view with [rebinding protection](https://github.com/spatiumnorth/spatiumddi/issues/4728)
+answers `SERVFAIL` when an answer fetched from another server (recursion, a
+forwarder or forward zone, a stub zone, a delegation the server follows) holds
+a denied address. Upstream answers are not computed, so the simulator adds a
+**rebinding** step at each such point with the ranges that apply to the type
+asked. The allowed domains are matched against the name that owns the address
+record, not the name asked, so the step for an allowed name still says that an
+alias leading outside them is refused. Zones the server holds (secondaries
+included) and response-policy records are not filtered.
+
+A forward zone is REFUSED to a client that may neither recurse nor read the
+cache; one that may only read the cache gets a referral. A forward zone
+with no forwarder, and a secondary or stub zone with no primary, are not served
+(the agent renders none) and are noted. The data of a **secondary or stub**
+zone lives on its primaries, so the answer is `UNKNOWN`, never a guessed
+NXDOMAIN.
+
 Limits are listed in the response's `notes`: `localnets` cannot be evaluated
 and counts as not matching, the SOA and the apex NS set are generated by the
 agent and are not computed, and DNSSEC and negative caching are not modelled.
-The answer is the cold-cache one: a client the zone's `allow-query` refuses can
-still be served from the view's cache, which only a live query shows.
-An optional "verify live" query is not part of this change.
+The rules are BIND9's: a group with Windows, cloud, PowerDNS or Technitium
+servers is told that those may answer differently. The answer is the cold-cache
+one: a client the zone's `allow-query` refuses can still be served from the
+view's cache, which only a live query shows.
+
+**Verify live** (in the UI) sends the same name and type to one enabled server
+of the group on port 53, through `POST /api/v1/tools/dig`, so it needs the
+`tools.network` feature module and the `use_network_tools` permission, and only
+runs when pressed. The query leaves from the control plane's own address, not
+the simulated client's, and carries no TSIG key: a difference can mean only
+that the server treats the two addresses differently. TTLs are not compared. A
+`SERVFAIL` for a partly computed answer that rebinding protection filters is
+reported as not compared.
 
 ## 26. Delegation health (issue #4736)
 

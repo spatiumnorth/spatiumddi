@@ -50,7 +50,13 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.asn import ASN, ASNRpkiRoa
 from app.models.audit import AuditLog
-from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    PEER_SOURCE_BMP,
+    BGPLGPeer,
+    BGPLGRoute,
+    LookingGlassCollector,
+    installed_view_clause,
+)
 from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
 from app.models.circuit import Circuit
 from app.models.dhcp import (
@@ -95,6 +101,7 @@ from app.services.bgp.hijack_monitor import (
     expected_origin_set,
     severity_for_rpki,
 )
+from app.services.domain_refresh import manual_refresh_only
 
 # Aliased so it does not land in this module as a ``RULE_TYPE_*`` name:
 # ``cluster_upgrade_failed`` is owned by the upgrade orchestrator and is
@@ -2814,6 +2821,10 @@ async def _matching_bgp_lg_session_down_subjects(
             if peer.down_since is not None:
                 peer.down_since = None
             continue
+        if peer.source == PEER_SOURCE_BMP and peer.session_state == "unknown":
+            # The router's BMP session is down: that says nothing about the
+            # neighbour, and one router would raise an event per neighbour.
+            continue
         if peer.down_since is None:
             peer.down_since = now  # first observation — start the grace clock
             continue
@@ -2850,7 +2861,11 @@ async def _matching_bgp_lg_rpki_invalid_route_subjects(
         await db.execute(
             select(BGPLGRoute, BGPLGPeer)
             .join(BGPLGPeer, BGPLGPeer.id == BGPLGRoute.peer_id)
-            .where(BGPLGRoute.rpki_status == RPKI_INVALID, BGPLGRoute.withdrawn_at.is_(None))
+            .where(
+                BGPLGRoute.rpki_status == RPKI_INVALID,
+                BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
+            )
             .limit(_BGP_LG_MAX_EVENTS)
         )
     ).all()
@@ -2886,6 +2901,7 @@ async def _matching_bgp_lg_unexpected_origin_subjects(
             .where(
                 BGPTrackedPrefix.enabled.is_(True),
                 BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
                 BGPLGRoute.origin_asn.is_not(None),
             )
             .limit(_BGP_LG_MAX_EVENTS)
@@ -2927,6 +2943,7 @@ async def _matching_bgp_lg_more_specific_subjects(
             .where(
                 BGPTrackedPrefix.enabled.is_(True),
                 BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
                 BGPLGRoute.origin_asn.is_not(None),
             )
             .limit(_BGP_LG_MAX_EVENTS)
@@ -2970,6 +2987,7 @@ async def _matching_bgp_lg_route_flap_subjects(
             .join(BGPLGPeer, BGPLGPeer.id == BGPLGRoute.peer_id)
             .where(
                 BGPLGRoute.flap_count >= threshold,
+                installed_view_clause(),
                 BGPLGRoute.last_flap_at.is_not(None),
                 BGPLGRoute.last_flap_at >= since,
             )
@@ -3007,7 +3025,11 @@ async def _matching_bgp_lg_missing_advertisement_subjects(
     """
     covering_exists = (
         select(BGPLGRoute.id)
-        .where(BGPLGRoute.withdrawn_at.is_(None), BGPLGRoute.prefix.op(">>=")(Subnet.network))
+        .where(
+            BGPLGRoute.withdrawn_at.is_(None),
+            installed_view_clause(),
+            BGPLGRoute.prefix.op(">>=")(Subnet.network),
+        )
         .correlate(Subnet)
         .exists()
     )
@@ -3250,6 +3272,16 @@ def _escalate_severity_for_expiring(
     return _SEVERITY_ORDER[final]
 
 
+def _domain_data_age(d: Domain) -> str:
+    """For a domain no schedule re-reads (#6190), say how old the facts are."""
+    if d.data_fetched_at is None or not manual_refresh_only(d.name, d.data_source):
+        return ""
+    return (
+        f". Read from the registry on {d.data_fetched_at.date().isoformat()}; this "
+        "domain is updated only by Refresh WHOIS"
+    )
+
+
 async def _matching_domain_expiring_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -3302,7 +3334,7 @@ async def _matching_domain_expiring_subjects(
         message = (
             f"Domain {d.name} {descriptor} (expires_at "
             f"{exp.isoformat()}, threshold {_thr(threshold_days)} d)"
-        )
+        ) + _domain_data_age(d)
         matches.append((str(d.id), d.name, message, sev))
     return matches
 
@@ -3561,6 +3593,7 @@ async def _matching_domain_drift_subjects(
         expected = sorted(d.expected_nameservers or [])
         actual = sorted(d.actual_nameservers or [])
         message = f"Domain {d.name} NS drift — " f"expected={expected!r}, actual={actual!r}"
+        message += _domain_data_age(d)
         matches.append((str(d.id), d.name, message))
     return matches
 
@@ -3637,6 +3670,11 @@ async def _evaluate_domain_transition_rule(
     for d in rows:
         subject_id = str(d.id)
         current_value = getattr(d, field_name)
+        # #6190 — ``dnssec_signed`` defaults to False, so before any registry
+        # has answered it is not an observation: a baseline of it would turn
+        # the first answer for a signed name into a "change".
+        if field_name == "dnssec_signed" and d.data_source is None:
+            continue
         # Bool / nullable string both serialise into JSON cleanly.
         if open_by_subject.get(subject_id) is not None:
             # Already an open transition for this domain — wait it

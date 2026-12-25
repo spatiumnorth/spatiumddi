@@ -152,6 +152,11 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "ixfr_from_differences": "the PowerDNS agent does not apply ixfr-from-differences",
     "max_journal_size": "PowerDNS keeps no BIND-style journal to cap",
     "notify_defer": "PowerDNS has no NOTIFY deferral setting",
+    "stale_refresh_time": "PowerDNS authoritative has no resolver cache to serve stale from",
+    "max_recursion_queries": "PowerDNS authoritative does not recurse",
+    "max_query_count": "PowerDNS authoritative does not recurse",
+    "allow_update_forwarding": "the PowerDNS agent does not render update forwarding "
+    "(forward-dnsupdate)",
     "doq_enabled": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
     "doq_port": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
 }
@@ -261,6 +266,10 @@ _BIND9_APPLIED = frozenset(
         "ixfr_from_differences",
         "max_journal_size",
         "notify_defer",
+        "stale_refresh_time",
+        "max_recursion_queries",
+        "max_query_count",
+        "allow_update_forwarding",
     }
 )
 _POWERDNS_APPLIED = frozenset(
