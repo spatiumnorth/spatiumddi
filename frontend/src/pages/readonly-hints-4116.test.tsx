@@ -45,6 +45,7 @@ vi.mock("@/hooks/usePermissions", async () => {
     ...actual,
     usePermissions: () => ({
       can: (action: string) => writer || action === "read",
+      canExplicit: (action: string) => writer || action === "read",
       isSuperadmin: writer,
     }),
   };

@@ -3,21 +3,82 @@
 SpatiumDDI removes only the entries it added. The others are recorded on
 ``DHCPServer.deny_filter_state`` so the MAC Blocks page can list them without
 a call to the server of its own.
+
+One sync runs per server at a time (#6281). Each reads the deny list and then
+changes it, so two at once remove the same entry and the second is refused.
+A caller takes the lock BEFORE it reads the blocks and the server row, so the
+one that runs later also works from the later state.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+import structlog
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.drivers.dhcp.base import MACSyncResult
 from app.models.dhcp import DHCPMACBlock, DHCPServer
 
+logger = structlog.get_logger(__name__)
+
 _WARNING_MACS = 5
+
+# Namespace for the per-server advisory lock. The second key is
+# hashtext(server_id); this int keeps the keyspace apart from the other two-int
+# advisory locks in the app.
+_SYNC_LOCK_NS = 0x6281_DE17
+
+
+def _lock_params(server_id: uuid.UUID) -> dict[str, Any]:
+    return {"ns": _SYNC_LOCK_NS, "sid": str(server_id)}
+
+
+async def try_lock_deny_sync(db: AsyncSession, server_id: uuid.UUID) -> bool:
+    """Take the server's lock until the caller's transaction ends, without waiting."""
+    return bool(
+        await db.scalar(
+            text("SELECT pg_try_advisory_xact_lock(:ns, hashtext(:sid))"), _lock_params(server_id)
+        )
+    )
+
+
+@asynccontextmanager
+async def deny_sync_lock(engine: AsyncEngine, server_id: uuid.UUID) -> AsyncIterator[bool]:
+    """The same lock for a caller that holds no transaction across the sync.
+
+    Yields whether it was taken; never waits. It sits on an autocommit
+    connection of its own, so no transaction is open during the WinRM calls
+    (#4775), and it conflicts with :func:`try_lock_deny_sync`.
+    """
+    async with engine.connect() as conn:
+        await conn.execution_options(isolation_level="AUTOCOMMIT")
+        params = _lock_params(server_id)
+        locked = bool(
+            await conn.scalar(text("SELECT pg_try_advisory_lock(:ns, hashtext(:sid))"), params)
+        )
+        try:
+            yield locked
+        finally:
+            if locked:
+                # A pooled connection keeps a session lock: give it back.
+                try:
+                    await conn.execute(
+                        text("SELECT pg_advisory_unlock(:ns, hashtext(:sid))"), params
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    # Dropped during a long WinRM call (failover, idle kill), and
+                    # the lock with it. Discard the connection; raising here would
+                    # end the pass and leave the other servers unsynced.
+                    logger.warning(
+                        "dhcp_mac_blocks_unlock_failed", server=str(server_id), error=str(exc)
+                    )
+                    await conn.invalidate()
 
 
 def deny_state(

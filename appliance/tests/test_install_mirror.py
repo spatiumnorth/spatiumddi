@@ -175,6 +175,35 @@ def test_stop_arrays_only_touches_the_target(tmp_path: Path) -> None:
     assert "md126" not in calls
 
 
+@pytest.mark.parametrize("busy_times,survives", [(0, True), (2, True), (99, False)])
+def test_a_disk_is_not_wiped_under_an_array_that_will_not_stop(
+    tmp_path: Path, busy_times: int, survives: bool
+) -> None:
+    """#6284 — it used to log a warning and go on to ``wipefs``."""
+    sysroot = _sysfs(tmp_path, {"sda4": ["md127"]})
+    (sysroot / "sda" / "sda4" / "holders" / "md127").mkdir(parents=True)
+    count = tmp_path / "count"
+    script = tmp_path / "run.sh"
+    script.write_text(
+        "set -euo pipefail\n"
+        f"INSTALL_LOG={tmp_path}/log\n"
+        'log() { echo "$*" >> "$INSTALL_LOG"; }\n'
+        "udevadm() { :; }\nsleep() { :; }\n"
+        "mdadm() {\n"
+        '    [ "$1" = --stop ] || return 0\n'
+        f'    echo x >> "{count}"\n'
+        f'    [ "$(wc -l < "{count}")" -gt {busy_times} ]\n'
+        "}\n"
+        + extract_fn("_stop_arrays_on").replace('"/sys/block/$base"', f'"{sysroot}/$base"')
+        + "\n_stop_arrays_on /dev/sda\necho SURVIVED\n"
+    )
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=30)
+    assert (r.returncode == 0) is survives, r.stderr
+    assert ("SURVIVED" in r.stdout) is survives
+    if not survives:
+        assert "could not stop /dev/md127" in (tmp_path / "log").read_text()
+
+
 def test_stop_arrays_is_a_noop_without_mdadm(tmp_path: Path) -> None:
     """A pre-#999 image has no mdadm; the helper must not abort the
     install under ``set -e``."""

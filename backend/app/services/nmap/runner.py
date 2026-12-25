@@ -118,7 +118,6 @@ STREAM_CAP_SECONDS = _SCAN_WALL_SECONDS + 60
 # budget for minutes while holding its worker slot, and several would take every
 # slot from the other tasks; side by side they would only share the same budget.
 # The others stay queued and ask again this often.
-_QUEUE_NAME = "nmap-subnet-scan"
 QUEUE_RETRY_SECONDS = 10
 _QUEUED_NOTICE = "# Waiting for another subnet scan to finish\n"
 _CANCEL_CHECK_SECONDS = 1.0
@@ -668,14 +667,20 @@ def parse_nmap_xml(xml_str: str, *, sweep: bool = False) -> dict:
     ports in a non-default state, so a port absent from ``ports`` was
     either closed or never probed; this says which. A ping-only ``-sn``
     scan emits no ``<scaninfo>`` and so yields ``{}``.
+
+    ``host_counts`` is nmap's own ``<runstats><hosts>`` -- ``up`` / ``down`` /
+    ``total`` addresses, with those a list scan never probed not counted down. ``hosts`` cannot say this: nmap lists no element for
+    an address that did not answer. None when nmap did not finish the document
+    (a killed scan), in which case a sweep still has ``hosts: []``.
     """
     out: dict[str, Any] = {
         "address": None,
         "host_state": "unknown",
         "ports": [],
         "os": None,
-        "hosts": None,
+        "hosts": [] if sweep else None,
         "scanned_ports": {},
+        "host_counts": None,
     }
     if not xml_str:
         return out
@@ -692,13 +697,22 @@ def parse_nmap_xml(xml_str: str, *, sweep: bool = False) -> dict:
             prior = out["scanned_ports"].get(proto)
             out["scanned_ports"][proto] = f"{prior},{services}" if prior else services
 
+    stats = root.find("runstats/hosts")
+    if stats is not None:
+        try:
+            out["host_counts"] = {key: int(stats.get(key, "")) for key in ("up", "down", "total")}
+        except ValueError:
+            logger.debug("nmap_xml_host_counts_unreadable")
+
     host_elems = root.findall("host")
     if not host_elems:
-        if sweep:
-            out["hosts"] = []
         return out
 
     parsed = [_parse_host(h) for h in host_elems]
+    if out["host_counts"]:
+        # nmap's "down" is every address that is not up, so also one that it
+        # only listed (-sL, state "unknown") and never probed.
+        out["host_counts"]["down"] -= sum(h["host_state"] == "unknown" for h in parsed)
     first = parsed[0]
     out["address"] = first["address"]
     out["host_state"] = first["host_state"]
@@ -1077,7 +1091,7 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
                 return None
 
             if net is not None and net.num_addresses > pacing.part_size():
-                queue = sweep_queue.SweepQueue(_QUEUE_NAME, places=1)
+                queue = sweep_queue.SweepQueue(sweep_queue.SCANS, places=1)
                 if not queue.take(str(scan_id), sweep_queue.RUNNING_TTL_S):
                     if not scan.raw_stdout:
                         await _flush_stdout(db, scan_id, [_QUEUED_NOTICE])

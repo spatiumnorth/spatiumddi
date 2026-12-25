@@ -677,6 +677,8 @@ export interface DnsSyncSummary {
   missing: number;
   mismatched: number;
   stale: number;
+  /** Names held by a CNAME (the preview's ``blocked``), counted in ``total``. */
+  blocked?: number;
   total: number;
   has_drift: boolean;
   /** #6134 — not part of ``total``; see ``DnsSyncPreview.held_back``. */
@@ -860,7 +862,19 @@ export interface SubnetReconciliation {
   network: string;
   generated_at: string;
   stale_minutes: number;
+  /** When a sweep last finished. */
   last_discovery_at: string | null;
+  /** The latest sweep, when it did not finish (#6268). */
+  unfinished_sweep?: {
+    at: string;
+    reason:
+      | "running"
+      | "interrupted"
+      | "do_not_probe"
+      | "discovery_disabled"
+      | "subnet_missing"
+      | "subnet_resized";
+  } | null;
   /** Addresses the latest sweep could not ping (#6038). */
   not_probed: number;
   counts: {
@@ -9879,7 +9893,8 @@ export interface DHCPServer {
   // Driver runs from the control plane without a co-located agent
   // (windows_dhcp). Drives lease-pull visibility.
   is_agentless: boolean;
-  // Driver only supports reads — UI hides config-push actions.
+  // Driver takes no whole-config push — UI hides Force Sync. Not "read-only":
+  // windows_dhcp is still written to as scopes are saved (#6201).
   is_read_only: boolean;
   // Non-secret FortiGate VDOM echoed back for cloud drivers so the edit
   // modal can show / change it without re-entering the token. Null for
@@ -10546,7 +10561,8 @@ export const dhcpApi = {
       .then((r) => r.data),
   testWindowsCredentials: (body: {
     host: string;
-    credentials?: WindowsDHCPCredentials;
+    // Partial with ``server_id``: the stored credential fills the rest.
+    credentials?: Partial<WindowsDHCPCredentials>;
     server_id?: string;
   }) =>
     api
@@ -19145,6 +19161,10 @@ export interface NmapSummary {
    *  expanded to multiple hosts). The single-host fields above mirror
    *  the first entry. */
   hosts: NmapHostResult[] | null;
+  /** nmap's own count of the addresses it finished with; ``hosts`` has no
+   *  entry for a silent one. Absent / null for a scan stored before this was
+   *  recorded, or one nmap did not finish writing. */
+  host_counts?: { up: number; down: number; total: number } | null;
 }
 
 export interface NmapScanRead {

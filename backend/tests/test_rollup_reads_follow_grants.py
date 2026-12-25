@@ -267,17 +267,19 @@ async def test_tag_autocomplete_offers_only_tags_on_readable_tables(
     )
     await db_session.flush()
 
-    dhcp_reader = await _headers(db_session, permissions=_grant("read", "dhcp_server"))
-    resp = await client.get("/api/v1/tags/keys", params={"prefix": key}, headers=dhcp_reader)
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["keys"] == []
-    resp = await client.get("/api/v1/tags/values", params={"key": key}, headers=dhcp_reader)
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["values"] == []
+    # Each IPAM type opens its own rows only, so a subnet reader is not offered
+    # a space's tags either.
+    for other in ("dhcp_server", "subnet"):
+        reader = await _headers(db_session, permissions=_grant("read", other))
+        resp = await client.get("/api/v1/tags/keys", params={"prefix": key}, headers=reader)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["keys"] == []
+        resp = await client.get("/api/v1/tags/values", params={"key": key}, headers=reader)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["values"] == []
 
-    # Any IPAM read opens the IPAM router, so it opens the IPAM tags too.
     for headers in (
-        await _headers(db_session, permissions=_grant("read", "subnet")),
+        await _headers(db_session, permissions=_grant("read", "ip_space")),
         await _headers(db_session, role="Viewer"),
     ):
         resp = await client.get("/api/v1/tags/keys", params={"prefix": key}, headers=headers)

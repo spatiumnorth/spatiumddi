@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
@@ -10,6 +10,8 @@ import {
   type NetworkNic,
 } from "@/lib/api";
 import { countNoun } from "@/lib/count-noun";
+import { pollUnlessRefused } from "@/lib/refusal";
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { parseRoutes } from "./networkInterfaces";
 import { cn } from "@/lib/utils";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -17,6 +19,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { Field } from "@/components/ui/field";
 import { FormError } from "@/components/ui/form-error";
 import { HeaderButton } from "@/components/ui/header-button";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { Modal } from "@/components/ui/modal";
 
 // ── #4428 — additional network interfaces ───────────────────────────
@@ -174,8 +177,12 @@ function InterfaceModal({
   function submit() {
     setError(null);
     let parsedRoutes;
+    let vlan: number | null = null;
+    let parsedMtu: number | null;
     try {
       parsedRoutes = parseRoutes(routes);
+      if (kind === "vlan") vlan = readWholeNumber("VLAN ID", vlanId, 1, 4094);
+      parsedMtu = readWholeNumber("MTU", mtu, 576, 9216);
     } catch (e) {
       setError((e as Error).message);
       return;
@@ -184,12 +191,12 @@ function InterfaceModal({
       kind,
       name: kind === "ethernet" ? port : vlanName.trim() || null,
       parent: kind === "vlan" ? parent : null,
-      vlan_id: kind === "vlan" ? Number(vlanId) : null,
+      vlan_id: vlan,
       addresses: addresses
         .split("\n")
         .map((a) => a.trim())
         .filter(Boolean),
-      mtu: mtu.trim() ? Number(mtu) : null,
+      mtu: parsedMtu,
       up,
       routes: parsedRoutes,
       description: description.trim() || null,
@@ -199,7 +206,7 @@ function InterfaceModal({
 
   const canSubmit =
     !save.isPending &&
-    (kind === "ethernet" ? !!port : !!parent && Number(vlanId) > 0);
+    (kind === "ethernet" ? !!port : !!parent && vlanId.trim() !== "");
 
   return (
     <Modal
@@ -366,13 +373,21 @@ export function ApplianceNetworkInterfacesSection({
   const [removing, setRemoving] = useState<NetworkInterface | null>(null);
   const [removeError, setRemoveError] = useState<string | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const { data, error, refetch } = useQuery({
     queryKey: ["appliance-network", applianceId],
     queryFn: () => applianceApi.getNetworkInterfaces(applianceId),
     // The reading rides the node's heartbeat, so a change (and its rollback)
     // shows up within a tick or two without a Refresh button.
-    refetchInterval: 15_000,
+    refetchInterval: pollUnlessRefused(15_000),
   });
+  // Re-asking a read that never answered clears `error` while it runs, so the
+  // last failure is kept: the message must not blink away on every poll.
+  const [failed, setFailed] = useState<{ id: string; error: unknown } | null>(
+    null,
+  );
+  useEffect(() => {
+    if (error) setFailed({ id: applianceId, error });
+  }, [applianceId, error]);
 
   const remove = useMutation({
     mutationFn: (name: string) =>
@@ -386,7 +401,26 @@ export function ApplianceNetworkInterfacesSection({
       setRemoveError(formatApiError(err, "Could not remove the interface.")),
   });
 
-  if (isLoading || !data) return null;
+  if (!data) {
+    const readError =
+      error ?? (failed?.id === applianceId ? failed.error : null);
+    if (!readError) return null;
+    // #6433 — a failed read keeps the section and says so.
+    return (
+      <div className="border-t pt-4">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          Network interfaces
+        </h3>
+        <p role="alert" className="mt-2 text-xs">
+          <ListReadError
+            error={readError}
+            what="the network interfaces"
+            onRetry={() => void refetch()}
+          />
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="border-t pt-4">

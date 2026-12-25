@@ -182,6 +182,7 @@ from app.services.ipam.zone_binding import (
     stored_uuid_list,
     stored_zone_uuid,
 )
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.search.providers import IP_MAC_NORMALIZED_SQL
 from app.services.search.ranking import escape_like, like_pattern
@@ -1075,6 +1076,18 @@ def _normalize_mac(raw: str | None) -> str | None:
     return cleaned
 
 
+def _host_records_named(zone_id: uuid.UUID, names: list[str]) -> tuple[Any, ...]:
+    """WHERE terms for the IPAM-written A / AAAA records (not aliases) at any of
+    the lower-cased ``names`` in a zone; served by ``ix_dns_record_zone_lower_name``."""
+    return (
+        DNSRecord.zone_id == zone_id,
+        func.lower(DNSRecord.name).in_(names),
+        DNSRecord.record_type.in_(["A", "AAAA"]),
+        DNSRecord.auto_generated.is_(True),
+        DNSRecord.ip_alias.is_(False),
+    )
+
+
 async def _check_ip_collisions(
     db: AsyncSession,
     *,
@@ -1090,7 +1103,10 @@ async def _check_ip_collisions(
     """Return FQDN + MAC + PTR collision warnings for a pending IP assignment.
 
     - FQDN check runs only when both ``hostname`` and ``forward_zone_id``
-      resolve — nothing to collide on otherwise.
+      resolve — nothing to collide on otherwise. A name is taken by the address
+      that carries it in IPAM, and by one whose host record still has it in
+      DNS (#6143): a CNAME can hold an address's new name, which leaves its
+      records on the old one.
     - MAC check runs only when a well-formed MAC is supplied; Postgres's
       MACADDR comparison normalizes canonical forms automatically, but we
       still prefilter malformed input so the query doesn't error out.
@@ -1129,11 +1145,42 @@ async def _check_ip_collisions(
         )
         if exclude_ip_id is not None:
             q = q.where(IPAddress.id != exclude_ip_id)
+        named: set[uuid.UUID] = set()
         for ip, zone_name, subnet_network in (await db.execute(q)).all():
+            named.add(ip.id)
             warnings.append(
                 {
                     "kind": "fqdn_collision",
                     "fqdn": f"{ip.hostname}.{zone_name.rstrip('.')}",
+                    "existing_ip": str(ip.address),
+                    "existing_subnet": str(subnet_network),
+                    "existing_ip_id": str(ip.id),
+                }
+            )
+
+        # #6143 — the records, not ``IPAddress.fqdn``: a cleared or orphaned
+        # row keeps its ``fqdn`` with nothing served, and an additional zone's
+        # record is not in it.
+        answering = select(DNSRecord.ip_address_id).where(
+            *_host_records_named(forward_zone_id, [host_lower]),
+            DNSRecord.ip_address_id.is_not(None),
+        )
+        q2 = (
+            select(IPAddress, DNSZone.name, Subnet.network)
+            .select_from(IPAddress)
+            .join(Subnet, Subnet.id == IPAddress.subnet_id)
+            .join(DNSZone, DNSZone.id == forward_zone_id)
+            .where(IPAddress.id.in_(answering))
+        )
+        if exclude_ip_id is not None:
+            q2 = q2.where(IPAddress.id != exclude_ip_id)
+        for ip, zone_name, subnet_network in (await db.execute(q2)).all():
+            if ip.id in named:
+                continue
+            warnings.append(
+                {
+                    "kind": "fqdn_collision",
+                    "fqdn": f"{host_lower}.{zone_name.rstrip('.')}",
                     "existing_ip": str(ip.address),
                     "existing_subnet": str(subnet_network),
                     "existing_ip_id": str(ip.id),
@@ -4016,11 +4063,12 @@ async def _sync_dns_record(
     ):
         # An additional zone the address is being taken out of still loses its
         # record; the published host record itself stays wherever it is.
+        # ``dns_record_id`` is None when nothing is published in the address's
+        # own zone, and then every record is an additional zone's (#6205).
         dropped = [
             r
             for r in existing_records
-            if ip.dns_record_id is not None
-            and r.id != ip.dns_record_id
+            if r.id != ip.dns_record_id
             and r.id not in skip_existing
             and r.zone_id not in desired_zone_ids
         ]
@@ -4042,10 +4090,17 @@ async def _sync_dns_record(
             (r for r in existing_records if r not in dropped),
             key=lambda r: r.zone_id != effective_zone_id,
         )
-        ip.fqdn = kept[0].fqdn if kept else old_fqdn
+        # With the last record gone and no PTR, nothing is left on a former name.
+        published = bool(kept) or await _has_own_ptr(db, ip)
+        if kept:
+            ip.fqdn = kept[0].fqdn
+        elif published:
+            ip.fqdn = old_fqdn
         # The zone asked for, so the next sync moves the records into it.
         ip.forward_zone_id = effective_zone_id
-        reason = _cname_hold_reason(ip, zone, forward_rtype, refusal_user, kept=ip.fqdn)
+        reason = _cname_hold_reason(
+            ip, zone, forward_rtype, refusal_user, kept=ip.fqdn if published else None
+        )
         ip._dns_cname_hold = reason  # type: ignore[attr-defined]
         ip._dns_skip_reason = reason  # type: ignore[attr-defined]
         ip._dns_skipped_cname = True  # type: ignore[attr-defined]
@@ -6646,6 +6701,9 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
     # returned for reparenting — treat the new block as their parent
     # instead of rejecting the create.
     canonical = str(_parse_network(body.network))
+    # #6273 — held to commit, so a concurrent create sees this row.
+    await lock_ipam_spaces(db, [body.space_id])
+    await require_live_target(db, body.space_id, body.parent_block_id)
     reparent_ids = await _assert_no_block_overlap(
         db, body.space_id, canonical, body.parent_block_id
     )
@@ -6870,6 +6928,8 @@ async def update_block(
                 cursor = await db.get(IPBlock, cursor.parent_block_id)
         # Reject overlap with future siblings under the new parent (or with
         # top-level blocks when moving to the root).
+        await lock_ipam_spaces(db, [block.space_id])  # #6273
+        await require_live_target(db, block.space_id, new_parent_id)
         await _assert_no_block_overlap(
             db,
             block.space_id,
@@ -7768,6 +7828,9 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
         is_multicast_subnet = net.subnet_of(ipaddress.IPv6Network("ff00::/8"))
     subnet_kind = "multicast" if is_multicast_subnet else "unicast"
 
+    # #6273 — held to commit: without it two requests both pass the check.
+    await lock_ipam_spaces(db, [body.space_id])
+    await require_live_target(db, body.space_id, body.block_id)
     await _assert_no_overlap(db, body.space_id, canonical)
 
     # Validate an explicit gateway: inside the subnet, and not on the network
@@ -7988,8 +8051,8 @@ async def allocate_subnet(
     The automation-facing analog of ``POST /subnets/{id}/next`` for IPs: a
     single locked call picks a free CIDR and persists the subnet (full
     ``create_subnet`` side effects — placeholder rows, kind detection, template
-    pre-fill, DNS/DHCP inheritance, audit row). Concurrency-safe — the parent
-    block row is locked ``FOR UPDATE``.
+    pre-fill, DNS/DHCP inheritance, audit row). Concurrency-safe: the space's
+    write lock (#6273), then the parent block row ``FOR UPDATE``.
 
     If the caller passes a specific ``network`` (the operator clicked a
     candidate in the "Find by size" picker), that exact CIDR is allocated after
@@ -8003,13 +8066,21 @@ async def allocate_subnet(
     ``network`` that isn't an in-block, correctly-sized child.
     """
     _require_type_write(current_user, "subnet")
-    # Lock the parent block row so concurrent allocate-subnet calls on the
-    # same block serialize: the second waits until the first commits, then
-    # recomputes free space and picks the next free CIDR.
+    # Concurrent allocate-subnet calls serialize on the space's write lock
+    # (#6273): the second waits until the first commits, then recomputes free
+    # space and picks the next free CIDR. It comes before the block row lock,
+    # which a block delete or resize also takes.
+    space_id = await db.scalar(select(IPBlock.space_id).where(IPBlock.id == block_id))
+    await lock_ipam_spaces(db, [space_id])
     locked = await db.execute(select(IPBlock).where(IPBlock.id == block_id).with_for_update())
     block = locked.scalar_one_or_none()
     if block is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Block not found")
+    if block.space_id != space_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The block was moved to another IP space; try again",
+        )
     # Before the answers below, which name the block's CIDR and what is free
     # in it (#3425); create_subnet re-checks.
     require_target_block_write(current_user, block)
@@ -8058,8 +8129,7 @@ async def allocate_subnet(
     if body.network:
         # Operator picked a specific candidate (the "Find by size" list is
         # clickable). Validate it's an in-block, correctly-sized, free child;
-        # the block lock + create_subnet's overlap re-check make a concurrent
-        # claim of the same CIDR a clean 409.
+        # the space lock makes a concurrent claim of the same CIDR a clean 409.
         try:
             picked = ipaddress.ip_network(body.network, strict=False)
         except ValueError as exc:
@@ -8100,8 +8170,8 @@ async def allocate_subnet(
             )
 
     # Delegate to create_subnet for the full side-effect set + the overlap
-    # re-check inside this still-open transaction (the block row lock is held
-    # through create_subnet's commit, which releases it).
+    # re-check inside this still-open transaction (the space and block locks are
+    # held through create_subnet's commit, which releases them).
     create_body = SubnetCreate(
         **{
             # exclude_unset: the rebuilt body's ``model_fields_set`` must hold
@@ -8284,14 +8354,26 @@ class ReconciliationCounts(BaseModel):
     status_mismatch: int
 
 
+class UnfinishedSweep(BaseModel):
+    #: When it was stopped; while ``running`` or ``interrupted``, when it began.
+    at: datetime
+    #: ``running``, ``interrupted`` (worker stopped or the sweep failed),
+    #: ``do_not_probe``, ``discovery_disabled``, ``subnet_missing`` or
+    #: ``subnet_resized``.
+    reason: str
+
+
 class ReconciliationReport(BaseModel):
     subnet_id: uuid.UUID
     network: str
     generated_at: datetime
     stale_minutes: int
-    #: ``None`` when discovery has never run for this subnet — which is why
+    #: When a sweep last finished. ``None`` when none has — which is why
     #: an empty report must not read as "everything is reconciled".
     last_discovery_at: datetime | None = None
+    #: The latest sweep, when it did not finish. It wrote nothing, so a row in
+    #: ``in_ipam_not_seen`` may not have been looked at.
+    unfinished_sweep: UnfinishedSweep | None = None
     #: Addresses the latest sweep could not ping. Rows among them are left out
     #: of ``in_ipam_not_seen``, so an empty bucket says nothing about them.
     not_probed: int = 0
@@ -10495,6 +10577,9 @@ class DnsSyncSummaryResponse(BaseModel):
     missing: int
     mismatched: int
     stale: int
+    # #6205 — names held by a CNAME, the preview's ``blocked`` rows. Counted in
+    # ``total`` and ``has_drift``: their records are not what IPAM says.
+    blocked: int
     total: int
     has_drift: bool
     # #6134 — not part of ``total``: see ``DnsSyncPreviewResponse.held_back``.
@@ -10521,12 +10606,14 @@ async def dns_sync_summary(
     missing = len(report.missing)
     mismatched = len(report.mismatched)
     stale = len(report.stale)
-    total = missing + mismatched + stale
+    blocked = len(report.blocked)
+    total = missing + mismatched + stale + blocked
     return DnsSyncSummaryResponse(
         subnet_id=subnet_id,
         missing=missing,
         mismatched=mismatched,
         stale=stale,
+        blocked=blocked,
         total=total,
         has_drift=total > 0,
         held_back=len(report.held_back),
@@ -12283,8 +12370,8 @@ async def update_address(
             ],
             already=[ip.forward_zone_id, *(ip.extra_zone_ids or [])],
         )
-    # "Touched" means CHANGED, not merely present: the Edit dialog sends its
-    # hostname, MAC and zone on every Save, so presence alone re-ran every
+    # "Touched" means CHANGED, not merely present: a client may send the whole
+    # row back (the Edit dialog did), so presence alone re-ran every
     # collision check and an untouched Save of a row that already shared a MAC
     # or hostname (stored with a confirmation) was refused again (#2467).
     hostname_changed = "hostname" in touched and (body.hostname or None) != (ip.hostname or None)
@@ -12527,8 +12614,8 @@ async def update_address(
                 refusal_user=current_user,
             )
         except HTTPException as exc:
-            # The Edit dialog sends its hostname on every Save, so the sync
-            # runs on an edit of an unrelated field too. A name a later rule
+            # A client may send the unchanged hostname along with another
+            # field, so the sync runs on that edit too. A name a later rule
             # refuses (#2918: an underscore label in the zone's own name;
             # #2072: past 253 characters) must not block such an edit (the
             # #1228 / #2467 changed-fields rule): the refusal comes before
@@ -13470,6 +13557,16 @@ async def _build_bulk_allocate_candidates(
             )
         )
         taken_hosts = {h.lower() for (h,) in rows.all() if h}
+        # #6143 — nor is one another address's record still answers free.
+        answering: dict[str, set[str]] = {}
+        for rec_name, rec_address in (
+            await db.execute(
+                select(DNSRecord.name, IPAddress.address)
+                .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
+                .where(*_host_records_named(effective_zone, list(host_set)))
+            )
+        ).all():
+            answering.setdefault(rec_name.lower(), set()).add(str(rec_address))
         # #6090 — and a name a CNAME holds takes no host record at all.
         if zone is not None and ipam_authors_zone(zone):
             from app.services.dns.sync_check import cname_names_in_zone  # noqa: PLC0415
@@ -13478,7 +13575,7 @@ async def _build_bulk_allocate_candidates(
         for h_lower, idx in name_pairs:
             if zone_domain:
                 items[idx].fqdn = f"{items[idx].hostname}.{zone_domain}"
-            if h_lower in taken_hosts:
+            if h_lower in taken_hosts or answering.get(h_lower, set()) - {items[idx].address}:
                 items[idx].fqdn_collision = True
         seen_in_batch: set[str] = set()
         for h_lower, idx in name_pairs:
@@ -13954,6 +14051,10 @@ async def allocate_next_ip(
             space_id=subnet.space_id,
         )
         if warnings:
+            # As on the create: an address-set delegate learns that a name or
+            # MAC is taken, not by which address elsewhere (#2438).
+            if _subnet_write_is_scoped(current_user):
+                warnings = await _redact_foreign_collisions(db, current_user, subnet_id, warnings)
             raise _collision_http_exc(warnings)
 
     chosen = (

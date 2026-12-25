@@ -34,6 +34,12 @@ empty — so v6 events carry ``duid`` / ``iaid`` and ``mac_address`` only when
 Kea learned one. Only IA_NA (``lease_type`` 0) is sent; see
 :mod:`.lease_snapshot` for why IA_TA and IA_PD are not.
 
+The file is a log, and the first read after a start sends all of it. So what
+is read at once is grouped by address, renewals that a later renewal replaces
+are left out, and the rows of one address travel in one batch: the control
+plane can then tell a release the file still holds from the lease's present
+state (#6251).
+
 v6 events are batched SEPARATELY from v4 ones. A control plane older than
 #1141 requires ``mac_address`` and rejects the whole batch with a 422 when
 one event lacks it — and the spool drops a rejected batch whole. Kept
@@ -51,6 +57,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -109,8 +116,7 @@ def _state(raw: str, valid_lifetime: int) -> str:
     its IPAM mirror and its DDNS records the moment they were removed.
 
     The row's ``expire`` is the lease's last-client-time (``cltt + 0``), i.e.
-    its START, so a deletion row also carries no usable times; see
-    ``_is_deletion``.
+    its START, so a deletion row has no end; see ``_times_of``.
 
     A client's release is also a lifetime-0 row, but with ``state`` 3
     (measured on Kea 3.2.1 with lease affinity, as ``render_kea`` configures
@@ -201,6 +207,66 @@ def _times(expire_epoch: int, valid_lifetime: int) -> tuple[str | None, str | No
     return starts_at, ends_at
 
 
+def _times_of(expire_epoch: int, valid_lifetime: int) -> tuple[str | None, str | None]:
+    """``(starts_at, ends_at)`` of one CSV row.
+
+    A deletion row's ``expire`` is the start of the lease it ended (``cltt``),
+    not an end. Sent as the start, it lets the control plane tell the removal
+    of an earlier grant from one of the grant it holds (#6251).
+    """
+    if _is_deletion(valid_lifetime):
+        start = (
+            datetime.fromtimestamp(expire_epoch, tz=timezone.utc).isoformat()
+            if expire_epoch
+            else None
+        )
+        return start, None
+    return _times(expire_epoch, valid_lifetime)
+
+
+def _is_renewed_by(older: dict[str, Any], newer: dict[str, Any]) -> bool:
+    """Is ``newer`` a later grant of the lease ``older`` grants, with no end of
+    it between them? Then ``older`` says nothing ``newer`` does not."""
+    return (
+        all(older.get(field) == newer.get(field) for field in ("mac_address", "duid", "iaid"))
+        and older["state"] == newer["state"] == "active"
+        and not older.get("deleted")
+        and not newer.get("deleted")
+        and older["starts_at"] is not None
+        and newer["starts_at"] is not None
+        and newer["starts_at"] >= older["starts_at"]
+    )
+
+
+def _by_address(events: Iterable[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """``events`` grouped by address, each group in file order (#6251).
+
+    The groups are in the order of each address's last event, so what happened
+    last is still sent last. A renewal that the next one replaces is dropped.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        ip = event["ip_address"]
+        group = groups.pop(ip, [])
+        if group and _is_renewed_by(group[-1], event):
+            group[-1] = event
+        else:
+            group.append(event)
+        groups[ip] = group
+    return list(groups.values())
+
+
+def _batch_length(pending: list[dict[str, Any]]) -> int:
+    """How many of ``pending`` go in the next POST: at most a batch, and not
+    cut between two events of one address (#6251), unless they alone fill it."""
+    if len(pending) <= _BATCH_MAX_EVENTS:
+        return len(pending)
+    end = _BATCH_MAX_EVENTS
+    while end and pending[end - 1]["ip_address"] == pending[end]["ip_address"]:
+        end -= 1
+    return end or _BATCH_MAX_EVENTS
+
+
 def _parse_row_v6(row: list[str]) -> dict[str, Any] | None:
     """One ``kea-leases6.csv`` row → a v6 lease event, or None to skip."""
     if not row or row[0].startswith("address"):  # header or blank
@@ -221,8 +287,7 @@ def _parse_row_v6(row: list[str]) -> dict[str, Any] | None:
     except (ValueError, IndexError):
         return None
     deleted = _is_deletion(valid_lifetime)
-    # A deletion row's ``expire`` is the lease's start (cltt), not an end.
-    starts_at, ends_at = (None, None) if deleted else _times(expire_epoch, valid_lifetime)
+    starts_at, ends_at = _times_of(expire_epoch, valid_lifetime)
     return {
         "ip_address": ip,
         "mac_address": mac,
@@ -258,7 +323,7 @@ def _parse_row(row: list[str]) -> dict[str, Any] | None:
         hostname = row[8].strip() or None
         state = _state(row[9], valid_lifetime)
         deleted = _is_deletion(valid_lifetime)
-        starts_at, ends_at = (None, None) if deleted else _times(expire_epoch, valid_lifetime)
+        starts_at, ends_at = _times_of(expire_epoch, valid_lifetime)
         # #428: emit the server's LeaseEventBatch/LeaseEvent shape exactly —
         # field names ip_address/mac_address (NOT ip/mac) and an explicit
         # expires_at (Kea's CSV `expire` is the absolute reclaim time, same
@@ -499,7 +564,7 @@ class LeaseWatcher:
         # body is a 422, which the spool classifies as REJECTED and drops whole.
         while getattr(self, attr):
             pending: list[dict[str, Any]] = getattr(self, attr)
-            batch = pending[:_BATCH_MAX_EVENTS]
+            batch = pending[: _batch_length(pending)]
             if self._shipper.spool.enabled:
                 # Sent, or durably queued behind the backlog — either way no
                 # longer this process's to lose.
@@ -651,16 +716,25 @@ class LeaseWatcher:
         if unreadable:
             log.warning("lease_file_rows_unreadable", file=path.name, rows=unreadable)
         try:
-            for row in rows:
-                evt = parse(row)
-                if evt is not None:
+            groups = _by_address(evt for row in rows if (evt := parse(row)) is not None)
+            if rows:
+                # Rows that make no event of their own are not waiting.
+                kept = sum(len(group) for group in groups)
+                self._chunks[attr]["n"] -= len(rows) - kept
+                self._chunks[attr]["held"] = kept
+            for group in groups:
+                # A whole address at once, in the batch that has room for it.
+                held = len(getattr(self, attr))
+                if held and held + len(group) > _BATCH_MAX_EVENTS and self._shipper.spool.enabled:
+                    self._flush()
+                for evt in group:
                     pending: list[dict[str, Any]] = getattr(self, attr)
                     if len(pending) >= _BATCH_MAX_BUFFER:
                         drop = _BATCH_MAX_BUFFER // 2
                         setattr(self, attr, pending[drop:])
                         log.warning("lease_events_buffer_trimmed", dropped=drop)
                     getattr(self, attr).append(evt)
-                self._chunks[attr]["held"] -= 1
+                    self._chunks[attr]["held"] -= 1
                 if len(getattr(self, attr)) >= _BATCH_MAX_EVENTS and self._shipper.spool.enabled:
                     self._flush()
         finally:

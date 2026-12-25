@@ -6,7 +6,7 @@ has read. It stays NULL here: the evaluator derives it from
 repeats a change.
 
 Revision ID: b9d4f1a6c372
-Revises: c4a8e1f7b2d9
+Revises: b7d2f4a91c36
 Create Date: 2026-12-24 12:00:00.000000
 """
 
@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "b9d4f1a6c372"
-down_revision = "c4a8e1f7b2d9"
+down_revision = "b7d2f4a91c36"
 branch_labels = None
 depends_on = None
 

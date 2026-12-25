@@ -3440,7 +3440,8 @@ the embedded ACME client (#438). Issue or upload once under
 **Manage certificates** link to the page). The page is the same on every
 install type — Docker Compose and Kubernetes included — and offers upload /
 CSR / Let's Encrypt; only activating a certificate as the Web UI certificate is
-appliance-specific. The store is also reachable through the API —
+appliance-specific, and there a certificate you add is only stored unless you
+tick **Use it as this appliance's Web UI certificate** (#6426). The store is also reachable through the API —
 `POST /api/v1/appliance/tls/upload` (PEM + key),
 `POST /api/v1/appliance/tls/csr`, or `POST /api/v1/appliance/acme/issue`
 for Let's Encrypt. The group's certificate picker lists whatever is stored
