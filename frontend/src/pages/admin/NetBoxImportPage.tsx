@@ -348,9 +348,10 @@ export function NetBoxImportPage() {
         title="Commit NetBox import?"
         message={
           <span>
-            This writes <strong>{totalCreatable(state.preview)}</strong> new
-            entities into native IPAM rows. Conflicting rows follow your per-row
-            skip / overwrite decisions. This cannot be undone in one click.
+            This writes up to <strong>{totalCreatable(state.preview)}</strong>{" "}
+            new entities into native IPAM rows. Rows that already exist follow
+            your per-row skip / overwrite decisions. This cannot be undone in
+            one click.
           </span>
         }
         confirmLabel="Commit import"
@@ -377,7 +378,13 @@ function cleanFilters(f: NetBoxPreviewFilters): NetBoxPreviewFilters | null {
 
 function totalCreatable(preview: NetBoxImportPreview | null): number {
   if (!preview) return 0;
+  // A collision is not a new row. A custom-field one is not in the sum below.
+  // VLANs are matched only at commit, hence "up to" in the dialog.
+  const existing = preview.conflicts.filter(
+    (c) => c.kind !== "custom_field",
+  ).length;
   return (
+    -existing +
     preview.customers.length +
     preview.sites.length +
     preview.vrfs.length +

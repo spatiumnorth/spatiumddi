@@ -713,6 +713,7 @@ def _audit(
     resource_display: str,
     netbox_id: int | None,
     extra: dict[str, Any] | None = None,
+    changed: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> None:
     new_value: dict[str, Any] = {"import_source": _src()}
     if netbox_id is not None:
@@ -721,6 +722,12 @@ def _audit(
         new_value[f"{_src()}_id"] = netbox_id
     if extra:
         new_value.update(extra)
+    old_value: dict[str, Any] | None = None
+    changed_fields: list[str] | None = None
+    if changed is not None:
+        old_value, values = changed
+        new_value.update(values)
+        changed_fields = sorted(values)
     db.add(
         AuditLog(
             user_id=actor.id,
@@ -731,9 +738,60 @@ def _audit(
             resource_id=resource_id,
             resource_display=resource_display[:500],
             result="success",
+            old_value=old_value,
             new_value=new_value,
+            changed_fields=changed_fields,
         )
     )
+
+
+# --------------------------------------------------------------------------- #
+# Overwrite of an existing block / subnet.
+# --------------------------------------------------------------------------- #
+
+
+def _source_values(
+    existing: IPBlock | Subnet,
+    imported: ImportedBlock | ImportedSubnet,
+    *,
+    cidr: str,
+    customer_id: uuid.UUID | None,
+    site_id: uuid.UUID | None,
+) -> dict[str, Any]:
+    """What the source carries for a block or subnet that already exists (#6431).
+
+    A field the source leaves empty is absent, so the row keeps its own value.
+    Both sources build the name from the description; a block with none is
+    named after its CIDR, which is not a name to put over an operator's.
+    """
+    values: dict[str, Any] = {}
+    if imported.name and imported.name != cidr:
+        values["name"] = imported.name
+    if imported.description:
+        values["description"] = imported.description
+    if customer_id is not None:
+        values["customer_id"] = customer_id
+    if site_id is not None:
+        values["site_id"] = site_id
+    if imported.custom_fields:
+        values["custom_fields"] = {**(existing.custom_fields or {}), **imported.custom_fields}
+    if imported.tags:
+        values["tags"] = {**(existing.tags or {}), **imported.tags}
+    return values
+
+
+def _apply(row: IPBlock | Subnet, values: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Set the values that differ; return ``(old, new)`` of those for the audit row."""
+    old: dict[str, Any] = {}
+    new: dict[str, Any] = {}
+    for name, value in values.items():
+        current = getattr(row, name)
+        if current == value:
+            continue
+        old[name] = str(current) if isinstance(current, uuid.UUID) else current
+        new[name] = str(value) if isinstance(value, uuid.UUID) else value
+        setattr(row, name, value)
+    return old, new
 
 
 # --------------------------------------------------------------------------- #
@@ -1252,10 +1310,12 @@ async def _commit_block(
                 ),
                 existing.id,
             )
+        changed = _apply(
+            existing,
+            _source_values(existing, imported, cidr=cidr, customer_id=customer_id, site_id=site_id),
+        )
         existing.import_source = _src()
         existing.imported_at = now
-        if imported.custom_fields:
-            existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
         _audit(
             db,
             actor=actor,
@@ -1264,6 +1324,7 @@ async def _commit_block(
             resource_id=str(existing.id),
             resource_display=cidr,
             netbox_id=imported.netbox_id,
+            changed=changed,
         )
         await db.commit()
         return (
@@ -1431,12 +1492,21 @@ async def _commit_subnet(
                 existing.id,
                 [],
             )
+        values = _source_values(
+            existing, imported, cidr=cidr, customer_id=customer_id, site_id=site_id
+        )
+        # phpIPAM has no subnet status: its "active" is only the default for a
+        # new row, and must not replace one set here.
+        if _src() == "netbox" and imported.status:
+            values["status"] = imported.status
+        if imported.subnet_role:
+            values["subnet_role"] = imported.subnet_role
+        # A VLAN already linked here stays.
+        if vlan_id is not None and existing.vlan_ref_id is None:
+            values["vlan_ref_id"] = vlan_id
+        changed = _apply(existing, values)
         existing.import_source = _src()
         existing.imported_at = now
-        if imported.custom_fields:
-            existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
-        if vlan_id is not None and existing.vlan_ref_id is None:
-            existing.vlan_ref_id = vlan_id
         _audit(
             db,
             actor=actor,
@@ -1445,6 +1515,7 @@ async def _commit_subnet(
             resource_id=str(existing.id),
             resource_display=cidr,
             netbox_id=imported.netbox_id,
+            changed=changed,
         )
         await db.commit()
         return (
