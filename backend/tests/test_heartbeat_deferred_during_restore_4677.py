@@ -3,7 +3,9 @@
 The replay swaps the appliance registry before the running appliance is put
 back. A heartbeat in between finds no row for its credential, and the marked
 403 that answers it is a revocation strike; two in a row tear the node down.
-While the install-wide restore lock is held the answer is 503 + Retry-After.
+While the install-wide restore lock is held the answer is 503 + Retry-After,
+for a row the database does know too (#6256): what it would be told is worked
+out from tables that are still being put back.
 """
 
 from __future__ import annotations
@@ -57,7 +59,7 @@ async def test_unknown_row_heartbeat_is_still_refused_without_a_restore(
     assert r.headers[_HEADER] == "unknown"
 
 
-async def test_known_row_is_unaffected_by_the_restore_lock(
+async def test_known_row_heartbeat_is_deferred_while_a_restore_runs(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     appliance_id, token = await _approved(db_session)
@@ -67,4 +69,6 @@ async def test_known_row_is_unaffected_by_the_restore_lock(
         r = await _heartbeat(client, appliance_id, token)
     finally:
         await lock.close()
-    assert r.status_code == 200, r.text
+    assert r.status_code == 503, r.text
+    assert _HEADER not in r.headers
+    assert (await _heartbeat(client, appliance_id, token)).status_code == 200

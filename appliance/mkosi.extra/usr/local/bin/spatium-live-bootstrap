@@ -18,6 +18,8 @@
 #     pre-login
 #   - drops a matching /etc/motd so the on_failure recovery shell
 #     prints the same info on login
+#   - keeps this session's shutdown from waiting for a RAID resync
+#     (#6336)
 #
 # Nothing here survives reboot: the password is set on a live tmpfs
 # overlay (chpasswd updates /etc/shadow which lives on the overlay,
@@ -28,6 +30,26 @@
 # locks root's hash before the target's /etc is snapshotted.
 
 set -eu
+
+# #6336 — Debian's blk-availability.service stops with
+# ``blkdeactivate -r wait``, which holds the restart until every md resync
+# has finished or systemd gives up after 90 s. A fresh mirror install is
+# still on its first resync when the installer restarts. Without ``-r
+# wait`` blkdeactivate stops the arrays at once; md records how far the
+# resync got and carries on from there at the next start. Under /run, so
+# only this live session has it and the install-time rsync skips it. A
+# failure here only means the slow restart, so it must not stop the rest.
+dropin=/run/systemd/system/blk-availability.service.d
+if mkdir -p "$dropin" && cat > "$dropin/no-resync-wait.conf" <<'EOF'
+[Service]
+ExecStop=
+ExecStop=/usr/sbin/blkdeactivate -u -l wholevg -m disablequeueing
+EOF
+then
+    systemctl daemon-reload || echo "WARN: daemon-reload failed; a restart may wait for a RAID resync" >&2
+else
+    echo "WARN: could not write $dropin; a restart may wait for a RAID resync" >&2
+fi
 
 # 12 char from /dev/urandom — alphanumeric only so it's easy to
 # type at a remote console keyboard with no layout assumptions.
