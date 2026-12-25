@@ -2277,6 +2277,8 @@ class ZoneResponse(BaseModel):
     # disable edit/delete controls; the API enforces it on the
     # write paths regardless of UI state.
     tailscale_tenant_id: uuid.UUID | None = None
+    # The same for a NetBird zone (#6558: the UI offers no scheduled change).
+    netbird_instance_id: uuid.UUID | None = None
     customer_id: uuid.UUID | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
@@ -9639,7 +9641,7 @@ async def sign_zone_dnssec(
     immediately.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "DNSSEC-sign")
+    _reject_if_synthesised_zone(zone, "dnssec_sign")
     await _check_driver_gated_operation("dnssec_sign", group_id, db)
     zone.dnssec_enabled = True
     # Policy semantics: field present + value → set; field present + null →
@@ -9691,7 +9693,7 @@ async def unsign_zone_dnssec(
     resolvers — this endpoint does NOT walk the parent zone for them.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "DNSSEC-unsign")
+    _reject_if_synthesised_zone(zone, "dnssec_unsign")
     await _flip_dnssec_off(db, zone)
     db.add(
         AuditLog(
@@ -9732,7 +9734,7 @@ async def rollover_zone_dnssec_key(
     key set back on its next sync. The zone must already be signed.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "DNSSEC-rollover")
+    _reject_if_synthesised_zone(zone, "dnssec_rollover")
     if not zone.dnssec_enabled:
         raise HTTPException(status_code=409, detail="Zone is not DNSSEC-signed")
     await _check_driver_gated_operation("dnssec_rollover", group_id, db)
@@ -10673,7 +10675,7 @@ async def apply_template_preview(
 ) -> ApplyTemplatePreview:
     """What applying a template to this zone would do. Writes nothing."""
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
     template, classified = await _classify_template_for_zone(db, zone, body, current_user)
     return _template_preview(zone, template, classified)
@@ -10697,7 +10699,7 @@ async def apply_template(
     operation. Re-applying writes nothing twice: a record the zone already
     holds is ``present`` and skipped."""
     zone = await _require_zone(group_id, zone_id, db, current_user, lock="write")
-    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
     template, classified = await _classify_template_for_zone(db, zone, body, current_user)
     blocked = [i for i, _ in classified if i.status in ("conflict", "unsupported")]
@@ -11911,7 +11913,7 @@ async def create_record(
 ) -> DNSRecord:
     zone = await _require_zone(group_id, zone_id, db, lock="write")
     _enforce_zone_token_scope(current_user, zone_id, "write")
-    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
     await _require_superadmin_for_lua(
         db, current_user, [body.record_type], what="create a LUA record"
@@ -12588,8 +12590,8 @@ async def create_scheduled_change(
 ) -> DNSScheduledChange:
     """Hold a record create / update / delete until ``scheduled_at``."""
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "schedule record changes in")
-    _reject_if_unauthored_zone(zone, "schedule record changes in")
+    _reject_if_synthesised_zone(zone, "schedule")
+    _reject_if_unauthored_zone(zone, "schedule")
     _check_schedule_time(body.scheduled_at)
     record: DNSRecord | None = None
     fingerprint: str | None = None
@@ -13152,7 +13154,7 @@ async def _bulk_create_records(
     """
     zone = await _require_zone(group_id, zone_id, db, lock="write")
     _enforce_zone_token_scope(current_user, zone_id, "write")
-    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
 
     await _require_superadmin_for_lua(
@@ -15077,7 +15079,13 @@ def _reject_if_unauthored_zone(zone: DNSZone, op: str) -> None:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=msg)
 
 
-_PAST_TENSE = {"edit": "edited", "delete": "deleted", "add": "added", "create": "created"}
+_PAST_TENSE = {
+    "edit": "edited",
+    "delete": "deleted",
+    "add": "added",
+    "create": "created",
+    "schedule a change to": "changed on a schedule",
+}
 
 
 def _reject_if_synthesised_record(record: DNSRecord, op: str) -> None:

@@ -92,6 +92,7 @@ import { BlocklistCatalogModal } from "./BlocklistCatalogModal";
 import { DnsMemoryBanner } from "./DnsMemoryBanner";
 import { DelegationModal } from "./DelegationModal";
 import { ScheduleChangeModal, ScheduledChangesPanel } from "./ScheduledChanges";
+import { scheduleBlockedReason } from "./scheduledChangesForm";
 import { DynamicUpdateAclModal } from "./DynamicUpdateAclModal";
 import { ZoneTemplateModal } from "./ZoneTemplateModal";
 import { ZoneSpreadsheetImportModal } from "./ZoneSpreadsheetImportModal";
@@ -6544,6 +6545,12 @@ export function ZoneDetailView({
                             </ContextMenuItem>
                             <ContextMenuItem
                               onSelect={() => setScheduleFor({ record: r })}
+                              {...(scheduleBlockedReason(zone)
+                                ? {
+                                    disabled: true,
+                                    title: scheduleBlockedReason(zone),
+                                  }
+                                : {})}
                               {...permissionGate(
                                 canWriteRecords,
                                 NEEDS_DNS_WRITE,
@@ -6585,6 +6592,7 @@ export function ZoneDetailView({
         groupId={group.id}
         zoneId={zone.id}
         canWrite={canWriteRecords}
+        blockedReason={scheduleBlockedReason(zone)}
         onSchedule={() => setScheduleFor({ record: null })}
       />
       {scheduleFor && (

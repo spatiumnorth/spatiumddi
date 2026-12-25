@@ -224,11 +224,15 @@ export function ScheduledChangesPanel({
   groupId,
   zoneId,
   canWrite,
+  blockedReason,
   onSchedule,
 }: {
   groupId: string;
   zoneId: string;
   canWrite: boolean;
+  /** Why this zone takes no scheduled change, if it takes none (#6558). A
+   *  change already pending can still be cancelled. */
+  blockedReason?: string;
   onSchedule: () => void;
 }) {
   const qc = useQueryClient();
@@ -311,7 +315,9 @@ export function ScheduledChangesPanel({
           <button
             type="button"
             onClick={onSchedule}
-            className="rounded-md border px-3 py-1 text-xs"
+            disabled={!!blockedReason}
+            title={blockedReason}
+            className="rounded-md border px-3 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-50"
           >
             Schedule change
           </button>
@@ -325,9 +331,10 @@ export function ScheduledChangesPanel({
       {data && items.length === 0 && (
         <p className="px-5 pb-3 text-sm text-muted-foreground">
           No changes scheduled.{" "}
-          {canWrite
-            ? "Use a record's menu to schedule an update or deactivation, or Schedule change to activate a new record."
-            : "Scheduling a change needs write permission on DNS records."}
+          {blockedReason ??
+            (canWrite
+              ? "Use a record's menu to schedule an update or deactivation, or Schedule change to activate a new record."
+              : "Scheduling a change needs write permission on DNS records.")}
         </p>
       )}
       {items.length > 0 && (
