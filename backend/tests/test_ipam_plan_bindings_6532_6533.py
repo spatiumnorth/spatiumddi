@@ -54,6 +54,22 @@ async def test_binding_to_no_row_is_a_conflict(
     assert r.status_code == 409, r.text
 
 
+async def test_apply_gives_the_subnet_its_vlans_tag(client: AsyncClient, db_session: AsyncSession):
+    h = await _headers(db_session)
+    space, _ = await _space(db_session)
+    vlan = await _vlan(db_session)
+    group = DHCPServerGroup(name=f"g-{uuid.uuid4().hex[:8]}", description="")
+    db_session.add(group)
+    await db_session.commit()
+    node = _sn("s", "10.205.0.0/25", vlan_ref_id=str(vlan.id), dhcp_server_group_id=str(group.id))
+    plan = await _plan(client, h, space, _root(node))
+    r = await client.post(f"/api/v1/ipam/plans/{plan}/apply", headers=h, json={})
+    assert r.status_code == 200, r.text
+    made = await db_session.get(Subnet, uuid.UUID(r.json()["subnet_ids"][0]))
+    assert (made.vlan_ref_id, made.vlan_id) == (vlan.id, 774)
+    assert made.dhcp_server_group_id == group.id
+
+
 @pytest.mark.parametrize("field", ["vlan_ref_id", "dhcp_server_group_id"])
 async def test_tenant_user_is_told_the_same_for_a_real_and_a_missing_id(
     field: str, client: AsyncClient, db_session: AsyncSession

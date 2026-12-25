@@ -978,6 +978,8 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
             # Same rule validation applies (#505, #2984); a conflict here
             # means validation was bypassed, so it stays a hard refusal.
             gateway = node.gateway or None
+            # The tag comes from the VLAN, as on subnet create / update (#6533).
+            vlan = await db.get(VLAN, uuid.UUID(node.vlan_ref_id)) if node.vlan_ref_id else None
             gw_problem = gateway_problem(
                 gateway, node_net, reject_reserved=has_boundary_rows(node_net, node_kind)
             )
@@ -1002,7 +1004,8 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
                     uuid.UUID(node.dhcp_server_group_id) if node.dhcp_server_group_id else None
                 ),
                 dhcp_inherit_settings=not dhcp_explicit,
-                vlan_ref_id=(uuid.UUID(node.vlan_ref_id) if node.vlan_ref_id else None),
+                vlan_ref_id=vlan.id if vlan else None,
+                vlan_id=vlan.vlan_id if vlan else None,
                 gateway=gateway,
             )
             db.add(subnet)

@@ -1436,6 +1436,7 @@ async def _commit_subnet(
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
         if vlan_id is not None and existing.vlan_ref_id is None:
             existing.vlan_ref_id = vlan_id
+            existing.vlan_id = imported.vlan_vid  # the tag goes with the row (#6533)
         _audit(
             db,
             actor=actor,
@@ -1477,6 +1478,7 @@ async def _commit_subnet(
         space_id=space_id,
         block_id=block_id,
         vlan_ref_id=vlan_id,
+        vlan_id=imported.vlan_vid if vlan_id is not None else None,
         network=cidr,
         name=imported.name or "",
         description=imported.description or "",
