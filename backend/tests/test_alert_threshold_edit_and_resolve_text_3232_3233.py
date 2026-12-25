@@ -346,9 +346,9 @@ async def test_var_threshold_edit_across_the_resolve_margin(
     await db_session.commit()
     await alerts_svc.evaluate_all(db_session)
     msg = await _edit_and_eval(db_session, rule, threshold_percent=29)
-    assert "the rule's 0% threshold" in msg and "[now:" in msg  # different template
+    assert "the rule's 0% threshold" in msg and "[latest reading:" in msg  # different template
     msg = await _edit_and_eval(db_session, rule, threshold_percent=26)
-    assert "the rule's 26% threshold" in msg and "[now:" not in msg
+    assert "the rule's 26% threshold" in msg and "[latest reading:" not in msg
     # And it stays that way on the next pass.
     await alerts_svc.evaluate_all(db_session)
     assert "[now:" not in (await _event(db_session)).message

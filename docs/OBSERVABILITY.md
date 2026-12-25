@@ -1417,6 +1417,10 @@ as it was when the event opened or last escalated, and ends in
 `[now: ...]` with what has changed since (#2839). For every other rule the
 message is the latest one in full, so a time such as "answered on the wire
 at ..." is the latest answer (#4720, #4934, #6124).
+For the DNS threat rules and the appliance disk and storage rules what is added
+is not bare numbers: it reads `[latest reading: ...]` and says what each number
+is, as in "[latest reading: score 58/100 across 3 hourly window(s), 40
+queries]" (#6364).
 The rules that count over a trailing window (`dhcp_packets_dropped`,
 `dhcp_discover_flood` and the NXDOMAIN, query-rate and rate-limit rules) are
 among these, and also name the highest reading since the event opened when it
