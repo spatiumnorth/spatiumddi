@@ -40,6 +40,7 @@ from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.services import support_bundle
 from app.services.appliance import diagnostics as diag_svc
+from app.services.appliance import k8s
 from app.services.support_bundle import collect, generate
 from app.services.support_bundle import scrub as scrub_mod
 from app.services.support_bundle.scrub import Scrubber, redact_secrets
@@ -106,10 +107,13 @@ async def _beside(coro: Coroutine[Any, Any, None]) -> AsyncIterator[None]:
             await task
 
 
-def _stub(watch: _LoopWatch, name: str, value: Any) -> Callable[[Any], Any]:
-    """A synchronous collector that takes ``scrub`` and returns ``value``."""
+def _stub(watch: _LoopWatch, name: str, value: Any) -> Callable[..., Any]:
+    """A synchronous collector that takes ``scrub`` and returns ``value``.
 
-    def _collector(_scrub: Any) -> Any:
+    The pod-log collector also takes the list it reports unreadable logs in.
+    """
+
+    def _collector(_scrub: Any, _errors: list[str] | None = None) -> Any:
         watch.step(name)
         return value
 
@@ -184,10 +188,10 @@ async def test_no_synchronous_step_of_a_support_bundle_holds_the_loop(
     assert result.errors == []
 
 
-def _returning(value: Any) -> Callable[[Any], Any]:
+def _returning(value: Any) -> Callable[..., Any]:
     """A synchronous collector that takes ``scrub`` and returns ``value`` at once."""
 
-    def _collector(_scrub: Any) -> Any:
+    def _collector(_scrub: Any, _errors: list[str] | None = None) -> Any:
         return value
 
     return _collector
@@ -249,7 +253,7 @@ async def test_a_collector_that_raises_off_the_loop_is_recorded_as_before(
 ) -> None:
     """A section that fails is still a note in the bundle, never a 500."""
 
-    def _unreachable(_scrub: Any) -> Any:
+    def _unreachable(_scrub: Any, _errors: list[str] | None = None) -> Any:
         raise RuntimeError("kubeapi unreachable")
 
     monkeypatch.setattr(collect, "collect_container_logs", _unreachable)
@@ -295,6 +299,77 @@ async def test_the_api_answers_while_a_support_bundle_builds(
     assert watch.ran == ["pods"]
     assert watch.bad_answers == []
     assert watch.held == [], f"GET /health/live got no answer while {path} collected pod logs"
+
+
+_POD_LINE = "pod log marker 6471"
+
+
+def _one_two_container_pod(watch: _LoopWatch, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake only kubeapi, so the real pod-log code runs, and watch each read."""
+    pod = {
+        "metadata": {"name": "api-0", "labels": {"app.kubernetes.io/name": "spatiumddi"}},
+        "spec": {"containers": [{"name": "api"}, {"name": "tls-proxy"}]},
+        "status": {"phase": "Running"},
+    }
+
+    def _list_pods(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        watch.step("list")
+        return [pod]
+
+    def _get_pod_logs(*_a: Any, **_k: Any) -> str:
+        watch.step("read")
+        return _POD_LINE
+
+    monkeypatch.setattr(k8s, "list_pods", _list_pods)
+    monkeypatch.setattr(k8s, "get_pod_logs", _get_pod_logs)
+    monkeypatch.setattr(collect.settings, "appliance_mode", True)
+
+
+@pytest.mark.asyncio
+async def test_reading_and_scrubbing_each_container_log_does_not_hold_the_loop(
+    monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession
+) -> None:
+    """The collector itself, not a stub of it (#6471 reads one log per container)."""
+    watch = _LoopWatch()
+    for attr, (_name, value) in _SYNC_COLLECTORS.items():
+        if attr != "collect_container_logs":
+            monkeypatch.setattr(collect, attr, _returning(value))
+    _one_two_container_pod(watch, monkeypatch)
+    real_text = Scrubber.text
+
+    def _text(self: Scrubber, value: str, **kwargs: Any) -> str:
+        if value == _POD_LINE:
+            watch.step("scrub")
+        return real_text(self, value, **kwargs)
+
+    monkeypatch.setattr(Scrubber, "text", _text)
+
+    async with _beside(watch.tick()):
+        result = await generate(db_session, scrubbed=True)
+
+    assert watch.held == [], f"these steps held the event loop while they ran: {watch.held}"
+    assert watch.ran == ["list", "read", "scrub", "read", "scrub"]
+    assert result.errors == []
+
+
+@pytest.mark.asyncio
+async def test_the_api_answers_while_the_appliance_log_view_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    client: AsyncClient,
+) -> None:
+    watch = _LoopWatch()
+    _one_two_container_pod(watch, monkeypatch)
+    headers = await _superadmin_headers(db_session)
+
+    async with _beside(watch.poll_live(client)):
+        resp = await client.get("/api/v1/appliance/containers/api-0/logs", headers=headers)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["tail"] == _POD_LINE
+    assert watch.ran == ["list", "read"]
+    assert watch.bad_answers == []
+    assert watch.held == [], f"GET /health/live got no answer during: {watch.held}"
 
 
 @pytest.mark.asyncio
