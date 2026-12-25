@@ -209,7 +209,7 @@ IPAddress
 
 ### DNS Zone "None"
 
-Allocate IP and Edit address offer a DNS Zone of "None": the address keeps its host name and gets no forward zone, no A and no PTR. It stays out of DNS through later edits that keep the name, also for an address with a DHCP reservation: editing the reservation from either side, moving it, restoring its scope from the Trash and an overwriting address import publish nothing (#2466, #6421). Picking a zone publishes it, a new host name publishes it in the subnet's zone, and so does a new reservation made on the DHCP page. The choice itself is not stored: an address that never had a zone to publish into (its subnet had none yet) reads the same, so after its subnet gets a zone use **Check DNS Sync** to publish it.
+Allocate IP and Edit address offer a DNS Zone of "None": the address keeps its host name and gets no forward zone, no A and no PTR. It stays out of DNS through later edits that keep the name, also for an address with a DHCP reservation: editing the reservation from either side, moving it, restoring its scope from the Trash and an overwriting address import publish nothing (#2466, #6421). Picking a zone publishes it, a new host name publishes it in the subnet's zone, and so does a new reservation (made on the DHCP page, by a DHCP import or read from a Windows server). The choice itself is not stored: an address that never had a zone to publish into (its subnet had none yet, or the zone was in the Trash) reads the same, so use **Check DNS Sync** to publish it. For the same reason Check DNS Sync lists a "None" address as missing its records, and **DNS auto-sync**, when it is on, publishes them.
 
 ### Hostname case (#5335)
 

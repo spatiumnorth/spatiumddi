@@ -7,6 +7,7 @@ and a zone picked later still publish.
 
 from __future__ import annotations
 
+import json
 import uuid
 
 import pytest
@@ -304,3 +305,47 @@ async def test_an_overwriting_import_leaves_an_address_kept_out(
 
     assert resp.status_code == 200, resp.text
     assert await _published(db_session) == (_host("mgmt-09") if rename else [])
+
+
+async def test_an_imported_new_reservation_publishes(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A DHCP import makes new reservations: an address that was in IPAM with
+    nothing in DNS is published, as the preview says it will be."""
+    headers, subnet_id, scope_id, _ = await _setup(client, db_session)
+    await _allocate(
+        client, headers, subnet_id, status="allocated", mac_address=None, dns_zone_id=""
+    )
+    scope = await db_session.get(DHCPScope, uuid.UUID(scope_id))
+    assert scope is not None
+    group_id = str(scope.group_id)
+    subnet = await db_session.get(Subnet, uuid.UUID(subnet_id))
+    assert subnet is not None
+    resp = await client.delete(
+        f"/api/v1/dhcp/scopes/{scope_id}?permanent=true", headers=headers
+    )
+    assert resp.status_code == 204, resp.text
+    cidr = f"{_PREFIX}.0/24"
+    reservation = {
+        "ip-address": f"{_PREFIX}.20",
+        "hw-address": "02:64:21:00:00:01",
+        "hostname": "mgmt-01",
+    }
+    conf = json.dumps({"Dhcp4": {"subnet4": [{"subnet": cidr, "reservations": [reservation]}]}})
+    target = {"target_group_id": group_id, "ipam_space_id": str(subnet.space_id)}
+    preview = await client.post(
+        "/api/v1/dhcp/import/kea/preview",
+        headers=headers,
+        files={"file": ("kea.conf", conf.encode(), "application/json")},
+        data=target,
+    )
+    assert preview.status_code == 200, preview.text
+
+    resp = await client.post(
+        "/api/v1/dhcp/import/kea/commit",
+        headers=headers,
+        json={**target, "plan": preview.json(), "conflict_actions": {}},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert await _published(db_session) == _host("mgmt-01")

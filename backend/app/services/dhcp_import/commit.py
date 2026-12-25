@@ -796,7 +796,11 @@ async def _mirror_statics(
                     db,
                     scope,
                     st,
-                    action="create" if row is None else "update",
+                    # A reservation the import makes is a new one, also on an
+                    # address that was already there: its DNS is published, as
+                    # the preview says (#6421). Only a row an Overwrite handed
+                    # to it is the old reservation's own.
+                    action="create",
                     user=user,
                     warnings=warnings,
                     # The summary below counts these; a note per address would be
