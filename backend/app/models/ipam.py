@@ -1052,6 +1052,13 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __table_args__ = (
         Index("ix_ip_address_address", "address"),
         Index("ix_ip_address_decom_date", "decom_date"),
+        # #6411: every device sighting looks its MAC up. Partial, because
+        # equality never matches a null and many addresses have no MAC.
+        Index(
+            "ix_ip_address_mac_address",
+            "mac_address",
+            postgresql_where=sa_text("mac_address IS NOT NULL"),
+        ),
         UniqueConstraint("subnet_id", "address", name="uq_ip_address_subnet_address"),
     )
 
