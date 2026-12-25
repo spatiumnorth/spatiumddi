@@ -935,6 +935,11 @@ node that never will). The check exists because the leaving node removes its
 member through its own etcd, whose view of the other members can be stale:
 with a member powered off, that removal can cost the survivors their quorum.
 
+A demote also moves the Redis master first when it runs on a node that leaves
+(#1860): Sentinel hands it to a node that stays while every Sentinel is still up
+to agree. That takes about ten seconds. If the master is not on a node that stays
+after 30 seconds, the demote is refused (409) and nothing has changed.
+
 Once a multi-node control plane exists, the **Control plane** table
 surfaces a dismissible amber banner prompting the operator to configure a
 VIP if none is set yet (a single-node-IP URL is a latent SPOF for every
