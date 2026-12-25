@@ -53,7 +53,7 @@ from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
-from app.services.dns.name_targets import absolute_target_error
+from app.services.dns.name_targets import absolute_target_error, dotless_target
 from app.services.dns.new_object_defaults import default_zone_ttl
 from app.services.dns.server_move import powerdns_zone_type_refusal
 from app.services.dns.sync_check import ipam_authors_zone
@@ -3272,6 +3272,13 @@ async def _preview_create_dns_record(
         parts.append(f"weight={weight}")
     if port is not None:
         parts.append(f"port={port}")
+    # #6487 — a target without its final dot is relative to the zone: say
+    # where it points, as the DNS page does while the value is typed.
+    target = dotless_target(rtype, args.value)
+    if target is not None:
+        apex = zone.name.rstrip(".") + "."
+        points_to = apex if target == "@" else f"{target}.{apex}"
+        parts.append(f"points to `{points_to}` (no trailing dot, so relative to the zone)")
     return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
 
 

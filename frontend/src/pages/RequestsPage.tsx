@@ -48,6 +48,7 @@ import { HeaderButton } from "@/components/ui/header-button";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { pollUnlessRefused } from "@/lib/refusal";
 import { fieldWords, plainText, submitErrorWords } from "@/lib/requestWords";
+import { NameTargetHint } from "@/pages/dns/NameTargetHint";
 import {
   Ban,
   Check,
@@ -277,7 +278,8 @@ export function ResourcePicker({
   id?: string;
   resource: string;
   value: string;
-  onChange: (id: string) => void;
+  /** ``label`` is the chosen option's own name, "" when cleared. */
+  onChange: (id: string, label: string) => void;
 }) {
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
@@ -307,7 +309,7 @@ export function ResourcePicker({
           aria-label="Clear selection"
           className="ml-auto shrink-0 text-muted-foreground hover:text-foreground"
           onClick={() => {
-            onChange("");
+            onChange("", "");
             setSelectedLabel(null);
             setSearch("");
           }}
@@ -367,7 +369,7 @@ export function ResourcePicker({
                 className="block w-full px-2 py-1.5 text-left text-sm hover:bg-muted"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
-                  onChange(o.id);
+                  onChange(o.id, o.label);
                   setSelectedLabel(
                     o.sublabel ? `${o.label} — ${o.sublabel}` : o.label,
                   );
@@ -409,6 +411,8 @@ function NewRequestModal({
   const [values, setValues] = useState<Record<string, string>>({});
   const [justification, setJustification] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // The chosen zone's name, for where a record's target will point (#6487).
+  const [zoneName, setZoneName] = useState("");
 
   const kind = kinds.find((k) => k.kind === kindId);
   const fields = useMemo(() => (kind ? fieldsFrom(kind) : []), [kind]);
@@ -469,6 +473,7 @@ function NewRequestModal({
             onChange={(e) => {
               setKindId(e.target.value as RequestKindId);
               setValues({});
+              setZoneName("");
               setError(null);
             }}
           >
@@ -509,9 +514,10 @@ function NewRequestModal({
                     id={`request-field-${f.name}`}
                     resource={f.resource}
                     value={values[f.name] ?? ""}
-                    onChange={(id) =>
-                      setValues((v) => ({ ...v, [f.name]: id }))
-                    }
+                    onChange={(id, label) => {
+                      setValues((v) => ({ ...v, [f.name]: id }));
+                      if (f.resource === "dns_zone") setZoneName(label);
+                    }}
                   />
                 ) : f.enum ? (
                   <select
@@ -539,6 +545,14 @@ function NewRequestModal({
                     }
                   />
                 )}
+                {kindId === "dns_record" && f.name === "value" ? (
+                  <NameTargetHint
+                    recordType={values.record_type ?? ""}
+                    value={values.value ?? ""}
+                    zoneName={zoneName || undefined}
+                    onChange={(value) => setValues((v) => ({ ...v, value }))}
+                  />
+                ) : null}
                 {f.description ? (
                   <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
                     {f.description}
