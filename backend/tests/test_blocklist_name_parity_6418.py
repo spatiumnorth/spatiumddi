@@ -52,7 +52,7 @@ def _agent() -> ModuleType:
 
 
 def _corpus() -> list[str]:
-    alphabet = list("abA1-_*.;()\"\\ $@+,#!/:") + list("éüß。．；（１ǅ\u200b\u0300")
+    alphabet = list('abA1-_*.;()"\\ $@+,#!/:') + list("éüß。．；（１ǅ\u200b\u0300")
     rnd = random.Random(6418)
     return _NAMES + [
         "".join(rnd.choice(alphabet) for _ in range(rnd.randint(1, 12))) for _ in range(20000)
