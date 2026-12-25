@@ -29,6 +29,7 @@ from app.models.firewall import FirewallAlias, FirewallPolicy
 from app.models.firewall_feed import FirewallFeed
 from app.models.ipam import IPAddress, IPAMTemplate, IPBlock, IPSpace, Subnet
 from app.models.multicast import MulticastDomain, MulticastGroup
+from app.models.network import NetworkDevice
 from app.models.ot import OTDevice, OTZone
 from app.models.overlay import ApplicationCategory
 from app.models.settings import PlatformSettings
@@ -165,6 +166,16 @@ async def _collector(db: AsyncSession) -> str:
     return f"/api/v1/looking-glass/collectors/{row.id}"
 
 
+async def _network_device(db: AsyncSession) -> str:
+    space = await _space(db)
+    row = NetworkDevice(
+        name=f"d-{_n()}", hostname="192.0.2.77", ip_address="192.0.2.77", ip_space_id=space.id
+    )
+    db.add(row)
+    await db.flush()
+    return f"/api/v1/network-devices/{row.id}"
+
+
 # (maker, HTTP method, the NOT NULL fields a client may send as null)
 CASES: list[tuple[str, Maker, str, list[str]]] = [
     (
@@ -191,6 +202,8 @@ CASES: list[tuple[str, Maker, str, list[str]]] = [
     ("ot-device", _ot_device, "PUT", ["ot_protocol", "ot_vendor", "tags"]),
     ("template", _template, "PUT", ["name", "description", "ddns_enabled", "tags"]),
     ("collector", _collector, "PATCH", ["name", "enabled"]),
+    # #6519
+    ("network-device", _network_device, "PATCH", ["name", "ip_address", "snmp_version"]),
 ]
 
 
@@ -276,6 +289,7 @@ feeds_router = _mod("firewall_feeds.router")
 templates_router = _mod("ipam.templates_router")
 lg_schemas = _mod("looking_glass.schemas")
 mc_router = _mod("multicast.router")
+network_schemas = _mod("network.schemas")
 ot_router = _mod("ot.router")
 
 SCHEMAS: dict[str, tuple[type, type]] = {
@@ -293,6 +307,7 @@ SCHEMAS: dict[str, tuple[type, type]] = {
     "ot-device": (ot_router.OTDeviceUpdate, OTDevice),
     "template": (templates_router.IPAMTemplateUpdate, IPAMTemplate),
     "collector": (lg_schemas.CollectorUpdate, LookingGlassCollector),
+    "network-device": (network_schemas.NetworkDeviceUpdate, NetworkDevice),
 }
 # NOT NULL columns whose null is deliberately "leave it" (kept from before #5741).
 LEAVE_IT = {("mac-block", "reason")}
