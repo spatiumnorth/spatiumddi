@@ -923,6 +923,19 @@ server) still holds an active lease on the address, in which case the shared
 mirror and DNS stay. The hourly mirror sweep also frees any `status="dhcp"`
 mirror that no lease row backs, healing servers deleted before this fix.
 
+### One address reserved by two server groups (#6079)
+
+A subnet can have a scope in two server groups, for example while it moves from
+one group to the other, and both can reserve the same address. IPAM has one row
+for it, which carries the reservation written last. When that reservation goes
+(its scope is deleted, it is deleted on its own or moved to another address, an
+import overwrites its scope, or the Windows server no longer lists it), the row
+goes to the other reservation: its MAC and host name, with the DNS records
+republished under that name. Aliases and device records stay on the row. A
+reservation in the Trash, or in a trashed scope, does not count, and neither does
+one whose scope goes in the same delete. Restoring the deleted scope does not
+take the address back; the restore says so.
+
 ### The IPAM mirror is released on wholesale deletes (#618)
 
 A reservation owns an `ip_address` row at `status="static_dhcp"`, back-linked via
@@ -975,12 +988,12 @@ finished.
 
 The Windows pull diff-merges a scope's reservations by MAC, so an unchanged one
 keeps its row and its IPAM mirror. A reservation the server no longer lists is
-deleted with its mirror row, **unless something hangs off the address**: a DNS
-alias, OT device, BACnet/IP device, multicast membership or DICOM AE. That
-address is kept, as Delete Scope keeps it: `allocated` with no reservation, or
-taken over by another reservation that names it (a new client on the same
-address, or another scope's reservation). An address only an E911 binding names
-is freed and the binding deactivated (#3964).
+deleted with its mirror row, **unless another scope reserves the address** (see
+above, #6079) **or something hangs off it**: a DNS alias, OT device, BACnet/IP
+device, multicast membership or DICOM AE. That address is kept, as Delete Scope
+keeps it: `allocated` with no reservation, or taken over by a new client's
+reservation of the same address. An address only an E911 binding names, which
+nothing reserves any more, is freed and the binding deactivated (#3964).
 
 A reservation that **moves** to another address takes its aliases and device
 records with it (an A / AAAA alias is published again at the new address). If

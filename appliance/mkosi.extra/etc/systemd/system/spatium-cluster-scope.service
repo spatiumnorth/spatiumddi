@@ -8,8 +8,9 @@ After=local-fs.target etc.mount spatium-etc-reconcile.service
 Wants=network-pre.target
 Before=network-pre.target shutdown.target
 Conflicts=shutdown.target
-# Load the table again whenever nftables.service restarts, in case the stop
-# flushed the whole ruleset and this table with it.
+# Load the table again whenever nftables.service restarts. Its stop removes
+# only `inet filter` (nftables.service.d/keep-kubernetes-tables.conf, #6210), so
+# this is for a ruleset something else flushed in the meantime.
 PartOf=nftables.service
 After=nftables.service
 
