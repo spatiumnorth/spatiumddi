@@ -2526,6 +2526,14 @@ async def enqueue_record_ops_bulk(
 # parameters, and a purge sweep can hand over many subnets / many records.
 _RETRACT_CHUNK = 5000
 
+# #6208 — how many rows one delete command takes. ``command_timeout`` (``app.db``,
+# 30 s) bounds a command as a whole, and a flush, or one DELETE over a list of
+# ids, is one command. A deleted row costs what its foreign keys cost: without
+# the indexes of #6277 a read of a whole other table, up to 170 ms measured with
+# a million addresses. Fifty rows then stay far inside the limit, and the extra
+# round trips are lost in the time of the delete.
+DELETE_BATCH = 50
+
 
 async def _queue_record_deletes(
     db: AsyncSession, records: list[DNSRecord]
@@ -2611,22 +2619,22 @@ async def purge_trashed_address_records(
     ids = list(address_ids)
     total = 0
     for start in range(0, len(ids), _RETRACT_CHUNK):
-        stmt = sa_delete(DNSRecord).where(
+        conditions: list[Any] = [
             DNSRecord.deleted_at.is_not(None),
             DNSRecord.auto_generated.is_(True),
             DNSRecord.ip_address_id.in_(ids[start : start + _RETRACT_CHUNK]),
-        )
+        ]
         if host_records_only:
-            stmt = stmt.where(
+            conditions += [
                 DNSRecord.ip_alias.is_(False),
                 DNSRecord.record_type.in_(["A", "AAAA", "PTR"]),
-            )
+            ]
         if keep_batch_id is not None:
-            stmt = stmt.where(DNSRecord.deletion_batch_id.is_distinct_from(keep_batch_id))
+            conditions.append(DNSRecord.deletion_batch_id.is_distinct_from(keep_batch_id))
         if keep_record_deletes:
             batch_zone = aliased(DNSZone)
             batch_subnet = aliased(Subnet)
-            stmt = stmt.where(
+            conditions.append(
                 or_(
                     select(batch_zone.id)
                     .where(batch_zone.deletion_batch_id == DNSRecord.deletion_batch_id)
@@ -2636,10 +2644,21 @@ async def purge_trashed_address_records(
                     .exists(),
                 )
             )
-        res = await db.execute(
-            stmt.execution_options(include_deleted=True, synchronize_session=False)
+        found = list(
+            (
+                await db.execute(
+                    select(DNSRecord.id).where(*conditions).execution_options(include_deleted=True)
+                )
+            ).scalars()
         )
-        total += int(getattr(res, "rowcount", 0) or 0)
+        # #6208 — one statement over them all is one command: see ``DELETE_BATCH``.
+        for i in range(0, len(found), DELETE_BATCH):
+            res = await db.execute(
+                sa_delete(DNSRecord)
+                .where(DNSRecord.id.in_(found[i : i + DELETE_BATCH]), *conditions)
+                .execution_options(include_deleted=True, synchronize_session=False)
+            )
+            total += int(getattr(res, "rowcount", 0) or 0)
     return total
 
 
