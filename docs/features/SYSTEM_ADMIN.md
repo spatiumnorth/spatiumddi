@@ -436,6 +436,10 @@ These need the operator step-up as well as a superadmin: `stepup_password` (an
 account with a local password) or `stepup_totp_code` (an account without one,
 which must have enrolled two-factor). The console asks in the dialog.
 
+**Accounts that sign in through a directory or SSO** have no local password, so
+they must set up an authenticator (Account → Two-factor) before they can make
+any of these changes. Until they have, a local superadmin has to do it.
+
 | Call | How the answer is sent |
 |---|---|
 | `POST /backup/create-and-download` without `exclude_secrets` | form fields |
@@ -443,8 +447,14 @@ which must have enrolled two-factor). The console asks in the dialog.
 | `POST /backup/targets/{id}/archives/restore` | JSON body |
 | `POST /backup/targets/{id}/archives/{filename}/download` and `…/latest/download` | JSON body; a `GET` is refused |
 | `POST /backup/targets` | JSON body |
-| `PATCH /backup/targets/{id}` (except a change of only the drill schedule) | JSON body |
+| `PATCH /backup/targets/{id}` that changes the address, path, login, secret, passphrase, passphrase hint or write-only mode, or turns the destination on | JSON body |
 | `POST /backup/pre-upgrade-snapshot/put-back` | JSON body |
+
+Turning a destination off, and changing its schedule, retention, name,
+description or restore-drill schedule, do not ask. The server compares each
+field with the stored value, so sending a setting back unchanged does not ask
+either, and one change from the list above makes the whole save ask. Note that
+a shorter retention removes older archives at the next run.
 
 An **Exclude secrets** archive, scheduled backups, **Run now**, **Test**,
 listing, manifest previews, restore drills and deleting do not ask. A refusal

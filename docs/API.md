@@ -492,7 +492,8 @@ Some calls hand out something that outlives the session, or load it, so the
 bearer token alone is not enough: the request body also carries
 `stepup_password` (an account with a local password) or `stepup_totp_code` (an
 account without one). This applies to API tokens as to sessions, and it is the
-token owner's password or code. Without it the answer is `403` with
+token owner's password or code. An account that signs in through a directory or
+SSO must set up an authenticator first. Without it the answer is `403` with
 `X-Stepup-Required: true`; a wrong one is `403` without the header, and five
 wrong ones in 15 minutes are answered `429`. The backup calls that need it are
 listed in [`features/SYSTEM_ADMIN.md`](features/SYSTEM_ADMIN.md#what-asks-you-to-confirm-again).
@@ -502,7 +503,7 @@ Two more sets of calls need it:
 | Call | When |
 |---|---|
 | `POST /appliance/appliances/{id}/approve` and `…/reauthorize` | Always, for an appliance not already approved. The body is new: these calls took none before |
-| `PUT /settings` | Only when the request adds a key to `ssh_authorized_keys`, loosens SSH access, or changes an `apt_*` setting. Sending stored values back unchanged does not count |
+| `PUT /settings` | Only when the request adds a key to `ssh_authorized_keys`, loosens SSH access, or changes an `apt_*` setting other than the unattended-upgrade switches, blocklist and reboot time. Sending stored values back unchanged does not count |
 
 ```bash
 # The password is read from a file only the script's user can read.

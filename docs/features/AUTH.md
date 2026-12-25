@@ -382,17 +382,21 @@ session alone doesn't prove and an SSO account has no local password.
   (fails closed; an omitted answer is refused without spending it), a refusal is `403`, and every attempt is audited with the
   method used (`stepup_method`). Once the budget is spent the step-up
   answers `429` with `Retry-After` set to the time left on the block, and
-  that refusal is audited too (`error_detail: stepup_blocked`, #1413). An SSO account must enrol TOTP before it can
-  mint an API token.
+  that refusal is audited too (`error_detail: stepup_blocked`, #1413). An account
+  that signs in through a directory or SSO has no local password: it must set up
+  an authenticator before it can do anything that needs the step-up, or a local
+  admin does it.
 - **So do approving an appliance and opening up the appliance hosts.**
   `POST /appliance/appliances/{id}/approve` and `…/reauthorize` ask, because an
   approved appliance is handed the install's agent keys. `PUT /settings` asks
   when the request adds an SSH key, loosens SSH access (password sign-in or
   root login switched on, the source restriction switched off, the allowed
   networks widened or emptied, the port changed) or changes the package
-  sources, their signing keys or credentials, the proxies or unattended
-  upgrades. Removing or renaming a key, tightening SSH, sending the stored
-  values back unchanged and every other setting do not ask. The Copilot cannot
+  sources, their origins, signing keys or credentials, the proxies, or whether
+  APT is managed. Removing or renaming a key, tightening SSH, switching
+  unattended upgrades or their automatic reboot on or off, their package
+  blocklist and reboot time, sending the stored values back unchanged and every
+  other setting do not ask. One change that asks makes the whole save ask. The Copilot cannot
   approve an appliance, since a proposal has nowhere to take the answer. The
   SSH keys an appliance reports from its installer are imported only once it is
   approved.

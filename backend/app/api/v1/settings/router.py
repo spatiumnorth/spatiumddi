@@ -2357,80 +2357,80 @@ def _opened(token: Any) -> str | None:
         return f"unreadable:{token}"
 
 
+# Host settings that only say when and whether the hosts update themselves,
+# from the sources already confirmed.
+_NO_STEPUP_HOST_FIELDS = frozenset(
+    {
+        "apt_unattended_upgrades_enabled",
+        "apt_unattended_automatic_reboot",
+        "apt_unattended_blocklist",
+        "apt_unattended_reboot_time",
+    }
+)
+
+
 def _host_changes_needing_confirmation(
     st: PlatformSettings, body: SettingsUpdate, changes: dict[str, Any]
 ) -> list[str]:
-    """The fields of this request that let someone new onto the appliance
-    hosts, or change what software they install. The operator confirms those.
+    """The ``ssh_*`` / ``apt_*`` fields of this request that let someone new
+    onto the appliance hosts, or change what software they install. The
+    operator confirms those.
 
     Compared with the stored values, so sending a section back as it is asks
-    nothing. Removing or renaming a key and tightening SSH ask nothing. Any
-    change to the package sources, their keys and credentials, the proxies or
-    unattended upgrades counts.
+    nothing. Removing or renaming a key, tightening SSH and the unattended
+    upgrade switches ask nothing. A field not named here asks when it changes.
     """
-    asked: list[str] = []
-    if body.ssh_authorized_keys is not None:
+    return [
+        field
+        for field, value in changes.items()
+        if field.startswith(("ssh_", "apt_"))
+        and field not in _NO_STEPUP_HOST_FIELDS
+        and _host_field_needs_confirmation(st, body, field, value)
+    ]
+
+
+def _host_field_needs_confirmation(
+    st: PlatformSettings, body: SettingsUpdate, field: str, value: Any
+) -> bool:
+    if field == "ssh_authorized_keys":
         held = {
             _key_identity(str(k.get("public_key") or ""))
             for k in (st.ssh_authorized_keys or [])
             if isinstance(k, dict)
         }
-        if any(_key_identity(k.public_key) not in held for k in body.ssh_authorized_keys):
-            asked.append("ssh_authorized_keys")
+        return any(
+            _key_identity(k.public_key) not in held for k in (body.ssh_authorized_keys or [])
+        )
     # ``None`` in the row is the documented default, ON.
-    password_on = st.ssh_password_auth_enabled is not False
-    if changes.get("ssh_password_auth_enabled") is True and not password_on:
-        asked.append("ssh_password_auth_enabled")
-    if changes.get("ssh_allow_root_login") is True and not st.ssh_allow_root_login:
-        asked.append("ssh_allow_root_login")
-    if changes.get("ssh_lockdown") is False and st.ssh_lockdown:
-        asked.append("ssh_lockdown")
-    if "ssh_port" in changes and changes["ssh_port"] != int(st.ssh_port or 22):
-        asked.append("ssh_port")
-    if "ssh_allowed_source_networks" in changes and _sources_widened(
-        list(st.ssh_allowed_source_networks or []), changes["ssh_allowed_source_networks"]
-    ):
-        asked.append("ssh_allowed_source_networks")
-
-    for field in (
-        "apt_managed",
-        "apt_unattended_upgrades_enabled",
-        "apt_unattended_automatic_reboot",
-    ):
-        if field in changes and changes[field] != bool(getattr(st, field)):
-            asked.append(field)
-    for field in ("apt_proxy_no_proxy", "apt_unattended_reboot_time"):
-        if field in changes and changes[field] != (getattr(st, field) or ""):
-            asked.append(field)
-    for field in ("apt_unattended_origins", "apt_unattended_blocklist"):
-        if field in changes and list(changes[field]) != list(getattr(st, field) or []):
-            asked.append(field)
-    for field in ("apt_proxy_http", "apt_proxy_https"):
-        if field not in changes:
-            continue
+    if field == "ssh_password_auth_enabled":
+        return value is True and st.ssh_password_auth_enabled is False
+    if field == "ssh_allow_root_login":
+        return value is True and not st.ssh_allow_root_login
+    if field == "ssh_lockdown":
+        return value is False and bool(st.ssh_lockdown)
+    if field == "ssh_port":
+        return value != int(st.ssh_port or 22)
+    if field == "ssh_allowed_source_networks":
+        return _sources_widened(list(st.ssh_allowed_source_networks or []), value)
+    if field in ("apt_proxy_http", "apt_proxy_https"):
         stored = getattr(st, field) or ""
         try:
-            incoming = restore_proxy_credentials(changes[field], stored)
+            return restore_proxy_credentials(value, stored) != stored
         except ValueError:
-            asked.append(field)
-            continue
-        if incoming != stored:
-            asked.append(field)
-
-    if body.apt_sources is not None:
+            return True
+    if field == "apt_sources":
         stored_sources = list(st.apt_sources or [])
         try:
             sent = [
                 _apt_source_row(
                     {**s.model_dump(), "uri": restore_source_uri(s.uri, s.name, stored_sources)}
                 )
-                for s in body.apt_sources
+                for s in (body.apt_sources or [])
             ]
         except ValueError:
-            sent = None
-        if sent != [_apt_source_row(r) for r in stored_sources if isinstance(r, dict)]:
-            asked.append("apt_sources")
-    if body.apt_gpg_keys is not None:
+            return True
+        return sent != [_apt_source_row(r) for r in stored_sources if isinstance(r, dict)]
+    if field == "apt_gpg_keys":
         stored_keys = list(st.apt_gpg_keys or [])
 
         def _keys(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
@@ -2439,9 +2439,10 @@ def _host_changes_needing_confirmation(
                 for r in rows
             ]
 
-        if _keys(_merge_apt_gpg_keys(stored_keys, body.apt_gpg_keys)) != _keys(stored_keys):
-            asked.append("apt_gpg_keys")
-    if body.apt_auth is not None:
+        return _keys(_merge_apt_gpg_keys(stored_keys, body.apt_gpg_keys or [])) != _keys(
+            stored_keys
+        )
+    if field == "apt_auth":
         stored_auth = list(st.apt_auth or [])
 
         def _auth(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
@@ -2449,9 +2450,14 @@ def _host_changes_needing_confirmation(
                 (r.get("machine"), r.get("login"), _opened(r.get("password_enc"))) for r in rows
             ]
 
-        if _auth(_merge_apt_auth(stored_auth, body.apt_auth)) != _auth(stored_auth):
-            asked.append("apt_auth")
-    return asked
+        return _auth(_merge_apt_auth(stored_auth, body.apt_auth or [])) != _auth(stored_auth)
+    # Every other field, one added later included: any change.
+    if not hasattr(st, field):
+        return True
+    held_value = getattr(st, field)
+    if held_value is None:
+        held_value = type(value)()
+    return bool(value != held_value)
 
 
 # Held by a save of ``ssh_*`` / ``apt_*`` settings until it commits.

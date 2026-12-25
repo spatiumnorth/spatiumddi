@@ -40,7 +40,7 @@ import { isSecretsExcluded } from "./secretsExcluded";
 import { FormError } from "@/components/ui/form-error";
 import { Modal } from "@/components/ui/modal";
 import { StepUpSection } from "@/components/StepUpSection";
-import { stepUpBody } from "@/lib/stepup";
+import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { disabledBecause } from "@/hooks/usePermissions";
@@ -1066,6 +1066,9 @@ function TargetFormModal({
 
   const [stepUpPassword, setStepUpPassword] = useState("");
   const [stepUpTotp, setStepUpTotp] = useState("");
+  // A new destination is always confirmed. Whether an edit is depends on what
+  // is stored, so the form saves without, and asks when the server does.
+  const [stepUpAsked, setStepUpAsked] = useState(false);
   const [name, setName] = useState(existing?.name ?? "");
   const [description, setDescription] = useState(existing?.description ?? "");
   const [kind, setKind] = useState(existing?.kind ?? "local_volume");
@@ -1321,7 +1324,13 @@ function TargetFormModal({
       });
     },
     onSuccess: onSaved,
-    onError: (err: Error) => setError(formatApiError(err, "save failed")),
+    onError: (err: Error) => {
+      if (mode === "edit" && !stepUpAsked && isStepUpRequired(err)) {
+        setStepUpAsked(true);
+        return;
+      }
+      setError(formatApiError(err, "save failed"));
+    },
   });
 
   const { dialogProps, titleProps } = useModalDialog(onClose);
@@ -1649,13 +1658,19 @@ function TargetFormModal({
             Enabled (the schedule fires)
           </label>
 
-          <StepUpSection
-            reason="A destination is where backups of the whole install are sent. Confirm it is you."
-            password={stepUpPassword}
-            onPassword={setStepUpPassword}
-            totp={stepUpTotp}
-            onTotp={setStepUpTotp}
-          />
+          {(mode === "create" || stepUpAsked) && (
+            <StepUpSection
+              reason={
+                mode === "create"
+                  ? "A destination is where backups of the whole install are sent. Confirm it is you."
+                  : "This change affects where backups of the whole install are sent. Confirm it is you, then save again."
+              }
+              password={stepUpPassword}
+              onPassword={setStepUpPassword}
+              totp={stepUpTotp}
+              onTotp={setStepUpTotp}
+            />
+          )}
 
           {error && (
             <FormError className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">

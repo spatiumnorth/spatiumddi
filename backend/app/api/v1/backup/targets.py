@@ -267,9 +267,20 @@ class BackupTargetUpdate(BaseModel):
     stepup_totp_code: str | None = None
 
 
-# A change of these alone cannot move an archive or a credential, so it does
-# not ask for the step-up: the restore-drill schedule of the target.
-_NO_STEPUP_UPDATE_KEYS = frozenset({"drill_enabled", "drill_cron"})
+# Small edits, which cannot move an archive or a credential and do not ask for
+# the step-up: the label, when the target runs, how long it keeps archives, and
+# its restore drill. ``_update_needs_stepup`` decides the other fields.
+_NO_STEPUP_UPDATE_KEYS = frozenset(
+    {
+        "name",
+        "description",
+        "schedule_cron",
+        "retention_keep_last_n",
+        "retention_keep_days",
+        "drill_enabled",
+        "drill_cron",
+    }
+)
 
 
 class BackupTargetResponse(BaseModel):
@@ -346,6 +357,47 @@ def _to_response(t: BackupTarget) -> BackupTargetResponse:
         created_at=t.created_at,
         modified_at=t.modified_at,
     )
+
+
+def _update_needs_stepup(row: BackupTarget, driver: Any, payload: dict[str, Any]) -> bool:
+    """Whether an update asks for the step-up, judged on what it would change
+    in the stored row: a new address, path, login or secret, another passphrase
+    or hint, another write-only mode, or turning the target on. Turning it off
+    and the small edits do not. A field not named here asks."""
+    for key, value in payload.items():
+        if key in _NO_STEPUP_UPDATE_KEYS:
+            continue
+        # On the fields named here, an explicit null means "leave it".
+        if key == "enabled":
+            if value and not row.enabled:
+                return True
+        elif key == "write_only":
+            if value is not None and _resolve_write_only(driver, value) != row.write_only:
+                return True
+        elif key == "passphrase_hint":
+            if value is not None and value != row.passphrase_hint:
+                return True
+        elif key == "passphrase":
+            if value is None:
+                continue
+            try:
+                if value != decrypt_str(row.passphrase_encrypted):
+                    return True
+            except ValueError:
+                return True
+        elif key == "config":
+            if value is None:
+                continue
+            try:
+                check_config_value_types(driver, value)
+                merged = merge_config_for_update(driver, incoming=value, existing=row.config)
+            except DestinationConfigError:
+                return True
+            if _changed_config_keys(driver, row.config or {}, merged):
+                return True
+        else:
+            return True
+    return False
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────
@@ -622,8 +674,9 @@ async def update_target(
         raise HTTPException(status_code=404, detail="backup target not found")
 
     payload = body.model_dump(exclude_unset=True, exclude={"stepup_password", "stepup_totp_code"})
+    driver = get_destination(row.kind)
     method: str | None = None
-    if set(payload) - _NO_STEPUP_UPDATE_KEYS:
+    if _update_needs_stepup(row, driver, payload):
         method = await require_operator_stepup(
             db,
             current_user,
@@ -668,7 +721,6 @@ async def update_target(
                 new_passphrase = None
         _assert_hint_keeps_passphrase_secret(new_passphrase, new_hint)
 
-    driver = get_destination(row.kind)
     # ``exclude_unset`` keeps a key the client explicitly set to null, and
     # ``write_only`` is ``bool | None`` in the update model — so a literal
     # ``{"write_only": null}`` (which the published OpenAPI declares legal,
@@ -726,8 +778,11 @@ async def update_target(
             for name in secret_field_names(driver)
             if row.config.get(name) and not merged.get(name)
         )
-        row.config = encrypt_config_secrets(driver, merged)
-        attributes.flag_modified(row, "config")
+        # An unconfirmed save writes only what it changes: writing the same
+        # settings back would undo a confirmed save made in between.
+        if method or _changed_config_keys(driver, row.config or {}, merged):
+            row.config = encrypt_config_secrets(driver, merged)
+            attributes.flag_modified(row, "config")
 
     if "schedule_cron" in payload:
         if payload["schedule_cron"] is None or payload["schedule_cron"] == "":
@@ -753,7 +808,8 @@ async def update_target(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             row.drill_cron = payload["drill_cron"]
 
-    if "passphrase" in payload and payload["passphrase"] is not None:
+    # Without a confirmation the passphrase sent is the stored one.
+    if method and payload.get("passphrase") is not None:
         row.passphrase_encrypted = encrypt_str(payload["passphrase"])
 
     for key in (
@@ -801,24 +857,7 @@ async def update_target(
             new_value[k] = cur
     config_keys_changed: list[str] = []
     if "config" in payload and row.config is not None:
-        after_config = row.config
-        secret_names = set(secret_field_names(driver))
-        for key in sorted(set(before_config) | set(after_config)):
-            a, b = before_config.get(key), after_config.get(key)
-            if _reads_as(a) == _reads_as(b):
-                continue
-            if key in secret_names and a and b and a != b:
-                # Re-wrapping an unchanged secret yields fresh ciphertext;
-                # compare plaintext so only a real rotation counts.
-                try:
-                    if (
-                        decrypt_config_secrets(driver, {key: a})[key]
-                        == decrypt_config_secrets(driver, {key: b})[key]
-                    ):
-                        continue
-                except SecretFieldError:
-                    pass
-            config_keys_changed.append(key)
+        config_keys_changed = _changed_config_keys(driver, before_config, row.config)
     passphrase_changed = row.passphrase_encrypted != before_passphrase
     if passphrase_changed:
         try:
@@ -858,6 +897,28 @@ async def update_target(
     await db.commit()
     await db.refresh(row)
     return _to_response(row)
+
+
+def _changed_config_keys(driver: Any, before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """The config keys that read differently in ``after``. Secrets are compared
+    in the clear, so re-wrapping an unchanged one is not a change."""
+    secret_names = set(secret_field_names(driver))
+    changed: list[str] = []
+    for key in sorted(set(before) | set(after)):
+        a, b = before.get(key), after.get(key)
+        if _reads_as(a) == _reads_as(b):
+            continue
+        if key in secret_names and a and b:
+            try:
+                if (
+                    decrypt_config_secrets(driver, {key: a})[key]
+                    == decrypt_config_secrets(driver, {key: b})[key]
+                ):
+                    continue
+            except SecretFieldError:
+                pass
+        changed.append(key)
+    return changed
 
 
 def _reads_as(value: Any) -> str | None:

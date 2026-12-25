@@ -25,11 +25,13 @@ from app.models.audit import AuditLog
 from app.models.auth import APIToken, User
 from app.models.backup import BackupTarget
 from app.services.backup.runner import run_backup_for_target
+from app.services.backup.targets import get_destination
 from app.services.mfa import encrypt_secret, generate_secret
 from app.services.reauth import ReauthOutcome, reverify_operator
 
 # The package's own ``router`` attribute shadows the submodule of that name.
 backup_router = importlib.import_module("app.api.v1.backup.router")
+targets_router = importlib.import_module("app.api.v1.backup.targets")
 
 _PW = "Backup-confirm-pw-1!"
 _NAME = "spatiumddi-backup-host-20260101-000000.zip"
@@ -182,7 +184,7 @@ async def _add(c: AsyncClient, h: dict, t: BackupTarget, a: dict) -> Response:
 
 
 async def _change(c: AsyncClient, h: dict, t: BackupTarget, a: dict) -> Response:
-    body = {"description": "changed", **a}
+    body = {"passphrase_hint": "changed", **a}
     return await c.patch(f"/api/v1/backup/targets/{t.id}", json=body, headers=h)
 
 
@@ -208,7 +210,7 @@ async def _assert_nothing_done(
     rows = (await db.execute(select(BackupTarget))).scalars().all()
     assert [r.name for r in rows] == ["dest"]
     await db.refresh(target)
-    assert target.description == "d"
+    assert target.passphrase_hint == ""
 
 
 @pytest.mark.asyncio
@@ -402,13 +404,90 @@ async def test_a_change_of_only_the_drill_schedule_does_not_ask(
     drill = {"drill_enabled": True, "drill_cron": "0 3 * * 0"}
     res = await client.patch(url, json=drill, headers=headers)
     assert res.status_code == 200, res.text
-    # Mixed with anything else, it asks, and applies neither.
+    # Mixed with a risky change, it asks, and applies neither.
     mixed = await client.patch(
-        url, json={"drill_enabled": False, "enabled": False}, headers=headers
+        url, json={"drill_enabled": False, "passphrase_hint": "h"}, headers=headers
     )
     assert mixed.status_code == 403, mixed.text
     await db_session.refresh(target)
-    assert target.enabled and target.drill_enabled
+    assert target.passphrase_hint == "" and target.drill_enabled
+
+
+_SMALL_EDITS: dict[str, dict[str, Any]] = {
+    "name": {"name": "renamed"},
+    "description": {"description": "changed"},
+    "schedule": {"schedule_cron": "0 2 * * *"},
+    "keep last n": {"retention_keep_last_n": 3},
+    "keep days": {"retention_keep_days": 30},
+    "turned off": {"enabled": False},
+    "stored values sent back": {
+        "enabled": True,
+        "write_only": False,
+        "passphrase_hint": "",
+        "passphrase": "a-passphrase-long-enough",
+    },
+    "nulls": {"enabled": None, "write_only": None, "config": None, "passphrase": None},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_SMALL_EDITS))
+async def test_a_small_edit_of_a_destination_does_not_ask(
+    case: str, client: AsyncClient, db_session: AsyncSession, tmp_path: Path, _budget: list
+) -> None:
+    _, headers = await _admin(db_session)
+    target = await _target(db_session, tmp_path)
+    stored = (dict(target.config), target.passphrase_encrypted)
+    body = {**_SMALL_EDITS[case], "config": {"path": str(tmp_path)}}
+
+    res = await client.patch(f"/api/v1/backup/targets/{target.id}", json=body, headers=headers)
+
+    assert res.status_code == 200, res.text
+    assert _budget == []
+    assert await _rows(db_session, "update", "denied") == []
+    await db_session.refresh(target)
+    assert (target.config, target.passphrase_encrypted) == stored
+    for row in await _rows(db_session, "update", "success"):
+        assert "stepup_method" not in row.new_value
+
+
+_RISKY_EDITS: dict[str, dict[str, Any]] = {
+    "path": {"config": {"path": "/tmp/elsewhere"}},
+    "passphrase": {"passphrase": "another-passphrase-entirely"},
+    "hint": {"passphrase_hint": "h"},
+    "write only": {"write_only": True},
+    "with small edits": {"name": "renamed", "enabled": False, "config": {"path": "/tmp/x"}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [*_RISKY_EDITS, "turned on"])
+async def test_a_risky_edit_of_a_destination_asks(
+    case: str, client: AsyncClient, db_session: AsyncSession, tmp_path: Path
+) -> None:
+    _, headers = await _admin(db_session)
+    target = await _target(db_session, tmp_path)
+    if case == "turned on":
+        target.enabled = False
+        await db_session.commit()
+    body = _RISKY_EDITS.get(case, {"enabled": True, "name": "renamed"})
+    url = f"/api/v1/backup/targets/{target.id}"
+
+    res = await client.patch(url, json=body, headers=headers)
+
+    assert res.status_code == 403, res.text
+    assert res.headers["X-Stepup-Required"] == "true"
+    await db_session.refresh(target)
+    assert target.name == "dest" and target.config == {"path": str(tmp_path)}
+    res = await client.patch(url, json={**body, "stepup_password": _PW}, headers=headers)
+    assert res.status_code == 200, res.text
+
+
+def test_an_update_field_added_later_asks(tmp_path: Path) -> None:
+    row = BackupTarget(kind="local_volume", config={}, enabled=True, write_only=False)
+    driver = get_destination("local_volume")
+    assert targets_router._update_needs_stepup(row, driver, {"added_later": None})
+    assert targets_router._update_needs_stepup(row, driver, {"added_later": False})
 
 
 @pytest.mark.asyncio

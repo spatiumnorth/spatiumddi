@@ -28,6 +28,7 @@ const previewArchiveManifest = vi.fn();
 const restoreFromArchive = vi.fn();
 const downloadArchive = vi.fn();
 const create = vi.fn();
+const update = vi.fn();
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
@@ -50,6 +51,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
       restoreFromArchive,
       downloadArchive,
       create,
+      update,
     },
   };
 });
@@ -261,5 +263,50 @@ describe("Destinations", () => {
     fireEvent.submit(dialog.querySelector("form")!);
     expect(await screen.findByText(REFUSED)).toBeTruthy();
     expect(create.mock.calls[0]![0]).toMatchObject(ANSWER);
+  });
+
+  async function openEdit() {
+    list.mockResolvedValue([TARGET]);
+    listKinds.mockResolvedValue([
+      { kind: "local_volume", label: "Local volume", config_fields: [] },
+    ]);
+    mount(<BackupTargetsSection />);
+    fireEvent.click(await screen.findByTitle("Edit"));
+    await waitFor(() => expect(listKinds).toHaveBeenCalled());
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(dialog.querySelector("input")!, {
+      target: { value: "renamed" },
+    });
+    return dialog.querySelector("form")!;
+  }
+
+  it("saves a small edit without showing a password field", async () => {
+    update.mockResolvedValue(TARGET);
+    const form = await openEdit();
+    expect(screen.queryByLabelText(/^Password/)).toBeNull();
+    fireEvent.submit(form);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(update).toHaveBeenCalledWith("t-1", { name: "renamed" });
+  });
+
+  it("shows the password field once the server asks for it", async () => {
+    update.mockRejectedValueOnce(
+      Object.assign(new Error("403"), {
+        response: {
+          status: 403,
+          headers: { "x-stepup-required": "true" },
+          data: { detail: "This needs re-confirmation." },
+        },
+      }),
+    );
+    update.mockResolvedValue(TARGET);
+    const form = await openEdit();
+    fireEvent.submit(form);
+    await screen.findByLabelText(/^Password/);
+    expect(screen.queryByText("This needs re-confirmation.")).toBeNull();
+    answer();
+    fireEvent.submit(form);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(update.mock.calls[1]![1]).toMatchObject(ANSWER);
   });
 });

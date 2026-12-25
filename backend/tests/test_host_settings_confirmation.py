@@ -12,6 +12,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.settings.router import SettingsUpdate, _host_changes_needing_confirmation
 from app.core.security import create_access_token, hash_password
 from app.models.audit import AuditLog
 from app.models.auth import User
@@ -73,9 +74,13 @@ _ASKS: dict[str, dict[str, Any]] = {
     "apt key added": {"apt_gpg_keys": [{"key_id": "k1", "armoured_text": "-----BEGIN"}]},
     "apt credential added": {"apt_auth": [{"machine": "m", "login": "l", "password": "p"}]},
     "apt proxy": {"apt_proxy_http": "http://proxy.example.test:3128"},
-    "unattended off": {"apt_unattended_upgrades_enabled": False},
-    "unattended reboot": {"apt_unattended_automatic_reboot": True},
+    "apt no-proxy": {"apt_proxy_no_proxy": "mirror.example.test"},
     "unattended origins": {"apt_unattended_origins": ["x:y"]},
+    "small edit with a risky one": {
+        "apt_unattended_upgrades_enabled": False,
+        "apt_unattended_reboot_time": "04:30",
+        "ssh_port": 2222,
+    },
 }
 
 _DOES_NOT_ASK: dict[str, dict[str, Any]] = {
@@ -83,6 +88,10 @@ _DOES_NOT_ASK: dict[str, dict[str, Any]] = {
     "key renamed": {"ssh_authorized_keys": [{**_HELD, "name": "renamed", "comment": "other"}]},
     "sources narrowed": {"ssh_allowed_source_networks": ["10.0.1.0/24"]},
     "another setting": {"app_title": "x"},
+    "unattended off": {"apt_unattended_upgrades_enabled": False},
+    "unattended reboot": {"apt_unattended_automatic_reboot": True},
+    "unattended blocklist": {"apt_unattended_blocklist": ["linux-image"]},
+    "unattended reboot time": {"apt_unattended_reboot_time": "04:30"},
 }
 
 
@@ -187,3 +196,10 @@ async def test_the_answer_is_audited_and_not_stored(
     assert [r.new_value["stepup_method"] for r in host] == ["password", "password"]
     for r in rows:
         assert _PW not in f"{r.new_value}{r.old_value}{r.changed_fields}"
+
+
+def test_a_host_field_added_later_asks() -> None:
+    body = SettingsUpdate()
+    changes = {"apt_added_later": True, "ssh_added_later": "", "app_title": "x"}
+    asked = _host_changes_needing_confirmation(PlatformSettings(), body, changes)
+    assert asked == ["apt_added_later", "ssh_added_later"]
