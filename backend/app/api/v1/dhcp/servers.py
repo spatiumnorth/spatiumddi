@@ -65,6 +65,7 @@ from app.services.agents.metric_samples import counted_minute
 from app.services.agents.spool_status import SpoolStatus
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
+from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
@@ -862,6 +863,10 @@ async def update_server(
     if not driver_switched:
         _require_secret_for_blob_change(s, body)
     before = snapshot(s, changes)
+    # #6480 — the audit-chain lock before the server row (``lock_order``): the
+    # queries below flush the row, and a change committing beside this one
+    # holds the lock while it waits for every agent server's row.
+    await lock_audit_chain(db)
     for k, v in changes.items():
         setattr(s, k, v)
 
@@ -1118,7 +1123,6 @@ async def sync_server(
             detail=f"driver {s.driver!r} is read-only; use /sync-leases instead",
         )
     bundle = await build_config_bundle(db, s)
-    s.config_etag = bundle.etag
     existing = await db.execute(
         select(DHCPConfigOp).where(
             DHCPConfigOp.server_id == s.id,
@@ -1149,6 +1153,9 @@ async def sync_server(
         resource_display=s.name,
         new_value={"etag": bundle.etag, "op_id": str(op.id)},
     )
+    # #6480 — set after the last query, so the commit's flush takes the
+    # audit-chain lock before this server's row (``lock_order``).
+    s.config_etag = bundle.etag
     await db.commit()
     return ServerSyncResponse(status="queued", op_id=op.id, etag=bundle.etag)
 

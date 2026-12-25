@@ -39,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.drivers.dhcp.base import ConfigBundle
 from app.drivers.dhcp.kea import option_defs_for_option_maps
+from app.drivers.dhcp.registry import AGENTLESS_DRIVERS
 from app.models.dhcp import (
     DHCPAgentBundle,
     DHCPClientClass,
@@ -486,10 +487,20 @@ def _marks(session: Any) -> _Marks:
 def _bump(session: Any) -> list[uuid.UUID]:
     """Bump every agent server's ``bundle_dirty_seq`` on the session's
     connection, locking the rows in id order first so two committers marking
-    the same servers cannot deadlock."""
+    the same servers cannot deadlock.
+
+    Agent-based servers only (#6480). A Windows or FortiGate server has no
+    bundle, and its row is written by lease pulls, MAC block syncs and health
+    checks, each of which then waits for locks a committer here already holds.
+    These are the last row locks a transaction takes (``lock_order``)."""
     conn = session.connection()
     ids = list(
-        conn.execute(select(DHCPServer.id).order_by(DHCPServer.id).with_for_update(key_share=True))
+        conn.execute(
+            select(DHCPServer.id)
+            .where(DHCPServer.driver.not_in(list(AGENTLESS_DRIVERS)))
+            .order_by(DHCPServer.id)
+            .with_for_update(key_share=True)
+        )
         .scalars()
         .all()
     )

@@ -90,6 +90,7 @@ from app.services.appliance.resolver import resolver_bundle
 from app.services.appliance.snmp import snmp_bundle
 from app.services.appliance.ssh import ssh_bundle
 from app.services.appliance.syslog import syslog_bundle
+from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp.agent_bundle import (
     RENDERED_BY_API,
     enqueue_renders,
@@ -1405,6 +1406,10 @@ async def agent_heartbeat(
         )
     ):
         displaced = True
+    if body.lease_repairs:
+        # #6480 — this heartbeat audits, so the audit-chain lock before the
+        # server row (``lock_order``).
+        await lock_audit_chain(db)
     server.agent_last_seen = now
     server.last_health_check_at = now
     server.status = "active"
