@@ -57,6 +57,7 @@ from urllib.parse import urlparse, urlunparse
 import structlog
 
 from .ha_tls import credential_from_failover, tls_paths
+from .lease_files import lease_file_v6 as derive_lease_file_v6
 
 _log = structlog.get_logger(__name__)
 
@@ -1773,7 +1774,8 @@ def render(
     ``control_socket_v6`` / ``lease_file_v6`` default to the v4 paths with
     the ``4`` swapped for ``6`` (``kea4-ctrl-socket`` → ``kea6-ctrl-socket``,
     ``kea-leases4.csv`` → ``kea-leases6.csv``) so the v6 daemon never
-    collides with the v4 daemon's socket / lease store.
+    collides with the v4 daemon's socket / lease store. A lease file whose
+    name has no ``leases4`` gets ``-v6`` instead (:mod:`.lease_files`).
 
     ``v6_unicast`` is the host's bindable global IPv6 addresses
     (``v6_unicast.global_ipv6_addresses``). With v6 scopes present each one
@@ -2009,7 +2011,7 @@ def render(
     # shape. Mirrors the ``Dhcp6`` block in
     # ``backend/app/drivers/dhcp/kea.py``.
     ctrl6 = control_socket_v6 or control_socket.replace("kea4", "kea6")
-    lease6 = lease_file_v6 or lease_file.replace("leases4", "leases6")
+    lease6 = lease_file_v6 or derive_lease_file_v6(lease_file)
     # Idle skeleton binds nothing; an active v6 config binds the bundle's
     # interfaces just like Dhcp4, plus a unicast socket per global address
     # the agent found on the host (#1140) — ``"*"`` alone binds link-local

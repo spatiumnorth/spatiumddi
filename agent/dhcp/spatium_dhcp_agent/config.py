@@ -10,6 +10,8 @@ from pathlib import Path
 
 import structlog
 
+from .lease_files import lease_file_v6
+
 log = structlog.get_logger(__name__)
 
 # Whether the last pinned-trust read failed, so a missing pin is logged
@@ -121,10 +123,11 @@ class AgentConfig:
 
     @property
     def kea_lease_file_v6(self) -> Path:
-        """kea-dhcp6's memfile: the v4 path with the family digit swapped
-        (``kea-leases4.csv`` → ``kea-leases6.csv``), the derivation the
-        render and the lease tailer share so they never disagree (#1141)."""
-        return Path(str(self.kea_lease_file).replace("leases4", "leases6"))
+        """kea-dhcp6's memfile, beside the v4 one (``kea-leases4.csv`` →
+        ``kea-leases6.csv``, see :func:`.lease_files.lease_file_v6`): the
+        derivation the render, the lease tailer and the entrypoint share so
+        they never disagree (#1141)."""
+        return Path(lease_file_v6(self.kea_lease_file))
 
     def httpx_verify(self) -> bool | str | ssl.SSLContext:
         """Resolve the ``verify=`` argument for every control-plane client.

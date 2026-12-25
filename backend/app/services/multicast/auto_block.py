@@ -32,6 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPBlock
+from app.services.lock_order import lock_ipam_spaces
 
 logger = structlog.get_logger(__name__)
 
@@ -77,16 +78,26 @@ async def ensure_enclosing_block(
     # Look for any existing block in this space that encloses the
     # address. ``IPBlock.network`` is a CIDR string with the prefix
     # ("239.0.0.0/8"), so we parse + test each one.
-    rows = (await db.execute(select(IPBlock).where(IPBlock.space_id == space_id))).scalars().all()
-    for blk in rows:
-        try:
-            net = ipaddress.ip_network(blk.network, strict=False)
-        except ValueError:
-            continue
-        if target_addr.version != net.version:
-            continue
-        if target_addr in net:
-            return blk
+    async def _enclosing() -> IPBlock | None:
+        rows = await db.execute(select(IPBlock).where(IPBlock.space_id == space_id))
+        for blk in rows.scalars().all():
+            try:
+                net = ipaddress.ip_network(blk.network, strict=False)
+            except ValueError:
+                continue
+            if target_addr.version != net.version:
+                continue
+            if target_addr in net:
+                return blk
+        return None
+
+    found = await _enclosing()
+    if found is None:
+        # #6273 — look again under the space's write lock before creating.
+        await lock_ipam_spaces(db, [space_id])
+        found = await _enclosing()
+    if found is not None:
+        return found
 
     # No enclosing block — create the well-known supernet.
     block = IPBlock(
@@ -131,7 +142,7 @@ async def backfill_blocks_for_existing_groups(db: AsyncSession) -> int:
         before = await db.execute(
             select(IPBlock).where(IPBlock.space_id == g.space_id, IPBlock.network == supernet)
         )
-        if before.scalar_one_or_none() is not None:
+        if before.scalars().first() is not None:  # #6273 — there may be two
             continue
         block = await ensure_enclosing_block(db, g.space_id, g.address)
         if block is not None and str(block.network) == supernet:

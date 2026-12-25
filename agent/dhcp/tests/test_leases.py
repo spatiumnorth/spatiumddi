@@ -10,6 +10,7 @@ each event carries ``ip_address`` / ``mac_address`` / ``expires_at``.
 from __future__ import annotations
 
 import csv
+from datetime import UTC, datetime
 
 from spatium_dhcp_agent.lease_snapshot import kea_lease_to_event
 from spatium_dhcp_agent.leases import _parse_row
@@ -124,17 +125,19 @@ def test_lease_client_waits_out_a_slow_batch_but_not_a_dead_connect() -> None:
         assert client.timeout.connect == 5.0
 
 
-def test_deletion_row_is_flagged_and_carries_no_times() -> None:
+def test_deletion_row_is_flagged_and_carries_its_start() -> None:
     # #1287: lease4-del appends the lease with valid_lifetime 0 and expire =
     # the lease's START. It must be flagged so the server neither re-creates
-    # the lease nor treats that start as an end.
+    # the lease nor treats that start as an end. The start is sent as one
+    # (#6251), so the server can tell an old release from a new one.
     row = _row()
     row[3] = "0"
     ev = _parse_row(row)
     assert ev is not None
     assert ev["deleted"] is True
     assert ev["state"] == "expired"
-    assert ev["starts_at"] is None and ev["ends_at"] is None and ev["expires_at"] is None
+    assert ev["ends_at"] is None and ev["expires_at"] is None
+    assert ev["starts_at"] == datetime.fromtimestamp(int(row[4]), tz=UTC).isoformat()
     live = _parse_row(_row())
     assert live is not None and live["deleted"] is False
 
@@ -164,7 +167,8 @@ def test_the_end_of_probation_is_a_declined_deletion() -> None:
     line = "10.51.0.100,,,0,1797931051,1,0,0,,1,,0"
     ev = _parse_row(next(csv.reader([line])))
     assert ev is not None
-    assert (ev["state"], ev["deleted"], ev["starts_at"]) == ("declined", True, None)
+    assert (ev["state"], ev["deleted"], ev["ends_at"]) == ("declined", True, None)
+    assert ev["starts_at"] == datetime.fromtimestamp(1797931051, tz=UTC).isoformat()
 
 
 def test_the_snapshot_sends_a_declined_lease() -> None:
