@@ -56,7 +56,7 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -72,6 +72,7 @@ from app.models.tenant import Tenant
 from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
+from app.services.integration_ownership import owning_integration
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.lock_order import lock_ipam_spaces
@@ -750,6 +751,46 @@ def _audit(
 # --------------------------------------------------------------------------- #
 
 
+# ``ip_block.name`` / ``subnet.name`` are String(255); both sources build the
+# name from a description that can be longer (phpIPAM's is free text).
+_NAME_MAX = IPBlock.__table__.c.name.type.length  # type: ignore[attr-defined]
+
+
+def _fit_name[Named: (ImportedBlock, ImportedSubnet)](
+    imported: Named, cidr: str, warnings: list[str]
+) -> Named:
+    """``imported`` with its name cut to the column, saying so in ``warnings``.
+
+    The full text is still stored as the description.
+    """
+    if len(imported.name or "") <= _NAME_MAX:
+        return imported
+    warnings.append(
+        f"{cidr}: the name is longer than {_NAME_MAX} characters and was shortened; "
+        "the description keeps the whole text."
+    )
+    return replace(imported, name=imported.name[:_NAME_MAX])
+
+
+def _owned_skip(
+    kind: str, key: str, row: IPBlock | Subnet | IPAddress
+) -> CommitEntityResult | None:
+    """The ledger row for an overwrite of a row an integration owns.
+
+    Its reconciler writes it, so the import leaves it as it is.
+    """
+    owner = owning_integration(row)
+    if owner is None:
+        return None
+    return CommitEntityResult(
+        kind=kind,
+        key=key,
+        action_taken="skipped",
+        entity_id=str(row.id),
+        error=f"the {owner} integration manages it; not overwritten",
+    )
+
+
 def _source_values(
     existing: IPBlock | Subnet,
     imported: ImportedBlock | ImportedSubnet,
@@ -1310,6 +1351,9 @@ async def _commit_block(
                 ),
                 existing.id,
             )
+        owned = _owned_skip("ip_block", key, existing)
+        if owned is not None:
+            return owned, existing.id
         changed = _apply(
             existing,
             _source_values(existing, imported, cidr=cidr, customer_id=customer_id, site_id=site_id),
@@ -1492,6 +1536,9 @@ async def _commit_subnet(
                 existing.id,
                 [],
             )
+        owned = _owned_skip("subnet", key, existing)
+        if owned is not None:
+            return owned, existing.id, []
         values = _source_values(
             existing, imported, cidr=cidr, customer_id=customer_id, site_id=site_id
         )
@@ -1639,6 +1686,9 @@ async def _commit_address(
             return CommitEntityResult(
                 kind="ip_address", key=key, action_taken="skipped", entity_id=str(existing.id)
             )
+        owned = _owned_skip("ip_address", key, existing)
+        if owned is not None:
+            return owned
         existing.status = imported.status or existing.status
         existing.role = imported.role or existing.role
         # Fold a NetBox device/dns name to a valid LDH host name (#597) — a
@@ -1967,6 +2017,8 @@ async def _commit_import(
     sorted_blocks = sorted(preview.blocks, key=_block_sort_key)
     for b in sorted_blocks:
         key = _block_key(b.space_name, _key_cidr(b.network))
+        shortened: list[str] = []
+        b = _fit_name(b, _key_cidr(b.network), shortened)
         space_id = _space_id_for(b.space_name)
         if space_id is None:
             res = CommitEntityResult(
@@ -1996,11 +2048,15 @@ async def _commit_import(
                 kind="ip_block", key=key, action_taken="failed", error=str(exc)
             )
         result.entities.append(res)
+        if res.action_taken in ("created", "overwrote"):
+            result.warnings.extend(shortened)
 
     # ── 7. Subnets largest-prefix-first ───────────────────────────────
     sorted_subnets = sorted(preview.subnets, key=_subnet_sort_key)
     for sub in sorted_subnets:
         key = _subnet_key(sub.space_name, _key_cidr(sub.network))
+        shortened = []
+        sub = _fit_name(sub, _key_cidr(sub.network), shortened)
         space_id = _space_id_for(sub.space_name)
         if space_id is None:
             res = CommitEntityResult(
@@ -2033,6 +2089,8 @@ async def _commit_import(
         except Exception as exc:  # noqa: BLE001
             res = CommitEntityResult(kind="subnet", key=key, action_taken="failed", error=str(exc))
         result.entities.append(res)
+        if res.action_taken in ("created", "overwrote"):
+            result.warnings.extend(shortened)
 
     # ── 8. IPAddresses (most-specific subnet) ─────────────────────────
     for a in preview.addresses:

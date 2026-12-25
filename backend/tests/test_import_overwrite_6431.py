@@ -8,10 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
 from app.models.auth import User
-from app.models.ipam import IPBlock, IPSpace, Subnet
+from app.models.docker import DockerHost
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.ownership import Customer, Site
 from app.models.vlans import VLAN, Router
 from app.services.netbox_import.canonical import (
+    ImportedAddress,
     ImportedBlock,
     ImportedCustomer,
     ImportedSite,
@@ -186,3 +188,89 @@ async def test_skip_still_changes_nothing(db_session: AsyncSession) -> None:
 
     assert (block.name, subnet.name) == ("my block", "my subnet")
     assert subnet.status == "deprecated" and subnet.import_source is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["netbox", "phpipam"])
+@pytest.mark.parametrize("existing", [False, True], ids=["create", "overwrite"])
+async def test_a_description_longer_than_a_name_shortens_the_name(
+    db_session: AsyncSession, source: str, existing: bool
+) -> None:
+    """The name column holds 255 characters; the row must not fail over it."""
+    actor, space, block, subnet, _vlan = await _seed(db_session)
+    text = "x" * 300
+    block_cidr, subnet_cidr = (_BLOCK, _SUBNET) if existing else ("10.41.0.0/16", "10.41.1.0/24")
+    preview = ImportPreview(
+        source=source,  # type: ignore[arg-type]
+        blocks=[ImportedBlock(network=block_cidr, name=text, description=text, space_name="S")],
+        subnets=[ImportedSubnet(network=subnet_cidr, name=text, description=text, space_name="S")],
+    )
+    actions = {f"ip_block:S:{block_cidr}": "overwrite", f"subnet:S:{subnet_cidr}": "overwrite"}
+
+    result = await commit_import(
+        db_session,
+        preview=preview,
+        conflict_actions=actions if existing else {},
+        space_strategy="single",
+        target_space_id=space.id,
+        actor=actor,
+    )
+
+    assert result.total_failed == 0, [e.error for e in result.entities if e.error]
+    for model, cidr in ((IPBlock, block_cidr), (Subnet, subnet_cidr)):
+        row = (await db_session.execute(select(model).where(model.network == cidr))).scalar_one()
+        await db_session.refresh(row)
+        assert (row.name, row.description) == ("x" * 255, text)
+    assert [w.split(":")[0] for w in result.warnings] == [block_cidr, subnet_cidr]
+    assert all("shortened" in w for w in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_overwrite_leaves_an_integration_owned_row_as_it_is(
+    db_session: AsyncSession,
+) -> None:
+    actor, space, block, subnet, _vlan = await _seed(db_session)
+    host = DockerHost(
+        name="d",
+        connection_type="tcp",
+        endpoint="10.0.0.1:2376",
+        ipam_space_id=space.id,
+        client_key_encrypted=b"",
+    )
+    db_session.add(host)
+    await db_session.flush()
+    address = IPAddress(
+        subnet_id=subnet.id, address="10.40.1.5", status="reserved", hostname="theirs"
+    )
+    db_session.add(address)
+    for row in (block, subnet, address):
+        row.docker_host_id = host.id
+    await db_session.commit()
+    preview = _plan("netbox")
+    preview.addresses = [
+        ImportedAddress(
+            address="10.40.1.5",
+            status="allocated",
+            hostname="other",
+            subnet_cidr=_SUBNET,
+            space_name="S",
+        )
+    ]
+
+    result = await commit_import(
+        db_session,
+        preview=preview,
+        conflict_actions={**_ACTIONS, f"ip_address:{_SUBNET}:10.40.1.5": "overwrite"},
+        space_strategy="single",
+        target_space_id=space.id,
+        actor=actor,
+    )
+
+    owned = [e for e in result.entities if e.kind in ("ip_block", "subnet", "ip_address")]
+    assert [e.action_taken for e in owned] == ["skipped"] * 3
+    assert all("docker integration manages it" in (e.error or "") for e in owned)
+    for row in (block, subnet, address):
+        await db_session.refresh(row)
+        assert row.import_source is None
+    assert (block.name, subnet.name, subnet.status) == ("my block", "my subnet", "deprecated")
+    assert (address.hostname, address.status) == ("theirs", "reserved")

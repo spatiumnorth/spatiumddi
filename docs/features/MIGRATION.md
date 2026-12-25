@@ -435,6 +435,9 @@ name, customer, site, subnet role, custom fields and tags, and for a NetBox
 subnet its status. A field the source leaves empty keeps the value here, and
 a subnet keeps a VLAN it already has. An address takes status, role, name,
 description and custom fields, and a MAC only where it has none.
+A block, subnet or address that an integration mirrors is left as it is and
+reported as skipped. A block or subnet name is the source's description cut to
+255 characters; the description keeps the whole text, and the result warns.
 
 An imported subnet's total is its usable size, as for one made by hand. An
 address the source holds on an IPv4 network or broadcast address is imported
