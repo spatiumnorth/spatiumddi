@@ -69,6 +69,7 @@ from cryptography.hazmat.primitives.serialization import (
     load_der_public_key,
 )
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import func as sa_func
 from sqlalchemy import or_, select, update
@@ -2772,7 +2773,7 @@ async def supervisor_heartbeat(
     request: Request,
     response: Response,
     db: DB,
-) -> SupervisorHeartbeatResponse:
+) -> SupervisorHeartbeatResponse | JSONResponse:
     """Persist supervisor-reported appliance-host state + return the
     operator's desired state for the supervisor to act on.
 
@@ -2780,7 +2781,10 @@ async def supervisor_heartbeat(
     docstring); after Wave C2/D this endpoint will be mTLS-gated and
     session_token becomes optional.
 
-    On success:
+    A row that is not approved gets only its id and state back, and only its
+    inventory is stored (``_answer_unapproved``).
+
+    On success, for an approved row:
     * Updates last_seen_at / last_seen_ip.
     * Overwrites the slot-telemetry columns when the supervisor
       reports non-None values (None leaves the column alone so a
@@ -2818,7 +2822,12 @@ async def supervisor_heartbeat(
         # or peer list computed in between leaves it out. Answer nothing while
         # the restore lock is held; the supervisor retries a 503.
         await defer_if_restoring(db, "the heartbeat")
-        return await _supervisor_heartbeat(body, request, db)
+        answer = await _supervisor_heartbeat(body, request, db)
+        if isinstance(answer, JSONResponse):
+            # FastAPI does not add the headers set on ``response`` to a
+            # response returned directly.
+            answer.headers.raw.extend(response.headers.raw)
+        return answer
     except HTTPException as exc:
         # #4677 — a restore replays the appliance registry and only then puts
         # the running appliance back, under the install-wide restore lock. A
@@ -2940,11 +2949,120 @@ async def _renew_cert_if_due(db: AsyncSession, row: Appliance) -> bool:
     return True
 
 
+def _record_inventory(row: Appliance, body: SupervisorHeartbeatRequest) -> None:
+    """Store what the Fleet page shows about any node, approved or not."""
+    if body.capabilities is not None:
+        row.capabilities = body.capabilities.model_dump()
+        reported = body.capabilities.supervisor_version
+        if reported and len(reported) <= 64:  # the column's width
+            row.supervisor_version = reported
+
+    # Slot telemetry — only overwrite when the supervisor sent a non-
+    # None value. Lets the supervisor send partial heartbeats (e.g.
+    # NTP sidecar unreadable this tick) without blanking columns it
+    # doesn't currently know about.
+    if body.deployment_kind is not None:
+        row.deployment_kind = body.deployment_kind
+    if body.appliance_variant is not None:
+        # #272 Phase 1 — supervisor reads /etc/spatiumddi-host/role-
+        # config:ROLE and reports here. Leave the existing value alone
+        # if the supervisor didn't ship the field this tick (pre-#272).
+        row.appliance_variant = body.appliance_variant
+    if body.architecture is not None:
+        # #1026 — same partial-heartbeat rule: a supervisor that didn't
+        # ship the field leaves the known value in place rather than
+        # blanking it back to UNKNOWN, which would silently disarm the
+        # upgrade-architecture gate on every node during a rollout.
+        row.architecture = body.architecture
+    if body.installed_appliance_version is not None:
+        row.installed_appliance_version = body.installed_appliance_version
+    if body.current_slot is not None:
+        row.current_slot = body.current_slot
+    if body.durable_default is not None:
+        row.durable_default = body.durable_default
+    if body.slot_a_version is not None:
+        row.slot_a_version = body.slot_a_version
+    if body.slot_b_version is not None:
+        row.slot_b_version = body.slot_b_version
+    if body.is_trial_boot is not None:
+        row.is_trial_boot = body.is_trial_boot
+
+
+async def _answer_unapproved(
+    body: SupervisorHeartbeatRequest,
+    request: Request,
+    db: AsyncSession,
+    row: Appliance,
+) -> JSONResponse:
+    """The heartbeat of a row that is not approved.
+
+    Only what the Fleet page shows about a waiting node is stored: when and
+    from where it was last seen, its inventory and its MTU. Nothing else in
+    the request is read. The answer carries the row's id and state and no
+    host configuration: a field left out is one the supervisor applies
+    nothing from, where an empty block could switch a host setting off.
+    ``desired_console_mode`` is sent because a supervisor reads its absence
+    as ``dashboard``.
+    """
+    row.last_seen_at = datetime.now(UTC)
+    row.last_seen_ip = _client_ip(request)
+    _record_inventory(row, body)
+    if body.cluster_health is not None:
+        report = network_report(body.cluster_health)
+        row.cluster_health = {"network": report} if report is not None else {}
+    console_mode = await db.scalar(
+        select(PlatformSettings.console_mode).where(PlatformSettings.id == 1)
+    )
+    answer = SupervisorHeartbeatResponse(
+        appliance_id=row.id,
+        state=row.state,  # type: ignore[arg-type]
+        long_poll=body.wait_seconds > 0,
+        desired_console_mode=console_mode or "dashboard",
+    )
+    await db.commit()
+    if answer.long_poll:
+        await _hold_unapproved(db, answer.appliance_id, body.wait_seconds)
+    return JSONResponse(
+        answer.model_dump(
+            mode="json",
+            include={"appliance_id", "state", "long_poll", "desired_console_mode"},
+        )
+    )
+
+
+async def _hold_unapproved(db: AsyncSession, appliance_id: uuid.UUID, wait_seconds: int) -> None:
+    """Hold a waiting node's heartbeat until it is approved, its row changes,
+    or the long-poll times out. The answer is the same either way: an approved
+    node gets its configuration from the next heartbeat, which a held answer
+    makes it send at once. A row revoked or deleted meanwhile is refused."""
+    deadline = asyncio.get_running_loop().time() + min(float(wait_seconds), _HEARTBEAT_HOLD_CAP_S)
+    async with wake_subscription([appliance_channel(appliance_id)]) as wake:
+        # Subscribed first, so an approval committed since the row was read is
+        # seen here and a later one wakes the wait.
+        row = await db.get(Appliance, appliance_id, populate_existing=True)
+        unchanged = row is not None and row.state != APPLIANCE_STATE_APPROVED
+        await db.rollback()
+        while unchanged:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            if await wake.wait(min(WAKE_TICK_SECONDS, remaining)) in (
+                WakeResult.WAKE,
+                WakeResult.SHUTDOWN,
+            ):
+                break
+    fresh = await db.get(Appliance, appliance_id, populate_existing=True)
+    refusal = _heartbeat_refusal(fresh, appliance_id)
+    await db.rollback()
+    if refusal is not None:
+        raise refusal
+
+
 async def _supervisor_heartbeat(
     body: SupervisorHeartbeatRequest,
     request: Request,
     db: AsyncSession,
-) -> SupervisorHeartbeatResponse:
+) -> SupervisorHeartbeatResponse | JSONResponse:
     """The heartbeat itself; ``supervisor_heartbeat`` above is the route."""
 
     # #170 Wave D follow-up — cert auth takes precedence when the
@@ -3078,6 +3196,10 @@ async def _supervisor_heartbeat(
     if refusal is not None:
         raise refusal
 
+    # A row nobody has approved yet gets none of what follows.
+    if row.state != APPLIANCE_STATE_APPROVED:
+        return await _answer_unapproved(body, request, db, row)
+
     # #5175 — renew the supervisor cert inside its window, before the
     # response below ships ``row.cert_pem``.
     await _renew_cert_if_due(db, row)
@@ -3088,41 +3210,7 @@ async def _supervisor_heartbeat(
     heartbeat_answered_at = supervisor_prev_seen
     row.last_seen_at = datetime.now(UTC)
     row.last_seen_ip = _client_ip(request)
-    if body.capabilities is not None:
-        row.capabilities = body.capabilities.model_dump()
-        reported = body.capabilities.supervisor_version
-        if reported and len(reported) <= 64:  # the column's width
-            row.supervisor_version = reported
-
-    # Slot telemetry — only overwrite when the supervisor sent a non-
-    # None value. Lets the supervisor send partial heartbeats (e.g.
-    # NTP sidecar unreadable this tick) without blanking columns it
-    # doesn't currently know about.
-    if body.deployment_kind is not None:
-        row.deployment_kind = body.deployment_kind
-    if body.appliance_variant is not None:
-        # #272 Phase 1 — supervisor reads /etc/spatiumddi-host/role-
-        # config:ROLE and reports here. Leave the existing value alone
-        # if the supervisor didn't ship the field this tick (pre-#272).
-        row.appliance_variant = body.appliance_variant
-    if body.architecture is not None:
-        # #1026 — same partial-heartbeat rule: a supervisor that didn't
-        # ship the field leaves the known value in place rather than
-        # blanking it back to UNKNOWN, which would silently disarm the
-        # upgrade-architecture gate on every node during a rollout.
-        row.architecture = body.architecture
-    if body.installed_appliance_version is not None:
-        row.installed_appliance_version = body.installed_appliance_version
-    if body.current_slot is not None:
-        row.current_slot = body.current_slot
-    if body.durable_default is not None:
-        row.durable_default = body.durable_default
-    if body.slot_a_version is not None:
-        row.slot_a_version = body.slot_a_version
-    if body.slot_b_version is not None:
-        row.slot_b_version = body.slot_b_version
-    if body.is_trial_boot is not None:
-        row.is_trial_boot = body.is_trial_boot
+    _record_inventory(row, body)
     # #2021 — what the host reported before this heartbeat, so a host that
     # STARTS applying an upgrade nobody has scheduled is noticed once.
     activity_before = host_upgrade_activity(row)
@@ -3234,6 +3322,7 @@ async def _supervisor_heartbeat(
                         user_id=None,
                         user_display_name=row.hostname,
                         auth_source="supervisor",
+                        source_ip=_client_ip(request),
                         action="appliance.ssh_install_keys_imported",
                         resource_type="appliance",
                         resource_id=str(row.id),
@@ -4072,8 +4161,7 @@ async def _supervisor_heartbeat(
     # supervisor picks them up on the heartbeat right after approval
     # + switches to cert auth on subsequent calls. Always emit them
     # for approved rows (idempotent on the supervisor side — re-saving
-    # the same bytes is a no-op); pending_approval rows have NULL
-    # cert_pem so the field stays None.
+    # the same bytes is a no-op).
     ca_chain_pem: str | None = None
     if row.cert_pem is not None:
         ca = await ensure_ca(db)
@@ -5132,6 +5220,8 @@ async def approve_appliance(
         )
     )
     await db.commit()
+    # A node waiting in a held heartbeat asks again as soon as it hears this.
+    await publish_wake(appliance_channel(row.id))
     logger.info(
         "appliance_approved",
         appliance_id=str(row.id),
