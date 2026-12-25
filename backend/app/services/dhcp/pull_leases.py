@@ -69,7 +69,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.dns_names import sanitize_hostname, sanitize_hostname_keep_case
+from app.core.dns_names import (
+    reported_reservation_name,
+    sanitize_hostname,
+    sanitize_hostname_keep_case,
+)
 from app.core.redis_client import make_async_redis
 from app.drivers.dhcp import get_driver, is_agentless
 from app.models.audit import AuditLog
@@ -78,9 +82,10 @@ from app.models.dhcp import (
     DHCPPool,
     DHCPScope,
     DHCPServer,
+    DHCPServerGroup,
     DHCPStaticAssignment,
 )
-from app.models.ipam import IPAddress, Subnet
+from app.models.ipam import IPAddress, IPSpace, Subnet
 from app.services.dhcp.ipam_mirror import (
     discovered_rows_a_lease_may_take,
     insert_ipam_mirror_row,
@@ -94,6 +99,7 @@ from app.services.dhcp.static_ipam import (
     remove_ipam_for_gone_statics,
     upsert_ipam_for_static,
 )
+from app.services.dhcp.subnet_choice import choose_group_subnet
 from app.services.dhcp.windows_failover import (
     GroupObservations,
     Verdict,
@@ -113,7 +119,7 @@ async def _refresh_lease_owned_row(
     db: AsyncSession,
     row: IPAddress,
     lease: dict[str, Any],
-    mac: str,
+    mac: str | None,
     now: datetime,
     *,
     write_hostname: bool = True,
@@ -628,6 +634,10 @@ async def _pull_leases_core(
             return result
 
     subnets = await _load_subnet_cache(db)
+    # #6200 — the same network in several IP spaces: decided once, before
+    # anything is written, for the scopes and the leases alike.
+    shared = await _shared_networks(db, server.server_group_id, subnets)
+    _warn_shared_networks(shared, wire_scopes, wire, result)
 
     # Phase 1 — topology (scopes + pools + reservations). Optional: only
     # runs for drivers that expose ``get_scopes``. For each scope whose
@@ -643,7 +653,7 @@ async def _pull_leases_core(
             if observations is not None and not _owns_scope(server, wscope, observations, result):
                 continue
             await _upsert_scope(
-                db, server, wscope, subnets, result, apply=apply, snapshot_at=snapshot_at
+                db, server, wscope, subnets, shared, result, apply=apply, snapshot_at=snapshot_at
             )
         # The reservation mirrors' subnets are in ``touched_subnet_ids`` and
         # recounted with the lease mirrors' after the pull, never here: the
@@ -698,10 +708,15 @@ async def _pull_leases_core(
     # makes a renewal wait for an expiry sweep that holds the row, so the
     # per-address read below (``populate_existing``) sees what the sweep
     # committed rather than a stale ``state='active'`` (#3624).
+    def lease_subnet(ip: str) -> Subnet | None:
+        found = _find_containing_subnet(ip, subnets, preferred_subnet_ids=preferred_subnet_ids)
+        if found is None:
+            return None
+        choice = shared.get(ipaddress.ip_network(str(found.network), strict=False))
+        return found if choice is None else choice.subnet
+
     wire_subnet = {
-        lease.get("ip_address"): _find_containing_subnet(
-            lease["ip_address"], subnets, preferred_subnet_ids=preferred_subnet_ids
-        )
+        lease.get("ip_address"): lease_subnet(lease["ip_address"])
         for lease in wire
         if lease.get("ip_address")
     }
@@ -725,9 +740,7 @@ async def _pull_leases_core(
         ).scalars():
             sid = scope_subnet_ids.get(held.scope_id) if held.scope_id else None
             if sid is None:
-                held_subnet = _find_containing_subnet(
-                    str(held.ip_address), subnets, preferred_subnet_ids=preferred_subnet_ids
-                )
+                held_subnet = lease_subnet(str(held.ip_address))
                 sid = held_subnet.id if held_subnet is not None else None
             if sid is not None:
                 mirror_keys.add((sid, norm_ip(str(held.ip_address))))
@@ -754,7 +767,17 @@ async def _pull_leases_core(
     for lease in wire:
         ip = lease.get("ip_address")
         mac = lease.get("mac_address")
-        if not ip or not mac:
+        # #6194 — a client that identifies itself with something other than
+        # its MAC is keyed on that identity (``dhcp_lease.duid``).
+        duid = None if mac else lease.get("duid")
+        iaid = lease.get("iaid") if duid else None
+        if not ip:
+            continue
+        if not mac and not duid:
+            result.warnings.append(
+                f"lease {ip}: its client id {lease.get('client_id')!r} cannot be stored, "
+                f"so the address is not mirrored"
+            )
             continue
 
         containing = wire_subnet.get(ip)
@@ -807,36 +830,45 @@ async def _pull_leases_core(
                     "expires_at": lease.get("expires_at"),
                     "last_seen_at": now,
                 }
+                if duid:
+                    identity = ["server_id", "ip_address", "duid", "iaid"]
+                    identity_where = DHCPLease.duid.is_not(None)
+                else:
+                    identity = ["server_id", "ip_address", "mac_address"]
+                    identity_where = DHCPLease.duid.is_(None)
                 await db.execute(
                     pg_insert(DHCPLease)
-                    .values(server_id=server.id, ip_address=ip, mac_address=mac, **fields)
+                    .values(
+                        server_id=server.id,
+                        ip_address=ip,
+                        mac_address=mac,
+                        duid=duid,
+                        iaid=iaid,
+                        **fields,
+                    )
                     .on_conflict_do_update(
-                        index_elements=["server_id", "ip_address", "mac_address"],
-                        index_where=DHCPLease.duid.is_(None),
-                        set_=fields,
+                        index_elements=identity, index_where=identity_where, set_=fields
                     )
                 )
             result.imported += 1
         else:
             if apply:
-                # Detect MAC supersede — same IP, new MAC. Stamp a history
-                # row recording the OLD MAC's tenancy on this IP before
-                # we overwrite it. Comparison is case-insensitive
-                # because postgres MACADDR canonicalises to lower-case
-                # but the wire format from the driver may not.
+                # Detect supersede — same IP, new client (MAC, or DUID and
+                # IAID for one without). Stamp a history row recording the
+                # OLD client's tenancy on this IP before we overwrite it.
+                # MAC comparison is case-insensitive because postgres
+                # MACADDR canonicalises to lower-case but the wire format
+                # from the driver may not.
                 old_mac = str(existing.mac_address) if existing.mac_address else None
-                if old_mac and mac and old_mac.lower() != str(mac).lower():
+                old_client = (old_mac.lower() if old_mac else None, existing.duid, existing.iaid)
+                if old_client != (str(mac).lower() if mac else None, duid, iaid):
                     recorded = await RecordedLeaseEnds.load(
                         db, server_ids=[server.id], leases=[(ip, existing.starts_at)]
                     )
-                    recorded.record(
-                        db,
-                        existing,
-                        lease_state="superseded",
-                        expired_at=now,
-                        mac_override=old_mac,
-                    )
+                    recorded.record(db, existing, lease_state="superseded", expired_at=now)
                 existing.mac_address = mac
+                existing.duid = duid
+                existing.iaid = iaid
                 existing.hostname = lease.get("hostname") or existing.hostname
                 existing.client_id = lease.get("client_id") or existing.client_id
                 existing.state = "active"
@@ -1011,9 +1043,7 @@ async def _pull_leases_core(
         # lease's scope FK when present, else longest-prefix match.
         stale_subnet_id = scope_subnet_ids.get(stale.scope_id) if stale.scope_id else None
         if stale_subnet_id is None:
-            stale_containing = _find_containing_subnet(
-                stale.ip_address, subnets, preferred_subnet_ids=preferred_subnet_ids
-            )
+            stale_containing = lease_subnet(str(stale.ip_address))
             stale_subnet_id = stale_containing.id if stale_containing else None
         if apply:
             # Shared teardown: revoke DDNS (best-effort) → delete the
@@ -1214,6 +1244,83 @@ async def _load_subnet_cache(db: AsyncSession) -> list[tuple[Subnet, ipaddress._
     return out
 
 
+@dataclass
+class _SharedNetwork:
+    """A network several IP spaces hold, and which subnet this group's is."""
+
+    subnet: Subnet | None  # None: cannot be told, so nothing is written
+    spaces: list[str]
+    group_name: str
+    # Spaces whose subnet also carries a scope of the group (an earlier
+    # duplicate) and is not the one chosen.
+    stray: list[str]
+
+
+async def _shared_networks(
+    db: AsyncSession,
+    group_id: Any,
+    subnets: list[tuple[Subnet, ipaddress._BaseNetwork]],
+) -> dict[ipaddress._BaseNetwork, _SharedNetwork]:
+    by_net: dict[ipaddress._BaseNetwork, list[Subnet]] = {}
+    for subnet, net in subnets:
+        by_net.setdefault(net, []).append(subnet)
+    duplicated = {net: found for net, found in by_net.items() if len(found) > 1}
+    if not duplicated:
+        return {}
+    scoped = set(await _load_scope_cache(db, group_id))
+    group = await db.get(DHCPServerGroup, group_id) if group_id else None
+    names = {
+        space_id: name
+        for space_id, name in (await db.execute(select(IPSpace.id, IPSpace.name))).all()
+    }
+    out: dict[ipaddress._BaseNetwork, _SharedNetwork] = {}
+    for net, found in duplicated.items():
+        chosen = await choose_group_subnet(db, group_id, found, scoped)
+        out[net] = _SharedNetwork(
+            subnet=chosen,
+            spaces=sorted(names.get(s.space_id, "?") for s in found),
+            group_name=group.name if group is not None else "",
+            stray=sorted(
+                names.get(s.space_id, "?") for s in found if s.id in scoped and s is not chosen
+            ),
+        )
+    return out
+
+
+def _warn_shared_networks(
+    shared: dict[ipaddress._BaseNetwork, _SharedNetwork],
+    wire_scopes: list[dict[str, Any]],
+    wire: list[dict[str, Any]],
+    result: PullLeasesResult,
+) -> None:
+    """Say once per network the server uses that it could not be placed."""
+    if not shared:
+        return
+    used: set[ipaddress._BaseNetwork] = set()
+    for wscope in wire_scopes:
+        cidr = wscope.get("subnet_cidr")
+        if cidr:
+            used.add(ipaddress.ip_network(cidr, strict=False))
+    addresses = [ipaddress.ip_address(x["ip_address"]) for x in wire if x.get("ip_address")]
+    used.update(net for net in shared if any(address in net for address in addresses))
+    for net in sorted(used & set(shared), key=str):
+        choice = shared[net]
+        where = ", ".join(choice.spaces)
+        if choice.subnet is None:
+            result.warnings.append(
+                f"scope {net}: this network is in IP spaces {where} and none of them can be "
+                f"told apart as server group {choice.group_name!r}'s, so its scope, "
+                f"reservations and addresses were not imported or updated. Assign the right "
+                f"subnet (or its block or space) to that group."
+            )
+        elif choice.stray:
+            result.warnings.append(
+                f"scope {net}: server group {choice.group_name!r} also has a scope for it in IP "
+                f"space {', '.join(choice.stray)}, which is no longer refreshed. Deleting that "
+                f"scope would delete the scope on the Windows server too."
+            )
+
+
 async def _load_scope_cache(db: AsyncSession, group_id: Any) -> dict[Any, Any]:
     """Map ``subnet_id -> scope_id`` for active scopes served by this
     server's group. Windows leases have no scope backlink until we
@@ -1302,6 +1409,7 @@ async def _upsert_scope(
     server: DHCPServer,
     wscope: dict[str, Any],
     subnets: list[tuple[Subnet, ipaddress._BaseNetwork]],
+    shared: dict[ipaddress._BaseNetwork, _SharedNetwork],
     result: PullLeasesResult,
     *,
     apply: bool,
@@ -1310,7 +1418,8 @@ async def _upsert_scope(
     """Upsert one Windows-reported scope + its pools + its reservations.
 
     Matching: the scope's ``subnet_cidr`` must exactly match an existing
-    IPAM ``Subnet.network`` (prefix-length identical). No auto-create.
+    IPAM ``Subnet.network`` (prefix-length identical). No auto-create. A network
+    several IP spaces hold is placed by ``shared``, or left alone (#6200).
 
     Pools + statics are **diff-merged** against the wire, not replaced (#620).
     They used to be replaced: a Core ``DELETE`` of every pool + reservation
@@ -1338,10 +1447,12 @@ async def _upsert_scope(
         return
 
     matching_subnet: Subnet | None = None
-    for subnet, net in subnets:
-        if net == target:
-            matching_subnet = subnet
-            break
+    if target in shared:
+        matching_subnet = shared[target].subnet
+        if matching_subnet is None:
+            return  # warned by ``_warn_shared_networks``
+    else:
+        matching_subnet = next((s for s, net in subnets if net == target), None)
     if matching_subnet is None:
         result.scopes_skipped_no_subnet += 1
         return
@@ -1570,7 +1681,27 @@ async def _merge_statics(
     # must never be judged by its (MAC-keyed) wire.
     existing = [st for st in existing if st.mac_address is not None]
     by_mac = {norm_mac(str(st.mac_address)): st for st in existing}
+    # #6196 — the server's names lose this network's own domain before anything
+    # compares or stores them, which also repairs names copied in full earlier.
+    domains = await _reservation_domains(db, scope, wscope) if wire else []
+    wire = {
+        mac_key: {
+            **wstatic,
+            "hostname": reported_reservation_name(
+                wstatic.get("hostname"),
+                by_mac[mac_key].hostname if mac_key in by_mac else None,
+                domains,
+            ),
+        }
+        for mac_key, wstatic in wire.items()
+    }
     cidr = str(wscope.get("subnet_cidr") or "")
+    for other in wscope.get("non_mac_statics") or []:
+        result.warnings.append(
+            f"scope {cidr}: the reservation for {other['ip_address']} is keyed on client id "
+            f"{other['client_id']}, which is not a MAC address, so it is not imported and "
+            f"IPAM does not show the address as reserved"
+        )
     # The removals' audit rows, added after the last DNS sync: adding them takes
     # the audit-chain lock, which ``lock_order`` wants after every zone lock.
     audits: list[AuditLog] = []
@@ -1681,6 +1812,31 @@ async def _merge_statics(
     # subnet and its blocks once, with every other scope's (#3354).
     if result.statics_removed + result.statics_synced != changes_before:
         result.touched_subnet_ids.add(scope.subnet_id)
+
+
+async def _reservation_domains(
+    db: AsyncSession, scope: DHCPScope, wscope: dict[str, Any]
+) -> list[str | None]:
+    """The domains a reservation name in this scope may be qualified with:
+    option 15, and the names the subnet publishes under (#6196)."""
+    from app.api.v1.ipam.router import _resolve_effective_dns  # noqa: PLC0415
+    from app.models.dns import DNSZone  # noqa: PLC0415
+    from app.services.dns.ddns import resolve_effective_ddns  # noqa: PLC0415
+
+    domains: list[str | None] = [
+        str((options or {}).get("domain-name") or "")
+        for options in (wscope.get("options"), scope.options)
+    ]
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if subnet is None:
+        return domains
+    domains.append(subnet.domain_name)
+    domains.append((await resolve_effective_ddns(db, subnet)).domain_override)
+    _, zone_id, _ = await _resolve_effective_dns(db, subnet)
+    zone = await db.get(DNSZone, zone_id) if zone_id else None
+    if zone is not None:
+        domains.append(zone.name)
+    return domains
 
 
 def _dedupe_wire_statics(raw: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
