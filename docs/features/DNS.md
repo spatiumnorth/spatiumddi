@@ -883,6 +883,11 @@ DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl"
 DNSServerOptions.ixfr_from_differences: str | null  -- optional; yes|no|primary|secondary, "ixfr-from-differences" (IXFR to external secondaries)
 DNSServerOptions.max_journal_size: int | null       -- optional; bytes (4096..1 TiB), "max-journal-size" for DDNS-heavy zones
 DNSServerOptions.notify_defer: int | null           -- optional; seconds (1..86400), "notify-defer" to batch NOTIFY after bulk imports
+DNSServerOptions.stale_refresh_time: int | null     -- optional; "stale-refresh-time", only rendered while serve-stale is on
+DNSServerOptions.max_recursion_queries: int | null  -- optional; "max-recursion-queries"
+DNSServerOptions.max_query_count: int | null        -- optional; "max-query-count"
+DNSServerOptions.allow_update_forwarding: list[str] -- default []; "allow-update-forwarding" (a grant: a secondary relays these clients' DDNS to the primary; the primary sees the secondary's address, so `any` or a wide range defeats an address-based `allow-update` there, prefer a narrow range or `key <name>`)
+DNSZone.allow_update_forwarding: list[str] | null   -- secondary zones only; null inherits the group's list
 ```
 
 - **BIND9:** renders into `options {}`:
