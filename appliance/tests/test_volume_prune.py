@@ -1,0 +1,446 @@
+"""Of the copies a node keeps from a cluster it left, only the newest stays (#6564).
+
+When a node leaves the control plane (a demote, or Replace), its Node is gone
+before the claims of its database and Redis are, and k3s's volume provisioner
+then has no node to delete the folders on. A node that joins again gets new
+folders, and the old ones stayed on /var for good: one whole copy of the
+database each time.
+
+These tests run the real ``spatiumddi-volume-prune`` on a made-up node: its
+storage folder, its /proc, its trigger files, and a stub ``kubectl`` that
+answers with the cluster of the test. Most of them say when it must NOT delete.
+
+    python3 -m pytest appliance/tests/test_volume_prune.py -v
+
+No k3s, no appliance required.
+"""
+
+from __future__ import annotations
+
+import configparser
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+APPLIANCE = REPO / "appliance"
+UNIT_DIR = APPLIANCE / "mkosi.extra" / "etc" / "systemd" / "system"
+SCRIPT = APPLIANCE / "mkosi.extra" / "usr" / "local" / "bin" / "spatiumddi-volume-prune"
+
+pytestmark = pytest.mark.skipif(not SCRIPT.is_file(), reason="appliance tree not present")
+
+DB = "spatium-control-spatiumddi-postgresql"
+REDIS = "data-spatium-control-spatiumddi-redis"
+MIRROR = "spatium-control-spatiumddi-slot-image-mirror-data"
+
+# Stands in for `k3s kubectl`: counts the calls, runs what the test wants to
+# happen meanwhile, and answers with the state's items, exit code or raw text.
+FAKE_KUBECTL = """
+import json, pathlib, sys
+state = pathlib.Path(sys.argv[1])
+doc = json.loads(state.read_text())
+with open(str(state) + ".calls", "a") as fh:
+    fh.write(" ".join(sys.argv[2:]) + "\\n")
+if doc.get("touch"):
+    pathlib.Path(doc["touch"]).touch()
+raw = doc.get("raw")
+print(raw if raw is not None else json.dumps({"kind": "List", "items": doc["items"]}))
+sys.exit(doc.get("rc", 0))
+"""
+
+
+def _uid(n: int) -> str:
+    return f"{n:08x}-aaaa-4bbb-8ccc-{n:012x}"
+
+
+class Node:
+    """A member with one folder in use per claim, in a healthy cluster of three."""
+
+    def __init__(self, tmp: Path) -> None:
+        self.storage = tmp / "storage"
+        self.release = tmp / "release-state"
+        self.proc = tmp / "proc"
+        self.log = tmp / "log" / "volume-prune.log"
+        self.state = tmp / "cluster.json"
+        self.fake = tmp / "kubectl.py"
+        for path in (self.storage, self.release, self.proc / "1"):
+            path.mkdir(parents=True)
+        (self.proc / "1" / "mountinfo").write_text("22 1 254:3 / / rw - ext4 /dev/vda3 rw\n")
+        self.fake.write_text(FAKE_KUBECTL)
+        self.answer: dict = {}
+        self.items: list[dict] = [
+            {
+                "kind": "Cluster",
+                "metadata": {"name": DB},
+                "spec": {"instances": 3},
+                "status": {"readyInstances": 3},
+            }
+        ]
+        for n in (1, 2, 3):
+            self.claim(f"{DB}-{n}", 100 + n)
+            self.claim(f"{REDIS}-{n - 1}", 200 + n)
+        self.claim(MIRROR, 300)
+        # This node is the third: copies 3 and 2 are the ones on its disk.
+        self.db = self.folder(f"{DB}-3", 103, age=0)
+        self.redis = self.folder(f"{REDIS}-2", 203, age=0)
+
+    def claim(self, name: str, uid: int, **pod) -> None:
+        """A bound claim, its volume, and the Ready pod that uses it."""
+        volume = f"pvc-{_uid(uid)}"
+        path = f"/var/lib/rancher/k3s/storage/{volume}_spatium_{name}"
+        self.items += [
+            {
+                "kind": "PersistentVolume",
+                "metadata": {"name": volume},
+                "spec": {"hostPath": {"path": path}},
+            },
+            {
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": name, "uid": _uid(uid)},
+                "spec": {"volumeName": volume},
+                "status": {"phase": "Bound"},
+            },
+            {
+                "kind": "Pod",
+                "metadata": {"name": f"pod-of-{name}"},
+                "spec": {"volumes": [{"persistentVolumeClaim": {"claimName": name}}]},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            },
+        ]
+
+    def item(self, kind: str, name: str) -> dict:
+        return next(i for i in self.items if i["kind"] == kind and i["metadata"]["name"] == name)
+
+    def folder(
+        self, claim: str, uid: int, age: int, *, ns: str = "spatium", pgdata=("global/pg_control",)
+    ) -> Path:
+        """A folder last written to ``age`` hours before some day in the past."""
+        path = self.storage / f"pvc-{_uid(uid)}_{ns}_{claim}"
+        files = [path / "dump.rdb"]
+        if "postgresql" in claim:
+            files = [path / "pgdata" / name for name in ("PG_VERSION", *pgdata)]
+        when = 1_700_000_000 - age * 3600
+        for file in files:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"x" * 4096)
+        for made in (*path.rglob("*"), path):
+            os.utime(made, (when, when))
+        return path
+
+    def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        self.state.write_text(json.dumps({"items": self.items, **self.answer}))
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            env={
+                **os.environ,
+                "SPATIUM_K3S_STORAGE_DIR": str(self.storage),
+                "SPATIUM_RELEASE_STATE": str(self.release),
+                "SPATIUM_PROC": str(self.proc),
+                "SPATIUM_VOLUME_PRUNE_LOG": str(self.log),
+                "SPATIUM_KUBECTL": f"{sys.executable} {self.fake} {self.state}",
+            },
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res.returncode == 0, res.stderr
+        return res
+
+    def calls(self) -> int:
+        calls = Path(f"{self.state}.calls")
+        return len(calls.read_text().splitlines()) if calls.exists() else 0
+
+
+@pytest.fixture
+def node(tmp_path: Path) -> Node:
+    return Node(tmp_path)
+
+
+@pytest.fixture
+def twice(node: Node) -> Node:
+    """The node left and came back twice: two old folders of each."""
+    node.old_db = [node.folder(f"{DB}-3", 11, age=48), node.folder(f"{DB}-3", 12, age=24)]
+    node.old_redis = [node.folder(f"{REDIS}-2", 21, age=48), node.folder(f"{REDIS}-2", 22, age=24)]
+    return node
+
+
+def _all_there(node: Node) -> bool:
+    return all(p.exists() for p in (node.db, node.redis, *node.old_db, *node.old_redis))
+
+
+def test_the_newest_old_copy_stays_and_the_older_ones_go(twice: Node) -> None:
+    out = twice.run().stdout
+    assert twice.db.exists() and twice.redis.exists(), "never the folder in use"
+    assert [p.exists() for p in twice.old_db] == [False, True]
+    assert [p.exists() for p in twice.old_redis] == [False, True]
+    assert twice.old_db[0].name in out and twice.old_db[0].name in twice.log.read_text()
+    # And the next run has nothing left to do.
+    before = twice.log.read_text()
+    twice.run()
+    assert twice.log.read_text() == before and twice.old_db[1].exists()
+
+
+def test_a_node_that_carries_many_from_before_keeps_one(node: Node) -> None:
+    """An install that is upgraded to this release, without a leave."""
+    old = [node.folder(f"{DB}-{n}", n, age=100 - n) for n in range(1, 8)]
+    node.run()
+    assert [p.exists() for p in old] == [False] * 6 + [True]
+    assert node.db.exists()
+
+
+def test_a_node_that_never_left_asks_nobody(node: Node) -> None:
+    node.run()
+    assert node.calls() == 0
+    assert node.db.exists() and node.redis.exists()
+
+
+def test_one_old_copy_stays(node: Node) -> None:
+    old = node.folder(f"{DB}-3", 11, age=24)
+    node.run()
+    assert old.exists() and node.db.exists()
+
+
+# ── when nothing may be deleted ─────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"rc": 1},
+        {"rc": 1, "raw": ""},
+        {"raw": ""},
+        {"raw": "Unable to connect to the server"},
+        {"raw": "[]"},
+        {"raw": '{"kind": "List", "items": null}'},
+        {"items": []},
+    ],
+    ids=["exit-1", "exit-1-no-text", "no-text", "no-json", "no-list", "null", "empty-list"],
+)
+def test_no_list_of_volumes_deletes_nothing(twice: Node, answer: dict) -> None:
+    twice.answer = answer
+    twice.run()
+    assert twice.calls() == 1 and _all_there(twice)
+
+
+def test_an_answer_without_volumes_deletes_nothing(twice: Node) -> None:
+    twice.items = [i for i in twice.items if i["kind"] != "PersistentVolume"]
+    twice.run()
+    assert _all_there(twice)
+
+
+def test_no_kubectl_deletes_nothing(twice: Node) -> None:
+    twice.fake.unlink()
+    twice.run()
+    assert _all_there(twice)
+
+
+@pytest.mark.parametrize("trigger", ["join", "leave", "restore"])
+def test_a_join_a_leave_or_a_restore_under_way(twice: Node, trigger: str) -> None:
+    (twice.release / f"cluster-{trigger}-pending").touch()
+    twice.run()
+    assert twice.calls() == 0 and _all_there(twice)
+
+
+def test_a_leave_that_starts_while_it_looks(twice: Node) -> None:
+    twice.answer = {"touch": str(twice.release / "cluster-leave-pending")}
+    twice.run()
+    assert twice.calls() == 1 and _all_there(twice)
+
+
+def _short_of_a_copy(n: Node) -> None:
+    n.item("Cluster", DB)["status"]["readyInstances"] = 2
+
+
+def _status_not_there_yet(n: Node) -> None:
+    n.item("Cluster", DB)["status"] = {}
+
+
+def _no_number_of_copies(n: Node) -> None:
+    n.item("Cluster", DB).update(spec={}, status={})
+
+
+def _no_database(n: Node) -> None:
+    n.items.remove(n.item("Cluster", DB))
+
+
+def _pod_not_ready(n: Node) -> None:
+    n.item("Pod", f"pod-of-{DB}-3")["status"]["conditions"][0]["status"] = "False"
+
+
+def _pod_going(n: Node) -> None:
+    n.item("Pod", f"pod-of-{DB}-3")["metadata"]["deletionTimestamp"] = "2026-12-25T20:00:00Z"
+
+
+def _claim_not_bound(n: Node) -> None:
+    n.item("PersistentVolumeClaim", f"{DB}-3")["status"]["phase"] = "Pending"
+
+
+def _claim_going(n: Node) -> None:
+    claim = n.item("PersistentVolumeClaim", f"{DB}-3")
+    claim["metadata"]["deletionTimestamp"] = "2026-12-25T20:00:00Z"
+
+
+def _joined_but_no_copy_yet(n: Node) -> None:
+    """Two healthy copies on the others, and this node's own not asked for yet."""
+    n.item("Cluster", DB)["spec"]["instances"] = 2
+    n.item("Cluster", DB)["status"]["readyInstances"] = 2
+    gone = f"{DB}-3"
+    n.items = [i for i in n.items if gone not in json.dumps(i)]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _short_of_a_copy,
+        _status_not_there_yet,
+        _no_number_of_copies,
+        _no_database,
+        _pod_not_ready,
+        _pod_going,
+        _claim_not_bound,
+        _claim_going,
+        _joined_but_no_copy_yet,
+    ],
+)
+def test_before_the_new_copy_is_healthy_nothing_goes(twice: Node, change) -> None:
+    """Redis is fine in all of these. Its folders wait for the database too."""
+    change(twice)
+    twice.run()
+    assert twice.calls() == 1 and _all_there(twice)
+
+
+def test_redis_that_is_not_ready_keeps_its_own_folders(twice: Node) -> None:
+    pod = twice.item("Pod", f"pod-of-{REDIS}-2")
+    pod["status"]["conditions"][0]["status"] = "False"
+    twice.run()
+    assert [p.exists() for p in twice.old_redis] == [True, True]
+    assert [p.exists() for p in twice.old_db] == [False, True]
+
+
+# ── what is never deleted ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize("by", ["name", "hostPath", "local"])
+def test_a_folder_a_volume_names_is_never_deleted(twice: Node, by: str) -> None:
+    """By its name or by its path, and whatever became of its claim."""
+    path = {"path": f"/var/lib/rancher/k3s/storage/{twice.old_db[0].name}"}
+    twice.items.append(
+        {
+            "kind": "PersistentVolume",
+            "metadata": {"name": f"pvc-{_uid(11)}" if by == "name" else "made-by-hand"},
+            "spec": {} if by == "name" else {by: path},
+            "status": {"phase": "Released"},
+        }
+    )
+    older = twice.folder(f"{DB}-3", 10, age=72)
+    twice.run()
+    assert twice.old_db[0].exists()
+    assert not older.exists() and twice.old_db[1].exists()
+
+
+def test_the_folder_of_a_claim_without_a_volume_yet_is_never_deleted(twice: Node) -> None:
+    """The provisioner makes the folder before the volume appears."""
+    twice.items.append(
+        {
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "some-claim", "uid": _uid(11)},
+            "spec": {},
+            "status": {"phase": "Pending"},
+        }
+    )
+    older = twice.folder(f"{DB}-3", 10, age=72)
+    twice.run()
+    assert twice.old_db[0].exists()
+    assert not older.exists() and twice.old_db[1].exists()
+
+
+def test_a_folder_a_process_has_mounted_is_never_deleted(twice: Node) -> None:
+    """A database that still runs from the cluster the node was replaced in."""
+    (twice.proc / "4711").mkdir()
+    (twice.proc / "4711" / "mountinfo").write_text(
+        f"901 880 254:6 /lib/rancher/k3s/storage/{twice.old_db[0].name}"
+        " /var/lib/postgresql/data rw - ext4 /dev/vda6 rw\n"
+    )
+    twice.run()
+    assert twice.old_db[0].exists() and twice.old_db[1].exists()
+    assert not twice.old_redis[0].exists()
+
+
+def test_a_proc_that_cannot_be_read_deletes_nothing(twice: Node) -> None:
+    (twice.proc / "1" / "mountinfo").unlink()
+    twice.run()
+    assert _all_there(twice)
+
+
+@pytest.mark.parametrize(
+    "pgdata",
+    [(), ("backup_label",), ("backup_label", "global/pg_control")],
+    ids=["no-pg_control", "cut-off", "never-started"],
+)
+def test_an_interrupted_copy_is_not_the_one_that_stays(twice: Node, pgdata: tuple) -> None:
+    """It is the newest, and there is nothing in it to fall back on."""
+    interrupted = twice.folder(f"{DB}-3", 13, age=1, pgdata=pgdata)
+    twice.run()
+    assert [p.exists() for p in (*twice.old_db, interrupted)] == [False, True, False]
+
+
+def test_other_folders_are_not_looked_at(twice: Node) -> None:
+    elsewhere = twice.storage.parent / "elsewhere"
+    (elsewhere / "pgdata" / "global").mkdir(parents=True)
+    (elsewhere / "pgdata" / "global" / "pg_control").write_text("x")
+    link = twice.storage / f"pvc-{_uid(31)}_spatium_{DB}-3"
+    link.symlink_to(elsewhere)
+    others = [
+        link,
+        elsewhere / "pgdata" / "global" / "pg_control",
+        twice.folder(f"{DB}-3", 32, age=99, ns="default"),
+        twice.folder(f"{DB}-3", 33, age=98, ns="default"),
+        twice.folder("somebody-elses-data", 34, age=99),
+        twice.folder("somebody-elses-data", 35, age=98),
+        twice.storage / f"{DB}-3",
+    ]
+    others[-1].mkdir()
+    twice.run()
+    assert all(p.exists() for p in others)
+    assert [p.exists() for p in twice.old_db] == [False, True]
+
+
+def test_the_mirror_may_run_on_another_node(node: Node) -> None:
+    old = [node.folder(MIRROR, n, age=100 - n) for n in (41, 42)]
+    node.run()
+    assert [p.exists() for p in old] == [False, True]
+
+
+def test_dry_run_only_says_it(twice: Node) -> None:
+    out = twice.run("--dry-run").stdout
+    assert f"would delete {twice.old_db[0].name}" in out
+    assert _all_there(twice) and not twice.log.exists()
+
+
+# ── the units ───────────────────────────────────────────────────────
+
+
+def _unit(name: str) -> configparser.ConfigParser:
+    parser = configparser.ConfigParser(strict=False, interpolation=None)
+    parser.optionxform = str  # type: ignore[assignment,method-assign]
+    parser.read(UNIT_DIR / name)
+    return parser
+
+
+def test_the_timer_is_on_in_every_image() -> None:
+    postinst = (APPLIANCE / "mkosi.postinst").read_text()
+    enabled = postinst[postinst.index("for unit in ") : postinst.index("; do\n    src=")]
+    assert "spatiumddi-volume-prune.timer" in enabled
+    assert _unit("spatiumddi-volume-prune.timer")["Timer"]["OnUnitActiveSec"] == "10min"
+
+
+def test_the_service_never_starts_k3s() -> None:
+    """A tick that lands while the join runner holds k3s stopped."""
+    unit = _unit("spatiumddi-volume-prune.service")
+    assert "k3s.service" in unit["Unit"]["After"]
+    assert not {"Wants", "Requires", "BindsTo"} & set(unit["Unit"])
+    assert unit["Service"]["ExecStart"] == "/usr/local/bin/spatiumddi-volume-prune"

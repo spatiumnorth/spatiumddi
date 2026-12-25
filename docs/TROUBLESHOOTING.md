@@ -813,6 +813,33 @@ df -h /var
 
 ---
 
+## Appliance `/var` fills with old copies of the database
+
+Appliance only. Tracked in [#6564](https://github.com/spatiumnorth/spatiumddi/issues/6564).
+
+**Symptom.** A control-plane node that was demoted and promoted again, or replaced and promoted again, has less room on `/var` each time, by about the size of the database.
+
+**Cause.** The node gets a new copy of the database in a new folder, and nothing deletes the old one: when the node left, the volume provisioner had no node to delete it on. Releases with #6564's fix keep the newest old folder and delete the older ones by themselves, within about ten minutes of the new copy being healthy. There, `spatiumddi-volume-prune --dry-run` says what the next look would do, or why it deletes nothing.
+
+**Recovery** on a release without the fix. Run as root on that node, while it is a member, no join or leave is under way, and the Cluster page shows the database healthy with a copy on this node:
+
+```bash
+# 1. The folders on this node that no volume of the cluster names. It prints
+#    nothing when the cluster does not answer or lists no volumes.
+pvs=$(k3s kubectl get pv -o name) && [ -n "$pvs" ] &&
+    for d in /var/lib/rancher/k3s/storage/pvc-*_spatium_*; do
+        pv=${d##*/}; pv=${pv%%_*}
+        echo "$pvs" | grep -qx "persistentvolume/$pv" || du -sh --time "$d"
+    done
+
+# 2. Keep the newest of each kind and delete the older ones, one at a time and
+#    by their full names. A database folder of a few kilobytes is a copy that
+#    was never finished: it is not the one to keep.
+rm -rf /var/lib/rancher/k3s/storage/pvc-<uid>_spatium_<claim>
+```
+
+---
+
 ## Pods stuck in `ErrImageNeverPull` after a slot rollback
 
 Appliance only. Tracked in [#3169](https://github.com/spatiumnorth/spatiumddi/issues/3169).

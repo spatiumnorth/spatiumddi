@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""spatiumddi-volume-prune: bound the old copies a node keeps on /var (#6564).
+
+The control plane's volumes are k3s local-path volumes: one folder per claim
+under /var/lib/rancher/k3s/storage, named
+``pvc-<uid of the claim>_<namespace>_<claim>``. The volume provisioner deletes
+a folder with a small pod on its node. When a node leaves the cluster (a
+demote, or Replace), its Node goes before its claims do, so the provisioner
+finds no node to run that pod on and forgets the volume. A node that joins
+again gets new claims and new folders. The old ones stayed for good: a whole
+copy of the database for each time it left.
+
+``spatiumddi-volume-prune.timer`` runs this every ten minutes on every
+appliance. So it does not matter by which way a node came back, and a node
+that carries old folders already loses them after its upgrade. Of each kind of
+volume (the database, Redis, the slot-image mirror) the newest old folder
+stays, as something to fall back on. The older ones are deleted, but only when
+all of this holds:
+
+* no volume and no claim of the cluster names the folder;
+* the cluster answered the whole question, and it lists volumes at all;
+* the database is healthy: it has every copy it is to have, each in a pod that
+  is Ready, and one of them is on this node. The same goes for Redis, and for
+  the mirror (one pod, on any node) when it is their folders;
+* no join, leave or restore of this node is under way;
+* no process on the node has the folder mounted.
+
+Whatever cannot be read counts as "no", and the next run looks again. A node
+with one folder of each kind ends at once and asks nobody.
+
+``--dry-run`` says what a run would delete, or why it would not, and deletes
+nothing. The SPATIUM_* variables below exist for appliance/tests.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STORAGE = Path(os.environ.get("SPATIUM_K3S_STORAGE_DIR", "/var/lib/rancher/k3s/storage"))
+RELEASE_STATE = Path(os.environ.get("SPATIUM_RELEASE_STATE", "/var/lib/spatiumddi/release-state"))
+LOG = Path(os.environ.get("SPATIUM_VOLUME_PRUNE_LOG", "/var/log/spatiumddi/volume-prune.log"))
+PROC = Path(os.environ.get("SPATIUM_PROC", "/proc"))
+KUBECTL = shlex.split(os.environ.get("SPATIUM_KUBECTL", "/usr/local/bin/k3s kubectl"))
+KUBECONFIG = os.environ.get("SPATIUM_KUBECONFIG", "/etc/rancher/k3s/k3s.yaml")
+
+NAMESPACE = "spatium"
+#: The triggers of spatium-cluster-join and spatium-cluster-restore. Each is
+#: there from before its runner starts until the runner is done.
+BUSY = ("cluster-join-pending", "cluster-leave-pending", "cluster-restore-pending")
+FOLDER = re.compile(
+    r"(pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+    rf"_{NAMESPACE}_(.+)"
+)
+DATABASE, REDIS, MIRROR = "database", "Redis", "slot-image mirror"
+#: Only folders of these claims are ever looked at.
+KINDS = {
+    DATABASE: re.compile(r".+-postgresql-\d+"),
+    REDIS: re.compile(r"data-.+-redis-\d+"),
+    MIRROR: re.compile(r".+-slot-image-mirror-data"),
+}
+
+
+def tell(level: int, message: str) -> None:
+    # In the journal, the level decides what the unit's LogLevelMax keeps.
+    print(f"<{level}>{message}" if "JOURNAL_STREAM" in os.environ else message, flush=True)
+
+
+def say(message: str) -> None:
+    """What was done: to the journal and to the log file."""
+    tell(5, message)
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{time.strftime('%Y-%m-%dT%H:%M:%S%z')}] {message}\n")
+    except OSError:
+        pass
+
+
+def note(message: str) -> None:
+    """Why nothing is done, for whoever runs this by hand. The unit drops it:
+    it would be the same line every ten minutes."""
+    tell(6, message)
+
+
+def kind_of(claim: str) -> str | None:
+    return next((kind for kind, name in KINDS.items() if name.fullmatch(claim)), None)
+
+
+def folders() -> dict[str, dict[str, Path]]:
+    """``{kind: {volume name: folder}}`` of what is on this node's disk."""
+    found: dict[str, dict[str, Path]] = {}
+    try:
+        entries = list(os.scandir(STORAGE))
+    except OSError:
+        return {}
+    for entry in entries:
+        match = FOLDER.fullmatch(entry.name)
+        kind = kind_of(match[2]) if match else None
+        if match and kind and entry.is_dir(follow_symlinks=False):
+            found.setdefault(kind, {})[match[1]] = Path(entry.path)
+    return found
+
+
+def ask_cluster() -> list[dict] | None:
+    """The cluster's volumes, and the claims, pods and database clusters of the
+    control plane's namespace, in one answer. None when it is not a whole one:
+    kubectl exits non-zero as soon as one of the four cannot be listed."""
+    what = "persistentvolumes,persistentvolumeclaims,pods,clusters.postgresql.cnpg.io"
+    try:
+        res = subprocess.run(
+            [*KUBECTL, "get", what, "-n", NAMESPACE, "-o", "json", "--request-timeout=30s"],
+            env={**os.environ, "KUBECONFIG": KUBECONFIG},
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        items = json.loads(res.stdout)["items"] if res.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return None
+    return items if isinstance(items, list) else None
+
+
+def of(items: list[dict], kind: str) -> list[dict]:
+    return [i for i in items if i.get("kind") == kind]
+
+
+def named_volumes(items: list[dict]) -> set[str]:
+    """Every volume name the cluster knows. A claim's volume is named after
+    its uid, and the claim is there before the provisioner makes the folder;
+    the volume appears only after."""
+    names = {v["metadata"]["name"] for v in of(items, "PersistentVolume")}
+    for volume in of(items, "PersistentVolume"):
+        spec = volume.get("spec") or {}
+        path = (spec.get("hostPath") or spec.get("local") or {}).get("path") or ""
+        match = FOLDER.fullmatch(Path(path).name)
+        names |= {match[1]} if match else set()
+    for claim in of(items, "PersistentVolumeClaim"):
+        names |= {f"pvc-{claim['metadata']['uid']}", (claim.get("spec") or {}).get("volumeName")}
+    return {n for n in names if n}
+
+
+def pod_ready(pod: dict) -> bool:
+    return not pod["metadata"].get("deletionTimestamp") and any(
+        c.get("type") == "Ready" and c.get("status") == "True"
+        for c in (pod.get("status") or {}).get("conditions") or []
+    )
+
+
+def not_healthy(kind: str, items: list[dict], disk: dict[str, dict[str, Path]]) -> str:
+    """Why the cluster's volumes of ``kind`` are not all in good use; "" when
+    they are."""
+    in_use = {
+        (volume.get("persistentVolumeClaim") or {}).get("claimName")
+        for pod in of(items, "Pod")
+        if pod_ready(pod)
+        for volume in (pod.get("spec") or {}).get("volumes") or []
+    }
+    claims = [
+        c for c in of(items, "PersistentVolumeClaim") if kind_of(c["metadata"]["name"]) == kind
+    ]
+    if not claims:
+        return f"the cluster has no volume for the {kind}"
+    for claim in claims:
+        name = claim["metadata"]["name"]
+        if claim["metadata"].get("deletionTimestamp") or name not in in_use:
+            return f"no pod that is Ready uses {name}"
+        if (claim.get("status") or {}).get("phase") != "Bound":
+            return f"{name} is not bound"
+    if kind == DATABASE:
+        clusters = of(items, "Cluster")
+        if not clusters:
+            return "the cluster names no database"
+        for cluster in clusters:
+            wanted = (cluster.get("spec") or {}).get("instances") or 0
+            ready = (cluster.get("status") or {}).get("readyInstances") or 0
+            if not wanted or ready != wanted:
+                return f"{ready} of {wanted} copies of the database are ready"
+    # The mirror is one pod for the whole cluster, on any of its nodes.
+    if kind != MIRROR and not any(
+        (c.get("spec") or {}).get("volumeName") in disk.get(kind, {}) for c in claims
+    ):
+        return f"no copy of the {kind} on this node is in use"
+    return ""
+
+
+def last_used(kind: str, folder: Path) -> tuple[bool, float]:
+    """``(whole, when it was last written to)``, to find the newest old copy.
+    A copy of the database that was cut off is not one to fall back on, however
+    new it is: the base backup writes ``pg_control`` last, and ``backup_label``
+    goes when the copy starts."""
+    control = folder / "pgdata" / "global" / "pg_control"
+    whole = kind != DATABASE or (
+        control.is_file() and not (folder / "pgdata" / "backup_label").exists()
+    )
+    written = 0.0
+    for path in (folder, control, *folder.glob("*")):
+        try:
+            written = max(written, path.lstat().st_mtime)
+        except OSError:
+            continue
+    return whole, written
+
+
+def under_way() -> str:
+    """The join, leave or restore this node is in the middle of, or ""."""
+    return next((name for name in BUSY if os.path.lexists(RELEASE_STATE / name)), "")
+
+
+def mounted(folder: Path) -> bool:
+    """Whether any process has the folder mounted: a container that still runs,
+    whatever the cluster says of it. True when that cannot be told."""
+    try:
+        tables = [PROC / pid / "mountinfo" for pid in os.listdir(PROC) if pid.isdigit()]
+    except OSError:
+        return True
+    seen = False
+    for table in tables:
+        try:
+            text = table.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue  # the process has ended
+        seen = True
+        if folder.name in text:
+            return True
+    return not seen
+
+
+def size_mb(folder: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(folder):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_blocks * 512
+            except OSError:
+                continue
+    return round(total / 1024 / 1024)
+
+
+def prune(kind: str, old: list[Path], dry_run: bool) -> None:
+    """Delete all of ``old`` but the newest, the oldest first."""
+    *older, newest = sorted(old, key=lambda folder: last_used(kind, folder))
+    for folder in older:
+        busy = under_way()
+        if busy:
+            note(f"{kind}: stopped, {busy} is there")
+            return
+        if mounted(folder):
+            note(f"{kind}: {folder.name} is mounted by a process, left alone")
+            continue
+        size = size_mb(folder)
+        if dry_run:
+            note(f"{kind}: would delete {folder.name} ({size} MB), {newest.name} stays")
+            continue
+        try:
+            shutil.rmtree(folder)
+        except OSError as exc:
+            say(f"{kind}: could not delete {folder.name}: {exc}")
+            continue
+        say(
+            f"{kind}: deleted {folder.name} ({size} MB), which no volume of the cluster"
+            f" names. The newest old one stays: {newest.name}"
+        )
+
+
+def main(argv: list[str]) -> int:
+    dry_run = argv == ["--dry-run"]
+    if argv and not dry_run:
+        print("usage: spatiumddi-volume-prune [--dry-run]", file=sys.stderr)
+        return 2
+    disk = folders()
+    if all(len(found) < 2 for found in disk.values()):
+        note("no kind of volume has more than one folder here: nothing to do")
+        return 0
+    busy = under_way()
+    if busy:
+        note(f"{busy} is there: a join, leave or restore is under way")
+        return 0
+    items = ask_cluster()
+    if items is None or not of(items, "PersistentVolume"):
+        note("the cluster did not say which volumes it has: nothing is deleted")
+        return 0
+    named = named_volumes(items)
+    for kind, found in sorted(disk.items()):
+        old = [folder for volume, folder in found.items() if volume not in named]
+        if len(old) < 2:
+            note(f"{kind}: {len(old)} old folder(s), nothing to delete")
+            continue
+        why = not_healthy(DATABASE, items, disk) or not_healthy(kind, items, disk)
+        if why:
+            note(f"{kind}: {len(old)} old folders stay for now, {why}")
+            continue
+        prune(kind, old, dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

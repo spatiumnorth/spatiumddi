@@ -81,6 +81,7 @@ for unit in chrony.service ssh.service \
             spatium-cluster-scope-watch.service \
             spatiumddi-firewall-revert.timer \
             spatiumddi-image-prune.timer \
+            spatiumddi-volume-prune.timer \
             spatiumddi-image-unpack.service \
             spatiumddi-webui-selfcheck.timer \
             spatiumddi-helm-stuck-recover.timer \
@@ -431,6 +432,10 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-image-prune"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-image-prune.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-image-prune.timer"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-image-unpack.service"
+# #6564: bounds the old database copies a node keeps from a cluster it left.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-volume-prune"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-volume-prune.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-volume-prune.timer"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-chrony-reload"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-reload.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-reload.service"

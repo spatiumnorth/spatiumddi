@@ -1061,6 +1061,25 @@ swaps). Replicas are per-node anyway, so node-pinned PVs are acceptable;
 a shared-storage class (Longhorn / Rook-Ceph / NFS) for true PV mobility
 is an open question on #272.
 
+**Old copies of a node that left (#6564).** Such a volume is a folder on
+one node, and the volume provisioner deletes it with a small pod on that
+node. When a node leaves the cluster (a demote, or Replace), its Node goes
+before its volumes do, so the provisioner has nowhere to run that pod and
+forgets the folder. A node that joins again gets new folders beside the old
+ones, and an old folder of the database is a whole copy of it.
+`spatiumddi-volume-prune.timer` looks every ten minutes, on every appliance.
+Of each kind of volume (the database, Redis, the slot-image mirror) the
+newest folder that no volume of the cluster names stays, and the older ones
+are deleted. So a node that has left and joined again holds the copy in use
+and at most one old one, and a node that carries more of them from before
+loses them after its upgrade. Nothing is deleted while a join, a leave or a
+restore of the node is under way, while the cluster does not answer or lists
+no volumes, or while the database is short of a copy or has none in use on
+this node. A node that left and stays on its own therefore keeps the folders
+it has. What was deleted is in `/var/log/spatiumddi/volume-prune.log`, and
+`spatiumddi-volume-prune --dry-run`, as root, says what the next look would
+do and why.
+
 **Container-image store growth (#441).** The containerd image/snapshot
 store (`/var/lib/rancher/k3s/agent/containerd`) also lives on `/var` —
 it is **shared across both A/B slots** (a slot swap replaces the rootfs,
@@ -2001,7 +2020,7 @@ The in-process watchdog is the one layer the appliance ships; the external host-
 
 Cache invalidates on `apply_role_assignment` running (state just changed → re-probe next heartbeat rather than wait 5 min).
 
-**No external watchdog ships.** An earlier design had a host-side script and a systemd timer restart the supervisor container, but the appliance carries neither: its systemd timers are chrony-status, firewall-revert, helm-stuck-recover, image-prune, netif-tick, smart-collect and webui-selfcheck, and the image has no Docker for such a unit to require. The supervisor runs as a pod of a k3s DaemonSet, so a crashed process is restarted by the kubelet. What remains of the idea:
+**No external watchdog ships.** An earlier design had a host-side script and a systemd timer restart the supervisor container, but the appliance carries neither: its systemd timers are chrony-status, firewall-revert, helm-stuck-recover, image-prune, netif-tick, smart-collect, volume-prune and webui-selfcheck, and the image has no Docker for such a unit to require. The supervisor runs as a pod of a k3s DaemonSet, so a crashed process is restarted by the kubelet. What remains of the idea:
 
 - The supervisor stamps `/var/persist/spatium-supervisor/last-loop-at` at the top of every heartbeat-loop iteration.
 - The physical console reads that file for its `Watchdog` line: green `Loop ticking`, yellow `Loop stale`. It also shows a red `Restart cap hit` when `/var/lib/spatiumddi/release-state/supervisor-watchdog-alert` exists, but nothing on the appliance writes that file, so you should not see it.
