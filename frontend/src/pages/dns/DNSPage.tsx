@@ -6117,6 +6117,10 @@ export function ZoneDetailView({
                   />
                 ) : hasRecFilter ? (
                   "No records match the current filter."
+                ) : // #6556 - an empty search result is not an empty zone. The
+                // debounced word counts too: its answer is still shown.
+                recordSearch.trim() || debouncedRecordSearch.trim() ? (
+                  "No records match the search."
                 ) : (
                   `No records yet.${canWriteRecords ? ' Click "Add Record" to create one.' : ""}`
                 )}
@@ -11812,6 +11816,10 @@ export function RecordsTab({
                       error={groupRecordsError}
                       what="this group's records"
                     />
+                  ) : recordsTotal === 0 &&
+                    (groupRecordSearch.trim() ||
+                      debouncedGroupRecordSearch.trim()) ? (
+                    "No records match the search."
                   ) : recordsTotal === 0 ? (
                     "No records in this group yet."
                   ) : (
