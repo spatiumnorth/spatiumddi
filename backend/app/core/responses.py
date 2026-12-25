@@ -31,6 +31,10 @@ class ZipResponse(Response):
     media_type = "application/zip"
 
 
+class MarkdownResponse(Response):
+    media_type = "text/markdown; charset=utf-8"
+
+
 class PdfResponse(Response):
     media_type = "application/pdf"
 

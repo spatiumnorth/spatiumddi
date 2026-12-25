@@ -24944,3 +24944,87 @@ export const iconsApi = {
   resetDefault: (kind: IconDefaultKind, match_value: string) =>
     api.delete("/icons/defaults", { params: { kind, match_value } }),
 };
+
+// ── Network handbook (#6031) ─────────────────────────────────────────
+
+export type HandbookFormat = "pdf" | "md" | "zip";
+
+export interface HandbookOptions {
+  scope: "all" | "site" | "customer";
+  site_id?: string;
+  customer_id?: string;
+  include_child_sites?: boolean;
+  chapters?: string[];
+  detail: "auto" | "summary" | "full";
+  page_size?: "letter" | "a4";
+  include_customer_notes?: boolean;
+  include_costs?: boolean;
+}
+
+export interface HandbookChapter {
+  key: string;
+  title: string;
+  state: "included" | "empty" | "no_permission" | "module_off" | "not_selected";
+  reason: string;
+  count_label: string;
+  omitted: string[];
+  pages: number;
+}
+
+/** ``null``: the caller may not read them, or the feature is off. */
+export interface HandbookTotals {
+  sites: number | null;
+  subnets: number | null;
+  addresses: number | null;
+  zones: number | null;
+  scopes: number | null;
+  servers: number | null;
+  devices: number | null;
+}
+
+export interface HandbookOutline {
+  title: string;
+  scope_label: string;
+  chapters: HandbookChapter[];
+  totals: HandbookTotals;
+  estimated_pages: number;
+  redacted: number;
+}
+
+/** FastAPI reads a list as a repeated key, which axios does not do itself. */
+function handbookQuery(options: HandbookOptions): URLSearchParams {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(options)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) value.forEach((v) => query.append(key, v));
+    else query.set(key, String(value));
+  }
+  return query;
+}
+
+export const handbookApi = {
+  outline: (options: HandbookOptions) =>
+    api
+      .get<HandbookOutline>(`/handbook/outline?${handbookQuery(options)}`)
+      .then((r) => r.data),
+  download: async (
+    format: HandbookFormat,
+    options: HandbookOptions,
+  ): Promise<void> => {
+    const res = await api
+      .get<Blob>(`/handbook/export.${format}?${handbookQuery(options)}`, {
+        responseType: "blob",
+      })
+      .catch(rethrowBlobError);
+    const disposition = String(res.headers["content-disposition"] ?? "");
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const url = URL.createObjectURL(res.data);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = match?.[1] ?? `spatiumddi-handbook.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  },
+};

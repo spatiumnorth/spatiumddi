@@ -318,6 +318,13 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         group="Compliance",
         description="Fixed Top-N reports (subnet utilization, owner IP counts, most-modified resources, noisiest DNS clients) derived from existing tables.",
     ),
+    # Read-only and started by hand, like the reports above (#6031).
+    ModuleSpec(
+        id="reports.handbook",
+        label="Network Handbook",
+        group="Compliance",
+        description="A readable description of this network (sites, subnets, DNS, DHCP, contacts) as PDF or Markdown, made from live data.",
+    ),
     # Tools. ``tools.network`` (ping / traceroute / dig / port test) stays ON:
     # it is the everyday read-only diagnostic, invoked by hand, and it is the
     # first thing reached for when something is broken. The other three are

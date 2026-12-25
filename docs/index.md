@@ -180,6 +180,10 @@ description: SpatiumDDI documentation — setup, architecture, feature specs, de
       <span class="idx-card-title">E911 Dispatchable Location</span>
       <span class="idx-card-desc">A Location Information Server: ERLs, port and subnet bindings, HELD and DHCP delivery</span>
     </a>
+    <a class="idx-card" href="features/HANDBOOK.html">
+      <span class="idx-card-title">Network Handbook</span>
+      <span class="idx-card-desc">This network as a PDF or Markdown document, made from live data</span>
+    </a>
     <a class="idx-card" href="features/SYSTEM_ADMIN.html">
       <span class="idx-card-title">System Admin</span>
       <span class="idx-card-desc">Config, health dashboard, notifications, backup and restore, service control</span>

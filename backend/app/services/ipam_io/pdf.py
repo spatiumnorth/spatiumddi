@@ -37,18 +37,14 @@ from datetime import UTC, datetime
 from typing import Any
 from xml.sax.saxutils import escape
 
-from reportlab.lib import colors
 from reportlab.lib.pagesizes import LETTER, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
-from reportlab.pdfgen import canvas as pdfcanvas
 from reportlab.platypus import (
     KeepTogether,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
-    Table,
-    TableStyle,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,6 +58,9 @@ from app.services.ipam.utilization import utilization_percent
 # deliberate — promoting it to public API would imply a stability
 # guarantee we don't need between two modules that ship together.
 from app.services.ipam_io.export import ExportBundle, _collect
+from app.services.pdf_common import MUTED as _MUTED
+from app.services.pdf_common import NumberedCanvas as _NumberedCanvas
+from app.services.pdf_common import grid as _grid
 
 # Address rows are the only unbounded axis here — a /16 with every host
 # enumerated is 65k rows, which is not a document anyone reads. Cap it and
@@ -69,78 +68,6 @@ from app.services.ipam_io.export import ExportBundle, _collect
 # truncating. Blocks and subnets are bounded by how many an operator has
 # actually created, so they are not capped.
 _ADDRESS_CAP = 2000
-
-_HEADER_BG = colors.HexColor("#1f2937")
-_ROW_ALT = colors.HexColor("#f3f4f6")
-_GRIDLINE = colors.HexColor("#d1d5db")
-_MUTED = colors.HexColor("#6b7280")
-
-
-class _NumberedCanvas(pdfcanvas.Canvas):
-    """Canvas that stamps "Page N of M" once the total is known.
-
-    reportlab streams pages, so on the first pass the total page count
-    doesn't exist yet. The standard fix, used here: buffer each page's
-    state, then on ``save()`` replay them with the total in hand. Without
-    it a footer can only say "Page 3", which tells a reader holding a
-    printout nothing about whether they're missing page 4.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._footer_left: str = kwargs.pop("footer_left", "")
-        super().__init__(*args, **kwargs)
-        self._saved: list[dict[str, Any]] = []
-
-    def showPage(self) -> None:  # noqa: N802 — reportlab's API casing
-        self._saved.append(dict(self.__dict__))
-        self._startPage()
-
-    def save(self) -> None:
-        total = len(self._saved)
-        for state in self._saved:
-            self.__dict__.update(state)
-            self._draw_footer(total)
-            super().showPage()
-        super().save()
-
-    def _draw_footer(self, total: int) -> None:
-        self.setFont("Helvetica", 7.5)
-        self.setFillColor(_MUTED)
-        width, _ = self._pagesize
-        self.drawString(0.75 * inch, 0.5 * inch, self._footer_left)
-        self.drawRightString(
-            width - 0.75 * inch,
-            0.5 * inch,
-            f"Page {self._pageNumber} of {total}",
-        )
-
-
-def _grid(
-    header: list[str],
-    rows: list[list[str]],
-    col_widths: list[float],
-    *,
-    align_right: tuple[int, ...] = (),
-) -> Table:
-    """Standard table. ``repeatRows=1`` is what keeps the column headers
-    on every page — the other half of "stable headers" alongside the
-    numbered footer."""
-    style: list[Any] = [
-        ("BACKGROUND", (0, 0), (-1, 0), _HEADER_BG),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTSIZE", (0, 0), (-1, -1), 8),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, _ROW_ALT]),
-        ("GRID", (0, 0), (-1, -1), 0.25, _GRIDLINE),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("TOPPADDING", (0, 0), (-1, -1), 2),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-    ]
-    for col in align_right:
-        style.append(("ALIGN", (col, 1), (col, -1), "RIGHT"))
-    t = Table([header, *rows], colWidths=col_widths, repeatRows=1)
-    t.setStyle(TableStyle(style))
-    return t
 
 
 def _pct(value: Any) -> str:
