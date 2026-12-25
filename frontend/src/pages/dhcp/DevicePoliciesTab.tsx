@@ -26,6 +26,10 @@ import { FormError } from "@/components/ui/form-error";
 const KEY_BASE = "dhcp-device-policies";
 const OBS_KEY = "dhcp-device-observations";
 
+// The column is a 32-bit integer, and the API refuses a number outside it.
+const PRIORITY_MIN = -2147483648;
+const PRIORITY_MAX = 2147483647;
+
 /**
  * Device Policies tab (issue #700) — fingerbank device classes compiled
  * into Kea client classes.
@@ -114,9 +118,10 @@ export function DevicePoliciesTab({ groupId }: { groupId: string }) {
         </div>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[54rem] text-sm">
+          <table className="w-full min-w-[58rem] text-sm">
             <thead>
               <tr className="border-b text-left text-xs uppercase text-muted-foreground">
+                <th className="px-3 py-2">Priority</th>
                 <th className="px-3 py-2">Name</th>
                 <th className="px-3 py-2">Device classes</th>
                 <th className="px-3 py-2">Lease</th>
@@ -126,8 +131,10 @@ export function DevicePoliciesTab({ groupId }: { groupId: string }) {
               </tr>
             </thead>
             <tbody>
+              {/* The API lists by priority, then name: the deciding order. */}
               {policies.map((p) => (
                 <tr key={p.id} className="border-b last:border-0">
+                  <td className="px-3 py-2 text-xs">{p.priority}</td>
                   <td className="px-3 py-2">
                     <div className="font-medium">{p.name}</div>
                     {p.description && (
@@ -301,6 +308,7 @@ function DevicePolicyForm({
   const [name, setName] = useState(policy?.name ?? "");
   const [description, setDescription] = useState(policy?.description ?? "");
   const [enabled, setEnabled] = useState(policy?.enabled ?? true);
+  const [priority, setPriority] = useState(String(policy?.priority ?? 100));
   const [selected, setSelected] = useState<string[]>(
     policy?.device_classes ?? [],
   );
@@ -316,6 +324,7 @@ function DevicePolicyForm({
   );
   const [optionsError, setOptionsError] = useState<string | null>(null);
   const [leaseError, setLeaseError] = useState<string | null>(null);
+  const [priorityError, setPriorityError] = useState<string | null>(null);
 
   const { data: obs, error: obsError } = useQuery({
     queryKey: [OBS_KEY, groupId],
@@ -418,9 +427,25 @@ function DevicePolicyForm({
       lease = Number(leaseText);
     }
     setLeaseError(null);
+    // A number input reads as "" when what was typed is not a number. Refuse
+    // that and blank, rather than saving a number nobody typed (#6569).
+    const priorityText = priority.trim();
+    const priorityValue = Number(priorityText);
+    if (
+      !/^-?\d+$/.test(priorityText) ||
+      priorityValue < PRIORITY_MIN ||
+      priorityValue > PRIORITY_MAX
+    ) {
+      setPriorityError(
+        `Priority must be a whole number from ${PRIORITY_MIN} to ${PRIORITY_MAX}, e.g. 100.`,
+      );
+      return;
+    }
+    setPriorityError(null);
     const body = {
       name,
       description,
+      priority: priorityValue,
       enabled,
       device_classes: selected,
       lease_time: lease,
@@ -437,6 +462,7 @@ function DevicePolicyForm({
       {
         name: policy.name,
         description: policy.description ?? "",
+        priority: policy.priority,
         enabled: policy.enabled,
         device_classes: policy.device_classes ?? [],
         lease_time: policy.lease_time ?? null,
@@ -477,6 +503,29 @@ function DevicePolicyForm({
             onChange={(e) => setDescription(e.target.value)}
           />
         </Field>
+
+        <Field
+          label="Priority"
+          hint="When two policies match a device and set the same option, the lower number wins, then the name."
+        >
+          <input
+            type="number"
+            // Any step, so a decimal reaches the check in submit and gets the
+            // same message as the rest, not the browser's own.
+            step="any"
+            className={inputCls}
+            value={priority}
+            onChange={(e) => {
+              setPriority(e.target.value);
+              setPriorityError(null);
+            }}
+          />
+        </Field>
+        {priorityError && (
+          <div role="alert" className="text-xs text-destructive">
+            {priorityError}
+          </div>
+        )}
 
         <Field
           label="Device classes"
