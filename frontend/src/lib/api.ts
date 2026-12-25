@@ -7094,6 +7094,9 @@ export interface DNSRecord {
   // #6242 — on a create / update answer: an apex NS record of a BIND9 zone
   // has no address inside the zone, so it is not served yet.
   zone_warning?: string | null;
+  // #1538 — on a create / update answer: the record is saved, but the
+  // group's DNS provider did not take it.
+  provider_warning?: string | null;
 }
 
 // #3518 — the SOA and apex NS a primary zone serves from its settings. Not
