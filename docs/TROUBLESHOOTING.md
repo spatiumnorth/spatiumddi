@@ -308,9 +308,15 @@ checks `kea-leases4.csv` (or `6`; with `KEA_LEASE_FILE` set, that file and
 the DHCPv6 one beside it, such as `dhcp.csv` and `dhcp-v6.csv`) and the files Kea reads beside it (`.2`,
 `.1`, `.completed`, `.pid`). A lease file whose header Kea would refuse is
 kept as `<name>.damaged-<time>` (at most three per file) and rewritten from
-its whole rows. A file with a good header is not touched. The container log
+its whole rows. A file with a good header is not rewritten. The container log
 has `kea_lease_file_repaired` with the rows kept and dropped, and the audit log
 has `dhcp.agent.lease_file_repaired` for the server.
+
+A live file that does not end in a newline, which is how a power cut's zero
+bytes leave it, gets one (`kea_lease_file_line_ended`). Without it Kea wrote
+its next lease on the same line and discarded it at the following start. Kea
+keeps reporting the line of zeros as a discarded row until the next lease-file
+cleanup, which is expected.
 
 Kea itself never syncs these files. The DHCP agent does it (every 5 seconds,
 and at once after a lease-file cleanup), and keeps the last synced `.2` and

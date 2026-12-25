@@ -1779,6 +1779,11 @@ leaves `.2` or `.completed` empty or all zeros, the container puts the kept
 files back before it starts Kea and logs
 `kea_lease_file_restored`.
 
+A cut can also leave the live file ending in zero bytes. Kea would write its
+next row behind them, on the same line, and discard both at the following
+start, so before each start of Kea the container ends that line with a newline
+(`kea_lease_file_line_ended`, #6394). Nothing else in the file changes.
+
 The syncing runs in a thread of its own, so a slow or hung disk does not delay
 Kea or the agent's other work; `kea_lease_file_sync_failed` is logged once when
 a sync fails, and `kea_lease_file_keep_failed` once when the filesystem refuses
