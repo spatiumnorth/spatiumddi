@@ -82,6 +82,7 @@ from app.services.audit_forward import targets_cache
 from app.services.dns.new_object_defaults import DNSSEC_VALIDATION_MODES
 from app.services.dns.new_object_defaults import ZONE_TYPES as DNS_ZONE_TYPES
 from app.services.forward_secrets import apply_write_only, redact, reveal, url_display
+from app.core.safe_fetch import mask_url_credentials
 
 # SNMP v3 protocol allow-lists. Sticking to the protocols net-snmp's
 # Debian build ships out of the box — DES/AES for priv, MD5/SHA for
@@ -4782,7 +4783,7 @@ def _audit_influx(
                 else {
                     "enabled": row.enabled,
                     "version": row.version,
-                    "url": row.url,
+                    "url": mask_url_credentials(row.url),
                     "database": row.database,
                     "org": row.org,
                     "bucket": row.bucket,

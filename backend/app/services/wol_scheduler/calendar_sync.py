@@ -43,6 +43,7 @@ from app.services.wol_scheduler.calendar import (
     fetch_ical_url,
     parse_ical,
 )
+from app.services.forward_secrets import MASKED_ADDRESS_MESSAGE, is_masked_address
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -158,6 +159,19 @@ async def sync_calendar(
         .all()
     )
     today = horizon_anchor(tz_names, now or datetime.now(UTC))
+
+    if is_masked_address(calendar.url):
+        calendar.last_sync_status = "error"
+        calendar.last_sync_error = MASKED_ADDRESS_MESSAGE
+        calendar.last_synced_at = datetime.now(UTC)
+        await db.commit()
+        return {
+            "status": "error",
+            "added": 0,
+            "removed": 0,
+            "total": 0,
+            "error": MASKED_ADDRESS_MESSAGE,
+        }
 
     try:
         parsed = await _load_events_for_calendar(calendar, horizon_days=horizon_days, today=today)

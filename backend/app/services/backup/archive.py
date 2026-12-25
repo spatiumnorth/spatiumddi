@@ -237,6 +237,9 @@ def _readme_text(manifest: dict[str, Any]) -> str:
             f"  Credentials, keys and credential digests were scrubbed from {dump_member}\n"
             "  and this archive carries no key. After restoring, re-enter the\n"
             "  integration and auth-provider credentials and reset local passwords.\n"
+            "  A login or token inside an address or header is masked (*** or /\u2026):\n"
+            "  enter the address again for blocklist feeds, webhooks, calendars,\n"
+            "  backup targets and the APT proxy and sources.\n"
             "  There is no key to copy anywhere.\n"
             "  WARNING: every local password hash, session and API token was cleared,\n"
             "  so nobody can sign in after a restore until a password is reset by\n"
@@ -325,6 +328,42 @@ async def _run_pg_dump_plain(out_path: Path) -> None:
         raise BackupArchiveError(f"pg_dump failed (exit {proc.returncode}): {msg}")
 
 
+def _copy_unescape(raw: str) -> str:
+    """A field of a plain-format COPY row as the value it stands for
+    (``\\`` → backslash, ``\t`` / ``\n`` / ``\r`` → tab / newline / CR)."""
+    return (
+        raw.replace(r"\\", "\x00")
+        .replace(r"\t", "\t")
+        .replace(r"\n", "\n")
+        .replace(r"\r", "\r")
+        .replace("\x00", "\\")
+    )
+
+
+def _copy_escape(value: str) -> str:
+    return (
+        value.replace("\\", r"\\").replace("\t", r"\t").replace("\n", r"\n").replace("\r", r"\r")
+    )
+
+
+def _mask_copy_field(raw: str, plain: Any, row: dict[str, str]) -> str:
+    """One ``PLAIN_CREDENTIAL_VALUES`` field, rewritten only if the mask
+    changes it. A document that does not decode is left out as NULL rather
+    than shipped unread."""
+    value: Any = _copy_unescape(raw)
+    if plain.is_json:
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return r"\N"
+    masked = plain.mask(value, row)
+    if masked == value:
+        return raw
+    if masked is None:
+        return r"\N"
+    return _copy_escape(json.dumps(masked, separators=(",", ":")) if plain.is_json else masked)
+
+
 def _scrub_dump_text(dump_text: str) -> str:
     """Walk a plain-format pg_dump and replace REDACTABLE Fernet-encrypted
     values with an empty placeholder — both the ``LargeBinary`` columns and
@@ -341,6 +380,9 @@ def _scrub_dump_text(dump_text: str) -> str:
     digests) are NULLed or replaced with a value nothing hashes to. See
     ``SCRUB_*`` in :mod:`app.services.backup.rewrap`.
 
+    A credential kept in clear inside an address or a config field
+    (``PLAIN_CREDENTIAL_VALUES``) is masked, the host left readable.
+
     Inside a ``COPY public.foo (col1, col2, ...) FROM stdin;`` →
     ``\\.`` block, columns are tab-separated and bytea values are
     serialised as ``\\x<hex>``. We replace those with ``\\x``
@@ -354,6 +396,7 @@ def _scrub_dump_text(dump_text: str) -> str:
     from app.services.backup.rewrap import (  # noqa: PLC0415
         JSONB_ENCRYPTED_FIELDS,
         LEGACY_PLAINTEXT_SECRET_COLUMNS,
+        PLAIN_CREDENTIAL_VALUES,
         SCRUB_CREDENTIAL_DIGEST_COLUMNS,
         SCRUB_NULLED_ENCRYPTED_COLUMNS,
         SCRUB_OMITTED_TABLES,
@@ -388,6 +431,10 @@ def _scrub_dump_text(dump_text: str) -> str:
         target = null_by_table if mode == "null" else unmatchable_by_table
         target.setdefault(table, set()).add(column)
 
+    plain_by_table: dict[str, dict[str, Any]] = {}
+    for plain in PLAIN_CREDENTIAL_VALUES:
+        plain_by_table.setdefault(plain.table, {})[plain.column] = plain
+
     # ``COPY "public"."foo" ("a", "b", ...) FROM stdin;`` — we use
     # ``--quote-all-identifiers`` on the dump, so every name is
     # wrapped in double quotes.
@@ -398,6 +445,8 @@ def _scrub_dump_text(dump_text: str) -> str:
     cols_to_null: list[int] = []
     cols_to_unmatch: list[int] = []
     jsonb_cols: list[tuple[int, Any]] = []
+    plain_cols: list[tuple[int, Any]] = []
+    cols_list: list[str] = []
     omit_rows = False
 
     for line in dump_text.splitlines(keepends=False):
@@ -417,8 +466,20 @@ def _scrub_dump_text(dump_text: str) -> str:
                     for i, c in enumerate(cols_list)
                     if (spec := jsonb_by_table.get(table, {}).get(c)) is not None
                 ]
+                plain_cols = [
+                    (i, plain)
+                    for i, c in enumerate(cols_list)
+                    if (plain := plain_by_table.get(table, {}).get(c)) is not None
+                ]
                 omit_rows = table in SCRUB_OMITTED_TABLES
-                if cols_to_scrub or cols_to_null or cols_to_unmatch or jsonb_cols or omit_rows:
+                if (
+                    cols_to_scrub
+                    or cols_to_null
+                    or cols_to_unmatch
+                    or jsonb_cols
+                    or plain_cols
+                    or omit_rows
+                ):
                     in_copy_table = table
             out.append(line)
         elif line == r"\.":
@@ -427,6 +488,7 @@ def _scrub_dump_text(dump_text: str) -> str:
             cols_to_null = []
             cols_to_unmatch = []
             jsonb_cols = []
+            plain_cols = []
             omit_rows = False
             out.append(line)
         elif omit_rows:
@@ -452,19 +514,7 @@ def _scrub_dump_text(dump_text: str) -> str:
                 if raw in (r"\N", ""):
                     continue
                 try:
-                    # COPY plain-text escapes:
-                    #   ``\\`` → backslash
-                    #   ``\t`` / ``\n`` / ``\r`` → tab/newline/cr
-                    # Decode to the original JSON, blank every registered
-                    # secret, re-encode.
-                    unescaped = (
-                        raw.replace(r"\\", "\x00")
-                        .replace(r"\t", "\t")
-                        .replace(r"\n", "\n")
-                        .replace(r"\r", "\r")
-                        .replace("\x00", "\\")
-                    )
-                    doc = json.loads(unescaped)
+                    doc = json.loads(_copy_unescape(raw))
                 except (json.JSONDecodeError, ValueError):
                     continue
                 sites = _jsonb_secret_sites(spec, doc)
@@ -478,13 +528,13 @@ def _scrub_dump_text(dump_text: str) -> str:
                     # ``backup_target.config`` keeps ``""``, which is what it
                     # has always used and what its reader expects.
                     holder[key] = "" if spec.prefix else None
-                new_json = json.dumps(doc, separators=(",", ":"))
-                parts[idx] = (
-                    new_json.replace("\\", r"\\")
-                    .replace("\t", r"\t")
-                    .replace("\n", r"\n")
-                    .replace("\r", r"\r")
-                )
+                parts[idx] = _copy_escape(json.dumps(doc, separators=(",", ":")))
+            # After the encrypted fields, so a config column that holds both
+            # is masked on top of its blanked values.
+            row = dict(zip(cols_list, parts, strict=False))
+            for idx, plain in plain_cols:
+                if idx < len(parts) and parts[idx] not in (r"\N", ""):
+                    parts[idx] = _mask_copy_field(parts[idx], plain, row)
             out.append("\t".join(parts))
     # pg_dump's plain output ends with a trailing newline; preserve
     # that so the round-trip is byte-clean.

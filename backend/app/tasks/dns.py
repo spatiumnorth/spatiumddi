@@ -27,6 +27,7 @@ from app.services.feature_modules import is_module_enabled
 from app.services.forward_secrets import redact, secret_url_in_flight, url_display
 from app.tasks._system_audit import add_system_audit
 from app.tasks.module_gate import module_gated
+from app.services.forward_secrets import MASKED_ADDRESS_MESSAGE, is_masked_address
 
 # If an agent hasn't heartbeat'd in this long, the server is unreachable.
 AGENT_STALE_AFTER = timedelta(seconds=120)
@@ -191,6 +192,11 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
         bl.last_synced_at = datetime.now(UTC)
         await db.commit()
         return {"status": "error", "added": 0, "removed": 0}
+
+    if is_masked_address(bl.feed_url):
+        return await _refuse_feed_refresh(
+            db, bl, f"Fetch refused: {MASKED_ADDRESS_MESSAGE}", "blocklist_feed_address_masked"
+        )
 
     # The feed URL is operator-typed and fetched by the control
     # plane, so it goes through the guarded fetch: http/https only,

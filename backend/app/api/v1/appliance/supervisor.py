@@ -224,6 +224,7 @@ from app.services.upgrades import shared_tags as upgrade_shared_tags
 from app.services.upgrades.safety import assert_no_upgrade_in_flight
 from app.services.upgrades.schema_rollback import check_release_can_run, explain_not_converged
 from app.services.upgrades.schema_rollback import enforce as enforce_schema_rollback
+from app.core.safe_fetch import mask_url_credentials
 
 logger = structlog.get_logger(__name__)
 
@@ -8321,7 +8322,7 @@ async def schedule_appliance_upgrade(
             result="success",
             new_value={
                 "desired_appliance_version": body.desired_appliance_version,
-                "desired_slot_image_url": resolved_url,
+                "desired_slot_image_url": mask_url_credentials(resolved_url or "") or None,
                 "slot_image_id": (str(body.slot_image_id) if body.slot_image_id else None),
                 "schema_check": schema_check,
                 "acknowledge_schema_rollback": body.acknowledge_schema_rollback,

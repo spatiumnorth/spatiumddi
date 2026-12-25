@@ -39,6 +39,7 @@ from app.services.upgrades.schema_rollback import (
     check_release_can_run,
     enforce,
 )
+from app.core.safe_fetch import mask_url_credentials
 
 logger = structlog.get_logger(__name__)
 
@@ -172,8 +173,12 @@ async def apply(
             action="apply_slot_upgrade",
             resource_type="appliance",
             resource_id="slot",
-            resource_display=body.image_url,
-            new_value={"image_url": body.image_url, "checksum_url": body.checksum_url},
+            # A signed or token URL: keep its credential out of the row.
+            resource_display=mask_url_credentials(body.image_url),
+            new_value={
+                "image_url": mask_url_credentials(body.image_url),
+                "checksum_url": mask_url_credentials(body.checksum_url or "") or None,
+            },
             result="success",
         )
     )

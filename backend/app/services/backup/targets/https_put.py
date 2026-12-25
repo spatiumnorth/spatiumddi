@@ -74,6 +74,8 @@ from app.services.backup.targets.base import (
     safe_url,
     scrub_url,
 )
+from app.core.safe_fetch import CREDENTIAL_MASK
+from app.services.forward_secrets import is_masked_address
 
 #: Generous, matching the WebDAV driver: a multi-GB archive over a slow
 #: link legitimately takes a long time.
@@ -311,7 +313,12 @@ class HttpsPutDestination(BackupDestination):
             raise DestinationConfigError("'url' must start with http:// or https://")
         _method(config)
         mode = _auth_mode(config)
-        _parse_extra_headers(config)
+        headers = _parse_extra_headers(config)
+        if is_masked_address(url) or CREDENTIAL_MASK in headers.values():
+            raise DestinationConfigError(
+                "'url' or 'extra_headers' was masked in an exclude-secrets backup; "
+                "enter them again"
+            )
         if mode != "none" and not config.get("credential"):
             raise DestinationConfigError(f"'credential' is required when auth is {mode!r}")
         if mode == "basic" and not config.get("username"):

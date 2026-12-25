@@ -460,6 +460,8 @@ An "exclude secrets" archive removes every secret, not only the credentials an o
 - **Agents** are refused on their next request and re-bootstrap from their pre-shared key.
 - **ACME.** The next certificate order mints a new account key and registers it with the CA.
 
+Some credentials are typed inside an address or a header line, which is kept in clear: a blocklist feed URL, the APT proxy and source URIs, a webhook URL, an `https_put` destination's URL and extra headers, a calendar URL, and the login or token in any other server URL. The archive masks them and keeps the host: `***` for a login or a credential-named query value, `/…` where the whole path and query go (webhook, calendar, `https_put`), and `Name: ***` for a header. A pending image download URL that carries a credential is left out. After a restore nothing is fetched from, posted to or sent through a masked blocklist, webhook, calendar, `https_put` destination or APT proxy / source: the row reports that the address was masked until you enter it again. Other server URLs come back with `***` for their login, so enter those again too. Audit rows are kept as stored, because they are hash-chained; a calendar row written before this release still holds its address.
+
 So treat an archive as the install itself. Keep it at a destination that restricts who can read it and, if the medium could leave your control, encrypts it at rest (S3 / Azure / GCS server-side encryption, an encrypted share). A removable disk on the appliance cannot be encrypted — see [Removable (USB) disks](#removable-usb-disks-on-the-appliance).
 
 #### Passphrase rules
