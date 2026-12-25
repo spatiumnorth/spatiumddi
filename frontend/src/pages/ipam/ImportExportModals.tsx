@@ -18,6 +18,7 @@ import {
   type Subnet,
   formatApiError,
 } from "@/lib/api";
+import { WarningNotes } from "@/components/ui/warning-notes";
 import { cn } from "@/lib/utils";
 import { permissionGate } from "@/hooks/usePermissions";
 import { HeaderMenu, type HeaderMenuItem } from "@/components/ui/header-menu";
@@ -54,6 +55,7 @@ export function ImportModal({
     skipped: number;
     blocks: number;
     errors: string[];
+    dnsWarnings: string[];
   } | null>(null);
 
   const { dialogProps, titleProps, dialogStyle, dragHandleProps } =
@@ -92,6 +94,7 @@ export function ImportModal({
         skipped: result.skipped,
         blocks: result.auto_created_blocks,
         errors: result.errors ?? [],
+        dnsWarnings: result.dns_warnings ?? [],
       });
       onCommitted();
     } catch (e) {
@@ -155,6 +158,7 @@ export function ImportModal({
                   </li>
                 )}
               </ul>
+              <WarningNotes notes={committed.dnsWarnings} className="mt-3" />
             </div>
           ) : (
             <>

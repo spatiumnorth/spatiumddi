@@ -35,6 +35,7 @@ import {
   type PlanValidationConflict,
   formatDialogError,
 } from "@/lib/api";
+import { WarningNotes } from "@/components/ui/warning-notes";
 import { newNodeId } from "@/lib/uuid";
 import { suggestChildCidr } from "@/lib/plan-suggest";
 import { hydrationAction } from "@/lib/plan-hydration";
@@ -476,6 +477,7 @@ export function SubnetPlannerEditorPage() {
           )}
         </div>
       </div>
+      <WarningNotes notes={applyMut.data?.warnings} className="m-4" />
       {showApplyConfirm && tree && (
         <ApplyConfirmModal
           tree={tree}

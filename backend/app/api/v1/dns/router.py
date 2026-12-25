@@ -247,9 +247,11 @@ from app.services.dns.record_ops import (
     enqueue_record_op,
     enqueue_record_ops_batch,
     enqueue_record_ops_bulk,
+    note_zones_seen_at_provider,
     queued_op_counts,
     record_op_payload,
     refused_zone_changes,
+    zone_not_on_server_message,
 )
 from app.services.dns.resolver_presets import (
     all_presets,
@@ -851,6 +853,12 @@ class ServerGroupResponse(BaseModel):
     # loads is too heavy for the list); null there and for non-BIND9 groups.
     # ``GET /groups/{id}/memory-estimate`` returns the same object.
     memory_estimate: DNSMemoryEstimateResponse | None = None
+    # #6159 — what a zone in this group can be, so a form offers only that.
+    # False when a server in the group has no DNSSEC signing: the sign
+    # endpoint and ``dnssec_enabled`` answer 422 there.
+    dnssec_signing_supported: bool = True
+    # Zone types a zone in this group cannot be given (create or change), 422.
+    unsupported_zone_types: list[str] = []
     created_at: datetime
     modified_at: datetime
 
@@ -863,6 +871,7 @@ class ServerGroupResponse(BaseModel):
         drivers: list[str] | None = None,
         warnings: list[str] | None = None,
         has_views: bool = False,
+        windows_writes: bool = False,
     ) -> ServerGroupResponse:
         return cls(
             id=g.id,
@@ -894,9 +903,33 @@ class ServerGroupResponse(BaseModel):
                     drivers or [], g, option_support.GROUP_FIELDS
                 ).items()
             },
+            dnssec_signing_supported=set(drivers or []) <= dnssec_signers.SIGNING_DRIVERS,
+            unsupported_zone_types=_windows_unsupported_zone_types() if windows_writes else [],
             created_at=g.created_at,
             modified_at=g.modified_at,
         )
+
+
+def _windows_unsupported_zone_types() -> list[str]:
+    creatable = get_driver("windows_dns").capabilities()["creatable_zone_types"]
+    return [t for t in ("primary", "secondary", "stub", "forward") if t not in creatable]
+
+
+async def _groups_with_windows_writes(db: DB, group_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """Which of these groups hold a Windows DNS server with credentials, the
+    ones whose zones SpatiumDDI creates on the server (#6159)."""
+    if not group_ids:
+        return set()
+    rows = await db.execute(
+        select(DNSServer.group_id)
+        .where(
+            DNSServer.group_id.in_(group_ids),
+            DNSServer.driver == "windows_dns",
+            DNSServer.credentials_encrypted.is_not(None),
+        )
+        .distinct()
+    )
+    return {gid for (gid,) in rows.all()}
 
 
 CATALOG_VIEWS_WARNING = (
@@ -1034,6 +1067,22 @@ class WindowsCredentialsInput(BaseModel):
         if v is not None and not 1 <= v <= 65535:
             raise ValueError("winrm_port must be between 1 and 65535")
         return v
+
+
+def _refuse_windows_api_settings(driver: str, *, api_port: int | None, api_key: str | None) -> None:
+    """422 an rndc / REST API port or key on a Windows DNS server (#6159).
+
+    The driver reads neither: it writes over WinRM (``windows_credentials``)
+    or RFC 2136 on ``port``.
+    """
+    if driver == "windows_dns" and (api_port is not None or api_key):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "api_port and api_key do not apply to a Windows DNS server; "
+                "its WinRM port belongs in windows_credentials."
+            ),
+        )
 
 
 class ServerCreate(BaseModel):
@@ -2303,6 +2352,10 @@ class ZoneResponse(BaseModel):
     # server (agentless API): SpatiumDDI will not keep it signed. Derived at
     # serialisation.
     dnssec_unmanaged_warning: bool = False
+    # #6157 — set when the zone is not on its group's agentless server yet:
+    # one sentence saying so, with the server's refusal when a create failed.
+    # Derived at serialisation from ``agentless_create_due_at`` / ``_error``.
+    provider_create_warning: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -2336,6 +2389,8 @@ async def _zones_out(db: DB, zones: Sequence[DNSZone]) -> list[ZoneResponse]:
         row.name_scope = scope.scope
         row.dnssec_multi_signer = bool(z.dnssec_enabled) and z.group_id in multi
         row.dnssec_unmanaged_warning = bool(z.dnssec_enabled) and z.group_id in unmanaged
+        # Whoever is served the zone reads zones, so gets the server's answer.
+        row.provider_create_warning = zone_not_on_server_message(z, with_answer=True)
         row.name_scope_detail = ZoneNameScopeDetail(
             scope=scope.scope,
             reason=scope.reason,
@@ -2815,8 +2870,11 @@ async def list_groups(db: DB, current_user: CurrentUser) -> list[ServerGroupResp
     drivers = await _drivers_by_group(db, [g.id for g in groups])
     warns = await _scope_warnings_by_group(db, [g.id for g in groups], drivers)
     with_views = await _groups_with_views(db, [g.id for g in groups])
+    win = await _groups_with_windows_writes(db, [g.id for g in groups])
     return [
-        ServerGroupResponse.from_model(g, drivers.get(g.id), warns.get(g.id), g.id in with_views)
+        ServerGroupResponse.from_model(
+            g, drivers.get(g.id), warns.get(g.id), g.id in with_views, g.id in win
+        )
         for g in groups
     ]
 
@@ -2872,6 +2930,7 @@ async def get_group(group_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerGroupR
         drivers.get(group.id),
         warns.get(group.id),
         group.id in await _groups_with_views(db, [group.id]),
+        group.id in await _groups_with_windows_writes(db, [group.id]),
     )
     est = await group_memory_estimate(db, group.id)
     if est is not None:
@@ -2984,6 +3043,7 @@ async def update_group(
         drivers.get(group.id),
         warns.get(group.id),
         group.id in await _groups_with_views(db, [group.id]),
+        group.id in await _groups_with_windows_writes(db, [group.id]),
     )
 
 
@@ -3026,6 +3086,7 @@ async def rotate_group_key(
         drivers.get(group.id),
         warns.get(group.id),
         group.id in await _groups_with_views(db, [group.id]),
+        group.id in await _groups_with_windows_writes(db, [group.id]),
     )
 
 
@@ -3320,6 +3381,8 @@ async def create_server(
 
     server = DNSServer(**data)
 
+    _refuse_windows_api_settings(body.driver, api_port=body.api_port, api_key=body.api_key)
+
     # Windows-only optional credential block. Driver-check + both-fields
     # required on first set — mirror DHCP.
     if body.driver == "windows_dns" and body.windows_credentials is not None:
@@ -3461,6 +3524,12 @@ async def update_server(
                 "change them. Recursion is set on the server group and its options."
             ),
         )
+    # #6159 — only what the request changes, so a stored value still round-trips.
+    _refuse_windows_api_settings(
+        body.driver or server.driver,
+        api_port=body.api_port if body.api_port != server.api_port else None,
+        api_key=body.api_key,
+    )
     # #1563 — explicit null clears api_port; null for a NOT NULL column
     # is a 422. The excluded fields keep their own contracts below.
     changes = resolve_update_changes(
@@ -4423,18 +4492,26 @@ async def _sync_single_server(
         # Re-query zones after the import step so newly-imported rows
         # are excluded from the "missing on server" set automatically.
         db_zones_res = await db.execute(select(DNSZone).where(DNSZone.group_id == group_id))
+        # #6157 — the zone rows are written after the loop, and before the
+        # audit rows: a query or flush in the loop would hold the audit chain
+        # across the next provider call, and a zone row written after that
+        # lock can deadlock (#3503).
+        pushed_audit: list[AuditLog] = []
+        seen: list[tuple[DNSZone, str | None, bool]] = []
         for zone in db_zones_res.scalars().all():
             bare = zone.name.rstrip(".")
             if bare in server_zone_set:
+                seen.append((zone, None, False))
                 continue
             try:
                 changed = await driver.apply_zone_change(server, zone, "create")
+                seen.append((zone, None, changed is not False))
                 if changed is False:
                     # Already on the server (a zone the listing hid from this
                     # token): adopted, not pushed (#1771).
                     continue
                 zones_pushed_to_server.append(bare)
-                db.add(
+                pushed_audit.append(
                     AuditLog(
                         user_id=current_user.id,
                         user_display_name=current_user.display_name,
@@ -4449,12 +4526,16 @@ async def _sync_single_server(
                 )
             except Exception as exc:  # noqa: BLE001 — per-zone isolation
                 zones_push_to_server_errors.append(f"{bare}: {exc}")
+                seen.append((zone, str(exc) or type(exc).__name__, False))
                 logger.warning(
                     "dns.sync_from_server.zone_push_failed",
                     server=str(server.id),
                     zone=zone.name,
                     error=str(exc),
                 )
+        await note_zones_seen_at_provider(db, server, seen)
+        await db.flush()
+        db.add_all(pushed_audit)
         await db.commit()
 
     # 4. Per-zone record sync.
@@ -7142,6 +7223,38 @@ async def _refuse_powerdns_unsupported_zone_type(
         raise HTTPException(status_code=422, detail=refusal)
 
 
+async def windows_zone_type_refusal(
+    db: AsyncSession, group_id: uuid.UUID, zone_type: str
+) -> str | None:
+    """Why a new ``zone_type`` zone is refused on this group, or None (#6159).
+
+    A Windows DNS server SpatiumDDI writes to gets primary zones only, so any
+    other type would be answered there as an empty primary, or not at all.
+    Without credentials the zone is only recorded. Shared with the Copilot's
+    create."""
+    if zone_type not in _windows_unsupported_zone_types():
+        return None
+    if group_id not in await _groups_with_windows_writes(db, [group_id]):
+        return None
+    return (
+        f"a {zone_type} zone cannot be created on a Windows DNS server through "
+        "SpatiumDDI, which only creates primary zones there. Create it in DNS "
+        "Manager on the server, or use a BIND9 group."
+    )
+
+
+async def _refuse_windows_unsupported_zone_type(
+    db: DB, group_id: uuid.UUID, zone_type: str, current: DNSZone | None = None
+) -> None:
+    """422 :func:`windows_zone_type_refusal`, on the transition only, as for
+    PowerDNS above."""
+    if current is not None and current.zone_type == zone_type:
+        return
+    refusal = await windows_zone_type_refusal(db, group_id, zone_type)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
+
+
 async def _check_zone_forward_transport(
     group_id: uuid.UUID,
     changes: dict[str, Any],
@@ -7233,6 +7346,7 @@ async def create_zone(
     _refuse_superadmin_zone_fields(current_user, zone_fields, None)
     await _enforce_technitium_api_zone_scope(db, group_id, zone_fields, None)
     await _refuse_powerdns_unsupported_zone_type(db, group_id, body.zone_type)
+    await _refuse_windows_unsupported_zone_type(db, group_id, body.zone_type)
     await _assert_forward_zone_serviceable(
         group_id, body.zone_type, list(body.forwarders or []), db
     )
@@ -8253,6 +8367,9 @@ async def update_zone(
             changes["master_options"] = kept
     await _enforce_technitium_api_zone_scope(db, zone.group_id, changes, zone)
     await _refuse_powerdns_unsupported_zone_type(
+        db, zone.group_id, changes.get("zone_type", zone.zone_type), zone
+    )
+    await _refuse_windows_unsupported_zone_type(
         db, zone.group_id, changes.get("zone_type", zone.zone_type), zone
     )
     changes.update(await _validated_zone_named_conf_fields(zone.group_id, changes, zone, db))

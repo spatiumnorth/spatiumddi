@@ -55,6 +55,7 @@ from app.services.dhcp_import.canonical import (
     ImportPreview,
     ScopeConflict,
 )
+from app.services.dns.record_ops import zone_provision_warnings
 
 logger = structlog.get_logger(__name__)
 # Every body route here checks the login from the request headers before
@@ -380,7 +381,9 @@ async def _run_commit(
         classes_created=result.client_classes_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
+    return out
 
 
 async def _attach_conflicts(

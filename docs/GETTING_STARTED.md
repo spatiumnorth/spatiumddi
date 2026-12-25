@@ -147,7 +147,7 @@ Zones live under server groups, so this has to come before zones.
 
    **Choosing a backend — two questions.** If you'd rather read the full matrix, it follows below unchanged.
 
-   1. **Does your org already run DNS on Windows Server / Active Directory?** If yes, keep it — register the DC as a `windows_dns` server rather than migrating anything. Provide WinRM credentials if your Windows admins allow it (**Path B** — full experience: zone create/delete, server-side reads without [AXFR](#axfr)); without credentials you still get record-level writes via [RFC 2136](#rfc-2136) dynamic updates (**Path A**). If no, use a built-in container — question 2.
+   1. **Does your org already run DNS on Windows Server / Active Directory?** If yes, keep it — register the DC as a `windows_dns` server rather than migrating anything. Provide WinRM credentials if your Windows admins allow it (**Path B** — full experience: record writes over WinRM, secure-only zones included, primary zone create/delete, server-side reads without [AXFR](#axfr)); without credentials you still get record-level writes via [RFC 2136](#rfc-2136) dynamic updates (**Path A**). If no, use a built-in container — question 2.
    2. **Using the built-in stack: which of the three?** Take **PowerDNS** if you need ALIAS records (CNAME-at-apex) or LUA computed records — nothing else serves them. Take **Technitium** if you want to serve or forward encrypted DNS without a sidecar; it is the only backend that forwards over DoH and DoQ, not just DoT. Otherwise take **BIND9**, the default — it is the only one with split-horizon views and RPZ blocklists. All three do online DNSSEC, so that no longer picks for you. Catalog zones barely do: BIND9 and PowerDNS both publish one for secondaries outside the group (members of a group never need to consume it, #3764), and Technitium not at all until [#1766](https://github.com/spatiumnorth/spatiumddi/issues/1766) ([#1782](https://github.com/spatiumnorth/spatiumddi/issues/1782)).
 
    | Backend | Setup | When to choose |
@@ -156,7 +156,7 @@ Zones live under server groups, so this has to come before zones.
    | **Built-in PowerDNS** (`powerdns`, issue #127) | Run `docker compose --profile dns-powerdns up -d`. Same `DNS_AGENT_KEY` bootstrap; auto-registers under group `default-powerdns`. | You want ALIAS records (CNAME-at-apex), LUA computed records, or PowerDNS's REST-native operational model. |
    | **Built-in Technitium** (`technitium`, issue #746) | Run `docker compose --profile dns-technitium up -d`. Same `DNS_AGENT_KEY` bootstrap; auto-registers under group `default-technitium`. | You want DoT / DoH / **DoQ** served natively with no dnsdist-style sidecar, encrypted *upstream* forwarding over any of the three, or the smallest footprint — Technitium keeps zone state in its own store, so there is no config file and no external database. No views, no RPZ (it blocks natively from a per-domain set instead), no ALIAS / LUA. |
    | **Windows DNS — Path A** (`windows_dns`, no credentials) | Point at an existing Windows DC. Enable "Secure and Nonsecure" dynamic updates on each zone in Windows DNS Manager and allow AXFR to SpatiumDDI's host. | You have an AD-integrated DNS already and just want record-level writes from SpatiumDDI. |
-   | **Windows DNS — Path B** (`windows_dns` + credentials) | Same as above, but also provide WinRM credentials. Unlocks zone create/delete and lets SpatiumDDI list + pull zones without relying on AXFR. | You want the full experience without giving up Windows DNS Manager. Best for AD environments. |
+   | **Windows DNS — Path B** (`windows_dns` + credentials) | Same as above, but also provide WinRM credentials. Records are then written over WinRM, primary zones can be created and deleted, and SpatiumDDI lists and pulls zones without relying on AXFR. | You want the full experience without giving up Windows DNS Manager. Best for AD environments. |
 
    See [WINDOWS.md](deployment/WINDOWS.md) for the Windows-side prerequisites (WinRM, service accounts, firewall).
 
@@ -317,12 +317,12 @@ When you save an IP with a hostname + DNS zone:
 
 1. SpatiumDDI creates an A/AAAA record in the forward zone.
 2. SpatiumDDI creates a PTR record in the reverse zone (if one is linked).
-3. For BIND9, the update goes over RFC 2136; for Windows, record writes go over RFC 2136 in both Path A and Path B (WinRM in Path B is used only for zone create/delete and server-side reads, not for hot record writes).
+3. For BIND9, the update goes over RFC 2136. For Windows it goes over WinRM (PowerShell cmdlets) when the server has credentials, and over RFC 2136 when it does not.
 
 <details markdown="1">
-<summary>Background: why updates ride RFC 2136 instead of rewriting zone files</summary>
+<summary>Background: why updates are single-record changes</summary>
 
-RFC 2136 dynamic update changes individual records on a live server — no zone-file editing, no service restart, no full-zone push. That is what makes a record write cheap enough to happen automatically on every allocation, and it is the same mechanism in both Windows paths, which is why the "allow nonsecure dynamic updates" zone setting matters in the troubleshooting list below.
+RFC 2136 dynamic update changes individual records on a live server — no zone-file editing, no service restart, no full-zone push. That is what makes a record write cheap enough to happen automatically on every allocation. A Windows server with WinRM credentials takes the same single-record changes as PowerShell cmdlets instead, which is why only Path A depends on the zone's "allow nonsecure dynamic updates" setting in the troubleshooting list below.
 
 </details>
 
@@ -378,7 +378,7 @@ Work through these in order — each is a likely cause, how to check it, and the
 3. **The group has no enabled server.** A group with zero `is_enabled=True` servers won't push anything — the write succeeds in the DB and goes nowhere. *Check:* the group's server list. *Fix:* enable a server, or add one (step 3).
 4. **The server is unhealthy or unreachable.** *Check:* hit **Sync with Servers** and watch the per-server status column. *Fix:* whatever the status reports — network path, service down, credentials.
 5. **(Windows Path A) The zone only accepts secure dynamic updates.** Secure-only zones reject SpatiumDDI's unsigned RFC 2136 updates, so record writes silently fail. *Check:* the zone's dynamic-updates setting in Windows DNS Manager. *Fix:* set it to "Nonsecure and secure".
-6. **(Windows Path B) Credentials aren't stored — and the same update setting applies.** *Check:* the server detail page shows whether WinRM credentials are configured. Credentials unlock zone create/delete and server-side reads; record writes ride RFC 2136 in both paths, so check that the zone allows nonsecure updates regardless. *Fix:* store the credentials, and apply the fix from item 5.
+6. **(Windows Path B) Credentials aren't stored.** *Check:* the server detail page shows whether WinRM credentials are configured. With them, records are written with PowerShell and the zone's dynamic-updates setting does not matter; without them the server is on Path A and item 5 applies. *Fix:* store the credentials.
 
 If a record is expected but missing, the subnet's **Sync DNS** drift report will tell you exactly what's missing and let you apply it with one click.
 
@@ -430,7 +430,7 @@ Full zone transfer — a standard mechanism for pulling a zone's complete conten
 
 #### RFC 2136
 
-The dynamic DNS update protocol: changes individual records on a live server without editing zone files or restarting anything. SpatiumDDI's record writes ride RFC 2136 on BIND9 and on both Windows paths.
+The dynamic DNS update protocol: changes individual records on a live server without editing zone files or restarting anything. SpatiumDDI's record writes ride RFC 2136 on BIND9 and on Windows without credentials; a Windows server with WinRM credentials is written with PowerShell instead.
 
 #### TSIG
 

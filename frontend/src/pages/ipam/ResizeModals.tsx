@@ -38,6 +38,7 @@ import {
   type SubnetResizeCommitResponse,
   type SubnetResizePreviewResponse,
 } from "@/lib/api";
+import { WarningNotes } from "@/components/ui/warning-notes";
 import { FormError } from "@/components/ui/form-error";
 
 // ── Shared UI bits ────────────────────────────────────────────────────────
@@ -320,6 +321,7 @@ export function ResizeSubnetModal({
             ))}
           </ul>
         </div>
+        <WarningNotes notes={committed.subnet.warnings} className="mt-3" />
       </ModalShell>
     );
   }

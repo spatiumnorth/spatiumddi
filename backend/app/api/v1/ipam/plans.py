@@ -32,6 +32,7 @@ from app.core.permissions import require_resource_permission, user_has_permissio
 from app.models.dns import DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet, SubnetPlan
 from app.services.api_token_scopes import read_only_post
+from app.services.dns.record_ops import zone_provision_warnings
 from app.services.ipam.custom_field_rules import (
     inherited_block_custom_fields,
     missing_required_custom_fields,
@@ -169,6 +170,8 @@ class ApplyResult(BaseModel):
     block_ids: list[str]
     subnet_ids: list[str]
     applied_at: datetime
+    # #6157 — reverse zones an agentless DNS server does not have, and why.
+    warnings: list[str] = []
 
 
 # ── Tree helpers ──────────────────────────────────────────────────────────
@@ -1030,4 +1033,5 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
         block_ids=created_blocks,
         subnet_ids=created_subnets,
         applied_at=plan.applied_at,
+        warnings=await zone_provision_warnings(db, current_user),
     )
