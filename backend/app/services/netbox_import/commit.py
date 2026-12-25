@@ -73,6 +73,7 @@ from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
 from app.services.ipam.holds import hold_overlap_detail
+from app.services.ipam.resize import _total_ips
 from app.services.lock_order import lock_ipam_spaces
 from app.services.router_naming import pick_unique_router_name
 from app.services.tenancy import find_space_by_name, session_scope
@@ -1472,7 +1473,6 @@ async def _commit_subnet(
             )
         )
 
-    total = net.num_addresses
     row = Subnet(
         space_id=space_id,
         block_id=block_id,
@@ -1485,7 +1485,7 @@ async def _commit_subnet(
         subnet_role=imported.subnet_role,
         customer_id=customer_id,
         site_id=site_id,
-        total_ips=min(total, 2**63 - 1),
+        total_ips=_total_ips(net),
         allocated_ips=0,
         utilization_percent=0.0,
         custom_fields=dict(imported.custom_fields or {}),
