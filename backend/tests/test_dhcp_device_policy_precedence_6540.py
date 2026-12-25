@@ -18,6 +18,7 @@ from app.drivers.dhcp.base import (
     ServerOptionsDef,
 )
 from app.drivers.dhcp.kea import KeaDriver
+from app.services.dhcp_import import parse_kea_config
 
 
 def _render(*policies: DevicePolicyClassDef, **scope: Any) -> dict[str, Any]:
@@ -75,3 +76,21 @@ def test_a_scope_without_the_option_is_left_alone() -> None:
 
     assert _tags(doc["subnet4"][0]) == [("192.0.2.254", None)]
     assert [c["name"] for c in doc["client-classes"]] == ["p"]
+
+
+def test_the_importer_does_not_take_a_policy_s_value_for_the_scope_s() -> None:
+    """Our own rendered file carries the policy's copy beside the scope's. The
+    two spell option 150 differently, so the copy would import as a second
+    option of the scope."""
+    doc = _render(
+        DevicePolicyClassDef(
+            name="spatium-device-phones",
+            match_expression="true",
+            options={"code:150": "192.0.2.51"},
+        ),
+        options={"tftp-server-address": ["192.0.2.1"]},
+    )
+
+    (scope,) = parse_kea_config(json.dumps({"Dhcp4": doc}).encode()).scopes
+
+    assert scope.options == {"tftp-server-address": "192.0.2.1"}

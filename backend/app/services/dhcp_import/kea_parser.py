@@ -35,7 +35,7 @@ import re
 from typing import Any
 
 from app.drivers.dhcp.kea import _KEA_VENDOR_OPTION_DEFS
-from app.services.dhcp.class_refs import reserved_name_reason
+from app.services.dhcp.class_refs import is_device_policy_tagged, reserved_name_reason
 from app.services.dhcp.option_validation import option_key_code
 
 from .canonical import (
@@ -192,6 +192,11 @@ def _parse_option_data(raw: list[dict[str, Any]] | None, *, address_family: str)
             continue
         data = entry.get("data")
         if data is None:
+            continue
+        # #6540 — a device policy's copy of an option in a config we rendered
+        # ourselves. It answers that policy's devices only, so it is not the
+        # scope's value.
+        if is_device_policy_tagged(entry):
             continue
         if entry.get("name"):
             key = kea_option_to_canonical(str(entry["name"]), address_family=address_family)
