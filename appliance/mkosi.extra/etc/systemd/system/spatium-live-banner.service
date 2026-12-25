@@ -19,6 +19,11 @@ TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
 TTYVTDisallocate=yes
+# #6398 — the script execs a login shell (``shell``, or the wizard's own after
+# ``install``), so that shell is this unit's main process. An interactive bash
+# ignores SIGTERM: without SIGHUP a power-off or reboot typed there waits the
+# whole 90 s stop timeout.
+SendSIGHUP=yes
 Restart=on-failure
 
 [Install]
