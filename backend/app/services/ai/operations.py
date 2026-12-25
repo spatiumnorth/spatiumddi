@@ -74,6 +74,7 @@ from app.services.pcap import (
     validate_interface,
 )
 from app.services.refusal import HTTPRefusal, ValueRefusal
+from app.services.superadmin_grant import NewSuperadmins
 
 # Per-proposal TTL. 30 minutes is a generous window for a thoughtful
 # review without keeping yesterday's proposals lying around — the
@@ -5949,16 +5950,25 @@ class GrantTemporaryAccessArgs(BaseModel):
 
 
 _GRANT_MAKES_SUPERADMIN = (
-    "This grant would make {n} member(s) of the group superadmins, and that needs "
+    "This grant would make {who} superadmins, and that needs "
     "your password or authenticator code, which a chat Apply cannot ask for "
     "(#1412). Grant it from Administration → Groups → Time-bound grants instead."
 )
 
 
+def _grant_refusal(granted: NewSuperadmins) -> str:
+    who = []
+    if len(granted):
+        who.append(f"{len(granted)} member(s) of the group")
+    if granted.directory_groups:
+        who.append("the accounts a directory maps into the group")
+    return _GRANT_MAKES_SUPERADMIN.format(who=" and ".join(who))
+
+
 async def _grant_makes_superadmins(
-    db: AsyncSession, group_id: UUID, args: GrantTemporaryAccessArgs
-) -> int:
-    """How many users a ``*`` / ``*`` grant would make superadmins (#1412)."""
+    db: AsyncSession, group_id: UUID, args: GrantTemporaryAccessArgs, *, lock: bool = True
+) -> NewSuperadmins | None:
+    """Who a ``*`` / ``*`` grant would make superadmins (#1412), or None."""
     from app.services.superadmin_grant import (  # noqa: PLC0415
         newly_superadmin,
         permissions_grant_superadmin,
@@ -5972,8 +5982,9 @@ async def _grant_makes_superadmins(
         }
     ]
     if not permissions_grant_superadmin(requested):
-        return 0
-    return len(await newly_superadmin(db, lambda m: m.granted_groups.add(group_id)))
+        return None
+    expires = datetime.now(UTC) + timedelta(hours=args.expires_in_hours)
+    return await newly_superadmin(db, lambda m: m.grant_until(group_id, expires), lock=lock)
 
 
 async def _preview_grant_temporary_access(
@@ -5997,9 +6008,9 @@ async def _preview_grant_temporary_access(
     group = await db.get(Group, gid)
     if group is None:
         return PreviewResult(ok=False, detail=f"No group with id {args.group_id}.")
-    granted = await _grant_makes_superadmins(db, gid, args)
+    granted = await _grant_makes_superadmins(db, gid, args, lock=False)
     if granted:
-        return PreviewResult(ok=False, detail=_GRANT_MAKES_SUPERADMIN.format(n=granted))
+        return PreviewResult(ok=False, detail=_grant_refusal(granted))
     expires = datetime.now(UTC) + timedelta(hours=args.expires_in_hours)
     scope = f"/{args.resource_id}" if args.resource_id else " (any instance)"
     preview_text = (
@@ -6014,7 +6025,10 @@ async def _apply_grant_temporary_access(
     db: AsyncSession, user: User, args: GrantTemporaryAccessArgs
 ) -> dict[str, Any]:
     from app.api.v1.dhcp._audit import write_audit  # noqa: PLC0415
-    from app.core.permissions import is_effective_superadmin  # noqa: PLC0415
+    from app.core.permissions import (  # noqa: PLC0415
+        is_any_instance,
+        is_effective_superadmin,
+    )
     from app.models.auth import Group  # noqa: PLC0415
     from app.models.time_bound_grant import TimeBoundGrant  # noqa: PLC0415
 
@@ -6026,8 +6040,9 @@ async def _apply_grant_temporary_access(
     # Re-checked at apply: membership can change between preview and Apply.
     granted = await _grant_makes_superadmins(db, group.id, args)
     if granted:
-        raise ValueError(_GRANT_MAKES_SUPERADMIN.format(n=granted))
-    resource_id = (args.resource_id or "").strip() or None
+        raise ValueError(_grant_refusal(granted))
+    resource_id = (args.resource_id or "").strip()
+    resource_id = None if is_any_instance(resource_id) else resource_id
     expires = datetime.now(UTC) + timedelta(hours=args.expires_in_hours)
     grant = TimeBoundGrant(
         group_id=group.id,

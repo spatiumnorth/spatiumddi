@@ -138,6 +138,10 @@ Two paths grant superadmin-level access (#190):
   carries a `{action: "*", resource_type: "*"}` permission (the
   built-in `Superadmin` role or any clone of it).
 
+Giving a group full rights asks for the confirmation (the step-up) also when a
+directory group is mapped into it, even while it has no member (see
+[Authentication](features/AUTH.md)).
+
 Both pass `require_permission` gates identically. For endpoints with
 `Depends(require_superadmin)` (or an inline `is_effective_superadmin`
 check), both also admit — without this unification, users provisioned
