@@ -20,6 +20,7 @@ import fcntl
 import http.server
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -641,3 +642,34 @@ def test_the_timer_is_enabled_and_runs_the_rejoin() -> None:
     timer = (UNITS / "spatiumddi-cluster-rejoin.timer").read_text()
     assert "\nOnUnitActiveSec=30s\n" in timer
     assert "\nWantedBy=timers.target\n" in timer
+
+
+# ---- the old pod subnet --------------------------------------------------------------
+
+STEP = ("ExecStartPre=-/bin/sh -c 'test ! -e /var/lib/rancher/k3s/server/db/etcd/tombstone "
+        "|| rm -f /run/flannel/subnet.env'")
+
+
+@pytest.mark.parametrize("tombstone", [True, False])
+@pytest.mark.parametrize("known", [True, False])
+def test_a_k3s_that_joins_again_forgets_the_old_pod_subnet(node: Node, known: bool,
+                                                           tombstone: bool) -> None:
+    """k3s also starts without a rejoin: when it ended by itself, when an operator restarts
+    it, and when a join order finds it hanging (#6514). On a member there is no tombstone,
+    and its pods keep their network. After a boot there is no file."""
+    unit = (UNITS / "k3s.service").read_text().splitlines()
+    assert unit.index(STEP) < unit.index("ExecStart=/usr/local/bin/k3s server")
+    if not tombstone:
+        node.tombstone.unlink()
+    flannel = node.tmp / "flannel" / "subnet.env"
+    if known:
+        flannel.parent.mkdir()
+        flannel.write_text("FLANNEL_SUBNET=10.42.2.1/24\n")
+    left = node.files()
+    if tombstone:
+        left.pop("flannel/subnet.env", None)
+    step = STEP.replace("/run/flannel", str(flannel.parent))
+    step = step.replace("/var/lib/rancher/k3s/server", str(node.tmp / "server"))
+    run = subprocess.run(shlex.split(step.removeprefix("ExecStartPre=-")), timeout=60, check=False)
+    assert run.returncode == 0
+    assert node.files() == left

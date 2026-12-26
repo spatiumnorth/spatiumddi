@@ -953,6 +953,12 @@ gets an answer to, which is about half a minute later, and more while the API is
 away. The seed removes a member that came back in that gap when it sees it within
 five minutes of the Replace.
 
+The node gets another pod subnet when it joins. Until flannel has written that one
+to `/run/flannel/subnet.env`, a new pod would get an address of the old subnet and
+reach nothing. The join and the rejoin remove the file, and `k3s.service` does the
+same before k3s starts with a tombstone there, whoever starts it. Without a
+tombstone it removes nothing.
+
 A node that is switched off joins once it is back. Until then its row reads
 `joining`, and after 5 minutes without a heartbeat it says so.
 
