@@ -1,10 +1,9 @@
 """Checks for address text an operator typed, before it is stored or written out.
 
 Python's ``ipaddress`` accepts an IPv6 zone index (``fe80::1%eth0``) and takes
-whatever follows the ``%`` as the zone, save a second ``%`` and a ``/``: spaces,
-line breaks, braces and semicolons included. ``str()`` of the parsed value
-gives it back. So a value that "parses as an address" is not yet safe to write
-into a config file, where those characters end a line or a statement.
+what follows the ``%`` as the zone without checking that it names an interface.
+``str()`` of the parsed value gives it back. So a value that parses as an
+address is not always one a config file can hold.
 
 These helpers are the one rule for address text:
 
