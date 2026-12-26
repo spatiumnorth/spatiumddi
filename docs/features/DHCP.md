@@ -1894,6 +1894,11 @@ removed) or was reassigned to a different MAC — gives operators a
   (`decline-probation-period`, 24 h). Needs a DHCP agent that reports declines.
 - The expiry sweep deletes an ended `dhcp_lease` row (expired, released or
   declined) 24 hours after its expiry, once history holds it.
+- The sweep runs every 5 minutes and commits 25 leases at a time, the oldest
+  end first, so lease reports go on beside a backlog (#6447). A run stops
+  after 3 minutes and leaves the rest to the next one: its log line
+  `dhcp_lease_sweep_cut_short` and `leases_left` in its audit row say how
+  many.
 - Surfaced on the DHCP server detail as a new **Lease History**
   tab with filtering by MAC / IP / time window.
 - Daily prune task (`app.tasks.dhcp_lease_history_prune`) honours

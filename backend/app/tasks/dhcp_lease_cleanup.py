@@ -8,7 +8,9 @@ Lease events from the agent already mirror active leases into IPAM (status='dhcp
 auto_from_lease=True) and remove them on explicit expired/released events. But
 agents can miss events (container restart, lease_cmds hook drop), so we also
 run a periodic sweep: any lease whose ``expires_at < now - grace`` gets marked
-expired and its IPAM row (if auto_from_lease) removed.
+expired and its IPAM row (if auto_from_lease) removed. A backlog (the DHCP
+server was off for longer than its leases last) goes a batch at a time, so the
+agents' lease reports go on beside it (#6447).
 """
 
 from __future__ import annotations
@@ -17,14 +19,17 @@ import asyncio
 import ipaddress
 import time
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import and_, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.celery_app import celery_app
-from app.db import task_session
+from app.db import task_session, task_sessionmaker
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPLease
 from app.services.dhcp.lease_cleanup import (
@@ -72,6 +77,28 @@ EXPIRED_DELETE_GRACE = timedelta(hours=24)
 # The ended states the second pass deletes.
 _ENDED_STATES = ("expired", "released", "declined")
 
+# Leases the expiry pass takes per transaction (#6447). A lease report locks
+# its leases first, so it waits while a batch holds one of them: about 100 ms a
+# lease with DDNS on, as for ``SCOPE_DELETE_BATCH``. In one transaction, a
+# backlog of 4,800 leases was held for 164 s, and the API answered 503 to the
+# reports of that DHCP server, which it gives 30 s.
+EXPIRY_BATCH = 25
+
+# How long the pass then holds nothing. A report that waited for a batch locks
+# the rest of its leases once that batch commits; without a pause the next
+# batch can take one of them first, and the report waits again. On a busy
+# machine that still happened with 20 ms, and no longer with 50 ms.
+EXPIRY_BATCH_PAUSE_S = 0.05
+
+# How long one run goes on taking batches; the rest goes on the next run. The
+# timer starts a run every 300 s, and two more passes follow this one, the last
+# with 60 s of its own (``SWEEP_TRASHED_SCOPE_BUDGET_S``): a run still working
+# when the next one starts would only have the two wait for each other's rows.
+EXPIRY_BUDGET_S = 180.0
+
+# Leases one run looks at, whatever its speed: their ids are read up front.
+EXPIRY_MAX_PER_RUN = 100_000
+
 
 def _write_order(subnet_id: Any, address: Any) -> tuple[str, int, int, str]:
     """(subnet id string, address version, int address): lease-events' order (#3601)."""
@@ -84,19 +111,108 @@ def _write_order(subnet_id: Any, address: Any) -> tuple[str, int, int, str]:
     return (key, addr.version, int(addr), ip)
 
 
-# Bind parameters per statement in the mirror lookups below. An expiry backlog
-# (a control plane down for a day) can hold tens of thousands of addresses, and
-# asyncpg refuses a statement with more than 32,767 parameters.
+# Bind parameters per statement in the mirror lookups below: asyncpg refuses a
+# statement with more than 32,767.
 _MIRROR_LOOKUP_CHUNK = 1000
 
 
-async def _expire_leases() -> tuple[int, int, list[str]]:
-    cutoff = datetime.now(UTC) - EXPIRY_GRACE
-    async with task_session() as db:
-        # #1068 — the DHCP/DNS subsystem can be switched off wholesale;
-        # do no work (and open no driver connections) when it is.
-        if not await is_module_enabled(db, "core.dhcp"):
-            return (0, 0, [])
+@dataclass
+class _ExpiryRun:
+    """What one run of the expiry pass has committed so far."""
+
+    cleaned: int = 0  # mirrored IPAM rows removed
+    deleted: int = 0  # ended lease rows hard-deleted
+    freed_addresses: list[str] = field(default_factory=list)
+    left: int = 0  # leases that ran out which this run has not looked at
+
+
+def _ran_out(cutoff: datetime, delete_cutoff: datetime) -> ColumnElement[bool]:
+    """The leases the expiry pass takes: marked active past their expiry and
+    its grace, or ended and past the longer grace."""
+    return and_(
+        DHCPLease.expires_at.is_not(None),
+        or_(
+            # A declined lease holds its mirror until Kea's probation
+            # is over (#6096), which is its expiry.
+            and_(
+                DHCPLease.state.in_(("active", "declined")),
+                DHCPLease.expires_at < cutoff,
+            ),
+            and_(
+                DHCPLease.state.in_(_ENDED_STATES),
+                DHCPLease.expires_at < delete_cutoff,
+            ),
+        ),
+    )
+
+
+async def _expire_leases(run: _ExpiryRun) -> None:
+    """Expire the leases that ran out, a batch per transaction (#6447).
+
+    What a batch did is added to ``run`` once it is committed, so ``run`` is
+    right however the pass ends: done, at its time budget, or in an error
+    (``_sweep`` audits it either way).
+
+    Which leases ran out is read once, without a lock. A batch looks at its own
+    again under their locks, so one that was renewed meanwhile is left alone,
+    and one that ran out meanwhile goes on the next run. The oldest go first: a
+    run that is cut short leaves the newest, not the same ones every time.
+    """
+    now = datetime.now(UTC)
+    delete_cutoff = now - EXPIRED_DELETE_GRACE
+    ran_out = _ran_out(now - EXPIRY_GRACE, delete_cutoff)
+    deadline = time.monotonic() + EXPIRY_BUDGET_S
+    async with task_sessionmaker() as new_session:
+        async with new_session() as db:
+            # #1068 — the DHCP/DNS subsystem can be switched off wholesale;
+            # do no work (and open no driver connections) when it is.
+            if not await is_module_enabled(db, "core.dhcp"):
+                return
+            found = (
+                await db.execute(
+                    select(DHCPLease.id, func.count().over())
+                    .where(ran_out)
+                    .order_by(DHCPLease.expires_at, DHCPLease.id)
+                    .limit(EXPIRY_MAX_PER_RUN)
+                )
+            ).all()
+            if not found:
+                return
+            # Load the subnet list once for the longest-prefix fallback in
+            # _resolve_lease_subnet_id instead of re-querying per stale lease.
+            subnet_cache = await _load_subnet_cache(db)
+        run.left = found[0][1]
+        lease_ids = [lease_id for lease_id, _total in found]
+        for start in range(0, len(lease_ids), EXPIRY_BATCH):
+            if start:
+                if time.monotonic() >= deadline:
+                    return
+                await asyncio.sleep(EXPIRY_BATCH_PAUSE_S)
+            batch = lease_ids[start : start + EXPIRY_BATCH]
+            cleaned, deleted, freed = await _expire_batch(
+                new_session, batch, ran_out, delete_cutoff, subnet_cache
+            )
+            run.cleaned += cleaned
+            run.deleted += deleted
+            run.freed_addresses += freed
+            run.left -= len(batch)
+
+
+async def _expire_batch(
+    new_session: async_sessionmaker[AsyncSession],
+    lease_ids: Sequence[uuid.UUID],
+    ran_out: ColumnElement[bool],
+    delete_cutoff: datetime,
+    subnet_cache: list[tuple[uuid.UUID, ipaddress.IPv4Network | ipaddress.IPv6Network]],
+) -> tuple[int, int, list[str]]:
+    """Expire those of ``lease_ids`` that have still run out, in a transaction
+    of its own. Returns (mirrors removed, leases deleted, addresses freed).
+
+    In a session of its own too, so that nothing an earlier batch read is used
+    again: a zone row left from one has the serial it had then, and the next
+    revoke would count on from there, below what a report has given it since.
+    """
+    async with new_session() as db:
         # Find any active-marked lease whose actual expiry passed the grace.
         # #3605: row-locked, in id order, before anything else is written. A
         # lease-events batch updates its lease rows first (one flush, which
@@ -117,31 +233,19 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
         # wants the zone to publish the renewal, while the sweep held the zone
         # and wanted the row — 40P01. One statement keeps every lease lock
         # ahead of the mirror and zone locks, and in one id order.
-        delete_cutoff = datetime.now(UTC) - EXPIRED_DELETE_GRACE
         res = await db.execute(
             select(DHCPLease)
-            .where(
-                DHCPLease.expires_at.is_not(None),
-                or_(
-                    # A declined lease holds its mirror until Kea's probation
-                    # is over (#6096), which is its expiry.
-                    and_(
-                        DHCPLease.state.in_(("active", "declined")),
-                        DHCPLease.expires_at < cutoff,
-                    ),
-                    and_(
-                        DHCPLease.state.in_(_ENDED_STATES),
-                        DHCPLease.expires_at < delete_cutoff,
-                    ),
-                ),
-            )
+            .where(DHCPLease.id.in_(lease_ids), ran_out)
             .order_by(DHCPLease.id)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
         locked = list(res.scalars().all())
+        if not locked:
+            return 0, 0, []
         # #6051: the ends already in history (the agent reports them, and its
-        # replays can put a swept lease back), read once for the whole pass.
+        # replays can put a swept lease back), read once for the batch and
+        # only now: whoever writes an end holds the lease's lock.
         recorded_ends = await RecordedLeaseEnds.load(
             db,
             server_ids=[lease.server_id for lease in locked],
@@ -156,9 +260,6 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
         from app.services.dns.ddns import revoke_ddns_for_lease  # noqa: PLC0415
 
         now_ts = datetime.now(UTC)
-        # Load the subnet list once for the longest-prefix fallback in
-        # _resolve_lease_subnet_id instead of re-querying per stale lease.
-        subnet_cache = await _load_subnet_cache(db)
 
         # #3605: one total order, shared with the lease-events handler (#3601):
         # lease rows by id (above); the mirror rows they delete locked FOR
@@ -278,20 +379,32 @@ async def _expire_leases() -> tuple[int, int, list[str]]:
 
 async def _sweep() -> tuple[int, int]:
     """The expiry pass, then its audit row (#1257). Returns (mirrors, leases)."""
-    cleaned, deleted, freed = await _expire_leases()
-    await _audit_sweep(cleaned, deleted, freed)
-    return cleaned, deleted
+    run = _ExpiryRun()
+    try:
+        await _expire_leases(run)
+    finally:
+        # Also when a batch failed (#6447): the ones before it are committed,
+        # and no later run can account for them. The error goes on from here.
+        if run.left:
+            logger.warning(
+                "dhcp_lease_sweep_cut_short",
+                ipam_rows_removed=run.cleaned,
+                expired_leases_deleted=run.deleted,
+                leases_left=run.left,
+            )
+        await _audit_sweep(run)
+    return run.cleaned, run.deleted
 
 
-async def _audit_sweep(cleaned: int, deleted: int, freed_addresses: list[str]) -> None:
+async def _audit_sweep(run: _ExpiryRun) -> None:
     """One summary audit row for an expiry sweep that changed something (#1257).
 
     Removing mirrored IPAM rows and revoking their DDNS records is a mutation
-    (non-negotiable #4). Written after the pass's own commit, in a separate
+    (non-negotiable #4). Written after the pass's own commits, in a separate
     transaction, so the audit-chain lock is never taken while the sweep holds
     lease, mirror and zone row locks.
     """
-    if not (cleaned or deleted):
+    if not (run.cleaned or run.deleted):
         return
     async with task_session() as db:
         add_system_audit(
@@ -301,10 +414,12 @@ async def _audit_sweep(cleaned: int, deleted: int, freed_addresses: list[str]) -
             resource_id="dhcp-lease-expiry-sweep",
             resource_display="expired DHCP leases",
             new_value={
-                "ipam_rows_removed": cleaned,
-                "expired_leases_deleted": deleted,
-                "addresses": freed_addresses[:50],
-                "capped": len(freed_addresses) > 50,
+                "ipam_rows_removed": run.cleaned,
+                "expired_leases_deleted": run.deleted,
+                "addresses": run.freed_addresses[:50],
+                "capped": len(run.freed_addresses) > 50,
+                # Above 0: the run was cut short, the rest goes on the next.
+                "leases_left": run.left,
             },
         )
         await db.commit()
