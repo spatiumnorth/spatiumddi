@@ -1663,6 +1663,57 @@ kubectl -n <namespace> delete pod <dhcp-kea-name>-0
 For the version path from 2026.10.02-1 to 1.0.0, and for the appliance and
 Compose shapes, see [Upgrading to 1.0.0](APPLIANCE.md#upgrading-to-100).
 
+### Upgrading to 1.1.0 on Helm
+
+Two things to check before the first `helm upgrade` to 1.1.0 (#5945).
+
+**PodDisruptionBudget names.** From 1.1.0 the chart renders its own
+PodDisruptionBudgets for the api, the worker and the frontend (#1250), named
+`<fullname>-api`, `<fullname>-worker` and `<fullname>-frontend`, while the
+workload can have more than one pod. If you added PDBs of your own while the
+chart had none, they most likely carry exactly those names, and the upgrade
+then meets an object it does not own (Helm refuses it; Argo CD reports a
+conflict). Delete your own before upgrading, or keep them and turn the
+chart's off:
+
+```yaml
+api:
+  podDisruptionBudget:
+    enabled: false
+worker:
+  podDisruptionBudget:
+    enabled: false
+frontend:
+  podDisruptionBudget:
+    enabled: false
+```
+
+The DNS and DHCP agent PDBs are per server entry and opt-in
+(`dnsAgents.servers[].podDisruptionBudget`), so a hand-made PDB across all
+agents keeps working.
+
+**The first rollout still stops each old agent at once.** The `preStop` sleep
+and the longer grace period that keep a DNS agent answering while it leaves
+the Service (#5596) come with 1.1.0's pod spec, so the 1.0.x agent pods this
+rollout replaces are stopped the old way. With MetalLB BGP (ECMP at the
+router) that costs a few failed queries per agent, about 3 in 5 seconds
+measured; L2 addresses were not affected at stop. Every later rollout has the
+`preStop`. To spread it out, hold the agents' StatefulSets before upgrading
+and release them one at a time:
+
+```bash
+# before the upgrade: hold every DNS agent StatefulSet (partition = its replicas)
+kubectl -n <namespace> patch statefulset <dns-agent-sts> \
+  -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":<replicas>}}}}'
+# after helm upgrade: release one StatefulSet, wait for it to be Ready, then the next
+kubectl -n <namespace> patch statefulset <dns-agent-sts> \
+  -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}'
+kubectl -n <namespace> rollout status statefulset <dns-agent-sts>
+```
+
+A GitOps controller that syncs the StatefulSet may revert the partition;
+pause its sync for the agents while you do this.
+
 ### Manual (manifest) upgrades
 
 If you're running the raw `k8s/base/` manifests instead of the chart, pin the
