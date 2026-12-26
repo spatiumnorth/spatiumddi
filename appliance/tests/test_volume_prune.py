@@ -442,6 +442,18 @@ def test_the_copy_in_use_came_last_whatever_its_last_write_says(node: Node) -> N
     assert not left.exists() and used.exists() and node.db.exists()
 
 
+@pytest.mark.parametrize("claim", [MIRROR, f"{REDIS}-2"], ids=["mirror", "redis"])
+def test_an_empty_folder_is_not_the_one_that_stays(node: Node, claim: str) -> None:
+    """The slot-image mirror came back to this node, and nothing was uploaded
+    to it before it moved on. The images are in the folder before."""
+    full, empty = node.folder(claim, 41, age=48), node.folder(claim, 42, age=24)
+    (empty / "dump.rdb").write_bytes(b"")
+    (empty / "lost+found").mkdir()
+    node.two_weeks()
+    node.run()
+    assert full.exists() and not empty.exists()
+
+
 # ── when nothing may be deleted ─────────────────────────────────────
 
 

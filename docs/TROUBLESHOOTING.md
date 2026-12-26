@@ -836,7 +836,8 @@ pvs=$(k3s kubectl get pv -o name) && [ -n "$pvs" ] &&
 
 # 2. Keep the newest of each kind (the dry run names it) and delete the older
 #    ones, one at a time and by their full names. A database folder of a few
-#    kilobytes is a copy that was never finished: it is not the one to keep.
+#    kilobytes is a copy that was never finished: it is not the one to keep,
+#    and neither is an empty folder of another kind.
 rm -rf /var/lib/rancher/k3s/storage/pvc-<uid>_spatium_<claim>
 ```
 

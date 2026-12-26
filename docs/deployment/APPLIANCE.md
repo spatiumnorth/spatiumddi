@@ -1083,7 +1083,8 @@ the copy in use, one old one, and those of the last 14 days.
   back by hand.
 - **The newest** is the folder that came to the node last, whatever the clock
   said then. The same file holds that order. Only folders from before the
-  first look go by their last write.
+  first look go by their last write. An empty folder, or a copy of the
+  database that was never finished, is not kept in place of a better one.
 - **Nothing is deleted** while a join, a leave or a restore of the node is
   under way, while the cluster does not answer or lists no volumes, or while
   the database is short of a copy or has none in use on this node. A node

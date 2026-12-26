@@ -270,11 +270,13 @@ def not_healthy(kind: str, items: list[dict], disk: dict[str, dict[str, Path]]) 
 def of_use(kind: str, folder: Path) -> bool:
     """Whether there is something in it to fall back on, however new it is. A
     copy of the database that was cut off is none: the base backup writes
-    ``pg_control`` last, and ``backup_label`` goes when the copy starts."""
+    ``pg_control`` last, and ``backup_label`` goes when the copy starts. Of
+    the others an empty folder is none: a mirror nothing was uploaded to."""
     pgdata = folder / "pgdata"
-    return kind != DATABASE or (
-        (pgdata / "global" / "pg_control").is_file() and not (pgdata / "backup_label").exists()
-    )
+    if kind == DATABASE:
+        control = pgdata / "global" / "pg_control"
+        return control.is_file() and not (pgdata / "backup_label").exists()
+    return size(folder) > 0
 
 
 def last_write(folder: Path) -> float:
@@ -311,7 +313,8 @@ def mounted(folder: Path) -> bool:
     return not seen
 
 
-def size_mb(folder: Path) -> int:
+def size(folder: Path) -> int:
+    """What its files take on the disk, in bytes."""
     total = 0
     for root, _dirs, files in os.walk(folder):
         for name in files:
@@ -319,11 +322,11 @@ def size_mb(folder: Path) -> int:
                 total += os.lstat(os.path.join(root, name)).st_blocks * 512
             except OSError:
                 continue
-    return round(total / 1024 / 1024)
+    return total
 
 
 def in_mb(folder: Path) -> str:
-    return f"{folder.name} ({size_mb(folder)} MB)"
+    return f"{folder.name} ({round(size(folder) / 1024 / 1024)} MB)"
 
 
 def count(
