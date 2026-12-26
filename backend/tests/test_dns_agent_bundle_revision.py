@@ -172,6 +172,18 @@ PINNED_DIGESTS: dict[int, dict[str, str]] = {
         "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
         "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
     },
+    # 21 — an address entry with a zone index that names no interface is left
+    # out. These fixtures hold none.
+    21: {
+        "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
+        "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
+    },
+    # 22 — a blocklist row ending in a policy-zone trigger label is left out.
+    # These fixtures have no blocklist.
+    22: {
+        "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
+        "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
+    },
 }
 
 

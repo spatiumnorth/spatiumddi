@@ -38,6 +38,7 @@ import ipaddress
 import re
 from typing import Any
 
+from app.core.address_text import parse_address
 from app.core.dns_names import MAX_NAME_LEN, validate_fqdn
 
 __all__ = [
@@ -222,6 +223,15 @@ def _validate_element(
                 value=element,
             )
         return
+
+    # These lists match clients, so a zone index has no place in one, and
+    # ``ipaddress`` would take any text after its ``%`` (see address_text).
+    if "%" in body:
+        raise ViewValidationError(
+            f"'{body}': a zone index (%...) is not accepted here.",
+            field=field,
+            value=element,
+        )
 
     # An address or prefix. BIND 9 refuses a prefix with host bits set
     # (10.0.0.5/24, "address/prefix length mismatch") and one with a mask
@@ -604,10 +614,11 @@ def _validate_port(port: str, *, field: str, element: str) -> None:
 
 def _validate_ip(ip: str, *, field: str, element: str) -> None:
     try:
-        ipaddress.ip_address(ip)
+        parse_address(ip, zone_ok=True)
     except ValueError as exc:
+        reason = f" ({exc})" if "%" in ip else ""
         raise ViewValidationError(
-            f"'{ip}' is not an IP address.", field=field, value=element
+            f"'{ip}' is not an IP address{reason}.", field=field, value=element
         ) from exc
 
 

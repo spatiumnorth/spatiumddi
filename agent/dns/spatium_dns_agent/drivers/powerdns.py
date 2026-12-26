@@ -796,8 +796,13 @@ def _pdns_masters(entries: Any) -> list[str]:
                 continue
             port = int(port_s)
         try:
+            if "%" in host:
+                # pdns takes no zone index, and ``ipaddress`` takes any text
+                # after the ``%``.
+                raise ValueError(host)
             addr = ipaddress.ip_address(host)
         except ValueError:
+            log.warning("powerdns_server_entry_dropped", entry=text[:80])
             continue
         if port is None:
             out.append(str(addr))
@@ -895,6 +900,8 @@ def _axfr_grants(
                 dropped.append(token)
             continue
         try:
+            if "%" in token:
+                raise ValueError(token)
             cidrs.append(str(ipaddress.ip_network(token, strict=False)))
         except ValueError:
             dropped.append(token)

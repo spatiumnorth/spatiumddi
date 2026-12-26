@@ -300,6 +300,18 @@ def k3s_pinned() -> tuple[str | None, str | None]:
     return ip, iface
 
 
+def _plain(value: object) -> str:
+    """``value`` when it is text a profile line can hold as an address.
+
+    ``ipaddress`` takes any text after a ``%`` as a zone index, line breaks
+    included, so parsing alone does not make a value safe to write. No
+    interface here takes a zone index, so one is refused outright.
+    """
+    if not isinstance(value, str) or "%" in value or not value.isprintable():
+        raise ValueError(f"not a plain address: {value!r}")
+    return value
+
+
 def _net(text: object):
     try:
         return ipaddress.ip_interface(str(text)).network
@@ -394,7 +406,7 @@ def validate(interfaces: object) -> list[dict]:
         addrs = e.get("addresses") or []
         for a in addrs:
             try:
-                ipaddress.ip_interface(a)
+                ipaddress.ip_interface(_plain(a))
             except ValueError as exc:
                 raise Refused(f"{name}: bad address {a!r}") from exc
             net = ipaddress.ip_interface(a).network
@@ -406,10 +418,15 @@ def validate(interfaces: object) -> list[dict]:
             raise Refused(f"{name}: bad MTU {mtu!r}")
         for r in e.get("routes") or []:
             try:
-                dest = ipaddress.ip_network(r.get("destination"), strict=False)
-                ipaddress.ip_address(r.get("gateway"))
+                dest = ipaddress.ip_network(_plain(r.get("destination")), strict=False)
+                ipaddress.ip_address(_plain(r.get("gateway")))
             except (ValueError, AttributeError, TypeError) as exc:
                 raise Refused(f"{name}: bad route {r!r}") from exc
+            metric = r.get("metric")
+            if metric is not None and (
+                isinstance(metric, bool) or not isinstance(metric, int) or not 0 <= metric <= 65535
+            ):
+                raise Refused(f"{name}: bad route metric {metric!r}")
             if dest.prefixlen == 0:
                 raise Refused(f"{name}: a default route is not allowed on an additional interface")
             for other, owner in used:
@@ -461,6 +478,9 @@ def render(e: dict) -> str:
         else:
             lines.append("method=disabled")
         lines.append("")
+    # One setting per line: whatever got here, no value may start another.
+    if any("\n" in line or "\r" in line for line in lines):
+        raise Refused(f"{name}: a value holds a line break")
     return "\n".join(lines)
 
 

@@ -14,12 +14,17 @@ import hmac
 import secrets
 from datetime import UTC, datetime
 
+import structlog
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.address_text import parse_address
+from app.core.config_text import has_control_chars
 from app.core.crypto import decrypt_str
 from app.models.block_sync import NetworkBlock
 from app.models.firewall_feed import FirewallFeed
+
+logger = structlog.get_logger(__name__)
 
 
 def generate_feed_token() -> str:
@@ -49,6 +54,20 @@ def verify_feed_token(feed: FirewallFeed, presented: str | None) -> bool:
     return bool(actual) and hmac.compare_digest(actual, presented)
 
 
+def _is_one_line(kind: str, value: str) -> bool:
+    """Whether ``value`` is one entry of the feed: a firewall reads it line by
+    line. The door checks this; a row stored before it did is checked again."""
+    if has_control_chars(value):
+        return False
+    if kind != "ip":
+        return True
+    try:
+        parse_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 async def render_blocklist(db: AsyncSession, feed: FirewallFeed) -> str:
     """Render the feed body: the active ``NetworkBlock`` values of the feed's
     kind, deduped + sorted, one per line, trailing newline."""
@@ -63,6 +82,9 @@ async def render_blocklist(db: AsyncSession, feed: FirewallFeed) -> str:
         if not b.enabled:
             continue
         if b.expires_at is not None and b.expires_at <= now:
+            continue
+        if not _is_one_line(feed.kind, b.value):
+            logger.warning("firewall_feed_value_left_out", block_id=str(b.id))
             continue
         values.add(b.value)
     if not values:

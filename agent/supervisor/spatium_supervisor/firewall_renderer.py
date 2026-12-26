@@ -100,6 +100,10 @@ def _validated_cidrs(raw: list[Any]) -> list[str]:
         if not s:
             continue
         try:
+            if "%" in s:
+                # ``ipaddress`` takes any text after the ``%`` and gives it
+                # back; nft has no zone index.
+                raise ValueError("a zone index is not accepted")
             net = ipaddress.ip_network(s, strict=False)
         except (ValueError, TypeError) as exc:
             log.warning(

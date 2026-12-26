@@ -930,3 +930,22 @@ def test_a_changed_parent_brings_its_vlan_up_again_too(host):
         "spatium-netif-ens19",
         "spatium-netif-ens19.200",
     }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        # ``ipaddress`` takes any text after a ``%``, a line break included.
+        eth(addresses=["fe80::5%a\nplain/64"]),
+        eth(addresses=["fd00:9::5/64"], routes=[{"destination": "fd00:7::1%a\nplain", "gateway": "fd00:9::1"}]),
+        eth(addresses=["fd00:9::5/64"], routes=[{"destination": "fd00:7::/64", "gateway": "fd00:9::1%a\nplain"}]),
+        eth(addresses=["fd00:9::5/64"], routes=[{"destination": "fd00:7::/64", "gateway": "fd00:9::1%plain"}]),
+        eth(addresses=["10.9.0.5/24"], routes=[{"destination": "10.7.0.0/16", "gateway": "10.9.0.1", "metric": "5\nplain"}]),
+    ],
+)
+def test_text_the_host_cannot_write_as_one_setting_is_refused(host, bad):
+    proc = apply(host, [bad])
+    assert proc.returncode == 1
+    assert status(host)["state"] == "failed"
+    assert not list(host["nm"].glob("20-spatium-netif-*"))
+    assert nm_calls(host) == []

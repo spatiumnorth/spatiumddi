@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from ipaddress import ip_network
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
@@ -48,6 +47,7 @@ from app.api.v1.dns.router import NULLABLE_OPTION_FIELDS as _NULLABLE_OPTION_FIE
 from app.api.v1.dns.router import ServerOptionsUpdate as _ServerOptionsUpdate
 from app.api.v1.dns.router import TrustAnchorCreate as _TrustAnchorCreate
 from app.core import maintenance_mode
+from app.core.address_text import parse_network
 from app.core.config_text import has_control_chars, reject_control_chars
 from app.core.json_equality import json_equal
 from app.core.permissions import is_effective_superadmin
@@ -1781,7 +1781,7 @@ def _canonical_networks(v: list[str] | None) -> list[str] | None:
         if not s:
             continue
         try:
-            out.append(str(ip_network(s, strict=False)))
+            out.append(str(parse_network(s)))
         except ValueError as exc:
             raise ValueError(f"invalid CIDR or host: {raw!r} ({exc})") from exc
     return out
