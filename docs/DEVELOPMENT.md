@@ -253,7 +253,7 @@ entirely normal and scans as nothing.
 `make test` runs `python -m pytest -n auto` (pytest-xdist), one worker
 per CPU. Each worker **carves its own throwaway database** off the same
 Postgres instance — `spatiumddi_test_gw0`, `spatiumddi_test_gw1`, … — so
-the session-scoped schema reset and per-test `TRUNCATE` can't step on
+the session-scoped schema reset and per-test reset (`tests/_db_reset.py`) can't step on
 another worker's data. The non-xdist case (`pytest` with no `-n`) falls
 back to the unsuffixed base database name.
 
@@ -416,6 +416,16 @@ runs the suite. Anything that does not qualify falls through to the PR path
 above. Such a push run uploads
 `backend-skipped-tested-in-merge-queue-attempt-<n>`, and the release gate
 accepts the `merge_group` run itself as the full run of the tagged commit.
+
+A **release branch** has a merge queue of its own, so a push to
+`release/X.Y.Z` skips the shards in the same way, on a run from
+`gh-readonly-queue/release/X.Y.Z/` only. The PR-head path is for `main` only,
+and the release gate still accepts only the queue of `main`.
+
+In a merge group the `changes` job also runs `ruff check` before the shards
+start. Two PRs that each pass can break each other, for example when one
+removes a name that the other starts to use; the group then fails in a minute
+instead of after the whole suite.
 
 ### What a new endpoint needs
 
