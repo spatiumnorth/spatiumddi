@@ -17,7 +17,14 @@ from typing import Annotated, Any, Literal, NamedTuple, cast
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    Field,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import String, asc, desc, func, or_, select, text, tuple_
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import delete as sa_delete
@@ -105,6 +112,7 @@ from app.services.dns.ddns import (
     resolve_effective_ddns_for_block,
 )
 from app.services.dns.record_ops import purge_trashed_address_records
+from app.services.dns.signed_zone_ttl import capped_ttl
 from app.services.dns.sync_check import (
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
@@ -4216,6 +4224,10 @@ async def _sync_dns_record(
             target_zone_domain = target_zone.name.rstrip(".")
             target_fqdn = f"{owner}.{target_zone_domain}"
 
+            # #6541 — a signed zone takes the subnet's ddns_ttl only up to
+            # what named loads.
+            zone_ttl = await capped_ttl(db, target_zone, ttl)
+
             existing = existing_by_zone.get(desired_zone_id)
             if existing is not None and existing.id in skip_existing:
                 forward_published = True
@@ -4256,7 +4268,7 @@ async def _sync_dns_record(
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
-                    ttl=ttl,
+                    ttl=zone_ttl,
                     auto_generated=True,
                     ip_address_id=ip.id,
                     created_by_user_id=ip.created_by_user_id,
@@ -4274,7 +4286,7 @@ async def _sync_dns_record(
                     owner,
                     forward_rtype,
                     str(ip.address),
-                    ttl,
+                    zone_ttl,
                     ip=ip,
                     stamped_record_id=new_rec.id,
                 )
@@ -4322,7 +4334,7 @@ async def _sync_dns_record(
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
-                    ttl=ttl,
+                    ttl=zone_ttl,
                     auto_generated=True,
                     ip_address_id=ip.id,
                     created_by_user_id=ip.created_by_user_id,
@@ -4339,7 +4351,7 @@ async def _sync_dns_record(
                     owner,
                     forward_rtype,
                     str(ip.address),
-                    ttl,
+                    zone_ttl,
                     ip=ip,
                     stamped_record_id=new_rec.id,
                 )
@@ -4413,9 +4425,9 @@ async def _sync_dns_record(
                     )
                 # #3776 — the DDNS path owns the TTL of its records: a
                 # changed effective ddns_ttl reaches an existing record too.
-                ttl_changed = enforce_ttl and existing.ttl != ttl
+                ttl_changed = enforce_ttl and existing.ttl != zone_ttl
                 if ttl_changed:
-                    existing.ttl = ttl
+                    existing.ttl = zone_ttl
                 if name_changed:
                     existing.name = owner
                     existing.fqdn = target_fqdn
@@ -4602,6 +4614,8 @@ async def _sync_dns_record(
         ptr_name = rev_pointer_full[: -(len(rev_zone_name) + 1)]
     ptr_value = fqdn + "."
 
+    ptr_ttl = await capped_ttl(db, rev_zone, ttl)  # #6541, as on the forward side
+
     result = await db.execute(
         select(DNSRecord).where(
             DNSRecord.ip_address_id == ip.id,
@@ -4655,14 +4669,14 @@ async def _sync_dns_record(
             fqdn=rev_pointer_full,
             record_type="PTR",
             value=ptr_value,
-            ttl=ttl,
+            ttl=ptr_ttl,
             auto_generated=True,
             ip_address_id=ip.id,
             created_by_user_id=ip.created_by_user_id,
         )
         db.add(ptr_rec)
         ip.reverse_zone_id = rev_zone.id
-        await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ttl)
+        await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ptr_ttl)
     else:
         for record in existing_ptr:
             if record.id in skip_existing:
@@ -4692,14 +4706,14 @@ async def _sync_dns_record(
                     fqdn=rev_pointer_full,
                     record_type="PTR",
                     value=ptr_value,
-                    ttl=ttl,
+                    ttl=ptr_ttl,
                     auto_generated=True,
                     ip_address_id=ip.id,
                     created_by_user_id=ip.created_by_user_id,
                 )
                 db.add(new_ptr)
                 ip.reverse_zone_id = rev_zone.id
-                await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ttl)
+                await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ptr_ttl)
             else:
                 old_ptr_name, old_ptr_value = record.name, record.value
                 name_changed = old_ptr_name != ptr_name
@@ -4724,9 +4738,9 @@ async def _sync_dns_record(
                     )
                     await db.delete(record)
                     continue
-                ttl_changed = enforce_ttl and record.ttl != ttl  # #3776
+                ttl_changed = enforce_ttl and record.ttl != ptr_ttl  # #3776
                 if ttl_changed:
-                    record.ttl = ttl
+                    record.ttl = ptr_ttl
                 record.name = ptr_name
                 record.fqdn = rev_pointer_full
                 if value_changed:
@@ -4887,6 +4901,15 @@ def _validate_ddns_policy_optional(v: str | None) -> str | None:
             f"ddns_hostname_policy must be one of: {', '.join(sorted(_DDNS_POLICIES))}"
         )
     return v
+
+
+def _no_zone_index(values: list[str] | None) -> list[str] | None:
+    """A subnet's resolvers reach router advertisements as written, so an
+    address with a zone index is refused (see ``app.core.address_text``)."""
+    for value in values or []:
+        if "%" in value:
+            raise ValueError(f"{value!r}: a zone index (%...) is not accepted here")
+    return values
 
 
 class IPSpaceCreate(BaseModel):
@@ -5235,7 +5258,7 @@ class SubnetCreate(BaseModel):
     # (spatiumddi#1066).
     dns_group_id: uuid.UUID | None = None
     skip_reverse_zone: bool = False
-    dns_servers: list[str] | None = None
+    dns_servers: Annotated[list[str] | None, AfterValidator(_no_zone_index)] = None
     domain_name: str | None = None
     tags: dict[str, Any] = {}
     custom_fields: dict[str, Any] = {}
@@ -5414,7 +5437,7 @@ class SubnetUpdate(BaseModel):
     vlan_ref_id: uuid.UUID | None = None
     gateway: str | None = None
     status: str | None = None
-    dns_servers: list[str] | None = None
+    dns_servers: Annotated[list[str] | None, AfterValidator(_no_zone_index)] = None
     domain_name: str | None = None
     tags: dict[str, Any] | None = None
     custom_fields: dict[str, Any] | None = None
