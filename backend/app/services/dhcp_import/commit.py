@@ -432,9 +432,9 @@ def fix_lease_times(scopes: list[ImportedScope]) -> list[str]:
             continue
         scope.lease_time, scope.min_lease_time, scope.max_lease_time = lease, low, high
         warnings.append(
-            f"{scope.subnet_cidr}: lease times {_lease_text(*before)} cannot be stored "
-            "(they are out of order or without end, and Kea refuses its whole "
-            f"configuration for such a set): imported with {_lease_text(lease, low, high)}."
+            f"{scope.subnet_cidr}: {_lease_text(*before)} cannot be stored (Kea refuses its "
+            "whole configuration for lease times that are out of order or without end): "
+            f"imported with {_lease_text(lease, low, high)}."
         )
     return warnings
 
