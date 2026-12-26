@@ -43,6 +43,7 @@ from app.services.dns.record_ops import (
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.server_move import powerdns_zone_type_refusal
 from app.services.dns.zone_apex import apex_name_length_error
+from app.services.dns.zone_synthesis import synthesised_zone_error
 from app.services.dns_io.diff import RecordChange, ZoneDiff, apply_cname_rule, diff_records
 from app.services.dns_io.parser import ParsedRecord
 from app.services.dns_io.spreadsheet import managed_by
@@ -196,8 +197,8 @@ async def plan_overwrite(
     refused = refused_records or {}
     summary = OverwriteSummary()
     empty = OverwritePlan(summary, ZoneDiff(), {}, [])
-    if zone.tailscale_tenant_id is not None or zone.netbird_instance_id is not None:
-        summary.refusal = "the zone is maintained by an integration, which would undo the change"
+    if (synthesised := synthesised_zone_error(zone, "import")) is not None:
+        summary.refusal = synthesised
         return empty
 
     signed = bool(zone.dnssec_enabled) and (
