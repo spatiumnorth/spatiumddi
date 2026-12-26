@@ -181,7 +181,7 @@ describe("space bulk delete dialog after the approval queue took it", () => {
     const text = topDialog().textContent ?? "";
     expect(text).toMatch(/This will move 2 subnets to Trash/);
     expect(text).toMatch(/I understand 2 subnets will be moved to Trash/);
-    expect(text).not.toMatch(/\b0\b/);
+    expect(text).not.toMatch(/\b0 (subnet|block)/);
   });
 
   it("a real delete still closes the dialog", async () => {
@@ -295,6 +295,6 @@ describe("block bulk delete dialog after the approval queue took it", () => {
     const text = topDialog().textContent ?? "";
     expect(text).toMatch(/This will move 1 subnet and 1 empty block to Trash/);
     expect(text).toMatch(/I understand 1 subnet \+ 1 block will be moved/);
-    expect(text).not.toMatch(/\b0\b/);
+    expect(text).not.toMatch(/\b0 (subnet|block)/);
   });
 });

@@ -78,6 +78,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pre_body_auth import header_only
+from app.api.stepup import require_local_password
 from app.api.v1.appliance.cluster import VarDiskFinding
 from app.config import settings
 from app.core.address_text import parse_address, parse_network
@@ -4357,6 +4358,8 @@ async def _supervisor_heartbeat(
         # the ssh plane could disagree about whether SSH is restricted.
         ssh_scope_cidrs=(effective_ssh_scope(cfg_row) if cfg_row else []),
         firewall_logging_enabled=(bool(cfg_row.firewall_logging_enabled) if cfg_row else False),
+        mgmt_cidrs=firewall_mgmt_cidrs(row),
+        vip_cidrs=firewall_vip_cidrs(metallb_vip),
     )
     # Persist the rendered hash so 2d's apply-stalled alarm + the Fleet drift
     # chip can compare it against the runner's reported applied_hash. Only
@@ -4543,6 +4546,25 @@ def _runs_apiserver(row: Appliance) -> bool:
     )
 
 
+def firewall_mgmt_cidrs(row: Appliance) -> list[str]:
+    """Networks of the appliance's primary (management) interface, from the
+    inventory its supervisor reports. Backs the firewall overlay's ``mgmt``
+    source. Empty until the node has reported an inventory; a rule scoped to
+    ``mgmt`` then renders nothing and Preview says so."""
+    from app.services.appliance.netif import management_networks  # noqa: PLC0415
+
+    return management_networks(row.cluster_health)
+
+
+def firewall_vip_cidrs(control_plane_vip: str) -> list[str]:
+    """The control-plane VIP as a host CIDR; backs the overlay's ``vip`` source."""
+    try:
+        addr = ipaddress.ip_address((control_plane_vip or "").strip())
+    except ValueError:
+        return []
+    return [f"{addr}/{128 if addr.version == 6 else 32}"]
+
+
 async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
     """The per-node inputs the #285 fleet-firewall merge consumes — reproduced
     from the heartbeat's own derivation (same ``_build_role_assignment`` /
@@ -4569,6 +4591,10 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
         # fallback renderer needs the same input the server-authoritative
         # render used, or the two would disagree about the floor.
         "ssh_scope_cidrs": (effective_ssh_scope(cfg_row) if cfg_row else []),
+        # Sources for the overlay's ``mgmt`` / ``vip`` kinds; the heartbeat
+        # passes the same two lists, so Preview / Effective match it.
+        "mgmt_cidrs": firewall_mgmt_cidrs(row),
+        "vip_cidrs": firewall_vip_cidrs((cfg_row.control_plane_vip or "") if cfg_row else ""),
     }
 
 
@@ -5429,33 +5455,18 @@ async def delete_appliance(
     Requires the operator's current password — UI mis-click guard
     even with the per-row Delete button + checkbox.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # `error_detail` is the column; `error_message=` raised
-                # TypeError at construction, so the DENIAL path itself
-                # answered 500 — every wrong-password delete attempt, ever.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
@@ -5666,31 +5677,18 @@ async def permanent_delete_appliance(
     invoked by the retention sweep when ``revoked_at`` is older than
     the retention window.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.permanent_delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # Same construction defect as delete_appliance above.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.permanent_delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
