@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from ipaddress import ip_network
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
@@ -48,6 +47,7 @@ from app.api.v1.dns.router import NULLABLE_OPTION_FIELDS as _NULLABLE_OPTION_FIE
 from app.api.v1.dns.router import ServerOptionsUpdate as _ServerOptionsUpdate
 from app.api.v1.dns.router import TrustAnchorCreate as _TrustAnchorCreate
 from app.core import maintenance_mode
+from app.core.address_text import parse_network
 from app.core.config_text import has_control_chars, reject_control_chars
 from app.core.json_equality import json_equal
 from app.core.permissions import is_effective_superadmin
@@ -60,7 +60,7 @@ from app.services.ai.operations import (
     register,
 )
 from app.services.appliance.syslog import validate_syslog_filter, validate_syslog_host
-from app.services.dns import dnssec_policy_support
+from app.services.dns import dnssec_policy_support, signed_zone_ttl
 
 # Re-declared here (tiny) rather than imported from the routers, so this
 # module doesn't drag the whole router import graph in at load time.
@@ -1131,6 +1131,10 @@ async def _preview_sign_zone_dnssec(
         )
         if msg:
             return PreviewResult(ok=False, detail=msg)
+    # #6541 — the REST sign endpoint's refusal; apply meets it at flush.
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        return PreviewResult(ok=False, detail=refusal)
     return PreviewResult(
         ok=True,
         detail="ready",
@@ -1146,6 +1150,9 @@ async def _apply_sign_zone_dnssec(
     from app.services.dns.record_ops import enqueue_dnssec_op  # noqa: PLC0415
 
     zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_sign")
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        raise ValueError(refusal)
     if args.policy_id is not None:
         pol = await db.get(DNSSECPolicy, args.policy_id)
         if pol is None:
@@ -1781,7 +1788,7 @@ def _canonical_networks(v: list[str] | None) -> list[str] | None:
         if not s:
             continue
         try:
-            out.append(str(ip_network(s, strict=False)))
+            out.append(str(parse_network(s)))
         except ValueError as exc:
             raise ValueError(f"invalid CIDR or host: {raw!r} ({exc})") from exc
     return out

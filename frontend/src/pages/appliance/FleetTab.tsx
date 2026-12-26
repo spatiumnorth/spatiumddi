@@ -62,6 +62,7 @@ import { BlocklistCoverageWarning } from "@/components/dns/BlocklistCoverageWarn
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { RebootUpgradeNotice } from "./RebootUpgradeNotice";
 import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
 import { caKeyUnreadable } from "./caKeyUnreadable";
 import { ReauthFields } from "@/components/ReauthFields";
@@ -329,6 +330,13 @@ const REVOKE_BLOCKED_REASON =
   "Demote this node from the control-plane cluster first (Manage control plane cluster…) before revoking.";
 function canRevokeRow(row: ApplianceRow): boolean {
   return !isControlPlaneRow(row);
+}
+
+// A refusal the password field itself should show: a wrong password (403),
+// the attempt limit (429, which names the wait) or the limiter being
+// unavailable (503).
+function isPasswordStepRefusal(status: number | undefined): boolean {
+  return status === 403 || status === 429 || status === 503;
 }
 
 // #590 — is this row pinned in a cluster transition that will never
@@ -1025,13 +1033,15 @@ export function FleetTab({
       const e = err as {
         response?: { status?: number; data?: { detail?: string } };
       };
-      if (e?.response?.status === 403) {
+      if (isPasswordStepRefusal(e?.response?.status)) {
         // The response alone, so a 403 without a detail still says why
         // instead of axios's "Request failed with status code 403".
         setDeletePwError(
           formatApiError(
             { response: e.response },
-            "Current password incorrect.",
+            e?.response?.status === 403
+              ? "Current password incorrect."
+              : "Delete failed. Try again.",
           ),
         );
       } else {
@@ -1080,11 +1090,13 @@ export function FleetTab({
       const e = err as {
         response?: { status?: number; data?: { detail?: string } };
       };
-      if (e?.response?.status === 403) {
+      if (isPasswordStepRefusal(e?.response?.status)) {
         setPermanentDeletePwError(
           formatApiError(
             { response: e.response },
-            "Current password incorrect.",
+            e?.response?.status === 403
+              ? "Current password incorrect."
+              : "Permanent delete failed. Try again.",
           ),
         );
       } else {
@@ -6787,12 +6799,11 @@ function ApplianceOsUpgradeSection({
                 this up on its next heartbeat (≤ 30 s) and the host will drop
                 offline for ~30–60 s while it restarts.
               </p>
-              {row.last_upgrade_state === "in-flight" && (
-                <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
-                  An OS upgrade is running on this node. Rebooting now stops it,
-                  and you will have to schedule it again.
-                </p>
-              )}
+              <RebootUpgradeNotice
+                state={
+                  row.last_upgrade_state === "in-flight" ? "running" : "idle"
+                }
+              />
               <p className="mt-2 text-xs text-muted-foreground">
                 Use sparingly. Service containers will be brought back up by the
                 supervisor on the next boot.

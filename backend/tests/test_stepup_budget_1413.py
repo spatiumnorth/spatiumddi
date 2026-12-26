@@ -40,14 +40,24 @@ def _budget(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
             raise StepupThrottleUnavailable
         return bool(state["blocked"])
 
-    async def _record(user_id: object) -> None:
+    async def _claim(user_id: object) -> str | None:
+        if state["down"]:
+            raise StepupThrottleUnavailable
+        if state["blocked"]:
+            return None
         state["failures"].append(user_id)  # type: ignore[union-attr]
+        return "claim"
+
+    async def _settle(user_id: object, _claim_id: str, *, wrong: bool) -> None:
+        if not wrong:
+            state["failures"].remove(user_id)  # type: ignore[union-attr]
 
     async def _left(_user_id: object) -> int:
         return 300
 
     monkeypatch.setattr(stepup, "stepup_password_blocked", _blocked)
-    monkeypatch.setattr(stepup, "record_stepup_password_failure", _record)
+    monkeypatch.setattr(stepup, "claim_stepup_attempt", _claim)
+    monkeypatch.setattr(stepup, "settle_stepup_attempt", _settle)
     monkeypatch.setattr(stepup, "stepup_block_seconds_left", _left)
     return state
 
@@ -181,7 +191,7 @@ def _reverify_callers() -> dict[str, Path]:
 def test_no_reveal_checks_the_operator_outside_the_shared_step_up() -> None:
     """A new reveal that calls ``reverify_operator`` itself skips the budget,
     which is how the seven #1413 fixed came to exist. The break-glass is the
-    one exception, and it must still pass the shared budget gate."""
+    one exception, and it must still claim from the shared budget."""
     callers = _reverify_callers()
     assert set(callers) == {"stepup.py", "v1/admin/feature_modules.py"}, sorted(callers)
-    assert "refuse_if_stepup_blocked(" in callers["v1/admin/feature_modules.py"].read_text()
+    assert "stepup_attempt(" in callers["v1/admin/feature_modules.py"].read_text()

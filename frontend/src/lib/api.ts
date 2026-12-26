@@ -77,6 +77,15 @@ function createClient(): AxiosInstance {
     return path.includes("/auth/login") || path.includes("/auth/refresh");
   }
 
+  // Factory reset answers 401 for a wrong password. That is not an expired
+  // token either: resubmitting it would count one typo twice against the
+  // account's attempt limit.
+  function isWrongPasswordAnswer(err: AxiosError): boolean {
+    const detail = (err.response?.data as { detail?: unknown } | undefined)
+      ?.detail;
+    return detail === "password does not match this user's account";
+  }
+
   function forceLogin(): void {
     setAccessToken(null);
     // Skip redirect if we're already on /login so the user doesn't
@@ -100,7 +109,8 @@ function createClient(): AxiosInstance {
       // double-charge the lockout/audit budget.
       if (
         err.response?.status === 401 &&
-        isCredentialEndpoint(originalRequest?.url)
+        (isCredentialEndpoint(originalRequest?.url) ||
+          isWrongPasswordAnswer(err))
       ) {
         return Promise.reject(err);
       }
@@ -677,6 +687,8 @@ export interface DnsSyncSummary {
   missing: number;
   mismatched: number;
   stale: number;
+  /** Names held by a CNAME (the preview's ``blocked``), counted in ``total``. */
+  blocked?: number;
   total: number;
   has_drift: boolean;
   /** #6134 — not part of ``total``; see ``DnsSyncPreview.held_back``. */
@@ -860,7 +872,19 @@ export interface SubnetReconciliation {
   network: string;
   generated_at: string;
   stale_minutes: number;
+  /** When a sweep last finished. */
   last_discovery_at: string | null;
+  /** The latest sweep, when it did not finish (#6268). */
+  unfinished_sweep?: {
+    at: string;
+    reason:
+      | "running"
+      | "interrupted"
+      | "do_not_probe"
+      | "discovery_disabled"
+      | "subnet_missing"
+      | "subnet_resized";
+  } | null;
   /** Addresses the latest sweep could not ping (#6038). */
   not_probed: number;
   counts: {
@@ -3611,7 +3635,8 @@ export interface RestoreDrillReadinessTarget {
   /** #989 — a write-only destination cannot be read back. */
   write_only: boolean;
   /**
-   * Why this target cannot be drilled at all, or null when it can.
+   * Why this target cannot be drilled at all (write-only, or the install
+   * cannot make the drill's database account), or null when it can.
    * Non-null forces `verified` false: an unverifiable backup is an
    * unknown, not a pass.
    */
@@ -6655,6 +6680,8 @@ export interface DNSZone {
   // reconciler. The UI shows a read-only badge and disables edit /
   // delete controls on the zone + its records.
   tailscale_tenant_id: string | null;
+  // The same for a zone synthesised by the NetBird reconciler.
+  netbird_instance_id?: string | null;
   // Logical ownership (issue #91). NULL = unassigned.
   customer_id: string | null;
   // #986 — TLD scope of the zone name. Optional in the type because the
@@ -8742,6 +8769,9 @@ export interface DHCPImportCommitScope {
   error: string | null;
   addresses_kept?: string[];
   addresses_freed?: string[];
+  addresses_removed?: string[];
+  pools_removed?: number;
+  reservations_removed?: number;
   is_active?: boolean | null;
 }
 
@@ -8757,6 +8787,25 @@ export interface DHCPImportCommitResult {
   total_subnets_created: number;
   total_pools_created: number;
   total_reservations_created: number;
+  total_addresses_removed?: number;
+}
+
+/** One import commit, running or ended (#6152). */
+export interface DHCPImportRun {
+  run_id: string;
+  status: "running" | "succeeded" | "completed_with_errors" | "failed";
+  source: DHCPImportSource;
+  target_group_id: string;
+  requested_by: string;
+  created_at: string;
+  finished_at: string | null;
+  scopes_total: number;
+  scopes_done: number;
+  current_scope: string | null;
+  reservations_total: number;
+  reservations_done: number;
+  error: string | null;
+  result: DHCPImportCommitResult | null;
 }
 
 export interface WindowsDHCPServerOption {
@@ -8789,10 +8838,6 @@ export const dhcpImportApi = {
       .post<DHCPImportPreview>("/dhcp/import/kea/preview", fd, MULTIPART)
       .then((r) => r.data);
   },
-  keaCommit: (body: DHCPImportCommitBody) =>
-    api
-      .post<DHCPImportCommitResult>("/dhcp/import/kea/commit", body)
-      .then((r) => r.data),
 
   // ISC — dhcpd.conf file upload.
   iscPreview: (file: File, target_group_id: string, ipam_space_id?: string) => {
@@ -8804,10 +8849,6 @@ export const dhcpImportApi = {
       .post<DHCPImportPreview>("/dhcp/import/isc/preview", fd, MULTIPART)
       .then((r) => r.data);
   },
-  iscCommit: (body: DHCPImportCommitBody) =>
-    api
-      .post<DHCPImportCommitResult>("/dhcp/import/isc/commit", body)
-      .then((r) => r.data),
 
   // Windows DHCP — server-side live pull.
   windowsServers: () =>
@@ -8822,10 +8863,22 @@ export const dhcpImportApi = {
     api
       .post<DHCPImportPreview>("/dhcp/import/windows/preview", body)
       .then((r) => r.data),
-  windowsCommit: (body: DHCPImportCommitBody) =>
-    api
-      .post<DHCPImportCommitResult>("/dhcp/import/windows/commit", body)
-      .then((r) => r.data),
+  // Commit any of the three sources. It runs in the background: the answer is
+  // the run to follow. (An api that does not know ``background`` answers with
+  // the result itself.)
+  commit: (source: DHCPImportSource, body: DHCPImportCommitBody) => {
+    const path = { kea: "kea", isc_dhcp: "isc", windows_dhcp: "windows" }[
+      source
+    ];
+    return api
+      .post<
+        DHCPImportRun | DHCPImportCommitResult
+      >(`/dhcp/import/${path}/commit`, { ...body, background: true })
+      .then((r) => r.data);
+  },
+  runs: () => api.get<DHCPImportRun[]>("/dhcp/import/runs").then((r) => r.data),
+  run: (runId: string) =>
+    api.get<DHCPImportRun>(`/dhcp/import/runs/${runId}`).then((r) => r.data),
 };
 
 // ── NetBox read-only one-shot IPAM importer (issue #36) ─────────────────
@@ -9894,7 +9947,8 @@ export interface DHCPServer {
   // Driver runs from the control plane without a co-located agent
   // (windows_dhcp). Drives lease-pull visibility.
   is_agentless: boolean;
-  // Driver only supports reads — UI hides config-push actions.
+  // Driver takes no whole-config push — UI hides Force Sync. Not "read-only":
+  // windows_dhcp is still written to as scopes are saved (#6201).
   is_read_only: boolean;
   // Non-secret FortiGate VDOM echoed back for cloud drivers so the edit
   // modal can show / change it without re-entering the token. Null for
@@ -10561,7 +10615,8 @@ export const dhcpApi = {
       .then((r) => r.data),
   testWindowsCredentials: (body: {
     host: string;
-    credentials?: WindowsDHCPCredentials;
+    // Partial with ``server_id``: the stored credential fills the rest.
+    credentials?: Partial<WindowsDHCPCredentials>;
     server_id?: string;
   }) =>
     api
@@ -13861,6 +13916,7 @@ export interface FirewallEffective {
   applied_status: string | null;
   base_conf_marker: string | null;
   drift: boolean;
+  warnings: FirewallPreviewWarning[];
 }
 
 export interface FirewallPreviewWarning {
@@ -16253,6 +16309,9 @@ export interface ApplianceSystemInfo {
   reboot_pending_from_host: boolean;
   reboot_scheduled: boolean;
   reboot_in_progress?: boolean;
+  /** #6238 — that node is writing an OS upgrade to its other slot. null:
+   *  the host state could not be read. */
+  upgrade_running?: boolean | null;
   // #3008 — the node the reboot fields describe (the api pod's own node);
   // null off-appliance.
   node?: string | null;
@@ -19160,6 +19219,10 @@ export interface NmapSummary {
    *  expanded to multiple hosts). The single-host fields above mirror
    *  the first entry. */
   hosts: NmapHostResult[] | null;
+  /** nmap's own count of the addresses it finished with; ``hosts`` has no
+   *  entry for a silent one. Absent / null for a scan stored before this was
+   *  recorded, or one nmap did not finish writing. */
+  host_counts?: { up: number; down: number; total: number } | null;
 }
 
 export interface NmapScanRead {
@@ -19246,6 +19309,8 @@ export const nmapApi = {
         bumped: number;
         refreshed: number;
         skipped_no_subnet: number;
+        /** Listed as up by a ``-Pn`` scan without having answered. */
+        skipped_no_reply: number;
         skipped_addresses: string[];
         /** Hosts inside subnets of several IP spaces, skipped because no
          *  space was chosen (#2577). */

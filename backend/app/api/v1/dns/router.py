@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
-import ipaddress
 import json
 import re
 import uuid
@@ -56,6 +56,7 @@ from app.api.pagination import (
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
 from app.api.v1._common import WinRMSettings, verify_tls_from_blob, winrm_settings_from_blob
 from app.config import settings
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import (
     appliance_channel,
     collect_wake,
@@ -172,6 +173,7 @@ from app.services.dns import (
     dnssec_policy_support,
     dnssec_signers,
     option_support,
+    signed_zone_ttl,
     technitium_api_apex,
     technitium_api_scope,
 )
@@ -1827,7 +1829,8 @@ def resolved_zone_kind(name: str, kind: str | None, zone_type: str) -> str:
 
 def _validate_masters_format(v: list[str] | None) -> list[str]:
     """Validate each ``masters`` entry is a bare IP or ``ip@port`` — the only
-    shapes the BIND9 ``masters { ... };`` renderer accepts. Rejects anything
+    shapes the BIND9 ``masters { ... };`` renderer accepts; a zone index
+    (``%eth0``) only on a link-local address. Rejects anything
     carrying named-config metacharacters (``;`` ``{`` ``}`` whitespace, etc.)
     so a crafted value can't be injected into the rendered server config
     (issue #336 — config-injection hardening)."""
@@ -1838,10 +1841,11 @@ def _validate_masters_format(v: list[str] | None) -> list[str]:
             continue
         host, sep, port = entry.partition("@")
         try:
-            ipaddress.ip_address(host)
+            parse_address(host, zone_ok=True)
         except ValueError as exc:
+            reason = f": {exc}" if "%" in host else ""
             raise ValueError(
-                f"master {entry!r} must be a bare IPv4/IPv6 address (optionally 'ip@port')"
+                f"master {entry!r} must be a bare IPv4/IPv6 address (optionally 'ip@port'){reason}"
             ) from exc
         if sep and (not (port.isascii() and port.isdigit()) or not (1 <= int(port) <= 65535)):
             raise ValueError(f"master {entry!r}: port must be an integer in 1..65535")
@@ -2277,6 +2281,8 @@ class ZoneResponse(BaseModel):
     # disable edit/delete controls; the API enforces it on the
     # write paths regardless of UI state.
     tailscale_tenant_id: uuid.UUID | None = None
+    # The same for a NetBird zone (#6558: the UI offers no scheduled change).
+    netbird_instance_id: uuid.UUID | None = None
     customer_id: uuid.UUID | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
@@ -3978,6 +3984,7 @@ async def test_windows_credentials_endpoint(
         stored Fernet-encrypted credentials are decrypted and used.
     """
     if body.credentials is not None:
+        host = body.host
         creds = body.credentials.model_dump(exclude_none=True)
         if not creds.get("username") or not creds.get("password"):
             # Partial patch (e.g. transport-only) → merge with stored
@@ -4012,12 +4019,12 @@ async def test_windows_credentials_endpoint(
             )
             existing.update(creds)
             creds = existing
+            host = host or srv.host
         creds.setdefault("transport", "ntlm")
         creds.setdefault("use_tls", False)
         creds.setdefault("verify_tls", False)
         # #426: HTTPS WinRM listens on 5986, not 5985 — derive from use_tls.
         creds.setdefault("winrm_port", 5986 if creds.get("use_tls") else 5985)
-        host = body.host
     elif body.server_id is not None:
         srv = await db.get(DNSServer, body.server_id)
         if srv is None:
@@ -4038,6 +4045,8 @@ async def test_windows_credentials_endpoint(
             detail="Provide either 'credentials' (dry-run) or 'server_id' (stored)",
         )
 
+    if not host:
+        raise HTTPException(status_code=400, detail="host is required")
     ok, msg = await test_winrm_credentials(host, creds)
     return TestResult(ok=ok, message=msg)
 
@@ -8209,6 +8218,7 @@ async def update_zone(
     # row — so an operator can't flip a zone to secondary without masters,
     # nor empty the masters on an existing secondary.
     _refuse_superadmin_zone_fields(current_user, changes, zone)
+    _refuse_bound_token_zone_move(current_user, changes, zone)
     # #2075 — a Primary NS that is not a host name makes BIND refuse the zone.
     # Only a changed value is held to it (the #1784 / #1310 rule): the Edit
     # dialog and a GET-then-PUT client re-send the stored value on every save,
@@ -8603,7 +8613,7 @@ class UpdateAclEntryIn(BaseModel):
             try:
                 # Normalise + validate. strict=False accepts host bits set
                 # (a bare host becomes /32 or /128).
-                self.ip_cidr = str(ipaddress.ip_network(self.ip_cidr, strict=False))
+                self.ip_cidr = str(parse_network(self.ip_cidr))
             except ValueError as exc:
                 raise ValueError(f"invalid ip_cidr: {exc}") from exc
         return self
@@ -9635,8 +9645,12 @@ async def sign_zone_dnssec(
     immediately.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "DNSSEC-sign")
+    _reject_if_synthesised_zone(zone, "dnssec_sign")
     await _check_driver_gated_operation("dnssec_sign", group_id, db)
+    # #6541 — also on a re-sign, which the flush check does not see.
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
     zone.dnssec_enabled = True
     # Policy semantics: field present + value → set; field present + null →
     # reset to BIND's built-in ``default``; field omitted → leave unchanged
@@ -9687,7 +9701,7 @@ async def unsign_zone_dnssec(
     resolvers — this endpoint does NOT walk the parent zone for them.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "DNSSEC-unsign")
+    _reject_if_synthesised_zone(zone, "dnssec_unsign")
     await _flip_dnssec_off(db, zone)
     db.add(
         AuditLog(
@@ -9728,7 +9742,7 @@ async def rollover_zone_dnssec_key(
     key set back on its next sync. The zone must already be signed.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "DNSSEC-rollover")
+    _reject_if_synthesised_zone(zone, "dnssec_rollover")
     if not zone.dnssec_enabled:
         raise HTTPException(status_code=409, detail="Zone is not DNSSEC-signed")
     await _check_driver_gated_operation("dnssec_rollover", group_id, db)
@@ -10585,6 +10599,9 @@ async def _classify_one_template_record(
         )
         await _check_driver_gated_record_type(rec.record_type, zone.group_id, db)
         await _check_driver_refusals([(rec.record_type, rec.value, rec.ttl)], zone.group_id, db)
+        refusal = await signed_zone_ttl.record_refusal(db, zone, rec.name, rec.record_type, rec.ttl)
+        if refusal is not None:
+            return "unsupported", refusal, None
     except HTTPException as exc:
         return "unsupported", str(exc.detail), None
     same = await find_identical_record(
@@ -10669,7 +10686,7 @@ async def apply_template_preview(
 ) -> ApplyTemplatePreview:
     """What applying a template to this zone would do. Writes nothing."""
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
     template, classified = await _classify_template_for_zone(db, zone, body, current_user)
     return _template_preview(zone, template, classified)
@@ -10693,7 +10710,7 @@ async def apply_template(
     operation. Re-applying writes nothing twice: a record the zone already
     holds is ``present`` and skipped."""
     zone = await _require_zone(group_id, zone_id, db, current_user, lock="write")
-    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
     template, classified = await _classify_template_for_zone(db, zone, body, current_user)
     blocked = [i for i, _ in classified if i.status in ("conflict", "unsupported")]
@@ -10772,7 +10789,7 @@ async def get_delegation_preview(
         )
     # The preview reads the parent's records and the apply writes them: a
     # zone-bound token must be bound to the parent as well as the child.
-    _enforce_zone_token_scope(current_user, parent.id)
+    _enforce_zone_token_scope(current_user, parent.id, "read")
     preview = await compute_delegation(db, parent, child)
     return DelegationPreviewResponse.model_validate(
         {"has_parent": True, **preview_to_dict(preview)}
@@ -10809,7 +10826,7 @@ async def apply_delegation(
             status_code=404,
             detail=f"No parent zone found in this group for {child.name.rstrip('.')}",
         )
-    _enforce_zone_token_scope(current_user, parent.id)
+    _enforce_zone_token_scope(current_user, parent.id, "write")
     reason = unauthored_parent_reason(parent)
     if reason is not None:
         raise HTTPException(status_code=409, detail=reason)
@@ -11615,7 +11632,7 @@ async def list_records(
     caller who may read the zone itself; a record-only reader gets null.
     """
     zone = await _require_zone(group_id, zone_id, db)
-    _enforce_zone_token_scope(_, zone_id)
+    _enforce_zone_token_scope(_, zone_id, "read")
     stmt = select(DNSRecord).where(DNSRecord.zone_id == zone_id)
     if record_type:
         stmt = stmt.where(func.upper(DNSRecord.record_type) == record_type.upper())
@@ -11906,8 +11923,8 @@ async def create_record(
     current_user: CurrentUser,
 ) -> DNSRecord:
     zone = await _require_zone(group_id, zone_id, db, lock="write")
-    _enforce_zone_token_scope(current_user, zone_id)
-    _reject_if_synthesised_zone(zone, "add records to")
+    _enforce_zone_token_scope(current_user, zone_id, "write")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
     await _require_superadmin_for_lua(
         db, current_user, [body.record_type], what="create a LUA record"
@@ -12028,7 +12045,7 @@ async def update_record(
     current_user: CurrentUser,
 ) -> DNSRecord:
     record = await _require_record(group_id, zone_id, record_id, db, lock=True)
-    _enforce_zone_token_scope(current_user, zone_id)
+    _enforce_zone_token_scope(current_user, zone_id, "write")
     _reject_if_synthesised_record(record, "edit")
     zone = await db.get(DNSZone, record.zone_id)
     if zone is not None:
@@ -12289,7 +12306,7 @@ async def delete_record(
         )
     else:
         record = await _require_record(group_id, zone_id, record_id, db, lock=True)
-    _enforce_zone_token_scope(current_user, zone_id)
+    _enforce_zone_token_scope(current_user, zone_id, "delete")
     _reject_if_synthesised_record(record, "delete")
 
     # Zone + field snapshot captured before the soft-delete stamp so both paths
@@ -12480,6 +12497,9 @@ async def _validate_scheduled_create(
     )
     fqdn = f"{body.name}.{zone.name}" if body.name != "@" else zone.name
     _enforce_bind_check_names(body.record_type, fqdn, body.value, zone.name)
+    refusal = await signed_zone_ttl.record_refusal(db, zone, body.name, body.record_type, body.ttl)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
     return body.model_dump(mode="json")
 
 
@@ -12500,6 +12520,12 @@ async def _validate_scheduled_update(
         await _check_driver_refusals(
             [(record.record_type, payload.get("value"), payload.get("ttl"))], group_id, db
         )
+    if "ttl" in payload:
+        refusal = await signed_zone_ttl.record_refusal(
+            db, zone, record.name, record.record_type, payload["ttl"]
+        )
+        if refusal is not None:
+            raise HTTPException(status_code=422, detail=refusal)
     if {"priority", "weight", "port"} & set(payload):
         # #5762 — the same per-type check the immediate edit runs, on the
         # merged fields. Only when one is named, so an unrelated change does
@@ -12584,8 +12610,8 @@ async def create_scheduled_change(
 ) -> DNSScheduledChange:
     """Hold a record create / update / delete until ``scheduled_at``."""
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "schedule record changes in")
-    _reject_if_unauthored_zone(zone, "schedule record changes in")
+    _reject_if_synthesised_zone(zone, "schedule")
+    _reject_if_unauthored_zone(zone, "schedule")
     _check_schedule_time(body.scheduled_at)
     record: DNSRecord | None = None
     fingerprint: str | None = None
@@ -13147,8 +13173,8 @@ async def _bulk_create_records(
     audited operation in the same transaction as the records.
     """
     zone = await _require_zone(group_id, zone_id, db, lock="write")
-    _enforce_zone_token_scope(current_user, zone_id)
-    _reject_if_synthesised_zone(zone, "add records to")
+    _enforce_zone_token_scope(current_user, zone_id, "write")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
 
     await _require_superadmin_for_lua(
@@ -13510,14 +13536,19 @@ async def _apply_record_rules_to_import(db: DB, zone: DNSZone, diff: ZoneDiff) -
     exists, so its name, type and value are unchanged and are not re-judged
     (the record API's update re-judges only what changes); an update writes
     only the TTL and priority / weight / port, which the parser bounds
-    (``bad_ttl``; the wire format caps the others at 16 bits).
+    (``bad_ttl``; the wire format caps the others at 16 bits). The exception
+    is a signed zone's longest TTL (#6541): a create or an update over it is
+    skipped too.
     """
+    ttl_limited = await _ttl_limited(db, zone)
+    if ttl_limited:
+        _withhold_signed_zone_ttl_updates(zone, diff)
     if not diff.to_create:
         return
     needs_absolute = any(
         dotless_target(c.record_type, c.value) is not None for c in diff.to_create
     ) and await group_needs_absolute_targets(db, zone.group_id)
-    check = _sheet_row_validator(zone, {}, needs_absolute)
+    check = _sheet_row_validator(zone, {}, needs_absolute, ttl_limited)
     keep: list[RecordChange] = []
     for i, c in enumerate(diff.to_create, start=1):
         verdict = check(
@@ -13539,6 +13570,24 @@ async def _apply_record_rules_to_import(db: DB, zone: DNSZone, diff: ZoneDiff) -
         else:
             keep.append(c)
     diff.to_create = keep
+
+
+async def _ttl_limited(db: DB, zone: DNSZone) -> bool:
+    """Whether ``zone`` is held to a signed zone's longest TTL (#6541)."""
+    return bool(zone.dnssec_enabled) and await signed_zone_ttl.limit_applies(db, zone.group_id)
+
+
+def _withhold_signed_zone_ttl_updates(zone: DNSZone, diff: ZoneDiff) -> None:
+    """Take every update that would give a signed zone a TTL named refuses
+    out of ``diff``, each with a skipped line (#6541)."""
+    keep: list[RecordChange] = []
+    for c in diff.to_update:
+        if c.ttl is not None and c.ttl > signed_zone_ttl.SIGNED_ZONE_TTL_MAX:
+            why = signed_zone_ttl.record_refusal_text(zone.name, c.name, c.record_type, c.ttl)
+            diff.skipped.append(f"{c.name} {c.record_type} {c.value}: skipped - {why}")
+        else:
+            keep.append(c)
+    diff.to_update = keep
 
 
 def _skipped_type_notes(parsed: ParsedZone) -> list[str]:
@@ -13623,7 +13672,7 @@ async def import_zone_preview(
     zone_name = _resolve_zone_name(body, zone)
 
     try:
-        parsed = parse_zone_file(body.zone_file, zone_name)
+        parsed = await asyncio.to_thread(parse_zone_file, body.zone_file, zone_name)
     except ZoneParseError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
@@ -13690,7 +13739,7 @@ async def import_zone_commit(
     zone_name = _resolve_zone_name(body, zone)
 
     try:
-        parsed = parse_zone_file(body.zone_file, zone_name)
+        parsed = await asyncio.to_thread(parse_zone_file, body.zone_file, zone_name)
     except ZoneParseError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
@@ -14154,7 +14203,7 @@ def _same_int(cell: Any, current: int | None) -> bool:
 
 
 def _sheet_row_validator(
-    zone: DNSZone, gated: dict[str, str], needs_absolute: bool
+    zone: DNSZone, gated: dict[str, str], needs_absolute: bool, ttl_limited: bool
 ) -> sheet_io.RowValidator:
     """The record API's checks for one spreadsheet row, as a per-row verdict.
 
@@ -14223,6 +14272,11 @@ def _sheet_row_validator(
             return _validation_message(exc)
         if body.record_type in gated:
             return gated[body.record_type]
+        # #6541 — ``ttl_limited``: the zone is signed and on BIND9.
+        if ttl_limited and (body.ttl or 0) > signed_zone_ttl.SIGNED_ZONE_TTL_MAX:
+            return signed_zone_ttl.record_refusal_text(
+                zone.name, body.name, body.record_type, body.ttl or 0
+            )
         name_changed = target is None or body.name.lower() != (target.name or "").lower()
         value_changed = target is None or body.value.strip() != (target.value or "").strip()
         try:
@@ -14306,7 +14360,7 @@ async def _plan_sheet_import(
         existing,
         views_by_name={v.name: v.id for v in views},
         mode=mode,
-        validate=_sheet_row_validator(zone, gated, needs_absolute),
+        validate=_sheet_row_validator(zone, gated, needs_absolute, await _ttl_limited(db, zone)),
     )
     return fmt, plan, {v.id: v.name for v in views}
 
@@ -14662,14 +14716,15 @@ async def _require_view(group_id: uuid.UUID, view_id: uuid.UUID, db: DB) -> DNSV
     return view
 
 
-def _enforce_zone_token_scope(user: Any, zone_id: uuid.UUID) -> None:
-    """403 when a resource-scoped API token (#374) isn't bound to this DNS zone.
+def _enforce_zone_token_scope(user: Any, zone_id: uuid.UUID, action: str) -> None:
+    """403 when a resource-scoped API token (#374) isn't granted ``action`` on
+    this DNS zone.
 
     No-op for sessions / unscoped tokens — only a zone-bound token is
     constrained, so record list / create / edit / delete in any other zone
     403s while its own zone works.
     """
-    if not token_scope_allows(user, "dns_zone", zone_id):
+    if not token_scope_allows(user, "dns_zone", zone_id, action):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="API token is not scoped to this DNS zone",
@@ -14753,6 +14808,44 @@ def _refuse_superadmin_zone_fields(
             )
 
 
+# The zone fields that say which names a zone answers for, or what it is
+# attached to. A token bound to the zone (#374) is bound to the zone as it was
+# named when the token was made: under another name, reverse names included, it
+# would answer for names its grant never covered.
+_BOUND_TOKEN_FIXED_ZONE_FIELDS = (
+    "name",
+    "kind",
+    "view_id",
+    "zone_type",
+    "linked_subnet_id",
+    "domain_id",
+    "customer_id",
+)
+
+
+def _refuse_bound_token_zone_move(user: Any, changes: dict[str, Any], zone: DNSZone) -> None:
+    """403 when a resource-bound token changes one of
+    :data:`_BOUND_TOKEN_FIXED_ZONE_FIELDS`. A request that sends the stored
+    value back changes nothing and passes, so a read-then-write client still
+    saves its other edits."""
+    if not _token_grants_for(user):
+        return
+    for field in _BOUND_TOKEN_FIXED_ZONE_FIELDS:
+        if field not in changes:
+            continue
+        new, old = changes[field], getattr(zone, field)
+        if field == "name":
+            new = (new or "").rstrip(".").lower()
+            old = old.rstrip(".").lower()
+        if new != old:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"API token is bound to specific DNS zones and cannot change a zone's {field}"
+                ),
+            )
+
+
 async def _require_zone(
     group_id: uuid.UUID,
     zone_id: uuid.UUID,
@@ -14794,7 +14887,7 @@ async def _require_zone(
     # dns_zone-scoped token could read/export ANY zone. No-op for sessions /
     # unscoped tokens. 404-before-403 keeps zone-existence non-leaky.
     if user is not None:
-        _enforce_zone_token_scope(user, zone_id)
+        _enforce_zone_token_scope(user, zone_id, "read")
     return zone
 
 
@@ -15034,7 +15127,13 @@ def _reject_if_unauthored_zone(zone: DNSZone, op: str) -> None:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=msg)
 
 
-_PAST_TENSE = {"edit": "edited", "delete": "deleted", "add": "added", "create": "created"}
+_PAST_TENSE = {
+    "edit": "edited",
+    "delete": "deleted",
+    "add": "added",
+    "create": "created",
+    "schedule a change to": "changed on a schedule",
+}
 
 
 def _reject_if_synthesised_record(record: DNSRecord, op: str) -> None:

@@ -183,8 +183,8 @@ def _token_grants_allow(
     * **Coarse check** (``req_rid is None`` — the router-level method gate):
       pass if any grant covers (action, resource_type) regardless of the
       grant's own resource_id. This lets a subnet-scoped token through the
-      coarse gate so the request reaches the handler, where the per-row
-      ``token_scope_allows`` enforces the specific instance. A wildcard grant
+      coarse gate so the request reaches the path floor and the handler, where
+      ``token_scope_allows`` holds the action to the specific instance. A wildcard grant
       (``*``/``*``) always passes.
     * **Scoped check** (``req_rid`` set — a per-row gate): a grant must match
       action + resource_type + resource_id (grant resource_id None/``*`` = any
@@ -211,28 +211,37 @@ def _token_grants_allow(
     return False
 
 
-def token_scope_allows(user: User, resource_type: str, resource_id: str | UUID | None) -> bool:
+def token_scope_allows(
+    user: User, resource_type: str, resource_id: str | UUID | None, action: str
+) -> bool:
     """Per-row token-binding gate for handlers (issue #374).
 
     Returns ``True`` for any request whose credential carries NO resource
     grants (sessions, plain tokens) — so normal callers are completely
-    unaffected. For a resource-scoped token, returns ``True`` only when a
-    grant covers (resource_type, resource_id). Call this inside a handler
-    once the target resource is known, e.g.::
+    unaffected. For a resource-scoped token, returns ``True`` only when ONE
+    grant covers ``action``, ``resource_type`` and ``resource_id`` together:
+    ``read`` on one row and ``write`` on another is not ``write`` on the first.
+    ``action`` is what the caller is about to do with the row (``read`` is
+    implied by ``write`` / ``delete``). Call this inside a handler once the
+    target resource is known, e.g.::
 
-        if not token_scope_allows(user, "subnet", subnet.id):
+        if not token_scope_allows(user, "subnet", subnet.id, "write"):
             raise HTTPException(403, "API token is not scoped to this subnet")
+
+    ``resource_id=None`` asks for a grant covering every instance of the type,
+    which is what creating a new row of it takes.
     """
     grants = _token_grants_for(user)
     if not grants:
         return True
     req_rid = str(resource_id) if resource_id is not None else None
-    for g in grants:
-        if not _resource_type_matches(g.get("resource_type", ""), resource_type):
-            continue
-        if _resource_id_matches(g.get("resource_id"), req_rid):
-            return True
-    return False
+    # One grant at a time, and the id matched here: ``_token_grants_allow``
+    # answers a None id as the coarse router gate does (any row's grant will do).
+    return any(
+        _token_grants_allow([g], action, resource_type, None)
+        and _resource_id_matches(g.get("resource_id"), req_rid)
+        for g in grants
+    )
 
 
 def token_scoped_resource_ids(user: User, resource_type: str) -> set[str] | None:
@@ -440,25 +449,36 @@ def _user_rbac_allows(
     return False
 
 
-#: Resource types a wildcard grant does NOT reach. Reading one needs a superadmin
+#: Resource types a wildcard grant does NOT reach. Using one needs a superadmin
 #: or a grant that names the type itself, so the builtin Viewer (``read *``) and
-#: any other wildcard role is refused. The E911 resolution trail holds per-call
-#: location history about named people (#3598), which a blanket read must not
-#: open.
-EXPLICIT_GRANT_ONLY_TYPES: frozenset[str] = frozenset({"e911_resolution_log"})
+#: any other wildcard-type role is refused. The E911 resolution trail holds
+#: per-call location history about named people (#3598), and a packet capture
+#: holds whatever crossed the interface, which a blanket read must not open.
+EXPLICIT_GRANT_ONLY_TYPES: frozenset[str] = frozenset(
+    {"e911_resolution_log", "manage_packet_capture"}
+)
+
+#: The :data:`EXPLICIT_GRANT_ONLY_TYPES` an RBAC superadmin (a ``*`` / ``*``
+#: role, such as the builtin ``Superadmin``) reaches as the ``is_superadmin``
+#: column does. The E911 trail is not one: it asks for the column or the name.
+_SUPERADMIN_ROLE_TYPES: frozenset[str] = frozenset({"manage_packet_capture"})
 
 
 def explicit_grant_allows(user: User, action: str, resource_type: str) -> bool:
     """``user_has_permission`` without wildcard ``resource_type`` matching.
 
-    A superadmin passes. Anyone else needs a role permission or live time-bound
+    A superadmin passes (for :data:`_SUPERADMIN_ROLE_TYPES`, one by a ``*`` /
+    ``*`` role too). Anyone else needs a role permission or live time-bound
     grant whose ``resource_type`` is exactly ``resource_type`` (a ``"*"``
     resource type never counts) and whose action covers ``action``. An API
     token's narrowing is still applied on top, via :func:`user_has_permission`.
     """
     if not user.is_active:
         return False
-    if not user.is_superadmin:
+    superadmin = user.is_superadmin or (
+        resource_type in _SUPERADMIN_ROLE_TYPES and is_effective_superadmin(user)
+    )
+    if not superadmin:
         named = False
         for group in user.groups:
             for role in group.roles:
@@ -480,6 +500,27 @@ def explicit_grant_allows(user: User, action: str, resource_type: str) -> bool:
         if not named:
             return False
     return user_has_permission(user, action, resource_type)
+
+
+def require_explicit_permission(action: str, resource_type: str) -> Callable[..., Awaitable[User]]:
+    """:func:`require_permission` for an :data:`EXPLICIT_GRANT_ONLY_TYPES` type:
+    the grant must name ``resource_type`` (see :func:`explicit_grant_allows`)."""
+
+    async def _dep(
+        request: Request,
+        current_user: CurrentUser,
+        db: Annotated[AsyncSession, Depends(get_db)],
+    ) -> User:
+        if explicit_grant_allows(current_user, action, resource_type):
+            return current_user
+        await _record_denial(db, current_user, request, action, resource_type, None)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permission denied: need '{action}' on '{resource_type}'",
+        )
+
+    _dep.spatium_requires = ("exact", [(action, resource_type)])  # type: ignore[attr-defined]
+    return _dep
 
 
 def require_explicit_resource_permission(resource_type: str) -> Callable[..., Awaitable[User]]:
@@ -1265,8 +1306,15 @@ def _instance_scoped_admit(
 def _has_any_read_grant(user: User, resource_type: str) -> bool:
     """Any read grant on ``resource_type`` (scoped or not) that a resource-scoped
     API token (#374) does not narrow away, the coarse half of
-    :func:`user_has_permission`."""
-    if not has_any_grant_for(user, "read", resource_type):
+    :func:`user_has_permission`.
+
+    The owner's half counts the ``is_superadmin`` flag, as
+    :func:`_user_rbac_allows` does. :func:`has_any_grant_for` alone does not for
+    a bound token, which is never an effective superadmin, so a flag superadmin
+    with no role lost the rows its own token is bound to (#6393)."""
+    if not user.is_active:
+        return False
+    if not (user.is_superadmin or has_any_grant_for(user, "read", resource_type)):
         return False
     grants = _token_grants_for(user)
     return not grants or _token_grants_allow(grants, "read", resource_type, None)
@@ -1509,6 +1557,7 @@ __all__ = [
     "require_any_permission",
     "require_certificate_store",
     "require_any_resource_permission",
+    "require_explicit_permission",
     "require_permission",
     "require_permission_or_scoped",
     "require_type_level",

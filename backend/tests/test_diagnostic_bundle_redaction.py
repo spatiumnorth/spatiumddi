@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.services.appliance import diagnostics
+from app.services.appliance.containers import LogSource
 from app.services.support_bundle import collect
 from app.services.support_bundle.scrub import Scrubber, redact_secrets
 
@@ -34,7 +35,8 @@ def _secret_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LG_AGENT_KEY", LG_PSK)
     monkeypatch.setenv("DNS_AGENT_KEY", DNS_PSK)
     monkeypatch.setenv(
-        "DATABASE_URL", f"postgresql+asyncpg://spatiumddi:{DB_PASSWORD}@postgres:5432/db"
+        "DATABASE_URL",
+        f"postgresql+asyncpg://spatiumddi:{DB_PASSWORD}@postgres:5432/db",
     )
     monkeypatch.setenv("REDIS_URL", f"redis://:{REDIS_PASSWORD}@redis:6379/0")
     monkeypatch.setenv("CELERY_BROKER_URL", f"sentinel://:{REDIS_PASSWORD}@r0:26379,r1:26379/1")
@@ -58,7 +60,9 @@ def _bundle(monkeypatch: pytest.MonkeyPatch, tmp_path, pod_log: str, env_file: s
     monkeypatch.setattr(
         diagnostics,
         "list_containers",
-        lambda: [SimpleNamespace(name="spatium-api-0", is_spatium=True)],
+        lambda: [
+            SimpleNamespace(name="spatium-api-0", is_spatium=True, log_sources=(LogSource(),))
+        ],
     )
     monkeypatch.setattr(diagnostics, "get_container_logs", lambda name, tail=500: pod_log)
     monkeypatch.setattr(

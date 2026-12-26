@@ -31,6 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.json_equality import json_equal
+from app.core.name_templates import name_template_error
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
 from app.services.ipam.holds import hold_overlap_detail
 
@@ -160,7 +161,7 @@ def _stamp_dhcp_group(target: Any, dhcp_group_id: uuid.UUID | None, *, force: bo
     return False
 
 
-def _ddns_fields_set_by(template: IPAMTemplate) -> list[str]:
+def ddns_fields_set_by(template: Any) -> list[str]:
     """The DDNS columns ``template`` sets away from the create schema's
     defaults: the values its DDNS lock exists to make take effect."""
     fields: list[str] = []
@@ -192,7 +193,7 @@ def _locks_ddns(target: Any, template: IPAMTemplate) -> bool:
     inherit flag.
     """
     return bool(getattr(target, "ddns_inherit_settings", False)) and bool(
-        _ddns_fields_set_by(template)
+        ddns_fields_set_by(template)
     )
 
 
@@ -330,7 +331,7 @@ def _lock_ddns_on_create(template: IPAMTemplate, body: Any, supplied: set[str]) 
     """
     if not hasattr(body, "ddns_inherit_settings"):
         return
-    if any(name not in supplied for name in _ddns_fields_set_by(template)):
+    if any(name not in supplied for name in ddns_fields_set_by(template)):
         _prefill_unset(body, "ddns_inherit_settings", False)
 
 
@@ -418,6 +419,9 @@ def _validate_child_layout(layout: dict[str, Any], parent_prefix: int) -> list[d
         name_template = raw.get("name_template", "")
         if not isinstance(name_template, str):
             raise TemplateError(f"child_layout.children[{idx}].name_template must be a string.")
+        # A template stored before the bound is refused when it is applied.
+        if error := name_template_error(name_template):
+            raise TemplateError(f"child_layout.children[{idx}].name_template: {error}.")
         cleaned.append(
             {
                 "prefix": prefix,

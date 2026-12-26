@@ -21,8 +21,13 @@
 #      one). grubenv lives on the ESP, so a set-default writes nowhere.
 #      Mount ESP2 there when no ESP is.
 #
-# Only the appliance's own arrays are started (state, var, root_a, root_b by
-# array name): a foreign inactive array is somebody else's to run. A no-op on
+# One more, on a mirror with both disks: an array nothing writes to (the other
+# slot's) is assembled auto-read-only, and md does not resync it until the
+# first write. A restart during a fresh install's first resync (#6336) would
+# leave that half never synced until the next upgrade. Make it read-write.
+#
+# Only the appliance's own arrays are touched (state, var, root_a, root_b by
+# array name): a foreign array is somebody else's. A no-op on
 # a healthy install and on a single-disk one. Never fatal: it exits 0 whatever
 # it could not do, because nothing here is worth holding the boot for.
 #
@@ -64,6 +69,15 @@ late_member_present() {
     return 1
 }
 
+# The array's name without the "host:" prefix, in lower case.
+array_name() {
+    local name
+    name=$(mdadm --detail --export "$1" 2>/dev/null \
+        | sed -n 's/^MD_NAME=//p' | head -n1)
+    name="${name##*:}"
+    printf '%s\n' "${name,,}"
+}
+
 # --- 1. start the appliance's own inactive arrays ---------------------------
 # Let udev finish first: an array is inactive for a moment on every boot while
 # its members are still being announced, and only an array that is STILL
@@ -76,10 +90,7 @@ if [ -r "$MDSTAT" ]; then
     while read -r md; do
         [ -n "$md" ] || continue
         dev="/dev/$md"
-        name=$(mdadm --detail --export "$dev" 2>/dev/null \
-            | sed -n 's/^MD_NAME=//p' | head -n1)
-        name="${name##*:}"          # drop the "host:" prefix
-        name="${name,,}"
+        name=$(array_name "$dev")
         case "$name" in
             state|var|root_a|root_b) ;;
             *)
@@ -100,7 +111,26 @@ if [ -r "$MDSTAT" ]; then
     done < <(awk '$2 == ":" && $3 == "inactive" { print $1 }' "$MDSTAT" 2>/dev/null)
 fi
 
-# --- 2. a missing first disk leaves /boot/efi unmounted ---------------------
+# --- 2. finish a resync that is waiting for a first write --------------------
+if [ -r "$MDSTAT" ]; then
+    # "md127 : active (auto-read-only) raid1 ..." with "resync=PENDING" below
+    while read -r md; do
+        dev="/dev/$md"
+        name=$(array_name "$dev")
+        case "$name" in
+            state|var|root_a|root_b) ;;
+            *) continue ;;
+        esac
+        if mdadm --readwrite "$dev" >/dev/null 2>&1; then
+            log "resuming the resync of $dev ($name)"
+        else
+            log "could not resume the resync of $dev ($name)"
+        fi
+    done < <(awk '$2 == ":" { md = ($4 == "(auto-read-only)") ? $1 : ""; next }
+        md != "" && /resync=PENDING/ { print md }' "$MDSTAT" 2>/dev/null)
+fi
+
+# --- 3. a missing first disk leaves /boot/efi unmounted ---------------------
 if ! mountpoint -q "$ESP_DIR" 2>/dev/null; then
     if blkid -L ESP >/dev/null 2>&1; then
         # The primary ESP is there and fstab has it (nofail): not ours to mount.
