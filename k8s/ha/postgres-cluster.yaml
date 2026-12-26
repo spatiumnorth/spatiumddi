@@ -101,6 +101,16 @@ spec:
       secret:
         name: spatiumddi-postgres-credentials
 
+  # Restore drills (#702) make a throwaway database and an account that owns
+  # only it, which takes both rights. Also applied to an existing cluster.
+  managed:
+    roles:
+      - name: spatiumddi
+        ensure: present
+        login: true
+        createdb: true
+        createrole: true
+
   storage:
     size: 20Gi
     storageClass: standard  # replace with your storage class

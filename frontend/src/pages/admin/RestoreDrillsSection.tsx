@@ -49,6 +49,9 @@ import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
  * 2. **History** — recent drills, expandable to the per-check
  *    verdicts.
  *
+ * A target that cannot be drilled at all shows why under "Last proven",
+ * whatever it passed before.
+ *
  * ``failed`` and ``error`` are shown differently on purpose.
  * ``failed`` means the archive did not survive the test restore —
  * a real finding. ``error`` means the drill could not run at all
@@ -335,6 +338,12 @@ export function RestoreDrillsSection() {
                             )}
                           >
                             unknown
+                          </span>
+                        ) : readiness?.undrillable_reason && !t.write_only ? (
+                          // Something to fix, with the remedy in the reason:
+                          // shown in full, not only on hover.
+                          <span className="block max-w-md break-words text-amber-600 dark:text-amber-400">
+                            {readiness.undrillable_reason}
                           </span>
                         ) : readiness?.undrillable_reason ? (
                           // Say WHY, and never show a bare timestamp: a
