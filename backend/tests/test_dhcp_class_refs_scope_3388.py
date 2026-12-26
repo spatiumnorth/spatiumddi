@@ -123,7 +123,7 @@ async def test_pool_naming_a_disabled_profiles_class_is_422(
     assert "disabled" in r.json()["detail"]
 
 
-async def test_rules_differing_only_in_kind_or_arch_order_are_duplicates(
+async def test_rules_differing_only_in_arch_order_are_duplicates_but_kinds_differ(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     h, _srv, prof, _rule, _cls = await _setup(client, db_session)
@@ -134,7 +134,8 @@ async def test_rules_differing_only_in_kind_or_arch_order_are_duplicates(
         headers=h,
         json={"name": "d1", "next_server": "10.0.0.7", "matches": [_m(10, 7, "a.efi"), chain]},
     )
-    assert r.status_code == 422, r.text
+    # A chain rule answers iPXE only, so it selects other clients (#6539).
+    assert r.status_code == 201, r.text
     two = {**_m(10, 7, "a.efi"), "arch_codes": [7, 9]}
     owt = {**_m(20, 7, "b.efi"), "arch_codes": [9, 7]}
     r = await client.post(

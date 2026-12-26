@@ -700,13 +700,28 @@ async def run_backup_for_target(
     }
 
     try:
-        passphrase = _decrypt_passphrase(target)
+        # An exclude-secrets archive restores a target without its passphrase
+        # and with its address and secrets masked. Say both in one refusal,
+        # or the operator mends one only to be told about the other (#6585).
+        passphrase = ""
+        passphrase_error: BackupArchiveError | None = None
+        try:
+            passphrase = _decrypt_passphrase(target)
+        except BackupArchiveError as exc:
+            passphrase_error = exc
         driver = get_destination(target.kind)
         # Decrypt the per-driver secret fields (S3 access keys,
         # future SCP private keys, Azure account keys) once at the
         # top so every downstream call sees plaintext.
-        plain_config = decrypt_config_secrets(driver, target.config)
-        driver.validate_config(plain_config)
+        try:
+            plain_config = decrypt_config_secrets(driver, target.config)
+            driver.validate_config(plain_config)
+        except (DestinationConfigError, SecretFieldError) as exc:
+            if passphrase_error is None:
+                raise
+            raise BackupArchiveError(f"{passphrase_error}; {exc}") from exc
+        if passphrase_error is not None:
+            raise passphrase_error
 
         archive_bytes, filename = await build_backup_archive(
             db,

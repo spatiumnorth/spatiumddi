@@ -379,7 +379,7 @@ class ProposeToggleFirewallPolicyArgs(BaseModel):
         "Propose enabling or disabling a fleet-firewall policy (superadmin only, "
         "#285). Disabled by default — a firewall change can sever a node's "
         "reachability, so the operator opts this tool in. The model proposes the "
-        "toggle; the operator clicks Apply for it to take effect on the next "
+        "toggle; the operator clicks Approve for it to take effect on the next "
         "supervisor heartbeat (only if the firewall_enabled master switch is on). "
         "Rule edits + new policies go through the Appliance → Firewall tab, not the "
         "Copilot."

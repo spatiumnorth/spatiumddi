@@ -41,6 +41,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // Steps an operator follows in the PAN-OS / Panorama web UI to mint a
@@ -649,31 +650,44 @@ export function FirewallModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<PANOSTestResult | null>(null);
+  const testBody = {
+    firewall_id: firewall?.id,
+    host: host || undefined,
+    port,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    api_version: apiVersion || undefined,
+    is_panorama: isPanorama,
+    vsys: vsys || undefined,
+    device_group: deviceGroup || undefined,
+    api_key: authMode === "api_key" && apiKey ? apiKey : undefined,
+    username: authMode === "keygen" && username ? username : undefined,
+    password: authMode === "keygen" && password ? password : undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<PANOSTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      panosApi.test({
-        firewall_id: firewall?.id,
-        host: host || undefined,
-        port,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        api_version: apiVersion || undefined,
-        is_panorama: isPanorama,
-        vsys: vsys || undefined,
-        device_group: deviceGroup || undefined,
-        api_key: authMode === "api_key" && apiKey ? apiKey : undefined,
-        username: authMode === "keygen" && username ? username : undefined,
-        password: authMode === "keygen" && password ? password : undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => panosApi.test(testBody),
+    onMutate: startTest,
     onSuccess: (result) => {
-      setTestResult(result);
       // A keygen test mints and returns a fresh API key — capture it into the
       // form so the operator doesn't have to paste it manually.
-      if (result.ok && result.api_key) {
-        setApiKey(result.api_key);
+      const minted = result.ok ? result.api_key : undefined;
+      setTestResult(
+        result,
+        minted
+          ? // The answer is for the form as it stands with the minted key.
+            (tested) => ({
+              ...tested,
+              api_key: minted,
+              username: undefined,
+              password: undefined,
+            })
+          : undefined,
+      );
+      if (minted) {
+        setApiKey(minted);
         setAuthMode("api_key");
       }
     },

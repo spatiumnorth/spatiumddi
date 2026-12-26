@@ -6,16 +6,17 @@
 #
 # Pinned through both callers by backend/tests/test_ci_tested_on_pr_head.py.
 
-# A jq definition: is this workflow run the merge queue's run for main, in
-# this repository? Prepend it to a filter and call ``merge_queue_run($repo)``.
-# Only a ``gh-readonly-queue/main/`` branch counts — a queue for another
-# branch tested a tree that never lands on main — and the run must be of
-# this repository's own workflow, never a fork's.
+# A jq definition: is this workflow run the merge queue's run for BRANCH, in
+# this repository? Prepend it to a filter and call
+# ``merge_queue_run($repo; $branch)``. Only a ``gh-readonly-queue/<branch>/pr-``
+# branch counts — a queue for another branch tested a tree that never lands on
+# this one — and the run must be of this repository's own workflow, never a
+# fork's. The release gate always passes "main".
 # SC2016: jq variables, not shell ones. SC2034: read by the sourcing scripts.
 # shellcheck disable=SC2016,SC2034
-CI_MERGE_QUEUE_RUN_JQ='def merge_queue_run($repo):
+CI_MERGE_QUEUE_RUN_JQ='def merge_queue_run($repo; $branch):
   .event == "merge_group"
-  and ((.head_branch // "") | startswith("gh-readonly-queue/main/"))
+  and ((.head_branch // "") | startswith("gh-readonly-queue/" + $branch + "/pr-"))
   and (.repository.full_name // "") == $repo
   and (.head_repository.full_name // "") == $repo;'
 

@@ -38,6 +38,8 @@ _NAMES = [
     "a." * 115 + "example",
     "0.0.0.0 x.example",
     "$ttl.example",
+    "32.1.2.0.192.rpz-ip",
+    "a.RPZ-NSIP.",
     "@",
     "",
 ]

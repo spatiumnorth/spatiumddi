@@ -23,7 +23,7 @@ Apply, and the backing ``approve_change_request`` / ``reject_change_request``
 Operations enforce the full two-person spine server-side (approver !=
 requester, approver holds ``{approve, change_request}`` AND the underlying
 operation's ``required_permission``, plus a stale-state re-preview). The
-human who clicks Apply becomes the approver, so the second-person
+human who clicks Approve becomes the approver, so the second-person
 constraint the feature exists to enforce is preserved end-to-end.
 """
 
@@ -198,7 +198,7 @@ async def count_change_requests(
 # Operation, run preview(), persist an AIOperationProposal on success,
 # return the kind="proposal" card the chat drawer renders. The tool is
 # read-only (writes=False); the mutation only lands when a human clicks
-# Apply. Default-enabled (NN #13): no secrets, no off-prem call — and the
+# Approve. Default-enabled (NN #13): no secrets, no off-prem call — and the
 # blast radius is *narrowed* by the two-person spine, since the apply step
 # re-enforces approver != requester + the underlying op's permission. The
 # module gate (governance.approvals, default-off) keeps them invisible
@@ -246,7 +246,7 @@ async def _propose_decision(
     description=(
         "Prepare an approval proposal for a pending two-person change "
         "request (#62). Pass change_request_id (UUID) and an optional note. "
-        "The proposal must be applied by a human operator clicking Apply — "
+        "The proposal must be applied by a human operator clicking Approve — "
         "that operator becomes the approver, the underlying operation's "
         "preview re-runs as a stale-state guard, and it executes under the "
         "approver's identity. You can never self-approve. The server "

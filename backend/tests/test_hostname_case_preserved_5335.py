@@ -21,6 +21,7 @@ from app.core.dns_names import (
     validate_hostname,
     validate_optional_hostname,
 )
+from app.models.auth import User
 from app.models.dhcp import DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSRecordOp
 from app.models.ipam import IPAddress, Subnet
@@ -231,7 +232,9 @@ async def test_copilot_hostname_and_fqdn_in_different_case_name_one_host(
         hostname="Web-07",
         fqdn=f"web-07.{zone.name.rstrip('.')}",
     )
-    out, err = await _hostname_from_fqdn(db_session, subnet, args)
+    user = await db_session.scalar(select(User))
+    assert user is not None
+    out, err = await _hostname_from_fqdn(db_session, subnet, args, user)
     assert err is None
     assert out.hostname == "Web-07"
 

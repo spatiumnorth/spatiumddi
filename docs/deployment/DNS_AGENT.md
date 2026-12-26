@@ -143,6 +143,7 @@ The `DNS_REQUIRE_AGENT_APPROVAL` environment variable (default **false** for hom
 - Agent receives `200` and a token, but config polls answer `{"pending_approval": true, "etag": null}` with an `X-Spatium-Pending-Approval: 1` header.
 - No config is served.
 - Heartbeats still accepted (for telemetry).
+- Every other agent route answers `425 Too Early`: nothing the server reports is stored, and no record change is queued for it. The agent keeps what it could not send in its spool and sends it after the approval (within the spool's size and age limits). On approval the server renders every zone again from the database.
 
 The hold is cleared through the API with `POST /api/v1/dns/groups/{group_id}/servers/{server_id}/approve` (superadmin; the DNS twin of `POST /api/v1/dhcp/servers/{id}/approve`), which sets `pending_approval=false`, writes a `dns.server.approve` audit event and wakes the agent so its next config poll serves the bundle. The row keeps the fingerprint the agent re-registered with, so approving accepts that identity (spatiumddi#1121).
 

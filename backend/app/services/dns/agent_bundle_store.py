@@ -122,7 +122,9 @@ _MAX_ERROR = 2000
 #   so its agents re-render at the upgrade without anyone editing the list.
 # 21: an address entry whose zone index (``%...``) is not a usable interface
 #   name is left out. Unchanged for every group without one.
-RENDERER_REVISION = 21
+# 22: a blocklist row whose last label is one policy zones read as a trigger
+#   (``rpz-ip`` and its kin) is left out. Unchanged for every group without one.
+RENDERER_REVISION = 22
 
 
 def _serves(revision: int | None) -> bool:

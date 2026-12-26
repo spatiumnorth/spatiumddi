@@ -5,6 +5,7 @@ import axios, {
 } from "axios";
 import { idleHeader } from "@/lib/activity";
 import { sharedRefresh } from "@/lib/crossTabAuth";
+import { isAnotherUser } from "@/lib/sessionOwner";
 import {
   getAccessToken,
   setAccessToken,
@@ -170,6 +171,16 @@ function createClient(): AxiosInstance {
           );
           // 200 with no token = the cookie is gone (#5204): signed out.
           if (!access_token) throw new Error("no session to refresh");
+          // The cookie is the browser's: somebody else may have signed in
+          // in another tab since. This page holds the first person's data,
+          // so it loads afresh; nothing of theirs is sent again as the second.
+          if (isAnotherUser(staleToken, access_token)) {
+            const changed = new Error("signed in as another user");
+            refreshQueue.forEach(({ reject }) => reject(changed));
+            refreshQueue = [];
+            window.location.assign("/");
+            return Promise.reject(err);
+          }
           setAccessToken(access_token);
           setMustChangePassword(!!force_password_change);
           refreshQueue.forEach(({ resolve }) => resolve(access_token));
@@ -548,6 +559,8 @@ export interface PlanApplyResult {
   block_ids: string[];
   subnet_ids: string[];
   applied_at: string;
+  /** #6157 — reverse zones an agentless DNS server does not have, and why. */
+  warnings?: string[];
 }
 
 /** Effective fragile-device probe verdict for a subnet (#722).
@@ -657,6 +670,8 @@ export interface DnsSyncPreview {
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
+  /** #6157 — zones an agentless DNS server does not have, and why. */
+  zone_warnings?: string[];
   /** #6090 — absent from an older server. */
   blocked?: DnsSyncBlocked[];
   /** #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
@@ -696,6 +711,7 @@ export interface DnsSyncSummary {
   /** Why the counts say nothing about some PTRs, as on the preview. */
   reverse_zone_skipped_reason?: string | null;
   reverse_view_gap?: string | null;
+  zone_warnings?: string[];
 }
 
 export interface SubnetVLANRef {
@@ -742,6 +758,9 @@ export interface SubnetUtilizationPoint {
 }
 
 export interface Subnet {
+  /** #6157 — only on the answer to a create / update / resize: what could not
+   * be done on an agentless DNS server, and why. */
+  warnings?: string[];
   id: string;
   space_id: string;
   block_id: string;
@@ -2279,6 +2298,7 @@ export const ipamApi = {
       .post<{
         created: { subnet: string; zone: string }[];
         skipped: number;
+        warnings?: string[];
       }>(`/ipam/spaces/${spaceId}/reverse-zones/backfill`)
       .then((r) => r.data),
   backfillReverseZonesBlock: (blockId: string) =>
@@ -2286,6 +2306,7 @@ export const ipamApi = {
       .post<{
         created: { subnet: string; zone: string }[];
         skipped: number;
+        warnings?: string[];
       }>(`/ipam/blocks/${blockId}/reverse-zones/backfill`)
       .then((r) => r.data),
   backfillReverseZonesSubnet: (subnetId: string) =>
@@ -2293,6 +2314,7 @@ export const ipamApi = {
       .post<{
         created: { subnet: string; zone: string }[];
         skipped: number;
+        warnings?: string[];
       }>(`/ipam/subnets/${subnetId}/reverse-zones/backfill`)
       .then((r) => r.data),
   purgeOrphans: (subnetId: string, ipIds: string[]) =>
@@ -2506,6 +2528,8 @@ export interface ImportCommitResponse {
   skipped: number;
   auto_created_blocks: number;
   errors: string[];
+  /** #6157 — reverse zones an agentless DNS server does not have, and why. */
+  dns_warnings?: string[];
 }
 
 export interface AddressImportCommitResponse {
@@ -4981,6 +5005,10 @@ export interface AuthProviderCreate {
   secrets?: Record<string, unknown> | null;
   auto_create_users?: boolean;
   auto_update_users?: boolean;
+  // The caller's step-up, asked for when an enabled password-type provider is
+  // added while the directory reaches superadmin.
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
 }
 
 export interface AuthProviderUpdate {
@@ -4993,7 +5021,8 @@ export interface AuthProviderUpdate {
   auto_create_users?: boolean;
   auto_update_users?: boolean;
   // The caller's step-up, asked for when the edit changes who signs in
-  // through a provider that reaches superadmin.
+  // through a provider that reaches superadmin, or who is handed a password
+  // at sign-in, and in what order.
   stepup_password?: string | null;
   stepup_totp_code?: string | null;
 }
@@ -5721,6 +5750,10 @@ export interface ZoneMovePreview {
 }
 
 export interface DNSServerGroup {
+  /** #6159 — false when a server in the group cannot sign zones. */
+  dnssec_signing_supported?: boolean;
+  /** #6159 — zone types the API refuses for a zone of this group. */
+  unsupported_zone_types?: string[];
   id: string;
   name: string;
   description: string;
@@ -6638,6 +6671,8 @@ export interface DNSZone {
   dnssec_multi_signer?: boolean;
   /** Signed on an agentless Technitium API group; SpatiumDDI won't keep it signed. */
   dnssec_unmanaged_warning?: boolean;
+  /** #6157 — set while the zone is not on its group's agentless server. */
+  provider_create_warning?: string | null;
   auto_tls_probe?: boolean;
   dnssec_policy_id?: string | null;
   // Dynamic-update (RFC 2136) ACL toggle (issue #641). ACL rows are
@@ -7131,6 +7166,9 @@ export interface DNSRecord {
   // #6242 — on a create / update answer: an apex NS record of a BIND9 zone
   // has no address inside the zone, so it is not served yet.
   zone_warning?: string | null;
+  // #1538 — on a create / update answer: the record is saved, but the
+  // group's DNS provider did not take it.
+  provider_warning?: string | null;
 }
 
 // #3518 — the SOA and apex NS a primary zone serves from its settings. Not
@@ -13467,6 +13505,9 @@ export interface RequestKind {
 }
 
 export interface ProvisioningRequest {
+  /** #6493 — server group and view, or IP space, of the zone / subnet /
+   * block / scope the request names, as far as the reader may see them. */
+  target_context?: string | null;
   id: string;
   operation: string;
   resource_type: string;
@@ -19475,7 +19516,9 @@ export const pcapApi = {
     api.get<PcapCaptureRead>(`/pcap/captures/${id}`).then((r) => r.data),
   createCapture: (body: PcapCaptureCreate) =>
     api.post<PcapCaptureRead>("/pcap/captures", body).then((r) => r.data),
-  cancelCapture: (id: string) => api.delete(`/pcap/captures/${id}`),
+  /** Stop only: a capture that has already ended is left as it is. */
+  cancelCapture: (id: string) =>
+    api.delete(`/pcap/captures/${id}`, { params: { stop: true } }),
   /** Cancel + delete up to 500 captures; returns `{deleted, cancelled}`. */
   bulkDeleteCaptures: (captureIds: string[]) =>
     api
