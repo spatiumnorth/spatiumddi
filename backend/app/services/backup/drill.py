@@ -1806,9 +1806,7 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
             # The checks' own connection, opened while the account can still
             # log in (see ``_close_drill_login``).
             try:
-                checker_engine, checker_conn = await _open_keeper(
-                    scratch_db, live_db_url=drill_url
-                )
+                checker_engine, checker_conn = await _open_keeper(scratch_db, live_db_url=drill_url)
                 if checker_conn is not None:
                     # It sits unused for the whole replay.
                     await checker_conn.execute(

@@ -1163,9 +1163,7 @@ async def test_reaper_does_not_drop_a_live_drills_scratch_db(monkeypatch) -> Non
 
     seen: dict[str, Any] = {}
 
-    async def _replay_while_reaper_runs(
-        _b: bytes, *, scratch_db: str, **_k: Any
-    ) -> None:
+    async def _replay_while_reaper_runs(_b: bytes, *, scratch_db: str, **_k: Any) -> None:
         live_db_url = live_url
         seen["reaped"] = await reap_orphaned_scratch_dbs(live_db_url=live_db_url)
         seen["exists"] = await _query_scalar(
