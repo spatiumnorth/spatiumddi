@@ -290,9 +290,31 @@ description is enough) creates its row and DNS records.
 
 **Large files** take time: each reservation costs some tens of queries, so
 thousands of them run for minutes (5,000 took about six on a busy
-development box). The bundled web server waits ten minutes for the commit; a
-proxy of your own in front of it may give up sooner, but the commit still
-runs to its end.
+development box). The page commits **in the background** (#6152): the commit
+answers at once, the page shows how far it is, and the import goes on if the
+page is reloaded or closed. **Recent imports** at the top of the page lists the
+last runs by anyone, with how each ended.
+
+While a scope is being written, its subnet and DNS zone rows are locked, so a
+change there (and a named address in any other subnet that uses the zone) waits
+and is refused with a message naming the running import. The preview says so
+for a scope of 500 reservations or more.
+
+Each scope is one transaction: if the import stops, the scopes already written
+are kept and the one being written leaves nothing. An api restart stops it; the
+run then reads **failed** (at once after a normal stop, within two minutes if the
+process was killed), and a new preview shows what is left. A Redis outage does
+not stop an import: how it ended is written when Redis is back (tried for an
+hour), and until then the run cannot be read, or reads failed with no end time.
+
+For API clients, `POST …/{source}/commit` is unchanged and answers with the
+result when done; a proxy may give up first (the bundled web server waits ten
+minutes) while the commit runs on. Send `"background": true` to get **202** and
+a `run_id`, then poll `GET /api/v1/dhcp/import/runs/{run_id}`
+(`GET …/runs` lists the last twenty). Starting the same scopes into the same
+group while they are still being imported is refused with **409**. Runs are
+kept in Redis for a week; the audit log stays the durable record. Without
+Redis a background commit is refused (503).
 
 **Overwrite** of a live scope decides for each IPAM address of the old
 scope's reservations (#6000, #6078). The preview lists, per scope, what will
@@ -320,6 +342,9 @@ happen to each, and the commit decides again on the state it finds:
   hand that an earlier import took over, so check those before overwriting
   with a trimmed file. If the file reserves it for another MAC, a new address
   row is made for that reservation.
+
+The result, and the scope's audit entry, count what was deleted: the old
+scope's pools, reservations and the IP addresses, each address named.
 
 A scope in the Trash cannot be overwritten (#5815).
 
