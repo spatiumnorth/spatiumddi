@@ -4847,7 +4847,11 @@ Ready for five minutes and a change waits, the supervisor of the first Ready
 control-plane node by name takes the lost node's pod out of the list, and
 Kubernetes goes on with the live nodes. The log says
 `supervisor.agents.lost_pod_removed`. The lost node gets a new pod when it is
-back. Where the loss leaves one DNS or DHCP server, that service is away while
+back. Its pod goes also when it already had the change, because Kubernetes
+counts it all the same: the agent there then starts once more than it needs to.
+While that first node still runs an older supervisor, in the middle of an
+upgrade, no node takes the pod out; this starts when that node is upgraded.
+Where the loss leaves one DNS or DHCP server, that service is away while
 its pod restarts, as on an appliance with a single node. A DHCP server whose
 hot-standby partner is lost gives new leases again about a minute after its
 start: Kea waits that long for the partner. On an older release,
