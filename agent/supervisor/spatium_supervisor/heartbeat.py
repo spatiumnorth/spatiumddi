@@ -545,6 +545,12 @@ _blocking_join_deleted_at: float | None = None
 # What was last logged for it, so each state is logged once.
 _blocking_join_logged: str = ""
 
+# #6439: the same two for a replica Job whose volume claim is gone
+# (``k8s_api.delete_claimless_replica_job``). A clock of its own: neither repair
+# starts or ends the other's wait.
+_claimless_job: dict[str, k8s_api.BlockingJoinSighting] = {}
+_claimless_job_logged: str = ""
+
 # #1541 — slot-image mirror claims the seed deleted off an evicted node and
 # still owes the cluster a fresh copy of (``{claim_name: manifest}``). Nothing
 # else re-creates them — the claim is a plain Helm-owned PVC — so they are
@@ -728,6 +734,80 @@ def repair_join_blocked_primary(log: Any, now: float | None = None) -> None:
     if state != _blocking_join_logged:
         _blocking_join_logged = state
         level(f"supervisor.heartbeat.{event}", **fields)
+
+
+def delete_claimless_replica_job(log: Any, now: float | None = None) -> None:
+    """#6439: one tick of the repair for a replica Job left behind without its
+    volume claim, with its journal. Run from the main loop beside
+    :func:`repair_join_blocked_primary`; every control-plane member watches,
+    only one acts.
+
+    ``postgres_claimless_job_seen`` (info) is logged once when the state is
+    first seen, ``postgres_claimless_job_deleted`` (warning) when the Job is
+    deleted, ``postgres_claimless_job_held`` (info) once per reason it is left
+    alone, and ``postgres_claimless_job_check_failed`` (warning) once per
+    failure. ``postgres_finished_job_deleted`` (warning) names the finished
+    Jobs without a claim that went, which need no wait."""
+    global _claimless_job_logged
+    if (
+        appliance_state.detect_deployment_kind() != "appliance"
+        or not _is_control_plane_member()
+    ):
+        return
+    node_name = os.environ.get("NODE_NAME", "").strip().lower()
+    if not node_name:
+        return
+    from . import k8s_api  # noqa: PLC0415
+
+    result = k8s_api.delete_claimless_replica_job(
+        _claimless_job,
+        now=time.monotonic() if now is None else now,
+        node_name=node_name,
+    )
+    if result.finished:
+        log.warning(
+            "supervisor.heartbeat.postgres_finished_job_deleted",
+            jobs=result.finished,
+            reason=(
+                "the volume claim this replica Job had filled is gone; the operator "
+                "would have taken the Job for the next copy and started the replica "
+                "on an empty volume"
+            ),
+        )
+    fields: dict[str, Any] = {"job": result.job, "claim": result.claim}
+    if result.error:
+        state = f"error: {result.error}"
+        event, level = "check_failed", log.warning
+        fields = {"error": result.error}
+    elif result.deleted:
+        state = ""  # a later Job of the same name is another one
+        event, level = "deleted", log.warning
+        fields |= {
+            "join_pod": result.pod_state,
+            "seconds": result.seconds,
+            "reason": (
+                "this unfinished replica Job waited for a volume claim that does not "
+                "exist and kept the operator from building any other replica; no "
+                "volume was touched"
+            ),
+        }
+    elif result.held:
+        state = f"held: {result.job}: {result.held}"
+        event, level = "held", log.info
+        fields["reason"] = result.held
+    elif result.job:
+        state = f"seen: {result.job}"
+        event, level = "seen", log.info
+        fields |= {
+            "join_pod": result.pod_state,
+            "delete_after_seconds": k8s_api.CLAIMLESS_JOB_AFTER_S,
+        }
+    else:
+        _claimless_job_logged = ""
+        return
+    if result.deleted or state != _claimless_job_logged:
+        _claimless_job_logged = state
+        level(f"supervisor.heartbeat.postgres_claimless_job_{event}", **fields)
 
 
 def _reclone_stuck_postgres(log: Any, now: float | None = None) -> k8s_api.PostgresReclone:
@@ -2927,6 +3007,17 @@ def heartbeat_once(
                 # affinity ("pv") or the scheduler's selected-node
                 # annotation ("annotation", only when the PV is gone)
                 affinity_source={name: pg.sources.get(name, "") for name in pg_reclaimed},
+            )
+        # #6439: the Jobs that filled those claims, or were still at it.
+        if pg.jobs:
+            log.info(
+                "supervisor.heartbeat.postgres_storage_reclaimed_jobs", jobs=pg.jobs
+            )
+        if pg.jobs_error:
+            log.warning(
+                "supervisor.heartbeat.postgres_storage_reclaim_jobs_failed",
+                error=pg.jobs_error,
+                effect="the claims and the pod still go; the Job is looked for again",
             )
         if pg_deferred:
             log.info(

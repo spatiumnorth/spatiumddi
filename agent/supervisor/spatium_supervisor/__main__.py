@@ -36,6 +36,7 @@ from .config import SupervisorConfig
 from .heartbeat import (
     ROLE_ENV_FILENAME,
     _effective_control_plane_url,
+    delete_claimless_replica_job,
     drain_housekeeping,
     heartbeat_once,
     next_heartbeat_delay,
@@ -559,6 +560,11 @@ def main() -> int:
             repair_join_blocked_primary(log)
         except Exception as exc:  # noqa: BLE001 — never fatal to the loop
             log.warning("supervisor.postgres_primary_repair_crashed", error=str(exc))
+        # #6439: its counterpart while the primary is well.
+        try:
+            delete_claimless_replica_job(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.postgres_claimless_job_crashed", error=str(exc))
         appliance_id = load_appliance_id(cfg.state_dir)
         # #272 Phase 1 — retry the register path each loop iteration
         # while we haven't successfully registered. Catches the
