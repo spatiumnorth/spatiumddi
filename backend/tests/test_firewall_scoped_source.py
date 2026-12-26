@@ -21,6 +21,10 @@ from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.auth import User
 from app.models.firewall import FirewallPolicy, FirewallRule
 from app.models.settings import PlatformSettings
+from app.services.ai.tools.firewall import (
+    FindFirewallEffectiveArgs,
+    find_firewall_effective,
+)
 from app.services.appliance.ca import generate_session_token
 from app.services.appliance.firewall_merge import (
     PolicySet,
@@ -309,3 +313,124 @@ def test_any_v4_with_scoped_v6_in_one_group_keeps_both() -> None:
         f'meta nfproto ipv4 tcp dport {PORT} accept comment "scoped-v4"',
         f'ip6 saddr {{ 2001:db8::/32 }} tcp dport {PORT} accept comment "scoped-v6"',
     ]
+
+
+# ── a CIDR list with no entry the renderer can use ──────────────────
+
+UNUSABLE = ("not-an-address", "10.0.0.0/99")
+
+
+def _overlay_lines(body: str) -> list[str]:
+    tail = body.split("# ── Fleet / appliance overlay", 1)
+    return [ln for ln in tail[1].splitlines()[1:] if ln] if len(tail) == 2 else []
+
+
+@pytest.mark.parametrize("action", ["accept", "drop"])
+def test_cidr_rule_with_only_unusable_sources_renders_nothing(action: str) -> None:
+    assert _overlay_lines(_render(_rule(action, "cidr", source_cidrs=UNUSABLE))) == []
+
+
+async def _stored_cidr_rules(db: AsyncSession, rules: list[tuple]) -> FirewallPolicy:
+    """Rows written directly, as an older release or a restore leaves them."""
+    p = FirewallPolicy(name="fleet", scope_kind="fleet", enabled=True)
+    db.add(p)
+    await db.flush()
+    for i, (action, port, cidrs, family) in enumerate(rules):
+        db.add(
+            FirewallRule(
+                policy_id=p.id,
+                seq=10 + i,
+                action=action,
+                protocol="tcp",
+                ports=[port],
+                source_kind="cidr",
+                source_cidrs=list(cidrs),
+                family=family,
+            )
+        )
+    await db.commit()
+    reset_policy_cache()
+    return p
+
+
+async def test_unusable_stored_sources_render_no_open_line_and_are_named(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin(db_session)
+    row, token = await _node(db_session, with_inventory=True)
+    await _stored_cidr_rules(
+        db_session,
+        [
+            ("accept", 9100, UNUSABLE, "both"),
+            ("drop", 9101, UNUSABLE, "both"),
+            ("accept", 9102, ("192.0.2.0/24", "not-an-address"), "both"),
+        ],
+    )
+    hb = await _heartbeat(client, row, token)
+    j = (await client.get(f"{FW}/appliances/{row.id}/effective", headers=h)).json()
+    for body in (hb, j["firewall_conf"]):
+        assert _overlay_lines(body) == [
+            'ip saddr { 192.0.2.0/24 } tcp dport 9102 accept comment "tcp-v4"'
+        ]
+    by_seq = {w["seqs"][0]: w["detail"] for w in j["warnings"]}
+    assert set(by_seq) == {10, 11, 12}
+    for seq in (10, 11):
+        assert "none of its entries can be used" in by_seq[seq]
+        assert "not rendered" in by_seq[seq]
+    assert "only the others" in by_seq[12] and "not-an-address" in by_seq[12]
+
+
+async def test_stored_family_mismatch_is_still_listed(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin(db_session)
+    await _stored_cidr_rules(db_session, [("accept", 9100, ("10.0.0.0/8",), "v6")])
+    r = await client.get(f"{FW}/policies", headers=h)
+    assert r.status_code == 200, r.text
+    assert [x["family"] for p in r.json() for x in p["rules"]] == ["v6"]
+
+
+async def test_mgmt_falls_back_to_the_default_route_interface(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """DHCP on any port: the node names no primary interface."""
+    row, token = await _node(db_session, with_inventory=True)
+    inv = dict(row.cluster_health["netif"]["inventory"])
+    inv.update(primary_interface=None, default_devs=["eth1"])
+    row.cluster_health = {"netif": {"inventory": inv}}
+    await _fleet_rules(db_session, ["mgmt"])
+    assert _overlay_lines(await _heartbeat(client, row, token)) == [
+        'ip saddr { 172.16.0.0/24 } tcp dport 9000 accept comment "mgmt-v4"'
+    ]
+
+
+async def test_copilot_effective_names_unresolved_rules(db_session: AsyncSession) -> None:
+    row, _ = await _node(db_session, with_inventory=False)
+    await _fleet_rules(db_session, ["vip"])
+    user = User(username="su", email="su@x.com", display_name="T", is_superadmin=True)
+    out = await find_firewall_effective(
+        db_session, user, FindFirewallEffectiveArgs(appliance_id=str(row.id))
+    )
+    assert len(out["warnings"]) == 1 and "VIP" in out["warnings"][0]
+
+
+async def test_preview_no_conflict_between_any_rules_of_different_families(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin(db_session)
+    row, _ = await _node(db_session, with_inventory=False)
+    await db_session.commit()
+    rule = {"protocol": "tcp", "ports": [8443], "source_kind": "any"}
+    r = await client.post(
+        f"{FW}/preview",
+        headers=h,
+        json={
+            "appliance_id": str(row.id),
+            "fleet_rules": [
+                {**rule, "seq": 10, "action": "drop", "family": "v4"},
+                {**rule, "seq": 20, "action": "accept", "family": "v6"},
+            ],
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["warnings"] == []

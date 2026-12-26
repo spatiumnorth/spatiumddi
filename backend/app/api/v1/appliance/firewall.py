@@ -202,18 +202,11 @@ class RuleIn(BaseModel):
         if self.source_kind == "cidr":
             if not self.source_cidrs:
                 raise ValueError("source_kind='cidr' requires source_cidrs")
-            versions: set[int] = set()
             for c in self.source_cidrs:
                 try:
-                    versions.add(ipaddress.ip_network(c, strict=False).version)
+                    ipaddress.ip_network(c, strict=False)
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f"invalid CIDR {c!r}: {exc}") from exc
-            # A family filter that removes every listed CIDR leaves the rule
-            # with no source at all.
-            if self.family == "v4" and 4 not in versions:
-                raise ValueError("family 'v4' but source_cidrs contains no IPv4 CIDR")
-            if self.family == "v6" and 6 not in versions:
-                raise ValueError("family 'v6' but source_cidrs contains no IPv6 CIDR")
         if self.source_kind == "alias" and not self.source_alias:
             raise ValueError("source_kind='alias' requires source_alias")
         return self
@@ -234,6 +227,21 @@ class RuleIn(BaseModel):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _v_source_family(self) -> RuleIn:
+        # Write-side only (RuleResponse overrides this), like ``_v_icmp``. A
+        # family filter that removes every listed CIDR leaves the rule with no
+        # source at all.
+        if self.source_kind == "cidr" and self.family != "both":
+            want = 4 if self.family == "v4" else 6
+            if all(
+                ipaddress.ip_network(c, strict=False).version != want for c in self.source_cidrs
+            ):
+                raise ValueError(
+                    f"family {self.family!r} but source_cidrs contains no IPv{want} CIDR"
+                )
+        return self
+
 
 class RuleResponse(RuleIn):
     id: uuid.UUID
@@ -251,6 +259,11 @@ class RuleResponse(RuleIn):
     @model_validator(mode="after")
     def _v_icmp(self) -> RuleResponse:
         # Reading a stored icmp rule with ports or a dead family must not 500.
+        return self
+
+    @model_validator(mode="after")
+    def _v_source_family(self) -> RuleResponse:
+        # Releases before the check stored such rows; they must still be listed.
         return self
 
 
@@ -843,8 +856,13 @@ def _line_diff(current: str, staged: str) -> tuple[list[str], list[str]]:
 
 def _rule_nets(r: _Rule, ctx: MergeContext) -> tuple[bool, list[Any]]:
     """(matches_all, networks) — source_kind='any' matches everything;
-    a derived kind that resolves empty on this node matches nothing here."""
+    a derived kind that resolves empty on this node matches nothing here.
+    An ``any`` rule for one family matches that family only."""
     if r.source_kind == "any":
+        if r.family == "v4":
+            return False, [ipaddress.ip_network("0.0.0.0/0")]
+        if r.family == "v6":
+            return False, [ipaddress.ip_network("::/0")]
         return True, []
     v4, v6 = ctx.resolve_source(r)
     nets: list[Any] = []
@@ -898,10 +916,11 @@ def _analyze_overlay(rules: list[RuleIn], ctx: MergeContext) -> list[dict[str, A
                         "seqs": [ri.seq, rj.seq],
                     }
                 )
-            elif (ri.source_kind, sorted(ri.source_cidrs), ri.source_alias) == (
+            elif (ri.source_kind, sorted(ri.source_cidrs), ri.source_alias, ri.family) == (
                 rj.source_kind,
                 sorted(rj.source_cidrs),
                 rj.source_alias,
+                rj.family,
             ):
                 out.append(
                     {

@@ -843,9 +843,10 @@ def unresolved_overlay_sources(
     appliance_policy: _Policy | None,
     ctx: MergeContext,
 ) -> list[dict[str, Any]]:
-    """Warnings for enabled, scoped overlay rules whose source resolves to no
-    addresses on this node. Such a rule renders nothing (see
-    ``_compile_overlay``); the operator is told which rule and why.
+    """Warnings for enabled, scoped overlay rules whose source does not resolve
+    to all it names on this node. With no address at all the rule renders
+    nothing (see ``_compile_overlay``); with some CIDRs or alias members
+    unusable it matches only the rest. The operator is told which rule and why.
 
     Same ``{kind, detail, seqs}`` shape the Preview endpoint already returns.
     """
@@ -856,25 +857,53 @@ def unresolved_overlay_sources(
         for r in pol.rules:
             if not r.enabled or r.source_kind == "any":
                 continue
+            listed: list[str] = []
+            what = f"source {r.source_kind!r}"
+            if r.source_kind == "cidr":
+                listed, what = list(r.source_cidrs), "its CIDR list"
+            elif r.source_kind == "alias":
+                what = f"alias {r.source_alias!r}"
+                al = ctx.aliases.get(r.source_alias or "")
+                if al is not None:
+                    listed = list(al.v4_members) + list(al.v6_members)
+            unusable = [e for e in listed if not any(_split_families([e]))]
+            named = ", ".join(repr(e[:64]) for e in unusable[:5])
+            if len(unusable) > 5:
+                named += f" and {len(unusable) - 5} more"
             v4, v6 = ctx.resolve_source(r)
             if v4 or v6:
-                continue
-            if r.source_kind == "alias":
-                what = f"alias {r.source_alias!r}"
-                why = "it does not exist or has no members in the rule's address family"
-            elif r.source_kind == "cidr":
-                what = "its CIDR list"
-                why = f"none of the CIDRs is in the rule's address family ({r.family})"
+                if not unusable:
+                    continue
+                said = (
+                    f"{what} has entries that cannot be used as a source ({named}). "
+                    "The rule matches only the others."
+                )
             else:
-                what = f"source {r.source_kind!r}"
-                why = "it has no addresses on this appliance"
+                if listed and len(unusable) == len(listed):
+                    why = f"none of its entries can be used as a source ({named})"
+                elif r.source_kind == "alias":
+                    why = "it does not exist or has no usable member in the rule's address family"
+                elif r.source_kind == "cidr":
+                    why = f"none of the CIDRs is in the rule's address family ({r.family})"
+                elif r.source_kind == "mgmt":
+                    why = (
+                        "the appliance has not reported an address on its management "
+                        "interface in the rule's address family"
+                    )
+                elif r.source_kind == "vip":
+                    why = "no control plane VIP of the rule's address family is set"
+                else:
+                    why = "it has no addresses on this appliance"
+                said = (
+                    f"{what} resolves to no addresses — {why}. "
+                    "The rule is not rendered on this appliance."
+                )
             out.append(
                 {
                     "kind": "unresolved_source",
                     "detail": (
                         f"{layer} seq {r.seq} ({r.action} {r.protocol} "
-                        f"{sorted(r.ports) or 'any port'}): {what} resolves to no "
-                        f"addresses — {why}. The rule is not rendered on this appliance."
+                        f"{sorted(r.ports) or 'any port'}): {said}"
                     ),
                     "seqs": [r.seq],
                 }

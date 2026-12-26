@@ -161,17 +161,22 @@ def inventory_nics(cluster_health: Any) -> list[dict[str, Any]]:
 def management_networks(cluster_health: Any) -> list[str]:
     """Networks (CIDR) of the node's primary interface, link-local excluded.
 
-    Empty when the node has not reported an inventory or a primary interface.
+    A node installed to DHCP on any port names no primary interface; the
+    interfaces carrying a default route stand in for it. Empty when the node
+    has not reported an inventory, or has neither.
     """
     inv = _inventory(cluster_health)
     if inv is None:
         return []
     primary = _s(inv.get("primary_interface"), 32)
-    if not primary:
-        return []
+    if primary:
+        names = {primary}
+    else:
+        devs = inv.get("default_devs")
+        names = {_s(d, 32) for d in devs} if isinstance(devs, list) else set()
     out: set[str] = set()
     for nic in inventory_nics(cluster_health):
-        if nic["name"] != primary:
+        if nic["name"] not in names:
             continue
         for a in nic["addresses"]:
             try:
