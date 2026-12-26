@@ -777,6 +777,39 @@ time — check NTP on both rather than looking at Celery.
 
 ---
 
+## An upgrade never leaves the old release: new pods stay `Pending`
+
+Appliance only (#6516). After an upgrade the api, the worker and the web UI go
+on running the old release, and each has one new pod that no node takes:
+
+```bash
+kubectl -n spatium get pods -o wide | grep -E 'api|worker|frontend'
+kubectl get nodes
+```
+
+The control plane asks for more copies than it has nodes: a member is lost for
+good, or the backup of a larger control plane was restored onto fewer nodes. No
+node takes two copies of a kind, so the copy without a node used up the one that
+may be missing while a rollout replaces the others.
+
+- **A member is lost.** Bring it back, or use **Replace** on its row in
+  **Appliance → Fleet** and let the replacement join. The waiting copy then has
+  a node, and the rollout goes on by itself.
+- **The backup of a larger control plane on one node.** Upgrade the node from its
+  own row in **Fleet** to a release with the fix. It counts the nodes when the
+  upgrade starts and does without the copies that have none, so the control plane
+  comes free by itself.
+
+A release with the fix finishes the rollout in both cases, without the lost
+member too, once its node has been `NotReady` for five minutes.
+
+With one node, Redis can stand in its own way too: after a reboot the second
+copy may take the node before the first, and the first one holds the data the
+others follow. The supervisor gives the first one its node back
+(`supervisor.redis.first_copy_gets_its_node` in its log). No volume is touched.
+
+---
+
 ## Restarting the appliance's firewall
 
 Appliance only. `systemctl reload nftables` reads `/etc/nftables.conf` and its drop-ins again, and

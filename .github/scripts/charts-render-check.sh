@@ -69,7 +69,9 @@
 #                      and a scratch-chart pass over the helper itself: a
 #                      ROLLBACK at one replica surges first, so the newer
 #                      release keeps serving (#3780; ``lookup`` decides it,
-#                      which ``helm template`` cannot answer).
+#                      which ``helm template`` cannot answer); and another
+#                      for the copies that have no node, which may be missing
+#                      on top (#6516).
 #   frontend-drain   - every render, plus a --require pass over the
 #                      appliance's three-node render: a frontend with more
 #                      than one replica drains before it stops (a preStop
@@ -615,6 +617,142 @@ done
 echo "── frontend drains before it stops at 3 replicas (umbrella, #5722)"
 python3 "$ROOT/.github/scripts/chart-frontend-drain.py" --require \
     "$OUT/umbrella-appliance-cp-3.yaml" || failures=$((failures + 1))
+
+# #6516: a copy no node can take is missing before a rollout starts, and must
+# not use up the one the rollout may do without: no old pod could stop, and the
+# new one would wait for ever. The same goes for the supervisor's pod on a node
+# that is gone. Each chart's helper counts the nodes through ``lookup``, which
+# ``helm template`` cannot answer (the renders above say 1, as with a node per
+# copy, and must), so both are rendered here in a scratch chart against given
+# nodes. In a case, a node is ``up`` or the seconds since it was last Ready.
+echo "── a rollout does without the copies that have no node (both charts' helpers, #6516)"
+SN_CHART="$OUT/short-of-nodes-chart"
+rm -rf "$SN_CHART"
+mkdir -p "$SN_CHART/templates"
+cp "$UMBRELLA/templates/_helpers.tpl" "$SN_CHART/templates/_umbrella.tpl"
+cp "$APPLIANCE/templates/_helpers.tpl" "$SN_CHART/templates/_appliance.tpl"
+printf 'apiVersion: v2\nname: spatiumddi\nversion: 0.0.0\n' > "$SN_CHART/Chart.yaml"
+cat > "$SN_CHART/templates/cases.yaml" <<'EOF'
+{{- range $c := .Values.cases }}
+---
+{{ include "spatiumddi.deploymentStrategy" (dict "mode" $c.mode "replicas" $c.copies "nodes" $c.nodes) }}
+gone: {{ include "spatiumddi-appliance.nodesGone" (dict "nodes" $c.nodes) }}
+case: {{ $c.name | quote }}
+want: {{ $c.want }}
+{{- end }}
+EOF
+cat > "$SN_CHART/cases.py" <<'EOF'
+import datetime
+import json
+import sys
+
+UP = "up"
+CASES = [
+    # name, copies, nodes, how many copies may be missing, how many nodes are gone
+    ("a node per copy", 3, [UP, UP, UP], 1, 0),
+    ("a node reboots", 3, [UP, UP, 40], 1, 0),
+    ("a node reboots slowly", 3, [UP, UP, 280], 1, 0),
+    ("two nodes come up after a power cut", 3, [UP, 120, 120], 1, 0),
+    ("a node lost for good", 3, [UP, UP, 320], 2, 1),
+    ("a node lost for a month", 3, [UP, UP, 2592000], 2, 1),
+    ("two of five nodes lost", 5, [UP, UP, UP, 900, 900], 3, 2),
+    ("a node lost, one more reboots", 3, [UP, 60, 900], 2, 1),
+    ("a backup of two copies on one node", 2, [UP], 2, 0),
+    ("a backup of three copies on one node", 3, [UP], 3, 0),
+    ("one copy, one node", 1, [UP], 1, 0),
+    ("one copy, its node just back", 1, [900], 1, 1),
+    ("a demote, the nodes not gone yet", 1, [UP, UP, UP], 1, 0),
+    ("a clock that is ahead", 3, [UP, UP, -7200], 1, 0),
+    ("no answer", 3, [], 1, 0),
+]
+
+
+def node(state):
+    age = 86400 if state == UP else state
+    since = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=age)
+    ready = {
+        "type": "Ready",
+        "status": "True" if state == UP else "Unknown",
+        "lastTransitionTime": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    # The kubelet's other conditions read True when something is wrong.
+    pressure = {"type": "MemoryPressure", "status": "False", "lastTransitionTime": "2026-01-01T00:00:00Z"}
+    return {"kind": "Node", "status": {"conditions": [pressure, ready]}}
+
+
+cases = [
+    {
+        "name": name,
+        "mode": "hard",
+        "copies": copies,
+        "nodes": [node(n) for n in nodes],
+        "want": f"0/{missing} gone {gone}",
+    }
+    for name, copies, nodes, missing, gone in CASES
+]
+# Surge-first installs never wait for a node to come free: nothing changes there.
+cases.append({"name": "soft", "mode": "soft", "copies": 3, "nodes": [node(UP)], "want": "1/0 gone 0"})
+json.dump({"cases": cases}, sys.stdout)
+EOF
+if python3 "$SN_CHART/cases.py" > "$SN_CHART/values.yaml" \
+    && helm template sn "$SN_CHART" > "$OUT/short-of-nodes.yaml"; then
+    python3 - "$OUT/short-of-nodes.yaml" <<'EOF' || failures=$((failures + 1))
+import sys
+
+import yaml
+
+cases = [doc for doc in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if doc]
+bad = 0
+for case in cases:
+    rolling = case["strategy"]["rollingUpdate"]
+    got = f"{rolling['maxSurge']}/{rolling['maxUnavailable']} gone {case['gone']}"
+    if got != case["want"]:
+        print(f"   FAIL: {case['case']}: surge/unavailable {got}, expected {case['want']}", file=sys.stderr)
+        bad += 1
+if len(cases) != 16:
+    print(f"   FAIL: {len(cases)} cases rendered, expected 16", file=sys.stderr)
+    bad += 1
+print(f"   {len(cases) - bad}/{len(cases)} cases hold")
+sys.exit(1 if bad else 0)
+EOF
+else
+    echo "   FAIL: the #6516 case chart did not render" >&2
+    failures=$((failures + 1))
+fi
+# Whether the templates ask the helpers, which no render without a cluster shows.
+# And the web UI at one copy on the host network retires first like the rest:
+# under Recreate, a count that changes in the middle of a rollout stops it for good.
+python3 - "$UMBRELLA/templates" "$APPLIANCE/templates/supervisor.yaml" "$OUT/umbrella-appliance-cp-1.yaml" <<'EOF' || failures=$((failures + 1))
+import pathlib
+import re
+import sys
+
+import yaml
+
+umbrella, supervisor, render = map(pathlib.Path, sys.argv[1:])
+bad = []
+for name in ("api", "worker", "frontend"):
+    calls = re.findall(r'include "spatiumddi.deploymentStrategy" .*', (umbrella / f"{name}.yaml").read_text())
+    if len(calls) != 1 or '"cluster" $' not in calls[0]:
+        bad.append(f"{name}.yaml does not let its rollout strategy see the nodes: {calls}")
+if "maxUnavailable: {{ add1 (int (include \"spatiumddi-appliance.nodesGone\"" not in supervisor.read_text():
+    bad.append("supervisor.yaml does not count the nodes that are gone")
+want = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
+got = [
+    doc["spec"]["strategy"]
+    for doc in yaml.safe_load_all(render.read_text())
+    if isinstance(doc, dict)
+    and doc.get("kind") == "Deployment"
+    and doc["metadata"]["labels"].get("app.kubernetes.io/component") == "frontend"
+]
+if got != [want]:
+    bad.append(f"the web UI at one copy on the host network rolls out with {got}")
+for line in bad:
+    print(f"   FAIL: {line}", file=sys.stderr)
+if not bad:
+    print("   the api, the worker, the web UI and the supervisor ask, and the web UI has no Recreate")
+sys.exit(1 if bad else 0)
+EOF
 
 # #3780 — at one replica under ``hard`` a ROLLBACK surges first, so the
 # newer release's only api / worker pod keeps serving while the older

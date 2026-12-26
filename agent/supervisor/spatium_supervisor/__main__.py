@@ -30,7 +30,7 @@ import structlog
 
 import dataclasses
 
-from . import appliance_state, approval_state, cp_tls, self_bootstrap_token
+from . import appliance_state, approval_state, cp_tls, redis_order, self_bootstrap_token
 from .cert_auth import clear_cert
 from .config import SupervisorConfig
 from .heartbeat import (
@@ -553,6 +553,12 @@ def main() -> int:
             liveness_path.touch()
         except OSError as exc:
             log.warning("supervisor.liveness.touch_failed", error=str(exc))
+        # #6516 — not from a heartbeat's answer either: without Redis the
+        # control plane may give none.
+        try:
+            redis_order.give_first_copy_its_node(log)
+        except Exception as exc:  # noqa: BLE001 — never fatal to the loop
+            log.warning("supervisor.redis.copy_order_crashed", error=str(exc))
         # #6325 — before, and whatever becomes of, the heartbeat: when this is
         # needed the database is down and no heartbeat is answered.
         try:
