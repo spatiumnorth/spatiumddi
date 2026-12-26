@@ -799,8 +799,9 @@ function OldBackupsCleanup({
       {old.length > 0 && (
         <div className="mb-1 flex flex-wrap items-center gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-2 py-1 text-amber-700 dark:text-amber-300">
           <span className="min-w-0 flex-1">
-            {count(old.length)} from before the upgrade ({size(old)}){" "}
-            {old.length === 1 ? "is" : "are"} not deleted automatically
+            {count(old.length)} with no owner tag, such as those from before the
+            upgrade ({size(old)}) {old.length === 1 ? "is" : "are"} not deleted
+            automatically
           </span>
           <span
             title={

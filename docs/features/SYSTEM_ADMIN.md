@@ -805,13 +805,13 @@ Each target carries:
 
 ##### Which archives retention deletes
 
-A destination's retention counts and deletes only the archives that **this destination of this install** wrote. Their names end in `-own-` and 16 characters, derived from the destination, the install's `SECRET_KEY` and its database cluster. So two destinations, or two installs, can share a folder, bucket or repository without deleting each other's backups, and a server holding a restored copy of another's configuration leaves the original's archives alone.
+A destination's retention counts and deletes only the archives that **this destination of this install** wrote. Their names end in `-own-` and 16 characters, derived from the destination, the install's `SECRET_KEY` and its database (the PostgreSQL cluster and the database in it). So two destinations, or two installs, can share a folder, bucket or repository without deleting each other's backups, and a server holding a restored copy of another's configuration leaves the original's archives alone.
 
 Every other archive is **kept**, however old:
 
 - backups written by a release before this one, including this destination's own;
 - another destination's or install's archives, a manual download you copied there, and renamed files;
-- this destination's older archives after `SECRET_KEY` is rotated, the database cluster is recreated (a new server, a PostgreSQL major upgrade), or the destination is deleted and created again.
+- this destination's older archives after `SECRET_KEY` is rotated, the database or its cluster is recreated (a new server, a PostgreSQL major upgrade), or the destination is deleted and created again.
 
 They no longer age out by themselves, so **check the storage after upgrading**. **Run now** says how many were left alone, and the destination's archive list marks each one "kept by retention". A write-only destination is pruned by the destination's own policy, as before.
 
@@ -827,7 +827,9 @@ The same is `POST /api/v1/backup/targets/{id}/archives/delete-unmarked` with `{"
 
 An install still on an older release sweeps everything it finds, the new names included, so upgrade every install that writes to a shared place.
 
-One case cannot be told apart: a byte-for-byte clone of a whole machine (a copied VM) has the same key and the same database cluster. Disable the backup destinations on the clone.
+One case cannot be told apart: a byte-for-byte clone of a whole machine (a copied VM), or a physical copy of the database (a base backup, a point-in-time or CloudNativePG recovery) run with the same `SECRET_KEY`, has the same key and the same database. Disable the backup destinations on the copy before it runs.
+
+The database cluster is read with `pg_control_system()`, which PostgreSQL lets every role execute by default. If it cannot be read, nothing is deleted: new archives are written without an owner tag and the destination's last-run line says retention could not run.
 
 `latest/download` and the restore drill take the newest archive this destination made, and the newest of the place only when it has made none there.
 

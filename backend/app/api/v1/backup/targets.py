@@ -1026,16 +1026,18 @@ async def list_target_archives(
     # than reading as the complete list. When the last successful run's
     # archive is not in it, it is on another node, not missing.
     await _set_listing_note(db, response, row, [a.filename for a in archives])
-    mine = await ownership.target_tag(db, row.id)
-    my_dumps = await ownership.safety_dump_tag(db)
+    identity = await ownership.database_identity(db)
+    mine = ownership.tag_for_target(row.id, identity)
+    my_dumps = ownership.tag_for_safety_dumps(identity)
     return [
         ArchiveListingResponse(
             filename=a.filename,
             size_bytes=a.size_bytes,
             created_at=a.created_at,
             node_name=a.node_name,
-            retention_owned=ownership.tag_of(a.filename)
-            == (my_dumps if is_pre_restore_archive(a.filename) else mine),
+            retention_owned=ownership.is_own(
+                a.filename, my_dumps if is_pre_restore_archive(a.filename) else mine
+            ),
             unmarked=ownership.is_unmarked_backup(a.filename),
         )
         for a in archives
@@ -1596,6 +1598,8 @@ async def delete_unmarked_archives(
         raise HTTPException(status_code=409, detail=_WRITE_ONLY_DELETE_REFUSAL)
     driver = get_destination(row.kind)
     mine = await ownership.target_tag(db, row.id)
+    if mine is None:
+        raise HTTPException(status_code=409, detail=ownership.IDENTITY_UNREADABLE)
     row_id, row_name, config = row.id, row.name, row.config
     user_id, username = current_user.id, current_user.username
     # The destination may be slow: hold no transaction across it. Each delete
@@ -1608,7 +1612,7 @@ async def delete_unmarked_archives(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except BackupDestinationError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    if not any(ownership.tag_of(n) == mine and not is_pre_restore_archive(n) for n in listing):
+    if not any(ownership.is_own(n, mine) and not is_pre_restore_archive(n) for n in listing):
         raise HTTPException(
             status_code=409,
             detail=(

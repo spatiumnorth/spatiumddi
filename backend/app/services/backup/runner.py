@@ -524,20 +524,26 @@ async def _retention_sweep(
     #
     # And before that, drop what is not ours (#6578): the place may hold the
     # archives of another destination or another install.
-    mine = await ownership.target_tag(db, target.id)
-    my_dumps = await ownership.safety_dump_tag(db)
+    identity = await ownership.database_identity(db)
+    if identity is None:
+        if backup_retention:
+            # Said on the run, not only logged: the place fills up otherwise.
+            raise BackupDestinationError(ownership.IDENTITY_UNREADABLE)
+        return 0
+    mine = ownership.tag_for_target(target.id, identity)
+    my_dumps = ownership.tag_for_safety_dumps(identity)
     listed = [a for a in archives if not is_pre_restore_archive(a.filename)]
-    backups = [a for a in listed if ownership.tag_of(a.filename) == mine]
+    backups = [a for a in listed if ownership.is_own(a.filename, mine)]
     safety_dumps = [
         a
         for a in archives
-        if is_pre_restore_archive(a.filename) and ownership.tag_of(a.filename) == my_dumps
+        if is_pre_restore_archive(a.filename) and ownership.is_own(a.filename, my_dumps)
     ]
     if unowned is not None and backup_retention:
         unowned.extend(
             a.filename
             for a in listed
-            if ownership.tag_of(a.filename) != mine and a.filename != just_written
+            if not ownership.is_own(a.filename, mine) and a.filename != just_written
         )
     # Archives an Object Lock refused. Counted and reported rather than
     # only logged at DEBUG: a target with a 30-day lock and a keep-7

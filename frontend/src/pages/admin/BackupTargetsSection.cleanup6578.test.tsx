@@ -96,7 +96,7 @@ describe("cleaning up old backups (#6578)", () => {
       archive("old2", "none"),
     ]);
     expect(document.body.textContent).toContain(
-      "2 backups from before the upgrade (2.0 MB) are not deleted automatically",
+      "2 backups with no owner tag, such as those from before the upgrade (2.0 MB) are not deleted automatically",
     );
     fireEvent.click(button()!);
     const listed = screen.getByRole("list", { name: "Backups to delete" });

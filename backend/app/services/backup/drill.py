@@ -1510,7 +1510,7 @@ async def _record_outcome(
     )
 
 
-async def _own_tag(target: BackupTarget, *, live_db_url: str) -> str:
+async def _own_tag(target: BackupTarget, *, live_db_url: str) -> str | None:
     """:func:`ownership.target_tag` for the drill, which holds no session here."""
     try:
         identity = await _query_scalar(
@@ -1519,7 +1519,7 @@ async def _own_tag(target: BackupTarget, *, live_db_url: str) -> str:
     except Exception as exc:  # noqa: BLE001 — only decides which archive is preferred
         logger.warning("backup_database_identity_unavailable", error=str(exc)[:200])
         identity = ""
-    return ownership.owner_tag(f"target:{target.id}", identity.strip())
+    return ownership.tag_for_target(target.id, identity.strip())
 
 
 async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
@@ -1605,7 +1605,7 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
     newest = ownership.newest_backup(listings, own_tag)
     assert newest is not None  # ``listings`` is non-empty and holds no dumps
     available = f"{newest.filename} ({newest.size_bytes} bytes)"
-    if ownership.tag_of(newest.filename) != own_tag:
+    if not ownership.is_own(newest.filename, own_tag):
         available += (
             "; no archive made by this destination is here, so this is the newest "
             "of those that are"

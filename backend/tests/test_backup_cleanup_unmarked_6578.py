@@ -153,6 +153,28 @@ async def test_refused_while_there_is_no_backup_of_its_own(
     assert _left(tmp_path) == {_OLD[0], _FOREIGN}
 
 
+async def test_refused_and_nothing_owned_while_the_identity_is_unreadable(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, headers = await _user(db_session)
+    row = await _target(db_session, tmp_path)
+    own = await _own_backup(db_session, row, tmp_path)
+    _plant(tmp_path, _OLD[0], "pre-restore-20200101-000000-aaaaaa.zip")
+    monkeypatch.setattr(ownership, "DATABASE_IDENTITY_SQL", "SELECT no_such_function()")
+
+    listing = await client.get(_url(row).removesuffix("/delete-unmarked"), headers=headers)
+    assert listing.status_code == 200, listing.text
+    assert not any(a["retention_owned"] for a in listing.json())
+
+    res = await client.post(_url(row), json={"filenames": [_OLD[0]]}, headers=headers)
+    assert res.status_code == 409, res.text
+    assert "pg_control_system" in res.json()["detail"]
+    assert _OLD[0] in _left(tmp_path) and own in _left(tmp_path)
+
+
 async def test_one_failing_delete_does_not_stop_the_rest(
     client: AsyncClient,
     db_session: AsyncSession,

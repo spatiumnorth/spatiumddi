@@ -573,7 +573,9 @@ async def build_backup_archive(
     # only thing retention can read off a listing. A manual download has no
     # destination and stays untagged, so no sweep ever deletes it.
     if run_target_id is not None:
-        filename = ownership.with_tag(filename, await ownership.target_tag(db, run_target_id))
+        tag = await ownership.target_tag(db, run_target_id)
+        if tag is not None:
+            filename = ownership.with_tag(filename, tag)
 
     # Exclude-secrets archives use plain SQL format (Phase 3) so
     # the post-dump text scrub can find + replace encrypted column

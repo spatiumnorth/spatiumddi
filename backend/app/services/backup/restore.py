@@ -1037,7 +1037,8 @@ async def _write_pre_restore_safety_dump(db) -> str | None:
     name = f"pre-restore-{timestamp}-{secrets.token_hex(3)}.zip"
     # #6578 — tagged, so that pruning (here and by a destination's retention)
     # only ever touches this install's own dumps.
-    out_path = PRE_RESTORE_DIR / ownership.with_tag(name, await ownership.safety_dump_tag(db))
+    tag = await ownership.safety_dump_tag(db)
+    out_path = PRE_RESTORE_DIR / (ownership.with_tag(name, tag) if tag else name)
     try:
         archive_bytes, _filename = await build_backup_archive(
             db,

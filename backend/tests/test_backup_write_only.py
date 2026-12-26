@@ -57,12 +57,11 @@ def _every_archive_is_ours(monkeypatch: pytest.MonkeyPatch) -> None:
     """These tests are about retention's arithmetic, not about whose archives
     it may count (test_backup_retention_ownership_6578.py)."""
 
-    async def _tag(*_args: object) -> str:
-        return "ours"
+    async def _identity(_db: object) -> str:
+        return "cluster"
 
-    monkeypatch.setattr(ownership, "target_tag", _tag)
-    monkeypatch.setattr(ownership, "safety_dump_tag", _tag)
-    monkeypatch.setattr(ownership, "tag_of", lambda _name: "ours")
+    monkeypatch.setattr(ownership, "database_identity", _identity)
+    monkeypatch.setattr(ownership, "is_own", lambda _name, _tag: True)
 
 
 # ── item 1: the locked-object classification ──────────────────────────

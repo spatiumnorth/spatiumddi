@@ -128,19 +128,76 @@ async def test_copied_secret_key_on_another_database_cluster_is_another_install(
     assert _names(tmp_path) == {first, second}
 
 
-async def test_unreadable_cluster_identity_does_not_fail_the_run(
+async def test_unreadable_cluster_identity_deletes_nothing(
+    db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restored copy with a copied ``.env``, on two servers that both cannot
+    read their cluster's identity, would share any tag made from the key."""
+    from app.services.backup import ownership
+
+    monkeypatch.setattr(ownership, "DATABASE_IDENTITY_SQL", "SELECT no_such_function()")
+    _plant(tmp_path, "pre-restore-20200101-000000-aaaaaa.zip", age_days=9)
+    target = await _target(db_session, "t", tmp_path, retention_keep_last_n=1)
+    first = (await _run(db_session, target))["filename"]
+    second = await _run(db_session, target)
+
+    assert "-own-" not in first
+    assert second["deleted"] == 0
+    assert _names(tmp_path) >= {first, second["filename"]}
+    await db_session.refresh(target)
+    assert target.last_run_status == "success"
+    assert "pg_control_system" in (target.last_run_error or "")
+
+
+async def test_identity_lost_after_tagged_backups_deletes_nothing(
+    db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.backup import ownership
+
+    target = await _target(db_session, "t", tmp_path, retention_keep_last_n=1)
+    first = (await _run(db_session, target))["filename"]
+    _plant(tmp_path, _OLD, age_days=400)
+    monkeypatch.setattr(ownership, "DATABASE_IDENTITY_SQL", "SELECT no_such_function()")
+    last = (await _run(db_session, target))["filename"]
+
+    assert _names(tmp_path) == {first, _OLD, last}
+
+
+async def test_unreadable_identity_without_backup_retention_is_quiet(
     db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.services.backup import ownership
 
     monkeypatch.setattr(ownership, "DATABASE_IDENTITY_SQL", "SELECT no_such_function()")
-    target = await _target(db_session, "t", tmp_path, retention_keep_last_n=1)
-    await _run(db_session, target)
-    last = (await _run(db_session, target))["filename"]
+    dumps = {f"pre-restore-2020010{i}-000000-aaaaaa.zip" for i in range(1, 6)}
+    for name in dumps:
+        _plant(tmp_path, name, age_days=9)
+    target = await _target(db_session, "t", tmp_path)
+    name = (await _run(db_session, target))["filename"]
 
-    assert _names(tmp_path) == {last}
+    assert _names(tmp_path) == dumps | {name}
     await db_session.refresh(target)
-    assert target.last_run_status == "success"
+    assert target.last_run_error is None
+
+
+async def test_another_database_on_the_same_server_is_another_install(
+    db_session: AsyncSession,
+) -> None:
+    """A copy restored into a second database, with a copied ``.env``."""
+    from sqlalchemy.ext.asyncio import AsyncSession as Session
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from app.services.backup import ownership
+
+    engine = create_async_engine(db_session.bind.url.set(database="postgres"))
+    try:
+        async with Session(engine) as other:
+            theirs = await ownership.database_identity(other)
+    finally:
+        await engine.dispose()
+
+    mine = await ownership.database_identity(db_session)
+    assert mine and theirs and mine != theirs
 
 
 @pytest.mark.parametrize("retention", [{"retention_keep_last_n": 1}, {"retention_keep_days": 1}])
