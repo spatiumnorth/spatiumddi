@@ -111,7 +111,11 @@ from app.services.dns.ddns import (
     resolve_effective_ddns,
     resolve_effective_ddns_for_block,
 )
-from app.services.dns.record_ops import purge_trashed_address_records
+from app.services.dns.record_ops import (
+    purge_trashed_address_records,
+    zone_not_on_server_messages,
+    zone_provision_warnings,
+)
 from app.services.dns.signed_zone_ttl import capped_ttl
 from app.services.dns.sync_check import (
     NO_DNS_STATUSES,
@@ -5675,6 +5679,10 @@ class SubnetResponse(BaseModel):
     applied_template_id: uuid.UUID | None = None
     created_at: datetime
     modified_at: datetime
+    # #6157 — set only on the answer to a create / update / resize that needed
+    # a reverse zone an agentless DNS server does not have: what could not be
+    # done there and why. The subnet itself is saved.
+    warnings: list[str] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
 
@@ -5701,14 +5709,18 @@ class SubnetResponse(BaseModel):
             from app.services.integration_ownership import owning_integration
 
             vref = getattr(data, "vlan_ref", None)
+            # Not a column: the handler sets it on the row it returns (#6157).
+            warnings = getattr(data, "warnings", [])
             if vref is None:
                 return {
                     **{c.name: getattr(data, c.name) for c in data.__table__.columns},
                     "integration_owner": owning_integration(data),
+                    "warnings": warnings,
                 }
             return {
                 **{c.name: getattr(data, c.name) for c in data.__table__.columns},
                 "integration_owner": owning_integration(data),
+                "warnings": warnings,
                 "vlan": {
                     "id": vref.id,
                     "router_id": vref.router_id,
@@ -8072,6 +8084,7 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
     logger.info(
         "subnet_created", subnet_id=str(subnet.id), network=canonical, gateway=subnet.gateway
     )
+    subnet.warnings = await zone_provision_warnings(db, current_user)  # type: ignore[attr-defined]
     return subnet
 
 
@@ -9498,6 +9511,7 @@ async def update_subnet(
 
     await db.commit()
     await db.refresh(subnet)
+    subnet.warnings = await zone_provision_warnings(db, current_user)  # type: ignore[attr-defined]
     return subnet
 
 
@@ -9810,6 +9824,7 @@ async def resize_subnet_commit(
 
     await db.commit()
     await db.refresh(subnet)
+    subnet.warnings = await zone_provision_warnings(db, current_user)  # type: ignore[attr-defined]
     return SubnetResizeCommitResponse(
         subnet=SubnetResponse.model_validate(subnet),
         old_cidr=result.old_cidr,
@@ -10588,6 +10603,8 @@ class DnsSyncPreviewResponse(BaseModel):
     # #5661 — a reverse zone pinned to one view holds the PTRs of addresses
     # whose forward zone is served in every view: the other views get none.
     reverse_view_gap: str | None = None
+    # #6157 — zones of the scope an agentless DNS server does not have, and why.
+    zone_warnings: list[str] = []
     missing: list[_DnsSyncMissingResp]
     mismatched: list[_DnsSyncMismatchResp]
     stale: list[_DnsSyncStaleResp]
@@ -10655,6 +10672,7 @@ class DnsSyncSummaryResponse(BaseModel):
     # As on the preview: why no drift does not mean the PTRs are all there.
     reverse_zone_skipped_reason: str | None = None
     reverse_view_gap: str | None = None
+    zone_warnings: list[str] = []
 
 
 @router.get(
@@ -10687,6 +10705,7 @@ async def dns_sync_summary(
         held_back=len(report.held_back),
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
     )
 
 
@@ -10713,6 +10732,7 @@ async def dns_sync_preview(
         reverse_zone_names=report.reverse_zone_names,
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -11234,6 +11254,7 @@ async def dns_sync_commit(
             )
         )
     await db.commit()
+    errors += await zone_provision_warnings(db, current_user)
     return DnsSyncCommitResponse(
         created=created,
         updated=updated,
@@ -11264,6 +11285,7 @@ async def dns_sync_preview_block(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -11319,6 +11341,7 @@ async def dns_sync_commit_block(
             )
         )
     await db.commit()
+    errors += await zone_provision_warnings(db, current_user)
     return DnsSyncCommitResponse(
         created=created,
         updated=updated,
@@ -11348,6 +11371,7 @@ async def dns_sync_preview_space(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -11402,6 +11426,7 @@ async def dns_sync_commit_space(
             )
         )
     await db.commit()
+    errors += await zone_provision_warnings(db, current_user)
     return DnsSyncCommitResponse(
         created=created,
         updated=updated,
@@ -11422,6 +11447,8 @@ async def dns_sync_commit_space(
 class BackfillReverseZonesResponse(BaseModel):
     created: list[dict[str, str]] = []  # [{"subnet": "10.1.0.0/24", "zone": "0.1.10.in-addr.arpa"}]
     skipped: int = 0  # subnets that already had a reverse zone or no DNS group
+    # #6157 — zones among them an agentless DNS server does not have, and why.
+    warnings: list[str] = []
 
 
 async def _backfill_reverse_zones(
@@ -11483,6 +11510,7 @@ async def backfill_reverse_zones_subnet(
     # Asked for by name on this one subnet: overrides its create-time opt-out (#2735).
     resp = await _backfill_reverse_zones(db, [s], current_user, honour_opt_out=False)
     await db.commit()
+    resp.warnings = await zone_provision_warnings(db, current_user)
     return resp
 
 
@@ -11507,6 +11535,7 @@ async def backfill_reverse_zones_block(
     subnets = list(subs_res.scalars().all())
     resp = await _backfill_reverse_zones(db, subnets, current_user)
     await db.commit()
+    resp.warnings = await zone_provision_warnings(db, current_user)
     return resp
 
 
@@ -11525,6 +11554,7 @@ async def backfill_reverse_zones_space(
     subnets = list(subs_res.scalars().all())
     resp = await _backfill_reverse_zones(db, subnets, current_user)
     await db.commit()
+    resp.warnings = await zone_provision_warnings(db, current_user)
     return resp
 
 

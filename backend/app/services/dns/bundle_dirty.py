@@ -173,9 +173,16 @@ _NOT_RENDERED: dict[type, frozenset[str]] = {
     # The agents' /dnssec-state report stamps these after every structural
     # reload; the DS set is for the operator and the registrar, not BIND.
     # ``agentless_create_due_at`` is the #1932 provider-create marker, which
-    # only the agentless dispatch reads.
+    # only the agentless dispatch reads; ``agentless_create_error`` (#6157) is
+    # what that create answered, for the operator.
     DNSZone: frozenset(
-        {"dnssec_synced_at", "dnssec_ds_records", "last_pushed_at", "agentless_create_due_at"}
+        {
+            "dnssec_synced_at",
+            "dnssec_ds_records",
+            "last_pushed_at",
+            "agentless_create_due_at",
+            "agentless_create_error",
+        }
     ),
     # #1932 — read only by the reverse-zone auto-create, never rendered.
     DNSServerGroup: frozenset({"auto_reverse_zones_at_provider"}),
