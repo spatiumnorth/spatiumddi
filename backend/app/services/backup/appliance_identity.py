@@ -50,6 +50,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.services.backup.host_intents import CARRIED_MEMBERSHIP_COLUMNS
+
 logger = structlog.get_logger(__name__)
 
 # FK columns whose targets belong to the install the archive came from.
@@ -261,6 +263,36 @@ def _carry_warning(names: list[str]) -> str:
     )
 
 
+async def _carry_membership(conn: Any, present: list[dict[str, Any]]) -> None:
+    """Put the live control-plane membership back on rows that lost it (#6256).
+
+    The replay keeps it itself (:mod:`.host_intents`). A table older than the
+    cluster columns had nowhere to put it: after the migration no row has a
+    role. Only the columns the table has are written, since a put-back, or a
+    migration that failed, leaves an older one."""
+    have = {
+        r[0]
+        for r in await conn.execute(
+            text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'appliance'"
+            )
+        )
+    }
+    if "cluster_role" not in have:
+        return
+    assignments = ", ".join(f"{c} = s.{c}" for c in CARRIED_MEMBERSHIP_COLUMNS if c in have)
+    await conn.execute(
+        text(
+            f"UPDATE appliance a SET {assignments} "  # noqa: S608 — fixed column names
+            "FROM json_populate_recordset(null::appliance, CAST(:j AS json)) s "
+            "WHERE a.id = s.id AND NOT EXISTS "
+            "(SELECT 1 FROM appliance WHERE cluster_role IS NOT NULL)"
+        ),
+        {"j": json.dumps(present)},
+    )
+
+
 async def adopt(db_url: str, snap: IdentitySnapshot) -> AdoptionOutcome:
     """Merge the captured identity back into the restored database."""
     out = AdoptionOutcome()
@@ -333,6 +365,8 @@ async def adopt(db_url: str, snap: IdentitySnapshot) -> AdoptionOutcome:
                     {"j": json.dumps(present)},
                 )
                 out.refreshed = sorted(str(r[0]) for r in refreshed)
+            if present and any(a.get("cluster_role") == "primary" for a in snap.appliances):
+                await _carry_membership(conn, present)
             if not todo:
                 # The same install: the archive carries the running rows.
                 failed = await _carry_agent_identity(conn, snap, kept_ids_now)

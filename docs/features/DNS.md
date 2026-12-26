@@ -955,7 +955,7 @@ DNSServerOptions.tcp_clients: int | null            -- optional; max simultaneou
 DNSServerOptions.clients_per_query: int | null      -- optional; starting per-query duplicate-client cap
 DNSServerOptions.max_clients_per_query: int | null  -- optional; ceiling for clients_per_query
 DNSServerOptions.recursive_clients: int | null      -- optional; "recursive-clients" cap on simultaneous recursive lookups
-DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-answer-enable yes;" (answer from expired cache)
+DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-cache-enable yes;" + "stale-answer-enable yes;" (keep expired records and answer from them)
 DNSServerOptions.stale_answer_ttl: int | null       -- optional; "stale-answer-ttl", only rendered while serve-stale is on
 DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl", only rendered while serve-stale is on
 ```
@@ -1382,6 +1382,36 @@ DNSBlockListException
   its subdomains", so an adblock feed on a list set to apex-only logs the
   same override warning a `*.`-prefixed feed does (#894).
 
+### What a list may hold
+
+An entry or an exception is a domain name
+([#6418](https://github.com/spatiumnorth/spatiumddi/issues/6418)). All the
+lists a group or view applies are written into one policy zone there, and
+BIND refuses a zone as a whole for one line it cannot read.
+
+- A name has at least two labels of letters, digits, `-` and `_`, each at
+  most 63 characters and none starting or ending with `-`, 253 characters in
+  total. It is stored lowercased, without a trailing dot; an internationalised
+  name is stored in its `xn--` form.
+- An entry may also be `*.name`: the subdomains only, not the name itself
+  (`*.zip` covers everything under a top-level domain).
+- An exception always covers the name and everything under it, so a `*.` in
+  front of one is taken off: `*.good.example.com` is stored as
+  `good.example.com`, which allows that name too.
+- **Bulk add** reads the name out of a hosts-file line
+  (`0.0.0.0 ads.example.com`) and drops a `#` or `!` comment behind a name.
+  Any other line that is not a name is skipped and counted. The single add and
+  edit answer 422 and say why.
+- A row stored by an earlier release that no server could load is still
+  listed, but left out of what the servers get, and named with its list in the
+  API or worker log (`dns_blocklist_rows_not_rendered`). An exception stored as
+  `*.name` is sent as `name`. The upgrade re-renders the
+  affected groups by itself; correct or remove the row at leisure.
+
+On a server whose entry would not fit in a DNS name once the policy zone's
+name is appended (over about 220 characters), the entry is left out the same
+way.
+
 ### Block Response Modes
 
 | Mode | DNS Response | Use Case |
@@ -1416,7 +1446,7 @@ lists to `nxdomain`, which changes nothing they answer.
 - Per-list enable/disable toggle
 - Allow-list exceptions (whitelist specific domains)
 - Manual domain addition to block list
-- "Test a domain" — `GET /api/v1/dns/blocklists/match?domain=&group_id=&view_id=` (#4250) reports which lists hold an entry or exception covering a name and whether it is blocked for that group / view. A wildcard entry covers its subdomains, an exact entry only itself, and the most specific of entry and exception wins: an exception for `a.example.com` carves it (and what is under it) out of a wildcard entry for `example.com`, which keeps blocking the rest. A manual exception applies to every list assigned to the same group / view, not only the list it was added to. The DNS Queries details modal uses it for **Block domain…**, **Allow domain…** and the "Blocked by" line
+- "Test a domain" — `GET /api/v1/dns/blocklists/match?domain=&group_id=&view_id=` (#4250) reports which lists hold an entry or exception covering a name and whether it is blocked for that group / view. A wildcard entry covers its subdomains, an exact entry only itself, a `*.name` entry the subdomains and not the name, and the most specific of entry and exception wins: an exception for `a.example.com` carves it (and what is under it) out of a wildcard entry for `example.com`, which keeps blocking the rest. A manual exception applies to every list assigned to the same group / view, not only the list it was added to. The DNS Queries details modal uses it for **Block domain…**, **Allow domain…** and the "Blocked by" line
 
 ### Scoping — where a list applies (issue #876)
 
@@ -1885,6 +1915,12 @@ stays as the agent-wide override for groups that set nothing. `unlimited` and `0
 BIND 9.21.21+ stops honouring them and falls back to 90 % of physical memory,
 so the agent ignores them (logging `bind9_max_cache_size_ignored`) and keeps
 the derived ceiling. Use an explicit size.
+
+With **serve-stale** on, named also keeps records past their TTL, for
+`max-stale-ttl` (BIND's default is 1 day when the field is empty), inside the
+same ceiling. It does not raise the ceiling, but a busy resolver holds more and
+so sits closer to it. The compose stack, the umbrella chart and the appliance
+all set a memory limit by default, so the ceiling above applies there.
 
 ### 8.1 Content filtering / family filter (issue #878)
 
@@ -3236,7 +3272,15 @@ that name and type (its copy wins, as in the conflict rule above), or the
 control plane once shipped it to this server and has stopped: each dynamic
 zone's file has a `<zone>.db.owned` sidecar listing what the render wrote,
 which applied record ops then update. That second half is what keeps a record
-the control plane deleted while the agent was down from coming back. A name
+the control plane deleted while the agent was down from coming back. A power
+cut or a full disk can leave that list ending in half a line (or empty, or in
+NUL bytes). The next record op marks it before adding its own line, and the
+next render reads it as damaged: it takes the list's whole lines on top of the
+previous render's records, and where named has rewritten the zone file and the
+list has lost even its SOA line, it carries nothing back
+(`bind9_owned_sidecar_damaged`, #6445). The one record whose own line was cut
+short is not in those lines: if the control plane never sends it again and
+later deletes it in a full write, it is carried as a third party's. A name
 the render holds a CNAME for, or a third-party CNAME at a name the render
 uses, is left out and logged (`bind9_dynamic_records_not_carried`). The
 agent fails closed. If `named-checkzone` refuses the merge, if named's copy
@@ -3440,7 +3484,8 @@ the embedded ACME client (#438). Issue or upload once under
 **Manage certificates** link to the page). The page is the same on every
 install type — Docker Compose and Kubernetes included — and offers upload /
 CSR / Let's Encrypt; only activating a certificate as the Web UI certificate is
-appliance-specific. The store is also reachable through the API —
+appliance-specific, and there a certificate you add is only stored unless you
+tick **Use it as this appliance's Web UI certificate** (#6426). The store is also reachable through the API —
 `POST /api/v1/appliance/tls/upload` (PEM + key),
 `POST /api/v1/appliance/tls/csr`, or `POST /api/v1/appliance/acme/issue`
 for Let's Encrypt. The group's certificate picker lists whatever is stored

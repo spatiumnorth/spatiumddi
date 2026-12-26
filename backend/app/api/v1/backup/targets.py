@@ -38,6 +38,7 @@ from app.services.api_token_scopes import token_outbound
 from app.services.backup import node_local
 from app.services.backup.archive import MAX_ARCHIVE_BYTES
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
+from app.services.backup.restore_audit import record_failed_restore
 from app.services.backup.runner import (
     BackupRunBusyError,
     reap_stale_backup_run,
@@ -1353,12 +1354,6 @@ async def restore_from_archive(
         raise _too_large(exc) from exc
     except BackupDestinationError as exc:
         raise await _archive_miss(db, row, body.filename, exc) from exc
-    if not archive_bytes:
-        raise HTTPException(
-            status_code=502,
-            detail=f"archive {body.filename!r} fetched empty from destination",
-        )
-    _enforce_download_size(len(archive_bytes), filename=body.filename)
 
     # Reuse the Phase 1a restore path so the safety dump +
     # passphrase verify + psql replay + post-replay audit row all
@@ -1371,7 +1366,16 @@ async def restore_from_archive(
         apply_backup_restore,
     )
 
+    # Read now: the restore closes ``db`` and replaces the row behind it.
+    target_id_str, target_name = str(row.id), row.name
+    user_id, username = current_user.id, current_user.username
     try:
+        if not archive_bytes:
+            raise HTTPException(
+                status_code=502,
+                detail=f"archive {body.filename!r} fetched empty from destination",
+            )
+        _enforce_download_size(len(archive_bytes), filename=body.filename)
         outcome = await apply_backup_restore(
             db,
             archive_bytes=archive_bytes,
@@ -1381,8 +1385,22 @@ async def restore_from_archive(
             sections=body.sections or None,
             allow_newer_schema=body.allow_newer_schema,
         )
-    except (BackupArchiveError, BackupCryptoError, BackupRestoreError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        await db.rollback()
+        await record_failed_restore(
+            exc,
+            user_id=user_id,
+            username=username,
+            resource_type="backup_target",
+            resource_id=target_id_str,
+            resource_display=target_name,
+            source="destination",
+            filename=body.filename,
+            archive_bytes=archive_bytes,
+        )
+        if isinstance(exc, (BackupArchiveError, BackupCryptoError, BackupRestoreError)):
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise
 
     # Post-replay audit on a fresh session — the current ``db``
     # session was closed inside ``apply_backup_restore`` (engine
