@@ -44,6 +44,7 @@ from app.services.dhcp_import import (
     WindowsDHCPImportError,
     commit_import,
     describe_client_classes,
+    describe_mac_blocks,
     describe_mirrors,
     describe_overwrites,
     describe_routers,
@@ -62,6 +63,7 @@ from app.services.dhcp_import import (
 from app.services.dhcp_import.canonical import (
     ConflictAction,
     ImportedClientClass,
+    ImportedMACBlock,
     ImportedPool,
     ImportedReservation,
     ImportedScope,
@@ -84,10 +86,12 @@ _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 class ImportedReservationOut(BaseModel):
     ip_address: str
-    mac_address: str
+    # Null only for a DHCPv6 reservation keyed on ``duid``.
+    mac_address: str | None = None
     hostname: str = ""
     client_id: str | None = None
     options: dict = Field(default_factory=dict)
+    duid: str | None = None
 
 
 class ImportedPoolOut(BaseModel):
@@ -96,6 +100,15 @@ class ImportedPoolOut(BaseModel):
     pool_type: str = "dynamic"
     name: str = ""
     class_restriction: str | None = None
+    options: dict = Field(default_factory=dict)
+    pd_prefix: str | None = None
+    delegated_length: int | None = None
+    excluded_prefix: str | None = None
+
+
+class ImportedMACBlockOut(BaseModel):
+    mac_address: str
+    description: str = ""
 
 
 class ImportedClientClassOut(BaseModel):
@@ -159,6 +172,8 @@ class PreviewOut(BaseModel):
     total_pools: int
     total_reservations: int
     address_family_histogram: dict[str, int]
+    # Clients the source refuses to answer; blocked group-wide on commit.
+    mac_blocks: list[ImportedMACBlockOut] = Field(default_factory=list)
     # #6197 — what a commit does to the scopes' enabled state unless
     # ``enable_scopes`` says otherwise. Set for a live Windows pull.
     activation_note: str | None = None
@@ -223,6 +238,7 @@ class CommitOut(BaseModel):
     target_group_id: uuid.UUID
     scopes: list[CommitScopeOut]
     client_classes_created: int
+    mac_blocks_created: int = 0
     warnings: list[str]
     total_scopes_created: int
     total_scopes_overwrote: int
@@ -289,7 +305,10 @@ def _scope_to_pydantic(s: ImportedScope) -> ImportedScopeOut:
         # #2924 — the domain options in the DNS form commit stores, so the
         # preview shows what the scope will hold.
         options=canonical_domain_options(s.options),
-        pools=[ImportedPoolOut(**p.__dict__) for p in s.pools],
+        pools=[
+            ImportedPoolOut(**{**p.__dict__, "options": canonical_domain_options(p.options)})
+            for p in s.pools
+        ],
         reservations=[
             ImportedReservationOut(**{**r.__dict__, "options": canonical_domain_options(r.options)})
             for r in s.reservations
@@ -317,6 +336,7 @@ def _preview_to_pydantic(p: ImportPreview) -> PreviewOut:
         total_pools=p.total_pools,
         total_reservations=p.total_reservations,
         address_family_histogram=dict(p.address_family_histogram),
+        mac_blocks=[ImportedMACBlockOut(**b.__dict__) for b in p.mac_blocks],
     )
 
 
@@ -353,6 +373,7 @@ def _preview_from_pydantic(o: PreviewOut) -> ImportPreview:
         total_pools=o.total_pools,
         total_reservations=o.total_reservations,
         address_family_histogram=dict(o.address_family_histogram),
+        mac_blocks=[ImportedMACBlock(**b.model_dump()) for b in o.mac_blocks],
     )
 
 
@@ -379,6 +400,7 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
             for s in r.scopes
         ],
         client_classes_created=r.client_classes_created,
+        mac_blocks_created=r.mac_blocks_created,
         warnings=list(r.warnings),
         total_scopes_created=r.total_scopes_created,
         total_scopes_overwrote=r.total_scopes_overwrote,
@@ -586,6 +608,8 @@ async def _attach_conflicts(
     preview.warnings.extend(
         await describe_client_classes(db, preview, target_group_id=target_group_id)
     )
+    # Blocks the group already has.
+    preview.warnings.extend(await describe_mac_blocks(db, preview, target_group_id=target_group_id))
     # #6078 — how many IPAM addresses and DNS records the commit will make.
     preview.warnings.extend(
         await describe_mirrors(

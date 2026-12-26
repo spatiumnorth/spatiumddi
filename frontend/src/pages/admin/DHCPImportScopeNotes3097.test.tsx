@@ -82,4 +82,13 @@ describe("DHCP import preview scope notes", () => {
     show(preview([]));
     expect(screen.queryByRole("list")).toBeNull();
   });
+
+  it("lists the MAC addresses a commit will block (#6668)", () => {
+    show({
+      ...preview([]),
+      mac_blocks: [{ mac_address: "02:00:00:00:00:09", description: "" }],
+    });
+    expect(screen.getByText("MAC blocks (1)")).toBeTruthy();
+    expect(screen.getByText("02:00:00:00:00:09")).toBeTruthy();
+  });
 });

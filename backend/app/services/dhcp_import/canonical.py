@@ -47,19 +47,24 @@ class ImportedReservation:
     """
 
     ip_address: str
-    mac_address: str
+    # None only for a DHCPv6 reservation keyed on ``duid`` (#6666).
+    mac_address: str | None
     hostname: str = ""
     client_id: str | None = None
     options: dict[str, Any] = field(default_factory=dict)
+    duid: str | None = None
 
 
 @dataclass
 class ImportedPool:
     """One pool (range) inside a scope.
 
-    ``pool_type`` ∈ {dynamic, excluded, reserved}. ISC ``range``
+    ``pool_type`` ∈ {dynamic, excluded, reserved, pd}. ISC ``range``
     statements + Kea ``pools`` map to ``dynamic``; Windows exclusion
-    ranges + ISC ``deny`` pools map to ``excluded``.
+    ranges map to ``excluded``; a DHCPv6 delegated-prefix range (ISC
+    ``prefix6``, Kea ``pd-pools``) is ``pd``, whose ``start_ip`` / ``end_ip``
+    are the prefix's network address, as the pool form stores it.
+    ``options`` are the pool's own, over the scope's.
     """
 
     start_ip: str
@@ -67,6 +72,19 @@ class ImportedPool:
     pool_type: str = "dynamic"
     name: str = ""
     class_restriction: str | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+    pd_prefix: str | None = None
+    delegated_length: int | None = None
+    excluded_prefix: str | None = None
+
+
+@dataclass
+class ImportedMACBlock:
+    """A client the source refuses to answer (ISC ``deny booting``): a
+    group-wide MAC block on commit."""
+
+    mac_address: str
+    description: str = ""
 
 
 @dataclass
@@ -187,6 +205,32 @@ class ImportPreview:
     total_pools: int
     total_reservations: int
     address_family_histogram: dict[str, int]
+    mac_blocks: list[ImportedMACBlock] = field(default_factory=list)
+
+
+def capped(items: list[str], limit: int = 10) -> str:
+    """``items`` joined for one preview line, the rest only counted."""
+    more = f" and {len(items) - limit} more" if len(items) > limit else ""
+    return ", ".join(items[:limit]) + more
+
+
+def pd_problem(prefix: str | None, length: int | None, excluded: str | None) -> str | None:
+    """Why these cannot be a delegated-prefix pool, or None. The pool form's
+    rules (``pools._validate_pd``)."""
+    try:
+        net = ipaddress.IPv6Network(str(prefix))
+    except ValueError:
+        return "not an IPv6 prefix"
+    if length is None or not net.prefixlen <= length <= 128:
+        return f"the delegated length must be between {net.prefixlen} and 128"
+    if excluded:
+        try:
+            out = ipaddress.IPv6Network(excluded)
+        except ValueError:
+            return "its excluded prefix is not an IPv6 prefix"
+        if not out.subnet_of(net) or out.prefixlen <= length:
+            return "its excluded prefix is not inside it and longer than the delegated length"
+    return None
 
 
 def pool_problem(start: str, end: str, subnet_cidr: str) -> str | None:
