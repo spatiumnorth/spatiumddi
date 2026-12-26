@@ -71,11 +71,17 @@ RENDERED_BY_API = "api"
 # from an older revision reads as stale and is re-rendered, so an upgrade never
 # serves the previous renderer's bytes. Compared with ``>=``: an older process
 # never replaces a newer render during a rolling upgrade.
+<<<<<<< HEAD
 # 2: #6198 cuts excluded ranges out of the pools and #6199 drops the client id
 # of a reservation with a MAC; both must reach agents at upgrade.
 # 3: #6272 changes the peer names of a Kea pair.
 # 4: ``radvd_conf`` leaves out a resolver address that carries a zone index.
 RENDERER_REVISION = 4
+=======
+# 2: #6539 gives a PXE chain rule its iPXE test, puts chain rules first and
+# adds ``excludes_ipxe``.
+RENDERER_REVISION = 2
+>>>>>>> origin/release/1.1.1
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
@@ -227,6 +233,8 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
                 "next_server": p.next_server,
                 "boot_file_name": p.boot_file_name,
                 "is_ipxe_chain": p.is_ipxe_chain,
+                # #6539 — sent only when set, like its ETag input.
+                **({"excludes_ipxe": True} if p.excludes_ipxe else {}),
             }
             for p in bundle.pxe_classes
         ],
