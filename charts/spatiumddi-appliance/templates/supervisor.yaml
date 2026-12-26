@@ -14,12 +14,14 @@ metadata:
     {{- include "spatiumddi-appliance.labels" . | nindent 4 }}
     app.kubernetes.io/component: supervisor
 spec:
-  # One node at a time. A node that is gone is not that one (#6516), or the
-  # nodes that are left would keep the old release's supervisor.
+  # One node at a time. A node that is gone is not that one (#6516), nor is one
+  # that does not have the image (#6607), or the nodes that are left would keep
+  # the old release's supervisor. The new one is what helps a node without the image.
+  {{- $image := include "spatiumddi-appliance.imageRef" (dict "global" .Values.global "repository" .Values.supervisor.image.repository) }}
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
-      maxUnavailable: {{ add1 (int (include "spatiumddi-appliance.nodesGone" (dict))) }}
+      maxUnavailable: {{ add1 (int (include "spatiumddi-appliance.nodesGone" (dict "image" $image))) }}
   selector:
     matchLabels:
       app.kubernetes.io/name: spatium-supervisor
@@ -67,9 +69,12 @@ spec:
       # spatium namespace, no external kubeconfig needed.
       serviceAccountName: spatium-supervisor
       hostPID: true
+      # #6607 — on a node that has not been upgraded yet, the supervisor of the
+      # release before runs from this template: what it reads must not go away here
+      # in the same release that stops reading it.
       containers:
         - name: spatium-supervisor
-          image: {{ include "spatiumddi-appliance.imageRef" (dict "global" .Values.global "repository" .Values.supervisor.image.repository) }}
+          image: {{ $image }}
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
           # #965 — a CPU request lifts the supervisor out of BestEffort QoS. It
           # is the thing that REPAIRS the node (watchdog auto-heal, firewall

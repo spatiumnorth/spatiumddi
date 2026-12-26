@@ -886,6 +886,35 @@ kubectl get pods -A                     # pods leave ErrImageNeverPull
 
 **When this does not apply.** Step 1's `ls` must list tarballs. A slot written by a slot upgrade carries its images in its own filesystem. A slot laid down by an installer from before [#3169](https://github.com/spatiumnorth/spatiumddi/issues/3169)'s fix does not: it mounted `/var` before it copied the live root, so the tarballs landed on `/var` and the slot's own `/var` directory is empty. Newer installers also place them on the slot's own filesystem. If the `ls` is empty, do not copy anything from the *other* slot's partition: those are the wrong version's images. Instead, get that release's slot image, boot the other slot, and apply the image to the inactive slot with `spatium-upgrade-slot`, which writes a root filesystem that does carry them, then switch back. The same recipe does not help a node whose pods are already pulling at the *current* slot's tag; this is only for images that belong to the slot that is running.
 
+## A node without a supervisor after an upgrade
+
+Appliance only. Tracked in [#6607](https://github.com/spatiumnorth/spatiumddi/issues/6607).
+
+**Symptom.** A control-plane member was switched off while the others were upgraded, or the seed was upgraded before it. The member runs and its Kubernetes node is Ready, but its row in Fleet keeps an old "last seen", and **Schedule OS upgrade** is accepted without anything happening. Its supervisor's pod is in `ErrImageNeverPull`:
+
+```bash
+k3s kubectl -n spatium get pods -l app.kubernetes.io/name=spatium-supervisor -o wide
+```
+
+**Cause.** All supervisors run one image, and the seed's boot into the new release changes it. The member is still on its old release, which does not have the new image, and the pod never pulls it (`imagePullPolicy: Never`). Without a supervisor nobody on the member carries out the upgrade that would bring the image.
+
+Since [#6607](https://github.com/spatiumnorth/spatiumddi/issues/6607)'s fix the supervisors of the other nodes put this right by themselves, within about two minutes, as soon as one of them runs a release with the fix.
+
+**Recovery on a release without the fix.** Give the one pod the image of the release that the member runs:
+
+```bash
+# 1. On the member: which supervisor image does it have?
+k3s crictl images | grep spatium-supervisor
+
+# 2. On any control-plane node: set it, with the name of the waiting pod.
+k3s kubectl -n spatium set image pod/<the waiting pod> \
+    spatium-supervisor=ghcr.io/spatiumnorth/spatium-supervisor:<the tag from step 1>
+```
+
+The pod starts within seconds, the member reports to Fleet, and an upgrade asked for on its row is carried out. When the member starts the new release it gets a new pod with the new image. If you reboot it before you upgrade it, the pod waits again: repeat step 2.
+
+---
+
 ## Appliance CA key unreadable {#appliance-ca-key-unreadable}
 
 **Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances keep heartbeating, but their 90-day certificates cannot be renewed.
