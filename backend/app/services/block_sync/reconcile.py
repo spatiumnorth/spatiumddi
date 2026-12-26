@@ -26,7 +26,6 @@ clear error (never a silent fall-back to read creds).
 
 from __future__ import annotations
 
-import ipaddress
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -34,6 +33,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.address_text import parse_address
 from app.core.crypto import decrypt_str
 from app.models.audit import AuditLog
 from app.models.block_sync import NetworkBlock, NetworkBlockPush
@@ -99,7 +99,7 @@ def normalize_block_value(kind: str, value: str) -> str:
     """
     value = value.strip()
     if kind == "ip":
-        return str(ipaddress.ip_address(value))
+        return str(parse_address(value))
     if kind == "mac":
         key = normalize_mac_key(value)
         if key is None:
