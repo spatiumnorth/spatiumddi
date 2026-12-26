@@ -45,7 +45,14 @@ bullet below.
   `DHCP_REQUIRE_AGENT_APPROVAL=true` on the control plane). The agent
   re-registers, but the new row comes back **pending approval** and
   the agent gets no config (its config poll answers
-  `pending_approval`) until an operator approves it. For DHCP use
+  `pending_approval`) until an operator approves it. Until then the
+  control plane also stores nothing it reports (leases, logs, zone
+  state); the agent keeps it and sends it after the approval. The DHCP
+  leases already listed stay, with their IPAM rows and DNS records, even
+  past their expiry, so a server that is never approved keeps them until
+  you approve or delete it ([DHCP, leases of a waiting
+  server](features/DHCP.md#leases-of-a-server-waiting-for-approval)).
+  For DHCP use
   **Approve** on the server in the DHCP page (or
   `POST /api/v1/dhcp/servers/{id}/approve`). The DNS console has no Approve
   button, so approve a DNS server through the API:
@@ -862,6 +869,68 @@ kubectl -n spatium delete pvc spatium-control-spatiumddi-postgresql-<n>
 ```
 
 A volume claim that reads `ready` holds data: leave it alone.
+
+---
+
+## The database stays short of a replica after a node left or was replaced (CNPG)
+
+A node can leave the cluster, or die and be replaced, while the database is still
+being copied to it: promoted a minute ago and demoted again, for example. Its
+volume claim is then removed with it. If the `join` Job that made the copy stays
+behind, the database gets no replica from then on, also after the nodes are back,
+and the application works on with fewer copies than there are control-plane nodes.
+The Cluster page reads `degraded` with `+1 job` beside the database, which looks
+like a copy on its way. There are two forms:
+
+- **The Job is not finished.** Its pod waits for that claim for good, and
+  CloudNativePG builds no other replica while a Job is unfinished.
+- **The Job is finished.** CloudNativePG removes finished Jobs only once every
+  replica is up. Until then it takes such a Job for the next copy of the same
+  replica, makes a new, empty volume and starts the replica on it. That replica
+  restarts over and over.
+
+```bash
+kubectl -n spatium get cluster spatium-control-spatiumddi-postgresql \
+  -o jsonpath='{.status.readyInstances}{" of "}{.spec.instances}{" / "}{.status.phase}{"\n"}'
+# 1 of 3 / Creating a new replica, for longer than the minutes a copy takes
+kubectl -n spatium get jobs,pvc,pods -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql
+# not finished: a ...-<n>-join Job that is not Complete, and no volume claim named ...-<n>
+# finished: a ...-<n>-join Job that is Complete and OLDER than the claim ...-<n>, and the
+# pod ...-<n> in CrashLoopBackOff
+```
+
+On an appliance the supervisor removes a replica's Jobs together with its claim
+(`supervisor.heartbeat.postgres_storage_reclaimed_jobs`). It also looks for ones that
+an older version left behind. A finished one goes when it is seen
+(`supervisor.heartbeat.postgres_finished_job_deleted`), an unfinished one once its claim
+has been missing for two minutes while the primary is Ready
+(`supervisor.heartbeat.postgres_claimless_job_deleted`). When nodes are coming back at
+that moment, the one that takes this over waits its own two minutes first, so it can
+take about five. No volume is touched. The operator then builds the replicas that are
+missing, one after the other.
+
+To do the same by hand, or on your own Kubernetes, delete **every** `join` Job that has
+no claim, in this order: the finished ones first, then the unfinished one. Deleting only
+the unfinished one leads into the second form when a finished one is still there.
+
+```bash
+kubectl -n spatium get cluster   # the PRIMARY column: never touch that instance
+# <n> is the number in the Job's name. Only when `get pvc` shows no claim ...-<n>:
+# a Job that still has its claim may be copying.
+kubectl -n spatium delete job spatium-control-spatiumddi-postgresql-<n>-join
+```
+
+If a replica restarts on an empty volume already (its `join` Job is Complete and older
+than its claim), delete its Job, its claim and its pod together. This is for a replica
+that never held data, and never for the primary:
+
+```bash
+N=spatium-control-spatiumddi-postgresql-<n>
+kubectl -n spatium delete job/$N-join pvc/$N pod/$N --wait=false
+```
+
+The operator copies the database to a new volume. With a small database all three
+copies were there again a little over two minutes later.
 
 ---
 

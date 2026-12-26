@@ -45,12 +45,12 @@ internal producers (#972) merge in at bundle time — is refused.
 
 from __future__ import annotations
 
-import ipaddress
 import re
 from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
 from typing import Any, Protocol
 
+from app.core.address_text import parse_address
 from app.core.dns_names import contains_control_chars, validate_fqdn
 from app.core.json_equality import json_equal
 from app.drivers.dhcp.base import STANDARD_OPTION_NAMES
@@ -140,7 +140,7 @@ def _check_ip_list(value: Any, version: int) -> None:
         if not isinstance(item, str):
             raise ValueError(f"{item!r} is not an IPv{version} address")
         try:
-            addr = ipaddress.ip_address(item.strip())
+            addr = parse_address(item.strip())
         except ValueError:
             raise ValueError(f"{item!r} is not an IPv{version} address") from None
         if addr.version != version:
@@ -937,6 +937,19 @@ def check_vendor_class_match(value: str | None) -> str | None:
             "it is rendered inside a Kea string literal"
         )
     return value
+
+
+def pxe_vendor_class_match(value: str | None, match_kind: str) -> str | None:
+    """The option 60 match a PXE rule's test holds, or ``None`` for none.
+
+    iPXE says it is iPXE in its user class (option 77), not in option 60, which
+    carries the same ``PXEClient:...`` as the firmware's. A chain rule tests the
+    user class, so ``iPXE`` typed as its vendor class (which the form's
+    placeholder used to suggest) adds nothing and would match nobody (#6539).
+    """
+    if match_kind == "ipxe_chain" and value and value.strip().lower() == "ipxe":
+        return None
+    return value or None
 
 
 def vendor_class_match_test(value: str) -> str:

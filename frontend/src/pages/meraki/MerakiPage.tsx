@@ -39,6 +39,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Page ─────────────────────────────────────────────────────────────
 
@@ -597,8 +598,6 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
   );
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<MerakiTestResult | null>(null);
-
   // Comma / whitespace separated network-id allow-list → string[].
   function parseNetworkIds(): string[] {
     return networkIds
@@ -607,15 +606,18 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
       .filter(Boolean);
   }
 
+  const testBody = {
+    org_id_pk: org?.id,
+    base_url: baseUrl || undefined,
+    org_id: orgId || undefined,
+    api_key: apiKey || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<MerakiTestResult>(testBody);
+
   const testMut = useMutation({
-    mutationFn: () =>
-      merakiApi.test({
-        org_id_pk: org?.id,
-        base_url: baseUrl || undefined,
-        org_id: orgId || undefined,
-        api_key: apiKey || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => merakiApi.test(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

@@ -41,6 +41,7 @@ from app.core.crypto import decrypt_dict, decrypt_str
 from app.core.exc_text import describe_http_exc
 from app.models.event_subscription import EventOutbox, EventSubscription
 from app.services.audit_redact import redact_audit_payload
+from app.services.forward_secrets import MASKED_ADDRESS_MESSAGE, is_masked_address
 
 logger = structlog.get_logger(__name__)
 
@@ -85,6 +86,9 @@ async def _deliver_one(
 ) -> tuple[int | None, str | None]:
     """POST one outbox row. Returns ``(status_code | None, error | None)``."""
     import json as _json
+
+    if is_masked_address(sub.url):
+        return None, MASKED_ADDRESS_MESSAGE
 
     # ``_serialize_audit`` redacts on the way into the outbox (#2015); this
     # second pass covers rows queued before that, and any future writer of

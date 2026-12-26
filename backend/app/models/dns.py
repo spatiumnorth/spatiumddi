@@ -1472,6 +1472,10 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     agentless_create_due_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # #6157 — what the server answered to the last attempt at that create,
+    # prefixed with the server's name; NULL when none has failed. Shown on the
+    # zone, in Sync DNS and in the answer to the request that needed the zone.
+    agentless_create_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # #1771 — ids (as strings) of the agentless servers where SpatiumDDI itself
     # created this auto-generated zone (the provider create reported a change).

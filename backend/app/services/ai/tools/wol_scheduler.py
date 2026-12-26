@@ -710,7 +710,7 @@ async def count_wol_wake_failures(
     permission=("write", "use_network_tools"),
     description=(
         "Prepare a proposal to CREATE a scheduled Wake-on-LAN job. The operator "
-        "must click Apply for it to land — nothing is created by this call. "
+        "must click Approve for it to land — nothing is created by this call. "
         "Pass name, a selector ({mode, tags/subnet_ids/address_ids}), an "
         "optional 5-field cron + IANA timezone (omit cron for manual-only), the "
         "built-in holiday gate (blackout_dates + active_from/active_until), and "
@@ -735,7 +735,7 @@ async def propose_create_wol_schedule(
     description=(
         "Prepare a proposal to FIRE a Wake-on-LAN schedule immediately — the "
         "built-in holiday gate is bypassed (a manual run is an explicit "
-        "action). The operator must click Apply to actually send the magic "
+        "action). The operator must click Approve to actually send the magic "
         "packets. Pass schedule_id. Returns a kind='proposal' card showing how "
         "many hosts would wake; wait for the operator's decision."
     ),
@@ -755,7 +755,7 @@ async def propose_run_wol_schedule_now(
     permission=("write", "use_network_tools"),
     description=(
         "Prepare a proposal to ENABLE or DISABLE a Wake-on-LAN schedule. The "
-        "operator must click Apply for the toggle to land. Pass schedule_id + "
+        "operator must click Approve for the toggle to land. Pass schedule_id + "
         "enabled (true/false). Disabling pauses the sweep; enabling recomputes "
         "the next fire from the cron. Returns a kind='proposal' card."
     ),

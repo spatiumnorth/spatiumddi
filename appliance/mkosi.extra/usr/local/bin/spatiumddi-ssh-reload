@@ -636,6 +636,7 @@ PYEOF
         NFT_TMP=$(mktemp /tmp/spatium-ssh-nft.XXXXXX)
         trap 'rm -f "$BODY_TMP" "$AK_TMP" "$SSHD_TMP" "$TEST_CONF" "$NFT_TMP"; rm -rf "$STAGE_DIR"' EXIT
         if ! python3 - "$PORT" "$CIDR_JSON" > "$NFT_TMP" <<'PYEOF'
+import ipaddress
 import json
 import sys
 
@@ -664,6 +665,19 @@ if not isinstance(cidrs, list):
         file=sys.stderr,
     )
     sys.exit(1)
+
+# Each entry is written into the rule as it stands, so each has to be a plain
+# network. A zone index may hold any text, and nft has none.
+for c in cidrs:
+    if not isinstance(c, str):
+        continue
+    try:
+        if "%" in c or not c.isprintable():
+            raise ValueError("zone index or control character")
+        ipaddress.ip_network(c.strip(), strict=False)
+    except ValueError:
+        print(f"ssh source {c!r} is not a CIDR or address", file=sys.stderr)
+        sys.exit(1)
 
 v4 = [c for c in cidrs if isinstance(c, str) and ":" not in c]
 v6 = [c for c in cidrs if isinstance(c, str) and ":" in c]

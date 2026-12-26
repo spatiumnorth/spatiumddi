@@ -83,9 +83,13 @@ class PcapArgError(ValueError):
     """Raised when capture parameters fail validation."""
 
 
+def _pcap_root() -> Path:
+    return Path(os.environ.get("SPATIUM_PCAP_DIR", "/var/lib/spatiumddi/pcaps"))
+
+
 def pcap_dir() -> Path:
     """The on-disk home for ``.pcap`` artifacts (mode 0700, auto-created)."""
-    d = Path(os.environ.get("SPATIUM_PCAP_DIR", "/var/lib/spatiumddi/pcaps"))
+    d = _pcap_root()
     d.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         d.chmod(0o700)
@@ -198,6 +202,33 @@ def clamp_caps(
     return mp, md, mb, sl
 
 
+def record_artifact(row: PacketCapture, path: Path) -> None:
+    """Point ``row`` at the capture file on this node, if there is one.
+
+    Sets size, hash and holder. A missing or empty file leaves the row alone.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if size <= 0:
+        return
+    row.bytes_captured = size
+    row.pcap_path = str(path)
+    row.artifact_node = (settings.node_name or "").strip() or None
+    row.pcap_size_bytes = size
+    with contextlib.suppress(OSError):
+        row.pcap_sha256 = _sha256_file(path)
+
+
+def recover_partial(row: PacketCapture) -> None:
+    """Record what a capture had written when its runner is no longer there
+    to do it (the worker was restarted), so the file can still be downloaded
+    and is unlinked with the row. A no-op where this node does not hold it."""
+    if row.pcap_path is None:
+        record_artifact(row, _pcap_root() / f"{row.id}.pcap")
+
+
 def build_pcap_argv(
     *,
     interface: str,
@@ -268,7 +299,9 @@ def _parse_packet_count(stderr_text: str) -> int | None:
 async def run_pcap(capture_id: uuid.UUID) -> None:
     """Drive one server-vantage capture to completion.
 
-    Marks the row ``running``, spawns tcpdump writing to a ``.pcap`` under
+    Claims the ``queued`` row (any other status is never captured again, so a
+    redelivery after a worker restart only records what is on disk), marks it
+    ``running``, spawns tcpdump writing to a ``.pcap`` under
     ``pcap_dir()``, polls the growing file for ``bytes_captured`` + the
     operator-cancel flag every ~1 s, enforces the duration + byte ceilings
     with a wall-clock kill, then on exit stamps size + sha256 + packet
@@ -279,11 +312,26 @@ async def run_pcap(capture_id: uuid.UUID) -> None:
     out_path = pcap_dir() / f"{capture_id}.pcap"
     try:
         async with factory() as db:
-            cap = await db.get(PacketCapture, capture_id)
+            # Locked until the commit that writes "running", so that a Stop
+            # cannot land in between and be written over.
+            cap = await db.get(PacketCapture, capture_id, with_for_update=True)
             if cap is None:
                 logger.warning("pcap_run_missing", capture_id=str(capture_id))
                 return
-            if cap.status == "cancelled":
+            if cap.status != "queued":
+                # "running" here means an earlier delivery of this task died
+                # mid-capture (single_flight holds off a live one). Capturing
+                # again would tap traffic nobody asked for a second time.
+                if cap.status == "running":
+                    cap.status = "failed"
+                    cap.error_message = (
+                        "The worker stopped while this capture was running. "
+                        "It was not started again."
+                    )
+                    cap.finished_at = datetime.now(UTC)
+                    cap.tcpdump_pid = None
+                recover_partial(cap)
+                await db.commit()
                 return
 
             try:
@@ -361,7 +409,10 @@ async def run_pcap(capture_id: uuid.UUID) -> None:
                     size = out_path.stat().st_size if out_path.exists() else 0
                     elapsed = time.monotonic() - started
 
-                    refreshed = await db.get(PacketCapture, capture_id)
+                    # populate_existing: the session keeps its own copy
+                    # (expire_on_commit=False), which would never show the
+                    # "cancelled" that the API wrote.
+                    refreshed = await db.get(PacketCapture, capture_id, populate_existing=True)
                     if refreshed is None:
                         with contextlib.suppress(ProcessLookupError):
                             proc.terminate()
@@ -397,9 +448,16 @@ async def run_pcap(capture_id: uuid.UUID) -> None:
                 with contextlib.suppress(Exception):
                     stderr_text = (await proc.stderr.read()).decode("utf-8", errors="replace")
 
-            cap_row = await db.get(PacketCapture, capture_id)
+            # As the database has it now, and locked until the commit below,
+            # so that a Stop cannot land between reading and writing.
+            cap_row = await db.get(
+                PacketCapture, capture_id, populate_existing=True, with_for_update=True
+            )
             if cap_row is None:
+                # Deleted while tcpdump was ending: no row will name the file.
+                out_path.unlink(missing_ok=True)
                 return
+            cancelled = cancelled or cap_row.status == "cancelled"
             cap_row.tcpdump_pid = None
             cap_row.exit_code = proc.returncode
             cap_row.finished_at = datetime.now(UTC)
@@ -407,18 +465,13 @@ async def run_pcap(capture_id: uuid.UUID) -> None:
 
             file_size = out_path.stat().st_size if out_path.exists() else 0
             cap_row.bytes_captured = file_size
+            record_artifact(cap_row, out_path)
             packet_count = _parse_packet_count(stderr_text)
             if packet_count is not None:
                 cap_row.packets_captured = packet_count
 
             truncated = bool(hit_byte_cap or timed_out or (mp is not None and packet_count == mp))
 
-            if file_size > 0:
-                cap_row.pcap_path = str(out_path)
-                cap_row.artifact_node = (settings.node_name or "").strip() or None
-                cap_row.pcap_size_bytes = file_size
-                with contextlib.suppress(OSError):
-                    cap_row.pcap_sha256 = _sha256_file(out_path)
             cap_row.metadata_json = {
                 "packet_count": packet_count,
                 "byte_count": file_size,
@@ -488,6 +541,8 @@ __all__ = [
     "clamp_caps",
     "enumerate_interfaces",
     "pcap_dir",
+    "record_artifact",
+    "recover_partial",
     "run_pcap",
     "validate_bpf_filter",
     "validate_interface",

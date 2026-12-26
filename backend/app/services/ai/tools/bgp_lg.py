@@ -488,7 +488,7 @@ class CreateLgPeerArgs(BaseModel):
         "Prepare a proposal to create a new BGP Looking Glass peer session "
         "(a receive-only BGP session on a collector — SpatiumDDI never "
         "advertises routes back to the peer). The operator must click "
-        "Apply in the chat drawer to commit. Returns a kind='proposal' "
+        "Approve in the chat drawer to commit. Returns a kind='proposal' "
         "payload — surface the preview and wait for their decision."
     ),
     args_model=CreateLgPeerArgs,

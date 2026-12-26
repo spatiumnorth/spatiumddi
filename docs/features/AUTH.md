@@ -171,6 +171,10 @@ These budgets fail **open**: with Redis unreachable every attempt is
 allowed, and account lockout plus the second factor are the bounds that
 remain. Account lockout (`lockout_threshold`, Settings → Account Lockout) is a
 separate, per-account setting kept on the user row, and is off by default.
+When it is on, wrong passwords sent together are counted one at a time: the
+password is checked first, then the user row is locked and read again, and an
+account locked in the meantime is refused whatever the answer was. No more
+answers than the threshold are told apart.
 
 **The trade-off: these ceilings are a bounded denial of service.** Anyone
 who can reach the sign-in page can spend them on purpose.
@@ -266,18 +270,13 @@ session alone doesn't prove and an SSO account has no local password.
   `enrol_sign_in_window_minutes`). A refused attempt answers `403` and is
   audited as `mfa.enrol_begin` / `denied`. Wrong answers to any MFA step-up
   (begin, the first code at verify, disable, regenerate recovery codes)
-  count toward a per-account budget of 5 per 15 minutes, after which the
-  step-up answers `429` without checking the credential: these run for a
-  caller who already holds a session, so unthrottled each would be a
-  password (or TOTP) oracle. A wrong answer at verify, disable or
-  regenerate answers `403`, never `401` (the console reads a `401` as an
-  expired session and resubmits, which spent two attempts on one typo,
-  #1371), and verify claims its attempt atomically before checking the code (refunding
-  it on a right one), so concurrent guesses cannot all slip under the
-  budget. The
-  budget lives in Redis and, unlike the login throttle, fails **closed**:
-  while Redis is unreachable these step-ups answer `503` with
-  `Retry-After: 60`.
+  count toward the per-account limit described under
+  **Password checks inside a session** below. A wrong answer at verify,
+  disable or regenerate answers `403`, never `401` (the console reads a
+  `401` as an expired session and resubmits, which spent two attempts on one
+  typo, #1371). The budget lives in Redis and, unlike the login throttle,
+  fails **closed**: while Redis is unreachable these step-ups answer `503`
+  with `Retry-After: 60`.
   **A started enrolment lasts 15 minutes (#1354).** Verify refuses an older
   one (`400`) and discards it; sign-out, a password change and an admin
   password reset discard one too, and `GET /auth/mfa/status` reports `enrolment_pending` only while it
@@ -289,6 +288,41 @@ session alone doesn't prove and an SSO account has no local password.
   account lockout counts wrong sign-in answers, not step-up answers, so
   nothing else would bound the guessing; an outage pauses MFA changes and
   leaves sign-in alone.
+- **Password checks inside a session**: every password check inside a
+  session follows the same attempt limit and audit rule. One per-account
+  budget of 5 wrong answers per 15 minutes is shared by:
+
+  | Check | A wrong answer | Audit action (`denied`) |
+  |---|---|---|
+  | Change password (`POST /auth/change-password`) | `400` | `change_password` |
+  | Appliance delete and permanent delete | `403` | `appliance.delete_denied`, `appliance.permanent_delete_denied` |
+  | Factory reset | `401` | `factory_reset_denied` |
+  | The operator step-up (secret reveals, API token mint and edit, superadmin grants) | `403` | the endpoint's own |
+  | Approval-control break-glass | `403` | the break-glass row |
+  | MFA enrolment begin, disable, recovery-code regeneration | `403` | `mfa.enrol_begin`, `mfa.disable`, `mfa.recovery_regenerate` |
+  | MFA enrolment verify (the first code) | `403` | none |
+
+  Once the budget is spent each of them answers `429` with `Retry-After`,
+  without checking anything. An attempt is claimed before the answer is
+  checked and stays counted only if it was wrong, so right answers cost
+  nothing and no more than five wrong ones are checked, however many requests
+  arrive together. A request that arrives while the checks already in
+  progress fill the budget waits for them, so several confirmed requests sent
+  at once with the right answer all pass; if they do not finish within 30
+  seconds it is answered `503` with `Retry-After: 5`. A waiting request keeps
+  its database connection, so when the checks ahead have not finished for 5
+  seconds (a slow directory, for example), only 10 requests per API process go
+  on waiting and the rest get the same `503` at once. A refusal carries its reason in
+  `detail`, for example `{"detail": "Too many incorrect attempts. Try again in
+  15 minute(s)."}`; a script should honour `Retry-After` and send the password
+  no sooner. A request with no answer at all spends nothing. An API token of the account spends the same
+  budget as its sessions. The forced change at first sign-in is a change
+  password like any other: the screen shows how long to wait, and sign-in
+  itself is not affected. A new password the policy refuses, sent with the
+  right current one, spends nothing. An account with no local password is
+  refused by change password, appliance delete and factory reset as before,
+  without spending anything. While Redis is unreachable all of these answer
+  `503`, the forced change included.
 - **Login flow**: when MFA is enabled, the `POST /auth/login` response
   carries a short-lived **pre-token** instead of the full access token.
   The UI prompts for either a 6-digit TOTP code or a backup code and
@@ -390,12 +424,31 @@ session alone doesn't prove and an SSO account has no local password.
   an account linked to it holds superadmin, and the edit changes who signs in
   through it: its connection or attribute settings, its secrets, turning it on,
   or letting it create accounts (`app.services.provider_sign_in` lists the
-  fields; name, priority, timeouts, retries and profile fields ask nothing).
+  fields; timeouts, retries and profile fields ask nothing).
   Linking a superadmin account to a provider asks, as resetting its password
   does. An administrator without a local password needs an enrolled
   authenticator for these; turning a provider off asks nothing. If no
   superadmin can confirm while a directory is broken, sign in with a local
   superadmin ([recovery](../TROUBLESHOOTING.md#resetting-the-admin-password)).
+
+  LDAP, RADIUS and TACACS+ providers are also [tried in order](#provider-priority)
+  with whatever was typed at sign-in, so one placed ahead of another receives
+  it first. Once any mapping of one of them feeds a group granting `*` / `*`,
+  or any account that signs in with a directory password holds superadmin,
+  these ask too, whichever provider is edited:
+
+  - adding an enabled LDAP, RADIUS or TACACS+ provider, at any priority;
+  - turning one on;
+  - changing the connection, attribute settings or secrets of one that is on;
+  - changing the order the enabled ones are tried in, by priority or by a
+    rename that moves a name past another at the same priority. Moving a
+    provider behind counts, since it moves the other one ahead.
+
+  Turning a provider off or deleting it asks nothing, so a broken directory can
+  always be taken out. The providers after it move up, and they were already
+  set up to be tried. While no directory account or mapping reaches superadmin,
+  none of this asks. A restored backup brings its providers and their order as
+  they were saved.
 
 ## External identity providers
 
@@ -729,8 +782,8 @@ When a password-grant login arrives at `/auth/login`:
    `PASSWORD_PROVIDER_TYPES = ("ldap", "radius", "tacacs")` in
    `(priority, name)` order. Each `authenticate_*()` call runs in a worker
    thread (`asyncio.to_thread`) with a 20 s timeout.
-3. The first definitive answer wins. Service errors (unreachable /
-   misconfigured) are logged and fall through to the next provider.
+3. The first provider that accepts wins. A rejection, or a service error
+   (unreachable / misconfigured, which is logged), moves on to the next.
 4. If nothing accepted, a single `401` + a `login` audit row are emitted.
 
 OIDC and SAML are redirect flows — they are never tried at `/auth/login`.
@@ -1130,6 +1183,12 @@ rather than swallowing the failure. Permission-related rejections
 
 ### Login & session
 
+- **Another person in the same tab.** The console keeps recent searches, the
+  Copilot draft, the last page of a module and open folders in the tab's
+  session storage. It is emptied when somebody else signs in there; the same
+  person keeps it across a reload or a sign-in after a timeout. An open tab
+  whose refresh answers for another account loads afresh. Theme and pane widths
+  stay with the browser.
 - **Invalid credentials.** Local password verification failure returns
   `401`. Enforced at `backend/app/api/v1/auth/router.py`.
 - **Account disabled.** Login is refused with `403` when

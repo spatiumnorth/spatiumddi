@@ -527,13 +527,14 @@ async def _drop_mirror(db: AsyncSession, row: DNSRecord, result: IngestResult) -
 async def _enabled_agent_peers(
     db: AsyncSession, zone: DNSZone, server: DNSServer
 ) -> list[DNSServer]:
-    """The OTHER enabled agent-based servers in the zone's group."""
+    """The OTHER enabled, approved agent-based servers in the zone's group."""
     rows = (
         (
             await db.execute(
                 select(DNSServer).where(
                     DNSServer.group_id == zone.group_id,
                     DNSServer.is_enabled.is_(True),
+                    DNSServer.pending_approval.is_(False),
                     DNSServer.id != server.id,
                 )
             )

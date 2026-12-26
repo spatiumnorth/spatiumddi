@@ -12,7 +12,7 @@ import {
   type DNSZone,
 } from "@/lib/api";
 import { FormError } from "@/components/ui/form-error";
-import { ZoneWarning } from "./ZoneWarnings";
+import { ProviderWarning, ZoneWarning } from "./ZoneWarnings";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -240,13 +240,10 @@ export function ZoneSpreadsheetImportModal({
 
         {zoneWarning && <ZoneWarning text={zoneWarning} />}
         {providerWarning && (
-          <div
-            role="status"
-            className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 break-words dark:text-amber-400"
-          >
-            The records were saved, but the DNS provider has not taken every
-            change yet; it will be retried: {providerWarning}
-          </div>
+          <ProviderWarning
+            saved="The records were saved, but the DNS provider has not taken every change yet; it will be retried:"
+            text={providerWarning}
+          />
         )}
         {error && (
           <FormError className="rounded border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive break-words">

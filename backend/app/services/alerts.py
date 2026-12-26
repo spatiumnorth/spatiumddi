@@ -3140,7 +3140,8 @@ _SEVERITY_ORDER = ("info", "warning", "critical")
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 
 # #6124 — the rules whose open event keeps the message it fired (or last
-# escalated) with and appends "[now: ...]" (#2839): the DNS threat rules, whose
+# escalated) with and appends "[latest reading: ...]" (#2839, #6364; see
+# ``_latest_reading``): the DNS threat rules, whose
 # message is the evidence of the finding, and the appliance disk and storage
 # rules. Every other rule's open message follows the latest reading. Such a
 # message can hold a time, an elapsed age, a running total or an identifier,
@@ -3171,10 +3172,58 @@ def _message_numbers(message: str) -> tuple[str, list[str]]:
     return _NUM_RE.sub("#", message), _NUM_RE.findall(message)
 
 
-def _compose_peak_and_now(peak: str, current: str) -> str:
+# #6364 — the DNS threat and appliance disk / storage rules add their latest
+# reading in words, not as the bare numbers that changed. Per DNS rule: the part
+# of the matcher's message that holds the reading, and how to say it.
+_DNS_READINGS: dict[str, tuple[str, str]] = {
+    RULE_TYPE_DNS_TUNNELING: (
+        r"scored (\d+)/100 for tunneling behaviour across (\d+) hourly window\(s\) "
+        r"\((\d+) queries\)(, concentrated on \S+?)?\. ",
+        "score {0}/100 across {1} hourly window(s), {2} queries{3}",
+    ),
+    # The detail up to " — " is the reading; the rest is advice.
+    RULE_TYPE_DNS_BEACONING: (
+        r"periodic callback behaviour \((\d+)/100\)\. (.*?)(?: — |$)",
+        "score {0}/100, {1}",
+    ),
+    RULE_TYPE_DNS_DGA: (
+        r"algorithmically-generated domain names \((\d+)/100\)\. (.*?)(?: — |$)",
+        "score {0}/100, {1}",
+    ),
+}
+
+_APPLIANCE_READING_RULES = frozenset(
+    {
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
+    }
+)
+
+
+def _latest_reading(rule_type: str, peak: str, current: str) -> str | None:
+    """``current`` as words to put after ``peak``, or None for a rule that adds
+    only the changed numbers."""
+    if rule_type in _DNS_READINGS:
+        pattern, words = _DNS_READINGS[rule_type]
+        found = re.search(pattern, current)
+        return words.format(*(g or "" for g in found.groups())) if found else current
+    if rule_type in _APPLIANCE_READING_RULES:
+        # Each finding is a sentence of its own that names what its numbers
+        # are, so the sentences that changed are the reading.
+        changed = [s for s in re.split(r"(?<=\.) ", current) if s not in peak]
+        return " ".join(changed) or current
+    return None
+
+
+def _compose_peak_and_now(peak: str, current: str, rule_type: str = "") -> str:
     """The message of an open event whose reading has moved off its peak (#2839)."""
     if current == peak:
         return peak
+    words = _latest_reading(rule_type, peak, current)
+    if words is not None:
+        return f"{peak} [latest reading: {words.rstrip('.')}]"
     cur_skel, cur_nums = _message_numbers(current)
     peak_skel, peak_nums = _message_numbers(peak)
     if cur_skel == peak_skel and len(cur_nums) == len(peak_nums):
@@ -10037,7 +10086,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                             # #4720 / #6124 — no "peak" worth keeping; the
                             # open event just shows the latest.
                             peak = message
-                        composed = _compose_peak_and_now(peak, message)
+                        composed = _compose_peak_and_now(peak, message, rule.rule_type)
                         if held:
                             composed = f"{composed} — {held}"
                         if composed != existing.message or lov.get("peak_message") != peak:

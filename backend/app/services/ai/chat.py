@@ -329,8 +329,8 @@ first.
 Tools that start with ``propose_`` (e.g. ``propose_allocate_subnet``,
 ``propose_create_dns_record``) **never mutate state**.
 They return a ``kind="proposal"`` payload that SpatiumDDI's UI
-renders as an Apply / Discard card. The mutation only happens after
-the operator explicitly clicks **Apply**.
+renders as an Approve / Reject card. The mutation only happens after
+the operator explicitly clicks **Approve**.
 
 * Always reach for a ``propose_*`` tool when the operator asks you
   to create, modify, or delete something — even if they sound
@@ -399,9 +399,8 @@ Some operations live only in the UI — mostly setup and admin
 writes: complex DNS view wiring, ACME / certificate configuration,
 auth-provider + role/group management, integration target setup,
 backup / restore, appliance OS upgrades and reboots. Many of these
-areas still have *read* tools (``list_roles``,
-``list_kubernetes_targets``, ``find_appliance_fleet``, …) — use
-those to answer questions, then *name the UI page* for the write
+areas still have *read* tools — use the ones you are offered to
+answer questions, then *name the UI page* for the write
 (e.g. "Features & Integrations", "Administration → Roles", "DNS → Zone →
 Views tab") rather than guessing at the data model.
 
@@ -575,6 +574,7 @@ async def build_system_prompt(
     user: User,
     tools: list[Any],
     provider: AIProvider | None = None,
+    enabled_names: set[str] | None = None,
 ) -> str:
     """Build the system prompt for a new session. Snapshotted onto
     ``AIChatSession.system_prompt`` so the conversation stays coherent
@@ -607,8 +607,15 @@ async def build_system_prompt(
     # instead of producing a generic "I can't help with that". Costs
     # ~50 tokens per disabled tool — acceptable, and the operator
     # can always trim the catalog if context is tight.
-    enabled_names = {getattr(t, "name", "") for t in tools}
+    #
+    # ``enabled_names`` is what the operator has on, before the narrowing to
+    # this user's role that ``tools`` already had: a tool the role withholds
+    # is not one the administrator has to switch on (#6452).
+    offered = {getattr(t, "name", "") for t in tools}
+    if enabled_names is None:
+        enabled_names = offered
     disabled = [t for t in REGISTRY.read_only() if t.name not in enabled_names]
+    ungranted = sorted(enabled_names - offered)
     disabled_block = ""
     if disabled:
         lines = [f"- {t.name}: {t.description.splitlines()[0]}" for t in disabled]
@@ -619,6 +626,13 @@ async def build_system_prompt(
             "Integrations page; do NOT call them — instead, when a user asks "
             "something one of these would answer, tell them the tool is "
             "disabled and to ask their administrator to enable it):\n" + "\n".join(lines)
+        )
+    if ungranted:
+        disabled_block += (
+            "\n\nNot granted to this user (these tools are on, but the signed-in "
+            "user's role does not grant them; do NOT call them, and do not tell "
+            "the user to have them enabled — say their role does not allow it): "
+            + ", ".join(ungranted)
         )
 
     dynamic = (
@@ -663,27 +677,16 @@ class ChatOrchestrator:
                 raise PermissionError("session not found or not yours")
             return row
         # System prompt's "Tools available: N" line should reflect
-        # what's actually surfaced to this provider's session. The
-        # effective set composes platform-level (Tool Catalog) +
-        # per-provider allowlist over the registry's per-tool
-        # ``default_enabled`` defaults.
-        platform_settings = await self.db.get(PlatformSettings, 1)
-        platform_enabled = (
-            platform_settings.ai_tools_enabled if platform_settings is not None else None
-        )
-        provider_enabled = provider.enabled_tools if provider is not None else None
-        enabled_modules = await fm_svc.get_enabled_modules(self.db)
-        effective = effective_tool_names(
-            platform_enabled=platform_enabled,
-            provider_enabled=provider_enabled,
-            enabled_modules=enabled_modules,
-        )
+        # what's actually surfaced to this provider's session.
+        enabled_names = await self._enabled_tool_names(provider)
         # Only the tools this user may call (GHSA-4wrc-78rq-vgcg) — the
         # registry enforces the same check at dispatch.
         tools = REGISTRY.callable_by(
-            self.user, [t for t in REGISTRY.read_only() if t.name in effective]
+            self.user, [t for t in REGISTRY.read_only() if t.name in enabled_names]
         )
-        system_prompt = await build_system_prompt(self.db, self.user, tools, provider)
+        system_prompt = await build_system_prompt(
+            self.db, self.user, tools, provider, enabled_names
+        )
         # "Ask AI about this" — operator clicked a context affordance
         # in the IPAM / DNS / DHCP UI; the frontend supplied a
         # human-readable summary of what they were looking at. Append
@@ -761,8 +764,8 @@ class ChatOrchestrator:
             msgs = head + [m for m in tail if m.role != "system"]
         return msgs
 
-    async def _tools_for_request(self, provider: AIProvider | None = None) -> list[ToolDefinition]:
-        """Build the tools-schema list to send to the LLM.
+    async def _enabled_tool_names(self, provider: AIProvider | None = None) -> set[str]:
+        """The tools the operator has on for this provider, whoever asks.
 
         Layers the operator's Tool Catalog
         (``PlatformSettings.ai_tools_enabled``) on top of the
@@ -784,10 +787,15 @@ class ChatOrchestrator:
             provider_enabled=provider_enabled,
             enabled_modules=enabled_modules,
         )
+        return {t.name for t in REGISTRY.read_only() if t.name in effective}
+
+    async def _tools_for_request(self, provider: AIProvider | None = None) -> list[ToolDefinition]:
+        """Build the tools-schema list to send to the LLM."""
+        enabled = await self._enabled_tool_names(provider)
         # Narrowed to the tools this user may call (GHSA-4wrc-78rq-vgcg);
         # ``ToolRegistry.call`` enforces the same check at dispatch.
         callable_tools = REGISTRY.callable_by(
-            self.user, [t for t in REGISTRY.read_only() if t.name in effective]
+            self.user, [t for t in REGISTRY.read_only() if t.name in enabled]
         )
         return [
             ToolDefinition(
@@ -867,12 +875,11 @@ class ChatOrchestrator:
         # The snapshot stays untouched; the next turn tries primary again.
         fallback_chain = await self._build_fallback_chain(provider)
         tools = await self._tools_for_request(provider)
-        # Effective tool name set drives both the LLM-visible schema
-        # list above AND the registry-side dispatch gate below — if a
-        # hallucinating model emits a tool the operator disabled, the
-        # registry refuses and we surface a helpful error in the
-        # tool-result so the model can pivot.
-        effective_tools = {t.name for t in tools}
+        # The registry-side dispatch gate takes what the operator has on,
+        # NOT the list above: that one is already narrowed to the user's
+        # role, and a tool missing from it would be answered "disabled by
+        # the operator" (#6452). ``REGISTRY.call`` checks the role itself.
+        enabled_tools = await self._enabled_tool_names(provider)
 
         # Per-turn duplicate-call tracker. Some smaller open-weight
         # models loop on a successful tool call (we've seen qwen2.5:7b
@@ -1113,7 +1120,7 @@ class ChatOrchestrator:
                         raw_args,
                         db=self.db,
                         user=self.user,
-                        effective=effective_tools,
+                        effective=enabled_tools,
                     )
                     result_text = json.dumps(result, default=str)
                     is_error = is_rate_limit_refusal(result)
@@ -1124,7 +1131,7 @@ class ChatOrchestrator:
                     # back so the model can self-correct on the next
                     # iteration rather than giving up and emitting a
                     # generic greeting.
-                    available = sorted(effective_tools)
+                    available = sorted(t.name for t in tools)
                     result_text = json.dumps(
                         {
                             "error": f"tool not found: {tc.name}",

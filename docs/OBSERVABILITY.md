@@ -1429,7 +1429,10 @@ worse than the current one:
 
 The DNS tunneling, beaconing and DGA rules and the appliance disk and storage
 rules are different: their message stays as it was when the event opened or
-last escalated, and ends in `[now: ...]` with what has changed since (#2839).
+last escalated, and ends with what has changed since (#2839). What is added is
+not bare numbers: it reads `[latest reading: ...]` and says what each number
+is, as in "[latest reading: score 58/100 across 3 hourly window(s), 40
+queries]" (#6364).
 
 A pass is built to fail safely (#2261). Each rule runs in its own
 savepoint, so a rule whose query errors or times out is logged as

@@ -1210,12 +1210,15 @@ def test_a_demote_beside_a_second_copy_gives_up_no_copy(world: Cluster) -> None:
 def _repairs(world: Cluster) -> list[Any]:
     """Each of them for a quarter of an hour, on the node that may act."""
     world.objects[CLUSTER]["status"]["readyInstances"] = len(world.running())
-    seen: dict[str, Any] = {}
+    first: dict[str, Any] = {}
+    second: dict[str, Any] = {}
     out: list[Any] = []
     actor = min(name for name in world.nodes() if world._is_ready(name))
     for now in range(0, 900, 30):
-        found = k8s_api.repair_join_blocked_primary(seen, now=now, node_name=actor)
+        found = k8s_api.repair_join_blocked_primary(first, now=now, node_name=actor)
         out += [found.deleted_job, *found.deleted_claims, found.error]
+        gone = k8s_api.delete_claimless_replica_job(second, now=now, node_name=actor)
+        out += [*gone.finished, gone.deleted and gone.job, gone.error]
         keep = partial(postgres_lost_copy.keep_the_place, world.log)
         swept = RECLAIM(evicted_nodes={"member-1"}, keep_place=keep)
         out += [*swept.reclaimed, *swept.deferred, swept.error]
@@ -1245,16 +1248,22 @@ def test_the_older_repairs_undo_nothing(world: Cluster, state: str) -> None:
     assert world.claims() == before
 
 
-def test_and_what_they_repair_is_left_to_them(world: Cluster) -> None:
-    """A claim without a Job."""
+@pytest.mark.parametrize("trouble", ["a claim without a Job", "a Job without a claim"])
+def test_and_what_they_repair_is_left_to_them(world: Cluster, trouble: str) -> None:
     world.replaced("member-1")
-    del world.objects[f"{JOBS}/{_name(2)}-join"]
-    del world.objects[f"{NS}/pods/{_name(2)}-join-x"]
+    if trouble == "a claim without a Job":
+        del world.objects[f"{JOBS}/{_name(2)}-join"]
+        del world.objects[f"{NS}/pods/{_name(2)}-join-x"]
+    else:
+        template = {"spec": {"volumes": [{"persistentVolumeClaim": {"claimName": _name(2)}}]}}
+        world.jobs()[2]["spec"] = {"template": template}
+        del world.objects[f"{NS}/persistentvolumeclaims/{_name(2)}"]
     world.arrives(NEW)
     postgres_lost_copy.let_the_live_copies_start(world.log, world.now)
     assert world.log.lines == [] and world.writes == []
     world.others = True
-    assert _repairs(world) == [_name(2)]
+    [gone] = _repairs(world)
+    assert gone == (_name(2) if trouble == "a claim without a Job" else f"{_name(2)}-join")
     world.run(60)
     assert world.whole("seed", "member-2", NEW)
 

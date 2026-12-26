@@ -41,15 +41,15 @@ const SITES: [string, string, string][] = [
     '{testResult.ok ? "✓" : "✗"} {testResult.message}',
     "mirror modal test",
   ],
-  ["admin/DNSImportPage.tsx", "{state.testInfo.daemon_type", "powerdns test"],
+  ["admin/DNSImportPage.tsx", "{testInfo.daemon_type", "powerdns test"],
   [
     "admin/DNSImportPage.tsx",
-    "Connected — {state.testInfo.zone_count}",
+    "Connected — {testInfo.zone_count}",
     "technitium test",
   ],
   [
     "admin/NetBoxImportPage.tsx",
-    "NetBox {state.testInfo.netbox_version",
+    "NetBox {testInfo.netbox_version",
     "netbox test",
   ],
   [

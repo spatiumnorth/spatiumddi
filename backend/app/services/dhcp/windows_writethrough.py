@@ -957,9 +957,15 @@ async def push_scope_restore(db: AsyncSession, scope: DHCPScope) -> None:
         .scalars()
         .all()
     )
+    from app.services.dhcp.static_ipam import settle_moved_reservation  # noqa: PLC0415
+
     for st in statics:
         try:
-            await push_static_change(db, st, action="create")
+            removed = await push_static_change(db, st, action="create")
+            for warning in await settle_moved_reservation(db, scope, st, removed, user=None):
+                logger.warning(
+                    "windows_dhcp_reservation_moved", scope=str(scope.id), detail=warning
+                )
         except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
             logger.warning(
                 "windows_dhcp_push_scope_restore_static_failed",
@@ -1121,7 +1127,7 @@ async def push_static_change(
     action: str,
     prev_mac: str | None = None,
     prev_ip: str | None = None,
-) -> None:
+) -> list[str]:
     """Push a static assignment change to the Windows members that hold the scope.
 
     #426: ``prev_ip`` lets an IP-only edit (MAC unchanged) work. Windows
@@ -1129,10 +1135,15 @@ async def push_static_change(
     -IPAddress`` cannot relocate a reservation's IP, so an IP change must
     be a remove-then-add — otherwise the DB advances while Windows keeps
     the old IP (silent drift).
+
+    Returns the addresses at which a reservation for this device was removed
+    that the change did not name (#6481): Windows keeps one reservation per
+    client in a scope, so one made there at another address is moved. A caller
+    reports them with ``settle_moved_reservation``.
     """
     scope = await db.get(DHCPScope, static.scope_id)
     if scope is None:
-        return
+        return []
     # Cloud/REST members (FortiGate) — a static change re-pushes the whole scope
     # object (reserved-address rebuilt from DB). On delete the row isn't removed
     # from the DB until after this call, so exclude it explicitly.
@@ -1143,21 +1154,25 @@ async def push_static_change(
     # Windows keys a reservation by ClientId (MAC). A DUID-only DHCPv6
     # reservation (#3900) has none to push, and Windows DHCP scopes here are v4.
     if static.mac_address is None:
-        return
+        return []
 
     win_servers = await _windows_servers_for_group(db, scope.group_id)
     if not win_servers:
-        return
+        return []
 
     net = await _scope_cidr(db, scope)
     scope_id = str(net.network_address)
 
     macs = [str(static.mac_address)] + ([prev_mac] if prev_mac else [])
+    # What each member held for these MACs before the first write.
+    held: dict[Any, Any] = {}
 
     async def _read(server: DHCPServer) -> Any:
-        return await get_driver(server.driver).read_reservations(  # type: ignore[attr-defined]
+        state = await get_driver(server.driver).read_reservations(  # type: ignore[attr-defined]
             server, scope_id=scope_id, mac_addresses=macs
         )
+        held.setdefault(server.id, state)
+        return state
 
     async def _restore(server: DHCPServer, state: Any) -> None:
         await get_driver(server.driver).restore_reservations(  # type: ignore[attr-defined]
@@ -1183,7 +1198,7 @@ async def push_static_change(
             log_event="windows_dhcp_push_static_failed",
             log_fields=log_fields,
         )
-        return
+        return []
 
     async def _write(server: DHCPServer) -> bool | None:
         driver = get_driver(server.driver)
@@ -1210,6 +1225,8 @@ async def push_static_change(
                 await driver.remove_reservation(  # type: ignore[attr-defined]
                     server, scope_id=scope_id, mac_address=str(static.mac_address)
                 )
+        # A reservation held for this MAC at another address is moved; ``held``
+        # is how the caller learns which address (#6481).
         applied: bool | None = await driver.apply_reservation(  # type: ignore[attr-defined]
             server,
             scope_id=scope_id,
@@ -1230,6 +1247,14 @@ async def push_static_change(
         log_event="windows_dhcp_push_static_failed",
         log_fields=log_fields,
     )
+    named = {_norm_ip(str(static.ip_address))} | ({_norm_ip(prev_ip)} if prev_ip else set())
+    removed = {
+        _norm_ip(str(row["ip"]))
+        for state in held.values()
+        if isinstance(state, dict)
+        for row in state.get("rows", [])
+    }
+    return sorted(ip for ip in removed - named if ip)
 
 
 async def push_statics_bulk_delete(

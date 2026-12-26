@@ -325,6 +325,14 @@ function emptyForm(): ProviderForm {
   };
 }
 
+// Why the server asks for a step-up. A password-type provider may be asked
+// about for another provider's superadmins: it is handed what they type.
+function stepUpReason(type: AuthProviderType): string {
+  return type === "oidc" || type === "saml"
+    ? "This provider decides who signs in as a superadmin, and this change alters who that can be. Confirm it's you to save it."
+    : "Password providers are tried in order, and each one tried is handed what was typed at sign-in, which here can be a superadmin's password. This change affects who signs in as a superadmin or who is handed that password. Confirm it's you to save it.";
+}
+
 // The one secret each provider type has: the form field that holds it, the key
 // the API stores it under, and what the dialog calls it.
 const SECRET_FIELD = {
@@ -2002,6 +2010,15 @@ function ProviderModal({
     }));
   }
 
+  // A new provider that is off, or a redirect one, is handed no password, so a
+  // prompt the server raised before that no longer applies.
+  const askStepUp =
+    needsStepUp &&
+    !(
+      mode === "create" &&
+      (!form.is_enabled || form.type === "oidc" || form.type === "saml")
+    );
+
   function handleSubmit() {
     if (mustEnterSecret) {
       setJsonError(`Secrets: ${reask.hint}`);
@@ -2014,7 +2031,7 @@ function ProviderModal({
       return;
     }
     setJsonError("");
-    onSave(form, needsStepUp ? stepUpBody(stepPassword, stepTotp) : undefined);
+    onSave(form, askStepUp ? stepUpBody(stepPassword, stepTotp) : undefined);
   }
 
   const typeHint = null;
@@ -2352,9 +2369,9 @@ function ProviderModal({
             </div>
           )}
 
-          {needsStepUp && (
+          {askStepUp && (
             <StepUpSection
-              reason="This provider decides who signs in as a superadmin, and this change alters who that can be. Confirm it's you to save it."
+              reason={stepUpReason(form.type)}
               password={stepPassword}
               onPassword={setStepPassword}
               totp={stepTotp}
@@ -2382,7 +2399,7 @@ function ProviderModal({
               saving ||
               !form.name.trim() ||
               mustEnterSecret ||
-              (needsStepUp && !stepPassword && !stepTotp)
+              (askStepUp && !stepPassword && !stepTotp)
             }
             className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
@@ -2433,6 +2450,11 @@ export function AuthProvidersPage() {
       setMutateError("");
     },
     onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      if (isStepUpRequired(err)) {
+        setNeedsStepUp(true);
+        setMutateError("");
+        return;
+      }
       setMutateError(formatApiError(err));
     },
   });
@@ -2510,6 +2532,7 @@ export function AuthProvidersPage() {
     setEditing(null);
     setInitialForm(emptyForm());
     setMutateError("");
+    setNeedsStepUp(false);
     setModalMode("create");
   }
 
@@ -2554,6 +2577,7 @@ export function AuthProvidersPage() {
         auto_update_users: form.auto_update_users,
         config,
         secrets: secrets ?? null,
+        ...stepUp,
       });
     } else if (editing) {
       // Send only what the operator changed against what the dialog read

@@ -5,6 +5,7 @@ import axios, {
 } from "axios";
 import { idleHeader } from "@/lib/activity";
 import { sharedRefresh } from "@/lib/crossTabAuth";
+import { isAnotherUser } from "@/lib/sessionOwner";
 import {
   getAccessToken,
   setAccessToken,
@@ -77,6 +78,15 @@ function createClient(): AxiosInstance {
     return path.includes("/auth/login") || path.includes("/auth/refresh");
   }
 
+  // Factory reset answers 401 for a wrong password. That is not an expired
+  // token either: resubmitting it would count one typo twice against the
+  // account's attempt limit.
+  function isWrongPasswordAnswer(err: AxiosError): boolean {
+    const detail = (err.response?.data as { detail?: unknown } | undefined)
+      ?.detail;
+    return detail === "password does not match this user's account";
+  }
+
   function forceLogin(): void {
     setAccessToken(null);
     // Skip redirect if we're already on /login so the user doesn't
@@ -100,7 +110,8 @@ function createClient(): AxiosInstance {
       // double-charge the lockout/audit budget.
       if (
         err.response?.status === 401 &&
-        isCredentialEndpoint(originalRequest?.url)
+        (isCredentialEndpoint(originalRequest?.url) ||
+          isWrongPasswordAnswer(err))
       ) {
         return Promise.reject(err);
       }
@@ -160,6 +171,16 @@ function createClient(): AxiosInstance {
           );
           // 200 with no token = the cookie is gone (#5204): signed out.
           if (!access_token) throw new Error("no session to refresh");
+          // The cookie is the browser's: somebody else may have signed in
+          // in another tab since. This page holds the first person's data,
+          // so it loads afresh; nothing of theirs is sent again as the second.
+          if (isAnotherUser(staleToken, access_token)) {
+            const changed = new Error("signed in as another user");
+            refreshQueue.forEach(({ reject }) => reject(changed));
+            refreshQueue = [];
+            window.location.assign("/");
+            return Promise.reject(err);
+          }
           setAccessToken(access_token);
           setMustChangePassword(!!force_password_change);
           refreshQueue.forEach(({ resolve }) => resolve(access_token));
@@ -538,6 +559,8 @@ export interface PlanApplyResult {
   block_ids: string[];
   subnet_ids: string[];
   applied_at: string;
+  /** #6157 — reverse zones an agentless DNS server does not have, and why. */
+  warnings?: string[];
 }
 
 /** Effective fragile-device probe verdict for a subnet (#722).
@@ -647,6 +670,8 @@ export interface DnsSyncPreview {
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
+  /** #6157 — zones an agentless DNS server does not have, and why. */
+  zone_warnings?: string[];
   /** #6090 — absent from an older server. */
   blocked?: DnsSyncBlocked[];
   /** #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
@@ -686,6 +711,7 @@ export interface DnsSyncSummary {
   /** Why the counts say nothing about some PTRs, as on the preview. */
   reverse_zone_skipped_reason?: string | null;
   reverse_view_gap?: string | null;
+  zone_warnings?: string[];
 }
 
 export interface SubnetVLANRef {
@@ -732,6 +758,9 @@ export interface SubnetUtilizationPoint {
 }
 
 export interface Subnet {
+  /** #6157 — only on the answer to a create / update / resize: what could not
+   * be done on an agentless DNS server, and why. */
+  warnings?: string[];
   id: string;
   space_id: string;
   block_id: string;
@@ -2269,6 +2298,7 @@ export const ipamApi = {
       .post<{
         created: { subnet: string; zone: string }[];
         skipped: number;
+        warnings?: string[];
       }>(`/ipam/spaces/${spaceId}/reverse-zones/backfill`)
       .then((r) => r.data),
   backfillReverseZonesBlock: (blockId: string) =>
@@ -2276,6 +2306,7 @@ export const ipamApi = {
       .post<{
         created: { subnet: string; zone: string }[];
         skipped: number;
+        warnings?: string[];
       }>(`/ipam/blocks/${blockId}/reverse-zones/backfill`)
       .then((r) => r.data),
   backfillReverseZonesSubnet: (subnetId: string) =>
@@ -2283,6 +2314,7 @@ export const ipamApi = {
       .post<{
         created: { subnet: string; zone: string }[];
         skipped: number;
+        warnings?: string[];
       }>(`/ipam/subnets/${subnetId}/reverse-zones/backfill`)
       .then((r) => r.data),
   purgeOrphans: (subnetId: string, ipIds: string[]) =>
@@ -2496,6 +2528,8 @@ export interface ImportCommitResponse {
   skipped: number;
   auto_created_blocks: number;
   errors: string[];
+  /** #6157 — reverse zones an agentless DNS server does not have, and why. */
+  dns_warnings?: string[];
 }
 
 export interface AddressImportCommitResponse {
@@ -3625,7 +3659,8 @@ export interface RestoreDrillReadinessTarget {
   /** #989 — a write-only destination cannot be read back. */
   write_only: boolean;
   /**
-   * Why this target cannot be drilled at all, or null when it can.
+   * Why this target cannot be drilled at all (write-only, or the install
+   * cannot make the drill's database account), or null when it can.
    * Non-null forces `verified` false: an unverifiable backup is an
    * unknown, not a pass.
    */
@@ -4970,6 +5005,10 @@ export interface AuthProviderCreate {
   secrets?: Record<string, unknown> | null;
   auto_create_users?: boolean;
   auto_update_users?: boolean;
+  // The caller's step-up, asked for when an enabled password-type provider is
+  // added while the directory reaches superadmin.
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
 }
 
 export interface AuthProviderUpdate {
@@ -4982,7 +5021,8 @@ export interface AuthProviderUpdate {
   auto_create_users?: boolean;
   auto_update_users?: boolean;
   // The caller's step-up, asked for when the edit changes who signs in
-  // through a provider that reaches superadmin.
+  // through a provider that reaches superadmin, or who is handed a password
+  // at sign-in, and in what order.
   stepup_password?: string | null;
   stepup_totp_code?: string | null;
 }
@@ -5710,6 +5750,10 @@ export interface ZoneMovePreview {
 }
 
 export interface DNSServerGroup {
+  /** #6159 — false when a server in the group cannot sign zones. */
+  dnssec_signing_supported?: boolean;
+  /** #6159 — zone types the API refuses for a zone of this group. */
+  unsupported_zone_types?: string[];
   id: string;
   name: string;
   description: string;
@@ -6627,6 +6671,8 @@ export interface DNSZone {
   dnssec_multi_signer?: boolean;
   /** Signed on an agentless Technitium API group; SpatiumDDI won't keep it signed. */
   dnssec_unmanaged_warning?: boolean;
+  /** #6157 — set while the zone is not on its group's agentless server. */
+  provider_create_warning?: string | null;
   auto_tls_probe?: boolean;
   dnssec_policy_id?: string | null;
   // Dynamic-update (RFC 2136) ACL toggle (issue #641). ACL rows are
@@ -7120,6 +7166,9 @@ export interface DNSRecord {
   // #6242 — on a create / update answer: an apex NS record of a BIND9 zone
   // has no address inside the zone, so it is not served yet.
   zone_warning?: string | null;
+  // #1538 — on a create / update answer: the record is saved, but the
+  // group's DNS provider did not take it.
+  provider_warning?: string | null;
 }
 
 // #3518 — the SOA and apex NS a primary zone serves from its settings. Not
@@ -8753,6 +8802,9 @@ export interface DHCPImportCommitScope {
   error: string | null;
   addresses_kept?: string[];
   addresses_freed?: string[];
+  addresses_removed?: string[];
+  pools_removed?: number;
+  reservations_removed?: number;
   is_active?: boolean | null;
 }
 
@@ -8768,6 +8820,25 @@ export interface DHCPImportCommitResult {
   total_subnets_created: number;
   total_pools_created: number;
   total_reservations_created: number;
+  total_addresses_removed?: number;
+}
+
+/** One import commit, running or ended (#6152). */
+export interface DHCPImportRun {
+  run_id: string;
+  status: "running" | "succeeded" | "completed_with_errors" | "failed";
+  source: DHCPImportSource;
+  target_group_id: string;
+  requested_by: string;
+  created_at: string;
+  finished_at: string | null;
+  scopes_total: number;
+  scopes_done: number;
+  current_scope: string | null;
+  reservations_total: number;
+  reservations_done: number;
+  error: string | null;
+  result: DHCPImportCommitResult | null;
 }
 
 export interface WindowsDHCPServerOption {
@@ -8800,10 +8871,6 @@ export const dhcpImportApi = {
       .post<DHCPImportPreview>("/dhcp/import/kea/preview", fd, MULTIPART)
       .then((r) => r.data);
   },
-  keaCommit: (body: DHCPImportCommitBody) =>
-    api
-      .post<DHCPImportCommitResult>("/dhcp/import/kea/commit", body)
-      .then((r) => r.data),
 
   // ISC — dhcpd.conf file upload.
   iscPreview: (file: File, target_group_id: string, ipam_space_id?: string) => {
@@ -8815,10 +8882,6 @@ export const dhcpImportApi = {
       .post<DHCPImportPreview>("/dhcp/import/isc/preview", fd, MULTIPART)
       .then((r) => r.data);
   },
-  iscCommit: (body: DHCPImportCommitBody) =>
-    api
-      .post<DHCPImportCommitResult>("/dhcp/import/isc/commit", body)
-      .then((r) => r.data),
 
   // Windows DHCP — server-side live pull.
   windowsServers: () =>
@@ -8833,10 +8896,22 @@ export const dhcpImportApi = {
     api
       .post<DHCPImportPreview>("/dhcp/import/windows/preview", body)
       .then((r) => r.data),
-  windowsCommit: (body: DHCPImportCommitBody) =>
-    api
-      .post<DHCPImportCommitResult>("/dhcp/import/windows/commit", body)
-      .then((r) => r.data),
+  // Commit any of the three sources. It runs in the background: the answer is
+  // the run to follow. (An api that does not know ``background`` answers with
+  // the result itself.)
+  commit: (source: DHCPImportSource, body: DHCPImportCommitBody) => {
+    const path = { kea: "kea", isc_dhcp: "isc", windows_dhcp: "windows" }[
+      source
+    ];
+    return api
+      .post<
+        DHCPImportRun | DHCPImportCommitResult
+      >(`/dhcp/import/${path}/commit`, { ...body, background: true })
+      .then((r) => r.data);
+  },
+  runs: () => api.get<DHCPImportRun[]>("/dhcp/import/runs").then((r) => r.data),
+  run: (runId: string) =>
+    api.get<DHCPImportRun>(`/dhcp/import/runs/${runId}`).then((r) => r.data),
 };
 
 // ── NetBox read-only one-shot IPAM importer (issue #36) ─────────────────
@@ -13426,6 +13501,9 @@ export interface RequestKind {
 }
 
 export interface ProvisioningRequest {
+  /** #6493 — server group and view, or IP space, of the zone / subnet /
+   * block / scope the request names, as far as the reader may see them. */
+  target_context?: string | null;
   id: string;
   operation: string;
   resource_type: string;
@@ -13874,6 +13952,7 @@ export interface FirewallEffective {
   applied_status: string | null;
   base_conf_marker: string | null;
   drift: boolean;
+  warnings: FirewallPreviewWarning[];
 }
 
 export interface FirewallPreviewWarning {
@@ -19436,7 +19515,9 @@ export const pcapApi = {
     api.get<PcapCaptureRead>(`/pcap/captures/${id}`).then((r) => r.data),
   createCapture: (body: PcapCaptureCreate) =>
     api.post<PcapCaptureRead>("/pcap/captures", body).then((r) => r.data),
-  cancelCapture: (id: string) => api.delete(`/pcap/captures/${id}`),
+  /** Stop only: a capture that has already ended is left as it is. */
+  cancelCapture: (id: string) =>
+    api.delete(`/pcap/captures/${id}`, { params: { stop: true } }),
   /** Cancel + delete up to 500 captures; returns `{deleted, cancelled}`. */
   bulkDeleteCaptures: (captureIds: string[]) =>
     api
