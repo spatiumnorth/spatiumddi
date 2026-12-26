@@ -120,9 +120,11 @@ _MAX_ERROR = 2000
 #   zones, and a ``*.name`` exception ships as ``name``. Unchanged for every
 #   group whose lists hold only names; for one with such a row the ETag moves,
 #   so its agents re-render at the upgrade without anyone editing the list.
-# 21: a blocklist row whose last label is one policy zones read as a trigger
+# 21: an address entry whose zone index (``%...``) is not a usable interface
+#   name is left out. Unchanged for every group without one.
+# 22: a blocklist row whose last label is one policy zones read as a trigger
 #   (``rpz-ip`` and its kin) is left out. Unchanged for every group without one.
-RENDERER_REVISION = 21
+RENDERER_REVISION = 22
 
 
 def _serves(revision: int | None) -> bool:

@@ -45,6 +45,8 @@ import dns.rdataclass
 import dns.rdatatype
 import idna
 
+from app.core.address_text import parse_address
+
 # RFC 1035 §2.3.4 / RFC 2181 §11 — a label is ≤ 63 octets; a name is ≤ 255
 # octets on the wire including the length prefixes, which works out to a
 # 253-character textual cap for the dotted presentation form.
@@ -1087,7 +1089,7 @@ def record_value_error(
             rtype, value, priority=priority, weight=weight, port=port, origin=origin
         )
     try:
-        parsed = ipaddress.ip_address(value.strip())
+        parsed = parse_address(value.strip())
     except ValueError:
         parsed = None
     if parsed is not None and (

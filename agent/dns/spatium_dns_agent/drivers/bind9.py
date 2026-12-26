@@ -276,7 +276,7 @@ def _render_allow_update(zone: dict[str, Any], group_key_name: str | None) -> st
                 continue
             kind = e.get("match_kind")
             if kind == "ip" and e.get("ip_cidr"):
-                items.append(f'{e["ip_cidr"]};')
+                items.extend(f"{c};" for c in _safe_conf_entries([e["ip_cidr"]]))
             elif kind == "tsig_key" and e.get("tsig_key_name"):
                 name = e["tsig_key_name"]
                 if name in seen_keys:
@@ -438,7 +438,7 @@ def _render_match_clients(
     if own is not None:
         items.append(f'key "{own["name"]}"')
     items += [f'!key "{k["name"]}"' for name, k in view_keys.items() if name != vname]
-    items += [str(c) for c in (view.get("match_clients") or ["any"])]
+    items += _safe_match_list(view.get("match_clients")) or ["any"]
     return "; ".join(items)
 
 
@@ -452,14 +452,60 @@ _NOTIFY_CHOICES = frozenset({"yes", "no", "explicit", "master-only", "primary-on
 _UNSAFE_CONF_CHARS = re.compile(r"[;{}\n\r]")
 
 
-def _safe_conf_entries(entries: Any) -> list[str]:
-    """Bundle list entries safe to render inside a named.conf list."""
+#: The one place a ``%`` belongs in an entry: the zone index of a link-local
+#: server address, an interface name, followed by nothing but a port and a key.
+#: Python's ``ipaddress`` takes ANY text after the ``%``, so parsing an entry
+#: as an address says nothing about what follows it.
+_ZONED_SERVER = re.compile(
+    r"[Ff][Ee][89ABab][0-9A-Fa-f]:[0-9A-Fa-f:.]*%[A-Za-z0-9_.\-]{1,15}"
+    r'(?:[ ]*@[ ]*[0-9]+|(?:[ ]+port[ ]+[0-9]+)?(?:[ ]+key[ ]+"?[A-Za-z0-9._\-]+"?)?)'
+)
+
+
+def _zone_index_ok(token: str, *, server: bool) -> bool:
+    """Whether ``token`` has no zone index, or a usable one on a server."""
+    return "%" not in token or (server and _ZONED_SERVER.fullmatch(token) is not None)
+
+
+def _safe_conf_entries(entries: Any, *, server: bool = False) -> list[str]:
+    """Bundle list entries safe to render inside a named.conf list.
+
+    ``server`` is for lists of name servers to talk to (``masters``,
+    ``forwarders``, ``also-notify``), where a link-local address may carry a
+    zone index; a list that matches clients takes none. An entry left out is
+    logged.
+    """
     out: list[str] = []
     for entry in entries or []:
         token = str(entry).strip()
-        if token and not _UNSAFE_CONF_CHARS.search(token):
-            out.append(token)
+        if not token:
+            continue
+        if _UNSAFE_CONF_CHARS.search(token) or not _zone_index_ok(token, server=server):
+            log.warning("bind9_conf_entry_dropped", entry=token[:80])
+            continue
+        out.append(token)
     return out
+
+
+def _safe_match_list(entries: Any) -> list[str]:
+    """An address-match list with every unusable entry left out.
+
+    Leaving one out must not widen access: a list that ends up empty, or that
+    lost a negated entry, becomes ``none``. An empty or absent list stays
+    empty, for the caller to read as unset.
+    """
+    raw = [str(e).strip() for e in entries or [] if str(e).strip()]
+    kept = _safe_conf_entries(raw)
+    if len(kept) < len(raw) and (
+        not kept or any(e.startswith("!") and e not in kept for e in raw)
+    ):
+        return ["none"]
+    return kept
+
+
+def _screened_forwarders(zone: dict[str, Any]) -> dict[str, Any]:
+    """A forward zone or view with its unusable ``forwarders`` left out."""
+    return {**zone, "forwarders": _safe_conf_entries(zone.get("forwarders"), server=True)}
 
 
 def _render_blackhole(opts: dict[str, Any]) -> str:
@@ -493,10 +539,10 @@ def _render_notify_block(opts: dict[str, Any]) -> str:
     notify = str(opts.get("notify_enabled") or "").strip().lower()
     if notify in _NOTIFY_CHOICES:
         lines.append(f"    notify {notify};\n")
-    also = _safe_conf_entries(opts.get("also_notify"))
+    also = _safe_conf_entries(opts.get("also_notify"), server=True)
     if also:
         lines.append(f"    also-notify {{ {'; '.join(also)}; }};\n")
-    allow_notify = _safe_conf_entries(opts.get("allow_notify"))
+    allow_notify = _safe_match_list(opts.get("allow_notify"))
     if allow_notify:
         lines.append(f"    allow-notify {{ {'; '.join(allow_notify)}; }};\n")
     return "".join(lines)
@@ -512,14 +558,14 @@ def _zone_notify_clauses(zone: dict[str, Any]) -> str:
     """
     clauses = ""
     if zone.get("allow_query") is not None:
-        aq = _safe_conf_entries(zone.get("allow_query"))
+        aq = _safe_match_list(zone.get("allow_query"))
         if aq:
             clauses += f"allow-query {{ {'; '.join(aq)}; }}; "
     notify = str(zone.get("notify_enabled") or "").strip().lower()
     if notify in _NOTIFY_CHOICES:
         clauses += f"notify {notify}; "
     if zone.get("also_notify") is not None:
-        also = _safe_conf_entries(zone.get("also_notify"))
+        also = _safe_conf_entries(zone.get("also_notify"), server=True)
         if also:
             clauses += f"also-notify {{ {'; '.join(also)}; }}; "
     return clauses
@@ -569,7 +615,7 @@ def _render_allow_transfer(
     """
     transport = "transport tls " if tls_only and clause == "allow-transfer" else ""
     items = list(key_grants)
-    tokens = _safe_conf_entries(acl)
+    tokens = _safe_match_list(acl)
     if any(t.lower() != "none" for t in tokens):
         items += [f"{t};" for t in tokens]
     if not items:
@@ -664,6 +710,9 @@ def _redirect_rdata(target: str) -> str | None:
     and by any operator redirect pointing at a sinkhole web server.
     """
     text = target.strip()
+    if "%" in text:
+        # A zone index: neither an address nor a name a zone file can hold.
+        return None
     try:
         ip = ipaddress.ip_address(text)
     except ValueError:
@@ -706,6 +755,8 @@ def sinkhole_rdatas(sinkhole_ip: Any) -> tuple[tuple[str, ...], bool]:
     text = str(sinkhole_ip).strip() if sinkhole_ip is not None else ""
     if text:
         try:
+            if "%" in text:
+                raise ValueError("zone index")
             ip = ipaddress.ip_address(text)
         except ValueError:
             usable = False
@@ -845,11 +896,9 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
         ]
         if opts.get("rrl_qps_scale") is not None:
             rrl.append(f"        qps-scale {int(opts['rrl_qps_scale'])};")
-        exempt = [
-            c.strip()
-            for c in (opts.get("rrl_exempt_clients") or [])
-            if isinstance(c, str) and c.strip()
-        ]
+        exempt = _safe_conf_entries(
+            c for c in (opts.get("rrl_exempt_clients") or []) if isinstance(c, str)
+        )
         if exempt:
             rrl.append("        exempt-clients { " + "; ".join(exempt) + "; };")
         if opts.get("rrl_log_only"):
@@ -924,15 +973,22 @@ def _render_acl_statements(acls: list[dict[str, Any]] | None) -> str:
         if not name:
             continue
         items = ""
+        widened = False
         for e in acl.get("entries") or []:
             value = str(e.get("value", "")).strip()
             if not value:
+                continue
+            if not _safe_conf_entries([value]):
+                # Without a negated entry the list would admit more.
+                widened = widened or bool(e.get("negate")) or value.startswith("!")
                 continue
             # The control plane stores negation as a flag, but an operator
             # pasting "!10.0.0.0/8" into the entry value is equally valid.
             # Rendering both would emit "!!10.0.0.0/8", which BIND rejects.
             negated = bool(e.get("negate")) or value.startswith("!")
             items += f"{'!' if negated else ''}{value.lstrip('!').strip()}; "
+        if widened:
+            items = ""
         out.append(f'acl "{name}" {{ {items or "none; "}}};\n')
     return "".join(out)
 
@@ -1009,7 +1065,7 @@ def _view_forwarders(
     """
     if not view.get("forwarders"):
         return "", None
-    tokens, hostname, refusal = _bind_zone_forwarders(view)
+    tokens, hostname, refusal = _bind_zone_forwarders(_screened_forwarders(view))
     if refusal or not tokens:
         log.warning(
             "bind9_view_forwarders_skipped",
@@ -1051,7 +1107,7 @@ def _render_zone_tls_statements(
             continue
         if zone.get("type") != "forward":
             continue
-        _tokens, hostname, _refusal = _bind_zone_forwarders(zone)
+        _tokens, hostname, _refusal = _bind_zone_forwarders(_screened_forwarders(zone))
         if hostname:
             hostnames.add(hostname)
     # A view's own TLS forwarders (#3523) name the same kind of statement.
@@ -1303,6 +1359,14 @@ def _zone_line_refusal(name: Any, value: Any) -> str | None:
         return "its owner name is blank or contains whitespace or a control character"
     if _RDATA_CONTROL_RE.search(value):
         return "its value contains a newline or control character"
+    return None
+
+
+def _address_value_refusal(rtype: str, value: str) -> str | None:
+    """An A / AAAA value with a zone index is not an address BIND reads, and
+    it would refuse the whole zone over it."""
+    if rtype in ("A", "AAAA") and "%" in value:
+        return "its address carries a zone index (%...)"
     return None
 
 
@@ -2595,7 +2659,8 @@ def _zone_label(zname: str, view: str | None) -> str:
 #: 4 (#6418): a row named cannot load is left out, and a ``*.N`` exception
 #: renders as ``N``.
 #:
-#: 5: a row ending in a policy-zone trigger label is left out. The control plane's hash does not
+#: 5: a sinkhole or redirect address with a zone index is left out, and so is
+#: a row ending in a policy-zone trigger label. The control plane's hash does not
 #: say which agent wrote a file, so without this one from before is linked
 #: forward.
 _RPZ_RENDER_REVISION = 5
@@ -3962,6 +4027,8 @@ def _aml_element_ok(entry: str, acl_names: Collection[str]) -> bool:
     if not _AML_ELEMENT_RE.match(entry):
         return False
     body = entry.lstrip("!").strip()
+    if "%" in body:
+        return False
     if body.lower().startswith("key ") or body.lower() in _AML_BUILTINS:
         return True
     try:
@@ -4189,9 +4256,9 @@ class Bind9Driver(DriverBase):
         self._signed_rels = set()
 
         opts = bundle.get("options", {})
-        forwarders = opts.get("forwarders") or []
+        forwarders = _safe_conf_entries(opts.get("forwarders"), server=True)
         recursion = "yes" if opts.get("recursion_enabled", True) else "no"
-        allow_query = "; ".join(opts.get("allow_query") or ["any"])
+        allow_query = "; ".join(_safe_match_list(opts.get("allow_query")) or ["any"])
         # The group's own setting, blocklists or not (#3563). This used to be
         # forced to ``no`` whenever a blocklist was attached, on the claim that
         # BIND SERVFAILs a DO=1 query for a blocked signed name even with
@@ -4449,7 +4516,9 @@ class Bind9Driver(DriverBase):
             # like Tailscale's 100.100.100.100, validated against the group
             # provider's certificate name, and the zone SERVFAILed.
             if zone_type == "forward":
-                fwds, _tls_host, refusal = _bind_zone_forwarders(zone)
+                fwds, _tls_host, refusal = _bind_zone_forwarders(
+                    _screened_forwarders(zone)
+                )
                 if refusal:
                     # Skipped rather than downgraded to plain DNS or to
                     # unverified TLS, neither of which the operator chose.
@@ -4471,7 +4540,7 @@ class Bind9Driver(DriverBase):
             # rejects the stanza, so a misconfigured zone (no masters) is
             # simply skipped rather than poisoning the whole config.
             if zone_type in {"secondary", "slave", "stub"}:
-                masters = [str(m) for m in (zone.get("masters") or []) if m]
+                masters = _safe_conf_entries(zone.get("masters"), server=True)
                 if not masters:
                     log.warning("bind9_secondary_zone_no_masters_skipped", zone=zname)
                     return ""
@@ -4730,7 +4799,7 @@ class Bind9Driver(DriverBase):
                 )
                 for bl in view_bls:
                     body += _rpz_stanza(bl, f"{vname}/")
-                md = [str(m) for m in (view.get("match_destinations") or [])]
+                md = _safe_match_list(view.get("match_destinations"))
                 # A view must match on BOTH lists, and BIND checks this one
                 # with the request's key too — so a view the operator pinned
                 # to one listen address admits its own transfer key here as
@@ -4746,13 +4815,13 @@ class Bind9Driver(DriverBase):
                 # #430 — per-view query ACLs. When the control plane sets
                 # allow_query / allow_query_cache on a view, enforce it here;
                 # a null/empty value inherits the server-options allow-query.
-                aq = view.get("allow_query")
+                aq = _safe_match_list(view.get("allow_query"))
                 aq_line = (
                     f"    allow-query {{ {'; '.join(str(c) for c in aq)}; }};\n"
                     if aq
                     else ""
                 )
-                aqc = view.get("allow_query_cache")
+                aqc = _safe_match_list(view.get("allow_query_cache"))
                 aqc_line = (
                     f"    allow-query-cache {{ {'; '.join(str(c) for c in aqc)}; }};\n"
                     if aqc
@@ -5050,8 +5119,10 @@ class Bind9Driver(DriverBase):
             # character in either field starts a second record of the value's
             # choosing. No legal owner or rdata carries one, so the row is
             # left out and reported, as an unparseable one is below.
-            line_refusal = _zone_line_refusal(name_field, value) or _wildcard_ns_refusal(
-                name_field, rtype
+            line_refusal = (
+                _zone_line_refusal(name_field, value)
+                or _address_value_refusal(rtype, value)
+                or _wildcard_ns_refusal(name_field, rtype)
             )
             if line_refusal is not None:
                 zname = (zone.get("name") or "").rstrip(".")

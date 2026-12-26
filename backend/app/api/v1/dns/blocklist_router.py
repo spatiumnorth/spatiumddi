@@ -33,6 +33,7 @@ from sqlalchemy import update as sa_update
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
+from app.core.address_text import parse_address
 from app.core.agent_wake import collect_wake, dns_group_channel
 from app.core.blocklist_names import (
     clean_entry_name,
@@ -140,7 +141,7 @@ def _check_sinkhole_ip(v: str | None) -> str | None:
     if not text:
         return None
     try:
-        return str(ipaddress.ip_address(text))
+        return str(parse_address(text))
     except ValueError:
         raise ValueError(f"sinkhole_ip must be an IPv4 or IPv6 address, not {v!r}") from None
 
@@ -402,6 +403,9 @@ def _check_redirect_target(entry_type: str | None, target: str | None) -> str | 
     text = (target or "").strip()
     if not text:
         raise ValueError("a redirect entry needs a target (an IP address or a host name)")
+    if "%" in text:
+        # Neither a host name nor an address a zone file can hold.
+        raise ValueError(f"redirect target {target!r} is not an IP address or a valid host name")
     try:
         ipaddress.ip_address(text)
     except ValueError:

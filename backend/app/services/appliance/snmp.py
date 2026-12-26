@@ -36,11 +36,11 @@ Design notes:
 from __future__ import annotations
 
 import hashlib
-from ipaddress import ip_network
 from typing import Any
 
 import structlog
 
+from app.core.address_text import parse_network
 from app.core.config_text import has_control_chars
 from app.core.crypto import decrypt_str
 from app.models.settings import PlatformSettings
@@ -267,7 +267,7 @@ def _valid_sources(sources: list[Any]) -> list[str]:
     out: list[str] = []
     for raw in sources:
         try:
-            net = ip_network(str(raw).strip(), strict=False)
+            net = parse_network(str(raw).strip())
         except ValueError:
             logger.error("snmp_allowed_source_dropped", source=repr(raw))
             continue
