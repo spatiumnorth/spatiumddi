@@ -176,7 +176,7 @@ IPAddress
     dhcp,           -- currently active DHCP lease
     static_dhcp,    -- has a static DHCP assignment (requires mac_address, or duid on IPv6)
     discovered,     -- seen on network but not in IPAM
-    orphan,         -- was assigned, device no longer seen
+    orphan,         -- deleted with Mark as Orphan (or set by import / API); row kept, see 14.8
     deprecated      -- was assigned, now decommissioned
   )
   hostname: str (nullable)
