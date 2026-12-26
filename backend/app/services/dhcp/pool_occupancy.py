@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dhcp_pool_segments import WITHHELD_POOL_TYPES, served_segments
 from app.models.dhcp import DHCPLease, DHCPPool, DHCPStaticAssignment
 
-# Lease rows read between two turns of the event loop.
+# Lease and reservation rows read between two turns of the event loop.
 _LEASE_BATCH = 2000
 
 
@@ -110,26 +110,23 @@ async def compute_pool_occupancy_batch(
     bounds = [_PoolBounds(p.id, p.scope_id, p.start_ip, p.end_ip) for p in pools]
     scope_ids = {p.scope_id for p in bounds}
     # One row per leased address, so read in batches: the event loop runs
-    # between them.
-    lease_stream = await db.stream(
+    # between them. One statement each, so every batch is of one snapshot.
+    lease_rows = await _read_in_batches(
+        db,
         select(DHCPLease.scope_id, DHCPLease.ip_address)
         .where(DHCPLease.scope_id.in_(scope_ids))
         .where(DHCPLease.state == "active")
-        .distinct()
-        .execution_options(yield_per=_LEASE_BATCH)
+        .distinct(),
     )
-    lease_rows: list[Any] = []
-    async for batch in lease_stream.partitions():
-        lease_rows.extend(batch)
     # In-pool static reservations withhold their address from the dynamic set
-    # too (#631). Soft-delete-filtered by the global ORM listener.
-    reservation_rows = (
-        await db.execute(
-            select(DHCPStaticAssignment.scope_id, DHCPStaticAssignment.ip_address).where(
-                DHCPStaticAssignment.scope_id.in_(scope_ids)
-            )
-        )
-    ).all()
+    # too (#631). Soft-delete-filtered by the global ORM listener. As many as
+    # there are leases on an estate that reserves its addresses, so batched too.
+    reservation_rows = await _read_in_batches(
+        db,
+        select(DHCPStaticAssignment.scope_id, DHCPStaticAssignment.ip_address).where(
+            DHCPStaticAssignment.scope_id.in_(scope_ids)
+        ),
+    )
     withheld_rows = (
         await db.execute(
             select(DHCPPool.scope_id, DHCPPool.pool_type, DHCPPool.start_ip, DHCPPool.end_ip).where(
@@ -141,6 +138,15 @@ async def compute_pool_occupancy_batch(
     return await asyncio.to_thread(
         _count_occupied, bounds, lease_rows, reservation_rows, withheld_rows
     )
+
+
+async def _read_in_batches(db: AsyncSession, statement: Any) -> list[Any]:
+    """Every row of ``statement``, fetched ``_LEASE_BATCH`` at a time."""
+    stream = await db.stream(statement.execution_options(yield_per=_LEASE_BATCH))
+    rows: list[Any] = []
+    async for batch in stream.partitions():
+        rows.extend(batch)
+    return rows
 
 
 def _count_occupied(

@@ -23,7 +23,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import metrics as metrics_mod
 from app.config import settings
 from app.metrics import metrics_endpoint
-from app.models.dhcp import DHCPLease, DHCPPool, DHCPScope, DHCPServer, DHCPServerGroup
+from app.models.dhcp import (
+    DHCPLease,
+    DHCPPool,
+    DHCPScope,
+    DHCPServer,
+    DHCPServerGroup,
+    DHCPStaticAssignment,
+)
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.services import business_metrics
 from app.services.business_metrics import business_metrics_text
@@ -188,6 +195,43 @@ async def test_occupancy_counts_leases_read_over_several_batches(
     monkeypatch.setattr(pool_occupancy, "_LEASE_BATCH", 2)
     occupancy = await pool_occupancy.compute_pool_occupancy(db_session, pool)
     assert (occupancy.assigned, occupancy.total) == (7, 10)
+
+
+@pytest.mark.asyncio
+async def test_occupancy_reads_leases_and_reservations_in_batches(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Either table can hold tens of thousands of rows, and one fetch of them
+    all is turned into rows on the event loop."""
+    subnet = (await _subnets(db_session, 1))[0]
+    pool = await _scope_with_pool(db_session, subnet, leases=1)
+    for i in range(5):
+        db_session.add(
+            DHCPStaticAssignment(
+                scope_id=pool.scope_id,
+                ip_address=f"10.90.0.{15 + i}",
+                mac_address=f"aa:bb:cc:00:01:{i:02x}",
+            )
+        )
+    await db_session.flush()
+    monkeypatch.setattr(pool_occupancy, "_LEASE_BATCH", 2)
+    batch_sizes: dict[str, Any] = {}
+
+    def _record(
+        conn: object, cursor: object, statement: str, params: object, context: Any, many: bool
+    ) -> None:
+        for table in ("dhcp_lease", "dhcp_static_assignment"):
+            if f"FROM {table}" in statement:
+                batch_sizes[table] = context.execution_options.get("yield_per")
+
+    engine = db_session.get_bind()
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        occupancy = await pool_occupancy.compute_pool_occupancy(db_session, pool)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+    assert (occupancy.assigned, occupancy.total) == (6, 10)
+    assert batch_sizes == {"dhcp_lease": 2, "dhcp_static_assignment": 2}
 
 
 @pytest.mark.asyncio

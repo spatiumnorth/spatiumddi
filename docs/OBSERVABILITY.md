@@ -933,8 +933,8 @@ or API port is reachable.
 Rendered at scrape time by `backend/app/services/business_metrics.py`,
 cached for 15 s, and a constant number of queries per scrape however large
 the estate. Scrapes that arrive together share one build, and the per-subnet,
-per-scope and per-pool work runs off the API's event loop, so a large estate
-does not stall other requests while it is built. The subnet and scope families come from the collectors the
+per-scope and per-pool work runs off the API's event loop, so other requests
+are not held for the length of the build on a large estate. The subnet and scope families come from the collectors the
 InfluxDB push (#889) uses (`services/influxdb/collect.py`), so both
 exporters report the same numbers: utilization is the stored
 `allocated_ips` / `total_ips` counters, and the lease gauge counts
