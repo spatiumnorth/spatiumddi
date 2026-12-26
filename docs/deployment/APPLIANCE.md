@@ -54,11 +54,12 @@ Firstboot also stages `spatium-appliance-tls.yaml` (the Web UI certificate Secre
 **A change that helm cannot apply leaves the pods as they are (#6605).** k3s runs helm for each release. By its own default it answers a refused run by uninstalling the release and installing it again, which stopped every DNS and DHCP server of a cluster in the same second. All four run under `failurePolicy: retry` instead: helm tries the change again until it goes through. A run is refused for one of two reasons:
 
 - **A field set by hand.** After a `kubectl patch` or `kubectl edit` the field belongs to kubectl. Helm takes a field that the chart sets back with the chart's next change (`forceConflicts`), so put a value that should stay into the release's HelmChartConfig. Not on `spatium-control`, where the seed sizes the database cluster by hand (#1313): there the change waits until the field has the chart's value again. What the chart does not set stays as it is, a rollout restart for example.
-- **A value Kubernetes does not accept,** a memory request above the limit for example. The pods go on with what they had, and a corrected value is applied by itself. The Web UI does not show a refused change. The newest version of the release does (`failed`), and helm's log says why:
+- **A value Kubernetes does not accept,** a memory request above the limit for example. The pods go on with what they had, and a corrected value is applied by itself. Until then helm tries again about every ten seconds, which keeps one node's CPU busier than usual. The Web UI does not show a refused change. This does. It prints `deployed`, or `failed` and the reason (MetalLB's release is in the namespace `metallb-system`):
 
   ```sh
-  kubectl -n spatium get secrets -l owner=helm,name=spatiumddi-appliance -L version,status
-  kubectl -n kube-system logs job/helm-install-spatiumddi-appliance | grep Error
+  kubectl -n spatium get secrets -l owner=helm,name=spatiumddi-appliance \
+    --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].data.release}' \
+    | base64 -d | base64 -d | gunzip | jq -r '.info.status, .info.description'
   ```
 
 ### Why k3s

@@ -284,6 +284,9 @@ def test_the_services_configs_of_an_older_release_are_pinned(tmp_path: Path) -> 
     assert patched == dict.fromkeys(others, RETRY)
     assert "kube-system/spatiumddi-appliance (was 'reinstall')" in proc.stdout
     assert not any("spatium-control" in c for c in calls)
+    # At once: a pin that waits for this boot's HelmChart comes after that chart's
+    # first run has started, under the old policy.
+    assert not any(" get helmchart " in c for c in calls)
 
 
 def test_a_services_config_that_is_not_there_is_not_created(tmp_path: Path) -> None:

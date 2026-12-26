@@ -2253,6 +2253,12 @@ pin_control_failure_policy() {
 # Upgrade makes the bootstrap one), and that one counts. One that is not there
 # overrides nothing and is not created: it would be a helm run for nothing
 # (#1005). Not on a joined member, whose cluster's releases the seed governs.
+#
+# At once, and not only when this boot's HelmCharts are in place (k3s applies
+# them up to half a minute after it answers): else their first run starts under
+# 'reinstall'. The pin runs the previous release's chart once more, which changes
+# nothing. The new chart's run may cut that one off, and under 'retry' it goes on
+# from there.
 pin_existing_failure_policies() {
     node_is_cluster_member && return 0
     pin_failure_policy spatiumddi-appliance
