@@ -32,8 +32,8 @@ from app.api.v1.ipam import router
 from app.models.auth import User
 from app.models.dhcp import DHCPScope, DHCPServerGroup, DHCPStaticAssignment
 from app.models.ipam import IPBlock, Subnet
-from app.services.ai import operations_risky as risky
 from app.services import lock_order
+from app.services.ai import operations_risky as risky
 from app.services.dhcp_import import commit as dhcp_commit
 from app.services.dhcp_import.canonical import ImportedReservation, ImportedScope, ImportPreview
 from app.services.ipam import subnet_merge
