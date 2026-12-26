@@ -46,6 +46,14 @@ spec:
           ports:
             - name: http
               containerPort: 80
+          env:
+            # #6664 — the api's full name. nginx asks the cluster's DNS server
+            # itself and does not use the pod's search list, so the image's
+            # default (``api``, right for Compose) resolves to nothing here and
+            # every request is a 502. Change the ending if your cluster's
+            # domain is not ``cluster.local``.
+            - name: API_UPSTREAM_HOST
+              value: api.spatiumddi.svc.cluster.local
           # #1868 — behind an ingress / reverse proxy, uncomment and list the
           # proxy's pod CIDR (ingress-nginx's pod network) or address. The
           # frontend nginx then keeps the proxy's X-Forwarded-Proto and takes
@@ -54,9 +62,8 @@ spec:
           # = trust no proxy. The api needs no change (its TRUSTED_PROXY_CIDRS
           # default already covers these pods). See
           # docs/deployment/REVERSE_PROXY.md.
-          # env:
-          #   - name: FRONTEND_TRUSTED_PROXY_CIDRS
-          #     value: "10.42.0.0/16"
+            # - name: FRONTEND_TRUSTED_PROXY_CIDRS
+            #   value: "10.42.0.0/16"
           # Probe nginx's OWN health, not ``/`` (#767). ``/`` is the SPA
           # fallback, which now gates on an auth_request probe of the api
           # and answers 503 while the api is unreachable — probing it
