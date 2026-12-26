@@ -823,9 +823,9 @@ class SyncLoop:
                 inner_type=type(inner_candidate).__name__,
             )
             return
-        # ``leases6`` mirrors the v4 lease file with the family digit
-        # swapped (``kea-leases4.csv`` → ``kea-leases6.csv``) so the v6
-        # daemon never writes the v4 lease store.
+        # ``leases6`` is a file beside the v4 one (``kea-leases4.csv`` →
+        # ``kea-leases6.csv``, :mod:`.lease_files`) so the v6 daemon never
+        # writes the v4 lease store.
         lease_file_v6 = str(self.cfg.kea_lease_file_v6)
         # #1140 — detected immediately before the write, so the document
         # names only addresses the host holds now. A stale one would not

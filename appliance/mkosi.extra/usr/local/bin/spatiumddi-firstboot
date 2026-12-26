@@ -236,6 +236,16 @@ for _sc in /var/lib/spatiumddi/release-state/slot-upgrade-pending.state \
 done
 chmod 0755 /var/log/spatiumddi
 
+# #6216 — a slot upgrade that lost power mid-way leaves its download on /var,
+# where it counts against the space the retry needs. Every boot, so a node
+# upgraded from a release without this is cleared too. Before anything that
+# waits on k3s: the control plane may check this node's free space as soon as
+# it reports in.
+if [ -x /usr/local/bin/spatium-upgrade-slot ]; then
+    /usr/local/bin/spatium-upgrade-slot clean-staging || \
+        echo "WARN: could not remove the staged slot download; see the lines above"
+fi
+
 # The named group behind $SPATIUM_HOST_GID. Nothing on the host needs the
 # NAME to enforce anything (every chgrp above is numeric), but the
 # installer's admin account (uid 1000) is added to it so it keeps reading
@@ -1005,6 +1015,22 @@ _render_control_helmchart() {
         [ "$v" -gt "$5" ] && v="$5"
         printf '%s' "$v"
     }
+    # #2156, #6381 — the Postgres limit (k8s_api.postgres_limit_mib): the share,
+    # raised to hold the connections at 14 MiB a backend, and at 32 MiB as far
+    # as the node has room beside the 2048 MiB reserve and the api and worker
+    # pods (with more than one node, the 128 MiB frontend pod and the 128 MiB
+    # TLS sidecar too). A backend adds shared_buffers / 512 of page tables.
+    _pg_limit_mib() {  # mem, cp_size, share, api, worker, shared_buffers, connections
+        local fixed=$(( $6 + 256 )) pt=$(( ($6 + 511) / 512 )) limit wanted room
+        limit=$(( fixed + $7 * (14 + pt) ))
+        [ "$limit" -lt "$3" ] && limit="$3"
+        wanted=$(( fixed + $7 * (32 + pt) ))
+        room=$(( $1 - 2048 - $4 - $5 ))
+        [ "$2" -gt 1 ] && room=$(( room - 128 - 128 ))
+        [ "$wanted" -gt "$room" ] && wanted="$room"
+        [ "$wanted" -gt "$limit" ] && limit="$wanted"
+        printf '%s' "$limit"
+    }
     _clamp_cores() {  # count, divisor, lo, hi
         local v=$(( $1 / $2 ))
         [ "$v" -lt "$3" ] && v="$3"
@@ -1016,7 +1042,7 @@ _render_control_helmchart() {
     }
     local MEM_TOTAL_MIB BUDGET_MIB API_MEM_MIB WORKER_MEM_MIB WORKER_LEFT_MIB WORKER_CONCURRENCY
     local POSTGRES_MEM_MIB POSTGRES_SHARED_BUFFERS_MB POSTGRES_MEM_REQUEST_MIB
-    local PG_CONNECTIONS PG_BACKEND_MIB PG_NEED_MIB PG_MAX_CONNECTIONS
+    local PG_CONNECTIONS PG_MAX_CONNECTIONS
     local CPU_COUNT API_CPU_CORES POSTGRES_CPU_CORES API_LIMITS_YAML POSTGRES_LIMITS_YAML
     local API_SIZING_YAML WORKER_SIZING_YAML POSTGRES_SIZING_YAML POSTGRES_PARAMETERS_YAML
     MEM_TOTAL_MIB=$(_mem_total_mib)
@@ -1061,16 +1087,12 @@ _render_control_helmchart() {
         # the api pod's whole pool (10 + 20), its #2782 after-commit hooks
         # (2) and its #2944 readiness-probe connection (1), each worker
         # process with its hooks (1 + 2) plus one, no WAL sender, the reserve
-        # of 10 and celery-beat's hooks (2). One backend costs 14 MiB plus the
-        # page tables mapping shared_buffers (shared_buffers / 512, rounded
-        # up); the limit is never below
-        # shared_buffers + 256 MiB + the connections x that. Only ever raises
-        # the share above (a node under ~6 GiB), so shared_buffers, the
-        # request and the worker stay as sized.
+        # of 10 and celery-beat's hooks (2). ``_pg_limit_mib`` then only ever
+        # raises the share above, so shared_buffers, the request and the worker
+        # stay as sized.
         PG_CONNECTIONS=$(( 1 * (10 + 20 + 2 + 1 + WORKER_CONCURRENCY * (1 + 2) + 1) + 0 + 10 + 2 ))
-        PG_BACKEND_MIB=$(( 14 + (POSTGRES_SHARED_BUFFERS_MB + 511) / 512 ))
-        PG_NEED_MIB=$(( POSTGRES_SHARED_BUFFERS_MB + 256 + PG_CONNECTIONS * PG_BACKEND_MIB ))
-        if [ "$POSTGRES_MEM_MIB" -lt "$PG_NEED_MIB" ]; then POSTGRES_MEM_MIB=$PG_NEED_MIB; fi
+        POSTGRES_MEM_MIB=$(_pg_limit_mib "$MEM_TOTAL_MIB" 1 "$POSTGRES_MEM_MIB" \
+            "$API_MEM_MIB" "$WORKER_MEM_MIB" "$POSTGRES_SHARED_BUFFERS_MB" "$PG_CONNECTIONS")
         # max_connections: the chart's 200 until the budget passes it.
         PG_MAX_CONNECTIONS=200
         if [ "$PG_CONNECTIONS" -gt "$PG_MAX_CONNECTIONS" ]; then PG_MAX_CONNECTIONS=$PG_CONNECTIONS; fi
@@ -2585,6 +2607,11 @@ CONTROL_CHART_RELEASED=0
 # early on. While a chart keeps failing Helm retries and each try leaves a
 # finished Job for that hour (#4749 saw 217 at once): retention is unchanged.
 CONTROL_MIGRATE_SEEN=0
+# Set once any look sees this slot's migrate step refuse the database (#6321).
+# Looked for during the wait too: a Job that runs out of retries takes its pod,
+# and the log, with it.
+CONTROL_SCHEMA_AHEAD=0
+CONTROL_SCHEMA_LOOK_S=60
 
 control_converge_budget() {
     local now budget
@@ -2626,6 +2653,71 @@ control_migrate_ran() {
         END { exit ok ? 0 : 1 }'
 }
 
+# #6321 — did this slot's migrate step meet a database a newer release has
+# already migrated (a rollback)? Then the Job can never run, though it reads
+# active while it is retried: this slot's release cannot run on the database,
+# and a revert goes back to the one that can.
+#
+# A running api or worker pod is asked first, with the check the console and the
+# API use: after a rollback the newer release's pods go on serving, and only
+# they know both schemas. The old release's pods of an ordinary upgrade answer
+# nothing, or "unknown". The migrate log is the fallback, for when no pod
+# answers: the Job retries only three times, then takes its pod and log with it
+# (about 3 minutes, seen on an appliance), so it cannot be the only witness.
+control_schema_verdict() {
+    local component pods name out
+    for component in api worker; do
+        pods=$(/usr/local/bin/k3s kubectl --request-timeout=10s -n spatium get pods \
+            -l "app.kubernetes.io/component=${component},app.kubernetes.io/instance=spatium-control" \
+            --field-selector=status.phase=Running \
+            -o 'jsonpath={.items[*].metadata.name}' 2>/dev/null) || continue
+        for name in $(printf '%s\n' "$pods" | tr ' ' '\n' | head -n 1); do
+            # Bounded tightly: this runs after the wait, on the unit's margin.
+            out=$(timeout 30 /usr/local/bin/k3s kubectl --request-timeout=20s -n spatium exec "$name" -- \
+                python -m app.services.upgrades.schema_rollback "$SPATIUMDDI_VERSION" 2>/dev/null) || continue
+            case "$out" in
+                *'SCHEMA_CHECK {"verdict": "incompatible"'*) echo incompatible; return 0 ;;
+                *'SCHEMA_CHECK {"verdict": "compatible"'*) echo compatible; return 0 ;;
+            esac
+        done
+    done
+}
+
+# What this slot's own migrate pods say, newest first: one that ran to the end
+# says the schema is fine, whatever an older one met.
+control_migrate_refused() {
+    local pods name phase log previous
+    pods=$(/usr/local/bin/k3s kubectl --request-timeout=10s -n spatium get pods \
+        -l "app.kubernetes.io/component=migrate,app.kubernetes.io/instance=spatium-control" \
+        --sort-by=.metadata.creationTimestamp \
+        -o 'jsonpath={range .items[*]}{.metadata.name}{"|"}{.spec.containers[0].image}{"|"}{.status.phase}{"\n"}{end}' \
+        2>/dev/null) || return 1
+    while IFS='|' read -r name phase; do
+        [ -n "$name" ] || continue
+        [ "$phase" != Succeeded ] || return 1
+        for previous in false true; do
+            log=$(/usr/local/bin/k3s kubectl --request-timeout=10s -n spatium logs "$name" \
+                --previous="$previous" --tail=200 2>/dev/null) || continue
+            case "$log" in *"Can't locate revision identified by"*) return 0 ;; esac
+        done
+    done <<EOF
+$(printf '%s\n' "$pods" | awk -F'|' -v want=":${SPATIUMDDI_VERSION}" '
+        { n = length($2) - length(want) }
+        n >= 0 && substr($2, n + 1) == want { print $1 "|" $3 }' | tail -n 3 \
+        | awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }')
+EOF
+    return 1
+}
+
+# $1 = a refusal was already seen during the wait.
+control_schema_ahead() {
+    case "$(control_schema_verdict)" in
+        incompatible) return 0 ;;
+        compatible) return 1 ;;
+    esac
+    [ "${1:-0}" = 1 ] || control_migrate_refused
+}
+
 # The "control plane not converged" flag. The supervisor ships it in the
 # heartbeat's cluster_health (control_plane_not_converged) to the Fleet
 # drilldown; the next boot that finds the api converged removes it. Also
@@ -2649,7 +2741,7 @@ record_control_not_converged() {
 control_now_s() { uptime_s 2>/dev/null || date +%s; }
 
 control_converged_allow_commit() {
-    local budget deadline now
+    local budget deadline now look
     if [ "$CONTROL_CHART_RELEASED" != 1 ]; then
         rm -f "$CONTROL_NOT_CONVERGED_FILE"
         return 0
@@ -2676,9 +2768,15 @@ control_converged_allow_commit() {
     # Deadline against the clock: the kubectl calls take time the poll count
     # never saw, and the budget leaves the unit's margin.
     deadline=$(( $(control_now_s) + budget ))
+    # The first look is at once: the refused Job may be gone a minute later.
+    look=$(control_now_s)
     while [ "$(control_now_s)" -lt "$deadline" ]; do
         sleep "$CONTROL_CONVERGE_POLL_S"
         if is_trial_boot && [ "$CONTROL_MIGRATE_SEEN" != 1 ] && control_migrate_ran; then CONTROL_MIGRATE_SEEN=1; fi
+        if is_trial_boot && [ "$CONTROL_SCHEMA_AHEAD" != 1 ] && [ "$(control_now_s)" -ge "$look" ]; then
+            look=$(( $(control_now_s) + CONTROL_SCHEMA_LOOK_S ))
+            if control_migrate_refused; then CONTROL_SCHEMA_AHEAD=1; fi
+        fi
         if control_chart_converged; then
             rm -f "$CONTROL_NOT_CONVERGED_FILE"
             echo "Control chart applied: the api runs ${SPATIUMDDI_VERSION}."
@@ -2688,6 +2786,17 @@ control_converged_allow_commit() {
     is_trial_boot || return 0
     echo "ERROR: the control chart did not apply within ${budget}s: the api is not running ${SPATIUMDDI_VERSION}." >&2
     echo "       Check: k3s kubectl -n kube-system get helmchart spatium-control" >&2
+    # #6321 — asked before "has the migrate Job run": one that cannot run is
+    # active while it retries, and committing for it would keep the release
+    # that cannot run over the one that can.
+    if control_schema_ahead "$CONTROL_SCHEMA_AHEAD"; then
+        echo "       ${SPATIUMDDI_VERSION} cannot run on this database: a newer release migrated it." >&2
+        echo "       trial boot: NOT committing this slot; next reboot boots the other slot again." >&2
+        echo "       To stay on ${SPATIUMDDI_VERSION}: put the pre-upgrade snapshot back, then commit" >&2
+        echo "       this slot (Fleet: Approve trial) before the next reboot." >&2
+        record_control_not_converged "${SPATIUMDDI_VERSION} cannot run on this database, which a newer release migrated. The slot was not committed: the next reboot boots the other slot again. To stay on ${SPATIUMDDI_VERSION}, put the pre-upgrade snapshot back, then approve the trial." release-cannot-run
+        return 1
+    fi
     if [ "$CONTROL_MIGRATE_SEEN" = 1 ] || control_migrate_ran; then
         # The new build's migrate Job has run, so the previous release's api
         # would face a newer schema: a revert is the unsafe choice.
@@ -2705,7 +2814,7 @@ control_converged_allow_commit() {
 # ── Readiness wait + slot commit ─────────────────────────────────────────────
 # Phase 8c — commit the active slot as the durable default after a
 # successful trial boot. spatium-upgrade-slot set-next-boot writes a
-# one-shot saved_entry to grubenv via grub-reboot; that's auto-cleared
+# one-shot next_entry to grubenv via grub-reboot; that's auto-cleared
 # on this boot. If THIS boot is healthy, we make the swap permanent
 # via grub-set-default. If anything fails before this point, the
 # previous slot's saved_entry stays in grubenv → next reboot reverts.

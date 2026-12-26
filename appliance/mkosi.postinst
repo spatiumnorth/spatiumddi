@@ -74,6 +74,7 @@ for unit in chrony.service ssh.service \
             spatiumddi-removable-boot.service \
             spatiumddi-netif-reload.path \
             spatiumddi-netif-tick.timer \
+            spatiumddi-trigger-rearm.timer \
             spatiumddi-optin-services-boot.service \
             spatium-firewall-reload.path \
             spatium-cluster-scope.service \
@@ -385,6 +386,12 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatium-host-migrate"
 # GHSA-h2j9-qrg7-grfw — ExecCondition= owner check in front of every
 # trigger runner. Without the exec bit every guarded unit is skipped.
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-trigger-guard"
+# #6253 — starts a runner whose trigger the .path watch missed; the boot unit
+# records what an earlier boot left, so that is not started.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-trigger-rearm"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-trigger-rearm.timer"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-trigger-rearm.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-trigger-rearm-boot.service"
 chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches"
 chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches/001-grub-render.sh"
 chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches/002-k3s-cidr-canonical.sh"
@@ -527,6 +534,10 @@ chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-control-release.service"
 mkdir -p "$BUILDROOT/etc/systemd/system/sysinit.target.wants"
 ln -sfn /etc/systemd/system/spatium-etc-render.service \
     "$BUILDROOT/etc/systemd/system/sysinit.target.wants/spatium-etc-render.service"
+# #6253 — also sysinit: it records the triggers an earlier boot left, before
+# any .path watch or trigger writer is up.
+ln -sfn /etc/systemd/system/spatiumddi-trigger-rearm-boot.service \
+    "$BUILDROOT/etc/systemd/system/sysinit.target.wants/spatiumddi-trigger-rearm-boot.service"
 
 # Issue #183 Phase 1 — k3s baked binary + systemd unit + config.
 # Phase 7 made the appliance k3s-only — no docker on the rootfs.

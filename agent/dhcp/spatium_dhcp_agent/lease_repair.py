@@ -18,8 +18,12 @@ when that holds no number or the number of some other live process.
 
 The rules:
 
-* A file whose header Kea accepts is never opened for writing, whatever
-  version of Kea wrote it (:func:`header_accepted` is Kea's own test).
+* A file whose header Kea accepts is not rewritten, whatever version of Kea
+  wrote it (:func:`header_accepted` is Kea's own test). The one thing written
+  to it: a live file that does not end in a newline gets one (#6394). Kea
+  appends its next row straight after the last byte, so behind the zeros or
+  the cut row a power cut left, that row shared their line and was discarded
+  at the following start.
 * Otherwise the original is kept as ``<file>.damaged-<time>`` (a name Kea and
   the lease tailer never read, at most :data:`KEEP_COPIES` of them) and a new
   file with the full header and every whole row takes its place, atomically.
@@ -28,6 +32,8 @@ The rules:
   row in ``.2`` bring the removed lease back, and a removal with a wrong
   address matches no lease. Any other address dropped here keeps whatever an
   older file (``.2`` / ``.1``) holds for it, which Kea loads first.
+* When a power cut took a cleanup's result, the copies the agent keeps under ``.kept``
+  come back first (:func:`.lease_sync.restore`, #6347).
 * Anything that goes wrong leaves the files as they were.
 
 What was done is logged as JSON and left in ``<state dir>/lease_repairs/`` for
@@ -52,6 +58,7 @@ from typing import BinaryIO
 
 import structlog
 
+from . import lease_sync
 from .log import configure_logging
 
 log = structlog.get_logger(__name__)
@@ -318,6 +325,29 @@ def _loadable(path: Path, family: int) -> bool:
     return bool(_size(path)) and header_accepted(_first_line(path), family)
 
 
+def _end_last_line(path: Path) -> None:
+    """Give a last line without a newline its newline (#6394), so the row Kea
+    writes next starts a line of its own.
+
+    No byte already there changes and Kea reads the same rows as before, so no
+    copy is kept. Only the last byte is read.
+    """
+    with path.open("rb") as fh:
+        fh.seek(-1, os.SEEK_END)
+        if fh.read(1) == b"\n":
+            return
+    with path.open("ab") as fh:
+        fh.write(b"\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    log.warning(
+        "kea_lease_file_line_ended",
+        file=path.name,
+        detail="the lease file did not end in a newline; Kea's next lease "
+        "would have been discarded at its following start",
+    )
+
+
 def lfc_running(path: Path, proc_root: Path = Path("/proc")) -> bool:
     """Whether a ``kea-lfc`` is working on ``path``'s files. It can outlive the
     daemon that started it, and its files must not be touched meanwhile."""
@@ -445,6 +475,10 @@ def check(
             _clear_stale_pid_file(live)
         except OSError as exc:
             log.error("kea_lfc_pid_file_check_failed", file=str(live), error=str(exc))
+        try:
+            lease_sync.restore(live)  # #6347
+        except OSError as exc:
+            log.error("kea_lease_file_restore_failed", file=str(live), error=str(exc))
         # The live file last: what it decides about an empty file depends on
         # the others as they are after their own repair.
         files = [_sibling(live, s) for s in ("completed", "2", "1")] + [live]
@@ -473,6 +507,13 @@ def check(
             )
         if state_dir is not None:
             write_report(state_dir, report)
+    # Only the live file: Kea appends to no other. A running cleanup does not
+    # touch it, and one that Kea would not load is left as it is.
+    try:
+        if _loadable(live, family):
+            _end_last_line(live)
+    except OSError as exc:
+        log.error("kea_lease_file_line_end_failed", file=str(live), error=str(exc))
     return reports
 
 

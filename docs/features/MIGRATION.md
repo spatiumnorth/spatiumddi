@@ -6,8 +6,8 @@
 > reservation, prefix, and address. Once imported, **SpatiumDDI is the
 > source of truth** for the imported objects. There is no
 > conflict-resolution loop and no scheduled re-pull. Operators who want
-> a running read-only mirror are served by the Windows DNS / Windows
-> DHCP Path A drivers and the integration shelf instead.
+> to keep the existing servers running are served by the Windows DNS /
+> Windows DHCP drivers and the integration shelf instead.
 
 Three sibling importers (plus the phpIPAM sibling of the NetBox one, below) share one design — a per-source parser feeding
 a shared canonical intermediate representation (IR), then a
@@ -290,9 +290,31 @@ description is enough) creates its row and DNS records.
 
 **Large files** take time: each reservation costs some tens of queries, so
 thousands of them run for minutes (5,000 took about six on a busy
-development box). The bundled web server waits ten minutes for the commit; a
-proxy of your own in front of it may give up sooner, but the commit still
-runs to its end.
+development box). The page commits **in the background** (#6152): the commit
+answers at once, the page shows how far it is, and the import goes on if the
+page is reloaded or closed. **Recent imports** at the top of the page lists the
+last runs by anyone, with how each ended.
+
+While a scope is being written, its subnet and DNS zone rows are locked, so a
+change there (and a named address in any other subnet that uses the zone) waits
+and is refused with a message naming the running import. The preview says so
+for a scope of 500 reservations or more.
+
+Each scope is one transaction: if the import stops, the scopes already written
+are kept and the one being written leaves nothing. An api restart stops it; the
+run then reads **failed** (at once after a normal stop, within two minutes if the
+process was killed), and a new preview shows what is left. A Redis outage does
+not stop an import: how it ended is written when Redis is back (tried for an
+hour), and until then the run cannot be read, or reads failed with no end time.
+
+For API clients, `POST …/{source}/commit` is unchanged and answers with the
+result when done; a proxy may give up first (the bundled web server waits ten
+minutes) while the commit runs on. Send `"background": true` to get **202** and
+a `run_id`, then poll `GET /api/v1/dhcp/import/runs/{run_id}`
+(`GET …/runs` lists the last twenty). Starting the same scopes into the same
+group while they are still being imported is refused with **409**. Runs are
+kept in Redis for a week; the audit log stays the durable record. Without
+Redis a background commit is refused (503).
 
 **Overwrite** of a live scope decides for each IPAM address of the old
 scope's reservations (#6000, #6078). The preview lists, per scope, what will
@@ -304,8 +326,11 @@ happen to each, and the commit decides again on the state it finds:
 - So is an address with a DNS alias, OT device, BACnet/IP device, multicast
   membership, DICOM AE or E911 location binding. If the file reserves it for
   another MAC, the new reservation takes it over, and its host name and MAC
-  come from the file. If only another scope reserves it, that reservation
-  takes it. Otherwise it stays as an `allocated` address with no reservation.
+  come from the file. Otherwise it stays as an `allocated` address with no
+  reservation.
+- So is an address the file does not reserve and another scope on the subnet
+  does (a subnet served by two server groups, #6079). That reservation takes
+  it, with its own MAC and host name, and the DNS records follow.
 - A kept address that takes a new host name from the file takes its DNS
   records and CNAME aliases with it (#6028). A file that gives it no name
   sends its CNAME aliases to the Trash. A file that names it after one of its
@@ -317,6 +342,9 @@ happen to each, and the commit decides again on the state it finds:
   hand that an earlier import took over, so check those before overwriting
   with a trimmed file. If the file reserves it for another MAC, a new address
   row is made for that reservation.
+
+The result, and the scope's audit entry, count what was deleted: the old
+scope's pools, reservations and the IP addresses, each address named.
 
 A scope in the Trash cannot be overwritten (#5815).
 
@@ -885,9 +913,9 @@ on, the one Windows gave it. On a busy subnet a naive switch is
 therefore a wave of duplicate-address complaints during the exact
 window an operator is least able to absorb them.
 
-`POST …/items/{id}/lease-handover/preview` reads the live Windows lease
-table (`get_leases` already filters to the states Windows considers
-live) and classifies every lease; `…/commit` writes the `create`
+`POST …/items/{id}/lease-handover/preview` reads the live leases of the
+item's Windows scope, and of no other (`get_scope_leases` already filters
+to the states Windows considers live), and classifies every one; `…/commit` writes the `create`
 entries as `DHCPStaticAssignment` rows on the managed scope, so a
 renewing client is offered **the address it already holds**. Same
 stateless preview → commit contract as the importers: the plan comes
@@ -895,10 +923,16 @@ back from the client, and every entry is re-classified against live DB
 state on the way in.
 
 - `create` — becomes a reservation.
-- `skip` — outside the managed scope's subnet (leases are selected by
-  subnet containment, because the driver's neutral lease dict carries
-  no scope id), already reserved with that address, or carrying a
-  client id that is not a MAC.
+- `skip` — outside the managed scope's subnet, or already reserved with that
+  address. A lease outside the
+  subnet means the Windows scope is wider than the subnet: that client gets
+  no reservation, and both the preview and the commit warn about it.
+  A lease whose client id is not a MAC gets no reservation either, and the
+  preview does not list it yet
+  ([#6194](https://github.com/spatiumnorth/spatiumddi/issues/6194)).
+
+  A scope with no live lease previews empty; committing that empty plan still
+  records the handover.
 - `conflict` — the MAC is already reserved to a *different* address on
   this scope, or the address is already reserved to a different MAC.
   Never overwritten; resolve those by hand.

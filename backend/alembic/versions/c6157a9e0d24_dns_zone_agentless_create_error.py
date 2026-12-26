@@ -5,7 +5,7 @@ create attempt, beside the ``agentless_create_due_at`` marker the retry sweep
 reads. Without it the failure was visible only in a log line.
 
 Revision ID: c6157a9e0d24
-Revises: c4a8e1f7b2d9
+Revises: e3a9c5d17f48
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "c6157a9e0d24"
-down_revision = "c4a8e1f7b2d9"
+down_revision = "e3a9c5d17f48"
 branch_labels = None
 depends_on = None
 

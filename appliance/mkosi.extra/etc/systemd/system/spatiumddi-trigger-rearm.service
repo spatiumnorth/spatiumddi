@@ -1,0 +1,12 @@
+[Unit]
+Description=Start a host runner whose trigger file was missed (#6253)
+Documentation=https://github.com/spatiumnorth/spatiumddi/issues/6253
+ConditionKernelCommandLine=!boot=live
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/spatiumddi-trigger-rearm
+# Every 20 s: keep the start and finish lines out of the journal. What the
+# script itself says is logged as a warning and stays.
+LogLevelMax=notice
+# Driven by spatiumddi-trigger-rearm.timer — no [Install].

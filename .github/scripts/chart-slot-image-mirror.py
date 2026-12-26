@@ -158,7 +158,7 @@ def probe_budget_s(probe: dict) -> float:
 
 def _probe_shortfalls(mirror: tuple[str, dict], api: tuple[str, dict]) -> list[str]:
     out: list[str] = []
-    for key in ("livenessProbe", "readinessProbe"):
+    for key in ("startupProbe", "livenessProbe", "readinessProbe"):
         a_probe = api[1].get(key)
         if not isinstance(a_probe, dict):
             continue

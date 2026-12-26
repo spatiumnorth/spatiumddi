@@ -44,6 +44,7 @@ from app.services.superadmin_grant import (
     holds_superadmin,
     leaves_no_active_superadmin,
     loaded_user_holds_superadmin,
+    lock_superadmin_changes,
 )
 
 logger = structlog.get_logger(__name__)
@@ -223,6 +224,10 @@ class LinkProviderRequest(BaseModel):
     # #1359 — opt in to revoking the account's API tokens with the link. Off
     # by default, as on a password reset: tokens are not sessions.
     revoke_api_tokens: bool = False
+    # The caller's step-up, needed only for an account that holds superadmin:
+    # the link hands the account to whoever the provider says it is.
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
 
 
 class TokenOutcome(BaseModel):
@@ -749,6 +754,22 @@ async def link_provider(
                 "the same username there would sign in as it."
             ),
         )
+    # As a password reset does: the next sign-in under this username at the
+    # chosen provider claims the account, superadmin and all. Regardless of
+    # ``is_active`` (#1412).
+    method: str | None = None
+    await lock_superadmin_changes(db)
+    if await holds_superadmin(db, user.id):
+        method = await require_operator_stepup(
+            db,
+            current_user,
+            password=body.stepup_password,
+            totp_code=body.stepup_totp_code,
+            action="user.provider_linked",
+            resource_type="user",
+            resource_id=str(user.id),
+            resource_display=f"link superadmin {user.username} to {provider.name}",
+        )
     old = {
         "auth_source": user.auth_source,
         "auth_provider_id": str(user.auth_provider_id) if user.auth_provider_id else None,
@@ -781,6 +802,7 @@ async def link_provider(
                 "auth_provider_id": str(provider.id),
                 "auth_provider": provider.name,
                 **({"api_tokens_revoked": tokens_revoked} if body.revoke_api_tokens else {}),
+                **({"stepup_method": method} if method else {}),
             },
         )
     )

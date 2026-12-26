@@ -78,6 +78,7 @@ from app.services.integration_ownership import (
     retire_vanished_subnet,
 )
 from app.services.ipam.utilization import counts_toward_utilization
+from app.services.lock_order import claim_mirror_subnets
 
 logger = structlog.get_logger(__name__)
 
@@ -413,6 +414,9 @@ async def _apply_blocks_and_subnets(
     *,
     allow_delete: bool = True,
 ) -> None:
+    desired_subnets = await claim_mirror_subnets(  # #6273
+        db, endpoint.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == endpoint.ipam_space_id)))
         .scalars()

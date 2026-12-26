@@ -24,13 +24,16 @@ import ipaddress
 import json
 import re
 import uuid
-from collections.abc import Callable
+from bisect import bisect_left, bisect_right, insort
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import structlog
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake
@@ -45,6 +48,7 @@ from app.models.ipam import (
     IPSpace,
     Subnet,
 )
+from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.sync_notes import AddressState, address_state
@@ -67,8 +71,15 @@ from app.services.ipam.subnet_placeholders import (
     holds_placeholder_rows,
     lock_if_still_there,
     subnet_kind_for,
+    untouched_gateway_row,
 )
 from app.services.ipam_io.parser import ParsedPayload
+from app.services.lock_order import (
+    lock_address_rows,
+    lock_ipam_spaces,
+    lock_zones_for_addresses,
+    require_live_target,
+)
 from app.services.tenancy import find_space_by_name
 
 logger = structlog.get_logger(__name__)
@@ -226,49 +237,84 @@ async def _load_existing_subnets(db: AsyncSession, space_id: uuid.UUID) -> dict[
     return {str(s.network): s for s in result.scalars().all()}
 
 
-def _find_parent_block(
-    subnet_net: ipaddress.IPv4Network | ipaddress.IPv6Network,
-    blocks: list[IPBlock],
-) -> IPBlock | None:
-    """Return the smallest (most-specific) existing block that contains the subnet."""
-    candidates: list[IPBlock] = []
-    for block in blocks:
-        try:
-            block_net = ipaddress.ip_network(str(block.network), strict=False)
-        except ValueError:
-            continue
-        if subnet_net.version != block_net.version:
-            continue
-        if subnet_net.subnet_of(block_net):  # type: ignore[arg-type]
-            candidates.append(block)
-    if not candidates:
-        return None
-    # Most specific = highest prefixlen
-    candidates.sort(
-        key=lambda b: ipaddress.ip_network(str(b.network), strict=False).prefixlen,
-        reverse=True,
-    )
-    return candidates[0]
+_Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
-def _first_overlap(
-    net: ipaddress.IPv4Network | ipaddress.IPv6Network,
-    others: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
-) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
-    """First network in ``others`` that overlaps ``net`` but is not identical.
+class _NetworkIndex:
+    """A space's subnets or blocks, looked up by range instead of walked (#6313).
 
-    The importer keys existing subnets/blocks by exact canonical CIDR, so
-    exact matches are handled separately (skip/overwrite/fail). This catches
-    the *partial/containment* overlaps that the exact-match dict misses — e.g.
-    importing 10.0.0.0/23 into a space that already holds 10.0.0.0/24, which
-    the subnet model has no DB constraint to reject (#495).
+    Built once per run and added to as the file is read, so a row costs the
+    same however many rows the space holds. The answers are those of a walk in
+    the order the networks were added.
     """
-    for other in others:
-        if other.version != net.version:
-            continue
-        if other != net and other.overlaps(net):
-            return other
-    return None
+
+    def __init__(self, entries: Iterable[tuple[_Network, Any]] = ()) -> None:
+        self._nets: list[_Network] = []
+        self._items: list[Any] = []
+        # (version, first address, prefix length) -> the first position holding it.
+        self._exact: dict[tuple[int, int, int], int] = {}
+        # Per version, (first address, prefix length, position), sorted.
+        self._starts: dict[int, list[tuple[int, int, int]]] = {4: [], 6: []}
+        for net, item in entries:
+            self._remember(net, item)
+        for starts in self._starts.values():
+            starts.sort()
+
+    def _remember(self, net: _Network, item: Any) -> tuple[int, int, int] | None:
+        first = int(net.network_address)
+        key = (net.version, first, net.prefixlen)
+        if key in self._exact:
+            return None
+        pos = self._exact[key] = len(self._nets)
+        self._nets.append(net)
+        self._items.append(item)
+        entry = (first, net.prefixlen, pos)
+        self._starts[net.version].append(entry)
+        return entry
+
+    def add(self, net: _Network, item: Any = None) -> None:
+        if self._remember(net, item) is not None:
+            starts = self._starts[net.version]
+            insort(starts, starts.pop())
+
+    def _containing(self, net: _Network, longest: int) -> Iterator[int]:
+        """Positions of the networks holding ``net`` with a prefix of at most
+        ``longest``, most specific first."""
+        first, bits = int(net.network_address), net.max_prefixlen
+        for prefixlen in range(longest, -1, -1):
+            host = bits - prefixlen
+            pos = self._exact.get((net.version, first >> host << host, prefixlen))
+            if pos is not None:
+                yield pos
+
+    def first_overlap(self, net: _Network) -> _Network | None:
+        """The first network added that overlaps ``net`` but is not identical.
+
+        The importer keys existing subnets/blocks by exact canonical CIDR, so
+        exact matches are handled separately (skip/overwrite/fail). This catches
+        the *partial/containment* overlaps that the exact-match dict misses —
+        e.g. importing 10.0.0.0/23 into a space that already holds 10.0.0.0/24,
+        which the subnet model has no DB constraint to reject (#495).
+        """
+        found = list(self._containing(net, net.prefixlen - 1))
+        starts = self._starts[net.version]
+        low = bisect_left(starts, (int(net.network_address),))
+        high = bisect_right(starts, (int(net.broadcast_address), net.max_prefixlen + 1))
+        found.extend(pos for _first, plen, pos in starts[low:high] if plen > net.prefixlen)
+        return self._nets[min(found)] if found else None
+
+    def parent(self, net: _Network) -> Any:
+        """The item of the most specific network containing ``net``, or None."""
+        pos = next(self._containing(net, net.prefixlen), None)
+        return None if pos is None else self._items[pos]
+
+
+def _subnet_index(networks: Iterable[str]) -> _NetworkIndex:
+    return _NetworkIndex((ipaddress.ip_network(n, strict=False), None) for n in networks)
+
+
+def _block_index(blocks: list[IPBlock]) -> _NetworkIndex:
+    return _NetworkIndex((ipaddress.ip_network(str(b.network), strict=False), b) for b in blocks)
 
 
 def _subnet_gateway(
@@ -377,12 +423,14 @@ async def preview_import(
     existing_subnets = await _load_existing_subnets(db, space.id)
     existing_blocks = await _load_existing_blocks(db, space.id)
     existing_block_nets = {str(b.network) for b in existing_blocks}
+    block_index = _block_index(existing_blocks)
 
     # Track auto-created blocks in this preview so the summary is consistent.
     planned_block_nets: set[str] = set()
-    # Networks queued to be created in this same payload — so an intra-payload
-    # overlap is caught in preview the way commit catches it (#495).
-    planned_subnet_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    # The space's subnets, plus those queued to be created by this payload — so
+    # an intra-payload overlap is caught in preview the way commit catches it
+    # (#495).
+    subnet_index = _subnet_index(existing_subnets)
 
     seen_networks: set[str] = set()
     for row in payload.subnets:
@@ -463,7 +511,7 @@ async def preview_import(
             continue
 
         # Parent block detection
-        parent = _find_parent_block(subnet_net, existing_blocks)
+        parent = block_index.parent(subnet_net)
         parent_network = str(parent.network) if parent else None
         if parent_network is None and canonical not in planned_block_nets:
             planned_block_nets.add(canonical)
@@ -483,11 +531,7 @@ async def preview_import(
             # Flag non-exact overlaps here so the preview matches what commit
             # will reject — otherwise the operator sees a clean "create" for a
             # row commit turns into an error (#495).
-            clash = _first_overlap(
-                subnet_net,
-                [ipaddress.ip_network(c, strict=False) for c in existing_subnets]
-                + list(planned_subnet_nets),
-            )
+            clash = subnet_index.first_overlap(subnet_net)
             if clash is not None:
                 preview.errors.append(
                     DiffRow(
@@ -511,7 +555,7 @@ async def preview_import(
                     )
                 )
                 continue
-            planned_subnet_nets.append(subnet_net)
+            subnet_index.add(subnet_net)
             preview.creates.append(
                 DiffRow(
                     kind="subnet",
@@ -601,6 +645,111 @@ def _audit_entry(
     )
 
 
+def _add_audit(db: AsyncSession, entry: AuditLog) -> None:
+    """Add a row held back to the end of the run, stamped as it is written.
+
+    The compliance-change alert reads the log by ``timestamp`` past a
+    watermark, so a row dated when its file line was read would be skipped by
+    a scan that ran during the import. One stamp per row keeps the Audit page
+    in file order."""
+    entry.timestamp = datetime.now(UTC)
+    db.add(entry)
+
+
+@dataclass
+class _Overwrite:
+    """A file row that rewrites a subnet, applied after the creates (#6312)."""
+
+    existing: Subnet
+    canonical: str
+    name: str
+    description: str
+    vlan_id: Any
+    vxlan_id: Any
+    gateway: str | None
+    status: str | None
+    domain_name: str | None
+    custom_fields: dict[str, Any]
+    tags: dict[str, Any]
+
+
+async def _lock_gateway_writes(db: AsyncSession, overwrites: Iterable[_Overwrite]) -> None:
+    """Lock the address and zone rows the overwrites' gateway moves write, before
+    the audit-chain lock (``app.services.lock_order``)."""
+    wanted = [item for item in overwrites if item.gateway]
+    # Read the stored gateways again: one changed since the run started decides
+    # whether this line moves it.
+    for i in range(0, len(wanted), 1000):
+        ids = [item.existing.id for item in wanted[i : i + 1000]]
+        await db.scalars(
+            select(Subnet).where(Subnet.id.in_(ids)).execution_options(populate_existing=True)
+        )
+    moves = [
+        (item.existing.id, item.gateway)
+        for item in wanted
+        if item.gateway and _gateway_moves(item.existing, item.gateway)
+    ]
+    rows: list[IPAddress] = []
+    for i in range(0, len(moves), 1000):
+        chunk = moves[i : i + 1000]
+        # The placeholder a move retires.
+        old_rows = await db.scalars(
+            select(IPAddress)
+            .join(Subnet, Subnet.id == IPAddress.subnet_id)
+            .where(IPAddress.subnet_id.in_([sid for sid, _ in chunk]), untouched_gateway_row())
+        )
+        rows.extend(old_rows.all())
+        # A row already on the new gateway: an ``available`` one is taken over,
+        # and what it published is retracted.
+        targets = await db.scalars(
+            select(IPAddress).where(tuple_(IPAddress.subnet_id, IPAddress.address).in_(chunk))
+        )
+        rows.extend(targets.all())
+    if rows:
+        await lock_address_rows(db, [row.id for row in rows])
+        await lock_zones_for_addresses(db, retracting=rows)
+
+
+async def _require_still_live(
+    db: AsyncSession,
+    space_id: uuid.UUID,
+    block_ids: set[uuid.UUID],
+    overwrites: Iterable[_Overwrite],
+) -> None:
+    """Refuse the run if something it writes was deleted, or moved to another
+    space, while it ran, and re-read the subnets it overwrites so an edit made
+    meanwhile is kept.
+
+    Call it holding the audit-chain lock: every delete, move and edit is
+    audited, so none can commit from here to the end of the transaction
+    (#6312)."""
+    await require_live_target(db, space_id)
+    wanted: tuple[tuple[type[IPBlock] | type[Subnet], list[uuid.UUID]], ...] = (
+        (IPBlock, list(block_ids)),
+        (Subnet, list({item.existing.id for item in overwrites})),
+    )
+    for model, ids in wanted:
+        for i in range(0, len(ids), 1000):
+            chunk = ids[i : i + 1000]
+            found = await db.scalars(
+                select(model)
+                .where(
+                    model.id.in_(chunk),
+                    model.space_id == space_id,
+                    model.deleted_at.is_(None),
+                )
+                .execution_options(populate_existing=True)
+            )
+            if len(found.all()) != len(chunk):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "A block or subnet this import writes into was deleted or moved "
+                        "while it ran. Nothing was imported; run the import again."
+                    ),
+                )
+
+
 async def commit_import(
     db: AsyncSession,
     payload: ParsedPayload,
@@ -613,13 +762,62 @@ async def commit_import(
     """Apply the import. All changes happen inside the caller's transaction —
     the caller (the route handler) owns the commit.
     """
+    try:
+        return await _commit_import(
+            db,
+            payload,
+            current_user=current_user,
+            space_id=space_id,
+            space_name=space_name,
+            strategy=strategy,
+        )
+    except DBAPIError as exc:
+        # A delete or move that wrote its rows before the import took the
+        # audit-chain lock now waits for that lock, while the import's last
+        # step waits for those rows. Postgres ends one of the two, as a rule
+        # the import: say so, instead of a bare 500.
+        if getattr(exc.orig, "sqlstate", None) != "40P01":
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Another change to the same blocks or subnets ran while this import was "
+                "finishing. Nothing was imported; run the import again."
+            ),
+        ) from exc
+
+
+async def _commit_import(
+    db: AsyncSession,
+    payload: ParsedPayload,
+    *,
+    current_user: Any,
+    space_id: uuid.UUID | None,
+    space_name: str | None,
+    strategy: Strategy,
+) -> ImportResult:
     _refuse_duplicate_headers(payload)
     await _coerce_multi_select_cells(db, payload)
     space = await _resolve_space(db, space_id, space_name)
     result_obj = ImportResult(space_id=str(space.id))
+    if payload.subnets:
+        # #6273 — held to the caller's commit, so a create or a second import
+        # cannot add a range this run has already checked.
+        await lock_ipam_spaces(db, [space.id])
+        await require_live_target(db, space.id)
 
     existing_blocks = await _load_existing_blocks(db, space.id)
     existing_subnets = await _load_existing_subnets(db, space.id)
+    block_index = _block_index(existing_blocks)
+    subnet_index = _subnet_index(existing_subnets)
+    # The audit rows and the rewrites of existing subnets wait, by file row, for
+    # the end of the run: the flush of an audit row takes the audit-chain lock,
+    # which every other write and login then waits for until the commit
+    # (#6312), and the lock order puts it after the rows and zones a rewrite
+    # writes.
+    audits: dict[int, list[AuditLog]] = {}
+    overwrites: dict[int, _Overwrite] = {}
+    row_errors: dict[int, str] = {}
     # Subnets created and the blocks they sit in, recounted once at the end
     # in batches (#2981), not per row.
     created_subnet_ids: list[uuid.UUID] = []
@@ -658,15 +856,15 @@ async def commit_import(
                 "in the file); re-run with strategy='skip' or 'overwrite'",
             )
 
-    for row in payload.subnets:
+    for index, row in enumerate(payload.subnets):
         raw_network = row.get("network")
         if not isinstance(raw_network, str):
-            result_obj.errors.append("Row missing 'network'")
+            row_errors[index] = "Row missing 'network'"
             continue
         try:
             canonical = _canon_network(raw_network.strip())
         except ValueError as exc:
-            result_obj.errors.append(f"{raw_network}: {exc}")
+            row_errors[index] = f"{raw_network}: {exc}"
             continue
 
         subnet_net = ipaddress.ip_network(canonical, strict=False)
@@ -681,17 +879,17 @@ async def commit_import(
             canonical, row.get("gateway") or None, subnet_net, subnet_kind
         )
         if gw_error is not None:
-            result_obj.errors.append(gw_error)
+            row_errors[index] = gw_error
             continue
         custom_fields = row.get("custom_fields") or {}
         tags, tags_error = _subnet_tags(row)
         if tags_error is not None:
-            result_obj.errors.append(f"{raw_network}: {tags_error}")
+            row_errors[index] = f"{raw_network}: {tags_error}"
             continue
 
         subnet_status, domain_name, sd_error = _subnet_status_domain(row)
         if sd_error is not None:
-            result_obj.errors.append(f"{raw_network}: {sd_error}")
+            row_errors[index] = f"{raw_network}: {sd_error}"
             continue
 
         existing = existing_subnets.get(canonical)
@@ -700,87 +898,19 @@ async def commit_import(
                 result_obj.skipped += 1
                 continue
             if strategy == "overwrite":
-                gw_target_error = await _overwrite_gateway_problem(db, existing, canonical, gateway)
-                if gw_target_error is not None:
-                    result_obj.errors.append(gw_target_error)
-                    continue
-                # A moved gateway takes New Subnet's reserved row and the old
-                # untouched placeholder goes, as on Edit Subnet (#3317).
-                moves_gateway_row = _gateway_moves(
-                    existing, gateway
-                ) and await holds_placeholder_rows(db, existing)
-                old_gateway_row = (
-                    await find_untouched_gateway_row(db, existing) if moves_gateway_row else None
+                overwrites[index] = _Overwrite(
+                    existing=existing,
+                    canonical=canonical,
+                    name=name,
+                    description=description,
+                    vlan_id=vlan_id,
+                    vxlan_id=vxlan_id,
+                    gateway=gateway,
+                    status=subnet_status,
+                    domain_name=domain_name,
+                    custom_fields=custom_fields,
+                    tags=tags,
                 )
-                old = {
-                    "name": existing.name,
-                    "description": existing.description,
-                    "vlan_id": existing.vlan_id,
-                    "vxlan_id": existing.vxlan_id,
-                    "gateway": str(existing.gateway) if existing.gateway else None,
-                    "status": existing.status,
-                    "domain_name": existing.domain_name,
-                }
-                existing.name = name or existing.name
-                if subnet_status is not None:
-                    existing.status = subnet_status
-                if domain_name is not None:
-                    if domain_name != existing.domain_name:
-                        # The DHCP bundle reads the domain name (DNSSL / option 15);
-                        # Edit Subnet wakes the serving groups, so the import does.
-                        collect_wake(*await dhcp_group_channels_for_subnets(db, [existing.id]))
-                    existing.domain_name = domain_name
-                existing.description = description or existing.description
-                if vlan_id is not None:
-                    existing.vlan_id = vlan_id
-                if vxlan_id is not None:
-                    existing.vxlan_id = vxlan_id
-                gateway_delete: AuditLog | None = None  # #6149
-                if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
-                    await _sync_dns_record(db, old_gateway_row, existing, action="delete")
-                    gateway_delete = address_delete_audit(current_user, old_gateway_row)
-                    await db.delete(old_gateway_row)
-                    await db.flush()
-                if gateway:
-                    existing.gateway = gateway
-                if moves_gateway_row and gateway:
-                    await add_gateway_row(
-                        db, existing, gateway, created_by_user_id=current_user.id, user=current_user
-                    )
-                    recount_subnet_ids.append(existing.id)
-                    touched_blocks.add(existing.block_id)
-                if custom_fields:
-                    merged = dict(existing.custom_fields or {})
-                    merged.update(custom_fields)
-                    existing.custom_fields = merged
-                if tags:
-                    existing.tags = {**(existing.tags or {}), **tags}
-                if gateway_delete is not None:
-                    db.add(gateway_delete)
-                db.add(
-                    AuditLog(
-                        user_id=current_user.id,
-                        user_display_name=current_user.display_name,
-                        auth_source=current_user.auth_source,
-                        action="update",
-                        resource_type="subnet",
-                        resource_id=str(existing.id),
-                        resource_display=f"{canonical} ({existing.name})",
-                        old_value=old,
-                        new_value={
-                            "name": existing.name,
-                            "description": existing.description,
-                            "vlan_id": existing.vlan_id,
-                            "vxlan_id": existing.vxlan_id,
-                            "gateway": gateway,
-                            "status": existing.status,
-                            "domain_name": existing.domain_name,
-                            "import": True,
-                        },
-                        result="success",
-                    )
-                )
-                result_obj.updated_subnets += 1
                 continue
             # strategy == "fail" handled above, but guard anyway
             raise HTTPException(
@@ -791,32 +921,26 @@ async def commit_import(
         # Reject a non-exact overlap with an existing (or already-imported)
         # subnet rather than silently creating an overlapping row — the model
         # has no DB overlap constraint, so this is the only guard (#495).
-        clash = _first_overlap(
-            subnet_net,
-            [ipaddress.ip_network(c, strict=False) for c in existing_subnets],
-        )
+        clash = subnet_index.first_overlap(subnet_net)
         if clash is not None:
-            result_obj.errors.append(f"{canonical}: overlaps existing subnet {clash}")
+            row_errors[index] = f"{canonical}: overlaps existing subnet {clash}"
             continue
 
         # An active hold keeps its CIDR for a future project (#5831).
         hold_detail = await hold_overlap_detail(db, space.id, canonical)
         if hold_detail is not None:
-            result_obj.errors.append(f"{canonical}: {hold_detail}")
+            row_errors[index] = f"{canonical}: {hold_detail}"
             continue
 
         # Find or auto-create the parent block
-        parent = _find_parent_block(subnet_net, existing_blocks)
+        parent = block_index.parent(subnet_net)
         if parent is None:
-            # _find_parent_block found no *containing* block; before carving a
-            # new top-level block at this CIDR, make sure it doesn't partially
-            # overlap (or swallow) an existing block (#495).
-            block_clash = _first_overlap(
-                subnet_net,
-                [ipaddress.ip_network(str(b.network), strict=False) for b in existing_blocks],
-            )
+            # No *containing* block; before carving a new top-level block at
+            # this CIDR, make sure it doesn't partially overlap (or swallow) an
+            # existing block (#495).
+            block_clash = block_index.first_overlap(subnet_net)
             if block_clash is not None:
-                result_obj.errors.append(
+                row_errors[index] = (
                     f"{canonical}: auto-parent block would overlap existing block {block_clash}"
                 )
                 continue
@@ -829,9 +953,9 @@ async def commit_import(
             )
             db.add(parent)
             await db.flush()
-            existing_blocks.append(parent)
+            block_index.add(subnet_net, parent)
             result_obj.auto_created_blocks += 1
-            db.add(
+            audits.setdefault(index, []).append(
                 AuditLog(
                     user_id=current_user.id,
                     user_display_name=current_user.display_name,
@@ -870,6 +994,7 @@ async def commit_import(
         db.add(subnet)
         await db.flush()
         existing_subnets[canonical] = subnet
+        subnet_index.add(subnet_net)
         # The rows New Subnet makes (network, broadcast, gateway), so the
         # counters and Next available never depend on which path created the
         # subnet (#2979).
@@ -883,7 +1008,7 @@ async def commit_import(
             )
         created_subnet_ids.append(subnet.id)
         touched_blocks.add(parent.id)
-        db.add(
+        audits.setdefault(index, []).append(
             _audit_entry(
                 current_user,
                 "create",
@@ -903,10 +1028,114 @@ async def commit_import(
         )
         result_obj.created_subnets += 1
 
-    # The counters follow the rows just made (#2412 / #2981): one grouped
-    # recount of the new subnets, then every block on their chains once.
     await db.flush()
-    await _update_subnets_utilization(db, created_subnet_ids + recount_subnet_ids)
+    # The new subnets are this transaction's own rows until it commits, so their
+    # recount needs no audit-chain lock ahead of it.
+    await _update_subnets_utilization(db, created_subnet_ids, audit_lock=False)
+
+    if audits or overwrites:
+        await _lock_gateway_writes(db, overwrites.values())
+        # From here to the commit, every other audited write waits (#6312).
+        await lock_audit_chain(db)
+        await _require_still_live(db, space.id, touched_blocks, overwrites.values())
+
+    # File order, which is the order of the audit chain.
+    for index in sorted(audits.keys() | overwrites.keys()):
+        item = overwrites.get(index)
+        if item is None:
+            for entry in audits[index]:
+                _add_audit(db, entry)
+            continue
+        existing, canonical, gateway = item.existing, item.canonical, item.gateway
+        gw_target_error = await _overwrite_gateway_problem(db, existing, canonical, gateway)
+        if gw_target_error is not None:
+            row_errors[index] = gw_target_error
+            continue
+        # A moved gateway takes New Subnet's reserved row and the old
+        # untouched placeholder goes, as on Edit Subnet (#3317).
+        moves_gateway_row = _gateway_moves(existing, gateway) and await holds_placeholder_rows(
+            db, existing
+        )
+        old_gateway_row = (
+            await find_untouched_gateway_row(db, existing) if moves_gateway_row else None
+        )
+        old = {
+            "name": existing.name,
+            "description": existing.description,
+            "vlan_id": existing.vlan_id,
+            "vxlan_id": existing.vxlan_id,
+            "gateway": str(existing.gateway) if existing.gateway else None,
+            "status": existing.status,
+            "domain_name": existing.domain_name,
+        }
+        existing.name = item.name or existing.name
+        if item.status is not None:
+            existing.status = item.status
+        if item.domain_name is not None:
+            if item.domain_name != existing.domain_name:
+                # The DHCP bundle reads the domain name (DNSSL / option 15);
+                # Edit Subnet wakes the serving groups, so the import does.
+                collect_wake(*await dhcp_group_channels_for_subnets(db, [existing.id]))
+            existing.domain_name = item.domain_name
+        existing.description = item.description or existing.description
+        if item.vlan_id is not None:
+            existing.vlan_id = item.vlan_id
+        if item.vxlan_id is not None:
+            existing.vxlan_id = item.vxlan_id
+        gateway_delete: AuditLog | None = None  # #6149
+        if old_gateway_row is not None and await lock_if_still_there(db, old_gateway_row):
+            await _sync_dns_record(db, old_gateway_row, existing, action="delete")
+            gateway_delete = address_delete_audit(current_user, old_gateway_row)
+            await db.delete(old_gateway_row)
+            await db.flush()
+        if gateway:
+            existing.gateway = gateway
+        if moves_gateway_row and gateway:
+            await add_gateway_row(
+                db, existing, gateway, created_by_user_id=current_user.id, user=current_user
+            )
+            recount_subnet_ids.append(existing.id)
+            touched_blocks.add(existing.block_id)
+        if item.custom_fields:
+            merged = dict(existing.custom_fields or {})
+            merged.update(item.custom_fields)
+            existing.custom_fields = merged
+        if item.tags:
+            existing.tags = {**(existing.tags or {}), **item.tags}
+        if gateway_delete is not None:
+            _add_audit(db, gateway_delete)
+        _add_audit(
+            db,
+            AuditLog(
+                user_id=current_user.id,
+                user_display_name=current_user.display_name,
+                auth_source=current_user.auth_source,
+                action="update",
+                resource_type="subnet",
+                resource_id=str(existing.id),
+                resource_display=f"{canonical} ({existing.name})",
+                old_value=old,
+                new_value={
+                    "name": existing.name,
+                    "description": existing.description,
+                    "vlan_id": existing.vlan_id,
+                    "vxlan_id": existing.vxlan_id,
+                    "gateway": gateway,
+                    "status": existing.status,
+                    "domain_name": existing.domain_name,
+                    "import": True,
+                },
+                result="success",
+            ),
+        )
+        result_obj.updated_subnets += 1
+
+    result_obj.errors = [row_errors[i] for i in sorted(row_errors)]
+
+    # The counters follow the rows just made (#2412 / #2981): one grouped
+    # recount of the subnets, then every block on their chains once.
+    await db.flush()
+    await _update_subnets_utilization(db, recount_subnet_ids)
     await db.flush()
     await _update_blocks_utilization(db, touched_blocks)
 

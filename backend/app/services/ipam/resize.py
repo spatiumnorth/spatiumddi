@@ -43,8 +43,8 @@ Side-effects committed atomically with the CIDR change:
   coverage is backfilled — this is idempotent if the zone already exists.
 * Wake every agent-based DHCP server that serves a scope on this subnet so
   its long-poll picks up the shifted bundle ETag (no ``apply_config`` op:
-  #5627). Agentless (Windows DHCP read-only) drivers are skipped — they have
-  no write path.
+  #5627). Agentless (Windows DHCP) drivers are skipped — they poll for no
+  bundle.
 * Update block utilization rollups.
 
 Concurrency:
@@ -105,6 +105,7 @@ from app.services.ipam.subnet_placeholders import (
     gateway_target_problem,
     registry_referenced_ip_ids,
 )
+from app.services.lock_order import lock_ipam_spaces
 
 logger = structlog.get_logger(__name__)
 
@@ -1155,7 +1156,7 @@ async def commit_subnet_resize(
     5. Re-create default-named placeholder rows at the new boundaries.
     6. ``ensure_reverse_zones_for_subnet`` — idempotent backfill.
     7. Bump DHCP config bundles on any agent-based server serving a scope
-       on this subnet. Skip agentless (Windows DHCP read-only) drivers.
+       on this subnet. Skip agentless (Windows DHCP) drivers.
     8. Update block utilization rollup.
     """
     # Lazy import to avoid the router → service → router cycle.
@@ -1170,6 +1171,8 @@ async def commit_subnet_resize(
             "Another operation is already in progress for this subnet. " "Retry once it completes.",
             status_code=423,
         )
+    # #6273 — the wider range is checked and written under the space's lock.
+    await lock_ipam_spaces(db, [subnet.space_id])
 
     old_net = _parse_cidr(str(subnet.network), label="subnet")
     new_net = _parse_cidr(new_cidr, label="new CIDR")
@@ -1447,7 +1450,7 @@ async def _bump_dhcp_bundles_for_subnet(db: AsyncSession, subnet_id: uuid.UUID) 
     for server in servers:
         if server is None or server.id in seen:
             continue
-        # Agentless (Windows DHCP read-only) has no write path — skip.
+        # Agentless (Windows DHCP) servers poll for no bundle — skip.
         if is_agentless(server.driver):
             continue
         collect_wake(dhcp_server_channel(server.id))
@@ -1482,6 +1485,8 @@ async def commit_block_resize(
             "Another operation is already in progress for this block. " "Retry once it completes.",
             status_code=423,
         )
+    # #6273 — the wider range is checked and written under the space's lock.
+    await lock_ipam_spaces(db, [block.space_id])
 
     old_net = _parse_cidr(str(block.network), label="block")
     new_net = _parse_cidr(new_cidr, label="new CIDR")

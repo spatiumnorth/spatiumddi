@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -23,7 +24,11 @@ from sqlalchemy.exc import IntegrityError
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.dns_names import validate_fqdn
-from app.core.permissions import require_resource_permission, user_has_permission
+from app.core.permissions import (
+    require_resource_permission,
+    scoped_grant_refusal,
+    user_has_permission,
+)
 from app.core.update_nulls import resolve_update_changes
 from app.models.dns import DNS_TTL_MAX
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
@@ -32,6 +37,7 @@ from app.services.ipam.templates import (
     apply_template_to_block,
     apply_template_to_subnet,
     carve_children,
+    ddns_fields_set_by,
     find_block_instances,
     find_subnet_instances,
     planned_changes,
@@ -40,7 +46,9 @@ from app.services.ipam.zone_binding import (
     assert_zones_exist,
     check_zone_uuid,
     check_zone_uuid_list,
+    stored_zone_uuid,
 )
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 
 router = APIRouter(
     prefix="/templates",
@@ -328,15 +336,121 @@ async def _serialize(db: Any, row: IPAMTemplate) -> IPAMTemplateResponse:
     return resp
 
 
-async def _enforce_authored_zones(
-    db: DB, user: Any, zone_ids: list[Any], *, already: list[Any] | None = None
-) -> None:
-    """The token's zone grants, on the zones a template is authored with. Run
-    before the existence check, so the answer does not depend on whether the
-    zone exists."""
-    from app.api.v1.ipam.router import _enforce_zone_token_scope  # noqa: PLC0415
+# The template columns a save holds the editor's rights on: the ones that point
+# a carrier at another resource, the DDNS settings, and the carve layout.
+_AUTHORED_FIELDS = (
+    "dns_group_id",
+    "dns_zone_id",
+    "dns_additional_zone_ids",
+    "dhcp_group_id",
+    "ddns_domain_override",
+    "ddns_enabled",
+    "ddns_hostname_policy",
+    "ddns_ttl",
+    "child_layout",
+)
 
-    await _enforce_zone_token_scope(db, user, None, zone_ids, already=already or [])
+
+def _as_carrier(values: dict[str, Any]) -> SimpleNamespace:
+    """``values`` of those columns, under the names a block or subnet uses."""
+    group_id = values.get("dns_group_id")
+    zone = stored_zone_uuid(values.get("dns_zone_id"))
+    extra = [stored_zone_uuid(z) for z in values.get("dns_additional_zone_ids") or []]
+    domain = (values.get("ddns_domain_override") or "").rstrip(".").lower()
+    return SimpleNamespace(
+        dns_group_ids=[str(group_id)] if group_id else [],
+        dns_zone_id=str(zone) if zone else None,
+        dns_additional_zone_ids=[str(z) for z in extra if z],
+        dhcp_server_group_id=values.get("dhcp_group_id"),
+        ddns_domain_override=domain or None,
+        ddns_enabled=bool(values.get("ddns_enabled")),
+        ddns_hostname_policy=values.get("ddns_hostname_policy") or "client_or_generated",
+        ddns_ttl=values.get("ddns_ttl"),
+    )
+
+
+async def _require_authoring_rights(
+    db: DB,
+    user: Any,
+    applies_to: str,
+    values: dict[str, Any],
+    *,
+    stored: dict[str, Any] | None = None,
+) -> None:
+    """403 when saving a template would name, change or clear something the
+    caller could not by applying it: the rules of :func:`_require_apply_rules`,
+    held against what the template stored before (the schema defaults on
+    create). A value left as it was passes. Run before the existence check, so
+    the answer does not depend on whether the named resource exists."""
+    from app.api.v1.ipam.router import (  # noqa: PLC0415 — router includes this module
+        _assert_scoped_item_bindings,
+        _enforce_zone_token_scope,
+    )
+
+    old, new = _as_carrier(stored or {}), _as_carrier(values)
+    old_zones = {old.dns_zone_id, *old.dns_additional_zone_ids}
+    named_zones = {z for z in (new.dns_zone_id, *new.dns_additional_zone_ids) if z} - old_zones
+    # The main zone is the one a subnet publishes into, so it is compared on its
+    # own too: a zone that only moves between the two columns changes that.
+    main_changed = old.dns_zone_id != new.dns_zone_id
+    if main_changed and new.dns_zone_id:
+        named_zones.add(new.dns_zone_id)
+    named = sorted(named_zones)
+    await _enforce_zone_token_scope(db, user, None, named)
+
+    rtype = "ip_block" if applies_to == "block" else "subnet"
+    fields: tuple[str, ...] = ("dns_group_ids", "dhcp_server_group_id", "ddns_domain_override")
+    if rtype == "ip_block":
+        # A grant scoped to one block cannot change its zones either, nor the
+        # DDNS settings the subnets under it inherit.
+        fields += (
+            "dns_zone_id",
+            "dns_additional_zone_ids",
+            "ddns_enabled",
+            "ddns_hostname_policy",
+            "ddns_ttl",
+        )
+    _assert_scoped_item_bindings(user, rtype, vars(new), old, fields)
+    if rtype == "ip_block":
+        # A layout carves subnets, which the apply asks write on 'subnet' for.
+        layout = values.get("child_layout")
+        if layout is not None and layout != (stored or {}).get("child_layout"):
+            _require_target_write(user, "subnet")
+        return
+    if user_has_permission(user, "write", "subnet"):
+        return
+    # DDNS settings that differ from the defaults turn an inheriting subnet's
+    # DDNS inheritance off when applied (``_locks_ddns``).
+    locking = ddns_fields_set_by(new)
+    if locking and not ddns_fields_set_by(old):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=scoped_grant_refusal(locking[0], rtype),
+        )
+    for zone_id in named:
+        if not user_has_permission(user, "write", "dns_zone", zone_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission denied: need 'write' on 'dns_zone' {zone_id}",
+            )
+    # A reapply takes a zone the template no longer names off every instance.
+    removed = old_zones - {new.dns_zone_id, *new.dns_additional_zone_ids} - {None}
+    if not all(user_has_permission(user, "write", "dns_zone", z) for z in removed):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: need 'write' on every DNS zone this change "
+            "removes from the template",
+        )
+    if (
+        main_changed
+        and old.dns_zone_id
+        and not user_has_permission(user, "write", "dns_zone", old.dns_zone_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: need 'write' on the DNS zone this change "
+            "takes off the template as its main zone",
+        )
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────
@@ -373,9 +487,7 @@ async def list_templates(
 async def create_template(
     body: IPAMTemplateCreate, current_user: CurrentUser, db: DB
 ) -> IPAMTemplateResponse:
-    await _enforce_authored_zones(
-        db, current_user, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])]
-    )
+    await _require_authoring_rights(db, current_user, body.applies_to, body.model_dump())
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     row = IPAMTemplate(**body.model_dump())
     db.add(row)
@@ -445,15 +557,12 @@ async def update_template(
     )
     clear_flags = {k: v for k, v in changes.items() if k.startswith("clear_") and v}
     direct_changes = {k: v for k, v in changes.items() if not k.startswith("clear_")}
-    await _enforce_authored_zones(
-        db,
-        current_user,
-        [
-            direct_changes.get("dns_zone_id"),
-            *(direct_changes.get("dns_additional_zone_ids") or []),
-        ],
-        already=[row.dns_zone_id, *(row.dns_additional_zone_ids or [])],
-    )
+    stored = {name: getattr(row, name) for name in _AUTHORED_FIELDS}
+    saved = {
+        name: None if clear_flags.get(f"clear_{name}") else direct_changes.get(name, value)
+        for name, value in stored.items()
+    }
+    await _require_authoring_rights(db, current_user, row.applies_to, saved, stored=stored)
     await assert_zones_exist(
         db,
         [
@@ -626,6 +735,10 @@ async def apply_template(
         if body.carve_children and template.child_layout is not None:
             _require_target_write(current_user, "subnet")
         await _require_apply_rules(db, current_user, template, block, force=body.force)
+        if body.carve_children and template.child_layout is not None:
+            # #6273 — before the template writes the block row.
+            await lock_ipam_spaces(db, [block.space_id])
+            await require_live_target(db, block.space_id, block.id)
         record = await may_record_instance(db, current_user, template, block)
         try:
             written = apply_template_to_block(template, block, force=body.force, record=record)
@@ -737,6 +850,19 @@ async def reapply_all(
     else:
         instances.extend(await find_subnet_instances(db, template.id))
     total = len(instances)
+    if template.child_layout is not None:
+        # #6273 — every space a carve can write in, before the first row lock.
+        await lock_ipam_spaces(db, [i.space_id for i in instances if isinstance(i, IPBlock)])
+        # A block trashed while this waited must not be carved into.
+        live = set(
+            await db.scalars(
+                select(IPBlock.id).where(
+                    IPBlock.id.in_([i.id for i in instances]), IPBlock.deleted_at.is_(None)
+                )
+            )
+        )
+        instances = [i for i in instances if not isinstance(i, IPBlock) or i.id in live]
+        total = len(instances)
 
     async def _stamp_one(target: IPBlock | Subnet) -> bool:
         """Stamp one instance; True when that changed anything."""

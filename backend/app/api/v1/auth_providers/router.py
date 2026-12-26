@@ -25,6 +25,7 @@ from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
 from app.core.auth.backup_list import split_backup_list
 from app.core.auth.ldap import test_connection as ldap_test_connection
+from app.core.auth.number_config import number_field_errors
 from app.core.auth.oidc import invalidate_caches as oidc_invalidate_caches
 from app.core.auth.oidc import probe_discovery as oidc_probe_discovery
 from app.core.auth.radius import test_connection as radius_test_connection
@@ -42,7 +43,12 @@ from app.models.auth_provider import (
 )
 from app.models.settings import PlatformSettings
 from app.services.api_token_revocation import count_live_api_tokens, revoke_user_api_tokens
-from app.services.superadmin_grant import load_model
+from app.services.provider_sign_in import sign_in_settings
+from app.services.superadmin_grant import (
+    load_model,
+    lock_superadmin_changes,
+    provider_reaches_superadmin,
+)
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -82,6 +88,10 @@ class ProviderUpdate(BaseModel):
     secrets: dict[str, Any] | None = None
     auto_create_users: bool | None = None
     auto_update_users: bool | None = None
+    # The caller's step-up, needed only when the edit changes who signs in
+    # through a provider that reaches superadmin (``_changes_who_signs_in``).
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
 
 
 class ProviderResponse(BaseModel):
@@ -183,6 +193,13 @@ async def _get_provider_or_404(db: DB, provider_id: uuid.UUID) -> AuthProvider:
     return p
 
 
+def _refuse_bad_numbers(provider_type: str, config: dict[str, Any]) -> None:
+    """422 naming each number setting that sign-in could not use (#6302)."""
+    errors = number_field_errors(provider_type, config)
+    if errors:
+        raise HTTPException(status_code=422, detail="; ".join(errors))
+
+
 # ── Provider endpoints ────────────────────────────────────────────────────────
 
 
@@ -220,6 +237,7 @@ async def create_provider(body: ProviderCreate, db: DB, user: SuperAdmin) -> Pro
     existing = await db.execute(select(AuthProvider).where(AuthProvider.name == body.name))
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(status_code=409, detail="A provider with that name already exists")
+    _refuse_bad_numbers(body.type, body.config)
 
     provider = AuthProvider(
         name=body.name.strip(),
@@ -336,6 +354,27 @@ def _ldap_tls(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _changes_who_signs_in(provider: AuthProvider, body: ProviderUpdate) -> bool:
+    """Whether the edit changes who can sign in through the provider, or what
+    groups they get: where and how it authenticates, its secrets, turning it
+    on, or letting it create accounts."""
+    if body.is_enabled and not provider.is_enabled:
+        return True
+    if body.auto_create_users and not provider.auto_create_users:
+        return True
+    if body.config is not None and sign_in_settings(provider.type, body.config) != (
+        sign_in_settings(provider.type, provider.config or {})
+    ):
+        return True
+    if body.secrets is None:
+        return False
+    try:
+        stored = decrypt_dict(provider.secrets_encrypted) if provider.secrets_encrypted else {}
+    except ValueError:
+        return True
+    return body.secrets != stored
+
+
 @router.put("/{provider_id}", response_model=ProviderResponse)
 async def update_provider(
     provider_id: uuid.UUID, body: ProviderUpdate, db: DB, user: SuperAdmin
@@ -343,6 +382,7 @@ async def update_provider(
     provider = await _get_provider_or_404(db, provider_id)
 
     if body.config is not None:
+        _refuse_bad_numbers(provider.type, body.config)
         # Config is replaced whole. The stored bind password / client secret /
         # shared secret goes with the server it was entered for.
         old_cfg = provider.config or {}
@@ -373,6 +413,24 @@ async def update_provider(
             destination=("port",),
             secrets={"secrets": provider.secrets_encrypted},
         )
+
+    # A session alone must not point a provider that reaches superadmin at a
+    # directory of its own. Before anything is written: a refused step-up
+    # commits its audit row.
+    method: str | None = None
+    if _changes_who_signs_in(provider, body):
+        await lock_superadmin_changes(db)
+        if await provider_reaches_superadmin(db, provider.id):
+            method = await require_operator_stepup(
+                db,
+                user,
+                password=body.stepup_password,
+                totp_code=body.stepup_totp_code,
+                action="update",
+                resource_type="auth_provider",
+                resource_id=str(provider.id),
+                resource_display=f"change who signs in through {provider.name}",
+            )
 
     changes: dict[str, Any] = {}
     if body.name is not None and body.name != provider.name:
@@ -414,7 +472,10 @@ async def update_provider(
             resource_id=str(provider.id),
             resource_display=provider.name,
             changed_fields=list(changes.keys()),
-            new_value={k: v for k, v in changes.items() if k not in {"config", "secrets"}},
+            new_value={
+                **{k: v for k, v in changes.items() if k not in {"config", "secrets"}},
+                **({"stepup_method": method} if method else {}),
+            },
             result="success",
         )
     )
@@ -740,8 +801,12 @@ async def _stepup_if_group_grants_superadmin(
     the external group becomes a superadmin. So a stolen session that also
     controls an IdP account would have a step-up-free way in. Who signs in
     is unknown here, so the check is on the target group, not on users.
+    The other order, giving ``*`` / ``*`` to a group that already has a
+    mapping, is ``superadmin_grant.newly_superadmin``'s; the lock keeps the
+    two from passing each other.
     Returns the step-up method, or None when the group grants no superadmin.
     """
+    await lock_superadmin_changes(db)
     if not (await load_model(db)).group_grants_superadmin(group.id):
         return None
     return await require_operator_stepup(

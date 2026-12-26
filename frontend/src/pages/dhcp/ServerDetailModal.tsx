@@ -71,12 +71,12 @@ import {
  * - **Logs** — Kea activity log entries (filtered by severity / IP / MAC)
  * - **Config** — rendered Kea JSON the agent would apply next reload
  *
- * Read-only Windows DHCP servers hide the Logs + Config tabs (the
- * driver doesn't push a Kea log pipeline and has no rendered config).
+ * Windows DHCP servers hide the Logs, Config and Stats tabs (no agent, so no
+ * Kea log pipeline, rendered config or packet counters).
  */
 type Tab = "overview" | "sync" | "events" | "logs" | "config" | "stats";
 
-const READ_ONLY_DRIVERS = new Set(["windows_dhcp"]);
+const NO_AGENT_DRIVERS = new Set(["windows_dhcp"]);
 
 export function ServerDetailModal({
   server,
@@ -93,7 +93,7 @@ export function ServerDetailModal({
     NEEDS_SUPERADMIN,
   );
   const qc = useQueryClient();
-  const isReadOnly = READ_ONLY_DRIVERS.has(server.driver);
+  const hasNoAgent = NO_AGENT_DRIVERS.has(server.driver);
 
   // Issue #182: pause/resume mutations. Invalidate the server-list
   // query on success so the Maintenance chip on the group's Servers
@@ -201,7 +201,7 @@ export function ServerDetailModal({
             icon={<History className="h-3.5 w-3.5" />}
             label="Events"
           />
-          {!isReadOnly && (
+          {!hasNoAgent && (
             <>
               <TabButton
                 active={tab === "logs"}
@@ -229,17 +229,17 @@ export function ServerDetailModal({
           {tab === "overview" && <OverviewTab server={server} />}
           {tab === "sync" && <SyncTab serverId={server.id} />}
           {tab === "events" && <EventsTab serverId={server.id} />}
-          {tab === "logs" && !isReadOnly && <LogsTab serverId={server.id} />}
-          {tab === "config" && !isReadOnly && (
+          {tab === "logs" && !hasNoAgent && <LogsTab serverId={server.id} />}
+          {tab === "config" && !hasNoAgent && (
             <ConfigTab serverId={server.id} />
           )}
           {/* #195 — DHCP lease-rate timeseries (DISCOVER/OFFER/REQUEST/ACK/
               NAK/…), scoped to this server. Stacked-area chart over the new
               GET /dhcp/servers/{id}/stats endpoint — symmetric with how the
               DNS modal's Stats tab renders its timeseries. Gated on
-              !isReadOnly like Logs/Config (Windows DHCP has no Kea metric
+              !hasNoAgent like Logs/Config (Windows DHCP has no Kea metric
               stream). */}
-          {tab === "stats" && !isReadOnly && <StatsTab serverId={server.id} />}
+          {tab === "stats" && !hasNoAgent && <StatsTab serverId={server.id} />}
         </div>
       </div>
     </Modal>
@@ -357,13 +357,7 @@ function OverviewTab({ server }: { server: DHCPServer }) {
         />
         <InfoCard
           label="Mode"
-          value={
-            server.is_read_only
-              ? "read-only"
-              : server.is_agentless
-                ? "agentless"
-                : "agent"
-          }
+          value={server.is_agentless ? "agentless" : "agent"}
         />
       </div>
     </div>

@@ -1598,6 +1598,81 @@ def _forget_superseded_fire(trigger_file: Path, applied_hash: str) -> None:
         pass
 
 
+# #6298 — a trigger whose watch missed it (#6253) and that a reboot then left
+# in place stays for good: ``PathChanged=`` does not fire for a file already
+# there when the watch starts, and the re-arm timer leaves it alone. Every
+# writer here used to skip while the file existed, so no later change arrived.
+# The boot each trigger was written in is recorded beside it (as #3283 does for
+# Boot once), which tells a waiting trigger from a leftover without the clock.
+
+
+def _trigger_boot_record(trigger_file: Path) -> Path:
+    return trigger_file.with_name(trigger_file.name + ".boot")
+
+
+def record_trigger_boot(trigger_file: Path) -> None:
+    """Record the boot ``trigger_file`` was just written in. After the rename,
+    never before: a record for a write that failed would pass a leftover off as
+    this boot's. A lost record only gets the same trigger written once more."""
+    boot_id = read_boot_id()
+    if not boot_id:
+        return
+    record = _trigger_boot_record(trigger_file)
+    try:
+        tmp = record.with_name(record.name + ".new")
+        tmp.write_text(boot_id + "\n", encoding="utf-8")
+        tmp.replace(record)
+    except OSError as exc:
+        log.warning(
+            "supervisor.trigger.boot_record_failed",
+            trigger=trigger_file.name,
+            error=str(exc),
+        )
+
+
+def _trigger_left_by_earlier_boot(trigger_file: Path) -> bool:
+    """Whether ``trigger_file`` is there and was not written in this boot. A
+    trigger with no record is one a supervisor without the record wrote, so
+    from before the upgrade's reboot. False when this boot cannot be told."""
+    if not trigger_file.exists():
+        return False
+    boot_id = read_boot_id()
+    if not boot_id:
+        return False
+    try:
+        recorded = _trigger_boot_record(trigger_file).read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return recorded.strip() != boot_id
+
+
+def _trigger_pending(trigger_file: Path) -> bool:
+    """Whether a trigger of this boot is still waiting for its runner. One an
+    earlier boot left is not: the writer renames the wanted one over it."""
+    return trigger_file.exists() and not _trigger_left_by_earlier_boot(trigger_file)
+
+
+def drop_leftover_trigger(trigger_file: Path) -> None:
+    """Remove a trigger an earlier boot left when nothing is to be written
+    over it, so that starting its runner by hand cannot apply an old value."""
+    if not _trigger_left_by_earlier_boot(trigger_file):
+        return
+    try:
+        trigger_file.unlink()
+    except OSError as exc:
+        log.warning(
+            "supervisor.trigger.leftover_not_removed",
+            trigger=trigger_file.name,
+            error=str(exc),
+        )
+        return
+    log.warning("supervisor.trigger.leftover_removed", trigger=trigger_file.name)
+
+
 def _fire_host_config(
     trigger_file: Path,
     applied_hash_sidecar: Path,
@@ -1610,12 +1685,17 @@ def _fire_host_config(
     write trigger" boilerplate AND adds the bounded-retry guard + the
     per-plane sidecar prune in one place. Returns True iff a trigger was
     written. The caller owns the appliance-only gate + payload assembly
-    (+ any plane-specific guard, e.g. the SSH lockout refusal)."""
+    (+ any plane-specific guard, e.g. the SSH lockout refusal).
+
+    #6298 — a trigger of this boot is the runner's and is not written over;
+    one an earlier boot left is, and is removed when the desired config is
+    the applied one."""
     applied_hash = _read_release_state_line(applied_hash_sidecar) or ""
     if config_hash == applied_hash:
         _forget_superseded_fire(trigger_file, applied_hash)
+        drop_leftover_trigger(trigger_file)
         return False  # already applied — idempotent no-op
-    if trigger_file.exists():
+    if _trigger_pending(trigger_file):
         return False  # path unit hasn't consumed the last trigger — don't stack
     fire_state = _fire_state_path(trigger_file)
     now = datetime.now(UTC)
@@ -1634,6 +1714,7 @@ def _fire_host_config(
         tmp.replace(trigger_file)
     except OSError:
         return False
+    record_trigger_boot(trigger_file)
     _write_fire_state(fire_state, config_hash, attempt, now)
     _prune_host_config_sidecars(trigger_file)
     return True
@@ -2127,6 +2208,7 @@ def maybe_fire_timezone(desired_timezone: str | None) -> bool:
         _forget_superseded_fire(
             _TZ_TRIGGER_FILE, _read_release_state_line(_TZ_APPLIED_HASH_FILE) or ""
         )
+        drop_leftover_trigger(_TZ_TRIGGER_FILE)
         return False
     desired = desired_timezone.strip()
     # #387 — fire through the shared bounded-retry guard. The "applied
@@ -2196,6 +2278,7 @@ def maybe_fire_console_mode(desired_console_mode: str | None) -> bool:
         applied = "0"
     if applied == desired:
         _forget_superseded_fire(_VERBOSE_TRIGGER_FILE, applied)
+        drop_leftover_trigger(_VERBOSE_TRIGGER_FILE)
         return False
     return _fire_host_config(
         _VERBOSE_TRIGGER_FILE, _VERBOSE_APPLIED_FILE, desired, desired + "\n"
@@ -2839,6 +2922,8 @@ def maybe_fire_cluster_join(
     join_token: str | None,
     transition_id: str | None = None,
     transition_age_s: float | None = None,
+    *,
+    hold: Callable[[], bool] | None = None,
 ) -> bool:
     """Write the cluster-join trigger when the control plane asks this
     node to join the k3s control-plane cluster as a server.
@@ -2853,7 +2938,8 @@ def maybe_fire_cluster_join(
     Strict appliance-only gate (mirrors ``maybe_fire_reboot``).
     Idempotent via trigger-file presence — once written, we don't
     stack writes until the host runner consumes it (renaming to
-    ``.done`` / ``.failed``). The trigger payload is three lines: the
+    ``.done`` / ``.failed``). One an earlier boot left does not count: the
+    new one is renamed over it (#6298). The trigger payload is three lines: the
     ``_CLUSTER_JOIN_CONFIRM`` guardrail marker, then ``server_url``,
     then ``join_token``. The runner refuses any trigger whose first
     line isn't the marker, so a stray file can't fire a wipe.
@@ -2872,6 +2958,10 @@ def maybe_fire_cluster_join(
     target it acted on in its reason field (``ready\\t<server_url>``), which
     is what lets us tell "already joined THIS seed" apart from "promoted to
     a different seed and must re-join".
+
+    ``hold`` is asked last, once every check above would let the join fire;
+    True keeps the trigger unwritten and counts no attempt (#6252: the host
+    firewall is not ready for the join yet).
     """
     if detect_deployment_kind() != "appliance":
         return False
@@ -2886,7 +2976,7 @@ def maybe_fire_cluster_join(
     if any(c in server_url or c in join_token for c in ("\n", "\r")):
         log.warning("supervisor.cluster_join.rejected_control_char_in_payload")
         return False
-    if _CLUSTER_JOIN_TRIGGER_FILE.exists():
+    if _trigger_pending(_CLUSTER_JOIN_TRIGGER_FILE):
         return False
     # #590 — don't re-run a join the runner has already finished (or is still
     # running). The trigger file is gone in both cases, so it cannot tell us.
@@ -2920,6 +3010,8 @@ def maybe_fire_cluster_join(
         retry_delay_s=_cluster_join_retry_delay_s,
     ):
         return False
+    if hold is not None and hold():
+        return False
     try:
         _CLUSTER_JOIN_TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = _CLUSTER_JOIN_TRIGGER_FILE.with_name(
@@ -2932,6 +3024,7 @@ def maybe_fire_cluster_join(
         tmp.replace(_CLUSTER_JOIN_TRIGGER_FILE)
     except OSError:
         return False
+    record_trigger_boot(_CLUSTER_JOIN_TRIGGER_FILE)
     # Count the fire only once it's actually armed. Ledger loss (unwritable
     # dir) must not block the join — the backend's clear-on-failed is the
     # primary brake; this is the backstop.
@@ -2946,12 +3039,29 @@ def maybe_fire_cluster_join(
     return True
 
 
+def drop_leftover_cluster_triggers() -> None:
+    """#6298 — remove a join or leave trigger an earlier boot left and nothing
+    wrote over in this pass, whatever the control plane wants: its runner
+    wipes this node's cluster identity, and its token and target are old.
+
+    Call it AFTER ``maybe_fire_cluster_join`` / ``_leave``, never before. A
+    wanted change is renamed over the leftover, which the path unit sees as
+    one event. Removing first starts the runner (skipped, no file), and a
+    trigger written while that run is still ending is never seen."""
+    if detect_deployment_kind() != "appliance":
+        return
+    drop_leftover_trigger(_CLUSTER_JOIN_TRIGGER_FILE)
+    drop_leftover_trigger(_CLUSTER_LEAVE_TRIGGER_FILE)
+
+
 def cluster_leave_pending() -> bool:
     """True while this node has been asked to leave but its leave has not
     started: appliance, no trigger file waiting, host runner not ``leaving`` /
     ``left``. The window in which the node's k3s (and so its apiserver) is
     still up, and the one ``maybe_fire_cluster_leave`` may act in (#1261)."""
-    if detect_deployment_kind() != "appliance" or _CLUSTER_LEAVE_TRIGGER_FILE.exists():
+    if detect_deployment_kind() != "appliance" or _trigger_pending(
+        _CLUSTER_LEAVE_TRIGGER_FILE
+    ):
         return False
     state, _target = read_cluster_join_state()
     return state not in ("leaving", "left")
@@ -2980,7 +3090,7 @@ def maybe_fire_cluster_leave(desired_cluster_role: str | None) -> bool:
         return False
     if desired_cluster_role != "none":
         return False
-    if _CLUSTER_LEAVE_TRIGGER_FILE.exists():
+    if _trigger_pending(_CLUSTER_LEAVE_TRIGGER_FILE):
         return False
     # #590 — same window as the join: do_leave renames its trigger away, but
     # ``desired_cluster_role`` stays "none" until the backend sees a ``left``
@@ -3006,6 +3116,7 @@ def maybe_fire_cluster_leave(desired_cluster_role: str | None) -> bool:
         tmp.replace(_CLUSTER_LEAVE_TRIGGER_FILE)
     except OSError:
         return False
+    record_trigger_boot(_CLUSTER_LEAVE_TRIGGER_FILE)
     _record_cluster_transition_fire(_CLUSTER_LEAVE_TRIGGER_FILE, fingerprint)
     return True
 
@@ -3792,7 +3903,7 @@ def refire_firewall_if_status_stale(
             # No marker, or unremovable: either way nothing to repair now.
             pass
         return False
-    if trigger_file.exists():
+    if _trigger_pending(trigger_file):
         return False  # runner hasn't consumed the last trigger yet
     stamp = f"{body_hash} {status}"
     if _read_release_state_line(marker) == stamp:
@@ -3804,6 +3915,7 @@ def refire_firewall_if_status_stale(
         tmp.replace(trigger_file)
     except OSError:
         return False
+    record_trigger_boot(trigger_file)
     try:
         marker.write_text(stamp + "\n", encoding="utf-8")
     except OSError:

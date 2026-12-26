@@ -24,6 +24,7 @@ from ldap3.core.exceptions import (
 from ldap3.utils.conv import escape_filter_chars
 
 from app.core.auth.backup_list import split_backup_list
+from app.core.auth.number_config import read_number
 from app.core.auth.user_sync import ExternalAuthResult
 from app.core.crypto import decrypt_dict
 from app.models.auth_provider import AuthProvider
@@ -91,7 +92,10 @@ class LDAPConfig:
     @classmethod
     def from_provider(cls, provider: AuthProvider) -> LDAPConfig:
         cfg = provider.config or {}
-        secrets = decrypt_dict(provider.secrets_encrypted) if provider.secrets_encrypted else {}
+        try:
+            secrets = decrypt_dict(provider.secrets_encrypted) if provider.secrets_encrypted else {}
+        except ValueError as exc:
+            raise LDAPServiceError(f"stored secrets cannot be read: {exc}") from exc
 
         host = str(cfg.get("host") or "").strip()
         if not host:
@@ -108,8 +112,10 @@ class LDAPConfig:
             raise LDAPServiceError("config.user_filter must contain the {username} placeholder")
 
         use_ssl = bool(cfg.get("use_ssl", True))
-        port_raw = cfg.get("port")
-        port = int(port_raw) if port_raw is not None else (636 if use_ssl else 389)
+        try:
+            port = read_number(cfg, "port", 636 if use_ssl else 389)
+        except ValueError as exc:
+            raise LDAPServiceError(str(exc)) from exc
 
         backup_hosts = split_backup_list(cfg.get("backup_hosts"))
 
@@ -231,7 +237,10 @@ def _attr_list(entry: Any, name: str) -> list[str]:
 
 def _search_user(conn: Connection, cfg: LDAPConfig, username: str) -> dict | None:
     """Returns a dict like {'dn': ..., 'attributes': {...}} or None if not found."""
-    filt = cfg.user_filter.format(username=escape_filter_chars(username))
+    try:
+        filt = cfg.user_filter.format(username=escape_filter_chars(username))
+    except Exception as exc:  # a stray brace or another {name} in the stored filter
+        raise LDAPServiceError("config.user_filter is not a usable filter") from exc
     conn.search(
         search_base=cfg.user_base_dn,
         search_filter=filt,
@@ -302,6 +311,8 @@ def authenticate_ldap(
 
     try:
         found = _search_user(service, cfg, username)
+    except LDAPException as exc:  # e.g. a user_base_dn the server does not have
+        raise LDAPServiceError(f"LDAP error during user search: {exc}") from exc
     finally:
         service.unbind()
 
@@ -367,7 +378,10 @@ def test_connection(
                 },
             }
 
-        found = _search_user(service, cfg, username)
+        try:
+            found = _search_user(service, cfg, username)
+        except (LDAPServiceError, LDAPException) as exc:
+            return {"ok": False, "message": f"user search failed: {exc}", "details": {}}
         if found is None:
             return {
                 "ok": False,

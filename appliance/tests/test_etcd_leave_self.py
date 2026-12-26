@@ -52,6 +52,13 @@ else:
     open(log + ".stopped", "a").write(f"{os.path.exists(os.environ['FAKE_STOPPED'])}\n")
     if int(os.environ.get("FAKE_TIMEOUTS") or 0) >= len(open(log + ".stopped").readlines()):
         print("curl exit 28: Operation timed out after 15002 milliseconds"); sys.exit(1)
+    if int(os.environ.get("FAKE_UNHEALTHY") or 0) >= len(open(log + ".stopped").readlines()):
+        if os.environ.get("FAKE_LISTS_LOST"):
+            for store in (os.environ["FAKE_LOCAL"], os.environ["FAKE_SURVIVOR"]):
+                st = json.load(open(store))
+                st["unreadable"] = True
+                json.dump(st, open(store, "w"))
+        print("grpc-status 14: etcdserver: unhealthy cluster"); sys.exit(1)
     if os.environ.get("FAKE_LEAD"):
         st = json.load(open(os.environ["FAKE_LEAD"]))
         st["removed_under"].append(st["leader"])
@@ -154,6 +161,8 @@ def _run(
     stuck: bool = False,
     gauge: bool = True,
     timeouts: int = 0,
+    unhealthy: int = 0,
+    lists_lost: bool = False,
     server: str = "https://192.168.122.245:6443",
 ) -> tuple[int, list[str], bool, str]:
     """`lead` names the member whose etcd leads when the leave starts ("" while an
@@ -220,6 +229,8 @@ def _run(
         "SPATIUM_LEAVE_RETRY_S": "3",
         "FAKE_STOPPED": str(stopped),
         "FAKE_TIMEOUTS": str(timeouts),
+        "FAKE_UNHEALTHY": str(unhealthy),
+        "FAKE_LISTS_LOST": "1" if lists_lost else "",
         "FAKE_LEAD": str(lead_state),
         "FAKE_LOCAL": str(local),
         "FAKE_SURVIVOR": str(survivor),
@@ -355,7 +366,6 @@ def test_a_removal_answered_server_stopped_goes_on_once_the_survivor_confirms(
         "no grpc-status in etcd's answer (HTTP 415)",
         # etcd's strict reconfiguration check, which refuses before proposing.
         "grpc-status 9: etcdserver: re-configuration failed due to not enough started members",
-        "grpc-status 14: etcdserver: unhealthy cluster",
     ],
 )
 def test_an_answer_given_before_anything_was_proposed_still_refuses_at_once(
@@ -447,6 +457,44 @@ def test_a_removal_that_never_lands_with_no_survivor_is_not_wiped(tmp_path: Path
     assert rc == 1
     assert stopped
     assert "not wiping" in log
+
+
+# ---- "unhealthy cluster" on a removal (#6374) --------------------------------------
+
+
+def test_an_unhealthy_cluster_that_clears_is_proposed_again_with_k3s_running(
+    tmp_path: Path,
+) -> None:
+    rc, removed, stopped, log = _run(tmp_path, unhealthy=2)
+    assert rc == 0, log
+    assert removed == ["remove", str(ME["ID"])] * 3
+    assert _stopped_at_each_call(tmp_path) == ["False"] * 3
+    assert stopped
+    assert "no longer lists" in log
+
+
+def test_an_unhealthy_cluster_that_does_not_clear_is_refused_with_k3s_running(
+    tmp_path: Path,
+) -> None:
+    rc, removed, stopped, log = _run(tmp_path, unhealthy=99)
+    assert rc == 1
+    assert len(removed) > 2 * 2  # it was asked again, within LEAVE_RETRY_S
+    assert not stopped, log
+    assert (
+        f"could not remove this node's etcd member {ME['ID']} {ME['name']}: "
+        "grpc-status 14: etcdserver: unhealthy cluster" in log
+    )
+
+
+def test_an_unhealthy_cluster_with_no_readable_member_list_is_not_asked_again(
+    tmp_path: Path,
+) -> None:
+    """Nothing was proposed and nothing shows the member: refuse, k3s running."""
+    rc, removed, stopped, log = _run(tmp_path, unhealthy=99, lists_lost=True)
+    assert rc == 1
+    assert removed == ["remove", str(ME["ID"])]
+    assert not stopped, log
+    assert "unhealthy cluster" in log.splitlines()[-1]
 
 
 # ---- a curl that failed (#2394) ---------------------------------------------------
