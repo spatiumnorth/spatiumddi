@@ -29,6 +29,10 @@
 #      and renames the trigger to .done / .failed so the .path unit
 #      doesn't re-fire.
 #
+# `spatium-cluster-join rejoin` (#6514) has no trigger. A timer runs it twice
+# a minute, and it does something only on a member that Fleet's Replace took
+# out and that is promoted again: see do_rejoin.
+#
 # k3s HA model: the seed booted `cluster-init: true` (a 1-member etcd
 # cluster). A joining server runs `k3s server --server https://<seed>:
 # 6443 --token <token>` with `cluster-init` OFF and a CLEAN etcd data
@@ -107,6 +111,9 @@ IDENTITY_BAK_ROOT="$RELEASE_STATE/k3s-identity"
 # build) or an etcdctl the appliance does not ship.
 ETCD_CONFIG_FILE="${SPATIUM_ETCD_CONFIG_FILE:-$K3S_SERVER_DIR/db/etcd/config}"
 ETCD_MEMBER_SIDECAR="${SPATIUM_ETCD_MEMBER_SIDECAR:-/var/lib/spatiumddi-host/release-state/etcd-member}"
+# #6514: k3s's own mark beside that config: its next start moves the datastore
+# aside and joins as a new member (k3s pkg/etcd/etcd.go).
+ETCD_TOMBSTONE="$K3S_SERVER_DIR/db/etcd/tombstone"
 # A join that has registered with the seed's etcd is not failed at
 # READY_TIMEOUT, only slow; give it this much longer to turn Ready before the
 # rollback is even considered (a busy/slow seed, or a CPU-starved joiner).
@@ -283,6 +290,13 @@ require_appliance() {
     fi
 }
 
+# #277: the pod subnet of the cluster this node was in, and the addresses its
+# pods held there (see backup_and_wipe_identity). Flannel writes both again.
+drop_pod_network_state() {
+    rm -f "$FLANNEL_SUBNET_ENV" 2>/dev/null || true
+    rm -rf "$CNI_NETWORKS_DIR" 2>/dev/null || true
+}
+
 # Back up + WIPE the node's full cluster identity (recoverable: moved
 # aside, never rm'd). Echoes the backup dir on stdout so the caller can
 # roll back. Keeps the baked k3s binary + the airgap image tarballs
@@ -343,8 +357,7 @@ backup_and_wipe_identity() {
     # creation block until flannel writes the new subnet, so every pod
     # lands on the correct CIDR. Host-local IPAM allocations cleared too.
     # Regenerated network state — not backed up.
-    rm -f "$FLANNEL_SUBNET_ENV" 2>/dev/null || true
-    rm -rf "$CNI_NETWORKS_DIR" 2>/dev/null || true
+    drop_pod_network_state
     log "wiped cluster identity → $bak (k3s binary + airgap images kept)"
     _prune_identity_backups
     # Only this backup keeps its image store: the join or leave that set
@@ -1138,18 +1151,82 @@ do_leave() {
     exit 1
 }
 
+# #6514: k3s's own mark that its etcd member is gone, for the times k3s did not
+# write it. Only for the member the answer was about: k3s restarts itself
+# (Restart=always), can have joined again since, and a new member has a new name.
+mark_member_removed() {
+    local now
+    now="$(sed -n 's/^name:[[:space:]]*//p' "$ETCD_CONFIG_FILE" 2>/dev/null | head -n 1)"
+    if [ "$now" != "$1" ]; then
+        log "REJOIN: this node's etcd member is ${now:-not set up yet} now, no longer $1"
+        return 0
+    fi
+    [ ! -e "$ETCD_TOMBSTONE" ] || return 0
+    log "REJOIN: the cluster removed this node's etcd member $1 and k3s left no tombstone; writing it"
+    : > "$ETCD_TOMBSTONE" && chmod 0600 "$ETCD_TOMBSTONE" \
+        || log "REJOIN: could not write $ETCD_TOMBSTONE"
+}
+
+# #6514: the way back in for a member that Fleet's Replace removed.
+#
+# etcd tells such a node that its member is gone, and k3s needs one more start
+# to join as a new member: it finds its tombstone, moves its old datastore
+# aside itself and takes a new member name. Nothing gave it that start, and
+# when etcd's own main loop was first to read the error, k3s had written no
+# tombstone and every start ran the removed member again. A row that was
+# promoted again stayed `joining` for good.
+#
+# The runner asks spatium-etcd-evict, which answers yes only when etcd told
+# this node that its member was removed AND the seed, asked now, lists no member
+# of this node. The seed's firewall closes to a removed node in the second of
+# the removal and opens when the row is promoted, so a node nobody promoted
+# gets no more than the tombstone k3s owed it, and a member the seed still
+# lists gets nothing.
+#
+# Nothing of this node is wiped here. The join drop-in, the bootstrap manifests
+# set aside and the sidecar stay: the node is on its way back into the same
+# cluster. The supervisor then finds the join order in its heartbeat, and the
+# join runner sees the node Ready and settles it (#1052, #1903).
+do_rejoin() {
+    local name rc=0
+    name="$("$ETCD_EVICT" --member-removed 2>/dev/null)" || rc=$?
+    [ -n "$name" ] || exit 0
+    # A demote removes this node's member too, and then wipes the node (do_leave).
+    # Its trigger is there from before the removal until the wipe is done, so
+    # looking after the answer cannot miss it.
+    [ ! -e "$LEAVE_TRIGGER" ] || exit 0
+    if [ "$rc" != 0 ]; then
+        # Not let in yet. The line in k3s's log that said so can be gone by then.
+        mark_member_removed "$name"
+        exit 0
+    fi
+    log "REJOIN: the cluster removed this node's etcd member $name and lets this node in again. Restarting k3s, which joins as a new member (#6514)"
+    systemctl stop k3s || true
+    mark_member_removed "$name"
+    # As after a reboot: no pod of the old membership, and no address of it.
+    clean_k3s_runtime
+    drop_pod_network_state
+    # k3s is up only once it has joined, which can take minutes, and systemd
+    # restarts it. The timer looks again.
+    systemctl start --no-block k3s || log "REJOIN: systemctl start k3s failed (rc=$?)"
+    exit 0
+}
+
 # Sourced as a library by appliance/tests/ — expose the helpers without
 # running (or gating on) the destructive dispatch below.
 if [ "${SPATIUM_CLUSTER_JOIN_LIB:-}" = "1" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# The timer asks on every appliance: say nothing on one that joined nobody.
+[ "$MODE" != rejoin ] || node_was_cluster_member || exit 0
 require_appliance
 case "$MODE" in
     join)  do_join ;;
     leave) do_leave ;;
+    rejoin) do_rejoin ;;
     *)
-        log "usage: spatium-cluster-join join|leave (got: '${MODE}')"
+        log "usage: spatium-cluster-join join|leave|rejoin (got: '${MODE}')"
         exit 2
         ;;
 esac

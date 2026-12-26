@@ -1,0 +1,13 @@
+[Unit]
+Description=Look whether a replaced node may rejoin the control plane (#6514)
+Documentation=https://github.com/spatiumnorth/spatiumddi/issues/6514
+ConditionKernelCommandLine=!boot=live
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=30s
+# The default accuracy is one minute, which would make this up to 90 s.
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
