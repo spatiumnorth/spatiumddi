@@ -5,27 +5,35 @@ Three sources behind one shared canonical IR + commit pipeline:
 * ``/dhcp/import/kea/{preview,commit}``  — Kea JSON file upload
 * ``/dhcp/import/windows/{servers,preview,commit}`` — Windows DHCP live pull
 * ``/dhcp/import/isc/{preview,commit}``  — ISC dhcpd.conf file upload
+* ``/dhcp/import/runs`` — how each commit is going, and how it ended (#6152)
 
 The split between preview (multipart upload / live pull) and commit
 (JSON body carrying the previewed plan) means we don't re-upload /
 re-pull on commit. The operator-edited per-scope conflict actions +
 IPAM linkage choices ride in the commit body, so the server stays
 stateless between the two calls.
+
+A commit answers with its result once it is done. With ``background`` set it
+answers 202 at once and runs on in this process, to be followed at
+``/dhcp/import/runs/{run_id}``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 import structlog
 from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.api.deps import DB, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthRoute
-from app.core.agent_wake import collect_wake, dhcp_group_channel
+from app.core.agent_wake import collect_wake, collecting_wakes, dhcp_group_channel
+from app.models.auth import User
 from app.models.dhcp import DHCPServer
 from app.services.api_token_scopes import read_only_post, token_write
 from app.services.dhcp.option_validation import canonical_domain_options
@@ -45,6 +53,7 @@ from app.services.dhcp_import import (
     parse_isc_config,
     parse_kea_config,
     parse_windows_dhcp_server,
+    runs,
 )
 from app.services.dhcp_import.canonical import (
     ConflictAction,
@@ -55,6 +64,7 @@ from app.services.dhcp_import.canonical import (
     ImportPreview,
     ScopeConflict,
 )
+from app.services.dns.sync_job import SyncJobStoreUnavailable
 
 logger = structlog.get_logger(__name__)
 # Every body route here checks the login from the request headers before
@@ -161,6 +171,8 @@ class CommitIn(BaseModel):
     # Keyed by canonical scope CIDR. Scopes the operator left untouched
     # default to skip-on-conflict / create-otherwise.
     conflict_actions: dict[str, ConflictDecision] = Field(default_factory=dict)
+    # #6152 — answer 202 with the run at once, instead of the result when done.
+    background: bool = False
     # #6197 — true enables each scope as the source has it; false creates it
     # disabled (an overwritten scope then keeps its current state). Unset:
     # false for windows_dhcp, true for kea and isc_dhcp.
@@ -193,6 +205,9 @@ class CommitScopeOut(BaseModel):
     error: str | None = None
     addresses_kept: list[str] = Field(default_factory=list)
     addresses_freed: list[str] = Field(default_factory=list)
+    addresses_removed: list[str] = Field(default_factory=list)
+    pools_removed: int = 0
+    reservations_removed: int = 0
     is_active: bool | None = None
 
 
@@ -208,6 +223,46 @@ class CommitOut(BaseModel):
     total_subnets_created: int
     total_pools_created: int
     total_reservations_created: int
+    total_addresses_removed: int = 0
+
+
+class ImportRunOut(BaseModel):
+    """One commit, running or ended."""
+
+    run_id: str
+    status: Literal["running", "succeeded", "completed_with_errors", "failed"]
+    source: Literal["kea", "windows_dhcp", "isc_dhcp"]
+    target_group_id: uuid.UUID
+    requested_by: str
+    created_at: str
+    finished_at: str | None = None
+    scopes_total: int
+    scopes_done: int
+    current_scope: str | None = None
+    reservations_total: int
+    reservations_done: int
+    error: str | None = None
+    # Set once it has ended without failing outright; the list leaves it out.
+    result: CommitOut | None = None
+
+
+def _run_out(job: dict[str, Any], *, with_result: bool = True) -> ImportRunOut:
+    return ImportRunOut(
+        run_id=job["job_id"],
+        status=job["status"],
+        source=job["source"],
+        target_group_id=job["group_id"],
+        requested_by=job["requested_by"],
+        created_at=job["created_at"],
+        finished_at=job["finished_at"],
+        scopes_total=job["scopes_total"],
+        scopes_done=job["scopes_done"],
+        current_scope=job["current_scope"],
+        reservations_total=job["reservations_total"],
+        reservations_done=job["reservations_done"],
+        error=job["error"],
+        result=job["result"] if with_result else None,
+    )
 
 
 # ── Conversion helpers (canonical IR ↔ Pydantic) ─────────────────────
@@ -308,6 +363,9 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
                 error=s.error,
                 addresses_kept=list(s.addresses_kept),
                 addresses_freed=list(s.addresses_freed),
+                addresses_removed=list(s.addresses_removed),
+                pools_removed=s.pools_removed,
+                reservations_removed=s.reservations_removed,
                 is_active=s.is_active,
             )
             for s in r.scopes
@@ -321,6 +379,7 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
         total_subnets_created=r.total_subnets_created,
         total_pools_created=r.total_pools_created,
         total_reservations_created=r.total_reservations_created,
+        total_addresses_removed=r.total_addresses_removed,
     )
 
 
@@ -340,33 +399,26 @@ def _actions(body: CommitIn) -> dict[str, ConflictAction]:
     return {cidr: decision.action for cidr, decision in body.conflict_actions.items()}
 
 
-async def _run_commit(
-    db: DB, current_user: SuperAdmin, body: CommitIn, *, source: str
+async def _commit(
+    db: DB, current_user: User, body: CommitIn, *, source: str, run: runs.ImportRun | None
 ) -> CommitOut:
-    if body.plan.source != source:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Plan source mismatch: endpoint={source} plan={body.plan.source}",
-        )
     preview = _preview_from_pydantic(body.plan)
-    try:
-        result = await commit_import(
-            db,
-            preview=preview,
-            target_group_id=body.target_group_id,
-            ipam_space_id=body.ipam_space_id,
-            ipam_block_id=body.ipam_block_id,
-            conflict_actions=_actions(body),
-            current_user=current_user,
-            enable_scopes=body.enable_scopes,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+    result = await commit_import(
+        db,
+        preview=preview,
+        target_group_id=body.target_group_id,
+        ipam_space_id=body.ipam_space_id,
+        ipam_block_id=body.ipam_block_id,
+        conflict_actions=_actions(body),
+        current_user=current_user,
+        progress=run,
+        enable_scopes=body.enable_scopes,
+    )
     # A commit creates scopes (+ optional subnets) under the target
     # group — wake that group's parked agent long-polls so the new
-    # config converges immediately (the wake_publishing dependency
-    # flushes this after commit). All three sources (kea / isc /
-    # windows) funnel through here, so this covers them all.
+    # config converges immediately (the open wake collector, the request's
+    # or the background run's, flushes this after commit). All three sources
+    # (kea / isc / windows) funnel through here, so this covers them all.
     collect_wake(dhcp_group_channel(body.target_group_id))
     logger.info(
         "dhcp_import_commit",
@@ -381,6 +433,109 @@ async def _run_commit(
         user=current_user.display_name,
     )
     return _commit_result_to_pydantic(result)
+
+
+async def _start_run(current_user: User, body: CommitIn, *, source: str) -> runs.ImportRun:
+    """Claim the import and open its record; 409 while the same one runs."""
+    plan = body.plan
+    try:
+        return await runs.ImportRun.start(
+            group_id=body.target_group_id,
+            source=source,
+            scope_keys=[s.subnet_cidr for s in plan.scopes]
+            or [c.name for c in plan.client_classes],
+            reservations_total=sum(len(s.reservations) for s in plan.scopes),
+            requested_by=current_user.display_name,
+        )
+    except runs.ImportRunBusy as exc:
+        running = exc.run or {}
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This import is already running"
+                + (
+                    f" (started by {running['requested_by']} at {running['created_at']}; "
+                    f"follow it at GET /dhcp/import/runs/{running['job_id']})"
+                    if running
+                    else ""
+                )
+                + ". It was not started a second time; wait for it to finish."
+            ),
+        )
+
+
+def _safe_run_error(exc: BaseException) -> str:
+    """Why a whole run failed. Only the commit's own refusals carry their text:
+    anything else may hold SQL."""
+    if isinstance(exc, ValueError):
+        return str(exc)
+    if isinstance(exc, asyncio.CancelledError):
+        return runs.INTERRUPTED
+    return (
+        "the import stopped on an internal error. Scopes it had already written are "
+        "kept; see the api log, then run the preview again."
+    )
+
+
+# The running background commits; asyncio keeps only weak references to tasks.
+_background: set[asyncio.Task[None]] = set()
+
+
+async def _commit_in_background(
+    run: runs.ImportRun, user_id: uuid.UUID, body: CommitIn, *, source: str
+) -> None:
+    try:
+        async with collecting_wakes(), runs.session_factory() as db:
+            user = await db.get(User, user_id)
+            if user is None:
+                raise ValueError("the user who started this import no longer exists")
+            out = await _commit(db, user, body, source=source, run=run)
+    except BaseException as exc:
+        logger.warning("dhcp_import_run_failed", run_id=run.job["job_id"], exc_info=True)
+        await run.fail(_safe_run_error(exc))
+        if not isinstance(exc, Exception):
+            raise
+    else:
+        await run.finish(out.model_dump(mode="json"))
+
+
+async def _run_commit(
+    db: DB, current_user: SuperAdmin, body: CommitIn, *, source: str
+) -> CommitOut | JSONResponse:
+    if body.plan.source != source:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Plan source mismatch: endpoint={source} plan={body.plan.source}",
+        )
+    run: runs.ImportRun | None = None
+    try:
+        run = await _start_run(current_user, body, source=source)
+    except SyncJobStoreUnavailable as exc:
+        if body.background:
+            raise HTTPException(
+                status_code=503,
+                detail="Cannot follow a background import: Redis is not reachable.",
+            )
+        # The caller waits for the result, so it needs no record to follow.
+        logger.warning("dhcp_import_run_store_unavailable", error=str(exc))
+
+    if body.background and run is not None:
+        task = asyncio.create_task(_commit_in_background(run, current_user.id, body, source=source))
+        _background.add(task)
+        task.add_done_callback(_background.discard)
+        return JSONResponse(status_code=202, content=_run_out(run.job).model_dump(mode="json"))
+
+    try:
+        out = await _commit(db, current_user, body, source=source, run=run)
+    except BaseException as exc:
+        if run is not None:
+            await run.fail(_safe_run_error(exc))
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=422, detail=str(exc))
+        raise
+    if run is not None:
+        await run.finish(out.model_dump(mode="json"))
+    return out
 
 
 async def _attach_conflicts(
@@ -417,6 +572,40 @@ async def _attach_conflicts(
     )
 
 
+_STARTED: dict[int | str, dict[str, Any]] = {202: {"model": ImportRunOut}}
+
+
+# ── Runs ─────────────────────────────────────────────────────────────
+
+
+@router.get("/runs", response_model=list[ImportRunOut])
+async def list_runs(_: SuperAdmin) -> list[ImportRunOut]:
+    """The recent commits, newest first, so a page that did not start one (or
+    was reloaded) finds it. Without their results."""
+    store = runs.ImportRunStore()
+    try:
+        jobs = await store.recent()
+    except SyncJobStoreUnavailable:
+        raise HTTPException(status_code=503, detail="Redis is not reachable.")
+    finally:
+        await store.aclose()
+    return [_run_out(job, with_result=False) for job in jobs]
+
+
+@router.get("/runs/{run_id}", response_model=ImportRunOut)
+async def get_run(run_id: str, _: SuperAdmin) -> ImportRunOut:
+    store = runs.ImportRunStore()
+    try:
+        job = await store.load_current(run_id)
+    except SyncJobStoreUnavailable:
+        raise HTTPException(status_code=503, detail="Redis is not reachable.")
+    finally:
+        await store.aclose()
+    if job is None:
+        raise HTTPException(status_code=404, detail="No such import run.")
+    return _run_out(job)
+
+
 # ── Kea endpoints ────────────────────────────────────────────────────
 
 
@@ -450,8 +639,10 @@ async def kea_preview(
     return _preview_to_pydantic(preview)
 
 
-@router.post("/kea/commit", response_model=CommitOut)
-async def kea_commit(current_user: SuperAdmin, db: DB, body: CommitIn = Body(...)) -> CommitOut:
+@router.post("/kea/commit", response_model=CommitOut, responses=_STARTED)
+async def kea_commit(
+    current_user: SuperAdmin, db: DB, body: CommitIn = Body(...)
+) -> CommitOut | JSONResponse:
     return await _run_commit(db, current_user, body, source="kea")
 
 
@@ -486,8 +677,10 @@ async def isc_preview(
     return _preview_to_pydantic(preview)
 
 
-@router.post("/isc/commit", response_model=CommitOut)
-async def isc_commit(current_user: SuperAdmin, db: DB, body: CommitIn = Body(...)) -> CommitOut:
+@router.post("/isc/commit", response_model=CommitOut, responses=_STARTED)
+async def isc_commit(
+    current_user: SuperAdmin, db: DB, body: CommitIn = Body(...)
+) -> CommitOut | JSONResponse:
     return await _run_commit(db, current_user, body, source="isc_dhcp")
 
 
@@ -572,6 +765,8 @@ async def windows_preview(
     return out
 
 
-@router.post("/windows/commit", response_model=CommitOut)
-async def windows_commit(current_user: SuperAdmin, db: DB, body: CommitIn = Body(...)) -> CommitOut:
+@router.post("/windows/commit", response_model=CommitOut, responses=_STARTED)
+async def windows_commit(
+    current_user: SuperAdmin, db: DB, body: CommitIn = Body(...)
+) -> CommitOut | JSONResponse:
     return await _run_commit(db, current_user, body, source="windows_dhcp")

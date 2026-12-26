@@ -49,7 +49,7 @@ DELEGATES: dict[tuple[str, str], str] = {
         "app.services.dhcp.reprovision.commit_reprovision"
     ),
     **{
-        ("POST", f"/api/v1/dhcp/import/{src}/commit"): "app.api.v1.dhcp_import.router._run_commit"
+        ("POST", f"/api/v1/dhcp/import/{src}/commit"): "app.api.v1.dhcp_import.router._commit"
         for src in ("kea", "isc", "windows")
     },
 }

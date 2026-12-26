@@ -1,0 +1,3 @@
+### Fixed
+
+- A large DHCP import no longer shows an error while it is still running: the page commits in the background, shows progress, and lists recent imports with how each ended, also after a reload or for another administrator. Starting the same import again while it runs is refused. A change that waits on a zone or subnet the import holds is told so instead of reporting a database fault, the preview warns about a large scope, an Overwrite result and its audit entry count what was deleted, and a scope that fails on a timeout or on a scope created meanwhile gives that reason ([#6152](https://github.com/spatiumnorth/spatiumddi/issues/6152)).

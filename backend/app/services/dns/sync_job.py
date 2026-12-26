@@ -135,7 +135,24 @@ def new_job(
 
 
 class SyncJobStore:
-    """One Redis client for the life of the caller; ``aclose()`` it."""
+    """One Redis client for the life of the caller; ``aclose()`` it.
+
+    Also the base of the DHCP import's run store
+    (:mod:`app.services.dhcp_import.runs`), which sets its own key prefixes.
+    """
+
+    active_prefix = ACTIVE_PREFIX
+    job_prefix = JOB_PREFIX
+
+    def claim_key(self, job: dict[str, Any]) -> str:
+        """What a job's claim is taken on: the group."""
+        return str(job["group_id"])
+
+    def stale_error(self, status: str) -> str:
+        """Why a job left ``running`` / ``queued`` with no live claim failed."""
+        if status == RUNNING:
+            return "the worker running this sync stopped before it finished; start the sync again"
+        return "no worker picked this sync up; start the sync again"
 
     def __init__(self) -> None:
         self._client: Any = make_async_redis(
@@ -157,7 +174,7 @@ class SyncJobStore:
         Returns ``None`` when ``job_id`` holds it (freshly taken, or already
         its own: a redelivered task), else the id of the job that does.
         """
-        key = ACTIVE_PREFIX + str(group_id)
+        key = self.active_prefix + str(group_id)
         try:
             if await self._client.set(key, job_id, nx=True, ex=QUEUED_TTL_S):
                 return None
@@ -173,7 +190,7 @@ class SyncJobStore:
         ``<job id>:<token>``). ``None`` when taken, else the holder's value."""
         try:
             got = await self._client.eval(
-                _TAKE, 1, ACTIVE_PREFIX + str(group_id), job_id, owner, RUNNING_TTL_S
+                _TAKE, 1, self.active_prefix + str(group_id), job_id, owner, RUNNING_TTL_S
             )
         except Exception as exc:  # noqa: BLE001
             raise SyncJobStoreUnavailable(str(exc)) from exc
@@ -184,7 +201,7 @@ class SyncJobStore:
         Redis could not be asked (retried on the next beat)."""
         try:
             got = await self._client.eval(
-                _EXTEND, 1, ACTIVE_PREFIX + str(group_id), owner, RUNNING_TTL_S
+                _EXTEND, 1, self.active_prefix + str(group_id), owner, RUNNING_TTL_S
             )
         except Exception as exc:  # noqa: BLE001 — retried on the next beat
             logger.warning("dns_sync_claim_extend_failed", error=str(exc))
@@ -193,14 +210,14 @@ class SyncJobStore:
 
     async def release(self, group_id: uuid.UUID | str, owner: str) -> None:
         try:
-            await self._client.eval(_RELEASE_IF_OWNER, 1, ACTIVE_PREFIX + str(group_id), owner)
+            await self._client.eval(_RELEASE_IF_OWNER, 1, self.active_prefix + str(group_id), owner)
         except Exception as exc:  # noqa: BLE001 — lapses on its own TTL
             logger.warning("dns_sync_claim_release_failed", error=str(exc))
 
     async def holder(self, group_id: uuid.UUID | str) -> str | None:
         """The job id holding the group's claim, or None."""
         try:
-            value = await self._client.get(ACTIVE_PREFIX + str(group_id))
+            value = await self._client.get(self.active_prefix + str(group_id))
         except Exception as exc:  # noqa: BLE001
             raise SyncJobStoreUnavailable(str(exc)) from exc
         return claim_job_id(str(value)) if value else None
@@ -217,26 +234,22 @@ class SyncJobStore:
         job = await self.load(job_id)
         if job is None or job.get("status") not in (QUEUED, RUNNING):
             return job
-        if await self.holder(job["group_id"]) == job_id:
+        if await self.holder(self.claim_key(job)) == job_id:
             return job
         stale = dict(job)
         stale["status"] = FAILED
-        stale["error"] = (
-            "the worker running this sync stopped before it finished; start the sync again"
-            if job["status"] == RUNNING
-            else "no worker picked this sync up; start the sync again"
-        )
+        stale["error"] = self.stale_error(job["status"])
         return stale
 
     async def save(self, job: dict[str, Any]) -> None:
         try:
-            await self._client.set(JOB_PREFIX + job["job_id"], json.dumps(job), ex=JOB_TTL_S)
+            await self._client.set(self.job_prefix + job["job_id"], json.dumps(job), ex=JOB_TTL_S)
         except Exception as exc:  # noqa: BLE001
             raise SyncJobStoreUnavailable(str(exc)) from exc
 
     async def load(self, job_id: str) -> dict[str, Any] | None:
         try:
-            raw = await self._client.get(JOB_PREFIX + job_id)
+            raw = await self._client.get(self.job_prefix + job_id)
         except Exception as exc:  # noqa: BLE001
             raise SyncJobStoreUnavailable(str(exc)) from exc
         if raw is None:
