@@ -413,6 +413,16 @@ above. Such a push run uploads
 `backend-skipped-tested-in-merge-queue-attempt-<n>`, and the release gate
 accepts the `merge_group` run itself as the full run of the tagged commit.
 
+A **release branch** has a merge queue of its own, so a push to
+`release/X.Y.Z` skips the shards in the same way, on a run from
+`gh-readonly-queue/release/X.Y.Z/` only. The PR-head path is for `main` only,
+and the release gate still accepts only the queue of `main`.
+
+In a merge group the `changes` job also runs `ruff check` before the shards
+start. Two PRs that each pass can break each other, for example when one
+removes a name that the other starts to use; the group then fails in a minute
+instead of after the whole suite.
+
 ### What a new endpoint needs
 
 Per [`CONTRIBUTING.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/CONTRIBUTING.md), every new API endpoint needs

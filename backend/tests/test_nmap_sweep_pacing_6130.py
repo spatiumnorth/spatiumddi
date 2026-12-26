@@ -228,7 +228,13 @@ async def test_a_scan_cancelled_while_waiting_sends_nothing(
     sweep_budget.get_budget().take(sweep_budget.TABLE_SHARE, 600.0)
     scan_id = await _queue(db_session, "10.63.0.0/22")
     task = asyncio.create_task(runner.run_scan(scan_id))
-    await asyncio.sleep(1.0)
+    # Until it says that it waits, not for a fixed second: a busy runner had not
+    # started it by then, and it was cancelled before it ever waited.
+    deadline = time.monotonic() + 30
+    while "Waiting for room" not in ((await _scan(db_session, scan_id)).raw_stdout or ""):
+        assert time.monotonic() < deadline
+        await db_session.rollback()
+        await asyncio.sleep(0.05)
 
     await db_session.execute(
         update(NmapScan).where(NmapScan.id == scan_id).values(status="cancelled")
