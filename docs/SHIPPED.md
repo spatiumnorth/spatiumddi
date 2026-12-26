@@ -326,10 +326,11 @@ Mirrors CLAUDE.md's three mixed sections:
   element and emits a `hosts[]` list when more than one
   responded — single-host fields stay populated for backward
   compat. Celery task on the `default` queue, SSE endpoint at
-  `GET /api/v1/nmap/scans/{id}/stream`. SSE auth uses
-  `?token=<...>` because EventSource can't set Authorization
-  headers; the router has no global `Depends(get_current_user)`
-  because that would 401 before the query-token resolver runs
+  `GET /api/v1/nmap/scans/{id}/stream`. The console reads it with
+  `fetch()` and sends `Authorization: Bearer` (#400); `?token=<...>`
+  is still accepted from older clients, and is masked in the access
+  logs. The router has no global `Depends(get_current_user)`
+  because that would 401 before the stream's own token resolver runs
   (each non-SSE endpoint declares its own permission dep).
   Bulk operations on the history surface:
   `POST /nmap/scans/bulk-delete` (cap 500; per-row policy

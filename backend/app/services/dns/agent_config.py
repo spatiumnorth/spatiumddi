@@ -22,6 +22,7 @@ import hashlib
 import json
 import secrets
 import tempfile
+import uuid
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -36,7 +37,9 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.types import UserDefinedType
 
 from app.config import settings
+from app.core.blocklist_names import max_rendered_length, render_name
 from app.core.crypto import decrypt_str
+from app.core.dns_names import MAX_NAME_LEN
 from app.drivers.dns.base import TsigKey
 from app.models.appliance import ApplianceCertificate
 from app.models.dns import (
@@ -117,6 +120,7 @@ from app.services.dns_blocklist import (
     effective_lists_for_view,
     exception_domains,
     has_entries,
+    log_skipped,
     stream_entries,
 )
 
@@ -695,6 +699,8 @@ class _StreamedEntries:
     hasher: Any = None
     # #4040 — the server's agent reads packed runs of entries.
     pack: bool = False
+    # #6418 — the longest entry that fits under this zone's name.
+    max_len: int = MAX_NAME_LEN
 
 
 @dataclass(frozen=True)
@@ -821,6 +827,7 @@ async def _stream_zone_entries(
     write: Callable[[bytes], None],
     pack: bool = False,
     content_hash: Callable[[bytes], None] | None = None,
+    max_len: int = MAX_NAME_LEN,
 ) -> None:
     """Write one RPZ zone's ``entries`` list, a batch at a time: into the ETag
     hashes as ``json.dumps`` with ``_ETAG_JSON`` would serialise it, and into
@@ -846,7 +853,7 @@ async def _stream_zone_entries(
     # list's server-side cursor now, on this connection, rather than leave it
     # to the event loop's async-generator finaliser after the caller has
     # already rolled the session back or reused it.
-    async with aclosing(stream_entries(db, lists, BLOCKLIST_RENDER_BATCH)) as batches:
+    async with aclosing(stream_entries(db, lists, BLOCKLIST_RENDER_BATCH, max_len)) as batches:
         async for batch in batches:
             items = [_entry_dict(*entry) for entry in batch]
             if content_hash is not None and items:
@@ -1179,6 +1186,7 @@ async def encode_bundle_body(db: AsyncSession, server: DNSServer) -> EncodedBody
                 writer.write,
                 zone.pack,
                 zone.hasher.update if zone.hasher is not None else None,
+                zone.max_len,
             )
 
         structural_hash.update(structural_parts[n])
@@ -1949,11 +1957,27 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # Blocklists: one RPZ zone per view (if any) + one group-level zone.
     # Each assembled list has its entries resolved against view/group scope
     # with exceptions already applied by `build_effective_for_{view,group}`.
-    def _entries_payload(eff_entries: list[Any]) -> list[dict[str, Any]]:
-        return [
-            _entry_dict(e.domain, e.action, e.block_mode, e.target, e.is_wildcard, e.sinkhole_ip)
-            for e in eff_entries
-        ]
+    def _entries_payload(eff_entries: list[Any], rpz_zone_name: str) -> list[dict[str, Any]]:
+        # #6418 — as ``stream_entries`` does: a row named could not load is
+        # left out, and logged per list.
+        max_len = max_rendered_length(rpz_zone_name)
+        out: list[dict[str, Any]] = []
+        skipped: dict[tuple[uuid.UUID, str], list[str]] = {}
+        for e in eff_entries:
+            name = render_name(e.domain, max_len)
+            if name is None:
+                skipped.setdefault((e.list_id, e.list_name), []).append(e.domain)
+                continue
+            out.append(
+                _entry_dict(name, e.action, e.block_mode, e.target, e.is_wildcard, e.sinkhole_ip)
+            )
+        for (list_id, list_name), rows in skipped.items():
+            log_skipped(list_id, list_name, rows, len(rows))
+        return out
+
+    def _exceptions_payload(exceptions: set[str], rpz_zone_name: str) -> list[str]:
+        max_len = max_rendered_length(rpz_zone_name)
+        return sorted(e for e in exceptions if len(e) <= max_len)
 
     # ── Catalog zones (RFC 9432) ──
     # When the group has the feature toggled on, the group's primary
@@ -2029,7 +2053,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         if not lists or not await has_entries(db, lists):
             return False
         mark = _placeholder()
-        exceptions = sorted(await exception_domains(db, lists))
+        exceptions = _exceptions_payload(await exception_domains(db, lists), rpz_zone_name)
         zone_dict: dict[str, Any] = {
             "rpz_zone_name": rpz_zone_name,
             "entries": mark,
@@ -2043,9 +2067,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 hash_mark=_placeholder(),
                 hasher=_rpz_hasher(rpz_zone_name, exceptions),
                 pack=packs,
+                max_len=max_rendered_length(rpz_zone_name),
             )
             if rpz_hashes
-            else _StreamedEntries(mark=mark, lists=lists, pack=packs)
+            else _StreamedEntries(
+                mark=mark, lists=lists, pack=packs, max_len=max_rendered_length(rpz_zone_name)
+            )
         )
         if zone.hash_mark is not None:
             zone_dict[RPZ_CONTENT_HASH_KEY] = zone.hash_mark
@@ -2088,8 +2115,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                     _hashed(
                         {
                             "rpz_zone_name": f"spatium-blocklist-{v.name}.rpz.",
-                            "entries": _entries_payload(eff_v.entries),
-                            "exceptions": sorted(eff_v.exceptions),
+                            "entries": _entries_payload(
+                                eff_v.entries, f"spatium-blocklist-{v.name}.rpz."
+                            ),
+                            "exceptions": _exceptions_payload(
+                                eff_v.exceptions, f"spatium-blocklist-{v.name}.rpz."
+                            ),
                             # Issue #24 — when views exist, RPZ zones + the
                             # response-policy directive must live INSIDE the
                             # owning view block, not at global options scope.
@@ -2117,8 +2148,10 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                     _hashed(
                         {
                             "rpz_zone_name": "spatium-blocklist.rpz.",
-                            "entries": _entries_payload(eff_g.entries),
-                            "exceptions": sorted(eff_g.exceptions),
+                            "entries": _entries_payload(eff_g.entries, "spatium-blocklist.rpz."),
+                            "exceptions": _exceptions_payload(
+                                eff_g.exceptions, "spatium-blocklist.rpz."
+                            ),
                             # Group-level blocklist. ``view_name=None`` marks
                             # it global: the single RPZ with no views, or
                             # (#1706) the fallback for a view with no zone of

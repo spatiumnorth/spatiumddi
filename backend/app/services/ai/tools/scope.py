@@ -53,10 +53,14 @@ def token_subnet_ids(user: User) -> set[uuid.UUID] | None:
 def token_allows_zone(user: User, zone_id: object) -> bool:
     from app.core.permissions import token_scope_allows  # noqa: PLC0415
 
-    return token_scope_allows(user, "dns_zone", str(zone_id) if zone_id is not None else None)
+    return token_scope_allows(
+        user, "dns_zone", str(zone_id) if zone_id is not None else None, "read"
+    )
 
 
 def token_allows_subnet(user: User, subnet_id: object) -> bool:
     from app.core.permissions import token_scope_allows  # noqa: PLC0415
 
-    return token_scope_allows(user, "subnet", str(subnet_id) if subnet_id is not None else None)
+    return token_scope_allows(
+        user, "subnet", str(subnet_id) if subnet_id is not None else None, "read"
+    )

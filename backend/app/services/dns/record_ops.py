@@ -2170,6 +2170,57 @@ async def push_records_restore(
     return await enqueue_record_ops_batch(db, zone, ops)
 
 
+def _absolute_owner(name: str, origin: str) -> str:
+    """``name`` as a lowercase absolute name under ``origin``."""
+    n = name.strip().lower()
+    if n in ("", "@"):
+        return origin
+    return n if n.endswith(".") else f"{n}.{origin}"
+
+
+def _bind9_queue_order(zone_name: str, ops: list[dict[str, Any]]) -> list[int]:
+    """The order to queue one zone's ``ops`` in for a BIND9 agent (#6388), as
+    indexes into ``ops``.
+
+    named refuses an update that leaves an apex NS with no address in the zone,
+    and the agent sends an apex NS in a message of its own. So an apex NS goes
+    behind the addresses the same change adds, and ahead of the addresses it
+    removes. A CNAME that takes a removed address's name stays behind that
+    removal (named silently ignores a CNAME added beside an address). Every
+    other op, and a change that touches no apex NS, keeps its place.
+
+    Ops carry their final RRset by now (``stamp_rrsets_for_ops``), so an
+    address removal is one that leaves no member.
+    """
+    origin = zone_name.lower().rstrip(".") + "."
+    keys = [
+        (
+            str(o["record"].get("type") or "").upper(),
+            _absolute_owner(str(o["record"].get("name") or "@"), origin),
+        )
+        for o in ops
+    ]
+    apex_ns = [i for i, key in enumerate(keys) if key == ("NS", origin)]
+    if not apex_ns:
+        return list(range(len(ops)))
+
+    def _empties(o: dict[str, Any]) -> bool:
+        members = (o["record"].get("rrset") or {}).get("members")
+        return o["op"] == "delete" if members is None else not members
+
+    removed = {
+        owner for o, (rtype, owner) in zip(ops, keys) if rtype in ("A", "AAAA") and _empties(o)
+    }
+    after = [
+        i
+        for i, (o, (rtype, owner)) in enumerate(zip(ops, keys))
+        if owner in removed
+        and ((rtype in ("A", "AAAA") and _empties(o)) or (rtype == "CNAME" and o["op"] != "delete"))
+    ]
+    moved = {*apex_ns, *after}
+    return [*(i for i in range(len(ops)) if i not in moved), *apex_ns, *after]
+
+
 async def _fanout_agent_ops(
     db: AsyncSession,
     zone: DNSZone,
@@ -2241,10 +2292,14 @@ async def _fanout_agent_ops(
     # The row we hand back per op: the primary's if enabled, else the first
     # enabled agent's (``agent_servers`` is ordered is_primary DESC).
     returned = next((s for s in agent_servers if s.id == primary.id), agent_servers[0])
-    result: list[DNSRecordOp | None] = []
+    by_index: dict[int, DNSRecordOp] = {}
     rows: list[DNSRecordOp] = []
+    # #6388 — the rows go in the order BIND takes them; ``result`` stays in
+    # the caller's order.
+    bind_order = _bind9_queue_order(zone.name, ops)
     for srv in agent_servers:
-        for o in ops:
+        for i in bind_order if srv.driver == "bind9" else range(len(ops)):
+            o = ops[i]
             row = DNSRecordOp(
                 server_id=srv.id,
                 zone_id=zone.id,
@@ -2256,7 +2311,8 @@ async def _fanout_agent_ops(
             )
             rows.append(row)
             if srv.id == returned.id:
-                result.append(row)
+                by_index[i] = row
+    result: list[DNSRecordOp | None] = [by_index[i] for i in range(len(ops))]
     db.add_all(rows)
     await db.flush()
     # #358 — wake every agent in the group so they drain the queued ops on the
@@ -2316,14 +2372,8 @@ async def _republish_refused_apex_ns(
     """
     origin = zone.name.lower() if zone.name.endswith(".") else zone.name.lower() + "."
 
-    def _absolute(name: str) -> str:
-        n = name.strip().lower()
-        if n in ("", "@"):
-            return origin
-        return n if n.endswith(".") else f"{n}.{origin}"
-
     added = {
-        _absolute(str(o["record"].get("name") or "@"))
+        _absolute_owner(str(o["record"].get("name") or "@"), origin)
         for o in ops
         if o["op"] in ("create", "update")
         and str(o["record"].get("type") or "").upper() in ("A", "AAAA")
@@ -2346,7 +2396,7 @@ async def _republish_refused_apex_ns(
         .scalars()
         .all()
     )
-    targets = {_absolute(r.value) for r in apex_ns}
+    targets = {_absolute_owner(r.value, origin) for r in apex_ns}
     if not any(
         t in added or any(a.startswith("*.") and t.endswith(a[1:]) for a in added) for t in targets
     ):
@@ -2432,7 +2482,8 @@ async def enqueue_record_ops_batch(
     the singular ``enqueue_record_op`` arg shape.
 
     Returns one ``DNSRecordOp`` (or None on drop) per input op, in the
-    same order as ``ops``.
+    same order as ``ops``. A BIND9 agent may be queued them in another order
+    (``_bind9_queue_order``).
     """
     if not ops:
         return []
