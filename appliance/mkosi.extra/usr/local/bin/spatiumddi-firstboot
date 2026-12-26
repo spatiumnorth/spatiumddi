@@ -882,6 +882,13 @@ spec:
   chartContent: ${chart_b64}
   targetNamespace: spatium
   createNamespace: false
+  # #6605 — the supervisor of every node and the database operator. As for
+  # MetalLB below: never uninstalled over a refused run, and a field of the
+  # chart set by hand does not hold an upgrade's supervisor back. The two
+  # fields the seed writes on the operator's Deployment (#2240, #5682) stay:
+  # the chart does not set them.
+  failurePolicy: retry
+  forceConflicts: true
   valuesContent: |
     global:
       imageTag: ${SPATIUMDDI_VERSION}
@@ -2238,17 +2245,19 @@ pin_control_failure_policy() {
     pin_failure_policy spatium-control create
 }
 
-# #6605 — the same for the release that carries the DNS and DHCP servers and for
-# MetalLB. Under 'reinstall' one helm run that was refused (a field set by hand,
-# a value Kubernetes does not accept) uninstalled them on every node at once.
-# Their HelmCharts say 'retry', but a HelmChartConfig that an older release or an
-# operator created says 'reinstall', and that one counts. One that is not there
+# #6605 — the same for the release that carries the DNS and DHCP servers, for
+# MetalLB and for the bootstrap release. Under 'reinstall' one helm run that was
+# refused (a field set by hand, a value Kubernetes does not accept) uninstalled
+# them on every node at once. Their HelmCharts say 'retry', but a HelmChartConfig
+# that an older release or an operator created says 'reinstall' (a Rolling
+# Upgrade makes the bootstrap one), and that one counts. One that is not there
 # overrides nothing and is not created: it would be a helm run for nothing
 # (#1005). Not on a joined member, whose cluster's releases the seed governs.
 pin_existing_failure_policies() {
     node_is_cluster_member && return 0
     pin_failure_policy spatiumddi-appliance
     pin_failure_policy spatium-metallb
+    pin_failure_policy spatium-bootstrap
 }
 
 # pin_failure_policy NAME [create]: 'failurePolicy: retry' on the HelmChartConfig

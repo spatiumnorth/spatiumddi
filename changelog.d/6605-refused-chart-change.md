@@ -11,5 +11,6 @@
   itself. A field of a DNS or DHCP DaemonSet that somebody set by hand no
   longer blocks the next change either: helm takes it back, as it always
   did in the end. Both hold for MetalLB, and with it for the shared
-  addresses of a cluster, as well. APPLIANCE.md says how to see that a
-  change was refused.
+  addresses of a cluster, and for the supervisors and the database
+  operator as well. APPLIANCE.md says how to see that a change was
+  refused.

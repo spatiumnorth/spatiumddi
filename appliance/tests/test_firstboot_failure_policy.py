@@ -27,10 +27,11 @@ apiserver, under ``sh`` (dash on the appliance and on the CI runner):
   * a create that raced the supervisor's -> patched instead;
   * a patch that fails -> a WARN, never fatal.
 
-#6605: the DNS and DHCP servers' release (``spatiumddi-appliance``) and MetalLB's
-ran under ``reinstall``, so one refused helm run stopped them on every node at
-once. ``pin_existing_failure_policies`` pins their HelmChartConfigs too, and only
-those that are there.
+#6605: the DNS and DHCP servers' release (``spatiumddi-appliance``), MetalLB's and
+the bootstrap release (the supervisors, the database operator) ran under
+``reinstall``, so one refused helm run stopped them on every node at once.
+``pin_existing_failure_policies`` pins their HelmChartConfigs too, and only those
+that are there.
 
 HOW TO RUN (from the repo root or this directory):
     python3 -m pytest appliance/tests/test_firstboot_failure_policy.py -v
@@ -44,6 +45,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 SCRIPT = (
@@ -277,9 +279,9 @@ RETRY = '{"spec":{"failurePolicy":"retry"}}'
 def test_the_services_configs_of_an_older_release_are_pinned(tmp_path: Path) -> None:
     """A cluster from an older release: both Configs were created without a policy,
     and the CRD's ``reinstall`` in them overrides the HelmCharts' ``retry``."""
-    proc, patched, calls = _run_services(
-        tmp_path, {"spatiumddi-appliance": "reinstall", "spatium-metallb": "reinstall"})
-    assert patched == {"spatiumddi-appliance": RETRY, "spatium-metallb": RETRY}
+    others = ("spatiumddi-appliance", "spatium-metallb", "spatium-bootstrap")
+    proc, patched, calls = _run_services(tmp_path, dict.fromkeys(others, "reinstall"))
+    assert patched == dict.fromkeys(others, RETRY)
     assert "kube-system/spatiumddi-appliance (was 'reinstall')" in proc.stdout
     assert not any("spatium-control" in c for c in calls)
 
@@ -288,7 +290,7 @@ def test_a_services_config_that_is_not_there_is_not_created(tmp_path: Path) -> N
     """It overrides nothing, and creating it would be a helm run for nothing (#1005)."""
     proc, patched, calls = _run_services(tmp_path, {"spatium-metallb": "retry"})
     assert patched == {} and proc.stderr == ""
-    assert len(calls) == 2 and all(" get helmchartconfig " in c for c in calls)
+    assert len(calls) == 3 and all(" get helmchartconfig " in c for c in calls)
 
 
 def test_one_refused_pin_does_not_stop_the_other(tmp_path: Path) -> None:
@@ -302,7 +304,7 @@ def test_one_refused_pin_does_not_stop_the_other(tmp_path: Path) -> None:
 
 def test_the_services_pin_is_never_fatal_without_an_apiserver(tmp_path: Path) -> None:
     proc, patched, _ = _run_services(tmp_path, {"spatium-metallb": "reinstall"}, apierr=True)
-    assert patched == {} and proc.stderr.count("WARN: could not read HelmChartConfig") == 2
+    assert patched == {} and proc.stderr.count("WARN: could not read HelmChartConfig") == 3
 
 
 def test_a_joined_member_leaves_the_services_to_the_seed(tmp_path: Path) -> None:
@@ -310,15 +312,19 @@ def test_a_joined_member_leaves_the_services_to_the_seed(tmp_path: Path) -> None
     assert patched == {} and calls == []
 
 
-def test_the_metallb_helmchart_carries_the_policy_and_the_flag() -> None:
-    render = "_render_metallb_helmchart"
+@pytest.mark.parametrize(("render", "args", "name"), [
+    ("_render_metallb_helmchart", "Y2hhcnQ=", "spatium-metallb"),
+    ("_render_appliance_helmchart", "Y2hhcnQ= true false false true", "spatium-bootstrap"),
+])
+def test_firstboots_helmcharts_carry_the_policy_and_the_flag(render, args, name) -> None:
     proc = subprocess.run(
-        [SHELL, "-c", f"{_extract_function(render)}\n{render} Y2hhcnQ=\n"],
+        [SHELL, "-c", "SPATIUMDDI_VERSION=1 APPLIANCE_API_URL=http://api\n"
+                      f"{_extract_function(render)}\n{render} {args}\n"],
         capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stderr
     doc = yaml.safe_load(proc.stdout)
-    assert doc["metadata"]["name"] == "spatium-metallb"
+    assert doc["metadata"]["name"] == name
     assert doc["spec"]["failurePolicy"] == "retry" and doc["spec"]["forceConflicts"] is True
 
 
