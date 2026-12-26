@@ -10,7 +10,7 @@ import re
 import ssl
 import uuid
 from datetime import UTC, datetime
-from ipaddress import IPv4Network, IPv6Network, collapse_addresses, ip_network
+from ipaddress import IPv4Network, IPv6Network, collapse_addresses
 from typing import Any, ClassVar, Literal
 
 import structlog
@@ -33,6 +33,7 @@ from app.api.pre_body_auth import PreBodyAuthUploadRoute
 from app.api.stepup import require_operator_stepup
 from app.api.tenant_binding import tenant_aware
 from app.config import settings as _app_settings
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake
 from app.core.celery_dispatch import dispatch
 from app.core.config_text import has_control_chars, reject_control_chars
@@ -1472,15 +1473,13 @@ class SettingsUpdate(BaseModel):
         # validator below. Strip whitespace + drop empties.
         if v is None:
             return None
-        import ipaddress  # noqa: PLC0415
-
         cleaned: list[str] = []
         for entry in v:
             host = (entry or "").strip()
             if not host:
                 continue
             try:
-                ipaddress.ip_address(host)
+                parse_address(host, zone_ok=True)
             except ValueError as exc:
                 raise ValueError(f"invalid resolver IP: {entry!r}") from exc
             cleaned.append(host)
@@ -1559,7 +1558,7 @@ class SettingsUpdate(BaseModel):
             if not s:
                 continue
             try:
-                net = ip_network(s, strict=False)
+                net = parse_network(s)
             except ValueError as exc:
                 raise ValueError(f"invalid CIDR or host: {raw!r} ({exc})") from exc
             out.append(str(net))
@@ -1813,15 +1812,13 @@ class SettingsUpdate(BaseModel):
     def validate_resolvers(cls, v: list[str] | None) -> list[str] | None:
         if v is None:
             return None
-        import ipaddress
-
         cleaned: list[str] = []
         for entry in v:
             host = (entry or "").strip()
             if not host:
                 continue
             try:
-                ipaddress.ip_address(host)
+                parse_address(host, zone_ok=True)
             except ValueError as exc:
                 raise ValueError(f"Invalid resolver IP: {entry!r}") from exc
             cleaned.append(host)
@@ -1969,7 +1966,7 @@ class SettingsUpdate(BaseModel):
             if not s:
                 continue
             try:
-                net = ip_network(s, strict=False)
+                net = parse_network(s)
             except ValueError as exc:
                 raise ValueError(f"invalid CIDR or host: {raw!r} ({exc})") from exc
             out.append(str(net))
@@ -2016,7 +2013,7 @@ class SettingsUpdate(BaseModel):
             if not s:
                 continue
             try:
-                net = ip_network(s, strict=False)
+                net = parse_network(s)
             except ValueError as exc:
                 raise ValueError(f"invalid CIDR: {raw!r} ({exc})") from exc
             out.append(str(net))
@@ -2092,15 +2089,13 @@ class ResolverSettingsUpdate(BaseModel):
     def _valid_servers(cls, v: list[str] | None) -> list[str] | None:
         if v is None:
             return None
-        import ipaddress  # noqa: PLC0415
-
         cleaned: list[str] = []
         for entry in v:
             host = (entry or "").strip()
             if not host:
                 continue
             try:
-                ipaddress.ip_address(host)
+                parse_address(host, zone_ok=True)
             except ValueError as exc:
                 raise ValueError(f"invalid resolver IP: {entry!r}") from exc
             cleaned.append(host)
@@ -2322,14 +2317,14 @@ def _sources_widened(old: list[str], new: list[str]) -> bool:
     if not new:
         return True
     try:
-        held = [ip_network(o, strict=False) for o in old]
+        held = [parse_network(o) for o in old]
         merged: list[IPv4Network | IPv6Network] = [
             *collapse_addresses(n for n in held if isinstance(n, IPv4Network)),
             *collapse_addresses(n for n in held if isinstance(n, IPv6Network)),
         ]
         return any(
             not any(net.version == h.version and net.subnet_of(h) for h in merged)  # type: ignore[arg-type]
-            for net in (ip_network(x, strict=False) for x in new)
+            for net in (parse_network(x) for x in new)
         )
     except ValueError:
         return True

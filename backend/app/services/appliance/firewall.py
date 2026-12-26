@@ -35,6 +35,8 @@ from typing import Any
 
 import structlog
 
+from app.core.address_text import parse_network
+
 log = structlog.get_logger(__name__)
 
 
@@ -54,11 +56,14 @@ def _validated_cidrs(raw: list[Any]) -> list[str]:
         if not s:
             continue
         try:
-            net = ipaddress.ip_network(s, strict=False)
+            net = parse_network(s)
         except (ValueError, TypeError) as exc:
             log.warning("firewall.invalid_cidr", value=s, error=str(exc))
             continue
-        out.append(str(net))
+        # Built from the parsed bytes and prefix length, so nothing of the
+        # text as typed reaches the nft body.
+        address = ipaddress.ip_address(net.network_address.packed)
+        out.append(f"{address}/{net.prefixlen}")
     return out
 
 

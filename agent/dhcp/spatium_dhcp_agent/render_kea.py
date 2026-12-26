@@ -184,13 +184,40 @@ _DHCP4_ONLY_OPTION_NAMES: frozenset[str] = frozenset(
 )
 
 
+#: Kea option names whose data is a list of addresses.
+_ADDRESS_OPTION_NAMES = frozenset(
+    {"routers", "domain-name-servers", "ntp-servers", "dns-servers", "sntp-servers"}
+)
+
+
+def _without_zone_index(values: list[Any], where: str) -> list[str]:
+    """``values`` without any address that carries a zone index (``%...``).
+
+    Kea takes none here, and one it cannot read fails the whole config, so the
+    entry is left out and logged.
+    """
+    out: list[str] = []
+    for value in values:
+        if "%" in str(value):
+            _log.warning("kea_address_dropped_zone_index", where=where, value=str(value)[:80])
+            continue
+        out.append(str(value))
+    return out
+
+
+def _address_data(name: str, data: str) -> str:
+    if name not in _ADDRESS_OPTION_NAMES or "%" not in data:
+        return data
+    return ", ".join(_without_zone_index([v.strip() for v in data.split(",")], name))
+
+
 def _opt(name: str, value: Any) -> dict[str, Any]:
     """Build one Kea option-data entry."""
     if isinstance(value, list):
         data = ", ".join(str(v) for v in value)
     else:
         data = str(value)
-    entry: dict[str, Any] = {"name": name, "data": data}
+    entry: dict[str, Any] = {"name": name, "data": _address_data(name, data)}
     if name in _OPTION_CODES:
         entry["code"] = _OPTION_CODES[name]
         entry["space"] = "dhcp4"
@@ -233,7 +260,9 @@ def _options_from_mapping(options: dict[str, Any] | None) -> list[dict[str, Any]
         val = canon.get(name)
         if val in (None, "", []):
             continue
-        out.append(_opt(kea_name, val))
+        entry = _opt(kea_name, val)
+        if entry["data"]:
+            out.append(entry)
 
     # #858 — options addressed by raw code (``code:NN``), which is how phone
     # profiles and the importers carry a vendor option with no canonical name.
@@ -360,6 +389,9 @@ def _options_from_mapping_v6(options: dict[str, Any] | None) -> list[dict[str, A
             data = ", ".join(str(v) for v in val)
         else:
             data = str(val)
+        data = _address_data(_KEA_OPTION_NAMES_V6[key], data)
+        if not data:
+            return
         out.append({"name": _KEA_OPTION_NAMES_V6[key], "data": data})
 
     _put("dns-servers", options.get("dns_servers") or options.get("dns-servers"))
@@ -851,9 +883,9 @@ def _scope_to_subnet6(
     if scope.get("max_lease_time"):
         out["max-valid-lifetime"] = int(scope["max_lease_time"])
     _apply_lease_cache(out, scope)
-    relay = scope.get("relay_addresses")
+    relay = _without_zone_index(scope.get("relay_addresses") or [], "relay_addresses")
     if relay:
-        out["relay"] = {"ip-addresses": list(relay)}
+        out["relay"] = {"ip-addresses": relay}
     # #5063 — a subnet on one of the host's own links is bound to that
     # interface so direct clients (no relay) get it. A scope WITH relay
     # addresses is bound too: Kea consults ``interface`` only for a message
@@ -1098,9 +1130,9 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
     # Relay-agent matching (issue #337) — Kea selects this subnet for
     # packets whose giaddr is one of these relay IPs. Required for
     # subnets not directly attached to a centralized server.
-    relay = scope.get("relay_addresses")
+    relay = _without_zone_index(scope.get("relay_addresses") or [], "relay_addresses")
     if relay:
-        out["relay"] = {"ip-addresses": list(relay)}
+        out["relay"] = {"ip-addresses": relay}
     # #2731: the classes of the scope's own PXE profile, in the order the
     # control plane sent them. Rendered ``only-in-additional-list`` (see
     # ``render``), they are evaluated for the subnets that list them and no
