@@ -311,7 +311,7 @@ async def test_the_acknowledgement_is_found_across_reads() -> None:
     """The token may straddle two reads of psql's output."""
     token = b"spatium-replay-complete-" + b"ab" * 16
     reader = asyncio.StreamReader()
-    reader.feed_data(b"x" * (65536 - 10) + token[:10])
+    reader.feed_data(b"x" * (65536 - 10) + b"\n" + token[:10])
     reader.feed_data(token[10:] + b"\n")
     reader.feed_eof()
-    assert await restore._saw_token(reader, token)
+    assert (await restore._watch_replay(reader, b"before-commit", token)).finished

@@ -8,7 +8,7 @@ Two endpoints today, both superadmin-only:
 * ``POST /backup/restore`` — multipart upload (zip file +
   passphrase + confirmation phrase). Validates the archive, takes
   a pre-restore safety dump, replays the SQL via
-  ``psql --single-transaction``, returns a JSON outcome summary.
+  ``psql`` in one transaction, returns a JSON outcome summary.
 
 Phase 1b will add backup-target rows + scheduled remote
 destinations (S3 / SCP / Azure / etc.) under the same router
@@ -46,6 +46,7 @@ from app.services.backup import (
     build_backup_archive,
 )
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
+from app.services.backup.restore_audit import record_failed_restore
 from app.services.backup.sections import SECTIONS, SECTIONS_BY_KEY, also_restored_by_section
 
 # nginx admits up to 2 GiB on /api/v1/backup/ with request buffering off,
@@ -412,16 +413,17 @@ async def restore_backup(
     assert_restore_allowed_for_release()
 
     archive_bytes = await archive.read()
-    if not archive_bytes:
-        raise HTTPException(status_code=422, detail="archive is empty")
-    if len(archive_bytes) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"archive exceeds {_MAX_UPLOAD_BYTES} bytes",
-        )
-
     sections_list = [s.strip() for s in sections.split(",") if s.strip()] or None
+    # Read now: the restore closes ``db`` and replaces the user row behind it.
+    user_id, username = current_user.id, current_user.username
     try:
+        if not archive_bytes:
+            raise HTTPException(status_code=422, detail="archive is empty")
+        if len(archive_bytes) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"archive exceeds {_MAX_UPLOAD_BYTES} bytes",
+            )
         outcome = await apply_backup_restore(
             db,
             archive_bytes=archive_bytes,
@@ -431,19 +433,33 @@ async def restore_backup(
             sections=sections_list,
             allow_newer_schema=allow_newer_schema,
         )
-    except (BackupArchiveError, BackupCryptoError, BackupRestoreError) as exc:
-        # Same shape for archive / crypto / restore errors — the
-        # message is enough for the operator to know whether to
-        # re-export, retype the passphrase, or upgrade the
-        # destination install. Surfacing class names would just
-        # confuse non-engineers without adding info.
+    except Exception as exc:
         logger.warning(
             "backup_restore_failed",
             error=str(exc),
             error_class=type(exc).__name__,
             archive_bytes=len(archive_bytes),
         )
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await db.rollback()
+        await record_failed_restore(
+            exc,
+            user_id=user_id,
+            username=username,
+            resource_type="platform",
+            resource_id="backup",
+            resource_display="uploaded archive",
+            source="upload",
+            filename=(archive.filename or "")[:255],
+            archive_bytes=archive_bytes,
+        )
+        # Same shape for archive / crypto / restore errors — the
+        # message is enough for the operator to know whether to
+        # re-export, retype the passphrase, or upgrade the
+        # destination install. Surfacing class names would just
+        # confuse non-engineers without adding info.
+        if isinstance(exc, (BackupArchiveError, BackupCryptoError, BackupRestoreError)):
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise
 
     # The restore replayed the archive's SQL, which means the
     # ``audit_log`` table is now whatever was in the archive — our

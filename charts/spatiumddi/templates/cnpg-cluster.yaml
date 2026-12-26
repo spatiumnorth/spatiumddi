@@ -187,12 +187,14 @@ spec:
   # which only fires on first bootstrap), so both grants below reach
   # installs that predate them. CNPG also reverts a hand-run GRANT.
   #
-  # createdb (#702): restore-verification drills create a throwaway
-  # ``spatiumddi_drill_*`` database, replay the newest backup archive
-  # into it, assert, and drop it again. ``initdb.owner`` is a plain
-  # LOGIN role with no CREATEDB and ``enableSuperuserAccess`` is off,
-  # so without it every drill dies at "permission denied to create
-  # database". Withhold with ``postgresql.cnpg.appRoleCreateDb: false``.
+  # createdb + createrole (#702): restore-verification drills create a
+  # throwaway ``spatiumddi_drill_*`` database and a role of the same name
+  # that owns it and nothing else, replay the newest backup archive as
+  # that role, assert, and drop both. ``initdb.owner`` is a plain LOGIN
+  # role with neither right and ``enableSuperuserAccess`` is off, so
+  # without them no drill runs. CREATEROLE on PostgreSQL 16 reaches only
+  # the roles this one creates. Withhold both with
+  # ``postgresql.cnpg.appRoleCreateDb: false``.
   #
   # pg_monitor (#4610): the rolling-upgrade preflight and the Cluster
   # screen read ``pg_stat_replication`` as this role, and Postgres hides
@@ -208,6 +210,7 @@ spec:
         login: true
         {{- if .Values.postgresql.cnpg.appRoleCreateDb }}
         createdb: true
+        createrole: true
         {{- end }}
         {{- if .Values.postgresql.cnpg.appRoleMonitor }}
         inRoles:

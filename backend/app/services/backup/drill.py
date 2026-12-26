@@ -6,11 +6,15 @@ downloads a target's newest archive, replays it into a throwaway
 scratch database, runs a fixed assertion set against the result,
 and drops the scratch database again.
 
-**The live database is never written to.** Every subprocess and
-every session in this module is pointed at a scratch database whose
-name this module generates from a fixed prefix plus random hex —
-never from operator input, and never equal to the live database
-name (:func:`_scratch_db_name` asserts both).
+**The live database is never written to.** The scratch database's
+name is generated here from a fixed prefix plus random hex — never from
+operator input, and never equal to the live database name
+(:func:`_scratch_db_name` asserts both). The name is not what keeps the
+promise, though: the dump is SQL from a destination and can say anything.
+So everything that touches the scratch database (replay, keeper,
+assertions) logs in as a role made for that one drill, which owns the
+scratch database and nothing else (:mod:`.drill_account`), and ``psql``
+takes the dump in its restricted mode (:mod:`.psql_script`).
 
 Deliberately *not* built on :func:`app.services.backup.restore.apply_backup_restore`:
 that function takes a pre-restore safety dump against the live
@@ -30,6 +34,8 @@ distinct and worth keeping apart:
 * ``error`` — the drill could not reach a verdict at all
   (destination unreachable, scratch database couldn't be created).
   This says nothing about the archive.
+* ``cannot_drill`` — this install cannot drill the destination as it is
+  set up (write-only, or no temporary database account can be made).
 
 Only ``failed`` should page someone about their backups.
 """
@@ -58,7 +64,7 @@ from app.config import settings
 from app.core.crypto import decrypt_str
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget, RestoreDrill
-from app.services.backup import node_local
+from app.services.backup import drill_account, node_local
 from app.services.backup.archive import (
     MAX_ARCHIVE_BYTES,
     BackupArchiveError,
@@ -67,6 +73,7 @@ from app.services.backup.archive import (
     extract_archive_members,
 )
 from app.services.backup.crypto import BackupCryptoError, decrypt_secrets
+from app.services.backup.psql_script import restricted_script
 from app.services.backup.restore import SUPPORTED_FORMAT_VERSIONS
 from app.services.backup.targets import (
     ArchiveTooLargeError,
@@ -340,6 +347,11 @@ class DrillError(Exception):
     """
 
 
+class DrillBlocked(DrillError):
+    """This install cannot drill at all until something about it changes
+    (``state="cannot_drill"``), so a past pass no longer counts."""
+
+
 @dataclass
 class Assertion:
     name: str
@@ -425,38 +437,29 @@ async def _query_scalar(sql: str, *, live_db_url: str, timeout: float) -> str:
 async def preflight(*, live_db_url: str) -> None:
     """Prove a drill *can* run before it starts creating things.
 
-    Two gates, both raising :class:`DrillError` (→ ``state="error"``,
-    which correctly says nothing about the archive):
+    Two gates:
 
-    1. **CREATEDB.** The appliance's permanent Postgres shape is
-       CloudNativePG, whose ``initdb.owner`` is a plain LOGIN role with
-       no CREATEDB and superuser access switched off. Without the
-       privilege every drill dies inside ``CREATE DATABASE`` with a
-       bare "permission denied", which reads as a mysterious
-       infrastructure fault rather than a one-line fix. Checked up
-       front so the message can name the privilege, the role, and the
-       remedy.
+    1. **The temporary account.** Each drill runs under a role of its own
+       (:mod:`.drill_account`), which takes a superuser, or ``CREATEDB`` +
+       ``CREATEROLE`` on PostgreSQL 16 or later. CloudNativePG's
+       ``initdb.owner`` is a plain LOGIN role; the chart grants both.
+       Without them the drill raises :class:`DrillBlocked` with the remedy.
     2. **Size.** The scratch database is a full second copy on the same
        instance. Postgres exposes no portable free-space query, so the
        exposure is bounded by refusing to copy a database larger than
-       the operator has agreed to.
+       the operator has agreed to (:class:`DrillError`).
     """
-    role_can_create = await _query_scalar(
-        "SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname = current_user",
-        live_db_url=live_db_url,
-        timeout=_MAINTENANCE_TIMEOUT_SECONDS,
+    superuser, createdb, createrole, version = await _role_rights(live_db_url=live_db_url)
+    pg_env, _dbname = _pg_env_from_url(live_db_url)
+    reason = drill_account.refusal_reason(
+        superuser=superuser,
+        createdb=createdb,
+        createrole=createrole,
+        version=version,
+        role=pg_env.get("PGUSER", ""),
     )
-    if role_can_create.lower() not in ("t", "true"):
-        _pg_env, dbname = _pg_env_from_url(live_db_url)
-        raise DrillError(
-            "the database role SpatiumDDI connects as lacks CREATEDB, so a "
-            "throwaway database cannot be created. On Kubernetes / appliance "
-            "installs set `postgresql.cnpg.appRoleCreateDb: true` (the chart "
-            "default) and let CloudNativePG reconcile the role; on "
-            "docker-compose grant it directly with "
-            f"`ALTER ROLE <user> CREATEDB;` against {dbname}. Restore drills "
-            "cannot run until then."
-        )
+    if reason:
+        raise DrillBlocked(reason)
 
     ceiling = _max_scratch_db_bytes()
     if ceiling <= 0:
@@ -484,15 +487,17 @@ async def preflight(*, live_db_url: str) -> None:
         )
 
 
-async def _run_maintenance_sql(sql: str, *, live_db_url: str, timeout: float) -> None:
-    """Run a single statement against the ``postgres`` maintenance
-    database. CREATE / DROP DATABASE cannot run inside a
-    transaction block and cannot run while connected to the
-    database being created or dropped, so these are issued against
+async def _run_maintenance_sql(
+    sql: str, *, live_db_url: str, timeout: float, database: str = "postgres"
+) -> None:
+    """Run a single statement, against the ``postgres`` maintenance
+    database unless ``database`` says otherwise. CREATE / DROP DATABASE
+    cannot run inside a transaction block and cannot run while connected to
+    the database being created or dropped, so these are issued against
     ``postgres`` rather than either the live or scratch database.
     """
     pg_env, _dbname = _pg_env_from_url(live_db_url)
-    pg_env = {**pg_env, "PGDATABASE": "postgres"}
+    pg_env = {**pg_env, "PGDATABASE": database}
     proc = await asyncio.create_subprocess_exec(
         "psql",
         "--set=ON_ERROR_STOP=1",
@@ -512,9 +517,82 @@ async def _run_maintenance_sql(sql: str, *, live_db_url: str, timeout: float) ->
         raise DrillError(f"maintenance statement failed (exit {proc.returncode}): {msg}")
 
 
-async def _create_scratch_db(name: str, *, live_db_url: str) -> None:
+async def _role_rights(*, live_db_url: str) -> tuple[bool, bool, bool, int]:
+    """``(superuser, createdb, createrole, server_version_num)`` of the role
+    the application connects as."""
+    row = await _query_scalar(
+        "SELECT rolsuper, rolcreatedb, rolcreaterole, current_setting('server_version_num') "
+        "FROM pg_roles WHERE rolname = current_user",
+        live_db_url=live_db_url,
+        timeout=_MAINTENANCE_TIMEOUT_SECONDS,
+    )
+    parts = row.split("|")
+    if len(parts) != 4 or not parts[3].isdigit():
+        raise DrillError(f"could not read the database role's rights: {row[:120]!r}")
+    return parts[0] == "t", parts[1] == "t", parts[2] == "t", int(parts[3])
+
+
+async def _create_drill_account(name: str, *, live_db_url: str) -> str:
+    """Make the drill's role and return the live URL with it in."""
+    superuser, _createdb, _createrole, _version = await _role_rights(live_db_url=live_db_url)
+    password = secrets_mod.token_hex(32)
     await _run_maintenance_sql(
-        f'CREATE DATABASE "{name}"',
+        drill_account.create_statements(name, password, creator_is_superuser=superuser),
+        live_db_url=live_db_url,
+        timeout=_MAINTENANCE_TIMEOUT_SECONDS,
+    )
+    return drill_account.account_url(live_db_url, name, password)
+
+
+async def _end_drill_sessions(name: str, *, live_db_url: str) -> None:
+    """End whatever the drill's role still has running: a statement outlives
+    the ``psql`` that sent it."""
+    await _run_maintenance_sql(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity " f"WHERE usename = '{name}'",
+        live_db_url=live_db_url,
+        timeout=_MAINTENANCE_TIMEOUT_SECONDS,
+    )
+
+
+async def _drop_drill_account(name: str, *, live_db_url: str) -> bool:
+    """Drop a drill's role, best-effort. Its database must be gone first."""
+    if not name.startswith(SCRATCH_DB_PREFIX):
+        logger.error("restore_drill_refusing_role_drop", role=name)
+        return False
+    try:
+        await _end_drill_sessions(name, live_db_url=live_db_url)
+        # CONNECT on the live database is PUBLIC's by default, so a login
+        # with this role could have left something there (a large object
+        # needs no grant), and a role that owns anything cannot be dropped.
+        # ``DROP OWNED`` reaches only the database it runs in.
+        drop_owned = (
+            "DO $drop$ BEGIN "
+            f"IF EXISTS (SELECT FROM pg_roles WHERE rolname = '{name}') THEN "
+            f"""EXECUTE 'DROP OWNED BY "{name}"'; """
+            "END IF; END $drop$"
+        )
+        for database in (_pg_env_from_url(live_db_url)[1], "postgres"):
+            await _run_maintenance_sql(
+                drop_owned,
+                live_db_url=live_db_url,
+                timeout=_MAINTENANCE_TIMEOUT_SECONDS,
+                database=database,
+            )
+        await _run_maintenance_sql(
+            f'DROP ROLE IF EXISTS "{name}"',
+            live_db_url=live_db_url,
+            timeout=_MAINTENANCE_TIMEOUT_SECONDS,
+        )
+    except DrillError as exc:
+        logger.error("restore_drill_role_drop_failed", role=name, error=str(exc))
+        return False
+    return True
+
+
+async def _create_scratch_db(name: str, *, live_db_url: str, owner: str | None = None) -> None:
+    owned_by = f' OWNER "{owner}"' if owner else ""
+    await _run_maintenance_sql(
+        f'CREATE DATABASE "{name}"{owned_by}',
         live_db_url=live_db_url,
         timeout=_MAINTENANCE_TIMEOUT_SECONDS,
     )
@@ -528,22 +606,29 @@ async def _drop_scratch_db(name: str, *, live_db_url: str) -> bool:
     raising. ``WITH (FORCE)`` kicks any connection we left behind
     (Postgres 13+); the scratch database is ours alone, so there is
     nothing else that could legitimately be attached.
+
+    Tried more than once: a role that is not a superuser may not end an
+    autovacuum worker that happens to be on the database, and the DROP is
+    refused until the worker has moved on.
     """
     if not name.startswith(SCRATCH_DB_PREFIX):
         logger.error("restore_drill_refusing_drop", dbname=name)
         return False
-    try:
-        await _run_maintenance_sql(
-            f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)',
-            live_db_url=live_db_url,
-            timeout=_MAINTENANCE_TIMEOUT_SECONDS,
-        )
-    except DrillError as exc:
-        # Leaves a stray database behind. Surfaced loudly because it
-        # needs manual cleanup, but never fatal to the drill result.
-        logger.error("restore_drill_scratch_drop_failed", dbname=name, error=str(exc))
-        return False
-    return True
+    for attempt in range(1, _DROP_ATTEMPTS + 1):
+        try:
+            await _run_maintenance_sql(
+                f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)',
+                live_db_url=live_db_url,
+                timeout=_MAINTENANCE_TIMEOUT_SECONDS,
+            )
+            return True
+        except DrillError as exc:
+            if attempt == _DROP_ATTEMPTS:
+                # Leaves a stray database behind; the reaper tries again.
+                logger.error("restore_drill_scratch_drop_failed", dbname=name, error=str(exc))
+            else:
+                await asyncio.sleep(attempt)
+    return False
 
 
 # A scratch database younger than this is never reaped. It covers the gap
@@ -551,6 +636,8 @@ async def _drop_scratch_db(name: str, *, live_db_url: str) -> bool:
 # the database exists with no backend. A crashed drill's database is
 # still collected once it is older than this.
 _REAP_GRACE_SECONDS = 300
+
+_DROP_ATTEMPTS = 4
 
 
 def _scratch_db_age_seconds(name: str, *, now: float) -> float | None:
@@ -637,8 +724,8 @@ async def _acquire_scratch_lock(scratch_db: str, *, live_db_url: str) -> tuple[A
 
 
 async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
-    """Drop ``spatiumddi_drill_*`` databases left behind by a drill that
-    never reached its ``finally``.
+    """Drop ``spatiumddi_drill_*`` databases and roles left behind by a
+    drill that never reached its ``finally``.
 
     The in-process cleanup covers every path the drill can *return*
     through, but not a SIGKILL — a pod eviction, an OOM kill, or a node
@@ -662,11 +749,21 @@ async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
       for its whole life, so the reaper takes the same lock per candidate
       and skips any it cannot get, without a warning. The lock disappears
       with a killed drill's connection, so that database is reaped.
+
+    A killed drill can also leave a statement running on the server, which
+    keeps a backend on the database. Where the database has its drill role,
+    the lock is free and the replay time limit has passed, that session is
+    ended and both are dropped.
     """
+    # Roles too: a drill killed between making its role and its database
+    # leaves only the role. Only roles this one may administer are listed.
     listing = await _query_scalar(
-        "SELECT string_agg(d.datname, ',') FROM pg_database d "
-        "WHERE d.datname LIKE 'spatiumddi\\_drill\\_%' "
-        "AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.datname = d.datname)",
+        "SELECT string_agg(n, ',') FROM ("
+        "SELECT datname::text AS n FROM pg_database "
+        "WHERE datname LIKE 'spatiumddi\\_drill\\_%' "
+        "UNION SELECT rolname::text FROM pg_roles "
+        "WHERE rolname LIKE 'spatiumddi\\_drill\\_%' AND pg_has_role(oid, 'MEMBER')"
+        ") AS candidates",
         live_db_url=live_db_url,
         timeout=_MAINTENANCE_TIMEOUT_SECONDS,
     )
@@ -688,25 +785,35 @@ async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
             ).scalar()
             if not got:
                 continue  # a drill owns it (possibly mid-DROP)
-            # Re-check under the lock: the drill may have dropped it since
-            # the listing, and a database that no longer exists is not an
-            # orphan.
-            orphan = (
+            # Look again under the lock: the drill may have dropped them
+            # since the listing, and what no longer exists is no orphan.
+            found = (
                 await conn.execute(
                     text(
-                        "SELECT count(*) FROM pg_database d WHERE d.datname = :n "
-                        "AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a "
-                        "WHERE a.datname = d.datname)"
+                        "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = :n), "
+                        "EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :n), "
+                        "EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = :n)"
                     ),
                     {"n": name},
                 )
-            ).scalar()
-            if not orphan:
+            ).one()
+            has_db, has_role, in_use = found
+            if in_use and not (has_role and age is not None and age > _REPLAY_TIMEOUT_SECONDS):
                 continue
+            if not has_db and not has_role:
+                continue
+            if has_role:
+                try:
+                    await _end_drill_sessions(name, live_db_url=live_db_url)
+                except DrillError as exc:
+                    logger.warning("restore_drill_reap_sessions_failed", error=str(exc))
             # A failed drop is already logged; leave it for the next sweep
             # rather than reporting it as reaped.
-            if await _drop_scratch_db(name, live_db_url=live_db_url):
-                reaped.append(name)
+            if has_db and not await _drop_scratch_db(name, live_db_url=live_db_url):
+                continue
+            if has_role and not await _drop_drill_account(name, live_db_url=live_db_url):
+                continue
+            reaped.append(name)
         finally:
             await _close_maintenance(engine, conn)
     if reaped:
@@ -764,27 +871,31 @@ def _scratch_url(live_db_url: str, scratch_db: str) -> str:
 
 
 async def _replay_into_scratch(
-    db_bytes: bytes, *, dump_format: str, scratch_db: str, live_db_url: str
+    db_bytes: bytes, *, dump_format: str, scratch_db: str, drill_url: str
 ) -> None:
-    """Replay the archive's dump member into the scratch database.
+    """Replay the archive's dump member into the scratch database, as the
+    drill's own account (``drill_url``).
 
     Raises :class:`BackupArchiveError` on a non-zero exit — a dump
     that won't replay is a finding about the archive (``failed``),
     not an infrastructure error.
     """
-    pg_env, _live = _pg_env_from_url(live_db_url)
-    pg_env = {**pg_env, "PGDATABASE": scratch_db}
-    env = _pg_subprocess_env(pg_env)
+    env = drill_account.child_env(drill_url, database=scratch_db)
 
     with tempfile.TemporaryDirectory(prefix="spatium-drill-") as tmpdir:
         suffix = "sql" if dump_format == "plain" else "dump"
         dump_path = Path(tmpdir) / f"database.{suffix}"
-        dump_path.write_bytes(db_bytes)
-        os.chmod(dump_path, 0o600)
+        with dump_path.open("wb") as fh:
+            os.chmod(dump_path, 0o600)
+            if dump_format == "plain":
+                fh.writelines(restricted_script(db_bytes))
+            else:
+                fh.write(db_bytes)
 
         if dump_format == "plain":
             cmd = [
                 "psql",
+                "--no-psqlrc",
                 "--set=ON_ERROR_STOP=1",
                 "--single-transaction",
                 f"--file={dump_path}",
@@ -1053,6 +1164,11 @@ async def compute_drill_readiness(db: AsyncSession) -> list[dict[str, Any]]:
     *finished* verdict is not a failure. ``hours_since_last_pass``
     carries the staleness so callers can judge how old the proof is.
 
+    So does a target whose latest verdict is ``cannot_drill`` because no
+    temporary database account can be made (:mod:`.drill_account`): the
+    reason, with its remedy, is its ``undrillable_reason`` until a drill
+    reaches a verdict again.
+
     A **write-only** target (#989 item 1) carries ``undrillable_reason``
     and is forced to ``verified: false`` — an unverifiable backup is an
     unknown, the same category as an untested one, and that holds even
@@ -1092,6 +1208,22 @@ async def compute_drill_readiness(db: AsyncSession) -> list[dict[str, Any]]:
             if t.write_only
             else None
         )
+        if undrillable_reason is None:
+            # The last drill that got as far as a verdict about drilling at
+            # all: a refusal there outlasts any pass before it.
+            blocked = (
+                await db.execute(
+                    select(RestoreDrill.state, RestoreDrill.error)
+                    .where(
+                        RestoreDrill.target_id == t.id,
+                        RestoreDrill.state.in_(("passed", "failed", CANNOT_DRILL)),
+                    )
+                    .order_by(RestoreDrill.started_at.desc())
+                    .limit(1)
+                )
+            ).first()
+            if blocked and (blocked.error or "").startswith(drill_account.REFUSAL_PREFIX):
+                undrillable_reason = blocked.error
         out.append(
             {
                 "target_id": str(t.id),
@@ -1282,6 +1414,8 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
     #    it says nothing about the archive.
     try:
         await preflight(live_db_url=live_db_url)
+    except DrillBlocked as exc:
+        return DrillOutcome(state=CANNOT_DRILL, error=str(exc))
     except DrillError as exc:
         return DrillOutcome(state="error", error=str(exc))
 
@@ -1519,38 +1653,44 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
             assertions=assertions,
             error=str(exc),
         )
+
+    def _could_not(error: str, *, state: str = "error") -> DrillOutcome:
+        return DrillOutcome(
+            state=state,
+            filename=newest.filename,
+            archive_bytes=len(archive_bytes),
+            manifest=manifest,
+            scratch_db=scratch_db,
+            assertions=assertions,
+            error=error,
+        )
+
     try:
         try:
-            await _create_scratch_db(scratch_db, live_db_url=live_db_url)
+            drill_url = await _create_drill_account(scratch_db, live_db_url=live_db_url)
         except DrillError as exc:
-            return DrillOutcome(
-                state="error",
-                filename=newest.filename,
-                archive_bytes=len(archive_bytes),
-                manifest=manifest,
-                scratch_db=scratch_db,
-                assertions=assertions,
-                error=f"could not create the scratch database: {exc}",
-            )
+            return _could_not(f"could not create the drill's database account: {exc}")
+        try:
+            await _create_scratch_db(scratch_db, live_db_url=live_db_url, owner=scratch_db)
+        except DrillError as exc:
+            await _drop_drill_account(scratch_db, live_db_url=live_db_url)
+            return _could_not(f"could not create the scratch database: {exc}")
 
         # Hold a backend on the scratch database from the moment it exists
         # (#2272). ``reap_orphaned_scratch_dbs`` treats "no backend" as
         # "orphaned", and until pg_restore connects there is none: writing the
         # dump to a temp file takes minutes at the size cap. Closed in the
-        # ``finally`` below, after the DROP (whose FORCE ends it).
+        # ``finally`` below, after the DROP (whose FORCE ends it). It is also
+        # the first login of the drill's account.
         try:
-            keeper_engine, keeper_conn = await _open_keeper(scratch_db, live_db_url=live_db_url)
+            keeper_engine, keeper_conn = await _open_keeper(scratch_db, live_db_url=drill_url)
         except Exception as exc:  # noqa: BLE001
             await _drop_scratch_db(scratch_db, live_db_url=live_db_url)
-            return DrillOutcome(
-                state="error",
-                filename=newest.filename,
-                archive_bytes=len(archive_bytes),
-                manifest=manifest,
-                scratch_db=scratch_db,
-                assertions=assertions,
-                error=f"could not hold a connection on the scratch database: {exc}",
-            )
+            await _drop_drill_account(scratch_db, live_db_url=live_db_url)
+            # SQLSTATE class 28: the server or a pooler turned the login away.
+            if str(getattr(getattr(exc, "orig", exc), "sqlstate", "")).startswith("28"):
+                return _could_not(drill_account.login_refusal(str(exc)), state=CANNOT_DRILL)
+            return _could_not(f"could not hold a connection on the scratch database: {exc}")
 
         try:
             try:
@@ -1558,7 +1698,7 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
                     db_bytes,
                     dump_format=dump_format,
                     scratch_db=scratch_db,
-                    live_db_url=live_db_url,
+                    drill_url=drill_url,
                 )
             except BackupArchiveError as exc:
                 assertions.append(Assertion("dump_replays_cleanly", FAIL, str(exc)))
@@ -1570,7 +1710,7 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
             try:
                 assertions.extend(
                     await asyncio.wait_for(
-                        _assert_against_scratch(_scratch_url(live_db_url, scratch_db)),
+                        _assert_against_scratch(_scratch_url(drill_url, scratch_db)),
                         timeout=_ASSERT_TIMEOUT_SECONDS,
                     )
                 )
@@ -1601,6 +1741,7 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
             # what keeps the reaper off it in that window (#5637); the keeper
             # only covers the time before. The close is then quiet.
             await _drop_scratch_db(scratch_db, live_db_url=live_db_url)
+            await _drop_drill_account(scratch_db, live_db_url=live_db_url)
             await _close_keeper(keeper_engine, keeper_conn, dropped=True)
     finally:
         await _close_maintenance(lock_engine, lock_conn)

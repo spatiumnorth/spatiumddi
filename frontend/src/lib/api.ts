@@ -3625,7 +3625,8 @@ export interface RestoreDrillReadinessTarget {
   /** #989 — a write-only destination cannot be read back. */
   write_only: boolean;
   /**
-   * Why this target cannot be drilled at all, or null when it can.
+   * Why this target cannot be drilled at all (write-only, or the install
+   * cannot make the drill's database account), or null when it can.
    * Non-null forces `verified` false: an unverifiable backup is an
    * unknown, not a pass.
    */

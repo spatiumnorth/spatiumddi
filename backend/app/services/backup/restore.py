@@ -35,9 +35,10 @@ Safety rails:
   database still intact. ``allow_newer_schema`` overrides it for the
   A/B-rollback case.
 * The data replay itself is atomic — clearing (or, for a selective
-  restore, emptying) and replay run in one ``psql --single-transaction``,
-  and a ``pg_restore`` that fails part way never lets psql reach end of
-  input and commit. What is *not* atomic is the restore as
+  restore, emptying) and replay run in one transaction of one ``psql``
+  script, and a ``pg_restore`` that fails part way never lets psql reach the
+  ``COMMIT``. The archive's own SQL could end that transaction; that is
+  detected and said, not prevented. What is *not* atomic is the restore as
   a whole: the post-replay secret rewrap walks 65 columns/fields
   committing one at a time, so it can leave a half-migrated credential
   store. That is reported rather than hidden — see ``RewrapOutcome``'s
@@ -48,6 +49,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import secrets
 import tempfile
 from dataclasses import dataclass, field
@@ -81,6 +83,7 @@ from app.services.backup.migrations import (
     maybe_upgrade_after_restore,
     schema_direction_error,
 )
+from app.services.backup.psql_script import restricted_script
 from app.services.backup.rewrap import (
     ENCRYPTED_COLUMNS,
     JSONB_ENCRYPTED_FIELDS,
@@ -124,6 +127,12 @@ class BackupRestoreError(Exception):
     """Restore-time failures distinct from
     ``BackupArchiveError`` (zip-shape problem) and
     ``BackupCryptoError`` (passphrase wrong)."""
+
+    def __init__(self, message: str, *, audit_reason: str | None = None) -> None:
+        super().__init__(message)
+        #: Set where the message quotes replay output, which the audit row
+        #: must not repeat (:mod:`.restore_audit`).
+        self.audit_reason = audit_reason
 
 
 @dataclass
@@ -383,20 +392,6 @@ def _error_excerpt(stderr: str, limit: int = 1500) -> str:
     return stderr[:limit]
 
 
-async def _script_chunks(script: bytes | Path):
-    """Yield a plain dump in chunks: from memory when the caller already
-    holds it (the archive's bytes, which restore has just unzipped), else
-    from disk without blocking the loop."""
-    if isinstance(script, bytes):
-        view = memoryview(script)
-        for start in range(0, len(view), _REPLAY_CHUNK_BYTES):
-            yield bytes(view[start : start + _REPLAY_CHUNK_BYTES])
-        return
-    with script.open("rb") as fh:
-        while chunk := await asyncio.to_thread(fh.read, _REPLAY_CHUNK_BYTES):
-            yield chunk
-
-
 async def _stop(proc: asyncio.subprocess.Process) -> None:
     """Kill ``proc`` if it is running, and reap it.
 
@@ -411,18 +406,70 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
     await proc.wait()
 
 
-async def _saw_token(stream: asyncio.StreamReader, token: bytes) -> bool:
-    """Drain ``stream`` to EOF; True when ``token`` appeared in it.
+# The command tags of the statements that end a transaction, as ``psql`` prints
+# them. A dump from ``pg_dump`` / ``pg_restore`` has none of these statements.
+_TRANSACTION_END_TAGS = frozenset(
+    {b"COMMIT", b"ROLLBACK", b"PREPARE TRANSACTION", b"COMMIT PREPARED", b"ROLLBACK PREPARED"}
+)
 
-    Keeps only a token-sized tail between reads, so a script that prints a
-    lot (one row per ``setval``) costs no memory.
+
+@dataclass
+class _ReplayOutput:
+    """What ``psql``'s stdout said about a replay."""
+
+    #: The last line of our own script arrived: ``psql`` read and ran all of it.
+    finished: bool = False
+    #: A statement in the ARCHIVE'S part of the script ended the transaction.
+    ended_transaction: bool = False
+
+
+async def _watch_replay(
+    stream: asyncio.StreamReader, before_commit: bytes, finished: bytes
+) -> _ReplayOutput:
+    """Drain ``psql``'s stdout to EOF and report on it.
+
+    Line by line, keeping only the unfinished last line between reads, so a
+    script that prints a lot costs no memory. ``before_commit`` is echoed just
+    ahead of our own ``COMMIT``; a tag that ends a transaction before it can
+    only come from the archive. Both markers are random per replay.
     """
-    seen, tail = False, b""
+    out = _ReplayOutput()
+    ours = False
+    tail = b""
     while chunk := await stream.read(_REPLAY_CHUNK_BYTES):
-        window = tail + chunk
-        seen = seen or token in window
-        tail = window[-len(token) :]
-    return seen
+        *lines, tail = (tail + chunk).split(b"\n")
+        for line in lines:
+            line = line.rstrip(b"\r")
+            if line == before_commit:
+                ours = True
+            elif line == finished:
+                out.finished = True
+            elif not ours and line in _TRANSACTION_END_TAGS:
+                out.ended_transaction = True
+        # Neither a marker nor a tag is this long; do not hoard a huge line.
+        tail = tail[-4096:]
+    return out
+
+
+# ``psql`` in restricted mode (:mod:`.psql_script`) on a backslash command.
+_CLIENT_COMMAND_RE = re.compile(
+    r"^psql:<stdin>:\d+: error: (backslash commands are restricted|\\unrestrict:)", re.MULTILINE
+)
+
+_CLIENT_COMMANDS_REASON = "the archive holds commands a SpatiumDDI backup never has"
+_ENDED_TRANSACTION_REASON = "the archive's script ended the restore's transaction itself"
+
+# Runs between the archive's script and the restore's closing checks, so the
+# checks see their own session settings and not what the script left behind: a
+# raised ``client_min_messages`` would hide their warnings, and a ``search_path``
+# or a role of the script's choosing would change what their names mean.
+_RESET_SESSION_SQL = (
+    "RESET SESSION AUTHORIZATION;\n"
+    "RESET ROLE;\n"
+    "RESET ALL;\n"
+    "SET client_min_messages = warning;\n"
+    "SET search_path = pg_catalog, public;\n"
+)
 
 
 async def _replay_clean(
@@ -433,28 +480,35 @@ async def _replay_clean(
     ``source`` yields the script's bytes: a plain dump read from disk, or
     ``pg_restore``'s script output for a custom-format archive (``producer``
     is that process, so its failure can be told apart). Everything reaches
-    ``psql --single-transaction`` through stdin as one script, prefixed by
-    ``prelude`` — one ``-f -`` rather than several ``-f`` files, because only
-    psql 15+ wraps several in one transaction. The prelude is
+    ``psql`` through stdin as one script, which opens the transaction
+    (``BEGIN``), runs ``prelude``, the source and ``postlude``, and commits.
+    The ``COMMIT`` is written into the script rather than left to
+    ``psql --single-transaction``, which commits at end of input: a source that
+    ends inside a comment or a string would swallow the postlude and still be
+    committed. The prelude is
     :data:`_CLEAR_PUBLIC_SCHEMA_SQL` for a full restore (read when called, not
     bound at import); a selective restore passes its own, which empties only
     the tables it reloads (#1693), and a ``postlude`` that runs after the
     script, in the same transaction.
 
     The script is streamed, not staged: an install's dump can be larger than
-    the api pod's scratch space. The cost of streaming is that psql reaching
-    end of input COMMITS, so a producer that dies half way through must
-    never let it get there. When the producer fails, psql is killed with its
-    stdin still open — the server then sees the connection drop mid
-    transaction and rolls everything back, the clearing included.
+    the api pod's scratch space. A producer that dies half way through must
+    never let psql reach our ``COMMIT``, so psql is then killed with its
+    stdin still open — the server sees the connection drop mid transaction and
+    rolls everything back, the clearing included.
 
     Returns psql's stderr, where the postlude reports what it did.
 
     Success is psql ACKNOWLEDGING the end of the script, not just exiting 0:
-    a per-run token is ``\echo``-ed after the last statement, and only its
+    a per-run token is ``\echo``-ed after the ``COMMIT``, and only its
     appearance on stdout proves psql read everything. Handing every byte to
     the pipe proves nothing, since psql can leave early with exit 0 (a
     ``\q``) while a small script still fits in the pipe.
+
+    The source is the archive's SQL and runs with this role's rights, so it
+    can also end the transaction itself. Nothing on the server forbids that;
+    it is seen in the command tags psql prints (hence no ``--quiet``), and the
+    error then says that part of the script may be applied.
     """
     if prelude is None:
         prelude = _CLEAR_PUBLIC_SCHEMA_SQL
@@ -462,10 +516,8 @@ async def _replay_clean(
     await _terminate_other_db_connections(pg_env)
     psql = await asyncio.create_subprocess_exec(
         "psql",
-        "--quiet",
         "--no-psqlrc",
         "--set=ON_ERROR_STOP=1",
-        "--single-transaction",
         "--file=-",
         env=_pg_subprocess_env(pg_env),
         stdin=asyncio.subprocess.PIPE,
@@ -474,8 +526,10 @@ async def _replay_clean(
     )
     stdin, stdout, stderr = psql.stdin, psql.stdout, psql.stderr
     assert stdin is not None and stdout is not None and stderr is not None
-    token = f"spatium-replay-complete-{secrets.token_hex(16)}".encode("ascii")
-    acknowledged = asyncio.ensure_future(_saw_token(stdout, token))
+    nonce = secrets.token_hex(16)
+    token = f"spatium-replay-complete-{nonce}".encode("ascii")
+    before_commit = f"spatium-replay-before-commit-{nonce}".encode("ascii")
+    watched = asyncio.ensure_future(_watch_replay(stdout, before_commit, token))
     psql_stderr = asyncio.ensure_future(stderr.read())
     producer_stderr = (
         asyncio.ensure_future(producer.stderr.read())
@@ -491,7 +545,7 @@ async def _replay_clean(
             psql.kill()
         # Waits for the reader to hit EOF without re-raising anything it
         # failed with: cleanup must not replace the error being reported.
-        await asyncio.wait({acknowledged})
+        await asyncio.wait({watched})
         await psql.wait()
         if producer is not None:
             await _stop(producer)
@@ -508,7 +562,7 @@ async def _replay_clean(
         the dump into nothing before reporting the error.
         """
         try:
-            stdin.write(prelude.encode("utf-8"))
+            stdin.write(b"BEGIN;\n" + prelude.encode("utf-8"))
             await stdin.drain()
             async for chunk in source:
                 if psql_gone():
@@ -516,7 +570,15 @@ async def _replay_clean(
                 stdin.write(chunk)
                 await stdin.drain()
             # On its own line: the script need not end with a newline.
-            stdin.write(b"\n" + postlude.encode("utf-8") + b"\\echo " + token + b"\n")
+            stdin.write(
+                b"\n"
+                + (_RESET_SESSION_SQL + postlude).encode("utf-8")
+                + b"\\echo "
+                + before_commit
+                + b"\nCOMMIT;\n\\echo "
+                + token
+                + b"\n"
+            )
             await stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             return False
@@ -526,7 +588,7 @@ async def _replay_clean(
     # committing, so a timeout can no longer promise nothing was applied.
     eof_sent = False
     delivered = False
-    saw_end = False
+    output = _ReplayOutput()
     try:
         # One deadline for the whole replay, not one per step.
         async with asyncio.timeout(_PG_RESTORE_TIMEOUT_SECONDS):
@@ -549,7 +611,8 @@ async def _replay_clean(
                     )
                     raise BackupRestoreError(
                         f"pg_restore failed (exit {producer.returncode}): {err}; "
-                        "nothing was applied"
+                        "nothing was applied",
+                        audit_reason=f"pg_restore failed (exit {producer.returncode})",
                     )
             if delivered:
                 # End of input: psql COMMITs, or rolls back on an error in the
@@ -557,7 +620,7 @@ async def _replay_clean(
                 stdin.close()
                 eof_sent = True
             await psql.wait()
-            saw_end = await acknowledged
+            output = await watched
     except TimeoutError as exc:
         await kill_all()
         outcome = (
@@ -566,35 +629,63 @@ async def _replay_clean(
             else "nothing was applied"
         )
         raise BackupRestoreError(
-            f"restore replay exceeded {_PG_RESTORE_TIMEOUT_SECONDS}s timeout; {outcome}"
+            f"restore replay exceeded {_PG_RESTORE_TIMEOUT_SECONDS}s timeout; {outcome}",
+            audit_reason="the replay exceeded its time limit",
         ) from exc
     except BaseException:
         await kill_all()
         raise
-    if psql.returncode == 0 and not saw_end:
-        # psql left before the end of the script yet reported success (a
-        # ``\q`` in it, say). With --single-transaction that commits what it
-        # read, so this must not read as a completed restore.
-        raise BackupRestoreError(
-            "replay stopped before the end of the archive (psql exited 0 without "
-            "reading all of it); the database may hold a partial restore"
-        )
-    if psql.returncode != 0:
+    if output.ended_transaction and (psql.returncode != 0 or not output.finished):
         err = _error_excerpt((await psql_stderr).decode(errors="replace"))
         raise BackupRestoreError(
-            f"replay failed (psql exit {psql.returncode}): {err}; nothing was applied"
+            f"the restore failed and {_ENDED_TRANSACTION_REASON}, so part of the archive "
+            "may have been applied. Restore the pre-restore safety dump, and do not use "
+            f"this archive again ({err})",
+            audit_reason=_ENDED_TRANSACTION_REASON,
         )
-    return (await psql_stderr).decode(errors="replace")
+    if psql.returncode != 0:
+        stderr_text = (await psql_stderr).decode(errors="replace")
+        if _CLIENT_COMMAND_RE.search(stderr_text):
+            raise BackupRestoreError(
+                f"{_CLIENT_COMMANDS_REASON[0].upper()}{_CLIENT_COMMANDS_REASON[1:]}, "
+                "and it was not restored",
+                audit_reason=_CLIENT_COMMANDS_REASON,
+            )
+        raise BackupRestoreError(
+            f"replay failed (psql exit {psql.returncode}): {_error_excerpt(stderr_text)}; "
+            "nothing was applied",
+            audit_reason=f"the dump did not replay (psql exit {psql.returncode})",
+        )
+    if not output.finished:
+        # psql left before the end of the script yet reported success (a
+        # ``\q`` in it, say): it never reached the COMMIT.
+        raise BackupRestoreError(
+            "replay stopped before the end of the archive (psql exited 0 without "
+            "reading all of it); nothing was applied, so there is no partial restore",
+            audit_reason="the replay stopped before the end of the archive",
+        )
+    report = (await psql_stderr).decode(errors="replace")
+    if output.ended_transaction:
+        logger.error("backup_restore_script_ended_transaction")
+        report += f"\n{host_intents.ENDED_TRANSACTION_MARKER}\n"
+    return report
 
 
 async def _run_psql(script: bytes | Path, db_url: str) -> list[str]:
     """Replay a plain-format (Phase 1) dump over a cleared schema (#1363).
 
+    The dump goes to ``psql`` in restricted mode (:mod:`.psql_script`). A
+    custom-format archive needs no such frame: ``pg_restore`` writes it.
+
     Returns the warnings about what was not restored (#6151).
     """
-    report = await _replay_clean(
-        _script_chunks(script), db_url, postlude=host_intents.replay_postlude()
-    )
+    dump = script if isinstance(script, bytes) else await asyncio.to_thread(script.read_bytes)
+
+    async def framed():
+        for chunk in restricted_script(dump):
+            yield chunk
+
+    report = await _replay_clean(framed(), db_url, postlude=host_intents.replay_postlude())
     return host_intents.restore_warnings(report)
 
 
@@ -843,7 +934,7 @@ async def _run_selective_restore(dump_path: Path, db_url: str, tables: list[str]
     ``tables`` is the selected sections' FK-cascade closure. ``pg_restore
     --data-only --table=…`` turns their rows into a script (``--file=-``,
     which never connects), and :func:`_replay_clean` runs it through one
-    ``psql --single-transaction`` after :func:`_selective_prelude` has
+    ``psql`` transaction after :func:`_selective_prelude` has
     emptied them and set their foreign keys aside, then puts the foreign
     keys back, which checks every row loaded, and sets the sequences the
     TRUNCATE restarted past the rows it reloaded (:func:`_selective_postlude`).
