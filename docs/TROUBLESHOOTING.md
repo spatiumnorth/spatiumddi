@@ -47,7 +47,12 @@ bullet below.
   the agent gets no config (its config poll answers
   `pending_approval`) until an operator approves it. Until then the
   control plane also stores nothing it reports (leases, logs, zone
-  state); the agent keeps it and sends it after the approval. For DHCP use
+  state); the agent keeps it and sends it after the approval. The DHCP
+  leases already listed stay, with their IPAM rows and DNS records, even
+  past their expiry, so a server that is never approved keeps them until
+  you approve or delete it ([DHCP, leases of a waiting
+  server](features/DHCP.md#leases-of-a-server-waiting-for-approval)).
+  For DHCP use
   **Approve** on the server in the DHCP page (or
   `POST /api/v1/dhcp/servers/{id}/approve`). The DNS console has no Approve
   button, so approve a DNS server through the API:
