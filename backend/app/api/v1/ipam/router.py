@@ -114,6 +114,7 @@ from app.services.dns.ddns import (
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.dns.signed_zone_ttl import capped_ttl
 from app.services.dns.sync_check import (
+    NO_DNS_STATUSES,
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
     ipam_authors_zone,
@@ -3086,7 +3087,10 @@ async def _restore_aliases_after_orphan(
             rec.deletion_batch_id = None
             await db.flush()
             await _enqueue_dns_op(db, zone, "create", rec.name, rec.record_type, rec.value, rec.ttl)
-            db.add(
+            # Held to commit, as in _withdraw_aliases (#3503): an import has
+            # later rows' zones still to write.
+            defer_audit(
+                db,
                 _audit(
                     user,
                     "restore",
@@ -3094,7 +3098,7 @@ async def _restore_aliases_after_orphan(
                     str(rec.id),
                     rec.fqdn,
                     new_value={"value": rec.value, "alias_of": str(ip.id)},
-                )
+                ),
             )
 
 
@@ -12614,6 +12618,14 @@ async def update_address(
     # dns_zone_id that was actually sent (vs omitted, which means "keep").
     zone_cleared = dns_zone_explicit and not body.dns_zone_id
     hostname_cleared = "hostname" in changes and not ip.hostname
+    # #6621 — a status set to "orphan" here leaves DNS as Delete does.
+    orphaning = old_status != "orphan" and ip.status == "orphan"
+    if subnet and orphaning:
+        # All of the address's zones in id order, before the first is written.
+        from app.services.lock_order import lock_zones_for_sync  # noqa: PLC0415
+
+        await lock_zones_for_sync(db, ip, subnet, action="delete")
+        await _withdraw_aliases(db, current_user, ip)
     if subnet and (hostname_cleared or zone_cleared):
         # Clearing the hostname OR explicitly picking "None" removes the IP's
         # DNS presence. Route through "delete" — an "update" with zone_id=None
@@ -12634,6 +12646,13 @@ async def update_address(
             # the address again brings them back under the new name.
             await _withdraw_aliases(db, current_user, ip)
             await _sync_dns_record(db, ip, subnet, action="delete")
+    elif subnet and orphaning:
+        await _sync_dns_record(db, ip, subnet, action="delete", marking_orphan=True)
+    elif subnet and ip.status in NO_DNS_STATUSES:
+        # #6621 — no record for such a row, so a rename publishes none. A zone
+        # chosen here is kept for Restore.
+        if dns_zone_explicit:
+            ip.forward_zone_id = uuid.UUID(body.dns_zone_id)
     elif (
         subnet
         and old_status == "available"
