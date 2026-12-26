@@ -9,6 +9,7 @@ queries read) rather than a time, so a busy runner cannot make them flake.
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -254,6 +255,37 @@ async def test_scrapes_arriving_together_share_one_build(monkeypatch: pytest.Mon
     await asyncio.sleep(0.01)
     await business_metrics_text(None)  # type: ignore[arg-type]
     assert builds == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["done", "failed", "hanging"])
+async def test_a_build_holds_the_garbage_collector_and_lets_it_go(
+    monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """A full collection inside a build held every other request for over a
+    second on a slow appliance."""
+    during: list[bool] = []
+
+    async def _render(db: object) -> dict[str, Any]:
+        during.append(gc.isenabled())
+        if ending == "failed":
+            raise RuntimeError("no database")
+        if ending == "hanging":
+            await asyncio.sleep(0.1)
+            during.append(gc.isenabled())
+        return {s: business_metrics._Section("", False) for s in business_metrics.SECTIONS}
+
+    monkeypatch.setattr(business_metrics, "_render", _render)
+    if ending == "hanging":
+        monkeypatch.setattr(business_metrics, "GC_PAUSE_MAX_SECONDS", 0.02)
+    assert gc.isenabled()
+    if ending == "failed":
+        with pytest.raises(RuntimeError):
+            await business_metrics_text(None)  # type: ignore[arg-type]
+    else:
+        await business_metrics_text(None)  # type: ignore[arg-type]
+    assert during == ([False, True] if ending == "hanging" else [False])
+    assert gc.isenabled()
 
 
 def _client(monkeypatch: pytest.MonkeyPatch, built: list[object]) -> TestClient:

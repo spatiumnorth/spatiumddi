@@ -55,9 +55,11 @@ to the thread, never the session or an ORM object.
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -84,6 +86,9 @@ if TYPE_CHECKING:
 
 # Seconds a rendered block is reused.
 CACHE_TTL_SECONDS = 15.0
+
+# The longest a build may hold the garbage collector.
+GC_PAUSE_MAX_SECONDS = 15.0
 # Per-family cap, so an enormous estate cannot make a scrape unbounded.
 MAX_SERIES_PER_FAMILY = 10000
 # Same windows and verdicts as ``GET /summary`` (#2143).
@@ -568,6 +573,28 @@ async def _alerts(db: AsyncSession) -> _Section:
     )
 
 
+@contextmanager
+def _no_garbage_collection() -> Iterator[None]:
+    """Hold Python's garbage collector for the length of a build (#6716).
+
+    A build makes tens of thousands of objects that live only as long as it
+    does, which sets off a full collection, and that holds the event loop from
+    whatever thread it starts in. Reference counting still frees everything
+    that is not a cycle. It ends after ``GC_PAUSE_MAX_SECONDS`` even if the
+    build hangs on the database.
+    """
+    if not gc.isenabled():
+        yield
+        return
+    limit = asyncio.get_running_loop().call_later(GC_PAUSE_MAX_SECONDS, gc.enable)
+    gc.disable()
+    try:
+        yield
+    finally:
+        limit.cancel()
+        gc.enable()
+
+
 async def _render(db: AsyncSession) -> dict[str, _Section]:
     now = datetime.now(UTC)
     return {
@@ -604,7 +631,8 @@ async def business_metrics_text(db: AsyncSession, sections: Iterable[str] = ALL_
             _cache[1] < asked and time.monotonic() - _cache[0] >= CACHE_TTL_SECONDS
         ):
             started = time.monotonic()
-            sections_text = await _render(db)
+            with _no_garbage_collection():
+                sections_text = await _render(db)
             _cache = (started, time.monotonic(), sections_text)
         rendered = _cache[2]
     parts = [rendered[s] for s in wanted]
