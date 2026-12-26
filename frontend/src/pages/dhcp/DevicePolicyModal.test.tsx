@@ -169,11 +169,86 @@ describe("DevicePolicyModal", () => {
     expect(screen.getByText(/applies regardless/)).toBeTruthy();
   });
 
+  const priorityBox = () =>
+    screen.getByLabelText("Priority") as HTMLInputElement;
+  const create = () => {
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "p" } });
+    fireEvent.click(screen.getByRole("button", { name: /create/i }));
+  };
+  const sentPriority = async () => {
+    await waitFor(() => expect(createDevicePolicy).toHaveBeenCalledTimes(1));
+    const calls = createDevicePolicy.mock.calls as unknown as [
+      string,
+      { priority: number },
+    ][];
+    return calls[0][1].priority;
+  };
+
+  it("starts a new policy at priority 100 and sends it (#6569)", async () => {
+    open();
+    expect(priorityBox().value).toBe("100");
+    expect(
+      screen.getByText(/the lower number wins, then the name/),
+    ).toBeTruthy();
+    create();
+    expect(await sentPriority()).toBe(100);
+  });
+
+  it.each(["0", "-5", "200", "2147483647"])(
+    "sends a priority of %s as that number (#6569)",
+    async (text) => {
+      open();
+      fireEvent.change(priorityBox(), { target: { value: text } });
+      create();
+      expect(await sentPriority()).toBe(Number(text));
+    },
+  );
+
+  // "abc" reads as "" in a number input, the same as an empty box.
+  it.each(["", "abc", "1.5", "1e3", "2147483648", "-2147483649"])(
+    "refuses a priority of %j (#6569)",
+    async (text) => {
+      const onClose = open();
+      fireEvent.change(priorityBox(), { target: { value: text } });
+      create();
+      expect((await screen.findByRole("alert")).textContent).toMatch(
+        /Priority must be a whole number/,
+      );
+      expect(createDevicePolicy).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a stored priority on an edit that does not touch it (#6569)", async () => {
+    // 0 is a real priority, not a blank to be replaced by the default.
+    open(STORED_POLICY);
+    expect(
+      ((await screen.findByLabelText("Priority")) as HTMLInputElement).value,
+    ).toBe("0");
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "phones2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() => expect(updateDevicePolicy).toHaveBeenCalledTimes(1));
+    expect(updateDevicePolicy).toHaveBeenCalledWith("p1", { name: "phones2" });
+  });
+
+  it("sends a changed priority on edit (#6569)", async () => {
+    open(STORED_POLICY);
+    fireEvent.change(await screen.findByLabelText("Priority"), {
+      target: { value: "50" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() => expect(updateDevicePolicy).toHaveBeenCalledTimes(1));
+    expect(updateDevicePolicy).toHaveBeenCalledWith("p1", { priority: 50 });
+  });
+
   it("names every control by its visible label", () => {
     open();
     for (const l of [
       "Name",
       "Description",
+      "Priority",
       "Device classes",
       "Lease time (seconds)",
       "Options (JSON)",
