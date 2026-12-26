@@ -2641,6 +2641,11 @@ already wires this up for every delete / allocate / create flow.
   for it, then checks again and does what it would do after the import (`423`
   after 20 s, retry). A merge of a subnet that now has a scope in a server
   group the other source does not share is refused, as at any other time.
+- **Address writes and restructures take turns.** A delete, split, merge,
+  resize or move of blocks and subnets waits for the address creates, edits and
+  deletes running in the same IP space, a long bulk one included, and new ones
+  wait behind it; "Next available" likewise waits for the writes in its subnet.
+  Whoever waits more than 20 s gets `423` and can retry.
 - **Re-provision a lease-mirror row to static (#1287).** A
   `auto_from_lease` row's context menu offers **Re-provision to static…**
   (superadmin): the same preview-then-commit move to a reserved-range
