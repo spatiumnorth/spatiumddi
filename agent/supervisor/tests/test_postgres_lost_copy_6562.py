@@ -379,6 +379,25 @@ def test_it_is_not_started_while_the_old_one_may_still_run(world: World) -> None
     assert sorted(world.running()) == [1, 2, 3]
 
 
+@pytest.mark.parametrize(
+    "told", [{"cnpg.io/reconciliationLoop": "disabled"}, {"cnpg.io/hibernation": "on"}]
+)
+def test_it_is_not_given_back_while_the_operator_is_told_to_leave_it(
+    world: World, told: dict[str, str]
+) -> None:
+    """Somebody works on the database by hand then."""
+    _set_aside(world)
+    world.back("member-1")
+    world.later(postgres_lost_copy.BACK_AFTER_S * 10)
+    world.objects[CLUSTER]["metadata"]["annotations"] = told
+    log = Log()
+    postgres_lost_copy.let_the_live_copies_start(log, world.now)
+    assert (log.lines, world.writes) == ([], [])
+    del world.objects[CLUSTER]["metadata"]["annotations"]
+    assert _pass(world).events == ["copy_taken_back"]
+    assert sorted(world.running()) == [1, 2, 3]
+
+
 @pytest.mark.parametrize("world", [2], indirect=True)
 def test_the_primary_is_never_set_aside(world: World) -> None:
     """Nor the copy that was about to become it."""

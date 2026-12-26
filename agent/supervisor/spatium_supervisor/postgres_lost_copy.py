@@ -213,16 +213,19 @@ def _pass(log: Any, now: datetime) -> None:
         states = [nodes.get(hostname) for hostname in where[copy]]
         return bool(states) and all(s and s[0] is ready and s[1] >= for_s for s in states)
 
-    for copy in aside:
-        back = on(copy, ready=True, for_s=BACK_AFTER_S) and not _going(pods.get(copy))
-        if back and _take_back(copies[copy]):
-            log.info("supervisor.postgres.copy_taken_back", copy=copy, node=min(where[copy]))
-
+    back = [
+        copy
+        for copy in aside
+        if on(copy, ready=True, for_s=BACK_AFTER_S) and not _going(pods.get(copy))
+    ]
     waiting = [copy for copy in waiting if on(copy, ready=True, for_s=0)]
-    lost = [copy for copy in copies if on(copy, ready=False, for_s=LOST_AFTER_S)]
-    primaries = _primaries() if waiting and lost else set()
+    lost = [copy for copy in copies if waiting and on(copy, ready=False, for_s=LOST_AFTER_S)]
+    primaries = _primaries() if back or lost else set()
     if not primaries:
         return
+    for copy in back:
+        if _take_back(copies[copy]):
+            log.info("supervisor.postgres.copy_taken_back", copy=copy, node=min(where[copy]))
     for copy in sorted(set(lost) - primaries):
         if _set_aside(copy, copies[copy], pods.get(copy)):
             log.warning(
