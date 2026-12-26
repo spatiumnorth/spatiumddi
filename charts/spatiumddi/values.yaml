@@ -1010,13 +1010,14 @@ postgresql:
   affinity: {}
   # CNPG-specific topology (only used when ``kind: cnpg``).
   cnpg:
-    # Grant CREATEDB to the application role (#702). Restore-verification
-    # drills create a throwaway database, replay the newest backup archive
-    # into it, assert against the result, and drop it. The role initdb
-    # creates has no CREATEDB and superuser access is off, so drills cannot
-    # run at all without this. Applied via ``managed.roles`` so it also
-    # reaches clusters created before #702. Set false to withhold the
-    # privilege — drills then report a clear "role lacks CREATEDB" error.
+    # Grant CREATEDB and CREATEROLE to the application role (#702).
+    # Restore-verification drills create a throwaway database and a role
+    # that owns only that database, replay the newest backup archive as
+    # that role, assert against the result, and drop both. The role initdb
+    # creates has neither right and superuser access is off, so drills
+    # cannot run at all without them. Applied via ``managed.roles`` so it
+    # also reaches clusters that already exist. Set false to withhold both;
+    # drills then report why they cannot run.
     appRoleCreateDb: true
     # Make the application role a member of ``pg_monitor`` (#4610), the
     # read-only monitoring role. Without it Postgres hides every standby's

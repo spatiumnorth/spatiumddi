@@ -163,6 +163,10 @@ Cluster (`postgres`):
 
 `DATABASE_URL` in `k8s/base/` uses `postgres-rw`.
 
+The Cluster's `managed.roles` gives the `spatiumddi` role `CREATEDB` and
+`CREATEROLE`, which restore drills need. Re-apply the file to an existing
+cluster to add them.
+
 The Cluster sets `primaryUpdateMethod: switchover` (#2831): a rolling update
 promotes an already-updated replica before it touches the primary, so new
 connections wait seconds. CNPG's default, `restart`, restarts the primary
