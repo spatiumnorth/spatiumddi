@@ -368,13 +368,14 @@ tables nothing prunes are tracked in
 
 **Data retention** (Settings → Application → Data Retention, #2273).
 Each window below is read by a prune task, which deletes anything
-older. The query / activity log window and the deleted-appliances
-window are pruned hourly (log entries at five past the hour); every
-other window is pruned once a day, between 02:45 and 04:10 UTC. All are superadmin-only to change, and every change is
-written to the audit log (`resource_type=platform_settings`,
-`resource_id=retention`) with the old and new values. Shortening a
-window deletes the older data on the next run of its prune task (within the hour for the log and
-deleted-appliance windows, within a day for the rest).
+older. The query / activity log windows are applied by dropping time
+partitions every 15 minutes, at the grain of the partition (an hour or a
+day); the deleted-appliances window is pruned hourly and every other
+window once a day, between 02:45 and 04:10 UTC. All are superadmin-only
+to change, and every change is written to the audit log
+(`resource_type=platform_settings`, `resource_id=retention`) with the old
+and new values. Shortening a window deletes the older data on the next
+run of its task.
 
 | Setting | Data | Default | Range |
 |---|---|---|---|
@@ -388,12 +389,13 @@ deleted-appliance windows, within a day for the rest).
 Terminal queue rows are aged out by the same hourly sweep on fixed windows (#1254): delivered / applied / acked `event_outbox`, `dns_record_op` and `dhcp_config_op` rows after 7 days; dead / failed ones after 30 days.
 | `e911_resolution_log_retention_days` | The E911 location-lookup trail (`e911_resolution_log`, #3514) | 90 days | 7–3650 days |
 
-`log_retention_hours` is capped at a week because the hourly prune is a single
-`DELETE`, and a longer window makes that one transaction larger;
-[#2185](https://github.com/spatiumnorth/spatiumddi/issues/2185) replaces
-it with partition drops and raises the cap. The agent ingest endpoints
-skip a replayed log line already older than this window rather than
-inserting a row the next prune would delete. For longer log history,
+`log_retention_hours` keeps its cap of a week. It was there because the
+prune was a single `DELETE` whose transaction grew with the window; since
+[#2185](https://github.com/spatiumnorth/spatiumddi/issues/2185) the log
+tables are time-partitioned and retention is a partition drop, so the
+cap is a product decision and no longer a limit of the mechanism. The
+agent ingest endpoints skip a replayed log line already older than this
+window rather than inserting a row the next partition drop would remove. For longer log history,
 forward to Loki or a SIEM. Backups have their own retention per
 destination (§2.9).
 

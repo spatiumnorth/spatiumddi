@@ -151,7 +151,13 @@ from app.services.dns.tsig_algorithms import UNSUPPORTED_TSIG_ALGORITHMS, group_
 from app.services.dns.zone_statistics import record_zone_samples
 from app.services.feature_modules import is_module_enabled
 from app.services.lock_order import lock_zone_rows
-from app.tasks.prune_logs import log_retention_hours
+from app.services.logs.partitions import (
+    DNS_QUERY_LOG,
+    DNS_RPZ_HIT,
+    RPZ_HIT_RETENTION_DAYS,
+    log_retention_hours,
+)
+from app.services.logs.partitions import coverage as log_coverage
 
 if TYPE_CHECKING:
     from app.services.logs.bind9_parser import ParsedTransferLine
@@ -2648,9 +2654,18 @@ class QueryLogAck(IngestAck):
     responses_unmatched: int = 0
     dropped: int = 0
     #: Query lines older than the control plane's own query-log retention
-    #: (``PlatformSettings.log_retention_hours``, #2273) — skipped rather than
-    #: inserted into a table the nightly prune would empty straight away.
+    #: (``PlatformSettings.log_retention_hours``, #2273), and RPZ hits older
+    #: than their 30 days — skipped rather than inserted into a table whose
+    #: next partition drop would remove them.
     expired: int = 0
+    #: Lines inside the window that no partition covers (#2185): a line dated
+    #: ahead of the partitions created so far (an agent clock running ahead),
+    #: or any line while partition maintenance has fallen behind (beat or the
+    #: workers down for longer than the partitions reach ahead, or a restore
+    #: that brought back older partitions). Counted apart from ``expired`` and
+    #: logged as ``log_lines_without_partition``, because a run of them means
+    #: current lines are being lost.
+    no_partition: int = 0
     #: Counter rows added or incremented from the batch's ``counters`` (#4730).
     counters_stored: int = 0
 
@@ -2681,11 +2696,16 @@ async def agent_query_log_entries(
 
     Query lines whose own timestamp is older than the query-log retention
     window are counted as ``expired`` and not inserted (#1077): a replay of
-    a long outage's backlog would otherwise write rows the nightly prune
-    deletes on its next run. The agent drops by spool age too; this is the
+    a long outage's backlog would otherwise write rows the next partition
+    drop removes. The agent drops by spool age too; this is the
     server-side belt. A line with no parseable timestamp is stamped with
     the arrival time by the parser and is therefore never expired. RPZ
-    hits are exempt — they are kept for 30 days, not 24 h.
+    hits are exempt from the query-log window — they are kept for 30 days,
+    not 24 h.
+
+    The log tables are time-partitioned, with no default partition (#2185),
+    so a line inside the window that no partition covers, RPZ hits included,
+    is counted as ``no_partition`` and logged, instead of failing the batch.
     """
     from app.services.logs import bind9_parser, pdns_parser  # noqa: PLC0415
 
@@ -2741,8 +2761,13 @@ async def agent_query_log_entries(
     dropped = max(0, len(body.lines) - len(capped))
     now = datetime.now(UTC)
     expired_cutoff = now - timedelta(hours=await log_retention_hours(db))
+    query_storable = await log_coverage(db, DNS_QUERY_LOG)
+    rpz_storable = await log_coverage(db, DNS_RPZ_HIT) if rpz_capable else None
+    rpz_cutoff = now - timedelta(days=RPZ_HIT_RETENTION_DAYS)
     inserted = 0
     expired = 0
+    no_query_partition = 0
+    no_rpz_partition = 0
     rpz_inserted = 0
     transfers_inserted = 0
     responses_matched = 0
@@ -2775,6 +2800,12 @@ async def agent_query_log_entries(
         if rpz_capable:
             rpz = bind9_parser.parse_rpz_line(raw, fallback_ts=now)
             if rpz is not None:
+                if rpz.ts < rpz_cutoff:
+                    expired += 1
+                    continue
+                if rpz_storable is not None and not rpz_storable.contains(rpz.ts):
+                    no_rpz_partition += 1
+                    continue
                 db.add(
                     DNSRPZHit(
                         server_id=server.id,
@@ -2824,6 +2855,9 @@ async def agent_query_log_entries(
             continue
         if parsed.ts < expired_cutoff:
             expired += 1
+            continue
+        if not query_storable.contains(parsed.ts):
+            no_query_partition += 1
             continue
         entry = DNSQueryLogEntry(
             server_id=server.id,
@@ -2876,6 +2910,18 @@ async def agent_query_log_entries(
         else []
     )
     await db.commit()
+    for stream, lines, covered in (
+        ("dns.query_log", no_query_partition, query_storable),
+        ("dns.rpz_hit", no_rpz_partition, rpz_storable),
+    ):
+        if lines:
+            logger.warning(
+                "log_lines_without_partition",
+                stream=stream,
+                server_id=str(server.id),
+                lines=lines,
+                covered_until=covered.upper.isoformat() if covered and covered.upper else None,
+            )
     log_stream_forward.submit(stream_events)
     return {
         "status": "ok",
@@ -2889,6 +2935,7 @@ async def agent_query_log_entries(
         "responses_unmatched": len(deferred) - deferred_matched,
         "dropped": dropped,
         "expired": expired,
+        "no_partition": no_query_partition + no_rpz_partition,
         "counters_stored": counters_stored,
     }
 
