@@ -1372,8 +1372,12 @@ def reclaim_stranded_postgres_storage(
     operator builds no other replica. One that has finished would be taken for
     the Job of the next copy: the operator finds that name in use, marks the
     new, empty claim as filled, and starts the replica on nothing. A Job that
-    cannot be deleted does not stop the reclaim;
-    :func:`delete_claimless_replica_job` finds it afterwards.
+    cannot be read or deleted does not stop the reclaim.
+    :func:`delete_claimless_replica_job` finds it afterwards only while its
+    claim is still missing, so only while something else holds the operator
+    back, such as an unfinished Job. Otherwise the operator makes the claim
+    again within seconds and takes a finished Job for its copy, and somebody
+    has to delete that Job, the claim and the pod by hand.
     """
     forced = {str(n) for n in evicted_nodes if n}
     cr_path = (
