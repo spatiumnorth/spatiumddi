@@ -6920,8 +6920,8 @@ export function SchemaRollbackWayBack({
           ), confirmed with the filename{" "}
           <code className="break-all">
             {check.pre_upgrade_snapshot.filename}
-          </code>
-          . Everything changed after{" "}
+          </code>{" "}
+          and your password. Everything changed after{" "}
           {check.pre_upgrade_snapshot.created_at ?? "the snapshot was taken"} is
           lost.
         </p>
