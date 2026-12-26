@@ -309,6 +309,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
     agent_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # #5941 — since when an alert pass has found ``agent_version`` to be
+    # another release than the control plane's; NULL while it is not (or is
+    # not known). The clock of the ``agent_version_skew`` rule.
+    version_skew_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # What the agent says it can render, from its last heartbeat (e.g.
     # ``["ha_peer_tls"]``). NULL / missing entry = the agent predates the
     # feature; an older agent sends nothing and the heartbeat records ``[]``.

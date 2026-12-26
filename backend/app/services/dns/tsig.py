@@ -281,9 +281,7 @@ async def group_key_names(db: AsyncSession, group_id: uuid.UUID) -> frozenset[st
 
 
 def view_transfer_key_name(view_name: str) -> str:
-    """The name of :func:`view_transfer_key` for ``view_name``. It depends on
-    the view alone, so a reader that only has to recognise the key (the
-    zone-transfer log, #4495) needs no secret."""
+    """The name of :func:`view_transfer_key` for ``view_name``."""
     return VIEW_TRANSFER_KEY_PREFIX + hashlib.sha256(view_name.encode()).hexdigest()[:16]
 
 

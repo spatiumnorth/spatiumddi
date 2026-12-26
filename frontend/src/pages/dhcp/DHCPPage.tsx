@@ -9,6 +9,11 @@ import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { humanTime } from "../network/_shared";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { AgentVersionCell } from "@/components/AgentVersionCell";
+import { AgentVersionSkewList } from "@/components/AgentVersionSkewList";
+import { VersionDiffersToggle } from "@/components/VersionDiffersToggle";
+import { useVersionDiffersFilter } from "@/hooks/useVersionDiffersFilter";
+import { versionDiffers } from "@/lib/agentVersionSkew";
 import { useStickyLocation } from "@/lib/stickyLocation";
 import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import {
@@ -511,6 +516,13 @@ function GroupDetailView({
   // groups in the sidebar doesn't bounce the operator off the tab they
   // were just working on.
   const [tab, setTab] = useSessionStateGroupTab(group.id);
+  // #5941 — a "version differs" link shows the servers, not whichever tab
+  // this group was last left on.
+  const [versionLink] = useVersionDiffersFilter();
+  useEffect(() => {
+    if (versionLink) setTab("servers");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const { enabled: moduleEnabled } = useFeatureModules();
   const raEnabled = moduleEnabled("ipv6.router_advertisements");
   const {
@@ -1148,6 +1160,10 @@ export function GroupServersList({
   });
   const [pausePrompt, setPausePrompt] = useState<DHCPServer | null>(null);
 
+  // #5941 — "version differs", from the URL so a summary can link to it.
+  const [onlyDiffers, setOnlyDiffers] = useVersionDiffersFilter();
+  const shownServers = onlyDiffers ? servers.filter(versionDiffers) : servers;
+
   // Health rollup mirrors the DNS ServersTab summary so a fleet-glance
   // matches between the two pages.
   const healthCounts = servers.reduce<Record<string, number>>((acc, s) => {
@@ -1209,6 +1225,12 @@ export function GroupServersList({
             the <code className="font-mono">SPATIUM_AGENT_KEY</code> env var.
           </p>
         </div>
+        <div className="ml-auto mr-3">
+          <VersionDiffersToggle
+            checked={onlyDiffers}
+            onChange={setOnlyDiffers}
+          />
+        </div>
         <button
           className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
           onClick={onAddServer}
@@ -1228,7 +1250,13 @@ export function GroupServersList({
         </p>
       ) : (
         <div className="space-y-2">
-          {servers.map((s) => {
+          {shownServers.length === 0 && (
+            <p className="text-sm italic text-muted-foreground">
+              No agent in this group runs another release than the control
+              plane.
+            </p>
+          )}
+          {shownServers.map((s) => {
             // Kea agents send heartbeats; their ``agent_last_seen`` is
             // the right liveness signal. Windows DHCP is polled, so
             // ``last_sync_at`` is meaningful. Fall back to whichever
@@ -1251,7 +1279,7 @@ export function GroupServersList({
             return (
               <div
                 key={s.id}
-                className="flex items-center justify-between rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
                 onClick={() => onSelectServer(s)}
                 title="Click to view details"
               >
@@ -1328,7 +1356,8 @@ export function GroupServersList({
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-1 flex-shrink-0">
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
+                  <AgentVersionCell server={s} className="mr-3" />
                   <AgentMemoryCell server={s} className="mr-2" />
                   {s.maintenance_mode ? (
                     <button
@@ -3769,6 +3798,8 @@ export function DHCPPage() {
     null,
   );
   const urlRestored = useRef(false);
+  // #5941 — with no group picked, "version differs" lists every group's.
+  const [onlyDiffers, setOnlyDiffers] = useVersionDiffersFilter();
 
   // Pull cached group + server lists (populated by the sidebar query) so we
   // can resolve the selection from URL params on first mount.
@@ -3776,7 +3807,7 @@ export function DHCPPage() {
     queryKey: ["dhcp-groups"],
     queryFn: dhcpApi.listGroups,
   });
-  const { data: allServers } = useQuery({
+  const { data: allServers, error: allServersError } = useQuery({
     queryKey: ["dhcp-servers", "all"],
     queryFn: () => dhcpApi.listServers(),
   });
@@ -3934,7 +3965,28 @@ export function DHCPPage() {
       />
 
       <div className="flex-1 overflow-hidden">
-        {!selection && (
+        {!selection && onlyDiffers && (
+          <AgentVersionSkewList
+            kind="DHCP"
+            servers={(allServers ?? []).map((s) => ({
+              ...s,
+              groupId: s.server_group_id,
+              groupName:
+                allGroups?.find((g) => g.id === s.server_group_id)?.name ??
+                null,
+            }))}
+            loading={allServers === undefined && allServersError == null}
+            error={allServersError}
+            onOpenGroup={(id) => {
+              const group = allGroups?.find((g) => g.id === id);
+              if (!group) return;
+              setSelection({ type: "group", group });
+              setAutoExpandGroupId(id);
+            }}
+            onClear={() => setOnlyDiffers(false)}
+          />
+        )}
+        {!selection && !onlyDiffers && (
           <div className="flex h-full items-center justify-center">
             <div className="text-center">
               <Server className="h-12 w-12 text-muted-foreground/20 mx-auto mb-3" />

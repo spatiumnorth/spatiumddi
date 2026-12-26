@@ -32,6 +32,7 @@ from app.models.dns import (
     DNSZoneUpdateAcl,
 )
 from app.services.agents.memory_status import fresh_memory_status
+from app.services.agents.version_skew import VersionSkew, dns_server_skew
 from app.services.ai.operations_writes import (
     AddDnsTrustAnchorArgs,
     DeleteDnsTrustAnchorArgs,
@@ -369,6 +370,14 @@ class FindDnsServersArgs(BaseModel):
             "that has none."
         ),
     )
+    version_skew: list[VersionSkew] | None = Field(
+        default=None,
+        description=(
+            "Only servers whose agent has one of these verdicts against the "
+            "control plane's release. ['behind', 'ahead'] is every agent on "
+            "another release."
+        ),
+    )
     limit: int = Field(default=200, ge=1, le=1000)
 
 
@@ -420,7 +429,9 @@ async def find_dns_zone_statistics(
     permission=("read", "dns_group"),
     description=(
         "List individual DNS servers with the group each belongs to, its "
-        "driver, the version its agent runs, whether it is the group's "
+        "driver, the version its agent runs and how that stands to the control "
+        "plane's release (``version_skew``: same / behind / ahead / unknown, or "
+        "not_applicable without an agent), whether it is the group's "
         "primary, its enabled / maintenance / config-apply state, and "
         "whether two agent processes are polling as it at once "
         "(``duplicate_agent``, a cloned VM or copied agent state dir). "
@@ -445,8 +456,10 @@ async def find_dns_servers(
         select(DNSServer, DNSServerGroup.name)
         .join(DNSServerGroup, DNSServer.group_id == DNSServerGroup.id)
         .order_by(DNSServerGroup.name.asc(), DNSServer.name.asc())
-        .limit(args.limit)
     )
+    # The verdict is derived in Python, so the limit is applied after it.
+    if not args.version_skew:
+        stmt = stmt.limit(args.limit)
     if args.group_id:
         try:
             stmt = stmt.where(DNSServer.group_id == uuid.UUID(args.group_id))
@@ -458,7 +471,13 @@ async def find_dns_servers(
     if args.primary_only:
         stmt = stmt.where(DNSServer.is_primary.is_(True))
 
-    rows = (await db.execute(stmt)).all()
+    rows = list((await db.execute(stmt)).all())
+    if args.version_skew:
+        rows = [
+            row
+            for row in rows
+            if dns_server_skew(row[0].driver, row[0].agent_version) in args.version_skew
+        ][: args.limit]
     return [
         {
             "id": str(s.id),
@@ -475,6 +494,7 @@ async def find_dns_servers(
             # #2078 — the agent's own release; NULL = never reported (an
             # older agent, or an agentless driver). UNKNOWN, never "old".
             "agent_version": s.agent_version,
+            "version_skew": dns_server_skew(s.driver, s.agent_version),
             # NULL means the agent has never reported a verdict (a pre-#882
             # agent, or an agentless driver with no apply loop). UNKNOWN,
             # never "ok" — a silently reverted config is exactly what would
@@ -1728,6 +1748,10 @@ async def find_dns_rate_limit_settings(
                 "ixfr_from_differences": None,
                 "max_journal_size": None,
                 "notify_defer": None,
+                "stale_refresh_time": None,
+                "max_recursion_queries": None,
+                "max_query_count": None,
+                "allow_update_forwarding": [],
                 "dnsdist_enabled": False,
                 "dnsdist_max_qps_per_client": None,
                 "dnsdist_action": "truncate",
@@ -1757,6 +1781,10 @@ async def find_dns_rate_limit_settings(
             "ixfr_from_differences": o.ixfr_from_differences,
             "max_journal_size": o.max_journal_size,
             "notify_defer": o.notify_defer,
+            "stale_refresh_time": o.stale_refresh_time,
+            "max_recursion_queries": o.max_recursion_queries,
+            "max_query_count": o.max_query_count,
+            "allow_update_forwarding": list(o.allow_update_forwarding or []),
             "dnsdist_enabled": o.dnsdist_enabled,
             "dnsdist_max_qps_per_client": o.dnsdist_max_qps_per_client,
             "dnsdist_action": o.dnsdist_action,
@@ -2219,7 +2247,7 @@ class FindDnsGroupOptionsArgs(BaseModel):
         "REST ``GET /dns/groups/{id}/options``: forwarders and forward policy, "
         "recursion, DNSSEC validation mode, the query / transfer / notify ACLs "
         "(allow-query, allow-query-cache, allow-transfer, allow-notify, "
-        "also-notify, blackhole), query logging, RRL, encrypted transports, "
+        "also-notify, blackhole, allow-update-forwarding), query logging, RRL, encrypted transports, "
         "and its trust anchors, plus warnings for stored values a server in "
         "the group will not apply. A group with no stored options row answers "
         "with the defaults. Read-only — ``propose_update_dns_group_options`` "

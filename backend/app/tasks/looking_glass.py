@@ -30,6 +30,7 @@ from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_connect_args
 from app.models.bgp_looking_glass import BGPLGRoute, LookingGlassCollector
+from app.services.looking_glass.bmp_ingest import expire_stale_bmp
 from app.services.looking_glass.ipam_link import (
     build_resolution_cache,
     resolve_route_links,
@@ -75,7 +76,12 @@ async def _collector_stale_sweep_async() -> dict[str, int]:
             await db.commit()
             if changed:
                 logger.info("lg_collector_stale_sweep", marked_unreachable=changed)
-            return {"marked_unreachable": changed}
+            # #4625 — BMP stale hold and withdrawn-path retention.
+            bmp = await expire_stale_bmp(db)
+            await db.commit()
+            if bmp["routes_withdrawn"] or bmp["routes_deleted"]:
+                logger.info("lg_bmp_stale_sweep", **bmp)
+            return {"marked_unreachable": changed, **bmp}
     finally:
         await engine.dispose()
 

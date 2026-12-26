@@ -5,7 +5,7 @@ JSONB list of canonical CIDRs. Empty (the default, and what every existing row
 gets) trusts no proxy, which is the behaviour before this column.
 
 Revision ID: b7d2e49a1c63
-Revises: c4738a1f5e20
+Revises: c5a1e9d4f730
 Create Date: 2026-12-23
 """
 
@@ -16,7 +16,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "b7d2e49a1c63"
-down_revision = "c4738a1f5e20"
+down_revision = "c5a1e9d4f730"
 branch_labels = None
 depends_on = None
 

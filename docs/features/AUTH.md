@@ -218,7 +218,7 @@ session alone doesn't prove and an SSO account has no local password.
   |---|---|
   | Local | The local password |
   | LDAP / RADIUS / TACACS+ | The password, re-verified against **that account's own provider** (`user.auth_provider_id`). The provider's own authenticate function runs, so its backup servers and fail-over apply; the answer must resolve to the same external id the account is linked on, so the same password for a different directory account proves nothing. A wrong password spends the step-up budget below. A directory that does not answer is `503` and spends nothing |
-  | OIDC / SAML | A **forced re-authentication at its own IdP**: `POST /auth/mfa/enroll/reauth` returns the IdP URL (`prompt=login` + `max_age=0` for OIDC, `ForceAuthn="true"` for SAML) and the Account page navigates there. The callback is the provider's ordinary callback URL, so nothing changes at the IdP, and tells itself apart by a `purpose` in the signed flow token. The OIDC ID token must carry an `auth_time` no earlier than the flow's start (30 s of skew allowed) and not in the future, and a token with no `auth_time` is refused; the SAML Assertion's `AuthnInstant` gets the same test and is spent once like a login's. The IdP's subject must be the account's own. The result is a **single-use proof** in Redis (5 minutes, `GETDEL`) bound to the user and the sign-in, and `enroll/begin` takes it. A callback signs nobody in |
+  | OIDC / SAML | A **forced re-authentication at its own IdP**: `POST /auth/mfa/enroll/reauth` returns the IdP URL (`prompt=login` + `max_age=0` for OIDC, `ForceAuthn="true"` for SAML, which also asks for password authentication) and the Account page navigates there. The callback is the provider's ordinary callback URL, so nothing changes at the IdP, and tells itself apart by a `purpose` in the signed flow token. The OIDC ID token must carry an `auth_time` no earlier than the flow's start (30 s of skew allowed) and not in the future, and a token with no `auth_time` is refused; the SAML Assertion's `AuthnInstant` gets the same test and is spent once like a login's. The IdP's subject must be the account's own. The result is a **single-use proof** in Redis (5 minutes, `GETDEL`) bound to the user and the sign-in, and `enroll/begin` takes it. A callback signs nobody in |
   | An external account whose provider is deleted, disabled, or of a type that can do neither | A sign-in within the last 10 minutes (`MFA_ENROL_SIGN_IN_WINDOW`): the session's `created_at`, which a token refresh carries forward rather than restamps, so a stolen session cannot refresh its way into looking recent; a request with no session (an API token) fails closed. This is the only place the window survives, because such an account cannot sign in again either |
 
   The proof is bound to the sign-in (its `created_at`), not to the
@@ -512,11 +512,35 @@ Flow:
 1. Login page calls `GET /auth/{provider_id}/authorize` — builds an
    HTTP-Redirect `AuthnRequest` and 302s to the IdP's SSO URL.
 2. IdP POSTs the `SAMLResponse` back to `/auth/{provider_id}/callback`
-   (ACS endpoint).
+   (ACS endpoint). The Assertion must be signed; it may also be encrypted to
+   the SP certificate (below).
 3. Backend consumes the assertion and redirects to `/auth/callback#token=…`.
 4. `GET /auth/{provider_id}/metadata` returns SP metadata XML so admins
    can register SpatiumDDI at the IdP. It advertises one endpoint, the ACS
-   above (HTTP-POST).
+   above (HTTP-POST), and carries no `validUntil`, so a saved copy does not
+   expire.
+
+A sign-in's `AuthnRequest` asks for no authentication context: how the user
+proves who they are (password, MFA, Kerberos, a certificate) is the IdP's
+policy. SpatiumDDI does not read the context a Response names.
+
+**The one exception is the re-authentication before MFA enrolment** (see the
+step-up table above). Its request asks for password authentication
+(`RequestedAuthnContext` `PasswordProtectedTransport`, exact) along with
+`ForceAuthn`, as earlier releases did for every request. An IdP that cannot do
+that for the user answers `NoAuthnContext`: the Account page says so, the audit
+log has `mfa.enrol_reauth` / `denied` with `password_sign_in_unavailable`, and
+signing in is not affected. Allow password authentication for this application
+at the IdP to let such a user enrol.
+
+**Providers configured before this.** Earlier releases asked for password
+authentication at every sign-in. The IdP now chooses the method, so one such as
+AD FS or Entra ID may use Windows integrated authentication, a certificate or a
+passwordless method where it showed a password form before. If users must type
+a password or pass MFA to sign in, set that in the IdP's policy for this
+application. A provider that already had an SP certificate and matching key now
+also advertises an encryption key, so an IdP that reloads the metadata may
+start encrypting assertions.
 
 **No single logout.** SpatiumDDI does not take part in SAML single logout
 (SLO): its metadata advertises no `SingleLogoutService`, it sends no
@@ -531,19 +555,44 @@ Key config fields:
 |---|---|
 | `idp_metadata_url` | Optional — backend can pull IdP details automatically. |
 | `idp_entity_id` / `idp_sso_url` / `idp_slo_url` | Set these when you don't provide a metadata URL. `idp_slo_url` is stored but not used: see "No single logout" above. |
-| `idp_x509_cert` | Base64 or PEM — used to verify the assertion. |
+| `idp_x509_cert` | Base64 or PEM — used to verify the assertion. Several PEM blocks, one after the other, are all trusted, for an IdP signing-key rollover. A block that does not load is refused at save. |
 | `sp_entity_id` | Defaults to the app URL. |
+| `sp_x509_cert` | Optional, PEM. With its private key in `secrets`, the SP metadata offers it for signing and encryption, and the IdP may encrypt assertions to it. Unencrypted assertions stay accepted. |
+| `nameid_format` | `emailAddress` (default) or `persistent`: the NameID asked for in the `AuthnRequest` and the metadata. |
 | `attr_username` / `attr_email` / `attr_display_name` / `attr_groups` | SAML attribute names. |
 
-Secrets: `sp_private_key` (PEM, optional — only needed for signed requests).
+Secrets: `sp_private_key` (PEM, optional — the unencrypted RSA key of
+`sp_x509_cert`, to decrypt encrypted assertions; a key that does not match the
+certificate is refused at save). SpatiumDDI does not sign its requests.
 
 **The IdP must release a stable NameID.** The NameID is the account's key at
 its provider (`external_id`), so it must name the same user on every
-sign-in: `persistent` or `emailAddress` (SpatiumDDI requests the latter). A
+sign-in: `persistent` or `emailAddress`, as `nameid_format` asks. A
 **transient** NameID is new each time and is refused at the ACS with a
 message saying so; without that refusal the first sign-in would create an
 account that every later one is refused, since its username is then taken
 and an account is never adopted by username.
+
+**Changing `nameid_format` on a provider that has users locks their accounts
+out.** The IdP then sends a different identifier, no account matches it, and
+the next sign-in is refused with `username_collision` (or, if the username
+changes too, a second account is created). An administrator links each account
+to the provider again from **Users → Edit → Sign-in provider**. Give the IdP
+the new SP metadata as well. With a `persistent` NameID, set `attr_username`:
+the default, the NameID itself, is an opaque string.
+
+**When a sign-in is refused**, the login page says only which kind of refusal
+it was; the reason is in the audit log (`login`, result `error`) and the api
+log. `saml_idp_refused`: the IdP answered with a failure; `idp_status` holds
+its status codes, the second one usually saying why (`InvalidNameIDPolicy`,
+`AuthnFailed`, ...). `saml_response_unreadable`: the Response did not decrypt,
+or names no user (no NameID). `saml_assertion_rejected`: a check failed
+(signature, audience, destination, timestamps, replay).
+
+**"Test" with `idp_metadata_url`** reports the identity provider whose entity
+ID is `idp_entity_id` — a federation aggregate lists many — with the SHA-256
+fingerprint of each of its signing certificates. It fails if the metadata does
+not list that entity ID, or lists several and none is configured.
 
 **SAML needs HTTPS with any hosted IdP.** Step 2 above is a *cross-site
 POST*: the browser is on the IdP's origin and submits the assertion to
@@ -587,6 +636,119 @@ The api logs `sso_external_url_not_set` whenever it falls back. See
 [REVERSE_PROXY.md](../deployment/REVERSE_PROXY.md). The forwarded header does carry the real scheme where
 nginx itself terminates TLS: DOCKER.md Option C, and the Helm chart's
 TLS-enabled frontend.
+
+### Shibboleth Identity Provider
+
+Tried with Shibboleth IdP 5.3.0. SpatiumDDI needs an HTTPS **External URL**
+(Settings → Application → Branding & URL) first: the SP entity ID and the
+reply URL are built from it.
+
+#### In SpatiumDDI
+
+Make a key pair for SpatiumDDI, so the IdP can encrypt assertions to it (the
+IdP does so by default):
+
+```sh
+openssl req -x509 -newkey rsa:3072 -nodes -days 3650 \
+  -subj "/CN=ddi.example.edu" -keyout sp.key -out sp.crt
+```
+
+Admin → Auth Providers → Add Provider → SAML 2.0.
+
+| Field | Value |
+|---|---|
+| IdP entity ID | your IdP's `entityID` |
+| IdP SSO URL | `https://idp.example.edu/idp/profile/SAML2/Redirect/SSO` |
+| IdP signing certificate | the content of `credentials/idp-signing.crt`. During a key rollover, the old and the new block one after the other |
+| SP certificate | the content of `sp.crt` |
+| Secrets: SP private key | the content of `sp.key` |
+| NameID format | `Email address`, or `Persistent` (see below) |
+| Attribute: username | `urn:oid:0.9.2342.19200300.100.1.1` (uid) |
+| Attribute: email | `urn:oid:0.9.2342.19200300.100.1.3` (mail) |
+| Attribute: display name | `urn:oid:2.16.840.1.113730.3.1.241` (displayName) |
+| Attribute: groups | `urn:oid:1.3.6.1.4.1.5923.1.5.1.1` (isMemberOf), or the OID of the attribute you use |
+
+Use the `urn:oid:` names: the short names (`mail`, `uid`) match nothing, and a
+missing email or display name raises no error. Set the username attribute
+**before the first sign-in**; left at `NameID`, the account is named after the
+NameID and keeps that name.
+
+Add **group mappings**: the external group is the exact value the IdP sends (a
+DN such as `cn=ddi-admins,ou=groups,dc=example,dc=edu`, or a URN). Matching
+ignores case; there are no wildcards. A user with no mapped value is refused.
+
+#### On the Shibboleth IdP
+
+1. **Metadata.** Save `https://ddi.example.edu/api/v1/auth/<provider-id>/metadata`
+   to `metadata/spatiumddi.xml` and add to `conf/metadata-providers.xml`:
+
+   ```xml
+   <MetadataProvider id="spatiumddi" xsi:type="FilesystemMetadataProvider"
+                     metadataFile="%{idp.home}/metadata/spatiumddi.xml"/>
+   ```
+
+   Save it again after changing the SP certificate or the NameID format.
+
+2. **NameID.** For `Email address`, add to `shibboleth.SAML2NameIDGenerators`
+   in `conf/saml-nameid.xml`:
+
+   ```xml
+   <bean parent="shibboleth.SAML2AttributeSourcedGenerator"
+         p:omitQualifiers="true"
+         p:format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"
+         p:attributeSourceIds="#{ {'mail'} }"/>
+   ```
+
+   The NameID is the account's identity in SpatiumDDI: a user whose email
+   address changes is refused until an administrator links the account.
+
+   For `Persistent`, which does not change with the address, add
+   `<ref bean="shibboleth.SAML2PersistentGenerator" />` to the same list and
+   set `idp.persistentId.sourceAttribute` and `idp.persistentId.salt` in
+   `conf/saml-nameid.properties`.
+
+3. **Attributes.** In `conf/attribute-filter.xml`:
+
+   ```xml
+   <AttributeFilterPolicy id="spatiumddi">
+       <PolicyRequirementRule xsi:type="Requester" value="https://ddi.example.edu/saml/<provider-id>"/>
+       <AttributeRule attributeID="uid" permitAny="true"/>
+       <AttributeRule attributeID="mail" permitAny="true"/>
+       <AttributeRule attributeID="displayName" permitAny="true"/>
+       <AttributeRule attributeID="isMemberOf" permitAny="true"/>
+   </AttributeFilterPolicy>
+   ```
+
+   IdP 5.3 has no encoding rule for `isMemberOf`. If it is not released, add
+   `conf/attributes/custom/isMemberOf.properties`:
+
+   ```
+   id=isMemberOf
+   transcoder=SAML2StringTranscoder
+   displayName.en=Group membership
+   saml2.name=urn:oid:1.3.6.1.4.1.5923.1.5.1.1
+   ```
+
+Reload the services (or restart the IdP), then use "Sign in with <name>" on the
+login page. No relying-party override is needed: assertion encryption, signing
+and the authentication method can stay at the IdP's defaults. Setting up
+two-factor authentication on the Account page asks for password authentication,
+which the IdP's `Password` flow offers by default.
+
+#### When it does not work
+
+Read the audit log in SpatiumDDI, then `logs/idp-process.log` on the IdP.
+
+| What you see | Cause |
+|---|---|
+| IdP log: `Failed to resolve an encryption key` | no SP certificate and key in SpatiumDDI, or the IdP holds metadata saved before you set them |
+| `idp_status` ends in `InvalidNameIDPolicy` | step 2, or the NameID format does not match what the IdP offers |
+| IdP page: `The application you have accessed is not registered` | step 1 |
+| `saml_response_unreadable`, "failed to decrypt" | the IdP encrypts to an older SP certificate: save the metadata again |
+| `Signature validation failed` | wrong IdP certificate (often the back-channel one) |
+| `The Assertion of the Response is not signed` | the IdP's copy of our metadata lost `WantAssertionsSigned="true"` |
+| `password_sign_in_unavailable` (two-factor setup only) | the IdP's login method does not claim `PasswordProtectedTransport` (`idp.authn.Password.supportedPrincipals`) |
+| `no_group_mapping_match` | group attribute name, filter policy, or mapping value |
 
 ### RADIUS
 

@@ -1837,6 +1837,22 @@ reported by `agent_config_rejected`. The server response's
 `daemon_not_serving` is `false` for it, and that one field is what the
 chip, the banner and the alert read.
 
+### Agent version (#5941)
+
+Each server list shows the version its agent reports in an **Agent** column,
+with a `behind` or `ahead` badge when it is another release than the control
+plane's, and a **Version differs** filter. The platform health card on the
+dashboard and the Fleet page say how many agents differ and link to the
+filtered lists. On the API each server row carries `agent_version` and the
+derived `version_skew` (`same` / `behind` / `ahead` / `unknown` /
+`not_applicable`), and the list endpoint takes `?version_skew=` (repeatable).
+`unknown` is a dev or nightly build on either side, or no version reported: it
+is never read as behind. `not_applicable` is a driver without an agent
+(Windows DHCP, FortiGate). An older agent may be fine for a while, so this is information;
+the `agent_version_skew` alert rule, disabled by default, turns it into an
+alert after a set number of days (see
+[OBSERVABILITY.md](../OBSERVABILITY.md#9-alerting)).
+
 ### Push spool + lease snapshot (issue #1077)
 
 Kea lease events are the **only** way the control plane learns about

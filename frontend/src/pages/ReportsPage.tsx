@@ -1,12 +1,16 @@
 import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
+  BookOpen,
   Users,
   ClipboardList,
   Globe,
   RefreshCw,
 } from "lucide-react";
 
+import { Link } from "react-router-dom";
+
+import { useModuleOn } from "@/hooks/useModuleOn";
 import { usePermissions } from "@/hooks/usePermissions";
 import {
   useUtilizationThresholds,
@@ -52,6 +56,8 @@ export function ReportsPage() {
           </div>
         </div>
 
+        <HandbookCard />
+
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <TopSubnetsCard />
           <TopOwnersCard />
@@ -62,6 +68,29 @@ export function ReportsPage() {
         <ReportSchedulesPanel />
       </div>
     </div>
+  );
+}
+
+/** The way to the network handbook (#6031), shown when its module is on and
+ *  the user may read it. */
+function HandbookCard() {
+  const on = useModuleOn("reports.handbook");
+  const { can } = usePermissions();
+  if (!on || !can("read", "handbook")) return null;
+  return (
+    <Link
+      to="/reports/handbook"
+      className="flex items-center gap-3 rounded-lg border bg-card p-4 hover:bg-muted/50"
+    >
+      <BookOpen className="h-5 w-5 shrink-0 text-muted-foreground" />
+      <span className="min-w-0">
+        <span className="block text-sm font-semibold">Network handbook</span>
+        <span className="block text-xs text-muted-foreground">
+          This network as a document: sites, subnets, DNS, DHCP and contacts, as
+          PDF or Markdown.
+        </span>
+      </span>
+    </Link>
   );
 }
 

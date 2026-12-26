@@ -17,6 +17,9 @@ zone "{{ zone.name }}" {
     {%- if zone.allow_transfer %}
     allow-transfer { {% for a in zone.allow_transfer %}{{ a }}; {% endfor %}};
     {%- endif %}
+    {%- if zone.allow_update_forwarding and zone.zone_type != "stub" %}
+    allow-update-forwarding { {% for a in zone.allow_update_forwarding %}{{ a }}; {% endfor %}};
+    {%- endif %}
 };
 {%- else %}
 zone "{{ zone.name }}" {

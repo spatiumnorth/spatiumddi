@@ -155,7 +155,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="network.domains",
         label="Domains",
         group="Network",
-        description="Domain registration records — registrar, expiry, DNSSEC and nameserver drift. Each row is refreshed from public RDAP registries (an off-prem lookup of the domain name) on creation and every 24 h. Off on a fresh install (nothing is sent), but on by default wherever Domain records already exist; turn this off to stop all of that traffic and hide the Domains pages and API.",
+        description="Domain registration records — registrar, expiry, DNSSEC and nameserver drift. Each row is refreshed from the public registry (RDAP, or port-43 WHOIS where the TLD has no usable RDAP service: an off-prem lookup of the domain name) on creation and every 24 h (.edu only when you press Refresh WHOIS). Off on a fresh install (nothing is sent), but on by default wherever Domain records already exist; turn this off to stop all of that traffic and hide the Domains pages and API.",
         default_enabled=False,
         default_on_if_rows_in="domain",
     ),
@@ -268,7 +268,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="network.looking_glass",
         label="BGP Looking Glass",
         group="Network",
-        description="Receive-only BGP collector that peers with your routers and surfaces the live routing table — every learned prefix, origin ASN and community linked back into IPAM / the ASN + community catalogs, RPKI-validated. Never advertises routes to your network. Discovery toggle only; the collector does nothing until you configure a peer.",
+        description="Receive-only BGP collector that peers with your routers and surfaces the live routing table, also from routers reporting over BMP — every learned prefix, origin ASN and community linked back into IPAM / the ASN + community catalogs, RPKI-validated. Never advertises routes to your network. Discovery toggle only; the collector does nothing until you configure a peer or a BMP router.",
         default_enabled=False,
     ),
     ModuleSpec(
@@ -317,6 +317,13 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         label="Top-N Reports",
         group="Compliance",
         description="Fixed Top-N reports (subnet utilization, owner IP counts, most-modified resources, noisiest DNS clients) derived from existing tables.",
+    ),
+    # Read-only and started by hand, like the reports above (#6031).
+    ModuleSpec(
+        id="reports.handbook",
+        label="Network Handbook",
+        group="Compliance",
+        description="A readable description of this network (sites, subnets, DNS, DHCP, contacts) as PDF or Markdown, made from live data.",
     ),
     # Tools. ``tools.network`` (ping / traceroute / dig / port test) stays ON:
     # it is the everyday read-only diagnostic, invoked by hand, and it is the

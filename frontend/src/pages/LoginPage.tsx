@@ -65,7 +65,11 @@ function humanizeError(code: string | null): string {
   )
     return "SAML flow state was invalid or expired. Please try again.";
   if (code === "saml_assertion_rejected")
-    return "The SAML assertion was rejected. Check the SP/IdP certificate and entity ID configuration.";
+    return "The sign-in reply from the identity provider was not accepted. Ask your administrator to check the audit log.";
+  if (code === "saml_idp_refused")
+    return "The identity provider did not sign you in. Ask your administrator to check the audit log for its reason.";
+  if (code === "saml_response_unreadable")
+    return "The sign-in reply from the identity provider could not be read. Ask your administrator to check the audit log.";
   if (code === "saml_rejected")
     return "SAML login rejected: your account could not be provisioned (group mapping, username collision, or auto-create disabled).";
   if (code === "saml_build_failed")

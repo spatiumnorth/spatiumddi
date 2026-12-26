@@ -106,7 +106,9 @@ function MfaPanel() {
   const [params, setParams] = useSearchParams();
   const reauthResult = params.get("mfa_reauth");
   const handled = useRef(false);
-  const [reauthFailed, setReauthFailed] = useState(false);
+  const [reauthFailed, setReauthFailed] = useState<
+    "failed" | "no_password" | null
+  >(null);
   useEffect(() => {
     if (!reauthResult || handled.current || !status) return;
     handled.current = true;
@@ -119,7 +121,10 @@ function MfaPanel() {
     );
     if (status.enrol_requires !== "provider_reauth" || status.enabled) return;
     if (reauthResult === "ok") enrollBegin.mutate(undefined);
-    else setReauthFailed(true);
+    else
+      setReauthFailed(
+        reauthResult === "no_password" ? "no_password" : "failed",
+      );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reauthResult, status]);
   const signInTooOld =
@@ -192,14 +197,15 @@ function MfaPanel() {
                 role="alert"
                 className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
               >
-                Re-authentication did not complete, so nothing was changed. Try
-                again.
+                {reauthFailed === "no_password"
+                  ? "Your identity provider could not sign you in again with a password, so two-factor setup was not started. Normal sign-in still works. Ask your administrator to allow password sign-in for this application at the identity provider, then try again."
+                  : "Re-authentication did not complete, so nothing was changed. Try again."}
               </p>
             )}
             <button
               type="button"
               onClick={() => {
-                setReauthFailed(false);
+                setReauthFailed(null);
                 if (needsReauth) reauth.mutate();
                 else if (needsPassword) setAskPassword(true);
                 else enrollBegin.mutate(undefined);

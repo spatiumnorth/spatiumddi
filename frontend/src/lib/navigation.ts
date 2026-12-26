@@ -6,6 +6,7 @@ import {
   BarChart3,
   BellRing,
   Binoculars,
+  BookOpen,
   Bird,
   Boxes,
   Briefcase,
@@ -38,6 +39,7 @@ import {
   Network,
   Package,
   Power,
+  Radar,
   Radio,
   Route as RouteIcon,
   Router as RouterIcon,
@@ -339,6 +341,12 @@ export const toolsNav: NavEntry[] = [
   },
   { label: "CIDR Calculator", icon: Calculator, to: "/tools/cidr" },
   {
+    label: "DNS Simulator",
+    icon: Radar,
+    to: "/tools/dns-simulator",
+    module: "core.dns",
+  },
+  {
     label: "Firewall Feeds",
     icon: Rss,
     to: "/security/firewall-feeds",
@@ -379,6 +387,13 @@ export const reportsNav: NavEntry[] = [
     icon: BarChart3,
     to: "/reports",
     module: "reports.top_n",
+  },
+  {
+    label: "Network Handbook",
+    icon: BookOpen,
+    to: "/reports/handbook",
+    module: "reports.handbook",
+    anyPermission: [["read", "handbook"]],
   },
 ];
 
