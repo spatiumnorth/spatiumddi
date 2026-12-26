@@ -64,9 +64,12 @@ from app.services.dhcp.option_validation import (
 )
 from app.services.dhcp.static_ipam import (
     PlannedRow,
+    address_is_given_back,
+    keep_takeover_record,
     plan_scope_overwrite,
     remove_ipam_for_scope_statics,
     settle_planned_rows,
+    takeover_record,
     upsert_ipam_for_static,
 )
 from app.services.dhcp.subnet_choice import choose_group_subnet
@@ -573,7 +576,9 @@ async def _plan_overwrite(
 
     The file's reservation takes a row over when it makes the old reservation
     again (same address and MAC, #6078), or, under another MAC, when something
-    hangs off the address (#6000).
+    hangs off the address (#6000), or the old reservation had taken it over or
+    it is the gateway's (#6488, #6489): giving it back would have the import
+    leave the address alone.
     """
     old = list(
         await db.scalars(
@@ -585,10 +590,16 @@ async def _plan_overwrite(
     again = {str(old_id): key for key, old_id in kept_statics.items()}
     by_ip = {r.ip_address: _reservation_key(r.ip_address, r.mac_address) for r in reservations}
     taken: dict[uuid.UUID, tuple[str, str]] = {}
+    by_id = {str(st.id): st for st in old}
+    subnet = await db.get(Subnet, subnet_id)
     for p in plan:
         key = again.get(p.row.static_assignment_id or "")
-        if key is None and p.fate == "reserve" and p.row.subnet_id == subnet_id:
-            key = by_ip.get(str(p.row.address))
+        if key is None and p.row.subnet_id == subnet_id:
+            st = by_id.get(p.row.static_assignment_id or "")
+            if p.fate == "reserve" or (
+                p.fate == "remove" and address_is_given_back(st, p.row, subnet)
+            ):
+                key = by_ip.get(str(p.row.address))
         if key is not None:
             taken[p.row.id] = key
     return _OverwritePlan(kept_statics, plan, taken)
@@ -1110,6 +1121,7 @@ async def _commit_one_scope(
     # has here: a re-import never takes a serving scope out of service.
     is_active = parsed.is_active if enable else False
     overwrite: _OverwritePlan | None = None
+    records: dict[tuple[str, str], dict[str, Any]] = {}
     addresses_removed: list[str] = []
     pools_removed = reservations_removed = 0
     # Subnets whose counters this scope moves (#3354).
@@ -1165,9 +1177,16 @@ async def _commit_one_scope(
             audits=ip_audits,
             keep=set(overwrite.kept_statics.values()),
             # Another scope's reservation takes these: settled below (#6079).
-            keep_rows={p.row.id for p in overwrite.plan if p.fate == "hand_over"},
+            # The file's reservation takes the others, under whatever MAC.
+            keep_rows={p.row.id for p in overwrite.plan if p.fate == "hand_over"}
+            | set(overwrite.taken),
             hand_over=False,
         )
+        # What the old reservations had taken over passes with the address
+        # (#6488): read while they are still there.
+        for p in overwrite.plan:
+            if p.row.id in overwrite.taken and (record := await takeover_record(db, p.row)):
+                records[overwrite.taken[p.row.id]] = record
         if not enable:
             is_active = existing.is_active
         await db.delete(existing)
@@ -1227,6 +1246,7 @@ async def _commit_one_scope(
             row = await db.get(IPAddress, ip_id)
             if row is not None:
                 row.static_assignment_id = str(by_key[key].id)
+                keep_takeover_record(by_key[key], records.get(key))
     if progress is not None:
         await _report_holding(db, progress, subnet, scope.id)
     ipam_counts, ipam_warnings = await _mirror_statics(

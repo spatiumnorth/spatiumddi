@@ -718,6 +718,10 @@ async def upsert_ipam_for_static(
     # What releasing the reservation has to give back (#6488, #6489).
     taken: dict[str, Any] | None = None
     subnet_row = await db.get(Subnet, scope.subnet_id)
+    if not created and row.static_assignment_id not in (None, str(st.id)):
+        # The row comes from another reservation (two server groups, #6079):
+        # what that one took over is now this one's to give back as well.
+        prior = await takeover_record(db, row) or prior
     mine = prior if prior is not None and prior.get("address") == norm_ip(ip_str) else None
     if created:
         if mine is not None:
@@ -781,6 +785,10 @@ async def upsert_ipam_for_static(
             # to what it was, with everything that hangs off it.
             state = _state_to_give_back(st, old, subnet_row, moving=True)
             if state is not None and subnet_row is not None:
+                if holders := others.get(_address_key(old)):
+                    # Another group still reserves it: theirs, not given back.
+                    await _hand_over_row(db, old, st, holders[0], user=user, audits=new_audits)
+                    continue
                 await _give_back(db, old, subnet_row, state, user=user, audits=new_audits)
                 continue
             # The same device moved: what releasing owes it moves too.
@@ -909,6 +917,21 @@ def _taken_over(st: DHCPStaticAssignment | None) -> dict[str, Any] | None:
     return (st.ipam_metadata_snapshot or {}).get(_TAKEN_OVER_KEY) if st is not None else None
 
 
+async def takeover_record(db: AsyncSession, row: IPAddress) -> dict[str, Any] | None:
+    """What the reservation ``row`` is linked to took over at this address, for
+    a caller about to pass the address to another reservation."""
+    record = _taken_over(await _load_reservation_any(db, row.static_assignment_id))
+    if record is None or record.get("address") != norm_ip(str(row.address)):
+        return None
+    return record
+
+
+def keep_takeover_record(st: DHCPStaticAssignment, record: dict[str, Any] | None) -> None:
+    """Have ``st`` give ``record`` back in its turn."""
+    if record is not None:
+        st.ipam_metadata_snapshot = {**(st.ipam_metadata_snapshot or {}), _TAKEN_OVER_KEY: record}
+
+
 def _row_before(row: IPAddress, st: DHCPStaticAssignment) -> dict[str, Any]:
     """``row`` as it stands before ``st`` takes it over."""
     return {
@@ -974,6 +997,13 @@ def _state_to_give_back(
             "description": "Network address" if first else "Broadcast address",
         }
     return None
+
+
+def address_is_given_back(
+    st: DHCPStaticAssignment | None, row: IPAddress, subnet: Subnet | None
+) -> bool:
+    """Would releasing ``st`` give ``row`` back rather than free it?"""
+    return _state_to_give_back(st, row, subnet) is not None
 
 
 async def _give_back(
@@ -2387,7 +2417,10 @@ async def _left_with_holder(
             },
         )
         await _restore_mac_history(db, row.id, snapshot.get(_MAC_HISTORY_KEY) or [])
-        st.ipam_metadata_snapshot = None
+        # What it had taken over stays with it (#6488): the holder may go
+        # before it can pass that on.
+        record = _taken_over(st)
+        st.ipam_metadata_snapshot = {_TAKEN_OVER_KEY: record} if record else None
     st.ip_address_id = None
     if warnings is not None:
         warnings.append(
@@ -3111,6 +3144,13 @@ async def sync_static_for_ipam_row(
         mac, duid = resolve_static_identity(scope, mac, duid)
     except HTTPException as exc:
         return IPAMStaticSync(scope=scope, warning=str(exc.detail))
+    # #6489: the status can be set on a subnet's Network or Broadcast row, which
+    # no reservation may hold.
+    subnet = await db.get(Subnet, row.subnet_id)
+    if subnet is not None:
+        boundary = boundary_address_refusal(subnet, str(row.address))
+        if boundary is not None:
+            return IPAMStaticSync(scope=scope, warning=f"{boundary}; no reservation was created.")
 
     # An identical reservation already on the scope (created from the DHCP
     # side but never back-linked, e.g. a pre-#1628 row) is adopted, not
