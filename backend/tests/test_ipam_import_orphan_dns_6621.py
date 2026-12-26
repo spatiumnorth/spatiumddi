@@ -10,9 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.dns import router as dns_router
 from app.api.v1.ipam.router import IPAddressUpdate, update_address
 from app.core.security import hash_password
+from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.dhcp.static_ipam import IPAMStaticSync
 from app.services.ipam_io import (
     commit_address_import,
     export_subtree,
@@ -288,3 +290,30 @@ async def test_failed_reservation_push_puts_dns_back_with_the_status(
     assert [e for e in result.errors if "reservation sync failed" in e]
     assert (await _row(db_session, ADDR)).status == ("allocated" if to_orphan else "orphan")
     assert await _types(db_session, ADDR) == (["A", "CNAME", "PTR"] if to_orphan else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_to", ["orphan", "allocated"])
+async def test_alias_audit_rows_are_not_written_mid_batch(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, status_to: str
+) -> None:
+    """Later rows still have zones to write, so the alias audit rows wait for
+    the commit (#3503): none is in the log when the row's DHCP sync runs."""
+    _, subnet, zone, user = await _world(db_session, f"mid{status_to}")
+    await _allocated_with_alias(db_session, user, subnet, zone)
+    if status_to == "allocated":
+        await _import(db_session, user, subnet, f"address,status\n{ADDR},orphan\n")
+    await db_session.commit()
+    query = select(AuditLog.action).where(AuditLog.resource_type == "dns_record")
+    before = len((await db_session.execute(query)).all())
+    seen: list[int] = []
+
+    async def spy(db: AsyncSession, *_args: object, **_kwargs: object) -> IPAMStaticSync:
+        seen.append(len((await db.execute(query)).all()) - before)
+        return IPAMStaticSync()
+
+    monkeypatch.setattr("app.services.dhcp.static_ipam.sync_static_for_ipam_row", spy)
+    await _import(db_session, user, subnet, f"address,status\n{ADDR},{status_to}\n")
+    assert seen == [0]
+    await db_session.commit()
+    assert len((await db_session.execute(query)).all()) == before + 1
