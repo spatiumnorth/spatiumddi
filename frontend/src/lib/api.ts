@@ -6664,6 +6664,8 @@ export interface DNSZone {
   // reconciler. The UI shows a read-only badge and disables edit /
   // delete controls on the zone + its records.
   tailscale_tenant_id: string | null;
+  // The same for a zone synthesised by the NetBird reconciler.
+  netbird_instance_id?: string | null;
   // Logical ownership (issue #91). NULL = unassigned.
   customer_id: string | null;
   // #986 — TLD scope of the zone name. Optional in the type because the

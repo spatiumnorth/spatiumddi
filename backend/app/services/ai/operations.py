@@ -769,7 +769,7 @@ async def _preview_create_ip_address(
             # (#1633), so the address is created with its fqdn but no record.
             # Say so rather than promise one the approval will not write.
             why = (
-                unauthored_zone_error(zone, "creat")
+                unauthored_zone_error(zone, "create")
                 if shows_zone
                 else "the subnet's DNS zone is not one SpatiumDDI serves as primary"
             )
