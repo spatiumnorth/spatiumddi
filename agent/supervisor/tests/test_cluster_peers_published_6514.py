@@ -14,9 +14,8 @@ from pathlib import Path
 import pytest
 
 from spatium_supervisor import appliance_state as st
-from spatium_supervisor import firewall_peer_audit
+from spatium_supervisor import firewall_peer_audit, k8s_api
 from spatium_supervisor import heartbeat as hb
-from spatium_supervisor import k8s_api
 
 from .test_heartbeat_node_loss_3020 import seed  # noqa: F401  (a fixture)
 
