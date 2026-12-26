@@ -1978,7 +1978,13 @@ export function DashboardPage() {
   const reportingV6 = subnetsScoped.filter((s) => s.network.includes(":"));
   const totalIPs = reportingV4.reduce((s, n) => s + n.total_ips, 0);
   const allocatedIPs = reportingV4.reduce((s, n) => s + n.allocated_ips, 0);
-  const freeIPs = totalIPs - allocatedIPs;
+  // Summed per subnet and never below zero: a subnet can count more than its
+  // usable size (a lease or an import on its network or broadcast address),
+  // and that must not eat another subnet's free addresses (#6427).
+  const freeIPs = reportingV4.reduce(
+    (s, n) => s + Math.max(0, n.total_ips - n.allocated_ips),
+    0,
+  );
   const overallUtil = totalIPs > 0 ? (allocatedIPs / totalIPs) * 100 : 0;
   // IPv6 allocation count is meaningful per-subnet but the totals don't
   // make sense (a /64 has 2^64 hosts); track subnet count + alloc count

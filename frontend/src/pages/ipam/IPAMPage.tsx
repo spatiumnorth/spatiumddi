@@ -305,8 +305,9 @@ function RoleBadge({ role }: { role: string }) {
   );
 }
 
-// Import-provenance custom-field keys (stamped by the NetBox / cloud importers
-// — the canonical list is backend/app/services/netbox_import/mapping.py). We
+// Import-provenance custom-field keys (stamped by the NetBox / phpIPAM / cloud
+// importers — the lists are in backend/app/services/netbox_import/mapping.py
+// and phpipam_import/mapping.py). We
 // collapse exactly these into a single "Imported from …" chip instead of
 // leaking raw key/value pairs into the UI.
 //
@@ -326,6 +327,11 @@ const PROVENANCE_KEYS = new Set<string>([
   "netbox_managed_by",
   "netbox_enforce_unique",
   "netbox_tenant_group",
+  // Only the keys the phpIPAM import puts on a block or subnet: its address
+  // keys (owner, mac, state) are data.
+  "phpipam_id",
+  "phpipam_is_pool",
+  "phpipam_is_full",
   "import_source",
   "imported_at",
 ]);
@@ -348,7 +354,7 @@ function splitProvenance(
 }
 
 // Collapsed import-provenance chip with a dismiss (×) that clears the
-// netbox_*/import_* keys from the resource's custom_fields. `fields` is the
+// source's and import_* keys from the resource's custom_fields. `fields` is the
 // provenance subset (for the label/tooltip). On removal the custom_fields dict
 // WITHOUT the provenance keys is PUT back, built from a read made at that
 // moment (#3739).
@@ -370,12 +376,20 @@ export function ImportedChip({
   const qc = useQueryClient();
   const [confirming, setConfirming] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const fromNetbox =
-    Object.keys(fields).some((k) => k.startsWith("netbox")) ||
-    String(fields["import_source"] ?? "")
-      .toLowerCase()
-      .includes("netbox");
-  const label = fromNetbox ? "Imported from NetBox" : "Imported";
+  const stamped = String(fields["import_source"] ?? "").toLowerCase();
+  const sources = [
+    ["netbox", "NetBox"],
+    ["phpipam", "phpIPAM"],
+  ]
+    .filter(
+      ([key]) =>
+        stamped.includes(key) ||
+        Object.keys(fields).some((k) => k.startsWith(`${key}_`)),
+    )
+    .map(([, name]) => name);
+  const label = sources.length
+    ? `Imported from ${sources.join(" and ")}`
+    : "Imported";
   const detail = Object.entries(fields)
     .map(([k, v]) => `${k}: ${customFieldDisplay(v)}`)
     .join(" · ");

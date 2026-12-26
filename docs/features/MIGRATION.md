@@ -424,14 +424,27 @@ The crux decision is which IP space each prefix / address lands in:
 Every created (or overwritten) row is stamped `import_source="netbox"`
 + `imported_at` + the NetBox primary key (`netbox_id`, carried in
 `custom_fields` for rows that have a custom-fields column, or `tags`
-for those that don't — `Site` / `VLAN`). On a re-run the matcher keys
-off `(import_source="netbox", netbox_id)`, so a second commit
-re-detects conflicts against the live DB and defaults every conflicting
-entity to **skip** — a double-"Commit" never duplicates or tramples.
-To intentionally refresh, set the entity's per-conflict action to
-**overwrite**. Pre-existing, hand-created rows look "not imported" to
-the matcher, so the importer never claims ownership of a row it didn't
-create.
+for those that don't — `Site` / `VLAN`). On a re-run a row is matched by
+its own key (block / subnet by space + CIDR, address by subnet + address,
+VRF by RD or name), not by `netbox_id`, so a second commit re-detects
+conflicts against the live DB and defaults every conflicting entity to
+**skip** — a double-"Commit" never duplicates or tramples. To
+intentionally refresh, set the entity's per-conflict action to
+**overwrite**. A skipped row is left untouched; an overwritten one, hand
+made or not, is stamped as imported.
+
+**What overwrite takes over** on a block or a subnet: the description and
+name, customer, site, subnet role, custom fields and tags, and for a NetBox
+subnet its status. A field the source leaves empty keeps the value here, and
+a subnet keeps a VLAN it already has. An address takes status, role, name,
+description and custom fields, and a MAC only where it has none.
+A block, subnet or address that an integration mirrors is left as it is and
+reported as skipped. A block or subnet name is the source's description cut to
+255 characters; the description keeps the whole text, and the result warns.
+
+An imported subnet's total is its usable size, as for one made by hand. An
+address the source holds on an IPv4 network or broadcast address is imported
+and counts as used, so such a subnet can read over 100%.
 
 ### Connection + token
 
@@ -511,7 +524,9 @@ Each lands in `warnings` rather than being dropped silently.
 3. **Commit** (`POST …/commit`) takes the unmodified preview as `plan`.
    Conflicts are re-detected against current state and **default to
    skip**; `overwrite` is chosen per conflict key and never replaces a
-   custom-field definition. Each entity writes in its own savepoint with
+   custom-field definition. A block or subnet takes what *What overwrite
+   takes over* above lists (phpIPAM has no subnet status, so it is kept).
+   Each entity writes in its own savepoint with
    one audit row (`import_source=phpipam`, `phpipam_id`). A re-run is a
    no-op. A plan stamped `netbox` is refused by this endpoint (400) and
    the reverse.
@@ -1024,7 +1039,8 @@ source re-detects conflicts against the live DB and defaults every
 conflicting object to **skip**, so a fat-fingered "Commit" twice
 doesn't duplicate or trample. To intentionally refresh an imported
 object, set its conflict action to **overwrite** (DNS also offers
-**rename**; NetBox keys re-runs off the stored `netbox_id`).
+**rename**; NetBox matches IPAM rows by CIDR / address / name, not by
+`netbox_id`).
 
 ---
 
