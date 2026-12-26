@@ -36,11 +36,15 @@ def _budget(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _blocked(_user_id: object) -> bool:
         return False
 
-    async def _record(_user_id: object) -> None:
+    async def _claim(_user_id: object) -> str:
+        return "claim"
+
+    async def _settle(_user_id: object, _claim_id: str, *, wrong: bool) -> None:
         return None
 
     monkeypatch.setattr(stepup, "stepup_password_blocked", _blocked)
-    monkeypatch.setattr(stepup, "record_stepup_password_failure", _record)
+    monkeypatch.setattr(stepup, "claim_stepup_attempt", _claim)
+    monkeypatch.setattr(stepup, "settle_stepup_attempt", _settle)
 
 
 def _name(prefix: str) -> str:

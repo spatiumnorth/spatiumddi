@@ -78,8 +78,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pre_body_auth import header_only
+from app.api.stepup import require_local_password
 from app.api.v1.appliance.cluster import VarDiskFinding
 from app.config import settings
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import (
     HOSTCONFIG_ALL,
     WAKE_TICK_SECONDS,
@@ -5453,33 +5455,18 @@ async def delete_appliance(
     Requires the operator's current password — UI mis-click guard
     even with the per-row Delete button + checkbox.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # `error_detail` is the column; `error_message=` raised
-                # TypeError at construction, so the DENIAL path itself
-                # answered 500 — every wrong-password delete attempt, ever.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
@@ -5690,31 +5677,18 @@ async def permanent_delete_appliance(
     invoked by the retention sweep when ``revoked_at`` is older than
     the retention window.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.permanent_delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # Same construction defect as delete_appliance above.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.permanent_delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
@@ -6435,7 +6409,7 @@ def _node_cidrs(ap: Appliance) -> list[str]:
     out: list[str] = []
     for ip in ips:
         try:
-            addr = ipaddress.ip_address(str(ip).strip())
+            addr = parse_address(str(ip).strip())
         except ValueError:
             continue
         out.append(f"{addr}/{128 if addr.version == 6 else 32}")
@@ -7794,17 +7768,17 @@ def _parse_pool_entry(raw: str) -> tuple[int, int, int]:
     s = raw.strip()
     if "-" in s and "/" not in s:
         lo_s, _, hi_s = s.partition("-")
-        lo = ipaddress.ip_address(lo_s.strip())
-        hi = ipaddress.ip_address(hi_s.strip())
+        lo = parse_address(lo_s.strip())
+        hi = parse_address(hi_s.strip())
         if lo.version != hi.version:
             raise ValueError(f"range {raw!r} mixes IPv4 and IPv6")
         if int(lo) > int(hi):
             raise ValueError(f"range {raw!r} is reversed (start > end)")
         return (lo.version, int(lo), int(hi))
     if "/" in s:
-        net = ipaddress.ip_network(s, strict=False)
+        net = parse_network(s)
         return (net.version, int(net.network_address), int(net.broadcast_address))
-    host = ipaddress.ip_address(s)
+    host = parse_address(s)
     return (host.version, int(host), int(host))
 
 
@@ -7898,7 +7872,7 @@ class MetalLBBgpPeer(BaseModel):
     @field_validator("peer_address")
     @classmethod
     def _v_addr(cls, v: str) -> str:
-        ipaddress.ip_address(v.strip())  # raises ValueError -> 422
+        parse_address(v.strip())  # raises ValueError -> 422
         return v.strip()
 
 
@@ -8069,7 +8043,7 @@ class MetalLBConfigUpdate(BaseModel):
         if not s:
             return ""
         try:
-            ipaddress.ip_address(s)
+            parse_address(s)
         except ValueError as exc:
             raise ValueError(f"{info.field_name} must be a single IP: {exc}") from exc
         return s
@@ -10727,17 +10701,16 @@ def _validate_cidr(value: str) -> str:
     Strips whitespace, refuses anything that doesn't parse as an
     ip_network or ip_address. Returns the normalised string the
     nft renderer will emit verbatim."""
-    import ipaddress  # noqa: PLC0415
 
     text = value.strip()
     if not text:
         raise ValueError("empty CIDR")
     try:
-        return str(ipaddress.ip_network(text, strict=False))
+        return str(parse_network(text))
     except ValueError:
         # Bare host — nft accepts a single-IP rule the same way.
         try:
-            return str(ipaddress.ip_address(text))
+            return str(parse_address(text))
         except ValueError as exc:
             raise ValueError(f"{text!r} isn't a valid CIDR or IP address") from exc
 

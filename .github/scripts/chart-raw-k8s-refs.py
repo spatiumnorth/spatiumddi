@@ -30,6 +30,11 @@ api / worker / beat env Redis URLs must be ``sentinel://`` with a
 password and must not live in the ConfigMap; and the
 ``redis-sentinel`` Service must exist on port 26379.
 
+It also checks a host that is NOT written in a manifest: the frontend
+image defaults to ``API_UPSTREAM_HOST=api``, and nginx resolves it
+without the pod's search list, so ``k8s/`` must set the api Service's
+full name (#6664).
+
 ``k8s/ha/postgres-docker-compose.yaml`` is excluded: it is a Compose
 file (its hosts are Compose service names, not Kubernetes Services)
 and is documented as not working (#1236).
@@ -134,6 +139,7 @@ def check(root: Path) -> list[str]:
         services.update({f"{cluster}-rw", f"{cluster}-ro", f"{cluster}-r"})
 
     sentinel_service_ok = False
+    frontend_seen = False
     redis_env_seen: set[str] = set()
     for path, docs in docs_by_file.items():
         for doc in docs:
@@ -160,6 +166,17 @@ def check(root: Path) -> list[str]:
                                 f"({', '.join(c + '-rw' for c in cnpg_clusters)}) "
                                 "(#1547)"
                             )
+            if doc.get("kind") == "Deployment" and meta.get("name") == "frontend":
+                frontend_seen = True
+                upstream = dict(_env_entries(doc)).get("API_UPSTREAM_HOST", "")
+                want = f"api.{meta.get('namespace', 'default')}.svc."
+                if not upstream.startswith(want):
+                    problems.append(
+                        f"{path}: the frontend's API_UPSTREAM_HOST is "
+                        f"{upstream!r}, not a full name starting with "
+                        f"{want!r}. nginx does not use the pod's DNS search "
+                        "list, so a short name answers 502 (#6664)"
+                    )
             # The Redis URLs live in the Deployments' env values, not
             # the ConfigMap: they embed the password (interpolated
             # from the Secret as $(REDIS_PASSWORD)), and interpolation
@@ -199,6 +216,11 @@ def check(root: Path) -> list[str]:
                 "worker / beat must carry the sentinel:// URL inline "
                 "with $(REDIS_PASSWORD) interpolated (#1547)"
             )
+    if not frontend_seen:
+        problems.append(
+            "no Deployment named frontend is defined in k8s/, so its "
+            "API_UPSTREAM_HOST could not be checked (#6664)"
+        )
     if not sentinel_service_ok:
         problems.append(
             "no Service named redis-sentinel exposing port 26379 is "

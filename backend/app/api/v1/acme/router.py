@@ -36,6 +36,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.core.dns_names import record_value_error
 from app.core.permissions import require_permission
 from app.core.request_meta import get_trusted_client_ip
 from app.models.acme import ACMEAccount
@@ -159,6 +160,14 @@ class ACMEUpdateRequest(BaseModel):
             "delete endpoint is preferred for cleanup."
         ),
     )
+
+    @field_validator("txt")
+    @classmethod
+    def _v_txt(cls, v: str) -> str:
+        # The rule of the record API: the two cannot accept different values.
+        if v and (error := record_value_error("TXT", v)):
+            raise ValueError(error)
+        return v
 
 
 class ACMEUpdateResponse(BaseModel):

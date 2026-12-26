@@ -77,6 +77,15 @@ function createClient(): AxiosInstance {
     return path.includes("/auth/login") || path.includes("/auth/refresh");
   }
 
+  // Factory reset answers 401 for a wrong password. That is not an expired
+  // token either: resubmitting it would count one typo twice against the
+  // account's attempt limit.
+  function isWrongPasswordAnswer(err: AxiosError): boolean {
+    const detail = (err.response?.data as { detail?: unknown } | undefined)
+      ?.detail;
+    return detail === "password does not match this user's account";
+  }
+
   function forceLogin(): void {
     setAccessToken(null);
     // Skip redirect if we're already on /login so the user doesn't
@@ -100,7 +109,8 @@ function createClient(): AxiosInstance {
       // double-charge the lockout/audit budget.
       if (
         err.response?.status === 401 &&
-        isCredentialEndpoint(originalRequest?.url)
+        (isCredentialEndpoint(originalRequest?.url) ||
+          isWrongPasswordAnswer(err))
       ) {
         return Promise.reject(err);
       }
