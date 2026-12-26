@@ -318,7 +318,7 @@ function GroupForm({
 
         {needsStepUp && (
           <StepUpSection
-            reason="This change makes one or more members superadmins. Confirm it's you to save it."
+            reason="This change makes accounts superadmins: members of this group, or directory accounts that a group mapping brings into it when they sign in. Confirm it's you to save it."
             password={stepPassword}
             onPassword={setStepPassword}
             totp={stepTotp}

@@ -303,6 +303,7 @@ export function DICOMPage() {
               <Pager
                 page={page}
                 total={total}
+                answered={aesQ.data !== undefined && !aesQ.isFetching}
                 pageSize={PAGE_SIZE}
                 onChange={setPage}
               />

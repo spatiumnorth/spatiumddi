@@ -180,6 +180,52 @@ const TONE_CLASS: Record<Tone, { value: string; accent: string }> = {
   info: { value: "text-blue-600 dark:text-blue-400", accent: "bg-blue-500" },
 };
 
+/** What a read held back for want of a grant reports: the server's 403. */
+const WITHHELD = Object.assign(new Error("Forbidden"), {
+  response: { status: 403 },
+});
+
+/** The integrations rollup takes read on any one of these; mirrors
+ *  `_INTEGRATION_RESOURCE_TYPES` in dashboards/integrations.py. */
+const INTEGRATION_RESOURCE_TYPES = [
+  "kubernetes_cluster",
+  "docker_host",
+  "proxmox_node",
+  "tailscale_tenant",
+  "unifi_controller",
+  "cloud_endpoint",
+  "opnsense_router",
+  "netbird_instance",
+  "panos_firewall",
+  "fortinet_firewall",
+  "meraki_org",
+  "vsphere_target",
+  "ddi_mirror_target",
+];
+
+/** Whether to send a dashboard read (#6365). ``may`` enables the query;
+ *  ``error`` is what a held-back read shows in place of its data;
+ *  ``checking`` is true while the permissions are still being read. A failed
+ *  permissions read says nothing about the role, so the read is sent and the
+ *  server answers it. */
+function useReadGate() {
+  const { can, hasAnyGrantFor, isLoading, isError } = usePermissions();
+  const gate = (allowed: boolean) => {
+    const may = isError || allowed;
+    return {
+      may,
+      checking: !may && isLoading,
+      error: may || isLoading ? null : WITHHELD,
+    };
+  };
+  return {
+    /** Read on any one of ``types``, not scoped to an instance. */
+    read: (...types: string[]) => gate(types.some((t) => can("read", t))),
+    /** For a list route that also answers a grant on a single instance. */
+    readScoped: (type: string) => gate(hasAnyGrantFor("read", type)),
+  };
+}
+
 function KpiCard({
   label,
   value,
@@ -903,12 +949,17 @@ export function AsnSummaryCard() {
   // Gate on ``ready`` so the query waits for the real module state (``enabled``
   // is optimistically true while loading → a one-shot 404 on hard load).
   const moduleOn = ready && enabled("network.asn");
-  const { data, isLoading, isError, error } = useQuery({
+  const gate = useReadGate().read("manage_asns");
+  const query = useQuery({
     queryKey: ["asns-summary"],
     queryFn: () => asnsApi.list({ limit: 200 }),
     staleTime: 30_000,
-    enabled: moduleOn,
+    enabled: moduleOn && gate.may,
   });
+  const { data } = query;
+  const error = query.error ?? gate.error;
+  const isError = !!error;
+  const isLoading = query.isLoading || gate.checking;
 
   // When the ASN module is off the gated endpoint 404s — render
   // nothing (the 4-up grid just collapses) instead of a red error card.
@@ -1045,17 +1096,17 @@ export function VrfSummaryCard() {
   const canAdd = usePermissions().can("write", "vrf");
   const { enabled, ready } = useFeatureModules();
   const moduleOn = ready && enabled("network.vrf");
-  const {
-    data: vrfs = [],
-    isLoading,
-    isError,
-    error,
-  } = useQuery<VRF[]>({
+  const gate = useReadGate().read("vrf");
+  const query = useQuery<VRF[]>({
     queryKey: ["vrfs-summary"],
     queryFn: () => vrfsApi.list(),
     staleTime: 30_000,
-    enabled: moduleOn,
+    enabled: moduleOn && gate.may,
   });
+  const vrfs = query.data ?? [];
+  const error = query.error ?? gate.error;
+  const isError = !!error;
+  const isLoading = query.isLoading || gate.checking;
 
   // When the VRF module is off the gated endpoint 404s — render
   // nothing (the 4-up grid just collapses) instead of a red error card.
@@ -1150,12 +1201,17 @@ export function DomainsSummaryCard() {
   // Wait for the real module state: ``enabled`` is optimistically true while
   // loading, which would fire one 404 on a hard load with the module off.
   const moduleOn = ready && enabled("network.domains");
-  const { data, isLoading, isError, error } = useQuery({
+  const gate = useReadGate().read("manage_domains");
+  const query = useQuery({
     queryKey: ["domains-summary"],
     queryFn: () => domainsApi.list({ page_size: 200 }),
     staleTime: 30_000,
-    enabled: moduleOn,
+    enabled: moduleOn && gate.may,
   });
+  const { data } = query;
+  const error = query.error ?? gate.error;
+  const isError = !!error;
+  const isLoading = query.isLoading || gate.checking;
   if (!moduleOn) return null;
 
   const inner = (() => {
@@ -1277,11 +1333,17 @@ export function DomainsSummaryCard() {
  * subnet list so it works on any dashboard tab that renders it.
  */
 function SubnetDecomCard() {
-  const { data, isLoading, isError, error } = useQuery<Subnet[]>({
+  const gate = useReadGate().readScoped("subnet");
+  const query = useQuery<Subnet[]>({
     queryKey: ["subnets"],
     queryFn: () => ipamApi.listSubnets(),
     staleTime: 30_000,
+    enabled: gate.may,
   });
+  const { data } = query;
+  const error = query.error ?? gate.error;
+  const isError = !!error;
+  const isLoading = query.isLoading || gate.checking;
 
   const inner = (() => {
     if (isLoading) {
@@ -1389,13 +1451,18 @@ function LookingGlassHealthCard() {
   const moduleOn = ready && enabled("network.looking_glass");
   // Add Peer on the Looking Glass page is a write on bgp_lg_peer (#4116).
   const canConfigure = usePermissions().can("write", "bgp_lg_peer");
-  const { data, isLoading, isError, error } = useQuery({
+  const gate = useReadGate().read("bgp_lg_peer");
+  const query = useQuery({
     queryKey: ["lg-dashboard-summary"],
     queryFn: () => lookingGlassApi.getDashboardSummary(),
     staleTime: 30_000,
     refetchInterval: pollUnlessRefused(30_000),
-    enabled: moduleOn,
+    enabled: moduleOn && gate.may,
   });
+  const { data } = query;
+  const error = query.error ?? gate.error;
+  const isError = !!error;
+  const isLoading = query.isLoading || gate.checking;
 
   // When the module is off the gated endpoint 404s — render nothing (the
   // grid just collapses) instead of a red error card, matching the other
@@ -1576,15 +1643,26 @@ export function DashboardPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, enabled, ready]);
 
-  // IPAM
-  const { data: spaces, error: spacesError } = useQuery({
+  // Each read below is sent only when the role may make it (#6365): a
+  // refusal writes a `denied` audit row. A read held back reports what the
+  // refusal would have, so nothing draws it as an empty estate.
+  const { read, readScoped } = useReadGate();
+
+  // IPAM. A grant scoped to one space or subnet lists its own rows.
+  const spacesGate = readScoped("ip_space");
+  const { data: spaces, error: spacesFailure } = useQuery({
     queryKey: ["spaces"],
     queryFn: ipamApi.listSpaces,
+    enabled: spacesGate.may,
   });
-  const { data: subnets, error: subnetsError } = useQuery({
+  const spacesError = spacesFailure ?? spacesGate.error;
+  const subnetsGate = readScoped("subnet");
+  const { data: subnets, error: subnetsFailure } = useQuery({
     queryKey: ["subnets"],
     queryFn: () => ipamApi.listSubnets(),
+    enabled: subnetsGate.may,
   });
+  const subnetsError = subnetsFailure ?? subnetsGate.error;
 
   // NAT mapping count — cheap (single page=1, per_page=1 just for total).
   // Behind the ``ipam.nat`` module (#2100): the route 404s while it is off,
@@ -1594,7 +1672,7 @@ export function DashboardPage() {
     queryKey: ["nat-mappings", "count"],
     queryFn: () => natApi.list({ page: 1, per_page: 1 }).then((r) => r.total),
     staleTime: 60_000,
-    enabled: natOn,
+    enabled: natOn && read("nat_mapping").may,
   });
 
   // Platform settings drive the utilization filter (excludes /30, /31,
@@ -1622,22 +1700,29 @@ export function DashboardPage() {
   // their list comes from a query that stays empty.
   const dnsOn = ready && enabled("core.dns");
   const dhcpOn = ready && enabled("core.dhcp");
-  const { data: dnsGroups = [], error: dnsGroupsError } = useQuery({
+  const dnsGroupsGate = read("dns_group");
+  const zonesGate = read("dns_zone");
+  const { data: dnsGroups = [], error: dnsGroupsFailure } = useQuery({
     queryKey: ["dns-groups"],
     queryFn: dnsApi.listGroups,
     staleTime: 30_000,
-    enabled: dnsOn,
+    enabled: dnsOn && dnsGroupsGate.may,
   });
+  const dnsGroupsError =
+    dnsGroupsFailure ?? (dnsOn ? dnsGroupsGate.error : null);
   const zoneQueries = useQueries({
     queries: dnsGroups.map((g) => ({
       queryKey: ["dns-zones", g.id],
       queryFn: () => dnsApi.listZones(g.id),
       staleTime: 30_000,
+      enabled: zonesGate.may,
     })),
   });
   // A per-group read that failed with nothing cached has no rows to count:
   // its group's zones / servers are unknown, not none (#4887).
-  const zoneReadError = zoneQueries.find((q) => q.error && !q.data)?.error;
+  const zoneReadError =
+    zoneQueries.find((q) => q.error && !q.data)?.error ??
+    (dnsGroups.length ? zonesGate.error : null);
   const totalZones = zoneQueries.reduce(
     (sum, q) => sum + (q.data?.length ?? 0),
     0,
@@ -1654,23 +1739,27 @@ export function DashboardPage() {
     (q) => q.error && !q.data,
   )?.error;
 
-  // DHCP
-  const { data: dhcpServers = [], error: dhcpServersError } = useQuery<
+  // DHCP. The server and server-group routes both take `dhcp_server`.
+  const dhcpGate = read("dhcp_server");
+  const { data: dhcpServers = [], error: dhcpServersFailure } = useQuery<
     DHCPServer[]
   >({
     queryKey: ["dhcp-servers"],
     queryFn: () => dhcpApi.listServers(),
     refetchInterval: pollUnlessRefused(30_000),
-    enabled: dhcpOn,
+    enabled: dhcpOn && dhcpGate.may,
   });
+  const dhcpServersError =
+    dhcpServersFailure ?? (dhcpOn ? dhcpGate.error : null);
   // Single groups fetch — drives both the DHCP server-row group-name
   // lookup and the HA panel (groups with >= 2 Kea members).
-  const { data: dhcpGroups = [], error: dhcpGroupsError } = useQuery({
+  const { data: dhcpGroups = [], error: dhcpGroupsFailure } = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: dhcpApi.listGroups,
     refetchInterval: pollUnlessRefused(30_000),
-    enabled: dhcpOn,
+    enabled: dhcpOn && dhcpGate.may,
   });
+  const dhcpGroupsError = dhcpGroupsFailure ?? (dhcpOn ? dhcpGate.error : null);
   const haGroups = dhcpGroups.filter((g) => g.kea_member_count >= 2);
 
   // Audit
@@ -1713,7 +1802,7 @@ export function DashboardPage() {
   >({
     queryKey: ["kubernetes-clusters"],
     queryFn: kubernetesApi.listClusters,
-    enabled: kubernetesEnabled,
+    enabled: kubernetesEnabled && read("kubernetes_cluster").may,
     refetchInterval: pollUnlessRefused(30_000),
   });
   const { data: dockerHosts = [], error: dockerHostsError } = useQuery<
@@ -1721,27 +1810,27 @@ export function DashboardPage() {
   >({
     queryKey: ["docker-hosts"],
     queryFn: dockerApi.listHosts,
-    enabled: dockerEnabled,
+    enabled: dockerEnabled && read("docker_host").may,
     refetchInterval: pollUnlessRefused(30_000),
   });
   const { data: tailscaleTenants = [], error: tailscaleTenantsError } =
     useQuery<TailscaleTenant[]>({
       queryKey: ["tailscale-tenants"],
       queryFn: tailscaleApi.listTenants,
-      enabled: tailscaleEnabled,
+      enabled: tailscaleEnabled && read("tailscale_tenant").may,
     });
   const { data: ddiMirrorTargets = [], error: ddiMirrorTargetsError } =
     useQuery<DDIMirrorTarget[]>({
       queryKey: ["ddi-mirror-targets"],
       queryFn: ddiMirrorApi.list,
-      enabled: ddiMirrorEnabled,
+      enabled: ddiMirrorEnabled && read("ddi_mirror_target").may,
       refetchInterval: pollUnlessRefused(30_000),
     });
   const { data: netbirdInstances = [], error: netbirdInstancesError } =
     useQuery<NetbirdInstance[]>({
       queryKey: ["netbird-instances"],
       queryFn: netbirdApi.listInstances,
-      enabled: netbirdEnabled,
+      enabled: netbirdEnabled && read("netbird_instance").may,
     });
 
   const { data: vsphereTargets = [], error: vsphereTargetsError } = useQuery<
@@ -1749,7 +1838,7 @@ export function DashboardPage() {
   >({
     queryKey: ["vsphere-targets"],
     queryFn: vsphereApi.listTargets,
-    enabled: vsphereEnabled,
+    enabled: vsphereEnabled && read("vsphere_target").may,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
@@ -1758,7 +1847,7 @@ export function DashboardPage() {
   >({
     queryKey: ["proxmox-nodes"],
     queryFn: proxmoxApi.listNodes,
-    enabled: proxmoxEnabled,
+    enabled: proxmoxEnabled && read("proxmox_node").may,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
@@ -1767,7 +1856,7 @@ export function DashboardPage() {
   >({
     queryKey: ["opnsense-routers"],
     queryFn: opnsenseApi.listRouters,
-    enabled: opnsenseEnabled,
+    enabled: opnsenseEnabled && read("opnsense_router").may,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
@@ -1776,7 +1865,7 @@ export function DashboardPage() {
   >({
     queryKey: ["panos-firewalls"],
     queryFn: panosApi.list,
-    enabled: panosEnabled,
+    enabled: panosEnabled && read("panos_firewall").may,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
@@ -1784,7 +1873,7 @@ export function DashboardPage() {
     useQuery<FortinetFirewall[]>({
       queryKey: ["fortinet-firewalls"],
       queryFn: fortinetApi.list,
-      enabled: fortinetEnabled,
+      enabled: fortinetEnabled && read("fortinet_firewall").may,
       refetchInterval: pollUnlessRefused(30_000),
     });
 
@@ -1793,7 +1882,7 @@ export function DashboardPage() {
   >({
     queryKey: ["meraki-orgs"],
     queryFn: merakiApi.list,
-    enabled: merakiEnabled,
+    enabled: merakiEnabled && read("meraki_org").may,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
@@ -1802,7 +1891,7 @@ export function DashboardPage() {
   >({
     queryKey: ["cloud-endpoints"],
     queryFn: cloudApi.listEndpoints,
-    enabled: cloudEnabled,
+    enabled: cloudEnabled && read("cloud_endpoint").may,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
@@ -1810,7 +1899,7 @@ export function DashboardPage() {
     useQuery<UnifiController[]>({
       queryKey: ["unifi-controllers"],
       queryFn: unifiApi.listControllers,
-      enabled: unifiEnabled,
+      enabled: unifiEnabled && read("unifi_controller").may,
       refetchInterval: pollUnlessRefused(30_000),
     });
 
@@ -1837,10 +1926,11 @@ export function DashboardPage() {
   // practice. When the response comes back exactly full the total is
   // rendered as "N+" rather than as a number we know is wrong.
   const OPEN_ALERT_FETCH_LIMIT = 1000;
+  const alertsGate = read("alert");
   const {
     data: openAlerts = [],
-    isError: openAlertsFailed,
-    error: openAlertsError,
+    isError: openAlertsReadFailed,
+    error: openAlertsFailure,
   } = useQuery({
     queryKey: ["alert-events", { open: true }],
     queryFn: () =>
@@ -1849,7 +1939,10 @@ export function DashboardPage() {
         limit: OPEN_ALERT_FETCH_LIMIT,
       }),
     refetchInterval: pollUnlessRefused(60_000),
+    enabled: alertsGate.may,
   });
+  const openAlertsFailed = openAlertsReadFailed || !!alertsGate.error;
+  const openAlertsError = openAlertsFailure ?? alertsGate.error;
   const openAlertsTruncated = openAlerts.length >= OPEN_ALERT_FETCH_LIMIT;
 
   // IPAM-tab IP-space filter (issue #115). Multi-select dropdown above
@@ -3057,29 +3150,47 @@ export function DashboardPage() {
                 ddiMirrorTargets={ddiMirrorTargets}
                 // A failed refetch over rows already read keeps the rows.
                 errors={{
-                  k8s: k8sClusters.length ? null : k8sClustersError,
-                  docker: dockerHosts.length ? null : dockerHostsError,
+                  k8s: k8sClusters.length
+                    ? null
+                    : (k8sClustersError ?? read("kubernetes_cluster").error),
+                  docker: dockerHosts.length
+                    ? null
+                    : (dockerHostsError ?? read("docker_host").error),
                   tailscale: tailscaleTenants.length
                     ? null
-                    : tailscaleTenantsError,
+                    : (tailscaleTenantsError ?? read("tailscale_tenant").error),
                   netbird: netbirdInstances.length
                     ? null
-                    : netbirdInstancesError,
-                  proxmox: proxmoxNodes.length ? null : proxmoxNodesError,
+                    : (netbirdInstancesError ?? read("netbird_instance").error),
+                  proxmox: proxmoxNodes.length
+                    ? null
+                    : (proxmoxNodesError ?? read("proxmox_node").error),
                   opnsense: opnsenseRouters.length
                     ? null
-                    : opnsenseRoutersError,
-                  panos: panosFirewalls.length ? null : panosFirewallsError,
+                    : (opnsenseRoutersError ?? read("opnsense_router").error),
+                  panos: panosFirewalls.length
+                    ? null
+                    : (panosFirewallsError ?? read("panos_firewall").error),
                   fortinet: fortinetFirewalls.length
                     ? null
-                    : fortinetFirewallsError,
-                  meraki: merakiOrgs.length ? null : merakiOrgsError,
-                  cloud: cloudEndpoints.length ? null : cloudEndpointsError,
-                  unifi: unifiControllers.length ? null : unifiControllersError,
-                  vsphere: vsphereTargets.length ? null : vsphereTargetsError,
+                    : (fortinetFirewallsError ??
+                      read("fortinet_firewall").error),
+                  meraki: merakiOrgs.length
+                    ? null
+                    : (merakiOrgsError ?? read("meraki_org").error),
+                  cloud: cloudEndpoints.length
+                    ? null
+                    : (cloudEndpointsError ?? read("cloud_endpoint").error),
+                  unifi: unifiControllers.length
+                    ? null
+                    : (unifiControllersError ?? read("unifi_controller").error),
+                  vsphere: vsphereTargets.length
+                    ? null
+                    : (vsphereTargetsError ?? read("vsphere_target").error),
                   ddiMirror: ddiMirrorTargets.length
                     ? null
-                    : ddiMirrorTargetsError,
+                    : (ddiMirrorTargetsError ??
+                      read("ddi_mirror_target").error),
                 }}
               />
             </div>
@@ -3463,13 +3574,18 @@ function ServerRow({
 export function DhcpPoolPressure({ dhcpOn }: { dhcpOn: boolean }) {
   // Add Pool on a scope is a write on dhcp_pool (#4314).
   const canAddPool = usePermissions().can("write", "dhcp_pool");
-  const { data, isLoading, isError, error } = useQuery({
+  const gate = useReadGate().read("dhcp_pool");
+  const query = useQuery({
     queryKey: ["dhcp-pool-occupancy", "fleet"],
     queryFn: () => dhcpApi.fleetPoolOccupancy(8),
     refetchInterval: pollUnlessRefused(60_000),
     // Belt and braces with the caller's ``dhcpOn`` guard (#2130).
-    enabled: dhcpOn,
+    enabled: dhcpOn && gate.may,
   });
+  const { data } = query;
+  const error = query.error ?? gate.error;
+  const isError = !!error;
+  const isLoading = query.isLoading || gate.checking;
 
   // A failed fetch must not render as "no pools configured" — that is the
   // same false-calm this panel exists to prevent, and an error boundary
@@ -4581,22 +4697,27 @@ function CompliancePanel({
   // Both reads need `read alert`, which the IPAM / DNS / DHCP Editor roles
   // lack: a refusal is shown as one, not as an empty list, and is asked once
   // (#3456).
-  const { data: rules = [], error: rulesError } = useQuery<AlertRule[]>({
+  const gate = useReadGate().read("alert");
+  const { data: rules = [], error: rulesFailure } = useQuery<AlertRule[]>({
     queryKey: ["alert-rules"],
     queryFn: () => alertsApi.listRules(),
     staleTime: 30_000,
+    enabled: gate.may,
   });
+  const rulesError = rulesFailure ?? gate.error;
   const complianceRules = rules.filter(
     (r) => r.rule_type === "compliance_change",
   );
 
   // Open + recently-resolved compliance-change events. ``subject_type``
   // for these is ``audit:<resource_type>`` (see services/alerts.py).
-  const { data: events = [], error: eventsError } = useQuery<AlertEvent[]>({
+  const { data: events = [], error: eventsFailure } = useQuery<AlertEvent[]>({
     queryKey: ["alert-events", { compliance: true }],
     queryFn: () => alertsApi.listEvents({ limit: 200 }),
     refetchInterval: pollUnlessRefused(30_000),
+    enabled: gate.may,
   });
+  const eventsError = eventsFailure ?? gate.error;
   const complianceEvents = events
     .filter((e) => e.subject_type.startsWith("audit:"))
     .slice(0, 20);
@@ -4825,12 +4946,15 @@ function NewDevicesKpi() {
   const { enabled, ready } = useFeatureModules();
   const moduleOn = enabled("security.new_device_watch");
 
-  const { data, error } = useQuery({
+  const gate = useReadGate().read("ip_address");
+  const query = useQuery({
     queryKey: ["new-devices", "summary", "kpi"],
     queryFn: () => newDeviceApi.summary(),
-    enabled: ready && moduleOn,
+    enabled: ready && moduleOn && gate.may,
     staleTime: 30_000,
   });
+  const { data } = query;
+  const error = query.error ?? gate.error;
 
   if (ready && !moduleOn) return null;
 
@@ -4927,17 +5051,18 @@ export function ConformityPanel() {
   const moduleOn = ready && moduleEnabled;
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [pdfBusy, setPdfBusy] = useState(false);
+  const gate = useReadGate().read("conformity");
   const summaryQ = useQuery<ConformitySummary>({
     queryKey: ["conformity-summary"],
     queryFn: () => conformityApi.summary(),
     refetchInterval: pollUnlessRefused(60_000),
-    enabled: moduleOn,
+    enabled: moduleOn && gate.may,
   });
   const failingQ = useQuery<ConformityResult[]>({
     queryKey: ["conformity-results", "fail-recent"],
     queryFn: () => conformityApi.listResults({ status: "fail", limit: 20 }),
     refetchInterval: pollUnlessRefused(60_000),
-    enabled: moduleOn,
+    enabled: moduleOn && gate.may,
   });
 
   async function handleExportPdf() {
@@ -4967,13 +5092,14 @@ export function ConformityPanel() {
 
   // A refused or failed conformity read is not "0 frameworks, nothing
   // failing" (#3148): say so instead of drawing zeros over it.
-  if (summaryQ.isError && !summaryQ.data) {
+  const summaryError = summaryQ.error ?? gate.error;
+  if (summaryError && !summaryQ.data) {
     return (
       <div
         role="alert"
         className="rounded-lg border bg-card p-8 text-center text-sm text-muted-foreground"
       >
-        <ListReadError error={summaryQ.error} what="conformity results" />
+        <ListReadError error={summaryError} what="conformity results" />
       </div>
     );
   }
@@ -5213,14 +5339,24 @@ export function ConformityPanel() {
 //     impact (right).
 function NetworkPanel() {
   const canAddAsn = usePermissions().can("write", "manage_asns");
-  const { data, isLoading, isError, error } = useQuery<NetworkDashboardSummary>(
-    {
-      queryKey: ["dashboards", "network"],
-      queryFn: () => dashboardsApi.networkSummary(),
-      // A refusal ends the poll (#3149).
-      refetchInterval: pollUnlessRefused(60_000),
-    },
+  // The rollup takes read on any one of these (dashboards/network.py).
+  const gate = useReadGate().read(
+    "manage_asns",
+    "circuit",
+    "network_service",
+    "overlay_network",
   );
+  const query = useQuery<NetworkDashboardSummary>({
+    queryKey: ["dashboards", "network"],
+    queryFn: () => dashboardsApi.networkSummary(),
+    // A refusal ends the poll (#3149).
+    refetchInterval: pollUnlessRefused(60_000),
+    enabled: gate.may,
+  });
+  const { data } = query;
+  const error = query.error ?? gate.error;
+  const isError = !!error;
+  const isLoading = query.isLoading;
 
   // A refusal says so; any other failure says the read failed, never that
   // the role may lack access (#3149).
@@ -5652,12 +5788,17 @@ function NetworkKpi({
 // Overview tab (the legacy one is per-target chips, this one is the
 // rollup-driven tab body).
 function IntegrationsDashboardTabPanel() {
-  const { data, isLoading, isError, error } =
-    useQuery<IntegrationsDashboardSummary>({
-      queryKey: ["dashboards", "integrations"],
-      queryFn: () => dashboardsApi.integrationsSummary(),
-      refetchInterval: pollUnlessRefused(30_000),
-    });
+  const gate = useReadGate().read(...INTEGRATION_RESOURCE_TYPES);
+  const query = useQuery<IntegrationsDashboardSummary>({
+    queryKey: ["dashboards", "integrations"],
+    queryFn: () => dashboardsApi.integrationsSummary(),
+    refetchInterval: pollUnlessRefused(30_000),
+    enabled: gate.may,
+  });
+  const { data } = query;
+  const error = query.error ?? gate.error;
+  const isError = !!error;
+  const isLoading = query.isLoading;
 
   // A refusal says so; any other failure says the read failed, never that
   // the role may lack access (#3149).

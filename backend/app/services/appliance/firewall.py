@@ -377,6 +377,8 @@ async def firewall_bundle(
     web_ui_allowed_cidrs: list[Any] | None = None,
     ssh_scope_cidrs: list[Any] | None = None,
     firewall_logging_enabled: bool = False,
+    mgmt_cidrs: list[Any] | None = None,
+    vip_cidrs: list[Any] | None = None,
 ) -> dict[str, Any]:
     """The ``firewall_settings`` block shipped on the supervisor heartbeat.
 
@@ -414,6 +416,8 @@ async def firewall_bundle(
         appliance_policy=appliance_policy,
         web_ui_allowed_cidrs=web_ui_allowed_cidrs,
         ssh_scope_cidrs=ssh_scope_cidrs,
+        mgmt_cidrs=mgmt_cidrs,
+        vip_cidrs=vip_cidrs,
     )
     if firewall_logging_enabled:
         # #404 — a rate-limited catch-all log just before the chain's
