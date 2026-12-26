@@ -1416,9 +1416,10 @@ class DHCPPXEArchMatch(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     runs and most-specific matches fire first when the operator
     orders them right.
 
-    ``match_kind`` is informational + drives the UI's preset boot-
-    filename hints; the renderer treats both kinds the same. Kea
-    sees a class either way.
+    ``match_kind`` decides who the rule answers and drives the UI's preset
+    boot-filename hints. ``first_stage`` is for the firmware; ``ipxe_chain``
+    answers iPXE only (user class, option 77), and a profile that has one
+    gives iPXE none of its first-stage boot fields (#6539).
     """
 
     __tablename__ = "dhcp_pxe_arch_match"
@@ -1434,9 +1435,9 @@ class DHCPPXEArchMatch(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # match_kind: first_stage | ipxe_chain
     match_kind: Mapped[str] = mapped_column(String(20), nullable=False, default="first_stage")
     # Substring match on DHCP option 60 (vendor class identifier).
-    # ``PXEClient`` for first-stage TFTP boot, ``iPXE`` for the
-    # chained iPXE GET, ``HTTPClient`` for UEFI HTTP boot. Null =
-    # match anything (paired with arch_codes to filter).
+    # ``PXEClient`` for PXE firmware and the iPXE it loads,
+    # ``HTTPClient`` for UEFI HTTP boot. Null = match anything (paired
+    # with arch_codes to filter).
     vendor_class_match: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # List of DHCP option 93 (Client Architecture Type) values to
     # match — see issue #51 for the canonical lookup table. Null =

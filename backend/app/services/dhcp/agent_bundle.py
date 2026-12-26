@@ -71,7 +71,9 @@ RENDERED_BY_API = "api"
 # from an older revision reads as stale and is re-rendered, so an upgrade never
 # serves the previous renderer's bytes. Compared with ``>=``: an older process
 # never replaces a newer render during a rolling upgrade.
-RENDERER_REVISION = 1
+# 2: #6539 gives a PXE chain rule its iPXE test, puts chain rules first and
+# adds ``excludes_ipxe``.
+RENDERER_REVISION = 2
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
@@ -223,6 +225,8 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
                 "next_server": p.next_server,
                 "boot_file_name": p.boot_file_name,
                 "is_ipxe_chain": p.is_ipxe_chain,
+                # #6539 — sent only when set, like its ETag input.
+                **({"excludes_ipxe": True} if p.excludes_ipxe else {}),
             }
             for p in bundle.pxe_classes
         ],

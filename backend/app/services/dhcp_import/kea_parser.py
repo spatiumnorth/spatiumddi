@@ -31,9 +31,12 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 from typing import Any
 
-from app.services.dhcp.class_refs import reserved_name_reason
+from app.drivers.dhcp.kea import _KEA_VENDOR_OPTION_DEFS
+from app.services.dhcp.class_refs import is_device_policy_tagged, reserved_name_reason
+from app.services.dhcp.option_validation import option_key_code
 
 from .canonical import (
     ImportedClientClass,
@@ -166,6 +169,18 @@ def _split_option_value(data: str) -> Any:
     return data.strip()
 
 
+_KEA_STRING_ESCAPE = re.compile(r"\\([\\,])")
+
+
+def _is_string_option(key: str) -> bool:
+    """One string, in which a comma is part of the value (#6538)."""
+    if key in ("tftp-server-name", "bootfile-name"):
+        return True
+    code = option_key_code(key) if key.startswith("code:") else None
+    spec = _KEA_VENDOR_OPTION_DEFS.get(code) if code is not None else None
+    return spec is not None and spec["type"] == "string"
+
+
 def _parse_option_data(raw: list[dict[str, Any]] | None, *, address_family: str) -> dict[str, Any]:
     """Translate a Kea ``option-data`` list into a ``{name: value}`` map
     in SpatiumDDI's canonical vocabulary. ``code``-form options (vendor
@@ -178,14 +193,24 @@ def _parse_option_data(raw: list[dict[str, Any]] | None, *, address_family: str)
         data = entry.get("data")
         if data is None:
             continue
-        value = _split_option_value(str(data))
+        # #6540 — a device policy's copy of an option in a config we rendered
+        # ourselves. It answers that policy's devices only, so it is not the
+        # scope's value.
+        if is_device_policy_tagged(entry):
+            continue
         if entry.get("name"):
             key = kea_option_to_canonical(str(entry["name"]), address_family=address_family)
         elif entry.get("code") is not None:
             key = f"code:{entry['code']}"
         else:
             continue
-        out[key] = coerce_option_value(value)
+        if _is_string_option(key):
+            # ``\,`` and ``\\`` are Kea's escapes for a comma and a backslash,
+            # which the renderers add again (#6538). Never split: a bare comma
+            # is kept, being part of what the value's author typed.
+            out[key] = _KEA_STRING_ESCAPE.sub(r"\1", str(data).strip())
+        else:
+            out[key] = coerce_option_value(_split_option_value(str(data)))
     return out
 
 

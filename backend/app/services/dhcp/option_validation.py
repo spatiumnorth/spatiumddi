@@ -938,6 +938,19 @@ def check_vendor_class_match(value: str | None) -> str | None:
     return value
 
 
+def pxe_vendor_class_match(value: str | None, match_kind: str) -> str | None:
+    """The option 60 match a PXE rule's test holds, or ``None`` for none.
+
+    iPXE says it is iPXE in its user class (option 77), not in option 60, which
+    carries the same ``PXEClient:...`` as the firmware's. A chain rule tests the
+    user class, so ``iPXE`` typed as its vendor class (which the form's
+    placeholder used to suggest) adds nothing and would match nobody (#6539).
+    """
+    if match_kind == "ipxe_chain" and value and value.strip().lower() == "ipxe":
+        return None
+    return value or None
+
+
 def vendor_class_match_test(value: str) -> str:
     """The Kea ``test`` term matching an option-60 prefix.
 

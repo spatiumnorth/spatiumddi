@@ -183,12 +183,37 @@ _DHCP4_ONLY_OPTION_NAMES: frozenset[str] = frozenset(
 )
 
 
+# #6538: the options whose value is one string. Kea splits ``data`` at every
+# comma and a string option keeps the first piece, so theirs are escaped (see
+# ``_escape_string``). In every other option the comma separates list items.
+# The codes are the ``string`` entries of the backend's
+# ``_KEA_VENDOR_OPTION_DEFS``; a test there pins the two equal.
+_STRING_OPTION_NAMES: frozenset[str] = frozenset(
+    {"tftp-server-name", "boot-file-name", "bootfile-url"}
+)
+_STRING_OPTION_CODES: frozenset[int] = frozenset({132, 160, 161, 176, 242})
+
+
+def _escape_string(value: str) -> str:
+    """``value`` as Kea ``data`` that reaches the client as it was typed (#6538).
+
+    Kea (``isc::util::str::tokens``) splits at an unescaped ``,``, and reads
+    ``\\,`` as a comma and ``\\\\`` as one backslash. A ``\\,`` already in the
+    value is an operator's hand escape, which has always meant a comma and
+    still does. Mirrors ``_escape_string`` in the backend driver.
+    """
+    value = value.replace("\\,", ",")
+    return value.replace("\\", "\\\\").replace(",", "\\,")
+
+
 def _opt(name: str, value: Any) -> dict[str, Any]:
     """Build one Kea option-data entry."""
     if isinstance(value, list):
         data = ", ".join(str(v) for v in value)
     else:
         data = str(value)
+    if name in _STRING_OPTION_NAMES:
+        data = _escape_string(data)
     entry: dict[str, Any] = {"name": name, "data": data}
     if name in _OPTION_CODES:
         entry["code"] = _OPTION_CODES[name]
@@ -250,6 +275,8 @@ def _options_from_mapping(options: dict[str, Any] | None) -> list[dict[str, Any]
             _log.warning("kea_option_bad_code_key", option=key)
             continue
         data = ", ".join(str(x) for x in val) if isinstance(val, list) else str(val)
+        if code_int in _STRING_OPTION_CODES:
+            data = _escape_string(data)
         out.append({"code": code_int, "data": data})
 
     # Anything else outside the table is still dropped — emitting an option
@@ -359,7 +386,10 @@ def _options_from_mapping_v6(options: dict[str, Any] | None) -> list[dict[str, A
             data = ", ".join(str(v) for v in val)
         else:
             data = str(val)
-        out.append({"name": _KEA_OPTION_NAMES_V6[key], "data": data})
+        name = _KEA_OPTION_NAMES_V6[key]
+        if name in _STRING_OPTION_NAMES:
+            data = _escape_string(data)
+        out.append({"name": name, "data": data})
 
     _put("dns-servers", options.get("dns_servers") or options.get("dns-servers"))
     _put("domain-search", options.get("domain_search") or options.get("domain-search"))
@@ -490,6 +520,11 @@ def _pxe_class(p: dict[str, Any], *, additional: bool = False) -> dict[str, Any]
 PXE_BOOT_CLASS_SUFFIX = "-boot"
 
 
+# #6539: true for iPXE and nothing else (it sends the four letters as its
+# user class, option 77, with no length byte). Mirrors the backend's.
+IPXE_USER_CLASS_TEST = "substring(option[77].hex,0,4) == 'iPXE'"
+
+
 def pxe_boot_class_name(name: str) -> str:
     """The name of the class that carries PXE rule ``name``'s boot fields (#3404)."""
     return f"{name}{PXE_BOOT_CLASS_SUFFIX}"
@@ -534,6 +569,11 @@ def _pxe_classes(p: dict[str, Any], *, additional: bool = False) -> list[dict[st
     boot["name"] = pxe_boot_class_name(name)
     if p.get("match_expression"):
         boot["test"] = f"member('{name}')"
+    # #6539: a first-stage rule of a profile that has a chain rule gives iPXE
+    # no boot fields. Only the boot class says so: the selector still matches
+    # iPXE, so a pool restricted to the rule keeps serving it.
+    if p.get("excludes_ipxe"):
+        boot["test"] = f"member('{name}') and not ({IPXE_USER_CLASS_TEST})"
     return [selector, boot]
 
 
@@ -585,6 +625,89 @@ def _device_policy_class(c: dict[str, Any]) -> dict[str, Any] | None:
     if opts:
         out["option-data"] = opts
     return out
+
+
+# Codes of the options emitted by name, so that one option given by name and by
+# code (``tftp-server-address`` / ``code:150``) is one option (#6540).
+_CODE_BY_OPTION_NAME: dict[str, int] = {
+    "time-offset": 2,
+    "routers": 3,
+    "domain-name-servers": 6,
+    "domain-name": 15,
+    "interface-mtu": 26,
+    "broadcast-address": 28,
+    "ntp-servers": 42,
+    "tftp-server-name": 66,
+    "boot-file-name": 67,
+    "domain-search": 119,
+    "tftp-server-address": 150,
+}
+
+
+def _option_ident(entry: dict[str, Any]) -> int | str | None:
+    """Which option an ``option-data`` entry sets."""
+    code = entry.get("code")
+    if isinstance(code, int):
+        return code
+    name = entry.get("name")
+    return _CODE_BY_OPTION_NAME.get(name, name) if isinstance(name, str) else None
+
+
+def _apply_device_policy_precedence(
+    subnets: list[dict[str, Any]], policy_classes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Give a device policy's options precedence over a scope's and pool's (#6540).
+
+    Kea takes an option from the pool and the subnet before it looks at any
+    class, so a class's ``option-data`` alone never reaches a client of a
+    subnet that sets the same option. Each subnet and pool that sets an option
+    some policy also sets therefore gets the policy's value too, tagged with
+    the policy's class (Kea "option class tagging"). An untagged entry, the
+    scope's own, is what every other client gets; a host reservation's option
+    still comes before both.
+
+    Where several policies set one option, the first of ``policy_classes``
+    (priority, then name) wins, as it does for the class options and the lease
+    time. Kea does not say in which order it tries tagged entries, so the tags
+    must not overlap: a later policy's entry is tagged with a class of its own,
+    ``member()`` of its policy and of none before it. Those classes depend on
+    the policies alone, so editing a scope does not change the class list.
+
+    Returns those extra classes; they must be declared after the policies'.
+    Mirrors ``_apply_device_policy_precedence`` in the backend driver.
+    """
+    tagged: dict[int | str, list[dict[str, Any]]] = {}
+    setters: dict[int | str, list[str]] = {}
+    extra: dict[str, dict[str, Any]] = {}
+    for cls in policy_classes:
+        name = cls["name"]
+        for entry in cls.get("option-data") or []:
+            ident = _option_ident(entry)
+            if ident is None:
+                continue
+            higher = setters.setdefault(ident, [])
+            if name in higher:
+                continue
+            tag = name
+            if higher:
+                digest = hashlib.sha256("\n".join(higher).encode()).hexdigest()[:8]
+                tag = f"{name}-over-{digest}"
+                test = [f"member('{name}')"] + [f"not member('{h}')" for h in higher]
+                extra[tag] = {"name": tag, "test": " and ".join(test)}
+            higher.append(name)
+            tagged.setdefault(ident, []).append({**entry, "client-classes": [tag]})
+
+    if tagged:
+        for subnet in subnets:
+            for node in [subnet, *(subnet.get("pools") or [])]:
+                own = node.get("option-data")
+                if not own:
+                    continue
+                idents = dict.fromkeys(_option_ident(e) for e in own)
+                first = [t for i in idents if i is not None for t in tagged.get(i, [])]
+                if first:
+                    node["option-data"] = first + own
+    return list(extra.values())
 
 
 def _dynamic_pool(p: dict[str, Any], *, address_family: str) -> dict[str, Any]:
@@ -1796,7 +1919,7 @@ def render(
     # #700 — device policies last, matching the backend driver's order, so an
     # operator's own class of the same shape is evaluated first. Kea stops at
     # the first match, so this is precedence rather than presentation.
-    rendered_classes += [
+    policy_classes = [
         rc
         for rc in (
             _device_policy_class(c)
@@ -1804,6 +1927,7 @@ def render(
         )
         if rc is not None
     ]
+    rendered_classes += policy_classes
 
     # MAC blocklist — render as Kea's reserved ``DROP`` class. Any packet
     # whose hardware address matches the OR-ed expression is silently
@@ -1817,6 +1941,9 @@ def render(
 
     # #6262 — after every other class, so a pool's restriction is defined.
     _split_pools_for_load_balancing(dhcp4["subnet4"], rendered_classes, failover)
+
+    # #6540 — after the split, so every slice of a pool is tagged.
+    rendered_classes += _apply_device_policy_precedence(dhcp4["subnet4"], policy_classes)
 
     if rendered_classes:
         dhcp4["client-classes"] = rendered_classes
