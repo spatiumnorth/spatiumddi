@@ -8,6 +8,7 @@ destination rows, ids included, which is what one row used under two keys is.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -243,7 +244,12 @@ async def test_keep_days_leaves_another_destinations_old_archives(
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git binary not installed")
-async def test_remote_destination_shared_by_two(db_session: AsyncSession, tmp_path: Path) -> None:
+@pytest.mark.parametrize("host", ["backup-host", "abcd12345678", "srv-20240101"])
+async def test_remote_destination_shared_by_two(
+    db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    # A host name may end in what reads like the start of the archive's date.
+    monkeypatch.setattr(archive.socket, "gethostname", lambda: host)
     remote = tmp_path / "remote.git"
     subprocess.run(
         ["git", "init", "-q", "--bare", "--initial-branch=main", str(remote)], check=True
@@ -252,7 +258,13 @@ async def test_remote_destination_shared_by_two(db_session: AsyncSession, tmp_pa
     b = await _target(db_session, "b", remote, kind="git", retention_keep_last_n=1)
 
     of_a = {(await _run(db_session, a))["filename"] for _ in range(2)}
-    of_b = [(await _run(db_session, b))["filename"] for _ in range(2)]
+    of_b = [(await _run(db_session, b))["filename"]]
+    # A git destination dates an archive by its name, to the second: two of one
+    # second are equally old, and retention cannot tell which one is newer.
+    second = int(time.time())
+    while int(time.time()) == second:
+        await asyncio.sleep(0.05)
+    of_b.append((await _run(db_session, b))["filename"])
 
     listed = subprocess.run(
         ["git", "ls-tree", "--name-only", "main", "backups/"],
@@ -410,3 +422,20 @@ async def test_two_installs_on_one_bucket_prefix(
         second = [(await _run(db_session, target))["filename"] for _ in range(3)]
 
     assert set(bucket.objects) == {f"p/{n}" for n in [_OLD, *first[1:], *second[1:]]}
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git binary not installed")
+async def test_keep_days_on_a_host_named_like_a_date(
+    db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read as of 2024, every archive but the newest was past any number of days."""
+    monkeypatch.setattr(archive.socket, "gethostname", lambda: "srv-20240101")
+    remote = tmp_path / "remote.git"
+    subprocess.run(
+        ["git", "init", "-q", "--bare", "--initial-branch=main", str(remote)], check=True
+    )
+    target = await _target(db_session, "t", remote, kind="git", retention_keep_days=30)
+
+    results = [await _run(db_session, target) for _ in range(3)]
+
+    assert [r["deleted"] for r in results] == [0, 0, 0]
