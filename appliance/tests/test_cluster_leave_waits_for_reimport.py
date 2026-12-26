@@ -87,8 +87,9 @@ def _do_leave() -> str:
 
 def test_the_leave_waits_with_the_leave_budget() -> None:
     dl = _do_leave()
-    assert "systemctl start k3s && leave_wait_ready; then" in dl
-    assert "systemctl start k3s && wait_ready; then" not in dl
+    assert "if leave_wait_ready; then" in dl
+    # #6399 — a failed first start must not skip the wait.
+    assert "systemctl start k3s && " not in dl
     # The failure names the whole budget it waited.
     assert "did not come Ready within $((READY_TIMEOUT + LEAVE_READY_TIMEOUT))s" in dl
     # The reason the row carries is unchanged.

@@ -20,7 +20,9 @@ SCRIPT = (
 LEAVE_CONFIRM = "SPATIUMDDI-CLUSTER-LEAVE-CONFIRM-V1"
 
 
-def _leave(tmp_path: Path, evict_rc: int) -> tuple[int, list[str], str]:
+def _leave(
+    tmp_path: Path, evict_rc: int, start_rc: int = 0, ready_rc: int = 0
+) -> tuple[int, list[str], str]:
     rs = tmp_path / "release-state"
     rs.mkdir()
     (rs / "cluster-leave-pending").write_text(f"{LEAVE_CONFIRM}\n")
@@ -32,10 +34,13 @@ def _leave(tmp_path: Path, evict_rc: int) -> tuple[int, list[str], str]:
     evict.chmod(0o755)
     driver = f"""
         source "{SCRIPT}"
-        systemctl() {{ echo "systemctl $*" >> "{calls}"; }}
+        systemctl() {{
+            echo "systemctl $*" >> "{calls}"
+            [ "$1" != start ] || return {start_rc}
+        }}
         clean_k3s_runtime() {{ :; }}
         backup_and_wipe_identity() {{ echo "wipe" >> "{calls}"; }}
-        wait_ready() {{ return 0; }}
+        wait_ready() {{ echo "wait" >> "{calls}"; return {ready_rc}; }}
         do_leave
     """
     env = {
@@ -78,3 +83,19 @@ def test_a_node_that_joined_nobody_still_leaves(tmp_path: Path) -> None:
     assert rc == 0, calls
     assert "wipe" in calls
     assert state.startswith("left")
+
+
+def test_a_failed_first_start_still_waits_for_ready(tmp_path: Path) -> None:
+    """#6399 — k3s.service restarts a start that failed, so the leave waits as
+    for a slow one and ends ``left``."""
+    rc, calls, state = _leave(tmp_path, evict_rc=0, start_rc=1)
+    assert rc == 0, calls
+    assert "wait" in calls[calls.index("systemctl start k3s") :]
+    assert state.startswith("left")
+
+
+def test_a_k3s_never_ready_after_the_reset_says_so(tmp_path: Path) -> None:
+    """The reason the api reads as "this node reset itself" (#6399)."""
+    rc, _calls, state = _leave(tmp_path, evict_rc=0, start_rc=1, ready_rc=1)
+    assert rc == 1
+    assert state.startswith("failed\tleave failed")

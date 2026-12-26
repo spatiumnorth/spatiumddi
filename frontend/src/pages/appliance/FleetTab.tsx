@@ -62,6 +62,7 @@ import { BlocklistCoverageWarning } from "@/components/dns/BlocklistCoverageWarn
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { RebootUpgradeNotice } from "./RebootUpgradeNotice";
 import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
 import { caKeyUnreadable } from "./caKeyUnreadable";
 import { ReauthFields } from "@/components/ReauthFields";
@@ -6787,12 +6788,11 @@ function ApplianceOsUpgradeSection({
                 this up on its next heartbeat (≤ 30 s) and the host will drop
                 offline for ~30–60 s while it restarts.
               </p>
-              {row.last_upgrade_state === "in-flight" && (
-                <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
-                  An OS upgrade is running on this node. Rebooting now stops it,
-                  and you will have to schedule it again.
-                </p>
-              )}
+              <RebootUpgradeNotice
+                state={
+                  row.last_upgrade_state === "in-flight" ? "running" : "idle"
+                }
+              />
               <p className="mt-2 text-xs text-muted-foreground">
                 Use sparingly. Service containers will be brought back up by the
                 supervisor on the next boot.

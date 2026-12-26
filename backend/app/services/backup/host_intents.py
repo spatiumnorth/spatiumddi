@@ -352,6 +352,11 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
     return sql
 
 
+#: Added to the replay's report by :func:`.restore._replay_clean` when the
+#: archive's script ended the transaction itself.
+ENDED_TRANSACTION_MARKER = f"{_MARKER}-ended-transaction: yes"
+
+
 def restore_warnings(replay_stderr: str) -> list[str]:
     """What the restore answer says about :func:`replay_postlude`, read off the
     replay's stderr. Empty when the archive held nothing pending."""
@@ -359,6 +364,11 @@ def restore_warnings(replay_stderr: str) -> list[str]:
     for match in _REPORT_RE.finditer(replay_stderr):
         found.setdefault(match.group(1), []).append(match.group(2).strip())
     warnings: list[str] = []
+    if ENDED_TRANSACTION_MARKER in replay_stderr:
+        warnings.append(
+            "The archive's script ended the restore's transaction itself, which a "
+            "SpatiumDDI backup never does. Treat what was restored as untrusted."
+        )
     if found.get("dropped"):
         warnings.append(
             "Not restored, because the archive held them as still pending: "

@@ -33,7 +33,12 @@ from sqlalchemy import select
 from app.api.deps import DB, CurrentUser
 from app.api.stepup import require_stepup_if_granting_superadmin
 from app.api.v1.roles.router import _VALID_ACTIONS
-from app.core.permissions import caller_can_grant, refuse_and_audit, require_permission
+from app.core.permissions import (
+    caller_can_grant,
+    is_any_instance,
+    refuse_and_audit,
+    require_permission,
+)
 from app.models.audit import AuditLog
 from app.models.auth import Group
 from app.models.time_bound_grant import TimeBoundGrant
@@ -54,7 +59,9 @@ class TimeBoundGrantCreate(BaseModel):
     expires_at: datetime
     reason: str = ""
     # #1412 — the caller's step-up, needed only when the grant is ``*`` / ``*``
-    # and the group has members who are not already superadmins.
+    # and the group has members, or a directory group mapped into it, that it
+    # would make superadmins, or keep so for longer than the group's current
+    # ``*`` / ``*`` grants do.
     stepup_password: str | None = None
     stepup_totp_code: str | None = None
 
@@ -82,7 +89,8 @@ class TimeBoundGrantCreate(BaseModel):
         if v is None:
             return None
         v = v.strip()
-        return v or None
+        # "Any instance" is stored as no id, whichever way it was written.
+        return None if is_any_instance(v) else v
 
 
 class TimeBoundGrantResponse(BaseModel):
@@ -196,16 +204,18 @@ async def create_time_bound_grant(
             ),
         )
 
-    # A ``*`` / ``*`` grant makes every member a superadmin until it expires
-    # (#1412). Checked before the row is written: a refused step-up commits
-    # its audit row.
+    # A ``*`` / ``*`` grant makes every member, and every account a provider
+    # maps into the group, a superadmin until it expires (#1412), so one that
+    # outlasts the full rights the group holds for now asks as a first one
+    # does. Checked before the row is written: a refused step-up commits its
+    # audit row.
     method: str | None = None
     granted = 0
     if permissions_grant_superadmin(requested):
         group_id = body.group_id
 
         def _change(model: SuperadminModel) -> None:
-            model.granted_groups.add(group_id)
+            model.grant_until(group_id, expires)
 
         method, granted = await require_stepup_if_granting_superadmin(
             db,
@@ -252,7 +262,7 @@ async def create_time_bound_grant(
                 "resource_id": body.resource_id,
                 "expires_at": expires.isoformat(),
                 "reason": body.reason,
-                **({"granted_superadmin": granted, "stepup_method": method} if granted else {}),
+                **({"granted_superadmin": granted, "stepup_method": method} if method else {}),
             },
         )
     )

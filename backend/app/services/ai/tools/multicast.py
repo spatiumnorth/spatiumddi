@@ -37,15 +37,17 @@ from app.models.multicast import (
     MulticastMembership,
 )
 from app.models.vrf import VRF
+from app.services.ai.address_args import OptionalIpArg
 from app.services.ai.tools.base import register_tool
+from app.services.ai.uuid_args import OptionalUuidArg
 
 # ── find_multicast_group ────────────────────────────────────────────
 
 
 class FindMulticastGroupArgs(BaseModel):
-    space_id: str | None = Field(default=None, description="Filter by parent IPSpace UUID.")
-    domain_id: str | None = Field(default=None, description="Filter by PIM domain UUID.")
-    address: str | None = Field(
+    space_id: OptionalUuidArg = Field(default=None, description="Filter by parent IPSpace UUID.")
+    domain_id: OptionalUuidArg = Field(default=None, description="Filter by PIM domain UUID.")
+    address: OptionalIpArg = Field(
         default=None,
         description=(
             "Exact-match filter on the multicast address (e.g. "
@@ -118,7 +120,7 @@ async def find_multicast_group(
 
 
 class FindMulticastMembershipArgs(BaseModel):
-    group_id: str | None = Field(
+    group_id: OptionalUuidArg = Field(
         default=None,
         description=(
             "Filter to memberships of one group (UUID). Common ask: "
@@ -126,7 +128,7 @@ class FindMulticastMembershipArgs(BaseModel):
             "to a group_id via find_multicast_group first."
         ),
     )
-    ip_address_id: str | None = Field(
+    ip_address_id: OptionalUuidArg = Field(
         default=None,
         description=(
             "Filter to memberships involving this IPAM IP. Common ask: "
@@ -224,7 +226,7 @@ class FindMulticastDomainArgs(BaseModel):
             "shapes; SSM is source-specific (no RP)."
         ),
     )
-    vrf_id: str | None = Field(default=None, description="Filter by bound VRF UUID.")
+    vrf_id: OptionalUuidArg = Field(default=None, description="Filter by bound VRF UUID.")
     search: str | None = Field(
         default=None,
         description="Substring match on domain name (case-insensitive).",
