@@ -14,11 +14,14 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 from app.api.v1.appliance.firewall import AliasCreate, RuleIn, RuleResponse
 from app.api.v1.appliance.supervisor import MetalLBBgpPeer
+from app.api.v1.dhcp.pools import _validate_pd
 from app.api.v1.dhcp.scopes import _validate_relay_addresses
 from app.api.v1.dns.blocklist_router import _check_redirect_target, _check_sinkhole_ip
 from app.api.v1.dns.pool_router import PoolMemberWrite
@@ -124,9 +127,11 @@ def test_every_other_door_refuses(value: str) -> None:
             {"destination": value, "gateway": "fd00::1"}, "x", ["fd00::2/64"]
         ),
         lambda: normalize_block_value("ip", value),
+        lambda: _validate_pd(f"{value}/64", 80, None),
+        lambda: _validate_pd("fd00:1::/56", 64, f"{value}/72"),
     ]
     for door in doors:
-        with pytest.raises((ValueError, netif.NetifError)):
+        with pytest.raises((ValueError, netif.NetifError, HTTPException)):
             door()
     assert record_value_error("AAAA", value) is not None
 
@@ -288,3 +293,11 @@ async def test_block_feed_serves_one_address_per_line(db_session: AsyncSession) 
     await db_session.commit()
     feed: Any = SimpleNamespace(kind="ip")
     assert await render_blocklist(db_session, feed) == "192.0.2.7\n"
+
+
+def test_a_stored_interface_set_that_is_not_sent_is_logged() -> None:
+    row = {"name": "eth1", "kind": "ethernet", "addresses": [f"{_TRAILING[0]}/64"]}
+    with capture_logs() as logs:
+        bundle = netif.netif_bundle_safe([row])
+    assert bundle["interfaces"] is None
+    assert [e["event"] for e in logs] == ["netif_desired_set_not_sent"]

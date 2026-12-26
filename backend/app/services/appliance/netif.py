@@ -50,7 +50,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+import structlog
+
 from app.core.address_text import parse_address, parse_interface, parse_network
+
+logger = structlog.get_logger(__name__)
 
 #: How long the host waits for the control plane to confirm an apply
 #: before it restores the previous profiles. Long enough for NM to bring a
@@ -724,6 +728,8 @@ def netif_bundle_safe(desired: Any) -> dict[str, Any]:
     try:
         return netif_bundle(desired)
     except NetifError as exc:
+        # The node keeps its profiles; the list reads empty until it is saved again.
+        logger.warning("netif_desired_set_not_sent", error=str(exc)[:200])
         return {
             "enabled": False,
             "config_hash": "",

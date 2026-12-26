@@ -27,6 +27,7 @@ from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import structlog
@@ -234,6 +235,12 @@ def _rpz_hash_value(hasher: Any) -> str:
     return "sha256:" + hasher.hexdigest()
 
 
+@lru_cache(maxsize=32)
+def _log_sinkhole_dropped(value: str) -> None:
+    """Once per value: a list repeats its address on every entry."""
+    logger.warning("dns_bundle_sinkhole_dropped_zone_index", value=value)
+
+
 def _entry_dict(
     domain: str,
     action: str,
@@ -257,8 +264,11 @@ def _entry_dict(
         "target": target,
         "is_wildcard": is_wildcard,
     }
-    if block_mode == "sinkhole" and sinkhole_ip and "%" not in sinkhole_ip:
-        out["sinkhole_ip"] = sinkhole_ip
+    if block_mode == "sinkhole" and sinkhole_ip:
+        if "%" in sinkhole_ip:
+            _log_sinkhole_dropped(sinkhole_ip[:80])
+        else:
+            out["sinkhole_ip"] = sinkhole_ip
     return out
 
 
