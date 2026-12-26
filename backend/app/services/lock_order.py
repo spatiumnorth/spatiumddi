@@ -92,8 +92,9 @@ taken before the transaction's first row lock, in this order:
   while a create or delete takes the audit-chain lock first and then recounts
   those same rows: two orders, one deadlock (#6448).
 
-:func:`lock_ipam_restructure` takes the three in that order. A lock that is not
-free within ``IPAM_SPACE_LOCK_TIMEOUT`` answers 423. After the tree gate comes
+:func:`lock_ipam_restructure` takes the three in that order. One of these, or
+the allocation gate below, that is not free
+within ``IPAM_SPACE_LOCK_TIMEOUT`` answers 423. After the tree gate comes
 the subnet's **allocation gate** (:func:`lock_subnet_allocation`): a request
 that creates, edits or deletes addresses takes it shared
 (:func:`share_address_write`), and "Next available" and the bulk allocate take
@@ -180,7 +181,8 @@ from __future__ import annotations
 import ipaddress
 import uuid
 import zlib
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
 import structlog
@@ -334,6 +336,22 @@ _IPAM_STRUCTURE_BUSY = (
 )
 
 
+@asynccontextmanager
+async def _bounded_lock_wait(db: AsyncSession, busy: str) -> AsyncIterator[None]:
+    """Wait at most ``IPAM_SPACE_LOCK_TIMEOUT`` for the locks taken inside;
+    423 with ``busy`` after it, not the driver's timeout and a 500."""
+    previous = await db.scalar(text("SELECT current_setting('lock_timeout')"))
+    set_timeout = text("SELECT set_config('lock_timeout', :value, true)")
+    await db.execute(set_timeout, {"value": IPAM_SPACE_LOCK_TIMEOUT})
+    try:
+        yield
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "55P03":  # lock_not_available
+            raise
+        raise HTTPException(status_code=423, detail=busy) from exc
+    await db.execute(set_timeout, {"value": previous})
+
+
 async def _lock_ipam_keys(
     db: AsyncSession, ns: int, space_ids: Iterable[Any], *, exclusive: bool
 ) -> None:
@@ -343,17 +361,9 @@ async def _lock_ipam_keys(
     if not keys:
         return
     fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
-    previous = await db.scalar(text("SELECT current_setting('lock_timeout')"))
-    set_timeout = text("SELECT set_config('lock_timeout', :value, true)")
-    await db.execute(set_timeout, {"value": IPAM_SPACE_LOCK_TIMEOUT})
-    for key in keys:
-        try:
+    async with _bounded_lock_wait(db, _IPAM_STRUCTURE_BUSY):
+        for key in keys:
             await db.execute(text(f"SELECT {fn}(:ns, hashtext(:key))"), {"ns": ns, "key": key})
-        except DBAPIError as exc:
-            if getattr(exc.orig, "sqlstate", None) != "55P03":  # lock_not_available
-                raise
-            raise HTTPException(status_code=423, detail=_IPAM_STRUCTURE_BUSY) from exc
-    await db.execute(set_timeout, {"value": previous})
 
 
 async def share_ipam_hold(db: AsyncSession, space_ids: Iterable[Any]) -> None:
@@ -575,13 +585,19 @@ SUBNET_ALLOCATION_NS = 0x42414C43
 async def lock_subnet_allocation(db: AsyncSession, *subnet_ids: Any) -> None:
     """Take the allocation gate of each subnet (#6334), in ascending key order,
     to the end of the transaction. Call it before any row lock. Two subnets
-    whose ids collide on the crc32 share a gate, which only costs a wait."""
-    keys = {zlib.crc32(str(s).encode("utf-8")) for s in subnet_ids}
-    for key in sorted(k - 2**32 if k >= 2**31 else k for k in keys):
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(:ns, :key)"),
-            {"ns": SUBNET_ALLOCATION_NS, "key": key},
-        )
+    whose ids collide on the crc32 share a gate, which only costs a wait.
+    423 when a gate is not free within ``IPAM_SPACE_LOCK_TIMEOUT``."""
+    async with _bounded_lock_wait(db, _SUBNET_BUSY):
+        for key in _allocation_keys(subnet_ids):
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(:ns, :key)"),
+                {"ns": SUBNET_ALLOCATION_NS, "key": key},
+            )
+
+
+_SUBNET_BUSY = (
+    "Another allocation or bulk change in this subnet is still running. Try again shortly."
+)
 
 
 def _allocation_keys(subnet_ids: Iterable[Any]) -> list[int]:
@@ -591,11 +607,12 @@ def _allocation_keys(subnet_ids: Iterable[Any]) -> list[int]:
 
 async def share_subnet_allocation(db: AsyncSession, *subnet_ids: Any) -> None:
     """The allocation gates of :func:`lock_subnet_allocation`, shared (#6448)."""
-    for key in _allocation_keys(subnet_ids):
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock_shared(:ns, :key)"),
-            {"ns": SUBNET_ALLOCATION_NS, "key": key},
-        )
+    async with _bounded_lock_wait(db, _SUBNET_BUSY):
+        for key in _allocation_keys(subnet_ids):
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock_shared(:ns, :key)"),
+                {"ns": SUBNET_ALLOCATION_NS, "key": key},
+            )
 
 
 #: Advisory-lock namespace of the provider zone-name gate (#3888), "DPZN".

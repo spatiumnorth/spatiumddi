@@ -33,6 +33,7 @@ from app.models.auth import User
 from app.models.dhcp import DHCPScope, DHCPServerGroup, DHCPStaticAssignment
 from app.models.ipam import IPBlock, Subnet
 from app.services.ai import operations_risky as risky
+from app.services import lock_order
 from app.services.dhcp_import import commit as dhcp_commit
 from app.services.dhcp_import.canonical import ImportedReservation, ImportedScope, ImportPreview
 from app.services.ipam import subnet_merge
@@ -670,3 +671,65 @@ async def test_restructure_that_cannot_get_the_space_answers_423(
 async def _block_is_live(engine: AsyncEngine, block: str) -> bool:
     async with AsyncSession(engine) as db:
         return await db.get(IPBlock, uuid.UUID(block)) is not None
+
+
+async def test_block_create_over_a_subnet_that_appeared_meanwhile_beside_a_delete(
+    net: Net, race: Race, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a new block takes under it is read once the space lock is held: a
+    subnet committed just before it is waited for like any other (#6448)."""
+    outer = await net.block("10.0.0.0/8")
+    real = router.lock_ipam_spaces
+    made: list[uuid.UUID] = []
+
+    async def _a_subnet_commits_first(db: AsyncSession, space_ids: Any) -> None:
+        if db is race.first_db and not made:
+            made.append(uuid.uuid4())  # the calls below come back through here
+            subnet = await net.subnet("10.1.0.0/24", outer)
+            made.append(await net.address(subnet, "10.1.0.5"))
+        await real(db, space_ids)
+
+    monkeypatch.setattr(router, "lock_ipam_spaces", _a_subnet_commits_first)
+    race.hold(router, "_update_block_utilization")
+    succeeded(
+        *await race.run(
+            net.user_id,
+            lambda db, user: router.create_block(
+                router.IPBlockCreate(
+                    space_id=uuid.UUID(net.space_id),
+                    network="10.1.0.0/16",
+                    name="inner",
+                    parent_block_id=uuid.UUID(outer),
+                ),
+                user,
+                db,
+            ),
+            lambda db, user: router.delete_address(made[1], user, db, permanent=True),
+        )
+    )
+
+
+@pytest.mark.parametrize("writer", ["create", "next"])
+async def test_address_write_that_cannot_get_the_subnet_answers_423(
+    net: Net, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    """The allocation gate is waited for no longer than the other gates: a
+    request left waiting ran into the driver's timeout and answered 500."""
+    block = await net.block("10.0.0.0/8")
+    subnet = await net.subnet("10.1.0.0/24", block)
+    monkeypatch.setattr(lock_order, "IPAM_SPACE_LOCK_TIMEOUT", "300ms")
+    async with AsyncSession(engine) as holder:
+        # A bulk allocate holds the gate exclusively, an address write shared.
+        if writer == "create":
+            await lock_order.lock_subnet_allocation(holder, subnet)
+            path, body = "addresses", {"address": "10.1.0.9", "hostname": "h"}
+        else:
+            await lock_order.share_subnet_allocation(holder, subnet)
+            path, body = "next", {"hostname": "h"}
+        resp = await asyncio.wait_for(
+            net.client.post(
+                f"/api/v1/ipam/subnets/{subnet}/{path}", json=body, headers=net.headers
+            ),
+            timeout=10,
+        )
+    assert resp.status_code == 423, resp.text

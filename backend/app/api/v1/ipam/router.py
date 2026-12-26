@@ -6753,12 +6753,13 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
     # returned for reparenting — treat the new block as their parent
     # instead of rejecting the create.
     canonical = str(_parse_network(body.network))
-    # #6448 — a block that takes others under it rewrites their rows: keep the
-    # space's address writes out first. An empty range takes nothing.
-    if await _block_would_reparent(db, body.space_id, canonical):
-        await lock_ipam_restructure(db, space_ids=[body.space_id], hold=False, write_lock=True)
     # #6273 — held to commit, so a concurrent create sees this row.
     await lock_ipam_spaces(db, [body.space_id])
+    # #6448 — a block that takes others under it rewrites their rows: keep the
+    # space's address writes out first. Read under the space lock, so nothing
+    # arrives in the range afterwards. An empty range takes nothing.
+    if await _block_would_reparent(db, body.space_id, canonical):
+        await lock_ipam_restructure(db, space_ids=[body.space_id], hold=False)
     await require_live_target(db, body.space_id, body.parent_block_id)
     reparent_ids = await _assert_no_block_overlap(
         db, body.space_id, canonical, body.parent_block_id
