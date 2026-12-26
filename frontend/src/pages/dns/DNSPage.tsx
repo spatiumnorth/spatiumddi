@@ -236,6 +236,7 @@ import {
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
 import { countNoun } from "@/lib/count-noun";
+import { useTestResult } from "@/lib/testResult";
 
 // #1338 — a read-only user is offered no DNS write it would be refused.
 // Each DNS route needs the HTTP method's action on the type it serves
@@ -1727,10 +1728,6 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   const [winUseTLS, setWinUseTLS] = useState(winInitial.useTls);
   const [winVerifyTLS, setWinVerifyTLS] = useState(winInitial.verifyTls);
   const [winClearCreds, setWinClearCreds] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    ok: boolean;
-    message: string;
-  } | null>(null);
 
   // Cloud DNS credential state (issue #37, Part B). Provider-specific dict
   // keyed by field. On edit, fields render blank ("leave blank to keep") and
@@ -1807,6 +1804,27 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
     !cloudClearCreds &&
     !(cloudCreds.api_token ?? "").trim();
 
+  // What either Test Connection is about; the answer is shown only while these
+  // hold. The stored-credential test too: beside a changed field it would read
+  // as an answer for what the dialog now shows.
+  const [testResult, setTestResult, startTest] = useTestResult<{
+    ok: boolean;
+    message: string;
+  }>({
+    driver,
+    host,
+    port,
+    winUsername,
+    winPassword,
+    winPort,
+    winTransport,
+    winUseTLS,
+    winVerifyTLS,
+    winClearCreds,
+    cloudCreds,
+    cloudClearCreds,
+  });
+
   const testMut = useMutation({
     mutationFn: () => {
       // The settings as the dialog shows them. A blank user name or password
@@ -1826,7 +1844,8 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
         ...(editing && hasExistingCreds ? { server_id: server!.id } : {}),
       });
     },
-    onSuccess: setTestResult,
+    onMutate: startTest,
+    onSuccess: (result) => setTestResult(result),
     onError: (e: ApiError) =>
       setTestResult({ ok: false, message: formatApiError(e, "Test failed") }),
   });
@@ -1837,7 +1856,8 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   // why the button only appears when editing.
   const credTestMut = useMutation({
     mutationFn: () => dnsApi.testServerConnection(groupId, server!.id),
-    onSuccess: setTestResult,
+    onMutate: startTest,
+    onSuccess: (result) => setTestResult(result),
     onError: (e: ApiError) =>
       setTestResult({ ok: false, message: formatApiError(e, "Test failed") }),
   });
@@ -2533,10 +2553,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             >
               <button
                 type="button"
-                onClick={() => {
-                  setTestResult(null);
-                  testMut.mutate();
-                }}
+                onClick={() => testMut.mutate()}
                 disabled={
                   testMut.isPending ||
                   !host ||
@@ -2734,10 +2751,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    setTestResult(null);
-                    credTestMut.mutate();
-                  }}
+                  onClick={() => credTestMut.mutate()}
                   disabled={credTestMut.isPending}
                   className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
                 >
