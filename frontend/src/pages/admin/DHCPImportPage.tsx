@@ -1003,7 +1003,7 @@ export function PreviewPanel({
         )}
 
         {(supportedClasses.length > 0 || unsupportedClasses.length > 0) && (
-          <div className="mt-3 space-y-2 rounded-md border bg-background p-3 text-xs">
+          <div className="mt-3 space-y-2 rounded-md border bg-background p-3 text-xs [overflow-wrap:anywhere]">
             <div className="font-medium">Client classes</div>
             {supportedClasses.length > 0 && (
               <div className="flex flex-wrap gap-2">
