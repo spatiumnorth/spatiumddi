@@ -45,6 +45,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import reported_reservation_name
 from app.drivers.dhcp import get_driver as get_dhcp_driver
 from app.drivers.dns import get_driver as get_dns_driver
 from app.drivers.dns._axfr import _DNSSEC_ARTEFACTS
@@ -570,6 +571,13 @@ def _diff_dhcp_reservations(
         if mac is None:
             continue
         ours[mac] = (normalise_ip(row.ip_address), (row.hostname or "").strip())
+
+    # #6196 — Windows shows the full name of a client that has the reservation;
+    # that is not a difference from the name held here.
+    domain = (source.get("options") or {}).get("domain-name")
+    for mac, (wire_ip, wire_host) in wire.items():
+        our_host = ours[mac][1] if mac in ours else None
+        wire[mac] = (wire_ip, reported_reservation_name(wire_host, our_host, [domain]))
 
     for mac in sorted(set(wire) & set(ours)):
         wire_ip, wire_host = wire[mac]

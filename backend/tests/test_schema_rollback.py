@@ -41,6 +41,7 @@ from app.services.appliance import slot as slot_service
 from app.services.appliance.slot import SlotStatus
 from app.services.upgrades import preflight
 from app.services.upgrades import schema_rollback as sr
+from tests.test_supervisor_heartbeat_authz import _approved_appliance
 
 # The tree's own head, and a revision behind it. ``e6b2d94f1a37`` was the
 # head of the nightly amoona6 reproduced from; this change has since been
@@ -435,6 +436,72 @@ async def test_rollback_to_an_unknown_release_proceeds(
     )
     assert r.status_code == 202, r.text
     assert r.json()["schema_check"]["verdict"] == "unknown"
+
+
+# ── what the console and a rolled-back node are told (#6321) ──────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("version", "verdict"), [(OLD_RELEASE, "incompatible"), ("9.9.9", "unknown")]
+)
+async def test_the_console_reads_one_line_from_the_check(
+    capsys: pytest.CaptureFixture[str], version: str, verdict: str
+) -> None:
+    await sr._print_check(version)
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("SCHEMA_CHECK ")]
+    assert [json.loads(ln.split(" ", 1)[1]) for ln in lines] == [
+        {"verdict": verdict, "snapshot": None}
+    ]
+
+
+_AS_FOR_AN_UPGRADE = (
+    "The slot was committed because a revert would put the old api on a newer schema."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("record_version", "installed", "rewritten"),
+    [
+        (OLD_RELEASE, OLD_RELEASE, True),
+        # A record left over from the slot the node no longer runs.
+        (OLD_RELEASE, "9.9.9", False),
+        # A release that cannot be judged keeps its own words.
+        ("9.9.9", "9.9.9", False),
+    ],
+)
+async def test_a_not_converged_record_of_a_rollback_says_why(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    record_version: str,
+    installed: str,
+    rewritten: bool,
+) -> None:
+    row, token = await _approved_appliance(db_session)
+    r = await client.post(
+        "/api/v1/appliance/supervisor/heartbeat",
+        json={
+            "appliance_id": str(row.id),
+            "session_token": token,
+            "deployment_kind": "appliance",
+            "installed_appliance_version": installed,
+            "cluster_health": {
+                "control_plane_not_converged": {
+                    "version": record_version,
+                    "detail": _AS_FOR_AN_UPGRADE,
+                }
+            },
+        },
+    )
+    assert r.status_code == 200, r.text
+    await db_session.refresh(row)
+    detail = row.cluster_health["control_plane_not_converged"]["detail"]
+    if rewritten:
+        assert f"{OLD_RELEASE} cannot run on this database" in detail
+        assert "boot the other slot" in detail
+    else:
+        assert detail == _AS_FOR_AN_UPGRADE
 
 
 # ── Fleet: set-next-boot / set-default-slot / upgrade ─────────────────

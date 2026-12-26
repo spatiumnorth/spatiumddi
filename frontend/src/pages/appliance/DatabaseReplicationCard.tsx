@@ -20,7 +20,7 @@ import { isRefused } from "@/lib/refusal";
 export function DatabaseReplicationCard() {
   const qc = useQueryClient();
   const { isSuperadmin, isLoading: permsLoading } = usePermissions();
-  const { data, error } = useQuery({
+  const { data, error, refetch } = useQuery({
     queryKey: ["appliance", "postgres-synchronous"],
     queryFn: applianceApprovalApi.getPostgresSynchronous,
     enabled: isSuperadmin,
@@ -72,6 +72,30 @@ export function DatabaseReplicationCard() {
             <ListReadError error={error} what="the replication settings" />
           ) : (
             "Viewing or changing database replication is restricted to superadmins."
+          )}
+        </p>
+      </section>
+    );
+  }
+
+  // #6433 — with no answer there is no setting and no member count to draw:
+  // the form's starting values would read as "off, on a cluster of one".
+  if (!data) {
+    return (
+      <section className="rounded-lg border bg-card p-4 shadow-sm">
+        <h3 className="text-sm font-semibold">Database replication</h3>
+        <p
+          role={error ? "alert" : undefined}
+          className="mt-2 text-xs text-muted-foreground"
+        >
+          {error ? (
+            <ListReadError
+              error={error}
+              what="the replication settings"
+              onRetry={() => void refetch()}
+            />
+          ) : (
+            "Loading…"
           )}
         </p>
       </section>

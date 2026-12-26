@@ -248,10 +248,11 @@ function CaptureForm({
   initialVantage?: string;
 }) {
   // #1341 — a read-only user is offered no write it would be refused:
-  // the router asks write on 'manage_packet_capture'.
+  // the router asks write on 'manage_packet_capture', by name (a wildcard
+  // resource type does not count).
   const perms = usePermissions();
   const writeGate = permissionGate(
-    perms.can("write", "manage_packet_capture"),
+    perms.canExplicit("write", "manage_packet_capture"),
     "Requires write permission on packet captures",
   );
   // vantage select value: "server" or an appliance UUID.
@@ -587,9 +588,12 @@ function LiveTab({
   const qc = useQueryClient();
   // Stop and delete take delete on 'manage_packet_capture' (pcap/router.py).
   // Start capture asks write (#4116): the empty-state "start one" hint follows it.
-  const canStart = usePermissions().can("write", "manage_packet_capture");
+  const canStart = usePermissions().canExplicit(
+    "write",
+    "manage_packet_capture",
+  );
   const deleteGate = permissionGate(
-    usePermissions().can("delete", "manage_packet_capture"),
+    usePermissions().canExplicit("delete", "manage_packet_capture"),
     "Requires delete permission on packet captures",
   );
   const { data } = useQuery({
@@ -683,7 +687,10 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 export function ResultTab({ captureId }: { captureId: string | null }) {
-  const canCapture = usePermissions().can("write", "manage_packet_capture");
+  const canCapture = usePermissions().canExplicit(
+    "write",
+    "manage_packet_capture",
+  );
   const { data } = useQuery({
     enabled: !!captureId,
     queryKey: ["pcap-capture", captureId],
@@ -771,9 +778,12 @@ function HistoryTab({ onSelect }: { onSelect: (c: PcapCaptureRead) => void }) {
   const qc = useQueryClient();
   // Stop and delete take delete on 'manage_packet_capture' (pcap/router.py).
   // Start capture asks write (#4116): the empty-state "start one" hint follows it.
-  const canStart = usePermissions().can("write", "manage_packet_capture");
+  const canStart = usePermissions().canExplicit(
+    "write",
+    "manage_packet_capture",
+  );
   const deleteGate = permissionGate(
-    usePermissions().can("delete", "manage_packet_capture"),
+    usePermissions().canExplicit("delete", "manage_packet_capture"),
     "Requires delete permission on packet captures",
   );
   const [selected, setSelected] = useState<Set<string>>(new Set());

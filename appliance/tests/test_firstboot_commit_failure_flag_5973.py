@@ -135,3 +135,19 @@ def test_approving_the_trial_clears_only_its_own_record(
     monkeypatch.setattr(mod.subprocess, "run", run)
     assert (mod.cmd_set_default(SimpleNamespace(slot=target)) == 0) is esp_writable
     assert flag.exists() is left
+
+
+def test_approving_the_trial_after_a_put_back_clears_the_cannot_run_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6321: firstboot left the slot on trial because its release could not run
+    on the database; once the operator commits it, that warning is over."""
+    flag = tmp_path / "flag"
+    flag.write_text('{"version": "1.1.2", "reason": "release-cannot-run"}')
+    loader = SourceFileLoader("spatium_upgrade_slot_6321", str(UPGRADE_SLOT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    monkeypatch.setattr(mod, "_NOT_CONVERGED_FILE", flag)
+    mod._clear_unstored_commit_record()
+    assert not flag.exists()
