@@ -116,7 +116,11 @@ _MAX_ERROR = 2000
 # 19 (#3567): every bundle's options carry ``recursive_clients``,
 #   ``serve_stale_enabled``, ``stale_answer_ttl`` and ``max_stale_ttl``. The
 #   ETag moves once at the upgrade for every group.
-RENDERER_REVISION = 19
+# 20 (#6418): a blocklist row no DNS server can load is left out of the RPZ
+#   zones, and a ``*.name`` exception ships as ``name``. Unchanged for every
+#   group whose lists hold only names; for one with such a row the ETag moves,
+#   so its agents re-render at the upgrade without anyone editing the list.
+RENDERER_REVISION = 20
 
 
 def _serves(revision: int | None) -> bool:

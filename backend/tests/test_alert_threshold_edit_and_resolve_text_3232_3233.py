@@ -55,8 +55,8 @@ async def test_subnet_threshold_edit_is_not_shown_as_the_current_reading(
     await db_session.commit()
     await alerts_svc.evaluate_all(db_session)
     msg = (await _event(db_session)).message
-    assert "[now: 64.3%" in msg and "(threshold 63%)" in msg
-    assert "[now: 63" not in msg
+    assert "utilisation 64.3%, 71.4% at its worst (threshold 63%)" in msg
+    assert "[now:" not in msg
 
 
 async def test_var_threshold_edit_is_not_shown_as_the_current_reading(
@@ -257,7 +257,7 @@ async def test_edit_twice_and_an_escalation_in_between(
     assert "threshold 160 d)" in msg and "[now:" not in msg
 
 
-async def test_event_opened_before_the_change_still_composes(
+async def test_event_opened_before_the_change_is_restated(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An open event with no ``peak_message`` (written before #3233)."""
@@ -271,15 +271,14 @@ async def test_event_opened_before_the_change_still_composes(
     ev = await _event(db_session)
     ev.last_observed_value = None
     await db_session.commit()
-    subnet.utilization_percent = 72.0
+    subnet.utilization_percent = 70.0
     await db_session.commit()
     await alerts_svc.evaluate_all(db_session)
-    ev = await _event(db_session)
-    assert ev.message.endswith("[now: 72.0% / 10/14]") or "[now: 72.0%" in ev.message
-    assert "71.4% (threshold 68%)" in ev.last_observed_value["peak_message"]
-    # From here on a threshold edit is restated.
-    msg = await _edit_and_eval(db_session, rule, threshold_percent=70)
-    assert "(threshold 70%)" in msg and "[now: 70" not in msg
+    msg = (await _event(db_session)).message
+    assert "70.0%, 71.4% at its worst (threshold 68%)" in msg and "[now:" not in msg
+    # A threshold edit is restated, and is not taken for a reading.
+    msg = await _edit_and_eval(db_session, rule, threshold_percent=69)
+    assert "70.0%, 71.4% at its worst (threshold 69%)" in msg and "[now:" not in msg
 
 
 async def test_a_reading_equal_to_the_old_threshold_is_not_rewritten() -> None:
@@ -311,7 +310,7 @@ async def test_a_reading_equal_to_the_old_threshold_is_not_rewritten() -> None:
 async def test_a_reading_that_moves_with_its_threshold_is_kept(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review thread 1: count and threshold both 3 → 4; the reading is not restated."""
+    """Review thread 1: count and threshold both 3 → 4; each is said as what it is."""
     from app.services.ipam import stale_ips
 
     monkeypatch.setattr(alerts_svc, "_deliver", _no_delivery)
@@ -319,18 +318,24 @@ async def test_a_reading_that_moves_with_its_threshold_is_kept(
     db_session.add(rule)
     subnet = await _subnet(db_session)
     await db_session.commit()
-    network = str(subnet.network)
+    network, subnet_id = str(subnet.network), subnet.id
     count = {"n": 3}
 
     async def fake(db, *, stale_days, include_never_seen):  # type: ignore[no-untyped-def]
-        return {subnet.id: count["n"]}
+        return {subnet_id: count["n"]}
 
     monkeypatch.setattr(stale_ips, "count_stale_per_subnet", fake)
     await alerts_svc.evaluate_all(db_session)
     count["n"] = 4
     msg = await _edit_and_eval(db_session, rule, threshold_percent=4)
-    assert msg.startswith(f"Subnet {network}") and "has 3 stale" in msg
-    assert "(threshold 4)" in msg and msg.endswith("[now: 4]")
+    assert msg.startswith(f"Subnet {network}") and "has 4 stale allocated IP(s) not" in msg
+    assert "(threshold 4)" in msg and "[now:" not in msg
+    count["n"] = 9
+    await alerts_svc.evaluate_all(db_session)
+    count["n"] = 5
+    await alerts_svc.evaluate_all(db_session)
+    msg = (await _event(db_session)).message
+    assert "has 5 stale allocated IP(s), 9 at its worst, not" in msg and "(threshold 4)" in msg
     assert "\ue000" not in msg and "\ue001" not in msg
 
 

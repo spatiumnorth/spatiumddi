@@ -531,6 +531,7 @@ async def test_commit_prefix_vlan_link(
         await db_session.execute(select(Subnet).where(Subnet.network == "10.10.20.0/24"))
     ).scalar_one()
     assert subnet.vlan_ref_id == vlan_100.id
+    assert subnet.vlan_id == 100  # the tag, as subnet create sets it (#6533)
 
 
 @pytest.mark.asyncio

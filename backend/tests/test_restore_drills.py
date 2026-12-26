@@ -273,7 +273,12 @@ def _wire_drill(
     async def _noop(*args: Any, **kwargs: Any) -> None:
         return None
 
+    async def _no_account(_name: str, *, live_db_url: str) -> str:
+        return live_db_url
+
     monkeypatch.setattr(drill_mod, "preflight", _noop)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _no_account)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _noop)
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _noop)
 
     async def _no_keeper(*_a: Any, **_k: Any) -> tuple[None, None]:
@@ -1076,6 +1081,8 @@ async def test_no_alert_event_rows_leak_between_targets(
 from app.services.backup import drill as _drill_real  # noqa: E402
 
 _REAL_CREATE = _drill_real._create_scratch_db
+_REAL_ACCOUNT = _drill_real._create_drill_account
+_REAL_DROP_ACCOUNT = _drill_real._drop_drill_account
 _REAL_DROP = _drill_real._drop_scratch_db
 _REAL_KEEPER = _drill_real._open_keeper
 _REAL_LOCK = _drill_real._acquire_scratch_lock
@@ -1149,14 +1156,15 @@ async def test_reaper_does_not_drop_a_live_drills_scratch_db(monkeypatch) -> Non
     # Real create / drop / keeper: the property under test is what the
     # catalogue looks like to the reaper.
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _REAL_CREATE)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _REAL_ACCOUNT)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _REAL_DROP_ACCOUNT)
     monkeypatch.setattr(drill_mod, "_drop_scratch_db", _REAL_DROP)
     monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
 
     seen: dict[str, Any] = {}
 
-    async def _replay_while_reaper_runs(
-        _b: bytes, *, dump_format: str, scratch_db: str, live_db_url: str
-    ) -> None:
+    async def _replay_while_reaper_runs(_b: bytes, *, scratch_db: str, **_k: Any) -> None:
+        live_db_url = live_url
         seen["reaped"] = await reap_orphaned_scratch_dbs(live_db_url=live_db_url)
         seen["exists"] = await _query_scalar(
             f"SELECT count(*) FROM pg_database WHERE datname = '{scratch_db}'",
@@ -1224,11 +1232,13 @@ async def test_reaper_in_the_create_to_keeper_gap_spares_the_scratch_db(monkeypa
 
     seen: dict[str, Any] = {}
 
-    async def _create_then_reap(name: str, *, live_db_url: str) -> None:
-        await _REAL_CREATE(name, live_db_url=live_db_url)
+    async def _create_then_reap(name: str, *, live_db_url: str, owner: str | None = None) -> None:
+        await _REAL_CREATE(name, live_db_url=live_db_url, owner=owner)
         seen["reaped"] = await reap_orphaned_scratch_dbs(live_db_url=live_db_url)
 
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _create_then_reap)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _REAL_ACCOUNT)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _REAL_DROP_ACCOUNT)
     target = BackupTarget(name="t", kind="local_volume", config={}, passphrase_encrypted=b"x")
     outcome = await _execute(target, live_db_url=live_url)
 
@@ -1313,6 +1323,8 @@ async def test_drill_drops_its_scratch_db_while_the_keeper_is_attached(monkeypat
     live_url = str(settings.database_url)
     _wire_drill(monkeypatch, assertions=[Assertion("audit_chain_intact", PASS, "ok")])
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _REAL_CREATE)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _REAL_ACCOUNT)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _REAL_DROP_ACCOUNT)
     monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
 
     seen: dict[str, Any] = {}
@@ -1437,6 +1449,8 @@ async def test_drill_holds_the_scratch_lock_through_its_drop(monkeypatch) -> Non
     live_url = str(settings.database_url)
     _wire_drill(monkeypatch, assertions=[Assertion("audit_chain_intact", PASS, "ok")])
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _REAL_CREATE)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _REAL_ACCOUNT)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _REAL_DROP_ACCOUNT)
     monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
     monkeypatch.setattr(drill_mod, "_acquire_scratch_lock", _REAL_LOCK)
     seen: dict[str, Any] = {}

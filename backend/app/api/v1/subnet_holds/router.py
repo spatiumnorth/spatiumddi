@@ -143,7 +143,7 @@ def _need(user: User, action: str) -> None:
     # A hold is a space-level object, so a token bound to specific subnets
     # (or to another resource type) is refused; only a wildcard ``subnet``
     # grant, a plain token or a session passes.
-    if not token_scope_allows(user, "subnet", None):
+    if not token_scope_allows(user, "subnet", None, action):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="API token is bound to specific resources; holds are space-level",

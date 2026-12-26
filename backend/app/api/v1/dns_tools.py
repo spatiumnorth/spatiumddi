@@ -25,7 +25,7 @@ from app.api.deps import CurrentUser
 from app.api.token_binding import honours_token_binding
 from app.core.permissions import require_route_types
 from app.services.api_token_scopes import token_write
-from app.services.nettools.schemas import assert_target_allowed
+from app.services.nettools.schemas import assert_resolver_ip
 
 # Route templates relative to the ``/dns`` mount, as the DNS router's map.
 _DNS_TOOLS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
@@ -96,7 +96,7 @@ class PropagationCheckRequest(BaseModel):
         """
         if v is None:
             return v
-        return [assert_target_allowed(entry.strip()) for entry in v]
+        return [assert_resolver_ip(entry.strip()) for entry in v]
 
     @field_validator("record_type")
     @classmethod
@@ -199,7 +199,6 @@ async def _query_one(
 
 
 @router.post("/propagation-check", response_model=PropagationCheckResult)
-@honours_token_binding
 @token_write("Sends DNS queries to public resolvers (outbound)")
 async def propagation_check(
     body: PropagationCheckRequest, current_user: CurrentUser
@@ -210,6 +209,9 @@ async def propagation_check(
     Google often serve different versions during the TTL window after
     a change. Returns per-resolver status (ok / nxdomain / timeout /
     error), RTT, and the answer RDATA. All queries fire in parallel.
+
+    A token bound to subnets or zones is refused: the name and the resolvers
+    are the caller's to choose, so the answer cannot be held to the binding.
     """
     # Resolve which resolver list to query. When the operator passes an
     # explicit list, we honour it; otherwise default to the curated set.

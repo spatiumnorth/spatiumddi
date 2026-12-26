@@ -22,7 +22,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { applianceTlsApi } from "@/lib/api";
+import { applianceAcmeApi, applianceTlsApi } from "@/lib/api";
 
 const certs = vi.hoisted(() => [
   {
@@ -75,6 +75,8 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   applianceAcmeApi: {
     listOrders: vi.fn().mockResolvedValue([]),
     getAccount: vi.fn().mockResolvedValue(null),
+    setAccount: vi.fn().mockResolvedValue({}),
+    issue: vi.fn().mockResolvedValue({}),
   },
   applianceApi: { getInfo: appliance.getInfo },
   applianceSystemApi: { info: appliance.systemInfo },
@@ -117,6 +119,8 @@ afterEach(() => {
   acmeModule.on = true;
 });
 
+const WEB_UI = "Use it as this appliance's Web UI certificate";
+
 function renderTab(isApplianceHost: boolean) {
   appliance.mode = isApplianceHost;
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -144,7 +148,7 @@ describe("CertificatesTab off-appliance", () => {
     expect(del.disabled).toBe(false);
     fireEvent.click(screen.getByText("Upload certificate"));
     await screen.findByText("Private key PEM");
-    expect(screen.queryByText("Activate immediately")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: WEB_UI })).toBeNull();
   });
 
   it("keeps activation on an appliance host", async () => {
@@ -154,8 +158,85 @@ describe("CertificatesTab off-appliance", () => {
     expect(screen.getByText("Activate")).toBeTruthy();
     expect(screen.getByText("Active")).toBeTruthy();
     fireEvent.click(screen.getByText("Upload certificate"));
-    await screen.findByText("Activate immediately");
+    screen.getByRole("checkbox", { name: WEB_UI });
   });
+});
+
+describe("Web UI certificate only when asked for (#6426)", () => {
+  async function submitUpload(tick: boolean) {
+    renderTab(true);
+    await screen.findByText("issued-cert");
+    fireEvent.click(screen.getByText("Upload certificate"));
+    await screen.findByText("Private key PEM");
+    const box = screen.getByRole<HTMLInputElement>("checkbox", {
+      name: WEB_UI,
+    });
+    expect(box.checked).toBe(false);
+    if (tick) fireEvent.click(box);
+    fireEvent.submit(box.closest("form")!);
+    await waitFor(() => expect(applianceTlsApi.upload).toHaveBeenCalled());
+    return vi.mocked(applianceTlsApi.upload).mock.calls[0][0];
+  }
+
+  it("uploads without activating unless the box is ticked", async () => {
+    expect((await submitUpload(false)).activate).toBe(false);
+  });
+
+  it("activates an upload when the box is ticked", async () => {
+    expect((await submitUpload(true)).activate).toBe(true);
+  });
+
+  it("imports a signed cert without activating", async () => {
+    vi.mocked(applianceTlsApi.list).mockResolvedValueOnce([
+      { ...certs[1], id: "3", name: "pending-csr", pending: true },
+    ] as never);
+    renderTab(true);
+    await screen.findByText("pending-csr");
+    fireEvent.click(screen.getByText("Paste signed cert"));
+    const box = screen.getByRole<HTMLInputElement>("checkbox", {
+      name: WEB_UI,
+    });
+    expect(box.checked).toBe(false);
+    fireEvent.submit(box.closest("form")!);
+    await waitFor(() =>
+      expect(applianceTlsApi.importSignedCert).toHaveBeenCalledWith("3", {
+        cert_pem: "",
+        activate: false,
+      }),
+    );
+  });
+
+  it.each([false, true])(
+    "orders from Let's Encrypt with activate only when ticked (%s)",
+    async (tick) => {
+      vi.mocked(applianceAcmeApi.getAccount).mockResolvedValue({
+        directory_url: "https://acme.example/directory",
+        email: null,
+        eab_kid: null,
+        eab_hmac_set: false,
+      } as never);
+      appliance.getInfo.mockResolvedValue({
+        appliance_hostname: "dns.example.com",
+      });
+      renderTab(true);
+      await screen.findByText("issued-cert");
+      fireEvent.click(screen.getByText("Issue via Let's Encrypt"));
+      const box = await screen.findByRole<HTMLInputElement>("checkbox", {
+        name: WEB_UI,
+      });
+      expect(box.checked).toBe(false);
+      if (tick) fireEvent.click(box);
+      const request = screen.getByRole<HTMLButtonElement>("button", {
+        name: "Request certificate",
+      });
+      await waitFor(() => expect(request.disabled).toBe(false));
+      fireEvent.click(request);
+      await waitFor(() => expect(applianceAcmeApi.issue).toHaveBeenCalled());
+      expect(vi.mocked(applianceAcmeApi.issue).mock.calls[0][0].activate).toBe(
+        tick,
+      );
+    },
+  );
 });
 
 describe("CertificatesTab permissions (#3067)", () => {
@@ -173,7 +254,7 @@ describe("CertificatesTab permissions (#3067)", () => {
     );
     fireEvent.click(upload);
     await screen.findByText("Private key PEM");
-    expect(screen.queryByText("Activate immediately")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: WEB_UI })).toBeNull();
   });
 
   it("leaves a read-only caller nothing to click", async () => {

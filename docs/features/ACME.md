@@ -523,7 +523,10 @@ the account delete `delete` (#3067); each also accepts the `appliance`
 grant it took before (`read` for a read, `admin` otherwise). An issue with
 `activate: true` — the default, which makes the new cert the Web UI
 certificate — also needs `admin` on `appliance`; a DNS Editor issuing a
-DoT / DoH / DoQ certificate sends `activate: false`. Secret material — the account key and the EAB HMAC — is
+DoT / DoH / DoQ certificate sends `activate: false`. In the console the
+issue dialog sends `false` unless "Use it as this appliance's Web UI
+certificate" is ticked, as the upload and signed-CSR dialogs do (#6426); a
+renewal never changes which certificate is active. Secret material — the account key and the EAB HMAC — is
 **never** returned; the account responses expose only an
 `eab_hmac_set` boolean. Every mutation is audited.
 

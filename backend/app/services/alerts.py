@@ -1002,8 +1002,8 @@ _COMPLIANCE_CHANGE_AUTO_RESOLVE_HOURS = 24
 
 # Cap the audit-row scan per pass — guards against a runaway backfill
 # if a rule sat disabled for a long time then got flipped on. The
-# watermark advances by however many rows we processed, so the next
-# tick picks up where this one left off.
+# watermark stops at the last row of a full batch, so the next tick
+# picks up where this one left off.
 _COMPLIANCE_CHANGE_SCAN_LIMIT = 1000
 
 # Rule ids already warned about for a missing/unknown classification
@@ -1154,27 +1154,13 @@ def _split_held(marked: str) -> tuple[str, str]:
     return marked, ""
 
 
-async def _open_subject_ids(db: AsyncSession, rule: AlertRule) -> set[str]:
-    """``subject_id`` of every unresolved event of ``rule`` (conformity
-    events excluded, as ``evaluate_all`` ignores them)."""
-    from app.models.alerts import AlertEvent  # noqa: PLC0415
-
-    rows = await db.execute(
-        select(AlertEvent.subject_id).where(
-            AlertEvent.rule_id == rule.id,
-            AlertEvent.resolved_at.is_(None),
-            AlertEvent.subject_type != "conformity",
-        )
-    )
-    return {r[0] for r in rows.all()}
-
-
 # ── Subject evaluation ─────────────────────────────────────────────────────
 
 
 async def _open_event_texts(db: AsyncSession, rule: AlertRule) -> dict[str, list[str]]:
-    """``subject_id`` → the stored texts of its unresolved event of ``rule``:
-    the message and, for an event opened before #6350, the peak beside it."""
+    """``subject_id`` → the stored texts of its unresolved event of ``rule``
+    (conformity events excluded, as ``evaluate_all`` ignores them): the message
+    and, for an event opened before #6350 / #6356, the peak beside it."""
     from app.models.alerts import AlertEvent  # noqa: PLC0415
 
     events = (
@@ -1192,15 +1178,24 @@ async def _open_event_texts(db: AsyncSession, rule: AlertRule) -> dict[str, list
     }
 
 
-def _worst_reading(texts: list[str], pattern: str, now: int) -> int:
-    """The highest value an open event has read, this pass's ``now`` included.
+# What can follow a level rule's sentence in a stored message: nothing, or the
+# held note. A pattern ending in this cannot be matched by a subnet or pool
+# name, which is printed ahead of the sentence (#6356).
+_SENTENCE_END = f"(?: — {_HELD_NOTE_RE.pattern})?$"
 
-    For the rules that count over a trailing window (#6350): their message
-    follows the latest reading and names the worst beside it. ``pattern``
-    matches that sentence in a stored message, its groups being the reading
-    and the worst already named, so the message is the only record needed."""
-    seen = [int(n) for t in texts for m in re.finditer(pattern, t) for n in m.groups() if n]
-    return max([now, *seen])
+
+def _worst_reading[N: float](
+    texts: list[str], pattern: str, now: N, pick: Callable[[list[N]], N] = max
+) -> N:
+    """The worst value an open event has read, this pass's ``now`` included.
+
+    For the rules whose message follows the latest reading and names the worst
+    beside it (#6350, #6356). ``pattern`` matches that sentence in a stored
+    message, its groups being the reading and the worst already named, so the
+    message is the only record needed. ``pick`` is ``min`` where lower is
+    worse; values are read back as the type of ``now``."""
+    seen = [n for t in texts for m in re.finditer(pattern, t) for n in m.groups() if n]
+    return pick([now, *map(type(now), seen)])
 
 
 async def _matching_subnet_subjects(
@@ -1210,7 +1205,7 @@ async def _matching_subnet_subjects(
 ) -> list[tuple[str, str, str]]:
     """Return [(subject_id, display, message), ...] for a subnet_utilization rule."""
     threshold = rule.threshold_percent if rule.threshold_percent is not None else 90
-    open_ids = await _open_subject_ids(db, rule)
+    open_texts = await _open_event_texts(db, rule)
     floor = _pct_resolve_floor(float(threshold))
     res = await db.execute(select(Subnet).where(Subnet.utilization_percent >= floor))
     subnets = list(res.scalars().all())
@@ -1219,11 +1214,20 @@ async def _matching_subnet_subjects(
         if not _include_subnet(s, settings):
             continue
         pct = float(s.utilization_percent)
-        if pct < threshold and str(s.id) not in open_ids:
+        if pct < threshold and str(s.id) not in open_texts:
             continue  # inside the resolve margin, but nothing open to hold (#2778)
         display = f"{s.network}" + (f" — {s.name}" if s.name else "")
+        now_pct = float(f"{pct:.1f}")  # as printed, so it compares with the stored worst
+        worst = _worst_reading(
+            open_texts.get(str(s.id), []),
+            r"utilisation (\d+\.\d)%(?:, (\d+\.\d)% at its worst)? \(threshold [0-9.]+%\)"
+            r" — \d+/\d+ IPs allocated" + _SENTENCE_END,
+            now_pct,
+        )
+        at_worst = f", {worst:.1f}% at its worst" if worst > now_pct else ""
         message = (
-            f"Subnet {display} utilisation {pct:.1f}% (threshold {_thr(threshold)}%) — "
+            f"Subnet {display} utilisation {pct:.1f}%{at_worst} "
+            f"(threshold {_thr(threshold)}%) — "
             f"{s.allocated_ips}/{s.total_ips} IPs allocated"
         )
         if pct < threshold:
@@ -1252,6 +1256,7 @@ async def _matching_voice_lease_count_below_subjects(
     if not voice_subnets:
         return []
 
+    open_texts = await _open_event_texts(db, rule)
     # Count active leases per voice subnet. ``DHCPLease`` carries
     # ``ip_address`` (INET) + ``state`` — we count rows whose IP is
     # inside the subnet CIDR and state == 'active'. PostgreSQL's
@@ -1275,8 +1280,17 @@ async def _matching_voice_lease_count_below_subjects(
         if int(count or 0) >= threshold:
             continue
         display = f"{s.network}" + (f" — {s.name}" if s.name else "")
+        leases = int(count or 0)
+        worst = _worst_reading(
+            open_texts.get(str(s.id), []),
+            r"has (\d+) active lease\(s\)(?:, (\d+) at its lowest)? \(threshold \d+\)"
+            r" — possible mass-disconnect event$",
+            leases,
+            min,
+        )
+        at_worst = f", {worst} at its lowest" if worst < leases else ""
         message = (
-            f"Voice subnet {display} has {int(count or 0)} active lease(s) "
+            f"Voice subnet {display} has {leases} active lease(s){at_worst} "
             f"(threshold {_thr(threshold)}) — possible mass-disconnect event"
         )
         matches.append((str(s.id), display, message))
@@ -1289,6 +1303,10 @@ async def _matching_dhcp_pool_exhaustion_subjects(
 ) -> list[tuple[str, str, str]]:
     """Dynamic DHCP pools that have hit ``threshold_percent`` occupancy OR
     dropped below ``min_free_addresses`` free addresses (issue #339).
+
+    While an event is open the message gives the current numbers and names the
+    worst ones beside them (#6356). A threshold or floor the pool was once past
+    stays in the message after the reading has come back, so its worst is kept.
 
     Occupancy is live, from active ``DHCPLease`` rows inside the pool range
     (see :func:`app.services.dhcp.pool_occupancy.compute_pool_occupancy_batch`),
@@ -1319,7 +1337,14 @@ async def _matching_dhcp_pool_exhaustion_subjects(
 
     # One batched lease query for all pools rather than one per pool (N+1).
     occ_by_pool = await compute_pool_occupancy_batch(db, pools)
-    open_ids = await _open_subject_ids(db, rule)
+    open_texts = await _open_event_texts(db, rule)
+    # The end of the sentence, after the reasons.
+    leased = r"; \d+/\d+ addresses leased" + _SENTENCE_END
+    floor_reason = r"(\d+) free(?:, (\d+) at its lowest)? \(floor \d+\)"
+    pct_reason = (
+        r"(\d+\.\d)% occupied(?:, (\d+\.\d)% at its worst)? \(threshold [0-9.]+%\)"
+        r"(?:, \d+ free(?:, \d+ at its lowest)? \(floor \d+\))?"
+    )
 
     matches: list[tuple[str, str, str]] = []
     for pool in pools:
@@ -1330,7 +1355,7 @@ async def _matching_dhcp_pool_exhaustion_subjects(
             pct_threshold is not None
             and occ.percent < pct_threshold
             # Open event: hold until the margin below the threshold (#2778).
-            and str(pool.id) in open_ids
+            and str(pool.id) in open_texts
             and occ.percent >= _pct_resolve_floor(pct_threshold)
         )
         over_pct = pct_threshold is not None and (occ.percent >= pct_threshold or held_pct)
@@ -1340,11 +1365,21 @@ async def _matching_dhcp_pool_exhaustion_subjects(
         scope_name = scope_names.get(pool.scope_id) or ""
         pool_label = pool.name or f"{pool.start_ip}–{pool.end_ip}"
         display = pool_label + (f" ({scope_name})" if scope_name else "")
+        texts = open_texts.get(str(pool.id), [])
         reasons = []
-        if over_pct:
-            reasons.append(f"{occ.percent:.1f}% occupied (threshold {_thr(pct_threshold)}%)")
-        if under_free:
-            reasons.append(f"{occ.free} free (floor {_thr(min_free)})")
+        if pct_threshold is not None:
+            now_pct = float(f"{occ.percent:.1f}")
+            worst_pct = _worst_reading(texts, pct_reason + leased, now_pct)
+            if over_pct or worst_pct >= pct_threshold:
+                at_worst = f", {worst_pct:.1f}% at its worst" if worst_pct > now_pct else ""
+                reasons.append(
+                    f"{occ.percent:.1f}% occupied{at_worst} (threshold {_thr(pct_threshold)}%)"
+                )
+        if min_free is not None:
+            worst_free = _worst_reading(texts, floor_reason + leased, occ.free, min)
+            if under_free or worst_free < min_free:
+                at_worst = f", {worst_free} at its lowest" if worst_free < occ.free else ""
+                reasons.append(f"{occ.free} free{at_worst} (floor {_thr(min_free)})")
         message = (
             f"DHCP pool {display} — {', '.join(reasons)}; "
             f"{occ.assigned}/{occ.total} addresses leased"
@@ -1387,12 +1422,23 @@ async def _matching_stale_ip_count_subjects(
     subnets = list(
         (await db.execute(select(Subnet).where(Subnet.id.in_(over.keys())))).scalars().all()
     )
+    open_texts = await _open_event_texts(db, rule)
     matches: list[tuple[str, str, str]] = []
     for s in subnets:
         n = over[s.id]
         display = f"{s.network}" + (f" — {s.name}" if s.name else "")
+        # A count taken over another number of days is not comparable, so
+        # after an edit of it the worst starts again.
+        worst = _worst_reading(
+            open_texts.get(str(s.id), []),
+            r"has (\d+) stale allocated IP\(s\)(?:, (\d+) at its worst,)? not seen on the "
+            rf"wire in {stale_days}\+ days \(threshold \d+\) — review for deprecation "
+            r"from the Stale-IP report$",
+            n,
+        )
+        at_worst = f", {worst} at its worst," if worst > n else ""
         message = (
-            f"Subnet {display} has {n} stale allocated IP(s) not seen on the "
+            f"Subnet {display} has {n} stale allocated IP(s){at_worst} not seen on the "
             f"wire in {_thr(stale_days)}+ days (threshold {_thr(threshold)}) — review for "
             f"deprecation from the Stale-IP report"
         )
@@ -3094,29 +3140,22 @@ _SEVERITY_ORDER = ("info", "warning", "critical")
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 
 # #6124 — the rules whose open event keeps the message it fired (or last
-# escalated) with and appends "[now: ...]" (#2839): their numbers are a
-# magnitude judged against a threshold or a score, where "what it was" and
-# "what it is now" are both worth reading. Every other rule's open message
-# follows the latest reading. Such a message holds a time, an elapsed age, a
-# running total or an identifier, and the suffix joins the digits that changed
-# with no words ("[now: 58.986019]", #4720, #4934). Following is the default so
-# a new rule cannot do that by omission; a rule added here must not print a
-# time in its message (test_alert_message_follows_reading_6124). Text only:
-# delivery is by severity and dedup / closing by subject. The rules that count
-# over a trailing window (packet loss, DNS rates, DISCOVER floods) are not
-# here: the joined digits read as the current loss (#6350), so their matchers
-# name the worst reading in words (``_worst_reading``).
+# escalated) with and appends "[now: ...]" (#2839): the DNS threat rules, whose
+# message is the evidence of the finding, and the appliance disk and storage
+# rules. Every other rule's open message follows the latest reading. Such a
+# message can hold a time, an elapsed age, a running total or an identifier,
+# and the suffix joins the digits that changed with no words
+# ("[now: 58.986019]", #4720, #4934). Following is the default so a new rule
+# cannot do that by omission; a rule added here must not print a time in its
+# message (test_alert_message_follows_reading_6124). Text only: delivery is by
+# severity and dedup / closing by subject. A rule that judges a level or a
+# count and follows the reading names the worst value in words
+# (``_worst_reading``, #6350, #6356), so it is not here either.
 _PEAK_READING_RULES = frozenset(
     {
-        RULE_TYPE_SUBNET_UTILIZATION,
-        RULE_TYPE_VOICE_LEASE_COUNT_BELOW,
-        RULE_TYPE_DHCP_POOL_EXHAUSTION,
-        RULE_TYPE_STALE_IP_COUNT,
         RULE_TYPE_DNS_TUNNELING,
         RULE_TYPE_DNS_BEACONING,
         RULE_TYPE_DNS_DGA,
-        RULE_TYPE_DNS_MEMORY_PRESSURE,
-        RULE_TYPE_NODE_PRESSURE,
         # Also: what these print while a reading is missing ("can no longer be
         # read") names no finding, so the finding has to stay beside it.
         RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
@@ -4345,7 +4384,7 @@ def _from_node_suffix(probe: dict[str, Any]) -> str:
 
 
 async def _matching_node_pressure_subjects(
-    db: AsyncSession,  # noqa: ARG001
+    db: AsyncSession,
     rule: AlertRule,
 ) -> list[tuple[str, str, str, str | None]]:
     """``node_pressure`` — cluster nodes whose PSI shows sustained stalling.
@@ -4359,6 +4398,9 @@ async def _matching_node_pressure_subjects(
     feature off — reports nothing, and firing on that would alarm every node
     in the fleet on upgrade day while saying something false. It is the same
     rule the #882 matcher follows for an agent that has never reported.
+
+    While an event is open the message gives the current stalls and names the
+    worst ones beside them (#6356).
 
     Runs in a worker thread: ``get_cluster_health`` is synchronous and does
     one HTTPS round trip per node, which would otherwise stall the event
@@ -4377,34 +4419,54 @@ async def _matching_node_pressure_subjects(
     # says: ``some >= 0`` matches every node that reports PSI at all, which is
     # a legitimate (if loud) way to ask "tell me about any stalling".
     threshold = float(rule.threshold_percent if rule.threshold_percent is not None else 50)
+    open_texts = await _open_event_texts(db, rule)
     matches: list[tuple[str, str, str, str | None]] = []
     for node in snap.get("nodes") or []:
         name = node.get("name")
         if not name:
             continue
+        texts = open_texts.get(str(name), [])
         reasons: list[str] = []
         severity: str | None = None
 
+        # A stall the open event has named stays named once it is back under
+        # its line, so its worst is kept (#6356).
         mem_full = _psi_avg300(node.get("psi_memory"), "full")
-        if mem_full is not None and mem_full >= _NODE_PRESSURE_FULL_CRITICAL_PCT:
-            reasons.append(
-                f"memory full-stall {mem_full:.1f}% of the last 5 min "
-                "(every runnable task blocked)"
-            )
-            severity = "critical"
+        if mem_full is not None:
+            said, worst = _stall_words(texts, "memory full-stall", mem_full)
+            if mem_full >= _NODE_PRESSURE_FULL_CRITICAL_PCT:
+                reasons.append(f"{said} (every runnable task blocked)")
+                severity = "critical"
+            elif worst >= _NODE_PRESSURE_FULL_CRITICAL_PCT:
+                reasons.append(f"{said} (every runnable task blocked)")
 
         for label, key in (("CPU", "psi_cpu"), ("memory", "psi_memory")):
             some = _psi_avg300(node.get(key), "some")
-            if some is not None and some >= threshold:
-                reasons.append(
-                    f"{label} stall {some:.1f}% of the last 5 min "
-                    f"(threshold {_thr(threshold, '.0f')}%)"
-                )
+            if some is None:
+                continue
+            said, worst = _stall_words(texts, f"{label} stall", some)
+            if some >= threshold:
                 severity = severity or "warning"
+            elif worst < threshold:
+                continue
+            reasons.append(f"{said} (threshold {_thr(threshold, '.0f')}%)")
 
-        if reasons:
+        # ``severity`` is set only by a stall over its line now.
+        if severity:
             matches.append((str(name), str(name), "; ".join(reasons), severity))
     return matches
+
+
+def _stall_words(texts: list[str], label: str, now: float) -> tuple[str, float]:
+    """``("<label> X% of the last 5 min[, Y% at its worst]", worst)``."""
+    now_pct = float(f"{now:.1f}")
+    worst = _worst_reading(
+        texts,
+        rf"{label} (\d+\.\d)% of the last 5 min(?:, (\d+\.\d)% at its worst)?",
+        now_pct,
+    )
+    at_worst = f", {worst:.1f}% at its worst" if worst > now_pct else ""
+    return f"{label} {now:.1f}% of the last 5 min{at_worst}", worst
 
 
 def _psi_avg300(psi: Any, kind: str) -> float | None:
@@ -6507,6 +6569,40 @@ async def _resolve_compliance_subnet(
     return None
 
 
+async def _compliance_cursor(db: AsyncSession, rule: AlertRule) -> int:
+    """The ``audit_log.seq`` the rule has read up to (#6409).
+
+    ``last_scanned_audit_seq`` counts only while the row it names is still
+    there with the time in ``last_scanned_audit_at``: the two are written
+    together. Otherwise it is worked out from the time, which is the case for
+    a rule last evaluated by an earlier release (no ``seq``, or one that
+    release has since left behind) and after ``audit_log`` or ``alert_rule``
+    was restored or emptied, where ``seq`` starts over or comes from another
+    log.
+    """
+    cursor = rule.last_scanned_audit_seq
+    if cursor == 0:
+        return 0
+    if cursor is not None:
+        stamp = (
+            await db.execute(select(AuditLog.timestamp).where(AuditLog.seq == cursor))
+        ).scalar()
+        if stamp is not None and stamp == rule.last_scanned_audit_at:
+            return cursor
+    # ``seq + 0`` keeps the planner on the time: for a plain ``min(seq)`` it
+    # walks the ``seq`` index from the oldest row until one is late enough.
+    first_unread = (
+        await db.execute(
+            select(func.min(AuditLog.seq + 0)).where(
+                AuditLog.timestamp > rule.last_scanned_audit_at
+            )
+        )
+    ).scalar()
+    if first_unread is not None:
+        return first_unread - 1
+    return (await db.execute(select(func.max(AuditLog.seq)))).scalar() or 0
+
+
 async def _evaluate_compliance_change_rule(
     db: AsyncSession,
     rule: AlertRule,
@@ -6518,10 +6614,15 @@ async def _evaluate_compliance_change_rule(
 
     State model:
 
-    * ``rule.last_scanned_audit_at`` is the high-water mark. NULL on
-      a fresh rule means "never scanned" — we stamp it to ``now()``
-      on the first pass so historical rows don't retro-fire when an
-      operator first enables the rule.
+    * ``rule.last_scanned_audit_seq`` is the high-water mark: the
+      ``audit_log.seq`` read up to. ``seq`` is drawn under the audit
+      chain's lock, which a writer holds until it commits, so rows become
+      visible in ``seq`` order and none can appear behind the mark. Their
+      ``timestamp`` has no such order (#6409).
+    * ``rule.last_scanned_audit_at`` is NULL on a fresh rule, meaning
+      "never scanned": the first pass marks the newest row as read, so
+      historical rows don't retro-fire when an operator first enables the
+      rule.
     * Each audit row that matches opens one ``AlertEvent`` keyed by
       the audit row's UUID, so re-running the evaluator is idempotent.
     * Open events auto-resolve after
@@ -6576,23 +6677,33 @@ async def _evaluate_compliance_change_rule(
             ev.resolved_at = now
             resolved += 1
 
-    # Watermark — first run baselines to ``now`` and exits without
-    # firing on history.
+    # Read before the scan and used as its upper bound: everything up to it
+    # is committed, so the mark can move there when the scan finds nothing.
+    newest = (
+        await db.execute(
+            select(AuditLog.seq, AuditLog.timestamp).order_by(AuditLog.seq.desc()).limit(1)
+        )
+    ).first()
+    newest_seq, newest_at = (newest.seq, newest.timestamp) if newest else (0, now)
+
+    # First run baselines to the newest row and exits without firing on
+    # history.
     if rule.last_scanned_audit_at is None:
-        rule.last_scanned_audit_at = now
+        rule.last_scanned_audit_seq = newest_seq
+        rule.last_scanned_audit_at = newest_at
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
-    watermark = rule.last_scanned_audit_at
+    cursor = await _compliance_cursor(db, rule)
 
     audit_rows = (
         (
             await db.execute(
                 select(AuditLog)
-                .where(AuditLog.timestamp > watermark)
+                .where(AuditLog.seq > cursor, AuditLog.seq <= newest_seq)
                 .where(AuditLog.action.in_(actions))
                 .where(AuditLog.resource_type.in_(_COMPLIANCE_RESOURCE_TYPES))
                 .where(AuditLog.result == "success")
-                .order_by(AuditLog.timestamp)
+                .order_by(AuditLog.seq)
                 .limit(_COMPLIANCE_CHANGE_SCAN_LIMIT)
             )
         )
@@ -6600,26 +6711,38 @@ async def _evaluate_compliance_change_rule(
         .all()
     )
 
+    # A full batch stops at its last row; anything less has read everything.
+    # The time written is that row's own: ``_compliance_cursor`` checks it,
+    # the API shows it, and an earlier release reads on from it.
+    if len(audit_rows) == _COMPLIANCE_CHANGE_SCAN_LIMIT:
+        rule.last_scanned_audit_seq = audit_rows[-1].seq
+        rule.last_scanned_audit_at = audit_rows[-1].timestamp
+    else:
+        rule.last_scanned_audit_seq = newest_seq
+        rule.last_scanned_audit_at = newest_at
+
     if not audit_rows:
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
     label = _CLASSIFICATION_LABEL.get(classification, classification)
 
-    # Index existing events for this rule keyed by audit row UUID so
-    # repeated passes don't double-fire. Compliance events use the
-    # audit row's UUID as the subject_id, so the open-event index is
-    # also the dedup index.
-    existing_event_subjects = {
-        ev.subject_id
-        for ev in (await db.execute(select(AlertEvent).where(AlertEvent.rule_id == rule.id)))
+    # Compliance events use the audit row's UUID as the subject_id, so a row
+    # read a second time (the first pass after an upgrade) doesn't fire
+    # again, resolved events included.
+    existing_event_subjects = set(
+        (
+            await db.execute(
+                select(AlertEvent.subject_id).where(
+                    AlertEvent.rule_id == rule.id,
+                    AlertEvent.subject_id.in_([str(row.id) for row in audit_rows]),
+                )
+            )
+        )
         .scalars()
         .all()
-    }
+    )
 
-    last_seen_ts = watermark
     for row in audit_rows:
-        last_seen_ts = row.timestamp
-
         if str(row.id) in existing_event_subjects:
             continue
 
@@ -6686,11 +6809,6 @@ async def _evaluate_compliance_change_rule(
             delivered_webhook += 1
         if dm:
             delivered_smtp += 1
-
-    # Advance watermark past the last row we examined regardless of
-    # whether it matched — we don't want to re-scan the same window
-    # next pass.
-    rule.last_scanned_audit_at = last_seen_ts
 
     return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 

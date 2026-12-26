@@ -68,7 +68,11 @@ from app.services.appliance.ownership import owning_appliance_for_dhcp_server
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
-from app.services.dhcp.deny_filter import deny_state, other_entries_warning
+from app.services.dhcp.deny_filter import (
+    deny_state,
+    other_entries_warning,
+    try_lock_deny_sync,
+)
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.stats import (
@@ -258,7 +262,15 @@ class ServerResponse(BaseModel):
     config_pushed_at: datetime | None
     has_credentials: bool
     is_agentless: bool
-    is_read_only: bool
+    # The name predates per-object writes (#6201). Kept, with its value, for
+    # the clients that read it.
+    is_read_only: bool = Field(
+        description=(
+            "True when the server takes no whole-configuration push (`/sync` refuses it). "
+            "It does NOT mean SpatiumDDI leaves the server unchanged: for `windows_dhcp`, "
+            "saving or deleting a scope, pool or reservation writes to the server at once."
+        ),
+    )
     # Non-secret FortiGate VDOM, echoed back from the decrypted credential
     # dict for cloud drivers so the edit modal can show / change it without
     # re-entering the token. Null for non-cloud drivers.
@@ -1068,7 +1080,8 @@ async def sync_server(
     Coalesces consecutive clicks: if an ``apply_config`` op is already
     pending for this server, reuse it instead of queueing another reload.
 
-    Rejects read-only drivers (windows_dhcp): there's no config to push.
+    Rejects windows_dhcp: it has no whole-config push. Scope, pool and
+    reservation edits are written to it as they are saved.
 
     ``adopt_existing`` (cloud/FortiGate only) opts in to overwriting a
     pre-existing provider DHCP object SpatiumDDI never created; without it a
@@ -1118,7 +1131,10 @@ async def sync_server(
     if is_read_only(s.driver):
         raise HTTPException(
             status_code=400,
-            detail=f"driver {s.driver!r} is read-only; use /sync-leases instead",
+            detail=(
+                f"driver {s.driver!r} takes no config push: scope, pool and reservation edits "
+                "are written to the server as they are saved. Use /sync-leases to read from it."
+            ),
         )
     bundle = await build_config_bundle(db, s)
     s.config_etag = bundle.etag
@@ -1479,7 +1495,17 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     # job; mac-block reconciliation is a best-effort piggy-back.
     mac_added = 0
     mac_removed = 0
-    if s.server_group_id is not None:
+    # #6281 — one deny-list sync per server at a time, locked before the
+    # blocks are read. The lock lasts until this request commits.
+    sync_mac = s.server_group_id is not None
+    if sync_mac and not await try_lock_deny_sync(db, s.id):
+        result.warnings.append(
+            f"{s.name}: a MAC block sync is already running, so this Sync left the Deny list to it."
+        )
+        sync_mac = False
+    if sync_mac:
+        # The sync that held the lock may have written these since the row was read.
+        await db.refresh(s, ["mac_blocks_pushed", "deny_filter_state", "deny_legacy_blocks"])
         now = datetime.now(UTC)
         mb_rows = list(
             (
@@ -1858,7 +1884,7 @@ class DHCPRenderedConfigResponse(BaseModel):
     driver: str
     etag: str
     rendered_at: datetime
-    # Kea config as JSON text. Empty for read-only drivers (windows_dhcp)
+    # Kea config as JSON text. Empty for drivers with no config push (windows_dhcp)
     # which have no on-disk config we render.
     config: str
 
@@ -1880,7 +1906,7 @@ async def get_server_rendered_config(
     on its own. Useful for checking a setting took without SSHing into the
     agent; not for diffing against ``kea-dhcp4.conf``.
 
-    Read-only drivers (``windows_dhcp``) return an empty ``config``
+    Drivers with no config push (``windows_dhcp``) return an empty ``config``
     payload since there's no rendered config to show; the UI tab handles
     that case.
     """
