@@ -24,6 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.dns_names import validate_fqdn
+from app.core.name_templates import name_template_error
 from app.core.permissions import (
     require_resource_permission,
     scoped_grant_refusal,
@@ -91,6 +92,8 @@ def _validate_child_layout(layout: dict[str, Any] | None) -> dict[str, Any] | No
         name_template = raw.get("name_template", "") or ""
         if not isinstance(name_template, str):
             raise ValueError(f"child_layout.children[{idx}].name_template must be a string.")
+        if error := name_template_error(name_template):
+            raise ValueError(f"child_layout.children[{idx}].name_template: {error}.")
         for token in _NAME_TOKEN_RE.findall(name_template):
             if token not in _VALID_NAME_TOKENS:
                 raise ValueError(

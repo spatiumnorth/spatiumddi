@@ -20,6 +20,15 @@ _UNLOADABLE_RE = re.compile(r'[\s;()"\\\x00-\x1f\x7f-\x9f]')
 _IDN_LABEL_RE = re.compile(r"(?!-)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\Z")
 
 
+#: A last label BIND reads, in a policy zone, as a trigger on the client's
+#: address, the answer or the name server, not on the name asked for.
+_TRIGGER_LABELS = frozenset({"rpz-client-ip", "rpz-ip", "rpz-nsdname", "rpz-nsip"})
+
+
+def _is_trigger(name: str) -> bool:
+    return name.rsplit(".", 1)[-1].lower() in _TRIGGER_LABELS
+
+
 def max_rendered_length(rpz_zone_name: str) -> int:
     """The longest entry that fits under ``rpz_zone_name``, ``*.`` twin
     included (a name is 255 octets on the wire at most)."""
@@ -29,6 +38,8 @@ def max_rendered_length(rpz_zone_name: str) -> int:
 def render_name(stored: str, max_len: int = _MAX_NAME_LEN) -> str | None:
     """The owner name to render for ``stored``, or None to leave it out."""
     name = stored.rstrip(".")
+    if _is_trigger(name):
+        return None
     if len(name) <= max_len and _PLAIN_RE.match(name):
         return name
     if _UNLOADABLE_RE.search(name):

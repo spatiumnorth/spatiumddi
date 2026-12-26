@@ -32,6 +32,15 @@ _UNLOADABLE_RE = re.compile(r'[\s;()"\\\x00-\x1f\x7f-\x9f]')
 _INLINE_COMMENT_RE = re.compile(r"\s+[#!].*\Z")
 
 
+#: A last label BIND reads, in a policy zone, as a trigger on the client's
+#: address, the answer or the name server, not on the name asked for.
+_TRIGGER_LABELS = frozenset({"rpz-client-ip", "rpz-ip", "rpz-nsdname", "rpz-nsip"})
+
+
+def _is_trigger(name: str) -> bool:
+    return name.rsplit(".", 1)[-1].lower() in _TRIGGER_LABELS
+
+
 def max_rendered_length(rpz_zone_name: str) -> int:
     """The longest entry that fits under ``rpz_zone_name``.
 
@@ -44,6 +53,8 @@ def max_rendered_length(rpz_zone_name: str) -> int:
 def render_name(stored: str, max_len: int = MAX_NAME_LEN) -> str | None:
     """The owner name to render for a stored row, or None to leave it out."""
     name = stored.rstrip(".")
+    if _is_trigger(name):
+        return None
     if len(name) <= max_len and _PLAIN_RE.match(name):
         return name
     if _UNLOADABLE_RE.search(name):
@@ -92,6 +103,8 @@ def _clean(raw: str, *, star: bool) -> str:
     name = ".".join(validate_dns_label(label, field="domain") for label in body.split("."))
     if _is_ip(name):
         raise ValueError(f"Invalid domain: {name} is an IP address, not a name")
+    if _is_trigger(name):
+        raise ValueError(f"Invalid domain: {name} ends in a label policy zones reserve")
     full = f"*.{name}" if starred and star else name
     if len(full) > MAX_NAME_LEN:  # an IDN grows in its A-label form
         raise ValueError(
