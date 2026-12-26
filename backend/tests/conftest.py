@@ -107,7 +107,7 @@ from app.main import app  # noqa: E402
 # those (#1222). test_secret_key_hardening.py turns this back off to prove it.
 _security.ACCEPT_ACCESS_TOKENS_WITHOUT_SESSION = True
 from app.models.base import Base  # noqa: E402
-from tests._db_reset import empty_database  # noqa: E402
+from tests._db_reset import empty_database, stop_autovacuum  # noqa: E402
 
 # NullPool: open a fresh asyncpg connection on every checkout and drop it on
 # release. The default QueuePool keeps connections bound to the loop they
@@ -151,6 +151,7 @@ async def create_test_schema() -> AsyncGenerator[None, None]:
         await conn.execute(text("DROP SCHEMA public CASCADE"))
         await conn.execute(text("CREATE SCHEMA public"))
         await conn.run_sync(Base.metadata.create_all)
+        await stop_autovacuum(conn)
     yield
     # No session-teardown drop. The setup above already wipes any prior
     # schema, so a teardown ``DROP SCHEMA … CASCADE`` is purely cosmetic —
