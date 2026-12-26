@@ -819,9 +819,11 @@ Appliance only. Tracked in [#6564](https://github.com/spatiumnorth/spatiumddi/is
 
 **Symptom.** A control-plane node that was demoted and promoted again, or replaced and promoted again, has less room on `/var` each time, by about the size of the database.
 
-**Cause.** The node gets a new copy of the database in a new folder, and nothing deletes the old one: when the node left, the volume provisioner had no node to delete it on. Releases with #6564's fix keep the newest old folder and delete the older ones by themselves, within about ten minutes of the new copy being healthy. There, `spatiumddi-volume-prune --dry-run` says what the next look would do, or why it deletes nothing.
+**Cause.** The node gets a new copy of the database in a new folder, and nothing deletes the old one: when the node left, the volume provisioner had no node to delete it on. Releases with #6564's fix keep the newest old folder, and delete an older one by themselves once it has been left over for 14 days. There, `spatiumddi-volume-prune --dry-run` names the folder that stays and the ones that go, with the days each has left, or says why it deletes nothing. The days are in `/var/lib/spatiumddi/volume-prune.json`.
 
-**Recovery** on a release without the fix. Run as root on that node, while it is a member, no join or leave is under way, and the Cluster page shows the database healthy with a copy on this node:
+**If data is missing on your install**, look at the old folders before the 14 days are over: each one of the database is a whole copy of it, from the day the node left. To keep one for longer, give it another name (`mv <folder> <folder>.keep`). Only a folder with the name of a volume is ever deleted.
+
+**Recovery** on a release without the fix, or when you need the space before the 14 days are over. Run as root on that node, while it is a member, no join or leave is under way, and the Cluster page shows the database healthy with a copy on this node:
 
 ```bash
 # 1. The folders on this node that no volume of the cluster names. It prints
@@ -832,9 +834,9 @@ pvs=$(k3s kubectl get pv -o name) && [ -n "$pvs" ] &&
         echo "$pvs" | grep -qx "persistentvolume/$pv" || du -sh --time "$d"
     done
 
-# 2. Keep the newest of each kind and delete the older ones, one at a time and
-#    by their full names. A database folder of a few kilobytes is a copy that
-#    was never finished: it is not the one to keep.
+# 2. Keep the newest of each kind (the dry run names it) and delete the older
+#    ones, one at a time and by their full names. A database folder of a few
+#    kilobytes is a copy that was never finished: it is not the one to keep.
 rm -rf /var/lib/rancher/k3s/storage/pvc-<uid>_spatium_<claim>
 ```
 

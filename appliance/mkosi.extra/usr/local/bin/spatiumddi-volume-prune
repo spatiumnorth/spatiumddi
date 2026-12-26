@@ -17,6 +17,8 @@ volume (the database, Redis, the slot-image mirror) the newest old folder
 stays, as something to fall back on. The older ones are deleted, but only when
 all of this holds:
 
+* it has been an old one for 14 days, so that whoever misses data has the time
+  to look into it;
 * no volume and no claim of the cluster names the folder;
 * the cluster answered the whole question, and it lists volumes at all;
 * the database is healthy: it has every copy it is to have, each in a pod that
@@ -28,8 +30,13 @@ all of this holds:
 Whatever cannot be read counts as "no", and the next run looks again. A node
 with one folder of each kind ends at once and asks nobody.
 
-``--dry-run`` says what a run would delete, or why it would not, and deletes
-nothing. The SPATIUM_* variables below exist for appliance/tests.
+RECORD holds how long each folder has been an old one. The wall clock does not
+tell that: a wrong time at boot or a time server can move it by years. Only the
+time between two looks of one boot counts, when both found the folder old.
+Whatever is wrong with the record, the days start anew.
+
+``--dry-run`` says what a run would delete and when, or why it would not, and
+changes nothing. The SPATIUM_* variables below exist for appliance/tests.
 """
 
 from __future__ import annotations
@@ -46,10 +53,21 @@ from pathlib import Path
 
 STORAGE = Path(os.environ.get("SPATIUM_K3S_STORAGE_DIR", "/var/lib/rancher/k3s/storage"))
 RELEASE_STATE = Path(os.environ.get("SPATIUM_RELEASE_STATE", "/var/lib/spatiumddi/release-state"))
+RECORD = Path(
+    os.environ.get("SPATIUM_VOLUME_PRUNE_RECORD", "/var/lib/spatiumddi/volume-prune.json")
+)
 LOG = Path(os.environ.get("SPATIUM_VOLUME_PRUNE_LOG", "/var/log/spatiumddi/volume-prune.log"))
 PROC = Path(os.environ.get("SPATIUM_PROC", "/proc"))
 KUBECTL = shlex.split(os.environ.get("SPATIUM_KUBECTL", "/usr/local/bin/k3s kubectl"))
 KUBECONFIG = os.environ.get("SPATIUM_KUBECONFIG", "/etc/rancher/k3s/k3s.yaml")
+
+DAY = 86400
+#: How long a folder has to be an old one before it is deleted, in seconds the
+#: node was running. A node that is off does not count.
+GRACE = 14 * DAY
+#: The time between two looks counts when they are at most this far apart. The
+#: timer looks every ten minutes, so a longer gap means that nobody looked.
+LONGEST_GAP = 3600
 
 NAMESPACE = "spatium"
 #: The triggers of spatium-cluster-join and spatium-cluster-restore. Each is
@@ -107,6 +125,57 @@ def folders() -> dict[str, dict[str, Path]]:
         if match and kind and entry.is_dir(follow_symlinks=False):
             found.setdefault(kind, {})[match[1]] = Path(entry.path)
     return found
+
+
+def running() -> tuple[str, int]:
+    """This boot's id and the seconds since it began, both from the kernel."""
+    try:
+        boot = (PROC / "sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        return boot, int(float((PROC / "uptime").read_text(encoding="utf-8").split()[0]))
+    except (OSError, ValueError, IndexError):
+        return "", 0
+
+
+def changed(folder: Path) -> int:
+    """When the folder itself was last changed: made, renamed, or an entry
+    added or removed. By this another folder that has its name later is known."""
+    try:
+        return folder.lstat().st_ctime_ns
+    except OSError:
+        return 0
+
+
+def read_record(where: dict[str, Path]) -> tuple[str, int, dict[str, int | None]]:
+    """Boot and time of the last look, and ``{volume name: seconds it has been
+    an old one}``, None when the folder is gone or is not the one it was.
+    Nothing at all when the file is not there or is not what ``write_record``
+    wrote. ``where`` is ``{volume name: folder}`` of what is on the disk."""
+    try:
+        doc = json.loads(RECORD.read_text(encoding="utf-8"))
+        boot, at = doc["boot"], doc["uptime"]
+        old_for = {f["folder"].partition("_")[0]: f["old_for_s"] for f in doc["folders"]}
+        was = {f["folder"].partition("_")[0]: f["changed"] for f in doc["folders"]}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "", 0, {}
+    if type(at) is not int or not all(type(s) is int and 0 <= s <= GRACE for s in old_for.values()):
+        return "", 0, {}
+    same = {volume for volume in was if volume in where and was[volume] == changed(where[volume])}
+    return boot, at, {volume: s if volume in same else None for volume, s in old_for.items()}
+
+
+def write_record(boot: str, at: int, old_for: dict[Path, int]) -> None:
+    folders = [
+        {"folder": folder.name, "changed": changed(folder), "old_for_s": s}
+        for folder, s in old_for.items()
+    ]
+    new = RECORD.with_name(f"{RECORD.name}.new")
+    try:
+        RECORD.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps({"boot": boot, "uptime": at, "folders": folders}, indent=1)
+        new.write_text(f"{text}\n", encoding="utf-8")
+        new.replace(RECORD)
+    except OSError as exc:
+        tell(4, f"could not write {RECORD}, so the days of the old folders do not count: {exc}")
 
 
 def ask_cluster() -> list[dict] | None:
@@ -245,10 +314,38 @@ def size_mb(folder: Path) -> int:
     return round(total / 1024 / 1024)
 
 
-def prune(kind: str, old: list[Path], dry_run: bool) -> None:
-    """Delete all of ``old`` but the newest, the oldest first."""
-    *older, newest = sorted(old, key=lambda folder: last_used(kind, folder))
-    for folder in older:
+def in_mb(folder: Path) -> str:
+    return f"{folder.name} ({size_mb(folder)} MB)"
+
+
+def count(
+    disk: dict[str, dict[str, Path]], named: set[str], dry_run: bool
+) -> tuple[dict[str, int | None], dict[str, int]]:
+    """How long each folder has been an old one, as in ``read_record``: what
+    the record said, and what it says with this look. ``named`` is what the
+    cluster names."""
+    where = {volume: folder for found in disk.values() for volume, folder in found.items()}
+    last_boot, last, before = read_record(where)
+    boot, now = running()
+    if boot == last_boot and now < last:  # a time that is still to come
+        last_boot, last, before = "", 0, {}
+    gap = now - last if boot and boot == last_boot else 0
+    gap = gap if gap <= LONGEST_GAP else 0
+    old = {volume: before.get(volume) for volume in where if volume not in named}
+    seen = {volume: 0 if s is None else min(s + gap, GRACE) for volume, s in old.items()}
+    if not dry_run and (any(s < GRACE for s in seen.values()) or seen.keys() != before.keys()):
+        write_record(boot, now, {where[volume]: s for volume, s in seen.items()})
+    return before, seen
+
+
+def days_left(old_for: int | None) -> int | None:
+    """Whole days until ``GRACE`` is over, 0 when it is. None for None."""
+    return None if old_for is None else -((old_for - GRACE) // DAY)
+
+
+def prune(kind: str, due: list[Path], newest: Path, dry_run: bool) -> None:
+    """Delete the folders that are ``due``."""
+    for folder in due:
         busy = under_way()
         if busy:
             note(f"{kind}: stopped, {busy} is there")
@@ -256,9 +353,9 @@ def prune(kind: str, old: list[Path], dry_run: bool) -> None:
         if mounted(folder):
             note(f"{kind}: {folder.name} is mounted by a process, left alone")
             continue
-        size = size_mb(folder)
+        what = in_mb(folder)
         if dry_run:
-            note(f"{kind}: would delete {folder.name} ({size} MB), {newest.name} stays")
+            note(f"{kind}: would delete {what}, {newest.name} stays")
             continue
         try:
             shutil.rmtree(folder)
@@ -266,7 +363,7 @@ def prune(kind: str, old: list[Path], dry_run: bool) -> None:
             say(f"{kind}: could not delete {folder.name}: {exc}")
             continue
         say(
-            f"{kind}: deleted {folder.name} ({size} MB), which no volume of the cluster"
+            f"{kind}: deleted {what}, which no volume of the cluster"
             f" names. The newest old one stays: {newest.name}"
         )
 
@@ -288,17 +385,29 @@ def main(argv: list[str]) -> int:
     if items is None or not of(items, "PersistentVolume"):
         note("the cluster did not say which volumes it has: nothing is deleted")
         return 0
-    named = named_volumes(items)
+    before, seen = count(disk, named_volumes(items), dry_run)
     for kind, found in sorted(disk.items()):
-        old = [folder for volume, folder in found.items() if volume not in named]
+        old = [volume for volume in seen if volume in found]
         if len(old) < 2:
             note(f"{kind}: {len(old)} old folder(s), nothing to delete")
             continue
-        why = not_healthy(DATABASE, items, disk) or not_healthy(kind, items, disk)
+        *older, newest = sorted(old, key=lambda volume: last_used(kind, found[volume]))
+        due = []
+        for volume in older:
+            days = days_left(seen[volume])
+            if days == 0:
+                due.append(found[volume])
+            elif days and (dry_run or days != days_left(before.get(volume))):  # once a day
+                (note if dry_run else say)(
+                    f"{kind}: {in_mb(found[volume])}, which no volume of the cluster names,"
+                    f" goes in {days} day{'s' * (days > 1)}."
+                    f" The newest old one stays: {found[newest].name}"
+                )
+        why = due and (not_healthy(DATABASE, items, disk) or not_healthy(kind, items, disk))
         if why:
-            note(f"{kind}: {len(old)} old folders stay for now, {why}")
+            note(f"{kind}: {len(due)} old folder(s) stay for now, {why}")
             continue
-        prune(kind, old, dry_run)
+        prune(kind, due, found[newest], dry_run)
     return 0
 
 

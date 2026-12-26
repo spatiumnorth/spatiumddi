@@ -11,8 +11,9 @@ After=k3s.service local-fs.target
 Type=oneshot
 ExecStart=/usr/local/bin/spatiumddi-volume-prune
 # Every ten minutes: keep the start and finish lines out of the journal, and
-# the script's reasons for doing nothing. What it deletes is a notice, and is
-# in /var/log/spatiumddi/volume-prune.log too.
+# the script's reasons for doing nothing. What it deletes, and once a day how
+# many days the others have left, is a notice, and is in
+# /var/log/spatiumddi/volume-prune.log too.
 LogLevelMax=notice
 Nice=10
 IOSchedulingClass=idle

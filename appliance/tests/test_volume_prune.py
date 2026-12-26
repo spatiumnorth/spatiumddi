@@ -1,5 +1,7 @@
 """Of the copies a node keeps from a cluster it left, only the newest stays (#6564).
 
+The older ones go once they have been old ones for 14 days.
+
 When a node leaves the control plane (a demote, or Replace), its Node is gone
 before the claims of its database and Redis are, and k3s's volume provisioner
 then has no node to delete the folders on. A node that joins again gets new
@@ -8,7 +10,8 @@ database each time.
 
 These tests run the real ``spatiumddi-volume-prune`` on a made-up node: its
 storage folder, its /proc, its trigger files, and a stub ``kubectl`` that
-answers with the cluster of the test. Most of them say when it must NOT delete.
+answers with the cluster of the test. Most of them say when it must NOT delete:
+there the 14 days are over, so that nothing but the case itself is in the way.
 
     python3 -m pytest appliance/tests/test_volume_prune.py -v
 
@@ -20,6 +23,7 @@ from __future__ import annotations
 import configparser
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +37,8 @@ SCRIPT = APPLIANCE / "mkosi.extra" / "usr" / "local" / "bin" / "spatiumddi-volum
 
 pytestmark = pytest.mark.skipif(not SCRIPT.is_file(), reason="appliance tree not present")
 
+DAY = 86400
+TWO_WEEKS = 14 * DAY
 DB = "spatium-control-spatiumddi-postgresql"
 REDIS = "data-spatium-control-spatiumddi-redis"
 MIRROR = "spatium-control-spatiumddi-slot-image-mirror-data"
@@ -64,12 +70,14 @@ class Node:
         self.storage = tmp / "storage"
         self.release = tmp / "release-state"
         self.proc = tmp / "proc"
+        self.record = tmp / "lib" / "volume-prune.json"
         self.log = tmp / "log" / "volume-prune.log"
         self.state = tmp / "cluster.json"
         self.fake = tmp / "kubectl.py"
-        for path in (self.storage, self.release, self.proc / "1"):
+        for path in (self.storage, self.release, self.proc / "1", self.proc / "sys/kernel/random"):
             path.mkdir(parents=True)
         (self.proc / "1" / "mountinfo").write_text("22 1 254:3 / / rw - ext4 /dev/vda3 rw\n")
+        self.boots("a-boot")
         self.fake.write_text(FAKE_KUBECTL)
         self.answer: dict = {}
         self.items: list[dict] = [
@@ -87,6 +95,10 @@ class Node:
         # This node is the third: copies 3 and 2 are the ones on its disk.
         self.db = self.folder(f"{DB}-3", 103, age=0)
         self.redis = self.folder(f"{REDIS}-2", 203, age=0)
+
+    def boots(self, boot_id: str) -> None:
+        (self.proc / "sys/kernel/random/boot_id").write_text(f"{boot_id}\n")
+        self.uptime = 0
 
     def claim(self, name: str, uid: int, **pod) -> None:
         """A bound claim, its volume, and the Ready pod that uses it."""
@@ -131,7 +143,10 @@ class Node:
             os.utime(made, (when, when))
         return path
 
-    def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def run(self, *args: str, after: int = 600) -> subprocess.CompletedProcess[str]:
+        """The timer's next look, ``after`` so many seconds."""
+        self.uptime += after
+        (self.proc / "uptime").write_text(f"{self.uptime}.25 99999.99\n")
         self.state.write_text(json.dumps({"items": self.items, **self.answer}))
         res = subprocess.run(
             [sys.executable, str(SCRIPT), *args],
@@ -140,6 +155,7 @@ class Node:
                 "SPATIUM_K3S_STORAGE_DIR": str(self.storage),
                 "SPATIUM_RELEASE_STATE": str(self.release),
                 "SPATIUM_PROC": str(self.proc),
+                "SPATIUM_VOLUME_PRUNE_RECORD": str(self.record),
                 "SPATIUM_VOLUME_PRUNE_LOG": str(self.log),
                 "SPATIUM_KUBECTL": f"{sys.executable} {self.fake} {self.state}",
             },
@@ -149,6 +165,25 @@ class Node:
         )
         assert res.returncode == 0, res.stderr
         return res
+
+    def days(self) -> dict[str, int]:
+        """What the record says: ``{folder: seconds it has been an old one}``."""
+        return {f["folder"]: f["old_for_s"] for f in json.loads(self.record.read_text())["folders"]}
+
+    def set_days(self, old_for: int) -> None:
+        """Say in the record that every old folder is one for so many seconds."""
+        doc = json.loads(self.record.read_text())
+        for seen in doc["folders"]:
+            seen["old_for_s"] = old_for
+        self.record.write_text(json.dumps(doc))
+
+    def two_weeks(self) -> None:
+        """A first look at what is on the disk, and 14 days of looks after it."""
+        self.record.unlink(missing_ok=True)
+        self.run()
+        self.set_days(TWO_WEEKS)
+        for left in (self.log, Path(f"{self.state}.calls")):
+            left.unlink(missing_ok=True)
 
     def calls(self) -> int:
         calls = Path(f"{self.state}.calls")
@@ -162,9 +197,10 @@ def node(tmp_path: Path) -> Node:
 
 @pytest.fixture
 def twice(node: Node) -> Node:
-    """The node left and came back twice: two old folders of each."""
+    """The node left and came back twice, two weeks ago: two old folders of each."""
     node.old_db = [node.folder(f"{DB}-3", 11, age=48), node.folder(f"{DB}-3", 12, age=24)]
     node.old_redis = [node.folder(f"{REDIS}-2", 21, age=48), node.folder(f"{REDIS}-2", 22, age=24)]
+    node.two_weeks()
     return node
 
 
@@ -185,8 +221,10 @@ def test_the_newest_old_copy_stays_and_the_older_ones_go(twice: Node) -> None:
 
 
 def test_a_node_that_carries_many_from_before_keeps_one(node: Node) -> None:
-    """An install that is upgraded to this release, without a leave."""
-    old = [node.folder(f"{DB}-{n}", n, age=100 - n) for n in range(1, 8)]
+    """An install that is upgraded to this release, without a leave. The ids of
+    the folders say nothing about their age."""
+    old = [node.folder(f"{DB}-{n}", 60 - n, age=100 - n) for n in range(1, 8)]
+    node.two_weeks()
     node.run()
     assert [p.exists() for p in old] == [False] * 6 + [True]
     assert node.db.exists()
@@ -200,8 +238,163 @@ def test_a_node_that_never_left_asks_nobody(node: Node) -> None:
 
 def test_one_old_copy_stays(node: Node) -> None:
     old = node.folder(f"{DB}-3", 11, age=24)
+    node.two_weeks()
     node.run()
     assert old.exists() and node.db.exists()
+
+
+# ── the 14 days (the review of #6648) ───────────────────────────────
+
+
+def test_the_first_look_deletes_nothing_and_says_when(node: Node) -> None:
+    """An install that is upgraded with several old copies on its disk. The one
+    its owner needs may not be the newest, and he has not read of it yet."""
+    old = [node.folder(f"{DB}-3", n, age=100 - n) for n in (11, 12, 13)]
+    assert "goes in 14 days" in node.run("--dry-run").stdout
+    node.run()
+    assert all(p.exists() for p in old)
+    log = node.log.read_text().splitlines()
+    assert [old[n].name in log[n] and "goes in 14 days" in log[n] for n in (0, 1)] == [True, True]
+    assert len(log) == 2 and all(f"stays: {old[2].name}" in line for line in log)
+    # Once a day in the log, not at every look.
+    node.run()
+    assert node.log.read_text().splitlines() == log
+    node.set_days(DAY - 600)
+    node.run()
+    assert "goes in 13 days" in node.log.read_text().splitlines()[-1]
+
+
+def test_not_a_look_before_the_14_days_are_over(twice: Node) -> None:
+    twice.set_days(TWO_WEEKS - 601)
+    assert "goes in 1 day." in twice.run("--dry-run", after=0).stdout
+    twice.run()
+    assert _all_there(twice)
+    twice.run(after=1)
+    assert [p.exists() for p in twice.old_db] == [False, True]
+
+
+def test_only_time_in_which_the_node_ran_and_looked_counts(node: Node) -> None:
+    """No date is in it, so no clock can shorten it: a node that starts in 1970
+    and is moved to today by a time server has gained nothing."""
+    old = node.folder(f"{DB}-3", 11, age=24).name
+    node.run()
+    assert node.days()[old] == 0, "it counts from when it is first seen"
+    node.run()
+    assert node.days()[old] == 600
+    node.boots("the-next-boot")
+    node.run(after=1500)
+    assert node.days()[old] == 600, "who knows how long it was off"
+    node.run(after=3600)
+    assert node.days()[old] == 4200
+    node.run(after=30 * DAY)
+    assert node.days()[old] == 4200, "nobody looked for a month"
+
+
+def test_a_look_that_gets_no_answer_does_not_count(node: Node) -> None:
+    old = node.folder(f"{DB}-3", 11, age=24).name
+    node.run()
+    node.answer = {"rc": 1}
+    for _ in range(3):
+        node.run(after=1800)
+    node.answer = {}
+    node.run(after=1800)
+    assert node.days()[old] == 0
+
+
+def _record(old: Path, old_for: object = TWO_WEEKS, uptime: object = 600, **other) -> str:
+    """A record that lets the folder go now, but for what the test puts in."""
+    seen = {"folder": old.name, "changed": old.lstat().st_ctime_ns, "old_for_s": old_for}
+    return json.dumps({"boot": "a-boot", "uptime": uptime, "folders": [seen | other]})
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        lambda _folder: None,
+        lambda _folder: "",
+        lambda _folder: "not json",
+        lambda _folder: "[]",
+        lambda _folder: '{"boot": "a-boot", "uptime": 600}',
+        lambda _folder: '{"boot": "a-boot", "uptime": 600, "folders": [{}]}',
+        lambda folder: _record(folder, 10 * TWO_WEEKS),
+        lambda folder: _record(folder, -1),
+        lambda folder: _record(folder, str(TWO_WEEKS)),
+        lambda folder: _record(folder, float("inf")),
+        lambda folder: _record(folder, True),
+        lambda folder: _record(folder, folder=[folder.name]),
+        lambda folder: _record(folder, uptime=30 * DAY),
+        lambda folder: _record(folder, uptime="600"),
+        lambda folder: _record(folder, changed=folder.lstat().st_ctime_ns - 1),
+    ],
+    ids=[
+        "none",
+        "empty",
+        "no-json",
+        "a-list",
+        "no-folders",
+        "no-names",
+        "too-long",
+        "negative",
+        "a-text",
+        "infinite",
+        "true",
+        "name-in-a-list",
+        "from-the-future",
+        "a-text-for-a-time",
+        "of-another-folder",
+    ],
+)
+def test_a_record_that_cannot_be_true_starts_anew(twice: Node, record) -> None:
+    old = twice.old_db[0]
+    twice.record.write_text(_record(old))
+    assert f"would delete {old.name}" in twice.run("--dry-run").stdout, "this one is true"
+    text = record(old)
+    twice.record.unlink()
+    if text is not None:
+        twice.record.write_text(text)
+    twice.run()
+    assert _all_there(twice)
+    assert twice.days()[old.name] == 0
+
+
+def test_another_folder_with_the_name_of_an_old_one_starts_anew(twice: Node) -> None:
+    """Deleted and put back from somewhere else, between two looks."""
+    old = twice.old_db[0]
+    shutil.rmtree(old)
+    assert twice.folder(f"{DB}-3", 11, age=48) == old
+    twice.run()
+    assert old.exists() and twice.days()[old.name] == 0
+
+
+def test_a_record_that_cannot_be_written_deletes_nothing(twice: Node) -> None:
+    twice.record.unlink()
+    twice.record.parent.rmdir()
+    twice.record.parent.write_text("")
+    assert "could not write" in twice.run().stdout
+    twice.run()
+    assert _all_there(twice)
+
+
+def test_a_folder_that_is_named_again_starts_anew(twice: Node) -> None:
+    """The cluster was restored to a day on which that volume was in use."""
+    again = twice.old_db[0]
+    volume = {"kind": "PersistentVolume", "metadata": {"name": again.name.split("_")[0]}}
+    twice.items.append(volume)
+    twice.run()
+    assert twice.days().get(again.name) is None
+    twice.items.remove(volume)
+    twice.run()
+    assert again.exists() and twice.days()[again.name] == 0
+
+
+def test_the_record_is_written_only_while_something_counts(node: Node) -> None:
+    node.run()
+    assert not node.record.exists(), "one folder of each kind"
+    node.folder(f"{DB}-3", 11, age=24)
+    node.two_weeks()
+    done = node.record.stat().st_mtime_ns
+    node.run()
+    assert node.record.stat().st_mtime_ns == done, "and none that comes nearer to its end"
 
 
 # ── when nothing may be deleted ─────────────────────────────────────
@@ -328,6 +521,8 @@ def test_redis_that_is_not_ready_keeps_its_own_folders(twice: Node) -> None:
 def test_a_folder_a_volume_names_is_never_deleted(twice: Node, by: str) -> None:
     """By its name or by its path, and whatever became of its claim."""
     path = {"path": f"/var/lib/rancher/k3s/storage/{twice.old_db[0].name}"}
+    older = twice.folder(f"{DB}-3", 10, age=72)
+    twice.two_weeks()
     twice.items.append(
         {
             "kind": "PersistentVolume",
@@ -336,7 +531,6 @@ def test_a_folder_a_volume_names_is_never_deleted(twice: Node, by: str) -> None:
             "status": {"phase": "Released"},
         }
     )
-    older = twice.folder(f"{DB}-3", 10, age=72)
     twice.run()
     assert twice.old_db[0].exists()
     assert not older.exists() and twice.old_db[1].exists()
@@ -344,6 +538,8 @@ def test_a_folder_a_volume_names_is_never_deleted(twice: Node, by: str) -> None:
 
 def test_the_folder_of_a_claim_without_a_volume_yet_is_never_deleted(twice: Node) -> None:
     """The provisioner makes the folder before the volume appears."""
+    older = twice.folder(f"{DB}-3", 10, age=72)
+    twice.two_weeks()
     twice.items.append(
         {
             "kind": "PersistentVolumeClaim",
@@ -352,7 +548,6 @@ def test_the_folder_of_a_claim_without_a_volume_yet_is_never_deleted(twice: Node
             "status": {"phase": "Pending"},
         }
     )
-    older = twice.folder(f"{DB}-3", 10, age=72)
     twice.run()
     assert twice.old_db[0].exists()
     assert not older.exists() and twice.old_db[1].exists()
@@ -384,6 +579,7 @@ def test_a_proc_that_cannot_be_read_deletes_nothing(twice: Node) -> None:
 def test_an_interrupted_copy_is_not_the_one_that_stays(twice: Node, pgdata: tuple) -> None:
     """It is the newest, and there is nothing in it to fall back on."""
     interrupted = twice.folder(f"{DB}-3", 13, age=1, pgdata=pgdata)
+    twice.two_weeks()
     twice.run()
     assert [p.exists() for p in (*twice.old_db, interrupted)] == [False, True, False]
 
@@ -401,9 +597,11 @@ def test_other_folders_are_not_looked_at(twice: Node) -> None:
         twice.folder(f"{DB}-3", 33, age=98, ns="default"),
         twice.folder("somebody-elses-data", 34, age=99),
         twice.folder("somebody-elses-data", 35, age=98),
+        twice.folder(f"{DB}-3.keep", 36, age=97),  # renamed, to keep it for longer
         twice.storage / f"{DB}-3",
     ]
     others[-1].mkdir()
+    twice.two_weeks()
     twice.run()
     assert all(p.exists() for p in others)
     assert [p.exists() for p in twice.old_db] == [False, True]
@@ -411,14 +609,16 @@ def test_other_folders_are_not_looked_at(twice: Node) -> None:
 
 def test_the_mirror_may_run_on_another_node(node: Node) -> None:
     old = [node.folder(MIRROR, n, age=100 - n) for n in (41, 42)]
+    node.two_weeks()
     node.run()
     assert [p.exists() for p in old] == [False, True]
 
 
 def test_dry_run_only_says_it(twice: Node) -> None:
+    record = twice.record.read_text()
     out = twice.run("--dry-run").stdout
     assert f"would delete {twice.old_db[0].name}" in out
-    assert _all_there(twice) and not twice.log.exists()
+    assert _all_there(twice) and not twice.log.exists() and twice.record.read_text() == record
 
 
 # ── the units ───────────────────────────────────────────────────────

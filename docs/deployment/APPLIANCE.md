@@ -1067,18 +1067,29 @@ node. When a node leaves the cluster (a demote, or Replace), its Node goes
 before its volumes do, so the provisioner has nowhere to run that pod and
 forgets the folder. A node that joins again gets new folders beside the old
 ones, and an old folder of the database is a whole copy of it.
+
 `spatiumddi-volume-prune.timer` looks every ten minutes, on every appliance.
 Of each kind of volume (the database, Redis, the slot-image mirror) the
-newest folder that no volume of the cluster names stays, and the older ones
-are deleted. So a node that has left and joined again holds the copy in use
-and at most one old one, and a node that carries more of them from before
-loses them after its upgrade. Nothing is deleted while a join, a leave or a
-restore of the node is under way, while the cluster does not answer or lists
-no volumes, or while the database is short of a copy or has none in use on
-this node. A node that left and stays on its own therefore keeps the folders
-it has. What was deleted is in `/var/log/spatiumddi/volume-prune.log`, and
-`spatiumddi-volume-prune --dry-run`, as root, says what the next look would
-do and why.
+newest folder that no volume of the cluster names stays. An older one is
+deleted once it has been left over for 14 days, so that there is time to look
+into it when data is missing. So a node that has left and joined again holds
+the copy in use, one old one, and those of the last 14 days.
+
+- **The days** count from the first look that finds the folder, also for one
+  from before the upgrade to this version. Only time in which the node runs
+  counts, and a clock that is wrong or is moved does not shorten it.
+  `/var/lib/spatiumddi/volume-prune.json` holds them. Without that file they
+  start anew, and so do those of a folder that was changed since or was put
+  back by hand.
+- **Nothing is deleted** while a join, a leave or a restore of the node is
+  under way, while the cluster does not answer or lists no volumes, or while
+  the database is short of a copy or has none in use on this node. A node
+  that left and stays on its own therefore keeps the folders it has.
+- **To see what goes when**, run `spatiumddi-volume-prune --dry-run` as root.
+  What was deleted, and once a day how many days the others have left, is in
+  `/var/log/spatiumddi/volume-prune.log`.
+- **To have the space back sooner, or to keep a folder for longer**, see
+  [Troubleshooting](../TROUBLESHOOTING.md#appliance-var-fills-with-old-copies-of-the-database).
 
 **Container-image store growth (#441).** The containerd image/snapshot
 store (`/var/lib/rancher/k3s/agent/containerd`) also lives on `/var` —
