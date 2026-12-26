@@ -8754,6 +8754,9 @@ export interface DHCPImportCommitScope {
   error: string | null;
   addresses_kept?: string[];
   addresses_freed?: string[];
+  addresses_removed?: string[];
+  pools_removed?: number;
+  reservations_removed?: number;
   is_active?: boolean | null;
 }
 
@@ -8769,6 +8772,25 @@ export interface DHCPImportCommitResult {
   total_subnets_created: number;
   total_pools_created: number;
   total_reservations_created: number;
+  total_addresses_removed?: number;
+}
+
+/** One import commit, running or ended (#6152). */
+export interface DHCPImportRun {
+  run_id: string;
+  status: "running" | "succeeded" | "completed_with_errors" | "failed";
+  source: DHCPImportSource;
+  target_group_id: string;
+  requested_by: string;
+  created_at: string;
+  finished_at: string | null;
+  scopes_total: number;
+  scopes_done: number;
+  current_scope: string | null;
+  reservations_total: number;
+  reservations_done: number;
+  error: string | null;
+  result: DHCPImportCommitResult | null;
 }
 
 export interface WindowsDHCPServerOption {
@@ -8801,10 +8823,6 @@ export const dhcpImportApi = {
       .post<DHCPImportPreview>("/dhcp/import/kea/preview", fd, MULTIPART)
       .then((r) => r.data);
   },
-  keaCommit: (body: DHCPImportCommitBody) =>
-    api
-      .post<DHCPImportCommitResult>("/dhcp/import/kea/commit", body)
-      .then((r) => r.data),
 
   // ISC — dhcpd.conf file upload.
   iscPreview: (file: File, target_group_id: string, ipam_space_id?: string) => {
@@ -8816,10 +8834,6 @@ export const dhcpImportApi = {
       .post<DHCPImportPreview>("/dhcp/import/isc/preview", fd, MULTIPART)
       .then((r) => r.data);
   },
-  iscCommit: (body: DHCPImportCommitBody) =>
-    api
-      .post<DHCPImportCommitResult>("/dhcp/import/isc/commit", body)
-      .then((r) => r.data),
 
   // Windows DHCP — server-side live pull.
   windowsServers: () =>
@@ -8834,10 +8848,22 @@ export const dhcpImportApi = {
     api
       .post<DHCPImportPreview>("/dhcp/import/windows/preview", body)
       .then((r) => r.data),
-  windowsCommit: (body: DHCPImportCommitBody) =>
-    api
-      .post<DHCPImportCommitResult>("/dhcp/import/windows/commit", body)
-      .then((r) => r.data),
+  // Commit any of the three sources. It runs in the background: the answer is
+  // the run to follow. (An api that does not know ``background`` answers with
+  // the result itself.)
+  commit: (source: DHCPImportSource, body: DHCPImportCommitBody) => {
+    const path = { kea: "kea", isc_dhcp: "isc", windows_dhcp: "windows" }[
+      source
+    ];
+    return api
+      .post<
+        DHCPImportRun | DHCPImportCommitResult
+      >(`/dhcp/import/${path}/commit`, { ...body, background: true })
+      .then((r) => r.data);
+  },
+  runs: () => api.get<DHCPImportRun[]>("/dhcp/import/runs").then((r) => r.data),
+  run: (runId: string) =>
+    api.get<DHCPImportRun>(`/dhcp/import/runs/${runId}`).then((r) => r.data),
 };
 
 // ── NetBox read-only one-shot IPAM importer (issue #36) ─────────────────
@@ -13875,6 +13901,7 @@ export interface FirewallEffective {
   applied_status: string | null;
   base_conf_marker: string | null;
   drift: boolean;
+  warnings: FirewallPreviewWarning[];
 }
 
 export interface FirewallPreviewWarning {
