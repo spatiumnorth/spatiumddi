@@ -260,12 +260,12 @@ table inet filter {
     include "/etc/nftables.d/*.nft"                          # spatium-role.nft (AUTHORITATIVE) + SNMP/NTP/LLDP drop-ins
     counter
   }
-  chain forward { type filter hook forward priority filter; policy accept; }   # UNCHANGED — flannel/kube-proxy
+  chain forward { type filter hook forward priority filter; policy accept; }   # UNCHANGED — flannel/kube-proxy; limited by inet spatium_cluster_scope (#6246)
   chain output  { type filter hook output  priority filter; policy accept; }   # UNCHANGED — supervisor outbound
 }
 ```
 
-`FORWARD`/`OUTPUT` `accept` are **hard invariants** the standard surface cannot touch (pod networking + the supervisor's outbound heartbeat depend on them). The base SSH floor + the renderer-emitted SSH floor are belt-and-braces: a node whose drop-in never rendered (fresh boot, control-plane unreachable) is still SSH-reachable.
+`FORWARD`/`OUTPUT` `accept` are **hard invariants** the standard surface cannot touch (pod networking + the supervisor's outbound heartbeat depend on them). The `accept` on `forward` does not mean the node forwards anything: a separate table, `inet spatium_cluster_scope` (`/usr/local/bin/spatium-cluster-scope`), drops all forwarding between the node's networks except what the cluster needs, and its drop is final (#6246). The base SSH floor + the renderer-emitted SSH floor are belt-and-braces: a node whose drop-in never rendered (fresh boot, control-plane unreachable) is still SSH-reachable.
 
 This is what lets the drop-in **CLOSE** ports: with the base no longer accepting 2379/2380/10250, the *only* accept comes from the scoped cluster-derived rule. The drop-in is the firewall, not decoration.
 
@@ -572,7 +572,7 @@ A first-class **declarative firewall policy** authored on the control plane in t
 
 ### Key design decisions
 
-- [ ] **Authoritative drop-in, base = floor.** The only way to *close* a base port (first-match-wins). FORWARD/OUTPUT stay `accept` (pod networking + outbound heartbeat); SSH/22 + ICMP + loopback are an **un-removable floor** (renderer-first + baked), and no rule may `drop` 22.
+- [ ] **Authoritative drop-in, base = floor.** The only way to *close* a base port (first-match-wins). FORWARD/OUTPUT stay `accept` in `inet filter` (pod networking + outbound heartbeat), and what is actually forwarded is limited by `inet spatium_cluster_scope` (#6246); SSH/22 + ICMP + loopback are an **un-removable floor** (renderer-first + baked), and no rule may `drop` 22.
 - [ ] **Derived source scopes** (`cluster_peers`/`pod_cidr`/`mgmt`/`vip`) resolved per-node so promote/demote auto-re-renders; **asymmetric on leave** for the destructive etcd surgery window.
 - [ ] **#5 first:** last-good cache on the `/etc` overlay; nothing tightens or flushes on control-plane loss; compliance reports **PASS-stale**, never connectivity-FAIL.
 - [ ] **Auto-revert** catches inter-node partition (per-node self-probe), **not** self-inflicted SSH lockout (the floor + lint do that) — and says so in the UI.

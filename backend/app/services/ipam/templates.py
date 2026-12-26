@@ -160,7 +160,7 @@ def _stamp_dhcp_group(target: Any, dhcp_group_id: uuid.UUID | None, *, force: bo
     return False
 
 
-def _ddns_fields_set_by(template: IPAMTemplate) -> list[str]:
+def ddns_fields_set_by(template: Any) -> list[str]:
     """The DDNS columns ``template`` sets away from the create schema's
     defaults: the values its DDNS lock exists to make take effect."""
     fields: list[str] = []
@@ -192,7 +192,7 @@ def _locks_ddns(target: Any, template: IPAMTemplate) -> bool:
     inherit flag.
     """
     return bool(getattr(target, "ddns_inherit_settings", False)) and bool(
-        _ddns_fields_set_by(template)
+        ddns_fields_set_by(template)
     )
 
 
@@ -330,7 +330,7 @@ def _lock_ddns_on_create(template: IPAMTemplate, body: Any, supplied: set[str]) 
     """
     if not hasattr(body, "ddns_inherit_settings"):
         return
-    if any(name not in supplied for name in _ddns_fields_set_by(template)):
+    if any(name not in supplied for name in ddns_fields_set_by(template)):
         _prefill_unset(body, "ddns_inherit_settings", False)
 
 

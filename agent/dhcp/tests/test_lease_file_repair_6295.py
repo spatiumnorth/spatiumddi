@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import random
 from pathlib import Path
 
 import pytest
@@ -104,7 +105,11 @@ def test_headers_kea_refuses(header: bytes) -> None:
         pytest.param(H4[:30] + b"\n" + lines(row(1)), [1], 0, id="header-cut-rows"),
         pytest.param(lines(row(1), row(2)), [1, 2], 0, id="header-missing"),
         pytest.param(
-            os.urandom(3000).replace(b"\n", b"x") + b"\n" + lines(row(2)),
+            # Fixed bytes: a first byte of zero is another case (zeros-first).
+            b"\x9f"
+            + random.Random(6295).randbytes(3000).replace(b"\n", b"x")
+            + b"\n"
+            + lines(row(2)),
             [2],
             1,
             id="junk",

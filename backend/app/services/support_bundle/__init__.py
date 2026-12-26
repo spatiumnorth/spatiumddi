@@ -198,7 +198,9 @@ async def generate(db: AsyncSession, *, scrubbed: bool = True) -> BundleResult:
         sections,
         "containers",
         await _safe(
-            "pods", lambda: asyncio.to_thread(collect.collect_container_logs, scrub), errors
+            "pods",
+            lambda: asyncio.to_thread(collect.collect_container_logs, scrub, errors),
+            errors,
         ),
     )
     _merge(

@@ -1,0 +1,3 @@
+### Fixed
+
+- **DNS (BIND9): a record deleted after a power cut or a full disk could keep being served** (#6445). If the server lost power, or the disk filled, while the agent was noting a record change for a zone with dynamic updates on, the next change was written onto the half line. The agent then no longer knew one of the records as its own, so deleting it later could carry it back into the zone. The half line is now marked, the list is read as damaged until the next zone render replaces it, and records noted after the damage are still known. A list damaged this way before the upgrade is recognised in the cases where the joined line cannot be a record name; a line joined in the middle of a name whose second half is a removal cannot be told apart from a real name.

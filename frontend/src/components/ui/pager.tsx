@@ -5,6 +5,12 @@
 //
 // Renders nothing when there's only a single page so it stays out of the way
 // on small result sets.
+//
+// It also brings a list that is past its end back to its last page (#6551):
+// rows deleted or expired can take the current page away, and with one page
+// left there would be no button to leave it by.
+
+import { useEffect } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -31,13 +37,21 @@ export function Pager({
   total,
   pageSize,
   onChange,
+  answered,
 }: {
   page: number;
   total: number;
   pageSize: number;
   onChange: (p: number) => void;
+  /** `total` comes from an answered read of this page. False while it loads,
+   *  and while a cached or kept answer is being read again: the 0 or the old
+   *  count shown meanwhile says nothing about whether the page exists. */
+  answered: boolean;
 }) {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  useEffect(() => {
+    if (answered && page > totalPages) onChange(totalPages);
+  }, [answered, page, totalPages, onChange]);
   if (totalPages <= 1) return null;
   const btn =
     "rounded-md border px-2 py-1 hover:bg-muted disabled:opacity-40 disabled:hover:bg-transparent";
