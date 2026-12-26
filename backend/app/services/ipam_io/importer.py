@@ -1678,6 +1678,7 @@ async def commit_address_import(
     )
     from app.services.dhcp.static_ipam import sync_static_for_ipam_row
     from app.services.dns.sync_check import NO_DNS_STATUSES, address_own_forward_zone_id
+    from app.services.lock_order import lock_zones_for_sync
 
     _refuse_duplicate_headers(payload)
     await _coerce_multi_select_cells(db, payload)
@@ -1838,12 +1839,22 @@ async def commit_address_import(
                         aliases_back = await _aliases_to_restore(db, existing_ip, subnet)
                     except HTTPException as exc:
                         result_obj.errors.append(f"{canonical}: aliases not restored: {exc.detail}")
+                if aliases_back:
+                    # The host's zones and the aliases' together, in id order.
+                    await lock_zones_for_sync(
+                        db,
+                        existing_ip,
+                        subnet,
+                        zone_id=await address_own_forward_zone_id(db, existing_ip),
+                    )
                 if existing_ip.status in NO_DNS_STATUSES:
                     without_dns += bool(existing_ip.hostname)
                     if existing_ip.status == "orphan" and not was_orphan:
                         # As Delete does: aliases withdrawn for Restore, then
                         # the host record and PTR.
                         try:
+                            # Every zone of the address in id order first (#3503).
+                            await lock_zones_for_sync(db, existing_ip, subnet, action="delete")
                             await _withdraw_aliases(db, current_user, existing_ip)
                             await _sync_dns_record(
                                 db, existing_ip, subnet, action="delete", marking_orphan=True
@@ -1868,7 +1879,18 @@ async def commit_address_import(
                         )
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-                elif had_hostname and ("hostname" in fields or was_orphan):
+                elif had_hostname and (
+                    "hostname" in fields
+                    # Back from orphan: only into a remembered zone, as Restore.
+                    # The gateway placeholder has a PTR and no forward zone.
+                    or (
+                        was_orphan
+                        and (
+                            existing_ip.forward_zone_id is not None
+                            or existing_ip.hostname == "gateway"
+                        )
+                    )
+                ):
                     # Hostname changed — republish (sync handles update via re-create).
                     try:
                         _count_dns_sync(

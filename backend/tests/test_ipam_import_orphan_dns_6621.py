@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import pytest
+from fastapi import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.dns import router as dns_router
 from app.api.v1.ipam.router import IPAddressUpdate, update_address
 from app.core.security import hash_password
 from app.models.auth import User
@@ -17,6 +19,7 @@ from app.services.ipam_io import (
     parse_payload,
     preview_address_import,
 )
+from tests.test_dns_zone_row_audit_lock_order_3503 import _record_create_holds_zone_row_then
 
 ADDR = "10.0.62.10"
 LIVE = "10.0.62.20"
@@ -187,3 +190,77 @@ async def test_put_status_orphan_takes_records_out(db_session: AsyncSession) -> 
 
     await update_address(ip.id, IPAddressUpdate(status="allocated"), user, db_session)
     assert await _types(db_session, ADDR) == ["A", "CNAME", "PTR"]
+
+
+@pytest.mark.asyncio
+async def test_back_from_orphan_with_no_zone_publishes_nothing(db_session: AsyncSession) -> None:
+    """As Restore: an orphan that remembers no zone (set to "None") stays out."""
+    _, subnet, _, user = await _world(db_session, "nz")
+    db_session.add(IPAddress(subnet_id=subnet.id, address=ADDR, status="orphan", hostname="web"))
+    await db_session.flush()
+
+    await _import(db_session, user, subnet, f"address,status\n{ADDR},allocated\n")
+    assert await _types(db_session, ADDR) == []
+
+
+@pytest.mark.asyncio
+async def test_gateway_gets_its_ptr_back(db_session: AsyncSession) -> None:
+    _, subnet, _, user = await _world(db_session, "gw")
+    await _import(db_session, user, subnet, f"address,hostname\n{ADDR},gateway\n")
+    assert await _types(db_session, ADDR) == ["PTR"]
+
+    await _import(db_session, user, subnet, f"address,status\n{ADDR},orphan\n")
+    assert await _types(db_session, ADDR) == []
+
+    await _import(db_session, user, subnet, f"address,status\n{ADDR},allocated\n")
+    assert await _types(db_session, ADDR) == ["PTR"]
+
+
+@pytest.mark.asyncio
+async def test_put_rename_of_an_orphan_publishes_nothing(db_session: AsyncSession) -> None:
+    _, subnet, zone, user = await _world(db_session, "ren")
+    await _import(db_session, user, subnet, f"address,hostname,status\n{ADDR},web,orphan\n")
+    ip = await _row(db_session, ADDR)
+
+    await update_address(ip.id, IPAddressUpdate(hostname="web2"), user, db_session)
+    assert await _types(db_session, ADDR) == []
+
+    await update_address(ip.id, IPAddressUpdate(status="allocated"), user, db_session)
+    assert await _types(db_session, ADDR) == ["A", "PTR"]
+    assert (await _row(db_session, ADDR)).fqdn == f"web2.{zone.name.rstrip('.')}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_to", ["orphan", "allocated"])
+async def test_alias_audit_rows_come_after_every_zone_lock(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, status_to: str
+) -> None:
+    """A record create holds the reverse zone when the import arrives. The
+    import waits for it without the audit-chain lock, so neither deadlocks."""
+    _, subnet, zone, user = await _world(db_session, f"lk{status_to}")
+    await _allocated_with_alias(db_session, user, subnet, zone)
+    if status_to == "allocated":
+        await _import(db_session, user, subnet, f"address,status\n{ADDR},orphan\n")
+    rev = (await db_session.execute(select(DNSZone).where(DNSZone.kind == "reverse"))).scalar_one()
+    group_id, rev_id, user_id = rev.group_id, rev.id, user.id
+    await db_session.commit()
+
+    async def run() -> Response:
+        result = await _import(db_session, user, subnet, f"address,status\n{ADDR},{status_to}\n")
+        await db_session.commit()
+        assert [e for e in result.errors if "failed" in e] == []
+        return Response(status_code=200)
+
+    resp, _, held_chain_lock = await _record_create_holds_zone_row_then(
+        monkeypatch,
+        group_id,
+        rev_id,
+        user_id,
+        dns_router.RecordCreate(name="99", record_type="PTR", value="other.example.com."),
+        db_session,
+        run,
+    )
+    assert resp.status_code == 200
+    assert held_chain_lock is False
+    expected = [] if status_to == "orphan" else ["A", "CNAME", "PTR"]
+    assert await _types(db_session, ADDR) == expected

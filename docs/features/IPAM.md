@@ -2360,7 +2360,9 @@ are backfilled on commit. A row whose status is `orphan` (a deleted
 address, §14.8), `network` or `broadcast` is written without records,
 and the result says how many. A row the file changes to `orphan` loses
 its records as Delete does, and one it changes back from `orphan` is
-published again with its aliases, as Restore does.
+published again with its aliases, as Restore does. While an
+address stays an orphan, renaming it publishes nothing, in a file or
+over the API.
 
 **Audit.** One ``AuditLog(action="import")`` row per commit with
 counts of created / updated / skipped / failed.
