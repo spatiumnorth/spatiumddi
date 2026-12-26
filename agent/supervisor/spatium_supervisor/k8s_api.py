@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -3086,6 +3087,128 @@ def _synchronous_override(cfg: Any, instances: int, current_doc: dict) -> dict[s
     return {"synchronous": {"enabled": False}} if was_on else {}
 
 
+#: #6129 — written beside ``frontend.trustedProxyCidrs`` whenever this
+#: supervisor wrote it, so an empty setting clears only its own value and never
+#: one an operator put into the HelmChartConfig by hand. The chart ignores it.
+_TRUSTED_PROXY_MARKER = "trustedProxyCidrsManaged"
+
+
+def _trusted_proxy_override(cidrs: list[str] | None, current_doc: dict) -> dict[str, Any]:
+    """PURE (#6129): the ``frontend`` keys for the trusted reverse proxy.
+
+    ``None`` — the control plane did not say (one that predates the field):
+    nothing is owned, so the value in the release stays. A non-empty list is
+    written as the comma-separated string the chart puts into
+    ``FRONTEND_TRUSTED_PROXY_CIDRS``. An empty list writes ``""`` only over a
+    value this supervisor wrote (a merge cannot remove a key); otherwise
+    nothing, so an install that never used the setting keeps the values
+    firstboot rendered and records no extra helm revision (#1005).
+
+    Every entry is parsed again here: one that nginx refused would stop the
+    frontend from starting. A list with no usable entry at all changes
+    nothing."""
+    if cidrs is None:
+        return {}
+    good: list[str] = []
+    for raw in cidrs:
+        entry = str(raw).strip()
+        try:
+            # strict: host bits are not masked off, which would widen the
+            # entry. A zone id parses here and nginx refuses it.
+            if "%" in entry:
+                raise ValueError(entry)
+            good.append(str(ipaddress.ip_network(entry)))
+        except ValueError:
+            log.warning("supervisor.trusted_proxy.entry_skipped", entry=str(raw)[:64])
+    if good:
+        return {"trustedProxyCidrs": ",".join(good), _TRUSTED_PROXY_MARKER: True}
+    if cidrs:
+        return {}
+    frontend = current_doc.get("frontend")
+    if isinstance(frontend, dict) and frontend.get(_TRUSTED_PROXY_MARKER):
+        return {"trustedProxyCidrs": "", _TRUSTED_PROXY_MARKER: False}
+    return {}
+
+
+_FRONTEND_DEPLOYMENT = "spatium-control-spatiumddi-frontend"
+_TRUSTED_PROXY_ENV = "FRONTEND_TRUSTED_PROXY_CIDRS"
+
+
+def _trusted_proxy_reapply(current_doc: dict) -> dict[str, Any]:
+    """PURE (#6129): a changed value, so that helm runs after the variable was
+    removed even when the list itself did not change; otherwise the frontend
+    would trust nothing until the next upgrade. The chart ignores it."""
+    frontend = current_doc.get("frontend")
+    last = frontend.get("trustedProxyCidrsReapplied") if isinstance(frontend, dict) else 0
+    return {"trustedProxyCidrsReapplied": (last if isinstance(last, int) else 0) + 1}
+
+
+def release_trusted_proxy_env(value: str) -> tuple[bool, str | None]:
+    """#6129 — take back a hand-set ``FRONTEND_TRUSTED_PROXY_CIDRS``.
+
+    Someone who ran ``kubectl set env`` on the frontend (the only way before
+    this setting) owns that field, and helm applies server-side without
+    forcing: every upgrade of the release then fails with a conflict, the
+    setting never arrives, and nothing else in the release moves either.
+    Remove the variable, so the next helm run can set it, only when a manager
+    other than helm owns it and it differs from ``value``. Returns
+    ``(removed, error)``."""
+    path = f"/apis/apps/v1/namespaces/spatium/deployments/{_FRONTEND_DEPLOYMENT}"
+    try:
+        status, body = _request("GET", path)
+        if status != 200:
+            return False, f"GET status {status}"
+        deployment = json.loads(body)
+        containers = deployment["spec"]["template"]["spec"]["containers"]
+        env = next(c.get("env") or [] for c in containers if c.get("name") == "frontend")
+        live = next((e.get("value") for e in env if e.get("name") == _TRUSTED_PROXY_ENV), None)
+        if live is None or live == value:
+            return False, None
+        for entry in deployment["metadata"].get("managedFields") or []:
+            if entry.get("manager") == "helm":
+                continue
+            node: Any = entry.get("fieldsV1") or {}
+            for key in (
+                "f:spec",
+                "f:template",
+                "f:spec",
+                "f:containers",
+                'k:{"name":"frontend"}',
+                "f:env",
+            ):
+                node = node.get(key) or {}
+            if f'k:{{"name":"{_TRUSTED_PROXY_ENV}"}}' in node:
+                break
+        else:
+            return False, None
+        patch = {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "frontend",
+                                "env": [{"name": _TRUSTED_PROXY_ENV, "$patch": "delete"}],
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+        status, body = _request(
+            "PATCH",
+            path,
+            body=json.dumps(patch).encode("utf-8"),
+            content_type="application/strategic-merge-patch+json",
+        )
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as exc:
+        return False, str(exc)
+    if status != 200:
+        return False, f"PATCH status {status}: {body[:200]!r}"
+    log.info("supervisor.trusted_proxy.hand_set_env_removed", was=str(live)[:200])
+    return True, None
+
+
 def apply_control_plane_overrides(
     cp_size: int,
     control_plane_vip: str,
@@ -3096,6 +3219,7 @@ def apply_control_plane_overrides(
     cnpg_instances: int | None = None,
     postgres_synchronous: dict[str, Any] | None = None,
     cp_target: int | None = None,
+    trusted_proxy_cidrs: list[str] | None = None,
 ) -> tuple[bool, str | None]:
     """Durably set the spatium-control overrides: api / frontend / worker
     replicas + CNPG instances + redis sentinel replicas = ``cp_size``,
@@ -3140,6 +3264,10 @@ def apply_control_plane_overrides(
     ``postgres_synchronous_values``) renders ``postgresql.cnpg.synchronous``,
     clamped to the CNPG instance count; ``None`` (an older control plane that
     does not send it) renders the chart defaults, i.e. asynchronous.
+
+    #6129 — ``trusted_proxy_cidrs`` is the reverse proxy the frontend nginx
+    trusts (see ``_trusted_proxy_override``). A change to it changes the
+    frontend's env, so the Deployment rolls; an unchanged one writes nothing.
 
     #285 Phase 6 — ``web_ui_allowed_cidrs`` (empty = open) also lands on the
     frontend as ``loadBalancerSourceRanges``, so the MetalLB VIP path is
@@ -3186,6 +3314,14 @@ def apply_control_plane_overrides(
         "tolerations": _CONTROL_PLANE_FAST_EVICT,
     }
     sized = control_plane_resources(mem_total_mib, cpu_count, cp_size)
+    # #6129 — on every beat with a list set, not only when it is written: a
+    # release already failing on a hand-set variable has its values in place.
+    env_removed = False
+    wanted = _trusted_proxy_override(trusted_proxy_cidrs, {}).get("trustedProxyCidrs")
+    if wanted:
+        env_removed, env_err = release_trusted_proxy_env(wanted)
+        if env_err:
+            log.warning("supervisor.trusted_proxy.env_check_failed", error=env_err)
 
     def owned(current_doc: dict) -> dict[str, Any]:
         # The slot-image mirror latch (#787) reads the live document, so
@@ -3204,7 +3340,9 @@ def apply_control_plane_overrides(
             | {
                 "controlPlaneVIP": vip,
                 "loadBalancerSourceRanges": cidrs,
-            },
+            }
+            | _trusted_proxy_override(trusted_proxy_cidrs, current_doc)
+            | (_trusted_proxy_reapply(current_doc) if env_removed else {}),
             "worker": dict(scaled) | sized.get("worker", {}),
             "slotImageMirror": {
                 "enabled": _slot_image_mirror_enabled(cp_size, current_doc)

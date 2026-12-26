@@ -14236,6 +14236,11 @@ export const applianceApi = {
    */
   getRemoteAccess: () =>
     api.get<RemoteAccess>("/appliance/remote-access").then((r) => r.data),
+  /** #6129 — the reverse proxy the appliance's frontend trusts (superadmin). */
+  getTrustedProxy: () =>
+    api.get<TrustedProxy>("/appliance/trusted-proxy").then((r) => r.data),
+  setTrustedProxy: (body: { cidrs: string[]; acknowledge_broad?: boolean }) =>
+    api.put<TrustedProxy>("/appliance/trusted-proxy", body).then((r) => r.data),
   /**
    * #989 item 3 — removable (USB) backup disks on one appliance.
    *
@@ -14408,6 +14413,17 @@ export interface FirewallEnforcement {
 }
 
 // #285 Phase 6 — Web UI source restriction.
+export interface TrustedProxy {
+  supported: boolean;
+  unsupported_reason: string | null;
+  cidrs: string[];
+  max_entries: number;
+  caller_ip: string | null;
+  node_subnets: { node: string; network: string }[];
+  broad_warnings: string[];
+  blocked_by_web_ui: string[];
+}
+
 export interface FirewallWebUIAccess {
   allowed_cidrs: string[];
   open: boolean;
@@ -14493,6 +14509,7 @@ export const firewallApi = {
     override_lockout?: boolean;
     /** Accept losing EVERY remote door, leaving only the console (#1013). */
     acknowledge_console_only?: boolean;
+    acknowledge_proxy_excluded?: boolean;
   }) =>
     api
       .put<FirewallWebUIAccess>(`${_FW}/web-ui-access`, body)

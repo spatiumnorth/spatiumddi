@@ -39,6 +39,7 @@ from app.api.v1.appliance.slot_image_mirror import router as slot_image_mirror_r
 from app.api.v1.appliance.supervisor import router as supervisor_router
 from app.api.v1.appliance.system import router as system_router
 from app.api.v1.appliance.tls import router as tls_router
+from app.api.v1.appliance.trusted_proxy import router as trusted_proxy_router
 from app.api.v1.appliance.upgrade_images import router as upgrade_images_router
 from app.config import settings
 from app.core.permissions import require_permission
@@ -98,6 +99,8 @@ router.include_router(pairing_router)
 router.include_router(supervisor_router)
 # #4428 — additional network interfaces (per-appliance desired state).
 router.include_router(netif_router)
+# #6129 — the trusted reverse proxy in front of the appliance's frontend.
+router.include_router(trusted_proxy_router)
 
 
 class RemoteDoor(BaseModel):

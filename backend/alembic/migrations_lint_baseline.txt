@@ -309,6 +309,7 @@ backend/alembic/versions/b7c2f1a9d4e6_block_allocated_total_ips.py:drop_column:7
 backend/alembic/versions/b7d21c9e4f06_agent_daemon_state.py:drop_column:63
 backend/alembic/versions/b7d21c9e4f06_agent_daemon_state.py:drop_column:64
 backend/alembic/versions/b7d21c9e4f06_agent_daemon_state.py:drop_column:65
+backend/alembic/versions/b7d2e49a1c63_appliance_trusted_proxy_cidrs.py:drop_column:37
 backend/alembic/versions/b7d2e4f81c59_dns_group_max_cache_size.py:drop_column:32
 backend/alembic/versions/b7d2e4f91a08_dhcp_queue_evicted_metric.py:drop_column:43
 backend/alembic/versions/b7d4e1a93c52_dhcp_server_discover_watch_state.py:drop_column:34

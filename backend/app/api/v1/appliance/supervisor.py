@@ -209,6 +209,7 @@ from app.services.appliance.storage_health import (
 )
 from app.services.appliance.syslog import syslog_bundle
 from app.services.appliance.tls_pins import signed_pin_set
+from app.services.appliance.trusted_proxy import usable_entries
 from app.services.appliance.var_disk import (
     reading_is_fresh,
     staging_shortfall,
@@ -2287,6 +2288,11 @@ class SupervisorHeartbeatResponse(BaseModel):
     # supervisor's in-pod render_drop_in scopes 80/443 to these CIDRs (the
     # base /etc/nftables.conf no longer opens 80/443 LAN-wide).
     web_ui_allowed_cidrs: list[str] = Field(default_factory=list)
+    # #6129 — the reverse proxy the frontend nginx trusts. The seed writes it
+    # into the spatium-control HelmChartConfig as frontend.trustedProxyCidrs;
+    # empty clears only what it wrote there itself. A supervisor that does not
+    # know the field leaves the release as it is.
+    desired_trusted_proxy_cidrs: list[str] = Field(default_factory=list)
     # #1009 — the EFFECTIVE SSH source scope: the operator's allowlist when
     # ``ssh_lockdown`` is on, and EMPTY otherwise. Non-empty is what makes
     # the supervisor's in-pod render stamp ``# spatium-ssh: retire`` and
@@ -4270,6 +4276,7 @@ async def _supervisor_heartbeat(
         desired_metallb_bgp_advertisements=metallb_bgp_advertisements,
         metallb_hold_frrk8s_external=_frrk8s_external_hold(row),
         desired_postgres_synchronous=(dict(cfg_row.postgres_synchronous or {}) if cfg_row else {}),
+        desired_trusted_proxy_cidrs=usable_entries(cfg_row.trusted_proxy_cidrs if cfg_row else []),
         evict_node_names=evict_names,
         replace_node_names=replace_names,
         demote_evict_node_names=demote_names,
