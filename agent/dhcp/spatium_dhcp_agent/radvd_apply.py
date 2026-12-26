@@ -140,6 +140,12 @@ def apply_radvd(radvd_conf: str | None) -> None:
         log.info("radvd_disable", note="no RA-enabled scopes; stopping radvd")
         _stop()
         return
+    if "%" in radvd_conf:
+        # No address or name in the managed file takes a zone index, and a
+        # control plane that renders one has passed on text it did not check.
+        # Keep the config radvd already has.
+        log.warning("radvd_config_refused_zone_index")
+        return
     path = _config_path()
     # Stage next to the live file (same filesystem → atomic rename), validate
     # the STAGED copy, and only then swap it in: a rejected config must never

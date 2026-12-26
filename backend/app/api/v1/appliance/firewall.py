@@ -42,6 +42,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.core.address_text import parse_network
 from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake
 from app.core.config_text import has_control_chars
 from app.core.permissions import user_has_permission
@@ -211,6 +212,14 @@ class RuleIn(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _v_zone_index(self) -> RuleIn:
+        # Write-side only, like ``_v_icmp``: ``_v_shape`` also runs on read.
+        if self.source_kind == "cidr":
+            for c in self.source_cidrs or []:
+                parse_network(c)
+        return self
+
+    @model_validator(mode="after")
     def _v_icmp(self) -> RuleIn:
         # Write-side only (RuleResponse overrides this): a row stored before
         # these checks existed must still be listed and rendered.
@@ -239,6 +248,11 @@ class RuleResponse(RuleIn):
         # Reading a rule back must not fail on a comment stored before the
         # write-side check existed; the renderer cleans those on output.
         return v
+
+    @model_validator(mode="after")
+    def _v_zone_index(self) -> RuleResponse:
+        # A stored row must still be listed; the renderers leave the entry out.
+        return self
 
     @model_validator(mode="after")
     def _v_icmp(self) -> RuleResponse:
@@ -326,7 +340,7 @@ class AliasCreate(BaseModel):
         for fam, members, want in (("v4", self.v4_members, 4), ("v6", self.v6_members, 6)):
             for c in members:
                 try:
-                    net = ipaddress.ip_network(c, strict=False)
+                    net = parse_network(c)
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f"invalid {fam} CIDR {c!r}: {exc}") from exc
                 if net.version != want:
@@ -1396,7 +1410,7 @@ class SetWebUIAccessRequest(BaseModel):
             if not s:
                 continue
             try:
-                net = ipaddress.ip_network(s, strict=False)
+                net = parse_network(s)
             except (ValueError, TypeError) as exc:
                 raise ValueError(f"invalid CIDR {c!r}: {exc}") from exc
             canon = str(net)

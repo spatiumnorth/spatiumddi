@@ -59,7 +59,12 @@ import hashlib
 import re
 from typing import Any
 
+import structlog
+
+from app.core.address_text import parse_network
 from app.models.settings import PlatformSettings
+
+logger = structlog.get_logger(__name__)
 
 # OpenSSH public-key type prefixes we accept. Covers the common modern
 # key algorithms operators paste; anything outside this set is rejected
@@ -312,7 +317,22 @@ def effective_ssh_scope(settings: PlatformSettings) -> list[str]:
     """
     if not settings.ssh_lockdown:
         return []
-    return list(settings.ssh_allowed_source_networks or [])
+    typed = list(settings.ssh_allowed_source_networks or [])
+    # The host runner writes these into the rule as they stand, so an entry
+    # that is not a plain network is left out. If that leaves nothing, the
+    # marker makes the runner refuse the whole fragment (and keep the one it
+    # has): an empty list would mean "open to any source".
+    usable: list[str] = []
+    for entry in typed:
+        try:
+            parse_network(str(entry).strip())
+        except ValueError:
+            logger.error("ssh_allowed_source_dropped", source=repr(str(entry)[:80]))
+            continue
+        usable.append(entry)
+    if typed and not usable:
+        return ["!invalid"]
+    return usable
 
 
 def ssh_bundle(settings: PlatformSettings) -> dict[str, Any]:

@@ -74,7 +74,8 @@ RENDERED_BY_API = "api"
 # 2: #6198 cuts excluded ranges out of the pools and #6199 drops the client id
 # of a reservation with a MAC; both must reach agents at upgrade.
 # 3: #6272 changes the peer names of a Kea pair.
-RENDERER_REVISION = 3
+# 4: ``radvd_conf`` leaves out a resolver address that carries a zone index.
+RENDERER_REVISION = 4
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
