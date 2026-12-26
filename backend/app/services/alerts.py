@@ -3140,7 +3140,8 @@ _SEVERITY_ORDER = ("info", "warning", "critical")
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 
 # #6124 — the rules whose open event keeps the message it fired (or last
-# escalated) with and appends "[now: ...]" (#2839): the DNS threat rules, whose
+# escalated) with and appends "[latest reading: ...]" (#2839, #6364; see
+# ``_latest_reading``): the DNS threat rules, whose
 # message is the evidence of the finding, and the appliance disk and storage
 # rules. Every other rule's open message follows the latest reading. Such a
 # message can hold a time, an elapsed age, a running total or an identifier,

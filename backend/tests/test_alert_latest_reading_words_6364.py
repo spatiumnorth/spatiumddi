@@ -60,6 +60,7 @@ def test_appliance_disks_give_the_changed_sentences() -> None:
     assert out == f"{peak} [latest reading: Disk sdb has remapped 12 bad sector(s)]"
 
 
-async def test_every_rule_that_keeps_its_finding_adds_words() -> None:
+def test_every_rule_that_keeps_its_finding_adds_words() -> None:
     worded = set(alerts_svc._DNS_READINGS) | alerts_svc._APPLIANCE_READING_RULES
-    assert worded <= alerts_svc._PEAK_READING_RULES
+    # Both ways: a rule that keeps its finding without words would add bare numbers.
+    assert worded == alerts_svc._PEAK_READING_RULES
