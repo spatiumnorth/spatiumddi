@@ -5,6 +5,7 @@ import { Link, Navigate } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { usePermissions } from "@/hooks/usePermissions";
+import { FleetAgentVersionSummary } from "@/components/AgentVersionSummary";
 import { useSecretCloseGuard } from "@/hooks/useSecretCloseGuard";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -93,6 +94,7 @@ import { UpgradeDirectionNotice } from "./UpgradeDirectionNotice";
 import { UpgradeImagesTable } from "./UpgradeImagesTable";
 // #404 — these three moved out of the top-level tab bar into this sidebar.
 import { WebUiCertificateCard } from "./WebUiCertificateCard";
+import { TrustedProxyCard } from "@/components/TrustedProxyCard";
 import { ClusterUpgradeTab } from "./ClusterUpgradeTab";
 import { ReleasesTab } from "./ReleasesTab";
 import { FormError } from "@/components/ui/form-error";
@@ -899,6 +901,7 @@ export function FleetTab({
     | "cluster-upgrade"
     | "upgrade-images"
     | "web-ui-certificate"
+    | "reverse-proxy"
     | "apt"
     | "lldp"
     | "ntp"
@@ -1170,6 +1173,7 @@ export function FleetTab({
       | "cluster-upgrade"
       | "upgrade-images"
       | "web-ui-certificate"
+      | "reverse-proxy"
       | "apt"
       | "lldp"
       | "ntp"
@@ -1224,6 +1228,11 @@ export function FleetTab({
                 label: "Web UI Certificate",
                 summary:
                   "The served certificate; the store is on Certificates.",
+              },
+              {
+                key: "reverse-proxy" as const,
+                label: "Reverse proxy",
+                summary: "Trust a proxy in front of the web UI.",
               },
             ]
           : []),
@@ -1385,6 +1394,18 @@ export function FleetTab({
               <Navigate to="/admin/certificates" replace />
             ))}
 
+          {view === "reverse-proxy" && (
+            <div>
+              <h2 className="mb-1 text-base font-semibold">Reverse proxy</h2>
+              <p className="mb-4 text-xs text-muted-foreground">
+                Name the reverse proxy in front of the web UI, so the audit log,
+                forwarded events and per-address limits see the real client.
+                Applied to every control-plane node.
+              </p>
+              <TrustedProxyCard />
+            </div>
+          )}
+
           {view === "lldp" && (
             <div>
               <h2 className="mb-1 text-base font-semibold">LLDP (lldpd)</h2>
@@ -1499,6 +1520,7 @@ export function FleetTab({
 
           {view === "appliances" && (
             <>
+              <FleetAgentVersionSummary className="mb-4 rounded-md border bg-card px-3 py-2" />
               <div className="mb-4 flex items-start justify-between gap-4">
                 <div className="min-w-0 flex-1">
                   <h2 className="text-base font-semibold">Appliances</h2>

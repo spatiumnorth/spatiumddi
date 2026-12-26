@@ -69,12 +69,14 @@ import { NmapToolsPage } from "@/pages/nmap/NmapToolsPage";
 import { PacketCapturePage } from "@/pages/pcap/PacketCapturePage";
 import { NetworkToolsPage } from "@/pages/tools/NetworkToolsPage";
 import { CidrCalculatorPage } from "@/pages/tools/CidrCalculatorPage";
+import { DnsSimulatorPage } from "@/pages/tools/DnsSimulatorPage";
 import { WakeSchedulesPage } from "@/pages/tools/WakeSchedulesPage";
 import { NewDevicesPage } from "@/pages/security/NewDevicesPage";
 import { BlockSyncPage } from "@/pages/security/BlockSyncPage";
 import { SubnetPlannerListPage } from "@/pages/ipam/SubnetPlannerListPage";
 import { SubnetPlannerEditorPage } from "@/pages/ipam/SubnetPlannerEditorPage";
 import { LogsPage } from "@/pages/LogsPage";
+import { HandbookPage } from "@/pages/HandbookPage";
 import { ReportsPage } from "@/pages/ReportsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
 import { AuditPage } from "@/pages/admin/AuditPage";
@@ -244,6 +246,7 @@ export default function App() {
         <Route path="tools/pcap" element={<PacketCapturePage />} />
         <Route path="tools/network" element={<NetworkToolsPage />} />
         <Route path="tools/cidr" element={<CidrCalculatorPage />} />
+        <Route path="tools/dns-simulator" element={<DnsSimulatorPage />} />
         <Route path="tools/wake-schedules" element={<WakeSchedulesPage />} />
         <Route path="security/new-devices" element={<NewDevicesPage />} />
         <Route path="security/block-sync" element={<BlockSyncPage />} />
@@ -252,6 +255,7 @@ export default function App() {
         <Route path="dhcp/groups/:groupId/pxe" element={<PXEProfilesPage />} />
         <Route path="logs" element={<LogsPage />} />
         <Route path="reports" element={<ReportsPage />} />
+        <Route path="reports/handbook" element={<HandbookPage />} />
         <Route path="kubernetes" element={<KubernetesPage />} />
         <Route path="docker" element={<DockerPage />} />
         <Route path="proxmox" element={<ProxmoxPage />} />

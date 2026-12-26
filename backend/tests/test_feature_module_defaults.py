@@ -73,6 +73,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     # ── Compliance ──────────────────────────────────────────────────
     "compliance.conformity": False,
     "reports.top_n": True,
+    "reports.handbook": True,
     # ── Tools ───────────────────────────────────────────────────────
     "tools.nmap": False,
     "tools.network": True,

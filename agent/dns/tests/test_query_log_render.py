@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from spatium_dns_agent.drivers.bind9 import (
     _render_logging_block,
     _render_query_log_option,
@@ -271,3 +272,22 @@ def test_shipper_drops_denied_queries_but_keeps_transfer_lines(tmp_path, agent_c
         fh.write("\n".join([*noise, *wanted, q]) + "\n")
     qs._read_available()
     assert qs._buffer == [*wanted, q]
+
+
+@pytest.mark.parametrize("name", ["x.security:.example.com", "security:.example.com", "security:"])
+@pytest.mark.parametrize("stamp", ["22-Dec-2026 10:00:00.123 ", "2026-12-22T10:00:00.123Z ", ""])
+@pytest.mark.parametrize("category", ["queries: info: ", "queries: ", ""])
+def test_a_query_name_holding_the_category_word_is_kept(
+    name: str, stamp: str, category: str
+) -> None:
+    """A name may hold ``security:``; only the category word marks a refusal."""
+    from spatium_dns_agent.query_log_shipper import is_security_noise
+
+    line = (
+        f"{stamp}{category}client @0x7f1 192.0.2.7#53000 ({name}): query: {name} IN A + (192.0.2.1)"
+    )
+    assert not is_security_noise(line)
+    for prefix in ("security: info: ", "security: "):
+        assert is_security_noise(
+            f"{stamp}{prefix}client @0x7f1 192.0.2.7#53000: message parsing failed"
+        )

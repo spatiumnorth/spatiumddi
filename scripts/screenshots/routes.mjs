@@ -69,10 +69,12 @@ export const routes = [
   { name: "dns", path: "/dns", waitFor: "h1, h2" },
   { name: "dhcp", path: "/dhcp", waitFor: "h1, h2" },
   { name: "vlans", path: "/vlans", waitFor: "h1, h2" },
+  { name: "dns-simulator", path: "/tools/dns-simulator", waitFor: "h1" },
 
   // ── Operator surfaces (post-2026.04.26) ────────────────────────────
   { name: "logs", path: "/logs", waitFor: "h1, h2" },
   { name: "trash", path: "/admin/trash", waitFor: "h1, h2" },
+  { name: "handbook", path: "/reports/handbook", waitFor: "h1, h2" },
   { name: "platform-insights", path: "/admin/platform-insights", waitFor: "h1, h2" },
   // The sidebar's "Integrations" entry has no page of its own; the roll-up lives on
   // the dashboard's Integrations tab.

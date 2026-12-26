@@ -1,4 +1,4 @@
-"""Periodic "refresh due domain rows from RDAP" task.
+"""Periodic "refresh due domain rows from RDAP or WHOIS" task.
 
 Phase 2 of issue #87. Beat fires :func:`refresh_due_domains` every
 hour; per-row gating uses ``Domain.next_check_at`` so a row whose
@@ -20,12 +20,16 @@ log without adding signal.
 Idempotent: re-running is a no-op for rows whose
 ``next_check_at`` is still in the future. RDAP failures isolate to
 the row that triggered them; the rest of the sweep proceeds.
+
+Nothing here counts as a person asking, so a registry marked ``manual_only``
+(``.edu``) is never queried from this module (#6190).
 """
 
 from __future__ import annotations
 
 import asyncio
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
@@ -53,6 +57,10 @@ _SINGLETON_ID = 1
 # predates the validator can't drive a 0-second poll loop.
 _MIN_INTERVAL_HOURS = 1
 _MAX_INTERVAL_HOURS = 168
+# #6190 — lookups per TLD in one sweep at a registry IANA's RDAP list does not
+# name. The rest stay due and are taken by later ticks, so a large estate is
+# spread over the day.
+_UNLISTED_PER_TLD_PER_SWEEP = 20
 
 
 def _clamp_interval(hours: int | None) -> int:
@@ -115,8 +123,15 @@ async def _refresh_due_async() -> dict[str, Any]:
         drift_changes = 0
         dnssec_changes = 0
         errors: list[str] = []
+        unlisted_asked: Counter[str] = Counter()
+        deferred = 0
+        manual_only = 0
 
         for d in rows:
+            tld = d.name.rsplit(".", 1)[-1]
+            if unlisted_asked[tld] >= _UNLISTED_PER_TLD_PER_SWEEP:
+                deferred += 1
+                continue
             scanned += 1
             try:
                 result = await refresh_one_domain(
@@ -134,11 +149,21 @@ async def _refresh_due_async() -> dict[str, Any]:
                 d.whois_last_checked_at = now
                 continue
 
-            refreshed += 1
-            if result.skipped_reason is not None:
-                skipped_no_registry += 1
-            elif not result.rdap_reachable:
-                unreachable += 1
+            if result.lookup_error in ("deferred", "too_soon"):
+                deferred += 1
+                continue
+            if result.registry_lookup and result.skipped_reason is None:
+                unlisted_asked[tld] += 1
+            if result.manual_only:
+                # Not asked, so neither refreshed nor failed. A state that
+                # moved by the date alone is still audited below.
+                manual_only += 1
+            else:
+                refreshed += 1
+                if result.skipped_reason is not None:
+                    skipped_no_registry += 1
+                elif not result.rdap_reachable:
+                    unreachable += 1
             if result.state_changed:
                 state_changes += 1
             if result.registrar_changed:
@@ -181,6 +206,8 @@ async def _refresh_due_async() -> dict[str, Any]:
                         "refreshed": refreshed,
                         "unreachable": unreachable,
                         "skipped_no_registry": skipped_no_registry,
+                        "deferred": deferred,
+                        "manual_only": manual_only,
                         "state_changes": state_changes,
                         "registrar_changes": registrar_changes,
                         "drift_changes": drift_changes,
@@ -200,6 +227,7 @@ async def _refresh_due_async() -> dict[str, Any]:
                 refreshed=refreshed,
                 unreachable=unreachable,
                 skipped_no_registry=skipped_no_registry,
+                manual_only=manual_only,
                 state_changes=state_changes,
                 registrar_changes=registrar_changes,
                 drift_changes=drift_changes,
@@ -214,6 +242,8 @@ async def _refresh_due_async() -> dict[str, Any]:
             "refreshed": refreshed,
             "unreachable": unreachable,
             "skipped_no_registry": skipped_no_registry,
+            "deferred": deferred,
+            "manual_only": manual_only,
             "state_changes": state_changes,
             "registrar_changes": registrar_changes,
             "drift_changes": drift_changes,

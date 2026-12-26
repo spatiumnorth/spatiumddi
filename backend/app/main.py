@@ -378,6 +378,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             # as "0 pools" without it.
             {"action": "read", "resource_type": "dhcp_pool"},
             {"action": "read", "resource_type": "tls_cert"},
+            # The network handbook (#6031), which an auditor asks for. It
+            # holds only the chapters the reads above allow.
+            {"action": "read", "resource_type": "handbook"},
             {"action": "read", "resource_type": "alert"},
         ],
     ),

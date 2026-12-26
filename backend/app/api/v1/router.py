@@ -60,6 +60,7 @@ from app.api.v1.firewall_feeds.router import router as firewall_feeds_router
 from app.api.v1.fortinet.router import router as fortinet_router
 from app.api.v1.groups.router import router as groups_router
 from app.api.v1.groups.time_bound_grants import router as time_bound_grants_router
+from app.api.v1.handbook import router as handbook_router
 from app.api.v1.icons.deps import fresh_icon_overrides
 from app.api.v1.icons.router import router as icons_router
 from app.api.v1.ipam.integration_space_audit import router as integration_space_audit_router
@@ -612,6 +613,12 @@ api_v1_router.include_router(
     prefix="/reports",
     tags=["reports"],
     dependencies=[Depends(require_module("reports.top_n"))],
+)
+api_v1_router.include_router(
+    handbook_router,
+    prefix="/handbook",
+    tags=["handbook"],
+    dependencies=[Depends(require_module("reports.handbook"))],
 )
 api_v1_router.include_router(icons_router, prefix="/icons", tags=["icons"])
 api_v1_router.include_router(roles_router, prefix="/roles", tags=["roles"])

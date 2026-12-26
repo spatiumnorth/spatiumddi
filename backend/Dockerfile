@@ -91,6 +91,8 @@ WORKDIR /app
 # ``libnfs-dev`` and no compile step in the builder stage. Dynamic
 # linking is also what keeps the LGPL-2.1 obligation to the simple case;
 # see docs/THIRD_PARTY.md and the root NOTICE.
+# fonts-dejavu-core: Greek, Cyrillic and other alphabets in the network
+# handbook PDF (#6031), which reportlab's built-in Helvetica does not draw.
 # git + openssh-client back the ``git`` backup destination (#3211): the
 # driver runs the git binary as a subprocess (GPL-2.0, executed not linked;
 # see docs/THIRD_PARTY.md and the root NOTICE).
@@ -152,6 +154,7 @@ RUN echo "apt snapshot ${APT_SNAPSHOT}" >/dev/null \
     libnfs14 \
     git \
     openssh-client \
+    fonts-dejavu-core \
     && setcap cap_net_raw,cap_net_bind_service+eip /usr/bin/nmap \
     # issue #59 — grant tcpdump CAP_NET_RAW so the non-root app user can
     # capture (server vantage). cap_net_admin is NOT granted; we run

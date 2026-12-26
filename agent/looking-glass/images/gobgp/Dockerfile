@@ -176,8 +176,9 @@ RUN python3 -c "import spatium_lg_agent"
 
 
 VOLUME ["/var/lib/spatium-lg-agent"]
-# BGP (receive-only — see spatium_lg_agent/gobgp.py's module docstring)
-EXPOSE 179/tcp
+# BGP (receive-only — see spatium_lg_agent/gobgp.py's module docstring), and
+# BMP (#4625), which listens only while a BMP router is configured.
+EXPOSE 179/tcp 1790/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
   CMD /usr/local/bin/gobgp -u 127.0.0.1 -p 50051 -j neighbor >/dev/null 2>&1 || exit 1

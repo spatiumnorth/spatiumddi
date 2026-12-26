@@ -416,6 +416,12 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Distinct from ``daemon_version`` above. NULL = never reported (an older
     # agent, or an agentless driver): UNKNOWN, never a made-up value.
     agent_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # #5941 — since when an alert pass has found ``agent_version`` to be
+    # another release than the control plane's; NULL while it is not (or is
+    # not known). The clock of the ``agent_version_skew`` rule.
+    version_skew_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # #1171 — this server's agent writes each zone's own SOA timers into its
     # SOA: it sent ``soa-timers`` in ``X-Spatium-Agent-Features`` on its last
     # register or heartbeat. False for an agent of an older release, which
@@ -1040,6 +1046,11 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     allow_transfer: Mapped[list] = mapped_column(JSONB, nullable=False, default=lambda: ["none"])
     blackhole: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    # #3570: BIND ``allow-update-forwarding``, an address-match list naming who a
+    # secondary may forward RFC 2136 updates for to the primary. Empty (the
+    # default) renders nothing, so BIND keeps its own ``{ none; }``. It is a
+    # security grant, hence off until an operator lists someone.
+    allow_update_forwarding: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
 
     # Query logging
     query_log_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -1105,6 +1116,12 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     ixfr_from_differences: Mapped[str | None] = mapped_column(String(20), nullable=True)
     max_journal_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     notify_defer: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # #3570: ``stale-refresh-time`` (rendered only while serve-stale is on),
+    # ``max-recursion-queries`` (BIND default) and ``max-query-count``
+    # (9.20.5+, default 200). Null renders nothing.
+    stale_refresh_time: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_recursion_queries: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_query_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # ── dnsdist front for PowerDNS (#146 Phase 2) ──────────────────────────
     # PowerDNS Authoritative has no RRL equivalent, so the project's answer is
@@ -1561,6 +1578,9 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     allow_transfer: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     also_notify: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     notify_enabled: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # #3570: a secondary zone's own ``allow-update-forwarding``. Null inherits
+    # the group's list; only a secondary zone renders it.
+    allow_update_forwarding: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
     # Operator-configurable dynamic-update (RFC 2136) ACL (issue #641).
     # When True the zone accepts DDNS updates from the clients enumerated in
