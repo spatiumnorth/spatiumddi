@@ -6,12 +6,16 @@ import ipaddress
 import uuid
 from datetime import UTC, datetime
 from itertools import combinations
+from typing import Any
 
 from httpx import AsyncClient, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.ipam import router
+from app.models.auth import User
 from app.models.ipam import IPAMTemplate, IPBlock, IPSpace, Subnet
+from tests.test_ipam_overlap_race_6273 import World, engine, refused, world  # noqa: F401
 from tests.test_ipam_template_fields_written_1634 import _headers
 
 
@@ -278,3 +282,25 @@ async def test_ipv6_child_block_over_the_parents_subnet(
 
     r = await _new_block(client, h, sid, "fd00:6623::/56", tid, pid)
     await _refused_and_nothing_made(db_session, r, sid, "fd00:6623::/56", ["fd00:6623::/72"])
+
+
+async def test_a_new_block_carve_waits_for_a_create_in_the_parent(
+    world: World,  # noqa: F811 — the fixture imported above
+) -> None:
+    """Sent at one moment: the carve sees the subnet once it is committed."""
+    async with AsyncSession(world.engine, expire_on_commit=False) as db:
+        template = await _template(db, 24)
+        await db.commit()
+
+    async def _new_block(db: AsyncSession, user: User) -> Any:
+        body = router.IPBlockCreate(
+            space_id=world.space_id,
+            network="10.0.0.0/16",
+            name="c",
+            parent_block_id=world.block_id,
+            template_id=template.id,
+        )
+        return await router.create_block(body, user, db)
+
+    refused(await world.behind(world.create("10.0.0.0/25"), _new_block), 422)
+    assert await world.subnets() == ["10.0.0.0/25"]
