@@ -69,7 +69,8 @@ def _rule_summary(p: FirewallPolicy) -> list[str]:
                 else (",".join(r.source_cidrs) if r.source_kind == "cidr" else r.source_kind)
             )
         )
-        out.append(f"{r.seq}: {r.action} {r.protocol} {ports} from {src}")
+        only = "" if r.family == "both" else f" ({r.family} only)"
+        out.append(f"{r.seq}: {r.action} {r.protocol} {ports} from {src}{only}")
     return out
 
 
@@ -262,6 +263,7 @@ async def find_firewall_effective(
 ) -> dict[str, Any]:
     if (err := _superadmin_gate(user)) is not None:
         return err
+    from app.api.v1.appliance.firewall import _merge_ctx_for  # noqa: PLC0415
     from app.api.v1.appliance.supervisor import firewall_render_inputs  # noqa: PLC0415
     from app.models.appliance import Appliance  # noqa: PLC0415
     from app.models.firewall import FirewallApplyState  # noqa: PLC0415
@@ -269,6 +271,7 @@ async def find_firewall_effective(
         compile_firewall_from_policies,
         load_appliance_policy,
         load_policy_set,
+        unresolved_overlay_sources,
     )
 
     try:
@@ -293,6 +296,8 @@ async def find_firewall_effective(
         appliance_policy=ap,
         web_ui_allowed_cidrs=inputs.get("web_ui_allowed_cidrs") or [],
         ssh_scope_cidrs=inputs.get("ssh_scope_cidrs") or [],
+        mgmt_cidrs=inputs.get("mgmt_cidrs") or [],
+        vip_cidrs=inputs.get("vip_cidrs") or [],
     )
     state = await db.get(FirewallApplyState, row.id)
     enforced = bool(inputs["firewall_enabled"])
@@ -307,6 +312,10 @@ async def find_firewall_effective(
         "applied_hash": getattr(state, "applied_hash", None),
         "applied_status": getattr(state, "applied_status", None),
         "drift": bool(state and rendered_hash and rendered_hash != state.applied_hash),
+        "warnings": [
+            w["detail"]
+            for w in unresolved_overlay_sources(ps.fleet, ap, _merge_ctx_for(inputs, ps))
+        ],
     }
 
 

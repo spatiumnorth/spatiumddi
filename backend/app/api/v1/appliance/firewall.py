@@ -74,6 +74,7 @@ from app.services.appliance.firewall_merge import (
     load_appliance_policy,
     load_policy_set,
     reset_policy_cache,
+    unresolved_overlay_sources,
 )
 
 router = APIRouter()
@@ -226,6 +227,21 @@ class RuleIn(BaseModel):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _v_source_family(self) -> RuleIn:
+        # Write-side only (RuleResponse overrides this), like ``_v_icmp``. A
+        # family filter that removes every listed CIDR leaves the rule with no
+        # source at all.
+        if self.source_kind == "cidr" and self.family != "both":
+            want = 4 if self.family == "v4" else 6
+            if all(
+                ipaddress.ip_network(c, strict=False).version != want for c in self.source_cidrs
+            ):
+                raise ValueError(
+                    f"family {self.family!r} but source_cidrs contains no IPv{want} CIDR"
+                )
+        return self
+
 
 class RuleResponse(RuleIn):
     id: uuid.UUID
@@ -243,6 +259,11 @@ class RuleResponse(RuleIn):
     @model_validator(mode="after")
     def _v_icmp(self) -> RuleResponse:
         # Reading a stored icmp rule with ports or a dead family must not 500.
+        return self
+
+    @model_validator(mode="after")
+    def _v_source_family(self) -> RuleResponse:
+        # Releases before the check stored such rows; they must still be listed.
         return self
 
 
@@ -835,8 +856,13 @@ def _line_diff(current: str, staged: str) -> tuple[list[str], list[str]]:
 
 def _rule_nets(r: _Rule, ctx: MergeContext) -> tuple[bool, list[Any]]:
     """(matches_all, networks) — source_kind='any' matches everything;
-    a derived kind that resolves empty on this node matches nothing here."""
+    a derived kind that resolves empty on this node matches nothing here.
+    An ``any`` rule for one family matches that family only."""
     if r.source_kind == "any":
+        if r.family == "v4":
+            return False, [ipaddress.ip_network("0.0.0.0/0")]
+        if r.family == "v6":
+            return False, [ipaddress.ip_network("::/0")]
         return True, []
     v4, v6 = ctx.resolve_source(r)
     nets: list[Any] = []
@@ -890,10 +916,11 @@ def _analyze_overlay(rules: list[RuleIn], ctx: MergeContext) -> list[dict[str, A
                         "seqs": [ri.seq, rj.seq],
                     }
                 )
-            elif (ri.source_kind, sorted(ri.source_cidrs), ri.source_alias) == (
+            elif (ri.source_kind, sorted(ri.source_cidrs), ri.source_alias, ri.family) == (
                 rj.source_kind,
                 sorted(rj.source_cidrs),
                 rj.source_alias,
+                rj.family,
             ):
                 out.append(
                     {
@@ -917,6 +944,7 @@ class EffectiveResponse(BaseModel):
     applied_status: str | None
     base_conf_marker: str | None
     drift: bool
+    warnings: list[PreviewWarning] = []
 
 
 class PreviewRequest(BaseModel):
@@ -940,6 +968,20 @@ class PreviewResponse(BaseModel):
     staging_id: str
 
 
+def _merge_ctx_for(inputs: dict[str, Any], ps: PolicySet) -> MergeContext:
+    return MergeContext.build(
+        inputs["role_assignment"],
+        inputs["cluster_peer_cidrs"],
+        pod_cidrs=inputs["pod_cidrs"],
+        service_cidrs=inputs["service_cidrs"],
+        cp_member_count=inputs["cp_member_count"],
+        vip_configured=inputs["vip_configured"],
+        mgmt_cidrs=inputs.get("mgmt_cidrs") or [],
+        vip_cidrs=inputs.get("vip_cidrs") or [],
+        aliases=ps.aliases,
+    )
+
+
 def _render_for(inputs: dict[str, Any], ps: PolicySet, ap: _Policy | None) -> str:
     return compile_firewall_from_policies(
         inputs["role_assignment"],
@@ -952,6 +994,8 @@ def _render_for(inputs: dict[str, Any], ps: PolicySet, ap: _Policy | None) -> st
         appliance_policy=ap,
         web_ui_allowed_cidrs=inputs.get("web_ui_allowed_cidrs") or [],
         ssh_scope_cidrs=inputs.get("ssh_scope_cidrs") or [],
+        mgmt_cidrs=inputs.get("mgmt_cidrs") or [],
+        vip_cidrs=inputs.get("vip_cidrs") or [],
     )
 
 
@@ -987,6 +1031,10 @@ async def effective(
         applied_status=getattr(state, "applied_status", None),
         base_conf_marker=getattr(state, "base_conf_marker", None),
         drift=bool(state and rendered_hash and rendered_hash != state.applied_hash),
+        warnings=[
+            PreviewWarning(**w)
+            for w in unresolved_overlay_sources(ps.fleet, ap, _merge_ctx_for(inputs, ps))
+        ],
     )
 
 
@@ -1002,15 +1050,7 @@ async def preview(body: PreviewRequest, db: DB, current_user: CurrentUser) -> Pr
     inputs = await firewall_render_inputs(db, row)
     ps = await load_policy_set(db)
     ap = await load_appliance_policy(db, row.id)
-    ctx = MergeContext.build(
-        inputs["role_assignment"],
-        inputs["cluster_peer_cidrs"],
-        pod_cidrs=inputs["pod_cidrs"],
-        service_cidrs=inputs["service_cidrs"],
-        cp_member_count=inputs["cp_member_count"],
-        vip_configured=inputs["vip_configured"],
-        aliases=ps.aliases,
-    )
+    ctx = _merge_ctx_for(inputs, ps)
     current_body = _render_for(inputs, ps, ap)
     staged_ps, staged_ap = _apply_staged(ps, ap, body.fleet_rules, body.appliance_rules)
     staged_body = _render_for(inputs, staged_ps, staged_ap)
@@ -1028,7 +1068,10 @@ async def preview(body: PreviewRequest, db: DB, current_user: CurrentUser) -> Pr
         appliance_id=row.id,
         added=added,
         removed=removed,
-        warnings=[PreviewWarning(**w) for w in _analyze_overlay(overlay, ctx)],
+        warnings=[PreviewWarning(**w) for w in _analyze_overlay(overlay, ctx)]
+        + [
+            PreviewWarning(**w) for w in unresolved_overlay_sources(staged_ps.fleet, staged_ap, ctx)
+        ],
         upgrade_in_flight=await upgrade_in_flight(db),
         staging_id=hashlib.sha256(staging_input.encode("utf-8")).hexdigest()[:16],
     )

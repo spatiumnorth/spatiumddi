@@ -41,9 +41,10 @@ PORTS = ((), (53,), (80, 443))
 SOURCES = ("any", "cidr", "cidr6", "unresolved_alias")
 FAMILIES = ("both", "v4", "v6")
 
-# One overlay line: [ip|ip6 saddr { … }] <match> <verdict> [comment "…"]
+# One overlay line: [ip|ip6 saddr { … } | meta nfproto ipv4|ipv6] <match> <verdict>
+# [comment "…"]
 _LINE = re.compile(
-    r"^(?:ip6? saddr \{ [0-9a-f:./, ]+ \} )?"
+    r"^(?:ip6? saddr \{ [0-9a-f:./, ]+ \} |meta nfproto ipv[46] )?"
     r"(?:(?:tcp|udp) dport (?:\d+|\{ [\d, ]+ \})|meta l4proto (?:tcp|udp|icmp|ipv6-icmp))"
     r" (?:accept|drop)(?: comment \"[^\"]*\")?$"
 )
@@ -82,6 +83,8 @@ def _overlay(rules) -> list[str]:
         policy_set=PolicySet(fleet=_Policy("fleet", None, True, tuple(rules)), aliases={}),
     )
     lines = body.splitlines()
+    if _MARK not in lines:
+        return []
     i = lines.index(_MARK)
     return [ln for ln in lines[i + 1 :] if ln and not ln.startswith("#")]
 
@@ -99,6 +102,10 @@ def _shapes():
 @pytest.mark.parametrize("proto,ports,source,family,action", _shapes())
 def test_every_accepted_shape_renders_a_valid_line(proto, ports, source, family, action) -> None:
     lines = _overlay([_rule(proto, ports, source, family, action)])
+    if source == "unresolved_alias" or (source, family) == ("cidr6", "v4"):
+        # No address to match: no line, never one without a source.
+        assert lines == []
+        return
     assert lines, "an accepted rule must render something"
     for ln in lines:
         assert _LINE.match(ln), ln

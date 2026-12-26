@@ -13874,6 +13874,7 @@ export interface FirewallEffective {
   applied_status: string | null;
   base_conf_marker: string | null;
   drift: boolean;
+  warnings: FirewallPreviewWarning[];
 }
 
 export interface FirewallPreviewWarning {
