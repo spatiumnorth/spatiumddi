@@ -498,7 +498,7 @@ async def tls_cert_check(
         }
     try:
         info = await asyncio.to_thread(_fetch_cert_sync, args.host, args.port, timeout, connect_ip)
-    except (TimeoutError, OSError, ssl.SSLError) as exc:
+    except (TimeoutError, OSError, ssl.SSLError, UnicodeError) as exc:
         return {
             "host": args.host,
             "port": args.port,

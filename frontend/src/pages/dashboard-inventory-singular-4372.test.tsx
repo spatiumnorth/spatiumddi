@@ -60,6 +60,10 @@ async function strip(spaces: unknown[]): Promise<string> {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  // The permissions answer first, then the reads it allows (#6365).
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
   await act(async () => {
     await new Promise((r) => setTimeout(r, 400));
   });

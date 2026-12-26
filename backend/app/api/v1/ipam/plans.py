@@ -29,8 +29,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.permissions import require_resource_permission, user_has_permission
+from app.models.dhcp import DHCPServerGroup
 from app.models.dns import DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet, SubnetPlan
+from app.models.vlans import VLAN
 from app.services.api_token_scopes import read_only_post
 from app.services.ipam.custom_field_rules import (
     inherited_block_custom_fields,
@@ -41,6 +43,7 @@ from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.subnet_placeholders import create_placeholder_rows, has_boundary_rows
 from app.services.ipam.zone_binding import stored_zone_uuid
 from app.services.lock_order import lock_ipam_spaces, require_live_target
+from app.services.tenancy import session_scope
 
 _V4_MULTICAST = ipaddress.ip_network("224.0.0.0/4")
 _V6_MULTICAST = ipaddress.ip_network("ff00::/8")
@@ -367,6 +370,49 @@ async def _validate_tree(
                         network=n.network,
                         kind="invalid_binding",
                         message=f"dns_zone_id names a DNS zone that does not exist: {zid}",
+                    )
+                )
+
+    # 1f. ``dhcp_server_group_id`` and ``vlan_ref_id`` are foreign keys, so an
+    #     id that names no row failed the apply's flush with a 500 (#6532).
+    #     Only the nodes apply writes it on: no VLAN on a block, and nothing on
+    #     an anchored root. DHCP server groups and VLANs are install-wide, so a
+    #     tenant user is told the same for one that exists as for one that does
+    #     not.
+    tenant = session_scope(db) is not None
+    checks: tuple[tuple[str, type[DHCPServerGroup] | type[VLAN], str, bool], ...] = (
+        ("dhcp_server_group_id", DHCPServerGroup, "DHCP server group", True),
+        ("vlan_ref_id", VLAN, "VLAN", False),
+    )
+    for field, model, noun, on_blocks in checks:
+        refs: dict[uuid.UUID, list[PlanNode]] = {}
+        for n in _walk(tree):
+            raw = getattr(n, field)
+            if not raw or (n is tree and tree.existing_block_id):
+                continue
+            if n.kind != "subnet" and not on_blocks:
+                continue
+            try:
+                refs.setdefault(uuid.UUID(str(raw)), []).append(n)
+            except ValueError:
+                continue  # reported as invalid_binding above
+        if not refs:
+            continue
+        found: set[uuid.UUID] = set()
+        if not tenant:
+            found = set(
+                (await db.execute(select(model.id).where(model.id.in_(refs.keys())))).scalars()
+            )
+        for ref_id, nodes in refs.items():
+            if ref_id in found:
+                continue
+            for n in nodes:
+                conflicts.append(
+                    ValidationConflict(
+                        node_id=n.id,
+                        network=n.network,
+                        kind="invalid_binding",
+                        message=f"{field} names a {noun} that does not exist: {ref_id}",
                     )
                 )
 
@@ -932,6 +978,8 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
             # Same rule validation applies (#505, #2984); a conflict here
             # means validation was bypassed, so it stays a hard refusal.
             gateway = node.gateway or None
+            # The tag comes from the VLAN, as on subnet create / update (#6533).
+            vlan = await db.get(VLAN, uuid.UUID(node.vlan_ref_id)) if node.vlan_ref_id else None
             gw_problem = gateway_problem(
                 gateway, node_net, reject_reserved=has_boundary_rows(node_net, node_kind)
             )
@@ -956,7 +1004,8 @@ async def apply_plan(plan_id: uuid.UUID, current_user: CurrentUser, db: DB) -> A
                     uuid.UUID(node.dhcp_server_group_id) if node.dhcp_server_group_id else None
                 ),
                 dhcp_inherit_settings=not dhcp_explicit,
-                vlan_ref_id=(uuid.UUID(node.vlan_ref_id) if node.vlan_ref_id else None),
+                vlan_ref_id=vlan.id if vlan else None,
+                vlan_id=vlan.vlan_id if vlan else None,
                 gateway=gateway,
             )
             db.add(subnet)

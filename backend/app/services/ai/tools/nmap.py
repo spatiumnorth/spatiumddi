@@ -149,7 +149,9 @@ class GetNmapScanResultsArgs(BaseModel):
     description=(
         "Return full results for one nmap scan: alive / down state, "
         "every port + state + service / version, OS guess + accuracy, "
-        "and a tail of the raw stdout. Use this after "
+        "for a range scan the host list and nmap's up / down / total "
+        "address counts (``host_counts``; ``hosts`` lists no silent "
+        "address), and a tail of the raw stdout. Use this after "
         "``list_nmap_scans`` finds a scan id, or after a "
         "``propose_run_nmap_scan`` proposal has been applied and "
         "completed (poll until ``status == 'completed'``)."
@@ -189,6 +191,8 @@ async def get_nmap_scan_results(
         "ports": summary.get("ports") or [],
         "os": summary.get("os"),
         "hosts": summary.get("hosts"),  # populated for CIDR scans
+        # Null for an older or unfinished scan: how much was probed is unknown.
+        "host_counts": summary.get("host_counts"),
         "stdout_tail": stdout[-_STDOUT_TAIL_CHARS:] if stdout else None,
         "stdout_truncated": len(stdout) > _STDOUT_TAIL_CHARS,
     }

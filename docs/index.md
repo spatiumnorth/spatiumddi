@@ -174,7 +174,7 @@ description: SpatiumDDI documentation — setup, architecture, feature specs, de
     </a>
     <a class="idx-card" href="features/COPILOT.html">
       <span class="idx-card-title">Operator Copilot</span>
-      <span class="idx-card-desc">Provider failover, tool registry, MCP endpoint, chat surface and token caps</span>
+      <span class="idx-card-desc">Provider failover, tool registry, MCP endpoint, chat surface and token usage</span>
     </a>
     <a class="idx-card" href="features/E911.html">
       <span class="idx-card-title">E911 Dispatchable Location</span>
