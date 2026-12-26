@@ -2580,8 +2580,12 @@ Saving a template checks the editor's rights on what it names, changes
 or removes: zones, server groups, DDNS settings and child layout (see
 ``docs/PERMISSIONS.md``).
 Block templates with ``child_layout`` carve sub-subnets sequentially
-on apply (and on create); idempotent — sub-subnets already at a
-target CIDR are skipped. Admin → Platform → IPAM Templates page
+on apply (and on create); idempotent — a child is skipped when the
+block already holds a subnet at its CIDR, or the same template carved
+one there that another block holds now. A child that overlaps any other
+live subnet of the IP space, under whichever block, is refused (`422`)
+as New Subnet would refuse it (#6623): nothing is created, and
+Reapply to all skips that block with the reason. Admin → Platform → IPAM Templates page
 with list + tabbed editor (General / Tags + CFs + DNS-DHCP / DDNS /
 Child layout). New `manage_ipam_templates` permission seeded into
 the IPAM Editor builtin role.

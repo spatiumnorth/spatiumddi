@@ -15,8 +15,10 @@ Apply policy:
 
 For ``applies_to='block'`` templates with a non-null ``child_layout``,
 ``carve_children`` walks the layout list and creates one Subnet per
-child entry under the block. Idempotent — children already at a
-target CIDR are left alone.
+child entry under the block. Idempotent — a child is left alone when the
+block already holds a subnet at its CIDR, or the template's own earlier
+carve is at that CIDR elsewhere. A child that overlaps any other live
+subnet of the IP space is refused.
 """
 
 from __future__ import annotations
@@ -27,7 +29,9 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
 
+from sqlalchemy import cast as sql_cast
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import CIDR
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.json_equality import json_equal
@@ -374,7 +378,7 @@ def apply_template_on_create_subnet(template: IPAMTemplate, body: Any) -> None:
 class CarvedChild:
     cidr: str
     name: str
-    skipped: bool  # True if a Subnet at this CIDR already existed
+    skipped: bool  # True if this child was already there
 
 
 def _render_child_name(
@@ -430,16 +434,23 @@ def _validate_child_layout(layout: dict[str, Any], parent_prefix: int) -> list[d
     return cleaned
 
 
-async def _existing_subnets_under_block(db: AsyncSession, block: IPBlock) -> set[str]:
+async def _live_subnets_in_range(
+    db: AsyncSession, block: IPBlock
+) -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, uuid.UUID, uuid.UUID | None]]:
+    """``(network, block_id, applied_template_id)`` of every live subnet of
+    the space that overlaps ``block``, whichever block it sits under."""
     rows = (
         await db.execute(
-            select(Subnet.network).where(
-                Subnet.block_id == block.id,
+            select(Subnet.network, Subnet.block_id, Subnet.applied_template_id)
+            .where(
+                Subnet.space_id == block.space_id,
                 Subnet.deleted_at.is_(None),
+                Subnet.network.op("&&")(sql_cast(str(block.network), CIDR)),
             )
+            .order_by(Subnet.network, Subnet.id)
         )
     ).all()
-    return {str(r[0]) for r in rows}
+    return [(ipaddress.ip_network(str(n), strict=False), b, t) for n, b, t in rows]
 
 
 async def carve_children(
@@ -448,7 +459,10 @@ async def carve_children(
     block: IPBlock,
 ) -> list[CarvedChild]:
     """Carve sub-subnets per ``template.child_layout``. Idempotent —
-    skips any CIDR that already has a Subnet under this block.
+    skips a CIDR that already has a subnet under this block, or that the
+    template carved earlier and another block holds now. Any other overlap
+    with a live subnet of the space raises :class:`TemplateError`, the rule
+    of New Subnet (#6623).
 
     Children are carved sequentially: the layout consumes blocks of
     each child's prefix size starting at the block's network address.
@@ -461,8 +475,12 @@ async def carve_children(
 
     parent_net = ipaddress.ip_network(str(block.network), strict=False)
     spec = _validate_child_layout(template.child_layout, parent_net.prefixlen)
-    existing = await _existing_subnets_under_block(db, block)
-    existing_nets = [ipaddress.ip_network(c, strict=False) for c in existing]
+    in_range = await _live_subnets_in_range(db, block)
+    own_block = [net for net, block_id, _ in in_range if block_id == block.id]
+    # Already there: any subnet of this block, or one this template carved
+    # that sits elsewhere now (a child block took it over) or still sits on
+    # the parent a new block is about to take it from.
+    existing = set(own_block) | {net for net, _, tid in in_range if tid == template.id}
     results: list[CarvedChild] = []
 
     cursor = int(parent_net.network_address)
@@ -495,18 +513,24 @@ async def carve_children(
             else ""
         )
         cursor = aligned + size
-        if cidr in existing:
+        if child_net in existing:
             results.append(CarvedChild(cidr=cidr, name=rendered_name, skipped=True))
             continue
         # Idempotency is exact-CIDR above; also refuse to carve into a
         # *different* subnet that already overlaps this range rather than
         # silently creating an overlap the model has no DB constraint to
         # catch (#494).
-        clash = next((n for n in existing_nets if n.overlaps(child_net)), None)
+        clash = next((n for n in own_block if n.overlaps(child_net)), None)
         if clash is not None:
             raise TemplateError(
                 f"child_layout child /{prefix} at {cidr} overlaps existing "
                 f"subnet {clash} under block {block.network}."
+            )
+        clash = next((n for n, _, _ in in_range if n.overlaps(child_net)), None)
+        if clash is not None:
+            raise TemplateError(
+                f"child_layout child /{prefix} at {cidr} overlaps existing "
+                f"subnet {clash} in this IP space."
             )
         # A hold keeps its range for a future project; carving a subnet into
         # it would only fail later, at the hold's Convert (#5831).
@@ -530,7 +554,6 @@ async def carve_children(
             kind=_subnet_kind(child_net),
         )
         db.add(sub)
-        existing_nets.append(child_net)
         results.append(CarvedChild(cidr=cidr, name=rendered_name, skipped=False))
 
     return results

@@ -6750,8 +6750,9 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
     await db.flush()
 
     # If the template carries a child_layout, carve sub-subnets into
-    # the new block. Idempotent — sub-subnets already at a target
-    # CIDR are skipped (none should exist on a fresh create).
+    # the new block. A child that overlaps a live subnet anywhere in the
+    # space is refused (#6623); one the template carved earlier at the
+    # same CIDR is skipped.
     carved_children: list[dict[str, Any]] = []
     if template_id is not None:
         from app.services.ipam.templates import (  # noqa: PLC0415
