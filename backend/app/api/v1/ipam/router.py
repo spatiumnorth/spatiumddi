@@ -17,7 +17,14 @@ from typing import Annotated, Any, Literal, NamedTuple, cast
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    Field,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import String, asc, desc, func, or_, select, text, tuple_
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import delete as sa_delete
@@ -4889,6 +4896,15 @@ def _validate_ddns_policy_optional(v: str | None) -> str | None:
     return v
 
 
+def _no_zone_index(values: list[str] | None) -> list[str] | None:
+    """A subnet's resolvers reach router advertisements as written, so an
+    address with a zone index is refused (see ``app.core.address_text``)."""
+    for value in values or []:
+        if "%" in value:
+            raise ValueError(f"{value!r}: a zone index (%...) is not accepted here")
+    return values
+
+
 class IPSpaceCreate(BaseModel):
     name: str
     # Tenant that owns the space (#4263). A tenant user's spaces always belong
@@ -5235,7 +5251,7 @@ class SubnetCreate(BaseModel):
     # (spatiumddi#1066).
     dns_group_id: uuid.UUID | None = None
     skip_reverse_zone: bool = False
-    dns_servers: list[str] | None = None
+    dns_servers: Annotated[list[str] | None, AfterValidator(_no_zone_index)] = None
     domain_name: str | None = None
     tags: dict[str, Any] = {}
     custom_fields: dict[str, Any] = {}
@@ -5414,7 +5430,7 @@ class SubnetUpdate(BaseModel):
     vlan_ref_id: uuid.UUID | None = None
     gateway: str | None = None
     status: str | None = None
-    dns_servers: list[str] | None = None
+    dns_servers: Annotated[list[str] | None, AfterValidator(_no_zone_index)] = None
     domain_name: str | None = None
     tags: dict[str, Any] | None = None
     custom_fields: dict[str, Any] | None = None
