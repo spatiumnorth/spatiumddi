@@ -12591,6 +12591,10 @@ async def update_address(
     # dns_zone_id that was actually sent (vs omitted, which means "keep").
     zone_cleared = dns_zone_explicit and not body.dns_zone_id
     hostname_cleared = "hostname" in changes and not ip.hostname
+    # #6621 — a status set to "orphan" here leaves DNS as Delete does.
+    orphaning = old_status != "orphan" and ip.status == "orphan"
+    if subnet and orphaning:
+        await _withdraw_aliases(db, current_user, ip)
     if subnet and (hostname_cleared or zone_cleared):
         # Clearing the hostname OR explicitly picking "None" removes the IP's
         # DNS presence. Route through "delete" — an "update" with zone_id=None
@@ -12611,6 +12615,8 @@ async def update_address(
             # the address again brings them back under the new name.
             await _withdraw_aliases(db, current_user, ip)
             await _sync_dns_record(db, ip, subnet, action="delete")
+    elif subnet and orphaning:
+        await _sync_dns_record(db, ip, subnet, action="delete", marking_orphan=True)
     elif (
         subnet
         and old_status == "available"

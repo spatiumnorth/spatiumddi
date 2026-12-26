@@ -685,6 +685,12 @@ def forward_zone_ids_in_order(
     return ordered
 
 
+# Address statuses IPAM never publishes DNS for: the subnet's own network and
+# broadcast rows, and a deleted address kept as ``orphan``. The drift check
+# calls a record of one stale; the address import writes none (#6621).
+NO_DNS_STATUSES = frozenset({"network", "broadcast", "orphan"})
+
+
 async def address_own_forward_zone_id(db: AsyncSession, ip: IPAddress) -> uuid.UUID | None:
     """The address's own forward zone, when it has one that still exists.
 
@@ -1224,7 +1230,7 @@ async def compute_subnet_dns_drift(
         # A blank or whitespace-only name is no name: its records are stale
         # (offered for deletion), never an update to a blank owner.
         if (
-            ip.status in ("network", "broadcast", "orphan")
+            ip.status in NO_DNS_STATUSES
             or ip.hostname is None
             or not ip.hostname.strip()
             or dns_suppressed
@@ -1249,7 +1255,7 @@ async def compute_subnet_dns_drift(
                         ip_id=ip.id,
                         blank_name_host_record=(
                             blank_name
-                            and ip.status not in ("network", "broadcast", "orphan")
+                            and ip.status not in NO_DNS_STATUSES
                             and not dns_suppressed
                             and not r.ip_alias
                             and r.record_type in ("A", "AAAA", "PTR")

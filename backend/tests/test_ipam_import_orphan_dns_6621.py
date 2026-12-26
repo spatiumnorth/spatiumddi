@@ -1,0 +1,189 @@
+"""#6621 -- an address import publishes no DNS for a deleted (orphan) address."""
+
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.v1.ipam.router import IPAddressUpdate, update_address
+from app.core.security import hash_password
+from app.models.auth import User
+from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.ipam_io import (
+    commit_address_import,
+    export_subtree,
+    parse_payload,
+    preview_address_import,
+)
+
+ADDR = "10.0.62.10"
+LIVE = "10.0.62.20"
+
+
+async def _world(db: AsyncSession, tag: str):
+    g = DNSServerGroup(name=f"g-{tag}", description="")
+    db.add(g)
+    await db.flush()
+    zone = DNSZone(group_id=g.id, name=f"z-{tag}.test.", kind="forward")
+    rev = DNSZone(group_id=g.id, name="62.0.10.in-addr.arpa.", kind="reverse")
+    db.add_all([zone, rev])
+    space = IPSpace(name=f"sp-{tag}", description="")
+    db.add(space)
+    await db.flush()
+    block = IPBlock(space_id=space.id, network="10.0.0.0/16", name="b")
+    db.add(block)
+    await db.flush()
+    subnet = Subnet(
+        space_id=space.id,
+        block_id=block.id,
+        network="10.0.62.0/24",
+        name="n",
+        total_ips=254,
+        dns_inherit_settings=False,
+        dns_group_ids=[str(g.id)],
+        dns_zone_id=str(zone.id),
+    )
+    db.add(subnet)
+    user = User(
+        username=f"u{tag}",
+        email=f"{tag}@example.com",
+        display_name="U",
+        hashed_password=hash_password("x" * 10),
+        is_superadmin=True,
+    )
+    db.add(user)
+    await db.flush()
+    return space, subnet, zone, user
+
+
+async def _import(db: AsyncSession, user: User, subnet: Subnet, csv: str, strategy="overwrite"):
+    return await commit_address_import(
+        db,
+        parse_payload(csv.encode(), "x.csv", None),
+        current_user=user,
+        subnet_id=subnet.id,
+        strategy=strategy,
+    )
+
+
+async def _row(db: AsyncSession, address: str) -> IPAddress:
+    return (await db.execute(select(IPAddress).where(IPAddress.address == address))).scalar_one()
+
+
+async def _types(db: AsyncSession, address: str) -> list[str]:
+    ip = await _row(db, address)
+    res = await db.execute(select(DNSRecord.record_type).where(DNSRecord.ip_address_id == ip.id))
+    return sorted(res.scalars().all())
+
+
+async def _allocated_with_alias(db: AsyncSession, user: User, subnet: Subnet, zone: DNSZone):
+    await _import(db, user, subnet, f"address,hostname\n{ADDR},web\n")
+    ip = await _row(db, ADDR)
+    db.add(
+        DNSRecord(
+            zone_id=zone.id,
+            name="www",
+            fqdn=f"www.{zone.name}",
+            record_type="CNAME",
+            value=f"web.{zone.name}",
+            auto_generated=True,
+            ip_alias=True,
+            ip_address_id=ip.id,
+        )
+    )
+    await db.flush()
+    assert await _types(db, ADDR) == ["A", "CNAME", "PTR"]
+
+
+def _withheld(result) -> list[str]:
+    return [e for e in result.errors if "without DNS records" in e]
+
+
+@pytest.mark.asyncio
+async def test_reimport_of_export_leaves_orphan_out_of_dns(db_session: AsyncSession) -> None:
+    space, subnet, _, user = await _world(db_session, "rt")
+    db_session.add_all(
+        [
+            IPAddress(subnet_id=subnet.id, address=ADDR, status="orphan", hostname="web"),
+            IPAddress(subnet_id=subnet.id, address=LIVE, status="allocated", hostname="web"),
+        ]
+    )
+    await db_session.flush()
+    data, _, _ = await export_subtree(
+        db_session, space_id=space.id, format="csv", include_addresses=True
+    )
+    parsed = parse_payload(data, "rt.csv", None)
+    preview = await preview_address_import(
+        db_session, parsed, subnet_id=subnet.id, strategy="overwrite"
+    )
+    flagged = [r.network for r in preview.updates if "dns_warning" in r.details]
+    assert flagged == [ADDR]
+
+    result = await commit_address_import(
+        db_session, parsed, current_user=user, subnet_id=subnet.id, strategy="overwrite"
+    )
+
+    assert result.updated == 2, result.errors
+    assert await _types(db_session, ADDR) == []
+    assert await _types(db_session, LIVE) == ["A", "PTR"]
+    assert result.dns_synced == 1
+    assert _withheld(result) == result.errors
+    assert result.errors[0].startswith("1 address(es)")
+
+
+@pytest.mark.asyncio
+async def test_new_orphan_row_has_no_records_and_restore_publishes(
+    db_session: AsyncSession,
+) -> None:
+    _, subnet, zone, user = await _world(db_session, "new")
+    result = await _import(
+        db_session,
+        user,
+        subnet,
+        f"address,hostname,status\n{ADDR},web,orphan\n{LIVE},web2,allocated\n",
+        strategy="fail",
+    )
+    assert result.created == 2 and result.dns_synced == 1, result.errors
+    assert await _types(db_session, ADDR) == []
+    assert await _types(db_session, LIVE) == ["A", "PTR"]
+    assert len(_withheld(result)) == 1
+    ip = await _row(db_session, ADDR)
+    assert ip.forward_zone_id == zone.id
+
+    await update_address(ip.id, IPAddressUpdate(status="allocated"), user, db_session)
+    assert await _types(db_session, ADDR) == ["A", "PTR"]
+
+
+@pytest.mark.asyncio
+async def test_change_to_orphan_withdraws_and_back_republishes(db_session: AsyncSession) -> None:
+    _, subnet, zone, user = await _world(db_session, "wd")
+    await _allocated_with_alias(db_session, user, subnet, zone)
+
+    result = await _import(db_session, user, subnet, f"address,status\n{ADDR},orphan\n")
+    assert result.updated == 1
+    assert await _types(db_session, ADDR) == []
+    assert len(_withheld(result)) == 1
+
+    # A second pass over the orphan changes nothing.
+    await _import(db_session, user, subnet, f"address,hostname,status\n{ADDR},web,orphan\n")
+    assert await _types(db_session, ADDR) == []
+
+    result = await _import(db_session, user, subnet, f"address,status\n{ADDR},allocated\n")
+    assert result.errors == []
+    assert result.dns_synced == 1
+    assert await _types(db_session, ADDR) == ["A", "CNAME", "PTR"]
+
+
+@pytest.mark.asyncio
+async def test_put_status_orphan_takes_records_out(db_session: AsyncSession) -> None:
+    _, subnet, zone, user = await _world(db_session, "put")
+    await _allocated_with_alias(db_session, user, subnet, zone)
+    ip = await _row(db_session, ADDR)
+
+    await update_address(ip.id, IPAddressUpdate(status="orphan"), user, db_session)
+    assert await _types(db_session, ADDR) == []
+
+    await update_address(ip.id, IPAddressUpdate(status="allocated"), user, db_session)
+    assert await _types(db_session, ADDR) == ["A", "CNAME", "PTR"]
