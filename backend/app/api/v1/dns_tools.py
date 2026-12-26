@@ -25,7 +25,7 @@ from app.api.deps import CurrentUser
 from app.api.token_binding import honours_token_binding
 from app.core.permissions import require_route_types
 from app.services.api_token_scopes import token_write
-from app.services.nettools.schemas import assert_target_allowed
+from app.services.nettools.schemas import assert_resolver_ip
 
 # Route templates relative to the ``/dns`` mount, as the DNS router's map.
 _DNS_TOOLS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
@@ -96,7 +96,7 @@ class PropagationCheckRequest(BaseModel):
         """
         if v is None:
             return v
-        return [assert_target_allowed(entry.strip()) for entry in v]
+        return [assert_resolver_ip(entry.strip()) for entry in v]
 
     @field_validator("record_type")
     @classmethod

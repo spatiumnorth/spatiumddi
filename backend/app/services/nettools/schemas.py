@@ -214,6 +214,18 @@ def assert_target_allowed(value: str) -> str:
     return host
 
 
+def assert_resolver_ip(value: str) -> str:
+    """:func:`assert_target_allowed` for a DNS resolver, which must also be an
+    IP address: dnspython raises on a host name, which would answer 500 (#6518).
+    """
+    host = assert_target_allowed(value)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        raise ValueError(f"resolver {host!r} is not an IP address") from None
+    return host
+
+
 def validate_host_or_cidr(value: str) -> str:
     """Like :func:`validate_host` but also accepts a CIDR (for traceroute /
     ping where the operator may target a network address). Falls back to
@@ -507,7 +519,7 @@ class PropagationRequest(BaseModel):
         # Each resolver is a target the server sends DNS queries to →
         # SSRF denylist so a resolver can't be pointed at loopback /
         # metadata.
-        return [assert_target_allowed(ip) for ip in v]
+        return [assert_resolver_ip(ip) for ip in v]
 
 
 # ── MAC vendor lookup (reuses services/oui) ─────────────────────────
@@ -580,6 +592,7 @@ __all__ = [
     "TlsCertRequest",
     "TlsCertResult",
     "WhoisRequest",
+    "assert_resolver_ip",
     "assert_target_allowed",
     "is_blocked_target",
     "resolve_checked_target",

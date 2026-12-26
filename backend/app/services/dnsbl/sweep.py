@@ -153,17 +153,43 @@ async def derive_candidates(db: AsyncSession) -> dict[str, str]:
     return out
 
 
+def resolver_list_error(resolvers: list[str] | None) -> str | None:
+    """Why dnspython refuses a stored resolver list, or ``None`` if it takes it.
+
+    The settings accept IP addresses only, but a list stored before that (#6518)
+    must read as an error of the check, not as a server error.
+    """
+    if not resolvers:
+        return None
+    try:
+        import dns.resolver  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 — check_one reports the missing library
+        return None
+    rt = dns.resolver.Resolver(configure=False)
+    bad: list[str] = []
+    for entry in resolvers:
+        try:
+            rt.nameservers = [entry]
+        except ValueError:
+            bad.append(repr(entry))
+    if not bad:
+        return None
+    return f"DNSBL resolver list holds an entry that is not an IP address: {', '.join(bad)}"
+
+
 def build_resolver(resolvers: list[str] | None = None) -> Any:
     """Construct ONE ``dns.asyncresolver.Resolver`` for reuse across a sweep.
 
-    Returns ``None`` if dnspython is unavailable (``check_one`` then reports
-    the ``dnspython unavailable`` error). Built once per ``run_sweep`` /
+    Returns ``None`` if dnspython is unavailable or refuses the list
+    (``check_one`` then reports which). Built once per ``run_sweep`` /
     ``check_ip_now`` and threaded into every ``check_one`` so we don't pay
     ``configure=True`` (``/etc/resolv.conf`` parse) per (ip, list) lookup.
     """
     try:
         import dns.asyncresolver  # noqa: PLC0415
     except Exception:  # noqa: BLE001 — dnspython missing / import error
+        return None
+    if resolver_list_error(resolvers):
         return None
     rt = dns.asyncresolver.Resolver(configure=not resolvers)
     if resolvers:
@@ -192,6 +218,10 @@ async def check_one(
         return CheckResult(error="dnspython unavailable")
 
     qname = dnsbl_query_name(ip, list_row.zone_suffix)
+
+    bad_resolvers = resolver_list_error(resolvers)
+    if bad_resolvers:
+        return CheckResult(error=bad_resolvers)
 
     rt = resolver if resolver is not None else build_resolver(resolvers)
     if rt is None:
@@ -417,4 +447,8 @@ async def check_ip_now(
         if res.listed and res.error is None:
             listed += 1
     await db.commit()
+    bad_resolvers = resolver_list_error(resolvers)
+    if bad_resolvers:
+        # Each list's row holds the same text; nothing was asked.
+        return {"ip": ip, "checked": 0, "listed": 0, "source": source, "error": bad_resolvers}
     return {"ip": ip, "checked": checked, "listed": listed, "source": source}
