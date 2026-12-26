@@ -88,9 +88,9 @@ def _pg_env_from_url(url: str) -> tuple[dict[str, str], str]:
     sanitised = url.replace("+asyncpg", "").replace("+psycopg2", "")
     parsed = urlparse(sanitised)
     if not parsed.hostname:
-        raise BackupArchiveError(f"could not parse host from database URL: {url!r}")
+        raise BackupArchiveError("could not parse host from the database URL")
     if not parsed.path or parsed.path == "/":
-        raise BackupArchiveError(f"could not parse dbname from database URL: {url!r}")
+        raise BackupArchiveError("could not parse dbname from the database URL")
     dbname = parsed.path.lstrip("/")
     env: dict[str, str] = {
         "PGHOST": parsed.hostname,

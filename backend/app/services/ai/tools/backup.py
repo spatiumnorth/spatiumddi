@@ -389,7 +389,8 @@ class FindRestoreDrillsArgs(BaseModel):
             "Filter by verdict. 'failed' means the archive did not "
             "survive a test restore (a real finding). 'error' means the "
             "drill could not run at all and says nothing about the "
-            "archive."
+            "archive; 'cannot_drill' that this destination cannot be "
+            "drilled as things are set up."
         ),
     )
     failed_only: bool = Field(

@@ -1,0 +1,4 @@
+### Fixed
+
+- **A restore drill replays the archive under a temporary database account of its own**, which owns the throwaway database and nothing else, and plain-format dumps are replayed (in a drill and in a restore) with `psql`'s backslash commands turned off. Docker Compose, the appliance and the Helm chart's databases need nothing; on an **external PostgreSQL**, drills need the application's role to be a superuser, or to have `CREATEDB` and `CREATEROLE` on PostgreSQL 16 or later (`ALTER ROLE <user> CREATEDB CREATEROLE;`). Without that they stop, say why, and the destination reads as unverified.
+- **A restore that fails or is refused is now recorded in the audit log** (`backup_restore_failed`), with who asked, where the archive came from, its name, size and SHA-256, and the reason. A restore also no longer commits a plain dump that breaks off inside a comment or a string, and says so when a dump's script ends the restore's transaction itself.
