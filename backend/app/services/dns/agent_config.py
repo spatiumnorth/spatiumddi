@@ -37,6 +37,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.types import UserDefinedType
 
 from app.config import settings
+from app.core.address_text import parse_address
 from app.core.blocklist_names import max_rendered_length, render_name
 from app.core.crypto import decrypt_str
 from app.core.dns_names import MAX_NAME_LEN
@@ -256,7 +257,7 @@ def _entry_dict(
         "target": target,
         "is_wildcard": is_wildcard,
     }
-    if block_mode == "sinkhole" and sinkhole_ip:
+    if block_mode == "sinkhole" and sinkhole_ip and "%" not in sinkhole_ip:
         out["sinkhole_ip"] = sinkhole_ip
     return out
 
@@ -354,6 +355,41 @@ def _key_name_norm(name: str) -> str:
 _Bind9RefusedPrefixes = Literal["keep", "network", "drop"]
 
 
+def _zone_index_ok(text: str) -> bool:
+    """Whether a ``masters`` / ``forwarders`` / ``also-notify`` entry may ship.
+
+    Only the zone index is judged: an entry without one is as it was. These
+    name servers to talk to, so a link-local address may carry an interface
+    name (``address_text``); anything else after a ``%`` leaves the entry out.
+    """
+    if "%" not in text:
+        return True
+    tokens = text.split()
+    if not tokens or any("%" in t for t in tokens[1:]):
+        return False
+    try:
+        parse_address(tokens[0].partition("@")[0], zone_ok=True)
+    except ValueError:
+        return False
+    # Nothing may follow but ``port <n>`` / ``key <name>``.
+    rest = tokens[1:]
+    return not rest or (len(rest) % 2 == 0 and set(rest[::2]) <= {"port", "key"})
+
+
+def _drop_bad_server_entries(elements: Any, *, where: str) -> Any:
+    """``elements`` without any server entry whose zone index is not usable.
+    Returns the original object when nothing is dropped (ETag unchanged)."""
+    if not isinstance(elements, list):
+        return elements
+    kept = []
+    for el in elements:
+        if _zone_index_ok(str(el)):
+            kept.append(el)
+        else:
+            logger.warning("dns_bundle_entry_dropped_zone_index", where=where, value=str(el)[:80])
+    return elements if len(kept) == len(elements) else kept
+
+
 def _drop_undefined_key_refs(
     elements: Any,
     known_keys: frozenset[str],
@@ -422,7 +458,18 @@ def _drop_undefined_key_refs(
         name = key_reference(text)
         acl = is_name_reference(text) if known_acls is not None else None
         network = bind9_refused_prefix(text) if bind9_refused_prefixes != "keep" else None
-        if name is not None and _key_name_norm(name) not in known_keys:
+        # A list that matches clients (an ACL's entries too) takes no zone
+        # index; ``also-notify`` names servers. A prefix shipped as its
+        # network below has already lost the index with its host bits.
+        names_servers = where.startswith(("options.", "zone:")) and where.endswith("also_notify")
+        zoned = (
+            "%" in text
+            and not (names_servers and _zone_index_ok(text))
+            and not (bind9_refused_prefixes == "network" and network and "%" not in str(network))
+        )
+        if zoned:
+            logger.warning("dns_bundle_entry_dropped_zone_index", where=where, value=text[:80])
+        elif name is not None and _key_name_norm(name) not in known_keys:
             logger.warning("dns_bundle_entry_dropped_undefined_key", where=where, key=name)
         elif acl is not None and known_acls is not None and acl not in known_acls:
             logger.warning("dns_bundle_entry_dropped_undefined_acl", where=where, acl=acl)
@@ -584,6 +631,14 @@ def _safe_update_acl(zone_id: Any, entries: list[dict[str, Any]]) -> list[dict[s
     """
     kept: list[dict[str, Any]] = []
     for index, entry in enumerate(entries):
+        if entry.get("match_kind") == "ip" and "%" in str(entry.get("ip_cidr") or ""):
+            # A source address goes into ``allow-update`` as it stands.
+            logger.warning(
+                "dns_update_acl_entry_dropped_zone_index",
+                zone_id=str(zone_id),
+                value=str(entry.get("ip_cidr"))[:80],
+            )
+            continue
         if entry.get("match_kind") != "tsig_key" or not entry.get("tsig_key_name"):
             # Never reaches an ``update-policy`` rule (the agent skips it), so
             # its fields cannot break the config — and dropping a ``deny``
@@ -1905,6 +1960,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     refused_notify: _Bind9RefusedPrefixes = "drop" if bind9 else "keep"
     for a in acls_block:
         entries: list[dict[str, Any]] = []
+        widened = False
         for e in a["entries"]:
             value = _drop_undefined_key_refs(
                 [e["value"]],
@@ -1914,7 +1970,11 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             )
             if value:
                 entries.append({**e, "value": value[0]})
-        a["entries"] = entries
+            elif "%" in str(e["value"]) and (e.get("negate") or str(e["value"]).startswith("!")):
+                widened = True
+        # Without a negated entry the ACL would admit more: an empty one
+        # renders ``none``.
+        a["entries"] = [] if widened else entries
     for ve in views_block:
         for f in ("match_clients", "match_destinations", "allow_query", "allow_query_cache"):
             ve[f] = _drop_undefined_key_refs(
@@ -1936,7 +1996,15 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
             )
 
+    if "forwarders" in options_block:
+        options_block["forwarders"] = _drop_bad_server_entries(
+            options_block["forwarders"], where="options.forwarders"
+        )
+
     def _drop_zone_refs(zp: dict[str, Any]) -> dict[str, Any]:
+        for f in ("masters", "forwarders"):
+            if f in zp:
+                zp[f] = _drop_bad_server_entries(zp[f], where=f"zone:{zp['name']}.{f}")
         for f in ("allow_query", "allow_transfer", "also_notify"):
             zp[f] = _drop_undefined_key_refs(
                 zp.get(f),

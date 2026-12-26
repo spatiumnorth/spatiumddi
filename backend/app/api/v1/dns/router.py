@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import ipaddress
 import json
 import re
 import uuid
@@ -56,6 +55,7 @@ from app.api.pagination import (
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
 from app.api.v1._common import WinRMSettings, verify_tls_from_blob, winrm_settings_from_blob
 from app.config import settings
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import (
     appliance_channel,
     collect_wake,
@@ -1827,7 +1827,8 @@ def resolved_zone_kind(name: str, kind: str | None, zone_type: str) -> str:
 
 def _validate_masters_format(v: list[str] | None) -> list[str]:
     """Validate each ``masters`` entry is a bare IP or ``ip@port`` — the only
-    shapes the BIND9 ``masters { ... };`` renderer accepts. Rejects anything
+    shapes the BIND9 ``masters { ... };`` renderer accepts; a zone index
+    (``%eth0``) only on a link-local address. Rejects anything
     carrying named-config metacharacters (``;`` ``{`` ``}`` whitespace, etc.)
     so a crafted value can't be injected into the rendered server config
     (issue #336 — config-injection hardening)."""
@@ -1838,10 +1839,11 @@ def _validate_masters_format(v: list[str] | None) -> list[str]:
             continue
         host, sep, port = entry.partition("@")
         try:
-            ipaddress.ip_address(host)
+            parse_address(host, zone_ok=True)
         except ValueError as exc:
+            reason = f": {exc}" if "%" in host else ""
             raise ValueError(
-                f"master {entry!r} must be a bare IPv4/IPv6 address (optionally 'ip@port')"
+                f"master {entry!r} must be a bare IPv4/IPv6 address (optionally 'ip@port'){reason}"
             ) from exc
         if sep and (not (port.isascii() and port.isdigit()) or not (1 <= int(port) <= 65535)):
             raise ValueError(f"master {entry!r}: port must be an integer in 1..65535")
@@ -8607,7 +8609,7 @@ class UpdateAclEntryIn(BaseModel):
             try:
                 # Normalise + validate. strict=False accepts host bits set
                 # (a bare host becomes /32 or /128).
-                self.ip_cidr = str(ipaddress.ip_network(self.ip_cidr, strict=False))
+                self.ip_cidr = str(parse_network(self.ip_cidr))
             except ValueError as exc:
                 raise ValueError(f"invalid ip_cidr: {exc}") from exc
         return self

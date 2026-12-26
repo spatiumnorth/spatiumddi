@@ -50,6 +50,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.core.address_text import parse_address, parse_interface, parse_network
+
 #: How long the host waits for the control plane to confirm an apply
 #: before it restores the previous profiles. Long enough for NM to bring a
 #: link up and for one heartbeat (long-poll included) to get through; short
@@ -340,7 +342,7 @@ def _validate_address(text: Any, where: str) -> str:
             f"{where}: {text!r} is not an address with a prefix length, e.g. 10.9.0.2/24"
         )
     try:
-        iface = ipaddress.ip_interface(text.strip())
+        iface = parse_interface(text.strip())
     except ValueError as exc:
         raise NetifError(f"{where}: {text!r} is not a valid address ({exc})") from exc
     ip = iface.ip
@@ -371,7 +373,7 @@ def _validate_route(raw: Any, where: str, addresses: list[str]) -> dict[str, Any
     dest_text = str(raw.get("destination") or "").strip()
     gw_text = str(raw.get("gateway") or "").strip()
     try:
-        dest = ipaddress.ip_network(dest_text, strict=False)
+        dest = parse_network(dest_text)
     except ValueError as exc:
         raise NetifError(f"{where}: {dest_text!r} is not a valid destination network") from exc
     if dest.prefixlen == 0:
@@ -385,7 +387,7 @@ def _validate_route(raw: Any, where: str, addresses: list[str]) -> dict[str, Any
     if not gw_text:
         raise NetifError(f"{where}: a gateway is required for the route to {dest}")
     try:
-        gw = ipaddress.ip_address(gw_text)
+        gw = parse_address(gw_text)
     except ValueError as exc:
         raise NetifError(f"{where}: {gw_text!r} is not a valid gateway address") from exc
     if gw.version != dest.version:
