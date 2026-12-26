@@ -13955,6 +13955,32 @@ export function ConfirmDestroyModal({
   );
 }
 
+// ─── What a bulk delete names ───────────────────────────────────────────────
+
+const NAMED_IN_CONFIRM = 5;
+
+/** The networks behind a selection's ``subnet:<id>`` / ``block:<id>`` keys. */
+function networksByKey(
+  subnets: Subnet[],
+  blocks: IPBlock[],
+): Map<string, string> {
+  return new Map([
+    ...subnets.map((s) => [`subnet:${s.id}`, s.network] as const),
+    ...blocks.map((b) => [`block:${b.id}`, b.network] as const),
+  ]);
+}
+
+/** The sentence of a bulk delete confirmation that names what goes (#6622). */
+function namedSentence(keys: string[], networks: Map<string, string>): string {
+  const named = keys
+    .map((k) => networks.get(k))
+    .filter((n): n is string => !!n)
+    .slice(0, NAMED_IN_CONFIRM);
+  if (named.length === 0) return "";
+  const more = keys.length - named.length;
+  return ` Selected: ${named.join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
+}
+
 // ─── VRF / BGP badges in the space detail header ────────────────────────────
 
 /** Resolves ``space.vrf_id`` against the VRF list (cached) and renders the
@@ -15931,6 +15957,9 @@ export function BlockDetailView({
   // #2046 — what the delete dialog describes, frozen when it opens. A filed
   // approval request clears `selected` while the dialog stays open.
   const [bulkDeleteKeys, setBulkDeleteKeys] = useState<string[]>([]);
+  const [bulkDeleteNetworks, setBulkDeleteNetworks] = useState(
+    () => new Map<string, string>(),
+  );
   const [showDnsSync, setShowDnsSync] = useState(false);
   // #2135 — Sync DNS reads and writes the DNS server: hidden with core.dns off.
   const dnsOn = useModuleOn("core.dns");
@@ -16059,11 +16088,6 @@ export function BlockDetailView({
       );
     },
   });
-
-  // Sync if parent passes a new block object (e.g. after deep-link navigation)
-  useEffect(() => {
-    setBlock(initialBlock);
-  }, [initialBlock.id]);
 
   // #3369 — the page's selection is a click-time snapshot; once the blocks
   // list is read again after a Save (the tree's Edit…, another panel), show
@@ -16195,6 +16219,7 @@ export function BlockDetailView({
                   icon={Trash2}
                   onClick={() => {
                     setBulkDeleteKeys([...selected]);
+                    setBulkDeleteNetworks(networksByKey(allSubnets, allBlocks));
                     setShowBulkDelete(true);
                   }}
                   {...selectionDeleteGate}
@@ -16513,6 +16538,7 @@ export function BlockDetailView({
                   : sCount > 0
                     ? `This will move ${sCount} subnet${sCount === 1 ? "" : "s"} to Trash.`
                     : `This will move ${bCount} empty block${bCount === 1 ? "" : "s"} to Trash.`) +
+                namedSentence(bulkDeleteKeys, bulkDeleteNetworks) +
                 " A superadmin can restore them from Administration → Trash within 30 days."
               }
               checkLabel={`I understand ${noun} will be moved to Trash.`}
@@ -17490,6 +17516,9 @@ export function SpaceTableView({
   const [showBulkDelete, setShowBulkDelete] = useState(false);
   // #2046 — what the delete dialog describes, frozen when it opens.
   const [bulkDeleteKeys, setBulkDeleteKeys] = useState<string[]>([]);
+  const [bulkDeleteNetworks, setBulkDeleteNetworks] = useState(
+    () => new Map<string, string>(),
+  );
   const [showEditSpace, setShowEditSpace] = useState(false);
   const [showCreateBlock, setShowCreateBlock] = useState(false);
   const [showCreateSubnet, setShowCreateSubnet] = useState(false);
@@ -17769,6 +17798,9 @@ export function SpaceTableView({
                   icon={Trash2}
                   onClick={() => {
                     setBulkDeleteKeys([...selected]);
+                    setBulkDeleteNetworks(
+                      networksByKey(subnets ?? [], blocks ?? []),
+                    );
                     setShowBulkDelete(true);
                   }}
                   {...selectionDeleteGate}
@@ -18354,7 +18386,7 @@ export function SpaceTableView({
           return (
             <ConfirmDestroyModal
               title={`Delete ${summary}`}
-              description={`This will move ${summary} to Trash. A superadmin can restore them from Administration → Trash within 30 days. Only leaf blocks (no child blocks or subnets) are selectable.`}
+              description={`This will move ${summary} to Trash.${namedSentence(bulkDeleteKeys, bulkDeleteNetworks)} A superadmin can restore them from Administration → Trash within 30 days. Only leaf blocks (no child blocks or subnets) are selectable.`}
               checkLabel={`I understand ${summary} will be moved to Trash.`}
               isPending={bulkDeleteMut.isPending}
               error={spaceBulkDeleteError}
@@ -20191,6 +20223,9 @@ export function IPAMPage() {
           />
         ) : selectedBlock ? (
           <BlockDetailView
+            // #6622 — per-block state (the ticked rows and typed filters) must
+            // not follow the operator to another block.
+            key={selectedBlock.id}
             block={selectedBlock}
             spaceName={
               spaces?.find((s: IPSpace) => s.id === selectedBlock.space_id)
@@ -20223,6 +20258,8 @@ export function IPAMPage() {
           />
         ) : selectedSpace ? (
           <SpaceTableView
+            // #6622 — as the block view above.
+            key={selectedSpace.id}
             space={selectedSpace}
             onSelectSubnet={selectSubnet}
             onSelectBlock={selectBlock}
