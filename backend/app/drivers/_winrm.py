@@ -213,7 +213,9 @@ _PS_FQID = "FullyQualifiedErrorId"
 # The position header of an error record ("At line:4 char:13"; the words are
 # translated on a non-English Windows, the two numbers are not).
 _PS_POSITION_RE = re.compile(r":\d+\s*(?:\S+\s*)?:\s*\d+$")
-_PS_FQID_SUFFIX_RE = re.compile(rf" \({_PS_FQID} : [^()]*(?:\([^()]*\))?[^()]*\)")
+# One optional "(...)" inside the id. The second run of text sits inside that
+# group, so an unclosed id is scanned once and not once per split point.
+_PS_FQID_SUFFIX_RE = re.compile(rf" \({_PS_FQID} : [^()]*(?:\([^()]*\)[^()]*)?\)")
 
 
 def _compact_ps_records(text: str) -> str:
@@ -254,7 +256,8 @@ def _compact_ps_records(text: str) -> str:
         elif stripped.startswith(f"+ {_PS_FQID}"):
             fqid.append(stripped.partition(":")[2].strip())
     flush()
-    return "; ".join(records)
+    # Nothing but position lines: better the text as it came than none.
+    return "; ".join(records) or text
 
 
 def ps_error_text(text: str, limit: int | None = None) -> str:
@@ -265,8 +268,10 @@ def ps_error_text(text: str, limit: int | None = None) -> str:
     ``CategoryInfo`` are dropped: they pushed the id past every length cap, and
     the source line they quote can carry what the script was given. With
     ``limit``, the message is what gets cut and the first id is kept. Text that
-    holds no error record is returned as it is, cut to ``limit``.
+    holds no error record is returned as it is, cut to ``limit``. NULs are
+    dropped: the text is the server's, and Postgres refuses one.
     """
+    text = text.replace("\x00", "")
     if "+ CategoryInfo" in text or f"+ {_PS_FQID}" in text:
         text = _compact_ps_records(text)
     if limit is None or len(text) <= limit:

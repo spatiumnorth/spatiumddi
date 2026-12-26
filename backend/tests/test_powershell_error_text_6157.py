@@ -115,3 +115,9 @@ def test_text_that_is_no_error_record_is_only_cut() -> None:
     assert ps_error_text("") == ""
     assert ps_error_text("+ 1\nplain") == "+ 1\nplain"
     assert ps_error_text("x" * 100_000, 300) == "x" * 300
+
+
+def test_text_that_is_only_position_lines_is_not_emptied() -> None:
+    text = "winrm exit=1: At line:4 char:13\n+     Get-DnsServerZone\n    + CategoryInfo : x"
+
+    assert ps_error_text(text) == text

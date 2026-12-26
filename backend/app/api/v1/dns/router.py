@@ -7234,15 +7234,12 @@ async def windows_zone_type_refusal(
     other type would be answered there as an empty primary, or not at all.
     Without credentials the zone is only recorded. Shared with the Copilot's
     create."""
-    if zone_type not in _windows_unsupported_zone_types():
+    from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
+
+    refusal = zone_type_refusal(zone_type)
+    if refusal is None or group_id not in await _groups_with_windows_writes(db, [group_id]):
         return None
-    if group_id not in await _groups_with_windows_writes(db, [group_id]):
-        return None
-    return (
-        f"a {zone_type} zone cannot be created on a Windows DNS server through "
-        "SpatiumDDI, which only creates primary zones there. Create it in DNS "
-        "Manager on the server, or use a BIND9 group."
-    )
+    return refusal
 
 
 async def _refuse_windows_unsupported_zone_type(

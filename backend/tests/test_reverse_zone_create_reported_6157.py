@@ -23,6 +23,14 @@ from app.models.auth import Group, Role, User
 from app.models.dns import DNSServer, DNSServerGroup, DNSZone
 from app.services.dns.record_ops import apply_pending_agentless_ops
 from tests.dns_sync_job_helpers import sync_and_wait
+from tests.test_dhcp_import_long_run_6152 import (  # noqa: F401 — fixture
+    _body,
+    _ended,
+    _plan,
+    _Redis,
+    redis,
+)
+from tests.test_dhcp_import_reservations_in_ipam_6078 import _estate, _res
 from tests.test_dns_auto_zone_agentless_1932 import (  # noqa: F401 — fixture
     REV,
     _FakeTechnitium,
@@ -391,3 +399,68 @@ async def test_a_move_drops_the_old_groups_refusal(
     assert res.status_code == 200, res.text
     detail = await client.get(f"/api/v1/dns/groups/{target_id}/zones/{zone_id}", headers=headers)
     assert detail.json()["provider_create_warning"] is None
+
+
+async def test_a_refusal_with_a_nul_in_it_is_still_stored(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    provider: type[_FakeTechnitium],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The answer is the server's own text, and Postgres takes no NUL: the
+    write of the refusal (and of the retry time with it) must not fail."""
+    seeded, grp = await _setup(db_session, agentless=True)
+    headers = await _headers(db_session)
+
+    async def refuse(*_args: Any, **_kwargs: Any) -> bool:
+        raise RuntimeError("bad\x00 answer")
+
+    monkeypatch.setattr(provider, "apply_zone_change", refuse)
+
+    res = await client.post("/api/v1/ipam/subnets", headers=headers, json=_subnet_body(seeded, grp))
+
+    assert res.status_code == 201, res.text
+    [warning] = res.json()["warnings"]
+    assert "could not be created" in warning
+    assert "bad answer" in warning
+
+
+async def test_a_background_dhcp_import_reports_it_in_the_run(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    provider: type[_FakeTechnitium],  # noqa: F811
+    redis: _Redis,  # noqa: F811
+) -> None:
+    """#6152 commits on a session of its own after the request was answered;
+    the followed run carries the warning."""
+    env = await _estate(db_session, dns=True)
+    zone = await db_session.get(DNSZone, env["zone"])
+    assert zone is not None
+    db_session.add(
+        DNSServer(
+            group_id=zone.group_id,
+            driver="technitium_api",
+            host="10.0.0.1",
+            name="ns1",
+            is_primary=True,
+            is_enabled=True,
+            credentials_encrypted=b"x",
+        )
+    )
+    await db_session.commit()
+    provider.fail_zone_create = True
+    plan = await _plan(client, env, [_res("10.71.5.1", "02:00:00:00:05:01", "one")])
+
+    started = await client.post(
+        "/api/v1/dhcp/import/kea/commit",
+        headers=env["h"],
+        json=_body(env, plan, background=True),
+    )
+    assert started.status_code == 202, started.text
+    ended = await _ended(client, env, started.json()["run_id"])
+
+    assert ended["status"] == "succeeded", ended
+    assert any(
+        "in-addr.arpa." in w and "503 provider unavailable" in w
+        for w in ended["result"]["warnings"]
+    ), ended["result"]["warnings"]
