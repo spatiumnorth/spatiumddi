@@ -18,6 +18,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.pcap import PacketCapture
+from app.services.appliance.pcap_capture import finalize_capture
 from app.services.pcap import runner
 from tests.test_pcap_api import _hdr, _superadmin
 
@@ -202,3 +203,53 @@ async def test_redelivery_records_the_file_and_captures_nothing(
     row = await _row(db_session, cap_id)
     assert row.status == after
     assert row.pcap_size_bytes == len(b"half a capture")
+
+
+async def test_bulk_delete_after_the_worker_restarted_records_the_file(
+    client: AsyncClient, db_session: AsyncSession, tcpdump: Path
+) -> None:
+    _, token = await _superadmin(db_session)
+    cap_id = await _capture(db_session, status="running", started_at=datetime.now(UTC))
+    await db_session.execute(
+        update(PacketCapture)
+        .where(PacketCapture.id == cap_id)
+        .values(modified_at=datetime.now(UTC) - timedelta(minutes=1))
+    )
+    await db_session.commit()
+    _left_behind(tcpdump, cap_id)
+    r = await client.post(
+        "/api/v1/pcap/captures/bulk-delete",
+        json={"capture_ids": [str(cap_id), str(cap_id), str(uuid.uuid4())]},
+        headers=_hdr(token),
+    )
+    assert r.json() == {"deleted": 0, "cancelled": 1}, r.text
+
+    r = await client.get(f"/api/v1/pcap/captures/{cap_id}/download", headers=_hdr(token))
+    assert r.content == b"half a capture"
+
+
+async def test_an_appliance_upload_does_not_undo_a_stop(db_session: AsyncSession) -> None:
+    cap_id = await _capture(db_session, status="running", started_at=datetime.now(UTC))
+    # The upload handler holds the row from before the bytes arrive ...
+    held = await db_session.get(PacketCapture, cap_id)
+    assert held is not None and held.status == "running"
+    # ... and Stop is pressed, by another session, while they do.
+    async with AsyncSession(db_session.bind) as other:
+        await other.execute(
+            update(PacketCapture).where(PacketCapture.id == cap_id).values(status="cancelled")
+        )
+        await other.commit()
+
+    status = await finalize_capture(
+        db_session,
+        cap_id,
+        pcap_path="/var/lib/spatiumddi/pcaps/x.pcap",
+        pcap_size_bytes=7,
+        pcap_sha256=None,
+        packet_count=1,
+        metadata=None,
+        error=None,
+    )
+
+    assert status == "cancelled"
+    assert (await _row(db_session, cap_id)).status == "cancelled"

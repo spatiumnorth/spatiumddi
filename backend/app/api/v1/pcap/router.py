@@ -152,6 +152,25 @@ async def _audit(
     )
 
 
+async def _cancel(db: AsyncSession, row: PacketCapture) -> None:
+    """Mark a queued or running capture cancelled. The caller holds its row lock.
+
+    A live runner touches the row every second and records the file itself. A
+    "running" row that has gone quiet lost its worker, and nothing else would
+    record the file now that it is not running.
+    """
+    now = await db.scalar(select(func.now()))
+    if (
+        row.vantage_kind == "server"
+        and row.status == "running"
+        and now - row.modified_at > _RUNNER_QUIET
+    ):
+        recover_partial(row)
+    row.status = "cancelled"
+    if row.finished_at is None:
+        row.finished_at = datetime.now(UTC)
+
+
 # ── Interfaces ───────────────────────────────────────────────────────
 
 
@@ -393,19 +412,7 @@ async def cancel_or_delete_capture(
     label = row.vantage_label or row.vantage_kind
 
     if row.status in ("queued", "running"):
-        # A live runner touches the row every second and records the file
-        # itself. A "running" row that has gone quiet lost its worker, and
-        # nothing else would record the file now that it is not running.
-        now = await db.scalar(select(func.now()))
-        if (
-            row.vantage_kind == "server"
-            and row.status == "running"
-            and now - row.modified_at > _RUNNER_QUIET
-        ):
-            recover_partial(row)
-        row.status = "cancelled"
-        if row.finished_at is None:
-            row.finished_at = datetime.now(UTC)
+        await _cancel(db, row)
         await _audit(db, user=current_user, action="cancel", capture_id=row.id, label=label)
         await db.commit()
         return
@@ -436,16 +443,18 @@ async def bulk_delete_captures(
 
     cancelled = 0
     deleted = 0
-    now = datetime.now(UTC)
-    for cid in body.capture_ids:
-        row = await db.get(PacketCapture, cid)
-        if row is None:
-            continue
+    # Every row is locked before the first audit entry is written: the audit
+    # chain has a lock of its own, and a single DELETE takes row, then audit.
+    rows = await db.scalars(
+        select(PacketCapture)
+        .where(PacketCapture.id.in_(body.capture_ids))
+        .order_by(PacketCapture.id)
+        .with_for_update()
+    )
+    for row in rows.all():
         label = row.vantage_label or row.vantage_kind
         if row.status in ("queued", "running"):
-            row.status = "cancelled"
-            if row.finished_at is None:
-                row.finished_at = now
+            await _cancel(db, row)
             await _audit(db, user=current_user, action="cancel", capture_id=row.id, label=label)
             cancelled += 1
         else:

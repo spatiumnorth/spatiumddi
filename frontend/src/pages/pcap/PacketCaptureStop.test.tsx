@@ -16,7 +16,7 @@ vi.mock("@/hooks/usePermissions", async () => ({
   ...(await vi.importActual<typeof import("@/hooks/usePermissions")>(
     "@/hooks/usePermissions",
   )),
-  usePermissions: () => ({ can: () => true }),
+  usePermissions: () => ({ can: () => true, canExplicit: () => true }),
 }));
 
 vi.mock("@/lib/api", async () => ({
