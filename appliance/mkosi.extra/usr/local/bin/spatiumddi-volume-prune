@@ -35,6 +35,10 @@ tell that: a wrong time at boot or a time server can move it by years. Only the
 time between two looks of one boot counts, when both found the folder old.
 Whatever is wrong with the record, the days start anew.
 
+It holds the order in which the folders came too, and the newest is the one
+that came last. Only folders that were there before the first look have no such
+order: they go by their last write.
+
 ``--dry-run`` says what a run would delete and when, or why it would not, and
 changes nothing. The SPATIUM_* variables below exist for appliance/tests.
 """
@@ -147,9 +151,10 @@ def changed(folder: Path) -> int:
 
 def read_record(where: dict[str, Path]) -> tuple[str, int, dict[str, int | None]]:
     """Boot and time of the last look, and ``{volume name: seconds it has been
-    an old one}``, None when the folder is gone or is not the one it was.
-    Nothing at all when the file is not there or is not what ``write_record``
-    wrote. ``where`` is ``{volume name: folder}`` of what is on the disk."""
+    an old one}`` in the order the folders came, None for one in use and when
+    the folder is gone or is not the one it was. Nothing at all when the file
+    is not there or is not what ``write_record`` wrote. ``where`` is ``{volume
+    name: folder}`` of what is on the disk."""
     try:
         doc = json.loads(RECORD.read_text(encoding="utf-8"))
         boot, at = doc["boot"], doc["uptime"]
@@ -157,13 +162,14 @@ def read_record(where: dict[str, Path]) -> tuple[str, int, dict[str, int | None]
         was = {f["folder"].partition("_")[0]: f["changed"] for f in doc["folders"]}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "", 0, {}
-    if type(at) is not int or not all(type(s) is int and 0 <= s <= GRACE for s in old_for.values()):
+    counts = [s for s in old_for.values() if s is not None]
+    if type(at) is not int or not all(type(s) is int and 0 <= s <= GRACE for s in counts):
         return "", 0, {}
     same = {volume for volume in was if volume in where and was[volume] == changed(where[volume])}
     return boot, at, {volume: s if volume in same else None for volume, s in old_for.items()}
 
 
-def write_record(boot: str, at: int, old_for: dict[Path, int]) -> None:
+def write_record(boot: str, at: int, old_for: dict[Path, int | None]) -> None:
     folders = [
         {"folder": folder.name, "changed": changed(folder), "old_for_s": s}
         for folder, s in old_for.items()
@@ -261,22 +267,24 @@ def not_healthy(kind: str, items: list[dict], disk: dict[str, dict[str, Path]]) 
     return ""
 
 
-def last_used(kind: str, folder: Path) -> tuple[bool, float]:
-    """``(whole, when it was last written to)``, to find the newest old copy.
-    A copy of the database that was cut off is not one to fall back on, however
-    new it is: the base backup writes ``pg_control`` last, and ``backup_label``
-    goes when the copy starts."""
-    control = folder / "pgdata" / "global" / "pg_control"
-    whole = kind != DATABASE or (
-        control.is_file() and not (folder / "pgdata" / "backup_label").exists()
+def of_use(kind: str, folder: Path) -> bool:
+    """Whether there is something in it to fall back on, however new it is. A
+    copy of the database that was cut off is none: the base backup writes
+    ``pg_control`` last, and ``backup_label`` goes when the copy starts."""
+    pgdata = folder / "pgdata"
+    return kind != DATABASE or (
+        (pgdata / "global" / "pg_control").is_file() and not (pgdata / "backup_label").exists()
     )
+
+
+def last_write(folder: Path) -> float:
     written = 0.0
-    for path in (folder, control, *folder.glob("*")):
+    for path in (folder, folder / "pgdata" / "global" / "pg_control", *folder.glob("*")):
         try:
             written = max(written, path.lstat().st_mtime)
         except OSError:
             continue
-    return whole, written
+    return written
 
 
 def under_way() -> str:
@@ -319,27 +327,41 @@ def in_mb(folder: Path) -> str:
 
 
 def count(
-    disk: dict[str, dict[str, Path]], named: set[str], dry_run: bool
-) -> tuple[dict[str, int | None], dict[str, int]]:
+    disk: dict[str, dict[str, Path]], named: set[str] | None, dry_run: bool
+) -> tuple[dict[str, int | None], dict[str, int | None]]:
     """How long each folder has been an old one, as in ``read_record``: what
     the record said, and what it says with this look. ``named`` is what the
-    cluster names."""
+    cluster names, None when it was not asked or did not say: then no time
+    counts, and only the new folders are added."""
     where = {volume: folder for found in disk.values() for volume, folder in found.items()}
     last_boot, last, before = read_record(where)
     boot, now = running()
     if boot == last_boot and now < last:  # a time that is still to come
         last_boot, last, before = "", 0, {}
-    gap = now - last if boot and boot == last_boot else 0
-    gap = gap if gap <= LONGEST_GAP else 0
-    old = {volume: before.get(volume) for volume in where if volume not in named}
-    seen = {volume: 0 if s is None else min(s + gap, GRACE) for volume, s in old.items()}
-    if not dry_run and (any(s < GRACE for s in seen.values()) or seen.keys() != before.keys()):
-        write_record(boot, now, {where[volume]: s for volume, s in seen.items()})
+    seen = {volume: s for volume, s in before.items() if volume in where}
+    # A folder that is not in the record came after all that are.
+    new = where.keys() - seen.keys()
+    seen |= dict.fromkeys(sorted(new, key=lambda volume: last_write(where[volume])))
+    counting = False
+    if named is not None:
+        gap = now - last if boot and boot == last_boot else 0
+        gap = gap if gap <= LONGEST_GAP else 0
+        old = {
+            volume: 0 if s is None else min(s + gap, GRACE)
+            for volume, s in seen.items()
+            if volume not in named
+        }
+        # What is in use came last, whatever the record said of it.
+        seen = old | dict.fromkeys(volume for volume in seen if volume in named)
+        last_boot, last = boot, now
+        counting = any(s < GRACE for s in old.values())
+    if not dry_run and (counting or list(seen.items()) != list(before.items())):
+        write_record(last_boot, last, {where[volume]: s for volume, s in seen.items()})
     return before, seen
 
 
 def days_left(old_for: int | None) -> int | None:
-    """Whole days until ``GRACE`` is over, 0 when it is. None for None."""
+    """Whole days until ``GRACE`` is over, 0 when it is. None for one in use."""
     return None if old_for is None else -((old_for - GRACE) // DAY)
 
 
@@ -374,26 +396,28 @@ def main(argv: list[str]) -> int:
         print("usage: spatiumddi-volume-prune [--dry-run]", file=sys.stderr)
         return 2
     disk = folders()
+    items = named = None
     if all(len(found) < 2 for found in disk.values()):
         note("no kind of volume has more than one folder here: nothing to do")
-        return 0
-    busy = under_way()
-    if busy:
+    elif busy := under_way():
         note(f"{busy} is there: a join, leave or restore is under way")
+    else:
+        items = ask_cluster()
+        if items is None or not of(items, "PersistentVolume"):
+            note("the cluster did not say which volumes it has: nothing is deleted")
+        else:
+            named = named_volumes(items)
+    before, seen = count(disk, named, dry_run)
+    if items is None or named is None:
         return 0
-    items = ask_cluster()
-    if items is None or not of(items, "PersistentVolume"):
-        note("the cluster did not say which volumes it has: nothing is deleted")
-        return 0
-    before, seen = count(disk, named_volumes(items), dry_run)
     for kind, found in sorted(disk.items()):
-        old = [volume for volume in seen if volume in found]
+        old = [volume for volume in seen if volume in found and volume not in named]
         if len(old) < 2:
             note(f"{kind}: {len(old)} old folder(s), nothing to delete")
             continue
-        *older, newest = sorted(old, key=lambda volume: last_used(kind, found[volume]))
+        newest = next((v for v in reversed(old) if of_use(kind, found[v])), old[-1])
         due = []
-        for volume in older:
+        for volume in (v for v in old if v != newest):
             days = days_left(seen[volume])
             if days == 0:
                 due.append(found[volume])

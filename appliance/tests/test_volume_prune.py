@@ -127,6 +127,15 @@ class Node:
     def item(self, kind: str, name: str) -> dict:
         return next(i for i in self.items if i["kind"] == kind and i["metadata"]["name"] == name)
 
+    def comes_back(self, uid: int, age: int) -> Path:
+        """The node leaves and joins again: a new claim and a new folder for its
+        copy of the database. Returns the folder it had."""
+        name, left = f"{DB}-3", self.db
+        self.items = [i for i in self.items if name not in json.dumps(i)]
+        self.claim(name, uid)
+        self.db = self.folder(name, uid, age)
+        return left
+
     def folder(
         self, claim: str, uid: int, age: int, *, ns: str = "spatium", pgdata=("global/pg_control",)
     ) -> Path:
@@ -166,15 +175,17 @@ class Node:
         assert res.returncode == 0, res.stderr
         return res
 
-    def days(self) -> dict[str, int]:
-        """What the record says: ``{folder: seconds it has been an old one}``."""
+    def days(self) -> dict[str, int | None]:
+        """What the record says, in its order: ``{folder: seconds it has been an
+        old one}``, None for one in use."""
         return {f["folder"]: f["old_for_s"] for f in json.loads(self.record.read_text())["folders"]}
 
     def set_days(self, old_for: int) -> None:
         """Say in the record that every old folder is one for so many seconds."""
         doc = json.loads(self.record.read_text())
         for seen in doc["folders"]:
-            seen["old_for_s"] = old_for
+            if seen["old_for_s"] is not None:
+                seen["old_for_s"] = old_for
         self.record.write_text(json.dumps(doc))
 
     def two_weeks(self) -> None:
@@ -389,12 +400,46 @@ def test_a_folder_that_is_named_again_starts_anew(twice: Node) -> None:
 
 def test_the_record_is_written_only_while_something_counts(node: Node) -> None:
     node.run()
-    assert not node.record.exists(), "one folder of each kind"
+    first = node.record.stat().st_mtime_ns
+    assert list(node.days().values()) == [None, None]
+    node.run()
+    assert node.record.stat().st_mtime_ns == first, "one folder of each kind"
     node.folder(f"{DB}-3", 11, age=24)
     node.two_weeks()
     done = node.record.stat().st_mtime_ns
     node.run()
     assert node.record.stat().st_mtime_ns == done, "and none that comes nearer to its end"
+
+
+# ── which one is the newest (the review of #6648) ───────────────────
+
+
+def test_a_clock_that_was_set_back_does_not_make_an_older_copy_the_newest(node: Node) -> None:
+    """Each copy is last written to a year before the one it came after. The
+    script saw them come one after the other, and that is what counts."""
+    node.run()
+    assert node.calls() == 0, "with one folder of each kind it asks nobody, and takes note"
+    first = node.comes_back(401, age=24 * 365)
+    node.run()
+    second = node.comes_back(402, age=24 * 365 * 2)
+    node.run()
+    third = node.comes_back(403, age=24 * 365 * 3)
+    node.run()
+    node.set_days(TWO_WEEKS)
+    node.run()
+    assert [p.exists() for p in (first, second, third, node.db)] == [False, False, True, True]
+
+
+def test_the_copy_in_use_came_last_whatever_its_last_write_says(node: Node) -> None:
+    """The first look, after the clock was set back: the folder in use looks
+    older than one the node left. Once it is left itself, it is the newest."""
+    left = node.folder(f"{DB}-3", 11, age=-24)
+    node.run()
+    used = node.comes_back(401, age=-48)
+    node.run()
+    node.set_days(TWO_WEEKS)
+    node.run()
+    assert not left.exists() and used.exists() and node.db.exists()
 
 
 # ── when nothing may be deleted ─────────────────────────────────────
