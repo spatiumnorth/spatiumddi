@@ -253,7 +253,7 @@ entirely normal and scans as nothing.
 `make test` runs `python -m pytest -n auto` (pytest-xdist), one worker
 per CPU. Each worker **carves its own throwaway database** off the same
 Postgres instance — `spatiumddi_test_gw0`, `spatiumddi_test_gw1`, … — so
-the session-scoped schema reset and per-test `TRUNCATE` can't step on
+the session-scoped schema reset and per-test reset (`tests/_db_reset.py`) can't step on
 another worker's data. The non-xdist case (`pytest` with no `-n`) falls
 back to the unsuffixed base database name.
 
