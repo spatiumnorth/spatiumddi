@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp.scopes import validate_dhcp_options
+from app.core.address_text import parse_network
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
 from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
@@ -189,7 +190,7 @@ def _validate_pd(
             detail="pd pools require pd_prefix and delegated_length",
         )
     try:
-        net = ipaddress.ip_network(pd_prefix, strict=False)
+        net = parse_network(pd_prefix)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"invalid pd_prefix: {exc}") from exc
     if not isinstance(net, ipaddress.IPv6Network):
@@ -205,7 +206,7 @@ def _validate_pd(
         )
     if excluded_prefix:
         try:
-            ex = ipaddress.ip_network(excluded_prefix, strict=False)
+            ex = parse_network(excluded_prefix)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=f"invalid excluded_prefix: {exc}") from exc
         if not isinstance(ex, ipaddress.IPv6Network) or not ex.subnet_of(net):

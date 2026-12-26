@@ -778,18 +778,6 @@ async def _write_audit_anchor(
         return None
 
 
-def verify_user_password(user: Any, plaintext: str) -> bool:
-    """Re-verify the calling user's password against the stored
-    bcrypt hash. Wrapper here so the API layer doesn't have to know
-    bcrypt internals.
-    """
-    if not getattr(user, "hashed_password", None):
-        return False
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    return verify_password(plaintext, user.hashed_password)
-
-
 __all__ = [
     "COOLDOWN_HOURS",
     "FactoryResetBlockedError",
@@ -801,5 +789,4 @@ __all__ = [
     "SectionPreview",
     "apply_factory_reset",
     "preview_factory_reset",
-    "verify_user_password",
 ]
