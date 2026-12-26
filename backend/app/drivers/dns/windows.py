@@ -933,7 +933,7 @@ _PS_LIST_ZONES = (
     "Get-DnsServerZone "
     "| Where-Object { -not $_.IsAutoCreated } "
     "| Select-Object ZoneName, ZoneType, IsDsIntegrated, IsReverseLookupZone, "
-    "DynamicUpdate, @{n='MasterServers';e={@($_.MasterServers | ForEach-Object { \"$_\" }) -join ' '}} "
+    "DynamicUpdate, IsSigned, @{n='MasterServers';e={@($_.MasterServers | ForEach-Object { \"$_\" }) -join ' '}} "
     "| ConvertTo-Json -Compress"
 )
 
@@ -1228,6 +1228,7 @@ def _parse_zones(raw: str) -> list[dict[str, Any]]:
                 "is_ad_integrated": bool(item.get("IsDsIntegrated")),
                 "is_reverse_lookup": bool(item.get("IsReverseLookupZone")),
                 "dynamic_update": item.get("DynamicUpdate"),
+                "is_signed": bool(item.get("IsSigned")),
                 # Space-joined: PowerShell 5 serialises an array property as
                 # ``{value, Count}``.
                 "masters": str(item.get("MasterServers") or "").split(),

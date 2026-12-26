@@ -551,7 +551,9 @@ function CloudSetupGuide({ driver }: { driver: CloudDNSDriver }) {
             <p>
               Create an IAM user (or role) and attach{" "}
               <code className="font-mono">AmazonRoute53ReadOnlyAccess</code> for
-              import plus{" "}
+              import (add <code className="font-mono">route53:GetDNSSEC</code>{" "}
+              if your policy is your own, so that the import preview can name
+              signed zones) plus{" "}
               <code className="font-mono">
                 route53:ChangeResourceRecordSets
               </code>{" "}
