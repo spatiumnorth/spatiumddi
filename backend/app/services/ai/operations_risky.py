@@ -372,12 +372,20 @@ async def _purge_leases_for_scope_batch(
     from app.models.dhcp import DHCPScope  # noqa: PLC0415
     from app.services.dhcp.static_ipam import remove_ipam_for_scope_statics  # noqa: PLC0415
 
+    # #6079 — every scope going with this delete: their reservations take no
+    # address over from one another.
+    going = _batch_scope_ids(batch)
     for row in batch.rows:
         if isinstance(row.obj, DHCPScope):
             # A reservation's address an E911 binding names stays while its
             # scope is in the Trash (#4286); the restore finds it where it was.
             await remove_ipam_for_scope_statics(
-                db, row.obj.id, touched_subnets=touched_subnets, keep_bound=True, user=user
+                db,
+                row.obj.id,
+                touched_subnets=touched_subnets,
+                keep_bound=True,
+                user=user,
+                removing_scopes=going,
             )
 
 
@@ -463,7 +471,7 @@ async def _preview_delete_subnet(
     if subnet is None:
         return PreviewResult(ok=False, detail="Subnet not found")
     # Per-row API-token binding — mirrors the inline handler.
-    _enforce_subnet_token_scope(user, args.subnet_id)
+    _enforce_subnet_token_scope(user, args.subnet_id, "delete")
 
     if args.permanent:
         from app.services.e911.delete_guard import (  # noqa: PLC0415
@@ -535,7 +543,7 @@ async def _apply_delete_subnet(
     subnet = await db.get(Subnet, args.subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(user, args.subnet_id)
+    _enforce_subnet_token_scope(user, args.subnet_id, "delete")
 
     if not args.permanent:
         # #3744: no lease row, mirror or DDNS record of the scopes' leases is

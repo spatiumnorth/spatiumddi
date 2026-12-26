@@ -114,6 +114,8 @@ _NEEDS_OPERATOR = {
     # refused again. A learner backlog clears once the other joiner is in.
     "a voting member it cannot reach": True,
     "another member is still joining": False,
+    # #6397 — a peer's member list was behind. The next attempt reads a whole one.
+    "member count is unequal": False,
 }
 
 

@@ -171,6 +171,13 @@ describe("serverApiPortField", () => {
       serverApiPortField({ driver: "bind9", cloud: false, apiPort: "" }, true),
     ).toEqual({ api_port: null });
   });
+
+  it("refuses a port that is no number rather than clearing it (#6434)", () => {
+    for (const apiPort of ["9k", "53x"])
+      expect(() =>
+        serverApiPortField({ driver: "bind9", cloud: false, apiPort }, true),
+      ).toThrow("API port must be a whole number from 1 to 65535.");
+  });
 });
 
 describe("customField payloads", () => {

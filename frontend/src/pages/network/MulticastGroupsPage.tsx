@@ -34,6 +34,7 @@ import {
   type MulticastPortTransport,
   formatApiError,
 } from "@/lib/api";
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { cascadeList } from "@/lib/delete-cascade";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { cn, zebraBodyCls } from "@/lib/utils";
@@ -141,7 +142,12 @@ export function MulticastGroupModal({
         name: name.trim(),
         application: application.trim(),
         description,
-        rtp_payload_type: rtpPayloadType ? Number(rtpPayloadType) : null,
+        rtp_payload_type: readWholeNumber(
+          "RTP payload type",
+          rtpPayloadType,
+          0,
+          127,
+        ),
         bandwidth_mbps_estimate: bandwidth || null,
         customer_id: customerId,
         domain_id: domainId,
@@ -494,14 +500,18 @@ export function PortsTab({ groupId }: { groupId: string }) {
           <button
             type="button"
             disabled={add.isPending || !portStart}
-            onClick={() =>
-              add.mutate({
-                port_start: Number(portStart),
-                port_end: portEnd ? Number(portEnd) : null,
-                transport,
-                notes,
-              })
-            }
+            onClick={() => {
+              try {
+                add.mutate({
+                  port_start: readWholeNumber("Port", portStart, 0, 65535) ?? 0,
+                  port_end: readWholeNumber("End port", portEnd, 0, 65535),
+                  transport,
+                  notes,
+                });
+              } catch (e) {
+                setError((e as Error).message);
+              }
+            }}
             className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
             Add
@@ -785,7 +795,7 @@ function BulkAllocateModal({
       count: Number(count),
       name_template: nameTemplate,
       start_address: startAddress.trim(),
-      template_start: Number(templateStart) || 0,
+      template_start: readWholeNumber("Template start", templateStart, 0) ?? 0,
       application,
       customer_id: customerId,
     };
