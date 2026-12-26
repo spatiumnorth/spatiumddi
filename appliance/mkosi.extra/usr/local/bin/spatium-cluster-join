@@ -184,6 +184,9 @@ LOG_DIR="${SPATIUM_LOG_DIR:-/var/log/spatiumddi}"
 LOG="$LOG_DIR/cluster-join.log"
 # #6514: held by a join, a leave or a rejoin while it is at work on k3s (lock_k3s).
 LOCK="${SPATIUM_CLUSTER_JOIN_LOCK:-/run/spatium-cluster-join.lock}"
+# #6514: there while a rejoin has k3s stopped, with the name of the member the
+# cluster removed. In /run, because a boot starts k3s without it.
+REJOIN_MARK="${SPATIUM_CLUSTER_REJOIN_MARK:-/run/spatium-cluster-rejoin}"
 READY_TIMEOUT=180  # seconds to wait for the node to report Ready
 # #6397 — the pause before k3s is started a second time after etcd refused the
 # join with "member count is unequal".
@@ -1210,26 +1213,40 @@ mark_member_removed() {
 # cluster. The supervisor then finds the join order in its heartbeat, and the
 # join runner sees the node Ready and settles it (#1052, #1903).
 do_rejoin() {
-    local name rc=0
+    local name="" rc=0
     # A join or a leave is at work on k3s: the timer comes again.
     lock_k3s -n || exit 0
     # A demote removes this node's member too, and then wipes the node (do_leave).
     # Its trigger is there from before the removal until the wipe is done, so this
     # also keeps out of one that waits for the lock, or was cut short.
     [ ! -e "$LEAVE_TRIGGER" ] || exit 0
-    name="$("$ETCD_EVICT" --member-removed 2>/dev/null)" || rc=$?
-    [ -n "$name" ] || exit 0
-    if [ "$rc" != 0 ]; then
-        # Not let in yet. The line in k3s's log that said so can be gone by then.
-        mark_member_removed "$name"
-        exit 0
+    # A rejoin that was cut short while it had k3s stopped is finished, whatever
+    # the seed says now or whether it answers. A k3s that somebody else stopped has
+    # no mark, and stays stopped.
+    case "$(systemctl is-active k3s)" in
+        active | activating | reloading) rm -f "$REJOIN_MARK" ;;
+        *) name="$(cat "$REJOIN_MARK" 2>/dev/null)" ;;
+    esac
+    if [ -n "$name" ]; then
+        log "REJOIN: an earlier run for etcd member $name was cut short and left k3s stopped. Starting it"
+    else
+        name="$("$ETCD_EVICT" --member-removed 2>/dev/null)" || rc=$?
+        [ -n "$name" ] || exit 0
+        if [ "$rc" != 0 ]; then
+            # Not let in yet. The line in k3s's log that said so can be gone by then.
+            mark_member_removed "$name"
+            exit 0
+        fi
+        log "REJOIN: the cluster removed this node's etcd member $name and lets this node in again. Restarting k3s, which joins as a new member (#6514)"
+        echo "$name" > "$REJOIN_MARK"
     fi
-    log "REJOIN: the cluster removed this node's etcd member $name and lets this node in again. Restarting k3s, which joins as a new member (#6514)"
     systemctl stop k3s || true
     mark_member_removed "$name"
     # As after a reboot: no pod of the old membership, and no address of it.
     clean_k3s_runtime
     drop_pod_network_state
+    # From here systemd brings k3s up.
+    ! systemctl start --no-block k3s || rm -f "$REJOIN_MARK"
     # k3s is up only once it has joined, which can take minutes. The lock is held
     # until then, so that the join runner finds this node a member again and only
     # settles the row. One that takes too long does not hold up a join or a leave.

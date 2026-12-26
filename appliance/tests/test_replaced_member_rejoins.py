@@ -21,6 +21,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -89,6 +90,7 @@ class Node:
         self.log = tmp / "k3s.log"
         self.log.write_text("")
         self.lock = tmp / "cluster-join.lock"
+        self.mark = tmp / "cluster-rejoin"
         self.seed_lists([SEED, OTHER])
         self.seed_wants(WANTED)
         self.health = "http://127.0.0.1:1/health"  # nothing listens there
@@ -135,6 +137,7 @@ class Node:
             "SPATIUM_ETCD_SURVIVOR_NODES_CMD": self.nodes,
             "SPATIUM_K3S_LOG_CMD": f"cat {self.log}",
             "SPATIUM_CLUSTER_JOIN_LOCK": str(self.lock),
+            "SPATIUM_CLUSTER_REJOIN_MARK": str(self.mark),
         }
 
     def files(self) -> dict[str, str]:
@@ -329,8 +332,9 @@ systemctl() {
     [ "$1" = is-active ] || did "systemctl $*"
     case "$1 $2" in
         stop*) eval "$ON_STOP" ;;
+        "start --no-block") eval "$ON_ORDER" ;;
         "start k3s") eval "$ON_START" ;;      # the one that waits until k3s is up
-        is-active*) [ "$K3S" = active ] ;;
+        is-active*) [ "$2" = --quiet ] || echo "$K3S"; [ "$K3S" = active ] ;;
     esac
 }
 timeout() { shift; "$@"; }
@@ -343,14 +347,14 @@ restore_bootstrap_sentinel() { :; }
 """
 
 
-def _start(node: Node, mode: str, *, evict: str = "", on_stop: str = ":", on_start: str = ":",
-           k3s: str = "active") -> subprocess.Popen[str]:
+def _start(node: Node, mode: str, *, evict: str = "", on_stop: str = ":", on_order: str = ":",
+           on_start: str = ":", k3s: str = "active") -> subprocess.Popen[str]:
     if shutil.which("flock") is None:
         pytest.skip("needs flock(1), of util-linux")
     calls = node.tmp / f"calls-{mode}"
     calls.write_text("")
     env = {**node.env(), "SPATIUM_CLUSTER_JOIN_LIB": "1", "RUNNER": str(JOIN), "CALLS": str(calls),
-           "ON_STOP": on_stop, "ON_START": on_start, "K3S": k3s,
+           "ON_STOP": on_stop, "ON_ORDER": on_order, "ON_START": on_start, "K3S": k3s,
            "SPATIUM_FLANNEL_SUBNET_ENV": str(node.tmp / "subnet.env"),
            "SPATIUM_CNI_NETWORKS_DIR": str(node.tmp / "networks"),
            "SPATIUM_K3S_CONFIG": str(node.tmp / "config.yaml"),
@@ -363,12 +367,12 @@ def _did(node: Node, mode: str) -> list[str]:
     return (node.tmp / f"calls-{mode}").read_text().split("\n")[:-1]
 
 
-def _rejoin(node: Node, *, evict: str = "", on_stop: str = ":") -> tuple[list[str], str]:
+def _rejoin(node: Node, **how: str) -> tuple[list[str], str]:
     """Run do_rejoin with the host's tools stubbed: (what it did, its log)."""
     flannel, cni = node.tmp / "subnet.env", node.tmp / "networks"
     flannel.write_text("FLANNEL_SUBNET=10.42.2.1/24\n")
     cni.mkdir(exist_ok=True)
-    run = _start(node, "rejoin", evict=evict, on_stop=on_stop)
+    run = _start(node, "rejoin", **how)
     _out, log = run.communicate(timeout=60)
     assert run.returncode == 0, log
     done = _did(node, "rejoin")
@@ -376,7 +380,8 @@ def _rejoin(node: Node, *, evict: str = "", on_stop: str = ":") -> tuple[list[st
     return done, log
 
 
-RESTARTED = ["systemctl stop k3s", "clean", "systemctl start k3s"]
+RESTARTED = ["systemctl stop k3s", "clean", "systemctl start --no-block k3s",
+             "systemctl start k3s"]
 
 
 @pytest.mark.parametrize("tombstone", [True, False])
@@ -559,10 +564,58 @@ def test_a_join_order_in_the_middle_of_a_rejoin_only_settles_the_row(ordered: No
     assert (ordered.tmp / "cluster-join.state").read_text().startswith("ready\t")
 
 
+# ---- a rejoin that is cut short ------------------------------------------------------
+
+def test_a_rejoin_that_was_cut_short_is_finished_without_the_seed(node: Node) -> None:
+    """Killed after it stopped k3s. The next run gets no answer from the seed."""
+    node.tombstone.unlink()
+    node.log.write_text(REMOVED_LINE + "\n")
+    cut = _start(node, "rejoin", on_stop="kill -KILL $$")
+    cut.communicate(timeout=60)
+    assert cut.returncode == -signal.SIGKILL
+    assert _did(node, "rejoin") == ["systemctl stop k3s"]
+    assert not node.tombstone.exists()
+    node.survivor = "false"
+    done, log = _rejoin(node, k3s="inactive")
+    assert done == RESTARTED
+    assert f"an earlier run for etcd member {NAME} was cut short" in log
+    assert node.tombstone.exists()
+    assert not node.mark.exists()
+
+
+def test_k3s_that_somebody_else_stopped_stays_stopped(node: Node) -> None:
+    """An operator, some time after a rejoin."""
+    assert _rejoin(node)[0] == RESTARTED
+    node.survivor = "false"
+    assert _rejoin(node, k3s="inactive") == ([], "")
+
+
+def test_a_start_that_systemd_refused_is_tried_again(node: Node) -> None:
+    assert _rejoin(node, on_order="false")[0] == RESTARTED
+    node.survivor = "false"
+    assert _rejoin(node, k3s="failed")[0] == RESTARTED
+    assert not node.mark.exists()
+
+
+@pytest.mark.parametrize("k3s", ["active", "activating"])
+def test_a_rejoin_that_got_as_far_as_the_start_is_not_done_twice(node: Node, k3s: str) -> None:
+    node.mark.write_text(NAME + "\n")
+    node.survivor = "false"
+    assert _rejoin(node, k3s=k3s) == ([], "")
+    assert not node.mark.exists()
+
+
+def test_a_demote_takes_over_from_a_rejoin_that_was_cut_short(node: Node) -> None:
+    (node.tmp / "cluster-leave-pending").write_text("SPATIUMDDI-CLUSTER-LEAVE-CONFIRM-V1\n")
+    node.mark.write_text(NAME + "\n")
+    assert _rejoin(node, k3s="inactive") == ([], "")
+
+
 def test_nothing_is_wiped_by_the_rejoin() -> None:
     text = JOIN.read_text()
     start = text.index("mark_member_removed() {")
     body = text[start:text.index("\n}\n", text.index("do_rejoin() {"))]
+    body = body.replace('rm -f "$REJOIN_MARK"', "")
     for word in ("backup_and_wipe_identity", "restore_identity", "write_state", "JOIN_DROPIN",
                  "rm -"):
         assert word not in body, word

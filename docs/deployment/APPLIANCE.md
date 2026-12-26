@@ -937,7 +937,9 @@ that was promoted again then waits until the seed is upgraded. A
 `k3s server --cluster-reset` without a snapshot does remove every other member,
 and those nodes join again the same way. The runner deletes nothing. It, a join
 and a demote take turns on k3s (a lock in `/run`), and it stays out of a demote
-that is under way. DNS and DHCP on the node restart with k3s.
+that is under way. A run that is cut short while it has k3s stopped is finished
+by the next one, whatever the seed says then. DNS and DHCP on the node restart
+with k3s.
 `/var/log/spatiumddi/cluster-join.log` has a `REJOIN` line for each time it
 acted. The seed it asks is the one in the node's join drop-in: while that one is
 down the node waits, and Replace refuses the seed itself.
