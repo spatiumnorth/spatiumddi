@@ -264,3 +264,27 @@ async def test_alias_audit_rows_come_after_every_zone_lock(
     assert held_chain_lock is False
     expected = [] if status_to == "orphan" else ["A", "CNAME", "PTR"]
     assert await _types(db_session, ADDR) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("to_orphan", [True, False])
+async def test_failed_reservation_push_puts_dns_back_with_the_status(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, to_orphan: bool
+) -> None:
+    """A refused DHCP push restores the old status (#6177): DNS follows it."""
+    _, subnet, zone, user = await _world(db_session, f"push{to_orphan}")
+    await _allocated_with_alias(db_session, user, subnet, zone)
+    if not to_orphan:
+        await _import(db_session, user, subnet, f"address,status\n{ADDR},orphan\n")
+
+    async def refused(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("server refused")
+
+    monkeypatch.setattr("app.services.dhcp.static_ipam.sync_static_for_ipam_row", refused)
+    new_status = "orphan" if to_orphan else "allocated"
+
+    result = await _import(db_session, user, subnet, f"address,status\n{ADDR},{new_status}\n")
+
+    assert [e for e in result.errors if "reservation sync failed" in e]
+    assert (await _row(db_session, ADDR)).status == ("allocated" if to_orphan else "orphan")
+    assert await _types(db_session, ADDR) == (["A", "CNAME", "PTR"] if to_orphan else [])

@@ -1731,6 +1731,24 @@ async def commit_address_import(
         if sync.notice:
             result_obj.dhcp_warnings.append(f"{canonical}: {sync.notice}")
 
+    async def _follow_restored_status(ip_row: IPAddress) -> None:
+        """Take DNS out, or put it back, for a row whose status was restored."""
+        if ip_row.status == "orphan":
+            await lock_zones_for_sync(db, ip_row, subnet, action="delete")
+            await _withdraw_aliases(db, current_user, ip_row)
+            await _sync_dns_record(db, ip_row, subnet, action="delete", marking_orphan=True)
+            return
+        aliases = await _aliases_to_restore(db, ip_row, subnet)
+        await _sync_dns_record(
+            db,
+            ip_row,
+            subnet,
+            zone_id=await address_own_forward_zone_id(db, ip_row),
+            action="create",
+            refusal_user=current_user,
+        )
+        await _restore_aliases_after_orphan(db, current_user, ip_row, aliases)
+
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
     existing = await _load_existing_addresses(db, subnet.id)
     zone_names = await _subnet_zone_names(db, subnet)
@@ -1910,7 +1928,15 @@ async def commit_address_import(
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
                 if aliases_back:
                     await _restore_aliases_after_orphan(db, current_user, existing_ip, aliases_back)
+                published_as = existing_ip.status
                 await _sync_dhcp(existing_ip, canonical, old_snapshot, was)
+                if (existing_ip.status == "orphan") != (published_as == "orphan"):
+                    # A failed push put the old status back (#6177) after DNS
+                    # was written for the new one.
+                    try:
+                        await _follow_restored_status(existing_ip)
+                    except Exception as exc:  # noqa: BLE001
+                        result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
                 result_obj.updated += 1
                 continue
             # strategy == "fail" already raised above; unreachable.
