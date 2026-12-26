@@ -1588,6 +1588,19 @@ on the appliance its budget is 4096 entries, elsewhere 512
 ([IPAM.md](../features/IPAM.md#ip-discovery)). If you lower the limits on a node,
 set `IPAM_SWEEP_NEIGHBOUR_BUDGET` to half of the new `gc_thresh3` or less.
 
+### inotify instances (#6610)
+
+An inotify instance is an open file watcher. Linux allows a user 128 of them, and
+all of root's processes on a node share one count. A node needs about 80 for
+itself: systemd for its `.path` units, k3s, and containerd for each container.
+Each container log that somebody follows takes one more, and the local console
+follows those of the control plane's pods: the nodes of a three-node cluster held
+117, 128 and 105 at rest. With none left, systemd cannot watch a trigger file
+again after its runner ended, and the next change of that setting does not reach
+the node. The image raises the limit to 8192 (`fs.inotify.max_user_instances` in
+`/etc/sysctl.d/60-spatium-inotify.conf`). An open instance costs less than 1 KiB
+of memory, the limit itself nothing.
+
 ### What is deliberately not set
 
 `disable-network-policy: true` stays on. The old rationale ("single node,
