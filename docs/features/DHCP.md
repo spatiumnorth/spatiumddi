@@ -2754,6 +2754,10 @@ fingerbank device classes and an outcome — an option set, a lease
 time, and optionally a pool — and SpatiumDDI compiles it into a real
 Kea client-class `test` expression.
 
+Each policy has a **Priority**, 100 unless changed, set in the New and
+Edit dialogs. The policy list shows it and is ordered by it: the lower
+number first, then the name.
+
 ### Device classes are fingerbank's strings, not tidy categories
 
 Worth setting expectations before the first policy: `device_class` is
