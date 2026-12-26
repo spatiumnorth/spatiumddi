@@ -30,6 +30,13 @@ function subjectOf(token: string): string | null {
   }
 }
 
+/** True when both tokens name a user and the two differ. */
+export function isAnotherUser(before: string | null, after: string): boolean {
+  const a = before === null ? null : subjectOf(before);
+  const b = subjectOf(after);
+  return a !== null && b !== null && a !== b;
+}
+
 /** Call with every access token, before anything can read the store for it.
  *  A store with no owner recorded (written by an earlier release) is nobody's,
  *  and is emptied too. */

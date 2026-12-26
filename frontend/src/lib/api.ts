@@ -5,6 +5,7 @@ import axios, {
 } from "axios";
 import { idleHeader } from "@/lib/activity";
 import { sharedRefresh } from "@/lib/crossTabAuth";
+import { isAnotherUser } from "@/lib/sessionOwner";
 import {
   getAccessToken,
   setAccessToken,
@@ -160,6 +161,16 @@ function createClient(): AxiosInstance {
           );
           // 200 with no token = the cookie is gone (#5204): signed out.
           if (!access_token) throw new Error("no session to refresh");
+          // The cookie is the browser's: somebody else may have signed in
+          // in another tab since. This page holds the first person's data,
+          // so it loads afresh; nothing of theirs is sent again as the second.
+          if (isAnotherUser(staleToken, access_token)) {
+            const changed = new Error("signed in as another user");
+            refreshQueue.forEach(({ reject }) => reject(changed));
+            refreshQueue = [];
+            window.location.assign("/");
+            return Promise.reject(err);
+          }
           setAccessToken(access_token);
           setMustChangePassword(!!force_password_change);
           refreshQueue.forEach(({ resolve }) => resolve(access_token));

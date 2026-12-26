@@ -1133,8 +1133,9 @@ rather than swallowing the failure. Permission-related rejections
 - **Another person in the same tab.** The console keeps recent searches, the
   Copilot draft, the last page of a module and open folders in the tab's
   session storage. It is emptied when somebody else signs in there; the same
-  person keeps it across a reload or a sign-in after a timeout. Theme and pane
-  widths stay with the browser.
+  person keeps it across a reload or a sign-in after a timeout. An open tab
+  whose refresh answers for another account loads afresh. Theme and pane widths
+  stay with the browser.
 - **Invalid credentials.** Local password verification failure returns
   `401`. Enforced at `backend/app/api/v1/auth/router.py`.
 - **Account disabled.** Login is refused with `403` when
