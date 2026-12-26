@@ -8,7 +8,7 @@ Three tools split read vs. write:
                               alive flag, open ports + services, OS
                               guess, and (truncated) raw stdout.
 * ``propose_run_nmap_scan`` — gated write: model proposes a scan,
-                              operator clicks Apply before nmap
+                              operator clicks Approve before nmap
                               actually runs. Touching the network is
                               never silent.
 

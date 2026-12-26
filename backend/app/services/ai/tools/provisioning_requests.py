@@ -20,7 +20,7 @@ Copilot through the **existing** ``propose_approve_change_request`` /
 those work on them unchanged. That is intentional: routing every approval
 through one pair of tools means the two-person guarantees are enforced in one
 place. As with #62, the model can never self-approve — the decision runs only
-when a human clicks Apply, and that human becomes the approver.
+when a human clicks Approve, and that human becomes the approver.
 
 Read scoping mirrors the REST router exactly: a caller who cannot approve sees
 only their own requests.

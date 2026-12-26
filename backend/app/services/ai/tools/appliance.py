@@ -11,7 +11,7 @@ Four tools land here:
   flags, role assignment, deployment kind, slot info, last-seen.
   Filterable by state / role / tag.
 * ``propose_approve_appliance`` — apply-gated write proposal. The
-  model proposes "approve appliance X"; the operator clicks Apply
+  model proposes "approve appliance X"; the operator clicks Approve
   to actually sign the cert. Cert issuance is irreversible (the
   CA logs the serial; revoking later means a re-key), so the
   proposal contract here is load-bearing.
@@ -1516,7 +1516,7 @@ class ProposeApproveApplianceArgs(BaseModel):
         "— the control plane's internal CA signs an X.509 cert against "
         "the supervisor's submitted Ed25519 pubkey + records the "
         "serial in the audit log. The model proposes the approval "
-        "and the operator must click Apply for the cert to issue. "
+        "and the operator must click Approve for the cert to issue. "
         "Use this when the operator confirms a pending pairing is "
         "expected; otherwise prefer ``find_pending_appliances`` to "
         "let the operator inspect the row in the Fleet tab and "
@@ -1589,7 +1589,7 @@ class ProposeAssignRoleArgs(BaseModel):
     description=(
         "Propose role + group assignment for an approved appliance "
         "(superadmin only). The model proposes the assignment + the "
-        "operator clicks Apply for the supervisor to actually start / "
+        "operator clicks Approve for the supervisor to actually start / "
         "stop service containers on the next heartbeat. Server-side "
         "validation rejects roles the supervisor doesn't advertise "
         "capability for, and rejects combining more than one dns-* role "

@@ -1292,7 +1292,7 @@ async def _preview_run_nmap_scan(
     parts.append(f"argv: `{' '.join(argv)}`")
     parts.append(
         "This will issue real network probes from the SpatiumDDI host. "
-        "Apply only if you're authorised to scan this target."
+        "Approve only if you're authorised to scan this target."
     )
     return PreviewResult(ok=True, detail="ready", preview_text="\n".join(parts))
 
@@ -1786,7 +1786,7 @@ async def _preview_create_wol_schedule(
             "(fires only inside this range)."
         )
     lines.append(
-        "Nothing fires until you Apply this proposal"
+        "Nothing fires until you Approve this proposal"
         + ("" if args.enabled else " and enable the schedule")
         + "."
     )
@@ -2313,7 +2313,7 @@ async def _preview_run_packet_capture(
         f"filter: `{bpf}`" if bpf else "filter: (none — all traffic)",
         f"stop: {md or '—'}s / {mp or '—'} pkts / {mb or '—'} bytes, snaplen {sl}",
         f"argv: `{' '.join(argv)}`",
-        "This captures raw traffic (may include credentials/PII). Apply "
+        "This captures raw traffic (may include credentials/PII). Approve "
         "only if you're authorised; the .pcap is downloadable + audited.",
     ]
     return PreviewResult(ok=True, detail="ready", preview_text="\n".join(parts))
@@ -6124,7 +6124,7 @@ register(
         description=(
             "Grant a group a temporary, auto-expiring RBAC permission "
             "(issue #65). Superadmin only. Always route via "
-            "propose_grant_temporary_access — the operator clicks Apply to "
+            "propose_grant_temporary_access — the operator clicks Approve to "
             "mint the grant."
         ),
         args_model=GrantTemporaryAccessArgs,
@@ -6141,7 +6141,7 @@ register(
 # The change-request approval flow is itself an Operation so the Copilot
 # can surface "approve change request X" as a propose→Apply card. The
 # propose tool only persists a proposal (read-only); the human operator
-# who clicks Apply in the chat drawer becomes the *approver*, and the
+# who clicks Approve in the chat drawer becomes the *approver*, and the
 # server-side two-person invariants in apply() still fire — the model can
 # never self-approve. The whole spine (self-approval block, approver !=
 # requester, approver holds {approve, change_request} AND the underlying
@@ -6367,7 +6367,7 @@ register(
             "Approve a pending two-person change request (#62). Re-runs the "
             "underlying operation's preview as a stale-state guard, then "
             "executes it under the approver's identity. Always route via "
-            "propose_approve_change_request — the human operator clicks Apply "
+            "propose_approve_change_request — the human operator clicks Approve "
             "and becomes the approver; the model can never self-approve. "
             "Server enforces approver != requester + the underlying op's "
             "permission."
@@ -7155,7 +7155,7 @@ register(
             "Restart one SpatiumDDI service — a compose container or a "
             "Kubernetes workload rollout (issue #890). Superadmin only. "
             "Always route via propose_restart_service; the operator clicks "
-            "Apply, because this interrupts live DNS / DHCP / API traffic."
+            "Approve, because this interrupts live DNS / DHCP / API traffic."
         ),
         args_model=RestartServiceArgs,
         preview=_preview_restart_service,
