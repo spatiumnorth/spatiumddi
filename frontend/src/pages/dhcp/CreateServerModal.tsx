@@ -365,9 +365,7 @@ function ServerModalForm({
               }}
             >
               <option value="kea">Kea</option>
-              <option value="windows_dhcp">
-                Windows DHCP (WinRM, read-only)
-              </option>
+              <option value="windows_dhcp">Windows DHCP (WinRM)</option>
               <optgroup label="Agentless (REST API)">
                 <option value="fortigate">FortiGate (FortiOS REST)</option>
               </optgroup>
@@ -623,16 +621,23 @@ function ServerModalForm({
           <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3 space-y-3">
             <div className="text-xs">
               <div className="font-medium text-amber-600 dark:text-amber-400">
-                Windows DHCP — read-only (Path A)
+                Windows DHCP — agentless (WinRM), reads and writes
               </div>
               <p className="mt-1 text-muted-foreground">
-                SpatiumDDI polls the DHCP server over WinRM and imports active
-                leases into DHCP + IPAM. Config management (scopes,
-                reservations) stays in Windows Server. Enable the schedule in{" "}
+                SpatiumDDI reads leases, scopes and reservations from this
+                server, and it also writes to it: saving or deleting a scope,
+                pool or reservation in SpatiumDDI changes the server at once,
+                and MAC blocks are written to its deny filter list. For a server
+                SpatiumDDI must not change, use an account that is only in{" "}
+                <span className="font-medium">DHCP Users</span>: Windows then
+                refuses every write.
+              </p>
+              <p className="mt-1 text-muted-foreground">
+                Enable the schedule in{" "}
                 <span className="font-medium">Settings → DHCP Lease Sync</span>{" "}
                 or click <span className="font-medium">Sync Leases</span> on the
-                server page for a one-shot. Credentials are stored Fernet-
-                encrypted and never returned by the API.
+                server page for a one-shot. Credentials are stored
+                Fernet-encrypted and never returned by the API.
               </p>
             </div>
 
@@ -683,17 +688,18 @@ function ServerModalForm({
 
                 <div>
                   <div className="font-medium text-foreground">
-                    4. Grant DHCP read rights
+                    4. Grant DHCP rights
                   </div>
                   <p>
                     Add the same account to the{" "}
-                    <code className="font-mono">DHCP Users</code> built-in group
-                    (read-only) — or{" "}
-                    <code className="font-mono">DHCP Administrators</code> if
-                    you plan to use Path B (full CRUD) later:
+                    <code className="font-mono">DHCP Administrators</code>{" "}
+                    built-in group, so SpatiumDDI can write what you save. An
+                    account only in{" "}
+                    <code className="font-mono">DHCP Users</code> can read, but
+                    Windows refuses its writes:
                   </p>
                   <pre className="mt-1 rounded bg-muted p-2 font-mono text-[11px] whitespace-pre-wrap">
-                    Add-LocalGroupMember -Group "DHCP Users"
+                    Add-LocalGroupMember -Group "DHCP Administrators"
                     {" -Member 'CORP\\dhcpreader'"}
                   </pre>
                 </div>

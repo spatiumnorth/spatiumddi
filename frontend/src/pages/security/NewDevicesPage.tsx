@@ -546,6 +546,7 @@ export function NewDevicesPage() {
         <Pager
           page={page}
           total={total}
+          answered={sightingsQ.data !== undefined && !sightingsQ.isFetching}
           pageSize={PAGE_SIZE}
           onChange={(p) => {
             setPage(p);

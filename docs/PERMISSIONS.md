@@ -94,7 +94,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `firewall_feed` | Firewall block-list feeds (`/firewall-feeds`) |
 | `ddi_mirror_target` | Commercial DDI mirror sources — Infoblox live mirror + cutover rehearsal (`/migration/ddi-mirror`) |
 | `conformity`      | Conformity policies + results + auditor PDF export (#106) |
-| `manage_packet_capture` | On-demand packet capture (tcpdump) — start / read / download / delete captures (#59). High-sensitivity (captured bytes can contain plaintext creds/PII); granted to `Network Editor`, not `Viewer`. Download is audited. |
+| `manage_packet_capture` | On-demand packet capture (tcpdump) — start / read / download / delete captures (#59). High-sensitivity (captured bytes can contain plaintext creds/PII); granted to `Network Editor`, not `Viewer`. Every use needs a superadmin (the `is_superadmin` flag or a `*` / `*` role) or a grant that names `manage_packet_capture` itself: a wildcard resource type, such as the Viewer's `read` on `*`, does not reach it, over REST or the Copilot tools. Download is audited. |
 | `manage_block_sync` | Active block sync / write-back enforcement (#601) — create/lift SpatiumDDI-owned IP/MAC blocks, arm per-target OPNsense/UniFi enforcement + write-scoped creds, reveal + reconcile. High blast-radius (pushes a real firewall/gateway block that can lock devices out); granted to `Network Editor`, not `Viewer`. Every push is audited and eligible for two-person approval (`admin:manage_block_sync`). |
 | `manage_firewall_enforcement` | Arming the *off-prem / broad-blast-radius* firewall write-back targets (#605 / #606) — Palo Alto Dynamic Address Group tag register (User-ID API) and Meraki per-client `Blocked` device policy (cloud Dashboard API). Required **in addition to** `manage_block_sync`. Unlike an OPNsense alias or a UniFi L2 quarantine, these push through a vendor cloud / User-ID surface with a separate write-scoped credential, so it is deliberately granted to **no built-in role** — Superadmin bypasses, and any other grant must be made on purpose. |
 | `address_set`     | Named IP range within a subnet carrying its own RBAC scope — delegates edit of a slice without subnet-wide write (#103). Creating a set / resizing its range additionally requires write on the parent subnet. |
@@ -137,6 +137,10 @@ Two paths grant superadmin-level access (#190):
 - **RBAC wildcard** — the user is a member of a group whose role
   carries a `{action: "*", resource_type: "*"}` permission (the
   built-in `Superadmin` role or any clone of it).
+
+Giving a group full rights asks for the confirmation (the step-up) also when a
+directory group is mapped into it, even while it has no member (see
+[Authentication](features/AUTH.md)).
 
 Both pass `require_permission` gates identically. For endpoints with
 `Depends(require_superadmin)` (or an inline `is_effective_superadmin`
@@ -293,7 +297,7 @@ A route missing from the map admits no type-level grant at all, and
 | `/addresses/{id}` reads, address search, stale-IP / hygiene / vendor reports | `ip_address` |
 | Address writes: create, next-IP, bulk-allocate, edit, delete, aliases, bulk edit / delete, profile, wake, stale-IP deprecate, address import | `subnet` (the action of the method; the handler also checks the row's subnet, or an address set covering the address, #103) |
 | `/nat-mappings…` | `nat_mapping` |
-| `/templates…` | `manage_ipam_templates`; applying one (`/apply`, `/reapply-all`) also needs `write` on the block or subnet it is stamped onto, and on `subnet` when it carves child subnets. Applying follows the same rules as editing: a grant scoped to that one block or subnet cannot stamp a binding or DNS zone that the edit would refuse |
+| `/templates…` | `manage_ipam_templates`; applying one (`/apply`, `/reapply-all`) also needs `write` on the block or subnet it is stamped onto, and on `subnet` when it carves child subnets. Applying follows the same rules as editing: a grant scoped to that one block or subnet cannot stamp a binding or DNS zone that the edit would refuse. Creating or editing a template holds the values it names or changes to those rules too: without `write` on every `subnet` (subnet template) or `ip_block` (block template), an editor cannot set, change or clear its DNS server group, DHCP server group or DDNS domain. In a subnet template, such an editor needs `write` on each DNS zone they add and each one they remove, and on the old and the new main zone when they change or clear it (also when the template names that zone among its additional zones), and cannot make a template that left DDNS at its defaults start setting it. In a block template, they cannot change the DNS zones or the DDNS settings; adding or changing its child layout also needs `write` on `subnet`. A value left as it was passes |
 
 A route whose answer carries several types needs each of them:
 
@@ -313,7 +317,9 @@ are not under a subnet (by id, search, reports) need `ip_address`.
 An API token bound to subnets (#374) is checked against its owner's grants
 this way, and is narrowed to its subnets (and their blocks and spaces) as
 before: its `subnet` grant lets it through on `ip_space`, `ip_block` and
-`ip_address` too, and the route then answers for its subnets only.
+`ip_address` too, and the route then answers for its subnets only. Each grant's
+action holds on its own row: `read` on one subnet and `write` on another writes
+only the second (see [`features/AUTH.md`](features/AUTH.md)).
 
 The Copilot / MCP IPAM tools follow the same rule: `list_ip_spaces` needs
 `ip_space`, `list_ip_blocks` `ip_block`, the subnet tools `subnet` and the
@@ -377,7 +383,9 @@ this way, and narrowed to its zones: its `dns_zone` grant lets it through on
 only. A route keyed on a server group or a server (`{group_id}`,
 `{server_id}`) admits the token only for a group one of its zones sits in, and
 `GET /groups` lists only those groups; before #3073 such a token read every
-group's servers, views, ACLs and TSIG key names. Grants scoped to one zone keep working where a handler checks
+group's servers, views, ACLs and TSIG key names. A write under a group or server that names no zone of the
+token's (a new zone, a view, a TSIG key) is refused. Grants scoped to one zone
+keep working where a handler checks
 the zone itself (the IPAM subnet DNS pinning, for one).
 
 The Copilot / MCP DNS tools follow the same rule: the server-group, server,
@@ -525,8 +533,9 @@ tabs, the DNS / DHCP traffic series) needs `read` on at least one of the types
 it summarises, and fills only the panels whose type the caller can read, so it
 never shows more than the resources' own routes would. The tag autocomplete
 (`GET /tags/keys`, `/tags/values`) follows the same rule per table: it offers
-tags only from the tables whose rows the caller can read, and an empty list
-when there are none.
+tags only from the tables whose rows the caller can read, each type on its own
+(address tags take `read` on `ip_address` or `subnet`, the two routes that show
+them), never from a row in the Trash, and an empty list when there are none.
 
 ## Refusals are audited
 
