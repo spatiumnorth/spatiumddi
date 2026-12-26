@@ -15,7 +15,8 @@ MAX_TEMPLATE_WIDTH = 99
 #: The longest template: a stored name holds 255 characters.
 MAX_TEMPLATE_LENGTH = 255
 
-_DIGITS_RE = re.compile(r"[0-9]+")
+# Any script's decimal digits: the format rules read a width in all of them.
+_DIGITS_RE = re.compile(r"\d+")
 
 
 def name_template_error(template: str) -> str | None:
@@ -34,9 +35,6 @@ def name_template_error(template: str) -> str | None:
         # A token inside the spec would take the width from its value.
         if "{" in (spec or ""):
             return f"token {{{field_name}}}: a token inside the format is not supported"
-        if any(
-            len(number.lstrip("0")) > 2 or int(number) > MAX_TEMPLATE_WIDTH
-            for number in _DIGITS_RE.findall(spec or "")
-        ):
+        if any(int(number) > MAX_TEMPLATE_WIDTH for number in _DIGITS_RE.findall(spec or "")):
             return f"token {{{field_name}}}: the width is at most {MAX_TEMPLATE_WIDTH}"
     return None

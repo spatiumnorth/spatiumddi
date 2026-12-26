@@ -53,6 +53,9 @@ def render_name(stored: str, max_len: int = _MAX_NAME_LEN) -> str | None:
             return None
     if not name or len(name) > max_len or name.startswith("$") or name == "@":
         return None
+    # Asked again: the A-label form folds look-alike letters into ASCII.
+    if _is_trigger(name):
+        return None
     if any(not label or len(label) > 63 for label in name.split(".")):
         return None
     return name

@@ -11,6 +11,7 @@ import dns.rdataclass
 import dns.rdatatype
 import dns.tokenizer
 import dns.zone
+import dns.zonefile
 
 from app.models.dns import DNS_TTL_MAX, servable_ttl
 
@@ -46,42 +47,41 @@ class ZoneParseError(ValueError):
 MAX_GENERATED_RECORDS = 10_000
 
 
-def _check_generate_ranges(text: str) -> None:
-    """Refuse a file whose ``$GENERATE`` ranges are over the bound, before
-    dnspython makes the records.
+class _BoundedReader(dns.zonefile.Reader):
+    """dnspython's zone reader, counting what ``$GENERATE`` is asked to make.
 
-    Read with dnspython's own tokenizer, the way its zone reader meets the
-    directive: the first thing on a line, in any case. A range it cannot read
-    is left for the parse to report.
+    The count sits where the reader runs the directive, not in a scan of the
+    text: the reader also runs one that follows another on the same line.
     """
-    total = 0
-    tokens = dns.tokenizer.Tokenizer(text)
-    while True:
-        token = tokens.get(want_leading=True, want_comment=True)
-        if token.is_eof():
-            return
-        if token.is_eol():
-            continue
-        if token.is_identifier() and token.value.upper() == "$GENERATE":
-            token = tokens.get()
-            if token.is_identifier():
-                try:
-                    start, stop, step = dns.grange.from_text(token.value)
-                except Exception:  # noqa: BLE001 - the parse reports it
-                    pass
-                else:
-                    total += (stop - start) // step + 1
-            if total > MAX_GENERATED_RECORDS:
-                raise ZoneParseError(
-                    f"The $GENERATE lines of this zone file make more than "
-                    f"{MAX_GENERATED_RECORDS:,} records, the most one import takes. "
-                    "Use smaller ranges, or import the file in parts."
-                )
-        # The rest of the line, parentheses included.
-        while not (token.is_eol() or token.is_eof()):
-            token = tokens.get()
-        if token.is_eof():
-            return
+
+    generated = 0
+
+    def _generate_line(self) -> None:
+        token = self.tok.get()
+        try:
+            start, stop, step = dns.grange.from_text(token.value)
+        except Exception:  # noqa: BLE001 - the parse reports it
+            pass
+        else:
+            self.generated += (stop - start) // step + 1
+        if self.generated > MAX_GENERATED_RECORDS:
+            raise ZoneParseError(
+                f"The $GENERATE lines of this zone file make more than "
+                f"{MAX_GENERATED_RECORDS:,} records, the most one import takes. "
+                "Use smaller ranges, or import the file in parts."
+            )
+        self.tok.unget(token)
+        super()._generate_line()  # type: ignore[misc]
+
+
+def _read_zone(text: str, origin: str) -> dns.zone.Zone:
+    """``dns.zone.from_text(..., relativize=False, check_origin=False)`` with
+    the bounded reader, which ``from_text`` has no argument for."""
+    zone = dns.zone.Zone(origin, dns.rdataclass.IN, relativize=False)
+    with zone.writer(True) as txn:
+        tokens = dns.tokenizer.Tokenizer(text, "<string>")
+        _BoundedReader(tokens, dns.rdataclass.IN, txn).read()
+    return zone
 
 
 @dataclass(frozen=True)
@@ -189,13 +189,7 @@ def parse_zone_file(text: str, zone_name: str) -> ParsedZone:
     """
     origin_str = _normalize_zone_name(zone_name)
     try:
-        _check_generate_ranges(text)
-        zone = dns.zone.from_text(
-            text,
-            origin=origin_str,
-            relativize=False,
-            check_origin=False,
-        )
+        zone = _read_zone(text, origin_str)
     except ZoneParseError:
         raise
     except dns.exception.DNSException as exc:

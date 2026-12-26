@@ -18,7 +18,16 @@ from app.services.dns_io.parser import ZoneParseError, parse_zone_file
 from app.services.ipam.templates import TemplateError
 from app.services.ipam.templates import _validate_child_layout as apply_layout
 
-WIDE = ["x{n:100}", "x{n:4000}", "x{n:>500}", "x{n:.500f}", "x{n:{oct1}}", "x{n.real:5}"]
+# The last one spells 1000 in Arabic-Indic digits, which format() reads.
+WIDE = [
+    "x{n:\u0661\u0660\u0660\u0660}",
+    "x{n:100}",
+    "x{n:4000}",
+    "x{n:>500}",
+    "x{n:.500f}",
+    "x{n:{oct1}}",
+    "x{n.real:5}",
+]
 
 
 @pytest.mark.parametrize("template", WIDE)
@@ -55,6 +64,9 @@ def _generated(*lines: str) -> str:
         ["$generate 1-40000 h$ A 192.0.2.1"],
         ["$GENERATE 1-6000 a$ A 192.0.2.1", "$GENERATE 1-6000 b$ A 192.0.2.1"],
         ["$GENERATE (1-20000) h$ A 192.0.2.1"],
+        # A second directive on the line of the first, which the reader runs.
+        ["$GENERATE 1-1 a$ A 192.0.2.1()$GENERATE 1-20000 b$ A 192.0.2.1"],
+        ["$GENERATE 1-1 a$ A 192.0.2.1(", ")$GENERATE 1-20000 b$ A 192.0.2.1"],
     ],
 )
 def test_a_range_over_the_bound_is_refused(lines: list[str]) -> None:
@@ -74,7 +86,14 @@ def test_ranges_within_the_bound_are_read() -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["32.1.2.0.192.rpz-ip", "24.0.2.0.192.rpz-client-ip", "ns.example.rpz-nsdname", "x.RPZ-NSIP"],
+    [
+        "32.1.2.0.192.rpz-ip",
+        "24.0.2.0.192.rpz-client-ip",
+        "ns.example.rpz-nsdname",
+        "x.RPZ-NSIP",
+        # Full-width letters, which the A-label form turns into the label.
+        "a.\uff52\uff50\uff5a-ip",
+    ],
 )
 def test_a_trigger_label_is_no_entry(name: str) -> None:
     for door in (clean_entry_name, clean_exception_name):
