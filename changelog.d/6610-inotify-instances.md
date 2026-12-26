@@ -7,4 +7,5 @@
   the moment such a setting had been applied, every later change of it
   reached the other nodes and not this one, until that node rebooted.
   Following a container's log broke off there as well. A node now allows
-  8192.
+  8192. And when such a watch has failed all the same, the next change
+  starts it again and arrives within a minute.

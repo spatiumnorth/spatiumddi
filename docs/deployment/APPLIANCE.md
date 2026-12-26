@@ -922,7 +922,10 @@ The host starts each runner from a `.path` unit watching its trigger file. A
 file written while systemd is in a `daemon-reload` is missed by that watch, so
 `spatiumddi-trigger-rearm.timer` looks every 20 s for a trigger at least 30 s old
 whose runner has not been started since it was written, and starts it (#6253). A
-trigger left by an earlier boot is not started.
+trigger left by an earlier boot is not started. When the `.path` unit itself has
+failed, the timer starts that again as well (#6610): systemd leaves a failed one
+down until the next boot. Such a change takes up to a minute to arrive, the next
+one arrives at once again. A unit that was stopped, disabled or masked stays off.
 
 A demote is refused (409) while any control-plane member is unhealthy — no
 heartbeat for 90 s, or a k8s Node that is NotReady or missing — and the

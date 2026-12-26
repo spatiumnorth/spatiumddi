@@ -789,6 +789,34 @@ rules too, and pods lose the network until kube-proxy and flannel write them aga
 
 ---
 
+## A setting reaches the other nodes but not this one
+
+Appliance only. Tracked in [#6610](https://github.com/spatiumnorth/spatiumddi/issues/6610).
+
+**Symptom.** The timezone, NTP, SNMP, SSH or another host setting is changed. The other nodes take it, one node keeps the old value, and its row in Fleet reads `applying`. On that node a path unit has failed:
+
+```bash
+systemctl list-units --type=path --state=failed
+```
+
+**Cause.** systemd starts the host actions from files that it watches with `.path` units. A failed one sees no file until the next boot. It fails when an action ends and root has no inotify instance left: `journalctl -b` then has `Failed to allocate inotify fd: Too many open files`. Linux allows 128 of them, and a node of a three-node cluster can hold all of them at rest. `kubectl logs -f` on that node breaks off with `failed to create fsnotify watcher` for the same reason.
+
+Since [#6610](https://github.com/spatiumnorth/spatiumddi/issues/6610)'s fix a node allows 8192, and a failed path unit is started again, within a minute, when a change waits for it.
+
+**Recovery on a release without the fix.** As root on that node:
+
+```bash
+# 1. More instances, until the next reboot.
+sysctl -w fs.inotify.max_user_instances=8192
+
+# 2. Start each unit from the list above again.
+systemctl start <name>.path
+```
+
+The change that waits arrives within half a minute. On a release before 1.1.1, start `<name>.service` as well.
+
+---
+
 ## Appliance `/var` fills while k3s keeps restarting
 
 Appliance only. Tracked in [#5948](https://github.com/spatiumnorth/spatiumddi/issues/5948).
