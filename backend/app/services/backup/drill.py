@@ -49,6 +49,7 @@ import secrets as secrets_mod
 import tempfile
 import time
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -56,7 +57,7 @@ from typing import Any
 
 import structlog
 from sqlalchemy import exists, func, select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, create_async_engine
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.pool import NullPool
 
@@ -92,6 +93,7 @@ SCRATCH_DB_PREFIX = "spatiumddi_drill_"
 # restore path uses. The maintenance statements (CREATE / DROP
 # DATABASE) are fast and get a much tighter bound.
 _REPLAY_TIMEOUT_SECONDS = 30 * 60
+_REPLAY_CHUNK_BYTES = 64 * 1024
 _MAINTENANCE_TIMEOUT_SECONDS = 120
 # Fetching the archive off the destination is unbounded by the driver
 # (an S3 pull over a slow WAN can run long), so the drill bounds it
@@ -544,6 +546,19 @@ async def _create_drill_account(name: str, *, live_db_url: str) -> str:
     return drill_account.account_url(live_db_url, name, password)
 
 
+async def _close_drill_login(name: str, *, live_db_url: str) -> None:
+    """Stop the drill's role from logging in. The sessions it already has stay.
+
+    SQL can change its own role's password, so the archive's text runs only
+    once this has committed: nobody can then open another session as it.
+    """
+    await _run_maintenance_sql(
+        f'ALTER ROLE "{name}" NOLOGIN',
+        live_db_url=live_db_url,
+        timeout=_MAINTENANCE_TIMEOUT_SECONDS,
+    )
+
+
 async def _end_drill_sessions(name: str, *, live_db_url: str) -> None:
     """End whatever the drill's role still has running: a statement outlives
     the ``psql`` that sent it."""
@@ -623,6 +638,17 @@ async def _drop_scratch_db(name: str, *, live_db_url: str) -> bool:
             )
             return True
         except DrillError as exc:
+            # The database's owner is the drill's role, and an owner may mark
+            # its database a template, which DROP DATABASE refuses.
+            if "template database" in str(exc):
+                try:
+                    await _run_maintenance_sql(
+                        f'ALTER DATABASE "{name}" IS_TEMPLATE false',
+                        live_db_url=live_db_url,
+                        timeout=_MAINTENANCE_TIMEOUT_SECONDS,
+                    )
+                except DrillError as alter_exc:
+                    logger.warning("restore_drill_untemplate_failed", error=str(alter_exc))
             if attempt == _DROP_ATTEMPTS:
                 # Leaves a stray database behind; the reaper tries again.
                 logger.error("restore_drill_scratch_drop_failed", dbname=name, error=str(exc))
@@ -871,63 +897,153 @@ def _scratch_url(live_db_url: str, scratch_db: str) -> str:
 
 
 async def _replay_into_scratch(
-    db_bytes: bytes, *, dump_format: str, scratch_db: str, drill_url: str
+    db_bytes: bytes,
+    *,
+    dump_format: str,
+    scratch_db: str,
+    drill_url: str,
+    on_connected: Callable[[], Awaitable[None]],
 ) -> None:
     """Replay the archive's dump member into the scratch database, as the
     drill's own account (``drill_url``).
 
+    ``psql`` reads the script from stdin, so that ``on_connected`` runs once
+    it is logged in and before it has been given any of the archive. A
+    custom-format dump goes through ``pg_restore``'s script output, the way a
+    restore replays it: ``pg_restore`` connected to the server itself would
+    run the archive's SQL the moment it logged in.
+
     Raises :class:`BackupArchiveError` on a non-zero exit — a dump
     that won't replay is a finding about the archive (``failed``),
-    not an infrastructure error.
+    not an infrastructure error — and :class:`DrillError` when ``psql``
+    never got as far as the archive.
     """
     env = drill_account.child_env(drill_url, database=scratch_db)
-
     with tempfile.TemporaryDirectory(prefix="spatium-drill-") as tmpdir:
-        suffix = "sql" if dump_format == "plain" else "dump"
-        dump_path = Path(tmpdir) / f"database.{suffix}"
-        with dump_path.open("wb") as fh:
-            os.chmod(dump_path, 0o600)
-            if dump_format == "plain":
-                fh.writelines(restricted_script(db_bytes))
-            else:
+        dump_path: Path | None = None
+        if dump_format != "plain":
+            dump_path = Path(tmpdir) / "database.dump"
+            with dump_path.open("wb") as fh:
+                os.chmod(dump_path, 0o600)
                 fh.write(db_bytes)
+        procs: list[asyncio.subprocess.Process] = []
+        try:
+            async with asyncio.timeout(_REPLAY_TIMEOUT_SECONDS):
+                await _feed_replay(
+                    db_bytes,
+                    dump_path=dump_path,
+                    env=env,
+                    on_connected=on_connected,
+                    procs=procs,
+                )
+        except TimeoutError as exc:
+            raise BackupArchiveError(f"replay exceeded {_REPLAY_TIMEOUT_SECONDS}s timeout") from exc
+        finally:
+            for proc in procs:
+                if proc.returncode is None:
+                    proc.kill()
+                # A killed producer's stdout still holds output, and
+                # ``wait()`` returns only once every pipe is drained.
+                if proc.stdout is not None:
+                    await proc.stdout.read()
+                await proc.wait()
 
-        if dump_format == "plain":
-            cmd = [
-                "psql",
-                "--no-psqlrc",
-                "--set=ON_ERROR_STOP=1",
-                "--single-transaction",
-                f"--file={dump_path}",
-            ]
-        else:
-            cmd = [
+
+async def _feed_replay(
+    db_bytes: bytes,
+    *,
+    dump_path: Path | None,
+    env: dict[str, str],
+    on_connected: Callable[[], Awaitable[None]],
+    procs: list[asyncio.subprocess.Process],
+) -> None:
+    """Start ``psql``, wait until it is logged in, then stream the script in:
+    ``pg_restore``'s for the custom-format ``dump_path``, else ``db_bytes``."""
+    psql = await asyncio.create_subprocess_exec(
+        "psql",
+        "--no-psqlrc",
+        "--set=ON_ERROR_STOP=1",
+        "--single-transaction",
+        "--file=-",
+        env=env,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    procs.append(psql)
+    stdin, stderr = psql.stdin, psql.stderr
+    assert stdin is not None and stderr is not None
+
+    # ``psql`` logs in before it reads anything, so this line coming back
+    # means the session is up.
+    ready = f"spatium-drill-ready-{secrets_mod.token_hex(16)}".encode("ascii")
+    try:
+        stdin.write(b"\\warn " + ready + b"\n")
+        await stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # psql has gone; its stderr says why
+    early = b""
+    while line := await stderr.readline():
+        if line.rstrip() == ready:
+            break
+        early += line
+    else:
+        msg = early.decode(errors="replace")[:800]
+        raise DrillError(f"psql could not connect to the scratch database: {msg}")
+    await on_connected()
+
+    errors = asyncio.ensure_future(stderr.read())
+    producer: asyncio.subprocess.Process | None = None
+    producer_errors: asyncio.Future[bytes] | None = None
+
+    async def script() -> AsyncIterator[bytes]:
+        if producer is None or producer.stdout is None:
+            for chunk in restricted_script(db_bytes):
+                yield chunk
+            return
+        while chunk := await producer.stdout.read(_REPLAY_CHUNK_BYTES):
+            yield chunk
+
+    try:
+        if dump_path is not None:
+            producer = await asyncio.create_subprocess_exec(
                 "pg_restore",
-                "--dbname",
-                scratch_db,
                 "--no-owner",
                 "--no-acl",
-                "--single-transaction",
-                "--exit-on-error",
+                "--file=-",
                 str(dump_path),
-            ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=_REPLAY_TIMEOUT_SECONDS
+                env=_pg_subprocess_env({}),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-        except TimeoutError as exc:
-            proc.kill()
-            await proc.wait()
-            raise BackupArchiveError(f"replay exceeded {_REPLAY_TIMEOUT_SECONDS}s timeout") from exc
-        if proc.returncode != 0:
-            msg = (stderr.decode(errors="replace") or stdout.decode(errors="replace"))[:1500]
-            raise BackupArchiveError(f"replay failed (exit {proc.returncode}): {msg}")
+            procs.append(producer)
+            assert producer.stderr is not None
+            producer_errors = asyncio.ensure_future(producer.stderr.read())
+        complete = True
+        try:
+            async for chunk in script():
+                # Once psql has exited, writes are dropped without an error.
+                if psql.returncode is not None or stdin.is_closing():
+                    complete = False
+                    break
+                stdin.write(chunk)
+                await stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            complete = False
+        if complete and producer is not None and producer_errors is not None:
+            await producer.wait()
+            if producer.returncode != 0:
+                msg = (await producer_errors).decode(errors="replace")[:1500]
+                raise BackupArchiveError(f"pg_restore failed (exit {producer.returncode}): {msg}")
+        stdin.close()
+        await psql.wait()
+        if psql.returncode != 0 or not complete:
+            msg = (await errors).decode(errors="replace")[:1500]
+            raise BackupArchiveError(f"replay failed (exit {psql.returncode}): {msg}")
+    finally:
+        errors.cancel()
+        if producer_errors is not None:
+            producer_errors.cancel()
 
 
 # ── assertions ────────────────────────────────────────────────────────
@@ -938,22 +1054,15 @@ async def _replay_into_scratch(
 _REQUIRED_NONEMPTY = ("user", "alembic_version")
 
 
-async def _assert_against_scratch(scratch_url: str) -> list[Assertion]:
-    """Open a session on the restored scratch database and run the
-    post-replay checks."""
+async def _assert_against_scratch(conn: AsyncConnection) -> list[Assertion]:
+    """Run the post-replay checks on ``conn``, a connection to the restored
+    scratch database. They all stay on it: the drill's account can no longer
+    log in by the time they run."""
     out: list[Assertion] = []
-    # NullPool: this engine lives for one drill and is disposed
-    # immediately, and a pooled connection left open would block the
-    # DROP DATABASE in the caller's ``finally``.
-    engine = create_async_engine(scratch_url, poolclass=NullPool)
-    maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-    try:
-        async with maker() as session:
-            head = await _assert_alembic_head(session, out)
-            await _assert_required_tables(session, out)
-            await _assert_audit_chain(session, out, restored_head=head)
-    finally:
-        await engine.dispose()
+    async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+        head = await _assert_alembic_head(session, out)
+        await _assert_required_tables(session, out)
+        await _assert_audit_chain(session, out, restored_head=head)
     return out
 
 
@@ -1692,17 +1801,42 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
                 return _could_not(drill_account.login_refusal(str(exc)), state=CANNOT_DRILL)
             return _could_not(f"could not hold a connection on the scratch database: {exc}")
 
+        checker_engine = checker_conn = None
         try:
+            # The checks' own connection, opened while the account can still
+            # log in (see ``_close_drill_login``).
+            try:
+                checker_engine, checker_conn = await _open_keeper(
+                    scratch_db, live_db_url=drill_url
+                )
+                if checker_conn is not None:
+                    # It sits unused for the whole replay.
+                    await checker_conn.execute(
+                        text(
+                            "SELECT set_config(name, '0', false) FROM pg_settings "
+                            "WHERE name = 'idle_session_timeout'"
+                        )
+                    )
+                    await checker_conn.commit()
+            except Exception as exc:  # noqa: BLE001
+                return _could_not(f"could not open a connection for the checks: {exc}")
+
+            async def _no_more_logins() -> None:
+                await _close_drill_login(scratch_db, live_db_url=live_db_url)
+
             try:
                 await _replay_into_scratch(
                     db_bytes,
                     dump_format=dump_format,
                     scratch_db=scratch_db,
                     drill_url=drill_url,
+                    on_connected=_no_more_logins,
                 )
             except BackupArchiveError as exc:
                 assertions.append(Assertion("dump_replays_cleanly", FAIL, str(exc)))
                 return base
+            except DrillError as exc:
+                return _could_not(str(exc))
             assertions.append(
                 Assertion("dump_replays_cleanly", PASS, f"replayed into {scratch_db}")
             )
@@ -1710,7 +1844,7 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
             try:
                 assertions.extend(
                     await asyncio.wait_for(
-                        _assert_against_scratch(_scratch_url(drill_url, scratch_db)),
+                        _assert_against_scratch(checker_conn),
                         timeout=_ASSERT_TIMEOUT_SECONDS,
                     )
                 )
@@ -1742,6 +1876,7 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
             # only covers the time before. The close is then quiet.
             await _drop_scratch_db(scratch_db, live_db_url=live_db_url)
             await _drop_drill_account(scratch_db, live_db_url=live_db_url)
+            await _close_keeper(checker_engine, checker_conn, dropped=True)
             await _close_keeper(keeper_engine, keeper_conn, dropped=True)
     finally:
         await _close_maintenance(lock_engine, lock_conn)

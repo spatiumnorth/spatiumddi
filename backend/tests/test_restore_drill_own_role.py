@@ -7,6 +7,7 @@ and look at what the live database and the machine have afterwards.
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -22,6 +23,7 @@ from app.config import settings
 from app.models.backup import BackupTarget, RestoreDrill
 from app.services.backup import drill as drill_mod
 from app.services.backup import drill_account, restore
+from app.services.backup.archive import _pg_env_from_url, _pg_subprocess_env
 from app.services.backup.psql_script import restricted_script
 
 LIVE_URL = str(settings.database_url)
@@ -63,9 +65,11 @@ async def live_marker() -> Any:
         await _sql(f"DROP TABLE {table}")
 
 
-async def _drill(monkeypatch, dump: bytes, *, live_url: str = LIVE_URL) -> Any:
-    """The whole drill over ``dump`` as a plain archive; only the destination
-    and the passphrase are stand-ins."""
+async def _drill(
+    monkeypatch, dump: bytes, *, live_url: str = LIVE_URL, dump_format: str = "plain"
+) -> Any:
+    """The whole drill over ``dump``; only the destination and the passphrase
+    are stand-ins."""
 
     class _Driver:
         async def list_archives(self, *, config: dict[str, Any]) -> list[Any]:
@@ -87,7 +91,7 @@ async def _drill(monkeypatch, dump: bytes, *, live_url: str = LIVE_URL) -> Any:
     monkeypatch.setattr(
         drill_mod,
         "extract_archive_members",
-        lambda _b: ({"format_version": 2}, dump, "plain", b"enc"),
+        lambda _b: ({"format_version": 2}, dump, dump_format, b"enc"),
     )
     target = BackupTarget(name="t", kind="local_volume", config={}, passphrase_encrypted=b"x")
     return await drill_mod._execute(target, live_db_url=live_url)
@@ -135,6 +139,66 @@ async def test_the_dump_and_the_checks_run_as_the_drills_own_account(monkeypatch
     name = outcome.scratch_db
     assert f"restored at {name} {name}" in _check(outcome, "alembic_version_present").detail
     assert await _leftovers(name) == (False, False)
+
+
+async def _custom_dump(tmp_path: Path, *statements: str) -> bytes:
+    """A custom-format archive of a database made by ``statements``."""
+    db = f"drill_source_{uuid.uuid4().hex[:8]}"
+    await _sql(f"CREATE DATABASE {db}")
+    try:
+        url = make_url(LIVE_URL).set(database=db)
+        await _sql(*statements, url=url.render_as_string(hide_password=False))
+        env, _ = _pg_env_from_url(url.render_as_string(hide_password=False))
+        out = tmp_path / "database.dump"
+        proc = await asyncio.create_subprocess_exec(
+            "pg_dump", "--format=custom", f"--file={out}", env=_pg_subprocess_env(env)
+        )
+        assert await proc.wait() == 0
+        return out.read_bytes()
+    finally:
+        await _sql(f"DROP DATABASE {db} WITH (FORCE)")
+
+
+_CAN_LOG_IN = "SELECT rolcanlogin::text FROM pg_roles WHERE rolname = current_user"
+
+
+@pytest.mark.parametrize("dump_format", ["plain", "custom"])
+async def test_nobody_can_log_in_as_the_account_while_the_archives_sql_runs(
+    monkeypatch, tmp_path: Path, dump_format: str
+) -> None:
+    """A table answers for the replay and a view over it for the checks: both
+    must find their own account unable to log in."""
+    statements = (
+        f"CREATE TABLE replayed AS {_CAN_LOG_IN}",
+        "CREATE VIEW alembic_version AS SELECT "
+        f"(SELECT rolcanlogin FROM replayed) || ' ' || ({_CAN_LOG_IN}) AS version_num",
+    )
+    if dump_format == "plain":
+        dump = ";\n".join(statements).encode() + b";\n"
+    else:
+        # ``pg_dump`` carries a table's rows, not the query that made them, so
+        # the replay-time answer comes from a materialized view.
+        dump = await _custom_dump(
+            tmp_path, statements[0].replace("TABLE", "MATERIALIZED VIEW"), statements[1]
+        )
+
+    outcome = await _drill(monkeypatch, dump, dump_format=dump_format)
+
+    assert _check(outcome, "dump_replays_cleanly").status == "pass", outcome.assertions
+    assert "restored at false false" in _check(outcome, "alembic_version_present").detail
+    assert await _leftovers(outcome.scratch_db) == (False, False)
+
+
+async def test_a_database_the_dump_marks_a_template_is_still_dropped(monkeypatch) -> None:
+    dump = (
+        b"DO $$ BEGIN EXECUTE format('ALTER DATABASE %I IS_TEMPLATE true', "
+        b"current_database()); END $$;\n"
+    )
+
+    outcome = await _drill(monkeypatch, dump)
+
+    assert _check(outcome, "dump_replays_cleanly").status == "pass", outcome.assertions
+    assert await _leftovers(outcome.scratch_db) == (False, False)
 
 
 @pytest.mark.parametrize(
