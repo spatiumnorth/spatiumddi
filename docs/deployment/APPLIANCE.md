@@ -121,8 +121,16 @@ not the operator's:
   worker processes); `max_connections` stays at the appliance floor of 200
   until that passes it, then follows it. One node of 8 GiB or more keeps the share
   above; a three-node cluster on a 12 GiB seed gets 3019Mi, a nine-node one
-  4507Mi. A promote or demote that moves the limit is one CloudNativePG
-  rolling restart.
+  4507Mi.
+  A backend grows with the work it has done, so the api closes a pooled
+  connection after 600 seconds and turns PostgreSQL's JIT off on it, and the
+  limit counts ~33 MiB a connection
+  where the node has room for it (#6381): never more than the RAM left beside
+  the 2 GiB reserve and the node's api, worker and frontend pods, and never
+  less than the figures above. That raises it on clusters of large nodes
+  (seven 48 GiB nodes: 9746Mi, from 5264Mi). A single node, and a cluster of
+  nodes under about 22 GiB, keeps the limit it had. A promote or demote
+  that moves the limit is one CloudNativePG rolling restart.
   These limits are keys the supervisor **owns**, so a different value written
   into that HelmChartConfig by hand is put back on the next heartbeat; there
   is no supported per-install override for them today (see "Who owns which
@@ -851,7 +859,9 @@ the row. A promoted node's row reads `joining` the same way, ignoring a
 A demoted node leaves etcd **before** it resets itself (#1541). Its leave
 runner removes its own etcd member while the node still votes, stops k3s,
 and asks the node it joined whether the member is gone; only then does it
-wipe and come back as a standalone appliance. If etcd refuses the removal,
+wipe and come back as a standalone appliance. A removal etcd answers with
+"unhealthy cluster", which it can do for a moment while its members are not
+all connected, is asked again for about a minute first (#6374). If etcd refuses the removal,
 or the node it joined answers and still lists the member, the leave fails
 and the node is left as it was, still a member; a survivor that cannot be
 reached does not fail it, since etcd accepting the removal is the removal.
@@ -863,6 +873,19 @@ replacement is promoted), and re-creates the slot-image mirror's volume on
 a live node if the removed node held it. On a one-node control plane the
 api and worker roll out by retiring the old pod first, so each rollout there
 costs a brief api outage.
+
+A leave can also fail **after** the reset, when the node's own k3s does not
+turn Ready in time. A first start that fails is not that: the runner waits
+whatever the start returned, since `k3s.service` restarts itself (#6399). A
+node that reset itself has left etcd, so it is removed from the cluster like
+any other demoted node, and the cluster is sized without it. Its row reads
+`failed` until the node shows itself Ready as a cluster of its own, then
+`left`. A node whose k3s never comes up cannot report anything, so its row
+stays `leaving`: use Replace on it. A Replace of a node that was being
+demoted, also after its cluster state was cleared, waits for no replacement
+and does not hold the old size. When another member
+now has the same hostname (the box was re-installed and promoted), only the
+old row is dropped: the seed removes by hostname and would take the live one.
 
 A member whose leave was refused keeps everything a member has (#5632): its
 `spatium.io/role-control-plane` label, so control-plane pods and its own
@@ -1613,6 +1636,21 @@ of that floor *can* be source-scoped, but only by the separate `ssh_lockdown`
 setting ([#1009](https://github.com/spatiumnorth/spatiumddi/issues/1009)) — a
 deliberate act with its own guards, never a consequence of a firewall rule.
 
+**What a rule's source matches.** `any` is every address, of both families
+unless the rule names one. `cidr` and `alias` are the listed networks. `mgmt` is
+the network of each address on the node's primary interface (the interfaces with
+a default route when the install names none, as with DHCP on any port),
+link-local excluded. It is read from the inventory the node reports, and it is as
+wide as the prefix the node holds: a `/32` or `/128` address, which DHCPv6 and
+some providers hand out, matches only the node itself. `vip` is the control plane
+VIP as one host address: it matches traffic sent **from** the VIP, not traffic
+sent to it. `cluster_peers`, `pod_cidr`, `service_cidr`, `kubeapi` and `kubelet`
+come from the cluster. A source that has no address on a node renders **no line**
+there, for `accept` and for `drop`; **Preview changes**, **Effective render** and
+`find_firewall_effective` name the rule and say why. This is how fleet and
+per-appliance rules render. In a role policy other than the built-in
+control-plane one, only an `any` accept rule opens a port, for both families.
+
 **Appliance → Firewall tab.** A **left sub-nav** (#404 — was top sub-tabs) over
 five sections: **Policies** (fleet/role/appliance list + rule editor, with the
 **Enforcement** + **Web-UI-access** cards nested compactly at the top rather
@@ -1897,7 +1935,7 @@ The fix:
 - Identity (hostname, full cert fingerprint, paired-at + paired-from-ip, last-seen).
 - **Role assignment** — pick a subset of `dns-bind9` / `dns-powerdns` / `dns-technitium` / `dhcp` / `observer`. DNS engines are mutually exclusive; chips for capabilities the supervisor doesn't advertise dim with a tooltip. DNS / DHCP group dropdowns appear conditionally on the selection.
 - **Firewall preview + operator override** — live preview of the role-driven profile (idle / dns-only / dhcp-only / dns-and-dhcp), always-open + per-role port summary, raw-nft textarea for operator overrides.
-- **OS & lifecycle** — installed appliance version, running + durable-default slots (with trial-boot chip), last upgrade state, Schedule OS upgrade form, Cancel pending upgrade (only until the host starts the apply: once the host reports it applying or staged it is refused with a 409, and a cancel sent before the host reported is confirmed by its next heartbeat, which records `appliance.upgrade_cancel_lost` and shows the running upgrade if the host had already started, #2021), Reboot host (with a double-confirm modal requiring an "I understand this will go offline" checkbox).
+- **OS & lifecycle** — installed appliance version, running + durable-default slots (with trial-boot chip), last upgrade state, Schedule OS upgrade form, Cancel pending upgrade (only until the host starts the apply: once the host reports it applying or staged it is refused with a 409, and a cancel sent before the host reported is confirmed by its next heartbeat, which records `appliance.upgrade_cancel_lost` and shows the running upgrade if the host had already started, #2021), Reboot host (with a double-confirm modal requiring an "I understand this will go offline" checkbox). A reboot is never refused for a running OS upgrade; the reboot question, here and on the node's own pages, says that one is running and that it will have to be scheduled again (#6220, #6238).
 - **Certificate** — serial, issued/expires timestamps for the supervisor certificate, and the node's **k3s API certificate** expiry beside it (also shown in the table's Cert column), with an in-progress renewal and the last failed attempt. Re-key + Delete actions on the modal footer.
 
 ### k3s certificate renewal (#5368)
@@ -4132,12 +4170,38 @@ usual. A rolling upgrade stopped this way can leave a node cordoned, as an
 operator's Abort can; uncordon it by hand. If the drop itself fails, the restore
 still completes and its warnings say to check Fleet before you reboot.
 
-Cluster membership is **not** covered: an archive taken while a promote, a
-demote or a node replacement was under way still asks for it, so check Fleet
-after restoring such an archive. It is the release that
-**runs** the restore that does this, so after a put-back served by 1.1.1 or
-earlier, cancel the scheduled upgrade in Fleet and check the next boot slot
-before you reboot.
+**Cluster membership stays as it is now (#6256).** Which nodes are in the
+control plane is a fact about the nodes, not configuration, so a restore does
+not take it from the archive. Without this, an archive taken during a demote
+told a healthy member to leave and wipe itself, and one taken during a node
+replacement told the seed to evict it.
+
+- An appliance this install already has keeps its current membership, whatever
+  the archive says: member or not, and a promote, demote or replacement that
+  was under way when you restored. The warnings name each node whose role in
+  the archive differs, and each change the archive held as pending.
+- An appliance only the archive has loses its pending promote, demote or
+  replacement. If this install has a formed control plane, it is not restored
+  as a member of it; a node that is one after all is taken back on its next
+  heartbeat.
+- With no cluster to compare with (a fresh appliance, or a lost database) the
+  archive's members stay members, so the database is not sized down on a guess.
+  They count towards the control-plane size and quorum, and the database is
+  asked for a copy on each, so on a rebuilt single node the extra pods stay
+  pending. The warnings name them. **Replace** on a row in Fleet takes a node
+  that no longer exists out of the count, but the database keeps asking for its
+  copy until another appliance is promoted in its place. If the archive has
+  synchronous replication turned on, the database stops accepting writes until
+  a standby exists, and nothing in the web UI can undo it. The archive's seed,
+  under a hostname this install does not use, is named too: it stays recorded as
+  the seed, and Fleet can neither replace nor revoke it.
+- While a restore runs, supervisor heartbeats are answered 503 and retried, so
+  no node is told a control-plane size worked out from a half-restored table.
+
+It is the release that **runs** the restore that does all of this, so after a
+put-back served by 1.1.1 or earlier, cancel the scheduled upgrade in Fleet,
+check the next boot slot before you reboot, and check the control plane in
+Fleet if the upgrade was scheduled while a promote, demote or replacement ran.
 
 The put-back answers 409 with a `code` unless every one of these holds:
 `no_pre_upgrade_snapshot`, `pre_upgrade_snapshot_incomplete`,

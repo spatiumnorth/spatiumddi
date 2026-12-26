@@ -139,3 +139,37 @@ def test_the_unit_runs_before_firstboot_and_is_enabled() -> None:
     post = POSTINST.read_text()
     assert "spatiumddi-degraded-boot.service" in post
     assert re.search(r'chmod 0755 "\$BUILDROOT/usr/local/bin/spatiumddi-degraded-boot"', post)
+
+
+# #6336 — a restart during a fresh mirror's first resync leaves the other
+# slot's array auto-read-only, where md waits for a first write that may be
+# months away.
+PENDING = """Personalities : [raid1]
+md127 : active (auto-read-only) raid1 vda5[0] vdb5[1]
+      8379392 blocks super 1.2 [2/2] [UU]
+      \tresync=PENDING
+
+md126 : active (auto-read-only) raid1 vda4[0] vdb4[1]
+      8379392 blocks super 1.2 [2/2] [UU]
+
+md125 : active raid1 vda6[0] vdb6[1]
+      49509312 blocks super 1.2 [2/2] [UU]
+      \tresync=DELAYED
+
+unused devices: <none>
+"""
+
+
+def test_a_resync_waiting_for_a_first_write_is_resumed(tmp_path: Path) -> None:
+    proc, calls = _run(
+        tmp_path, mdstat=PENDING, mounted=True,
+        names={"md127": "root_B", "md126": "root_A", "md125": "var"},
+    )
+    assert proc.returncode == 0
+    assert calls == ["mdadm --readwrite /dev/md127"]
+
+
+def test_a_foreign_pending_array_is_left_alone(tmp_path: Path) -> None:
+    proc, calls = _run(tmp_path, mdstat=PENDING, mounted=True, names={"md127": "scratch"})
+    assert proc.returncode == 0
+    assert calls == []

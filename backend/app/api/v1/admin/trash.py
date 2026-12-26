@@ -863,7 +863,12 @@ async def restore_row(
             # re-asserting status + back-link + DNS. Leases need no restore work:
             # push_scope_restore re-creates the device scope and the next poll
             # re-populates them.
-            await remirror_scope_statics(db, obj, restore_warnings)
+            await remirror_scope_statics(
+                db,
+                obj,
+                restore_warnings,
+                restoring={o.id for o in restored if isinstance(o, DHCPScope)},
+            )
             # #5216: IPAM may have handed out addresses inside the scope's
             # dynamic pools while it sat in the Trash (Next available keeps
             # out of live pools only). New Pool / Edit Pool say so; so does this.

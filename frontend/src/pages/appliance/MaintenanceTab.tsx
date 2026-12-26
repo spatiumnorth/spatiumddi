@@ -14,6 +14,7 @@ import { isRefused } from "@/lib/refusal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { useApplianceAdminGate } from "@/hooks/useApplianceAdmin";
 import { FormError } from "@/components/ui/form-error";
+import { LocalRebootUpgradeNotice } from "./RebootUpgradeNotice";
 
 /**
  * Phase 4f — Maintenance tab.
@@ -207,6 +208,7 @@ export function MaintenanceTab() {
             first). Existing DHCP leases keep their state (DB-backed); DNS zones
             reload from the served config; the web UI will be unreachable for ~1
             minute.
+            <LocalRebootUpgradeNotice />
           </span>
         }
         confirmLabel="Reboot now"

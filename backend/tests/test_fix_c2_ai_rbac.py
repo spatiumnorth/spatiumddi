@@ -135,8 +135,6 @@ def test_core_write_ops_declare_a_gate() -> None:
         "create_dhcp_static": ("write", "dhcp_static"),
         "create_multicast_group": ("write", "multicast"),
         "allocate_multicast_groups": ("write", "multicast"),
-        "approve_appliance": ("admin", "appliance"),
-        "assign_appliance_role": ("admin", "appliance"),
         "toggle_firewall_policy": ("admin", "appliance"),
         "create_conformity_policy": ("admin", "conformity"),
         "update_conformity_policy": ("admin", "conformity"),

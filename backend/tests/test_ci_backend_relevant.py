@@ -59,6 +59,10 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     "test_nightly_upgrade_cleared_3026.py": (
         "agent/supervisor/spatium_supervisor/appliance_state.py"
     ),
+    # #6256 — hands a heartbeat's answer to the supervisor's join / leave.
+    "test_restore_keeps_cluster_membership_6256.py": (
+        "agent/supervisor/spatium_supervisor/appliance_state.py"
+    ),
     # #3172 — the supervisor's booted-slot reader must agree with the api's.
     "test_appliance_current_slot_mirror_3172.py": (
         "agent/supervisor/spatium_supervisor/appliance_state.py"
@@ -132,6 +136,8 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     # #1760 — the TXT helper is duplicated, whole, in the agent.
     "test_txt_helper_parity.py": ("agent/dns/spatium_dns_agent/drivers/_txt.py"),
     "test_caa_helper_parity.py": ("agent/dns/spatium_dns_agent/drivers/_caa.py"),
+    # #6418 — the blocklist name rule is duplicated in the agent.
+    "test_blocklist_name_parity_6418.py": ("agent/dns/spatium_dns_agent/blocklist_names.py"),
     # #1765 — the BIND address-match translator is duplicated in the agent.
     "test_technitium_acl_parity.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),
     "test_technitium_apex_parity_1774.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),

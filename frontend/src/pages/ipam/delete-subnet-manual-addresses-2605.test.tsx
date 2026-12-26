@@ -63,6 +63,7 @@ vi.mock("@/hooks/usePermissions", async () => {
     ...actual,
     usePermissions: () => ({
       can: () => true,
+      hasAnyGrantFor: () => true,
       isSuperadmin: false,
       isLoading: false,
     }),

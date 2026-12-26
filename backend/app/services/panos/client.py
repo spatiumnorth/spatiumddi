@@ -2,10 +2,10 @@
 
 Two API surfaces are used:
 
-* **REST API** (``/restapi/v{ver}/...``, header ``X-PAN-KEY``, JSON) for the
+* **REST API** (``/restapi/v{ver}/...``, JSON) for the
   object/policy reads that have good REST coverage — Address objects,
   Address Groups, NAT rules.
-* **Legacy XML API** (``/api/?type=...&key=``, XML) for what REST doesn't
+* **Legacy XML API** (``/api/?type=...``, XML) for what REST doesn't
   cover cleanly: ``type=keygen`` (mint an API key from admin creds),
   ``type=op`` (op-commands — system info, interface IPs, DHCP leases,
   registered-IP dump), and ``type=user-id`` (the Dynamic-Address-Group
@@ -14,6 +14,11 @@ Two API surfaces are used:
 Read paths are strictly read-only. The only writes are the User-ID tag
 register/unregister (Shape 2 enforcement, #601 tier) — never object / rule /
 config CRUD, never a commit.
+
+Credentials never go in a URL, since URLs get written to logs. Both APIs
+take the key in the ``X-PAN-KEY`` header (PAN-OS and Panorama document it for
+the XML API from 9.1), and keygen sends the user name and password in a POST
+body.
 
 ``location`` scoping: a standalone NGFW is ``location=vsys&vsys=<vsys>``; a
 Panorama device-group is ``location=device-group&device-group=<dg>``. One
@@ -38,6 +43,7 @@ import httpx
 import structlog
 
 from app.core.exc_text import describe_exc
+from app.services.integration_sync_failure import scrub_error_text
 
 logger = structlog.get_logger(__name__)
 
@@ -187,6 +193,16 @@ def _tags_from(entry: dict[str, Any]) -> list[str]:
     return []
 
 
+def _quoted(answer: str) -> str:
+    """The start of the far end's answer, for an error text.
+
+    The text is kept on the firewall row, which anyone who may read the rows
+    sees, and an error page can quote the request it got. Masked before it is
+    cut, so a value cut short is masked too.
+    """
+    return scrub_error_text(answer)[:200]
+
+
 class PANOSClient:
     """Per-firewall async client. One instance per reconcile / push pass."""
 
@@ -270,7 +286,8 @@ class PANOSClient:
             )
         if resp.status_code >= 400:
             raise PANOSClientError(
-                f"{path}: HTTP {resp.status_code} {resp.text[:200]}", status_code=resp.status_code
+                f"{path}: HTTP {resp.status_code} {_quoted(resp.text)}",
+                status_code=resp.status_code,
             )
         try:
             body = resp.json()
@@ -293,10 +310,9 @@ class PANOSClient:
         XML, or a ``status="error"`` response envelope.
         """
         assert self._client is not None, "use within 'async with'"
-        query = dict(params)
-        query["key"] = self._api_key
         try:
-            resp = await self._client.get("/api/", params=query)
+            # The key is in the client's ``X-PAN-KEY`` header.
+            resp = await self._client.get("/api/", params=params)
         except httpx.HTTPError as exc:
             raise PANOSClientError(f"/api/ ({params.get('type')}): {describe_exc(exc)}") from exc
         if resp.status_code == 403:
@@ -305,7 +321,7 @@ class PANOSClient:
             )
         if resp.status_code >= 400:
             raise PANOSClientError(
-                f"/api/ ({params.get('type')}): HTTP {resp.status_code} {resp.text[:200]}",
+                f"/api/ ({params.get('type')}): HTTP {resp.status_code} {_quoted(resp.text)}",
                 status_code=resp.status_code,
             )
         try:
@@ -314,7 +330,7 @@ class PANOSClient:
             raise PANOSClientError(f"/api/ ({params.get('type')}): bad XML ({exc})") from exc
         if root.get("status") == "error":
             msg = "".join(root.itertext()).strip() or "unknown error"
-            raise PANOSClientError(f"/api/ ({params.get('type')}): {msg[:200]}")
+            raise PANOSClientError(f"/api/ ({params.get('type')}): {_quoted(msg)}")
         return root
 
     async def _op(self, cmd: str) -> ET.Element:
@@ -339,15 +355,16 @@ class PANOSClient:
         verify = cls._build_verify(verify_tls, ca_bundle_pem, base)
         async with httpx.AsyncClient(base_url=base, verify=verify, timeout=25.0) as client:
             try:
-                resp = await client.get(
+                resp = await client.post(
                     "/api/",
-                    params={"type": "keygen", "user": username, "password": password},
+                    params={"type": "keygen"},
+                    data={"user": username, "password": password},
                 )
             except httpx.HTTPError as exc:
                 raise PANOSClientError(f"keygen: {describe_exc(exc)}") from exc
             if resp.status_code >= 400:
                 raise PANOSClientError(
-                    f"keygen: HTTP {resp.status_code} {resp.text[:200]}",
+                    f"keygen: HTTP {resp.status_code} {_quoted(resp.text)}",
                     status_code=resp.status_code,
                 )
             try:
@@ -356,7 +373,7 @@ class PANOSClient:
                 raise PANOSClientError(f"keygen: bad XML ({exc})") from exc
             if root.get("status") == "error":
                 msg = "".join(root.itertext()).strip() or "invalid credentials"
-                raise PANOSClientError(f"keygen: {msg[:200]}")
+                raise PANOSClientError(f"keygen: {_quoted(msg)}")
             key_el = root.find(".//key")
             key_text = (key_el.text or "").strip() if key_el is not None else ""
             if not key_text:
