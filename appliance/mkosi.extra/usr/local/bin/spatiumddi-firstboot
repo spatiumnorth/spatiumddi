@@ -935,6 +935,13 @@ spec:
   chartContent: ${chart_b64}
   targetNamespace: metallb-system
   createNamespace: true
+  # #6605 — a run helm refuses is tried again, never answered by uninstalling
+  # MetalLB (the cluster's shared addresses go with it), and helm may take a
+  # field of its own chart back that somebody set by hand. As on the role
+  # release (the supervisor's apply_helmchart); an existing HelmChartConfig's
+  # policy overrides this one, see pin_existing_failure_policies.
+  failurePolicy: retry
+  forceConflicts: true
 EOF
 }
 
@@ -2129,10 +2136,11 @@ except Exception:
 #   * a HelmChart that does not exist yet (first install) is left to the
 #     supervisor, and one already on this tag is not written (a write is a
 #     helm revision);
-#   * only ``global.imageTag`` changes, and the document is re-dumped the way
-#     the supervisor dumps it (``safe_dump(sort_keys=False)``) with the chart
-#     encoded the way it encodes it, so the supervisor's own apply afterwards
-#     is a no-op on the object;
+#   * of the values only ``global.imageTag`` changes, and the document is
+#     re-dumped the way the supervisor dumps it (``safe_dump(sort_keys=False)``)
+#     with the chart encoded the way it encodes it and the same failure policy
+#     and conflict flag (#6605), so the supervisor's own apply afterwards is a
+#     no-op on the object;
 #   * never fatal. No ``python3 -`` (#1001): the program is a ``-c`` argument
 #     and its data arrives as argv.
 reconcile_role_chart_tag() {
@@ -2172,8 +2180,11 @@ try:
     with open(chart, "rb") as fh:
         b64 = base64.b64encode(fh.read()).decode("ascii")
     values = yaml.safe_dump(doc, default_flow_style=False, sort_keys=False)
+    # #6605: the policy and the flag the supervisor applies, so this run has them.
+    spec = {"chartContent": b64, "failurePolicy": "retry", "forceConflicts": True,
+            "valuesContent": values}
     with open(out, "w", encoding="utf-8") as fh:
-        json.dump({"spec": {"chartContent": b64, "valuesContent": values}}, fh)
+        json.dump({"spec": spec}, fh)
     print(old)
 except SystemExit:
     raise
@@ -2221,38 +2232,58 @@ except Exception:
 # on such a rolled-back slot waits for an operator instead of being
 # reinstalled, which is what keeps SECRET_KEY.
 #
-# Idempotent, quick, never fatal: an apiserver that does not answer leaves it
-# for the next boot. Inert on a node that does not carry the control chart.
+# Inert on a node that does not carry the control chart.
 pin_control_failure_policy() {
     [ -f "${CONTROL_MANIFEST}.deferred" ] || [ -f "$CONTROL_MANIFEST" ] || return 0
-    local cur
+    pin_failure_policy spatium-control create
+}
+
+# #6605 — the same for the release that carries the DNS and DHCP servers and for
+# MetalLB. Under 'reinstall' one helm run that was refused (a field set by hand,
+# a value Kubernetes does not accept) uninstalled them on every node at once.
+# Their HelmCharts say 'retry', but a HelmChartConfig that an older release or an
+# operator created says 'reinstall', and that one counts. One that is not there
+# overrides nothing and is not created: it would be a helm run for nothing
+# (#1005). Not on a joined member, whose cluster's releases the seed governs.
+pin_existing_failure_policies() {
+    node_is_cluster_member && return 0
+    pin_failure_policy spatiumddi-appliance
+    pin_failure_policy spatium-metallb
+}
+
+# pin_failure_policy NAME [create]: 'failurePolicy: retry' on the HelmChartConfig
+# NAME, made when it is missing only with "create". Idempotent, quick, never
+# fatal: an apiserver that does not answer leaves it for the next boot.
+pin_failure_policy() {
+    local name=$1 create=${2:-} cur
     if ! cur=$(/usr/local/bin/k3s kubectl --request-timeout=10s -n kube-system \
-            get helmchartconfig spatium-control --ignore-not-found \
+            get helmchartconfig "$name" --ignore-not-found \
             -o 'jsonpath={.metadata.name}/{.spec.failurePolicy}' 2>/dev/null); then
-        echo "WARN: could not read HelmChartConfig kube-system/spatium-control; failurePolicy not pinned this boot." >&2
+        echo "WARN: could not read HelmChartConfig kube-system/$name; failurePolicy not pinned this boot." >&2
         return 0
     fi
     case "$cur" in
-        spatium-control/retry)
+        "$name/retry")
             return 0
             ;;
         "")
+            [ -n "$create" ] || return 0
             if printf '%s\n' "apiVersion: helm.cattle.io/v1" "kind: HelmChartConfig" \
-                    "metadata:" "  name: spatium-control" "  namespace: kube-system" \
+                    "metadata:" "  name: $name" "  namespace: kube-system" \
                     "spec:" "  failurePolicy: retry" \
                     | /usr/local/bin/k3s kubectl --request-timeout=10s create -f - >/dev/null 2>&1; then
-                echo "Pinned failurePolicy retry on HelmChartConfig kube-system/spatium-control (created)."
+                echo "Pinned failurePolicy retry on HelmChartConfig kube-system/$name (created)."
                 return 0
             fi
             # Raced the supervisor's create: fall through to the patch.
             ;;
     esac
     if /usr/local/bin/k3s kubectl --request-timeout=10s -n kube-system \
-            patch helmchartconfig spatium-control \
+            patch helmchartconfig "$name" \
             --type merge -p '{"spec":{"failurePolicy":"retry"}}' >/dev/null 2>&1; then
-        echo "Pinned failurePolicy retry on HelmChartConfig kube-system/spatium-control (was '${cur#*/}')."
+        echo "Pinned failurePolicy retry on HelmChartConfig kube-system/$name (was '${cur#*/}')."
     else
-        echo "WARN: could not pin failurePolicy on HelmChartConfig kube-system/spatium-control; retried next boot." >&2
+        echo "WARN: could not pin failurePolicy on HelmChartConfig kube-system/$name; retried next boot." >&2
     fi
     return 0
 }
@@ -3364,6 +3395,10 @@ if [ "$ready" = 1 ]; then
     trap - EXIT TERM
     # #1299 — first, while this boot's control chart is still held back.
     pin_control_failure_policy
+    # #6605 — after the role chart's write above: helm's job for it is replaced,
+    # before it runs, by one with the policy. Before that write, helm would run
+    # the previous release's chart again, over the images it moves (#3919).
+    pin_existing_failure_policies
     place_deferred_tls_manifest
     reassert_control_plane_class || true
     place_deferred_control_manifest

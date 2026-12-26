@@ -27,6 +27,11 @@ apiserver, under ``sh`` (dash on the appliance and on the CI runner):
   * a create that raced the supervisor's -> patched instead;
   * a patch that fails -> a WARN, never fatal.
 
+#6605: the DNS and DHCP servers' release (``spatiumddi-appliance``) and MetalLB's
+ran under ``reinstall``, so one refused helm run stopped them on every node at
+once. ``pin_existing_failure_policies`` pins their HelmChartConfigs too, and only
+those that are there.
+
 HOW TO RUN (from the repo root or this directory):
     python3 -m pytest appliance/tests/test_firstboot_failure_policy.py -v
 """
@@ -50,6 +55,8 @@ SCRIPT = (
     / "spatiumddi-firstboot"
 )
 FUNC = "pin_control_failure_policy"
+PIN = "pin_failure_policy"
+EXISTING = "pin_existing_failure_policies"
 SHELL = shutil.which("dash") or "sh"
 
 # The stub apiserver. ``hcc`` holds the HelmChartConfig's failurePolicy (an empty
@@ -121,7 +128,8 @@ def _run(tmp_path: Path, *, hcc: str | None = None, apierr: bool = False,
         Path(f"{control}.deferred").write_text("# deferred\n")
     elif manifest == "placed":
         control.write_text("# placed\n")
-    body = _extract_function(FUNC).replace("/usr/local/bin/k3s", str(k3s))
+    body = "\n".join(_extract_function(f) for f in (PIN, FUNC)).replace(
+        "/usr/local/bin/k3s", str(k3s))
     script = (
         f'. "{SCRIPT}"\n'                       # the lib half (returns before the boot body)
         "set -eu\n"                             # firstboot's own mode: the function must hold
@@ -211,6 +219,118 @@ def test_an_already_placed_control_chart_counts_as_carrying_it(tmp_path: Path) -
     proc, calls, _, _ = _run(tmp_path, hcc="retry", manifest="placed")
     assert proc.returncode == 0, proc.stderr
     assert _gets(calls) == 1
+
+
+# The same apiserver with a HelmChartConfig a file: ``hcc.<name>`` holds its policy.
+STUB_K3S_SERVICES = r"""#!/bin/sh
+S="$STUB"
+[ "$1" = kubectl ] && shift
+echo "$*" >> "$S/calls.log"
+case "$*" in
+  "--request-timeout=10s -n kube-system get helmchartconfig "*)
+    [ -f "$S/apierr" ] && exit 1
+    [ -f "$S/hcc.$6" ] && printf '%s/%s' "$6" "$(cat "$S/hcc.$6")"
+    exit 0 ;;
+  "--request-timeout=10s -n kube-system patch helmchartconfig "*)
+    [ "$8" = merge ] && printf '%s' "${10}" > "$S/patched.$6"
+    [ -f "$S/refuses.$6" ] && exit 1
+    exit 0 ;;
+esac
+echo "stub k3s: unexpected: $*" >&2
+exit 3
+"""
+
+
+def _run_services(tmp_path: Path, configs: dict[str, str], *, member: bool = False,
+                  apierr: bool = False, refuses: str = ""):
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    k3s = tmp_path / "k3s"
+    k3s.write_text(STUB_K3S_SERVICES)
+    k3s.chmod(0o755)
+    for name, policy in configs.items():
+        (stub / f"hcc.{name}").write_text(policy)
+    if apierr:
+        (stub / "apierr").touch()
+    if refuses:
+        (stub / f"refuses.{refuses}").touch()
+    dropin = tmp_path / "spatium-cluster.yaml"
+    if member:
+        dropin.touch()
+    body = "\n".join(_extract_function(f) for f in (PIN, EXISTING)).replace(
+        "/usr/local/bin/k3s", str(k3s))
+    proc = subprocess.run(
+        [SHELL, "-c", f'. "{SCRIPT}"\nset -eu\n{body}\n{EXISTING}\necho rc=$?\n'],
+        env={**os.environ, "SPATIUM_FIRSTBOOT_LIB": "1", "STUB": str(stub),
+             "SPATIUM_K3S_JOIN_DROPIN": str(dropin)},
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0 and proc.stdout.strip().endswith("rc=0"), proc.stderr
+    log = stub / "calls.log"
+    return (proc, {p.name.removeprefix("patched."): p.read_text() for p in stub.glob("patched.*")},
+            log.read_text().splitlines() if log.exists() else [])
+
+
+RETRY = '{"spec":{"failurePolicy":"retry"}}'
+
+
+def test_the_services_configs_of_an_older_release_are_pinned(tmp_path: Path) -> None:
+    """A cluster from an older release: both Configs were created without a policy,
+    and the CRD's ``reinstall`` in them overrides the HelmCharts' ``retry``."""
+    proc, patched, calls = _run_services(
+        tmp_path, {"spatiumddi-appliance": "reinstall", "spatium-metallb": "reinstall"})
+    assert patched == {"spatiumddi-appliance": RETRY, "spatium-metallb": RETRY}
+    assert "kube-system/spatiumddi-appliance (was 'reinstall')" in proc.stdout
+    assert not any("spatium-control" in c for c in calls)
+
+
+def test_a_services_config_that_is_not_there_is_not_created(tmp_path: Path) -> None:
+    """It overrides nothing, and creating it would be a helm run for nothing (#1005)."""
+    proc, patched, calls = _run_services(tmp_path, {"spatium-metallb": "retry"})
+    assert patched == {} and proc.stderr == ""
+    assert len(calls) == 2 and all(" get helmchartconfig " in c for c in calls)
+
+
+def test_one_refused_pin_does_not_stop_the_other(tmp_path: Path) -> None:
+    proc, patched, _ = _run_services(
+        tmp_path, {"spatiumddi-appliance": "reinstall", "spatium-metallb": "reinstall"},
+        refuses="spatiumddi-appliance")
+    assert patched["spatium-metallb"] == RETRY
+    assert "WARN: could not pin failurePolicy on HelmChartConfig " \
+           "kube-system/spatiumddi-appliance" in proc.stderr
+
+
+def test_the_services_pin_is_never_fatal_without_an_apiserver(tmp_path: Path) -> None:
+    proc, patched, _ = _run_services(tmp_path, {"spatium-metallb": "reinstall"}, apierr=True)
+    assert patched == {} and proc.stderr.count("WARN: could not read HelmChartConfig") == 2
+
+
+def test_a_joined_member_leaves_the_services_to_the_seed(tmp_path: Path) -> None:
+    _, patched, calls = _run_services(tmp_path, {"spatium-metallb": "reinstall"}, member=True)
+    assert patched == {} and calls == []
+
+
+def test_the_metallb_helmchart_carries_the_policy_and_the_flag() -> None:
+    render = "_render_metallb_helmchart"
+    proc = subprocess.run(
+        [SHELL, "-c", f"{_extract_function(render)}\n{render} Y2hhcnQ=\n"],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    doc = yaml.safe_load(proc.stdout)
+    assert doc["metadata"]["name"] == "spatium-metallb"
+    assert doc["spec"]["failurePolicy"] == "retry" and doc["spec"]["forceConflicts"] is True
+
+
+def test_the_existing_configs_are_pinned_after_the_role_chart_was_moved() -> None:
+    """A pin is a helm run. Before ``reconcile_role_chart_tag`` it would be one of the
+    previous release's chart, over the images that function moves (#3919)."""
+    body = SCRIPT.read_text(encoding="utf-8")
+    body = body[body.index('if [ "$ready" = 1 ]; then'):]
+    names = re.findall(rf"^\s+({EXISTING}|{FUNC}|reconcile_role_chart_tag|"
+                       r"place_deferred_control_manifest)\b", body, re.M)
+    assert names[:4] == ["reconcile_role_chart_tag", FUNC, EXISTING,
+                         "place_deferred_control_manifest"], names
 
 
 def test_the_policy_is_pinned_before_this_boots_control_chart_is_placed() -> None:

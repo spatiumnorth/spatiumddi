@@ -635,6 +635,14 @@ def apply_helmchart(
     ``valuesContent`` (``spec.valuesSecrets``): what must not be readable from
     the CR itself goes there.
 
+    #6605 — this release carries the cluster's DNS and DHCP servers, so a run
+    helm refuses must not uninstall it (``failurePolicy``, see
+    ``_FAILURE_POLICY``), and a field of this chart that somebody set by hand
+    must not refuse the next change: ``forceConflicts`` lets helm take it back.
+    Helm applies only what the chart renders, so what else is written to these
+    objects stays (a restart's ``restartedAt`` annotation). The control release
+    does without the flag: the seed sizes the database Cluster by hand (#1313).
+
     Returns ``(success, error_string)``. Same idempotent shape as
     apply_role_assignment in the compose path: re-applying with the
     same content is a no-op for k3s's helm-controller (Helm tracks
@@ -645,6 +653,8 @@ def apply_helmchart(
         "chartContent": chart_content_b64,
         "targetNamespace": target_namespace,
         "createNamespace": True,
+        "failurePolicy": _FAILURE_POLICY,
+        "forceConflicts": True,
         "valuesContent": values_yaml,
     }
     if values_secret:
@@ -2567,7 +2577,6 @@ def _merge_owned_overrides(
     owned: dict[str, Any] | Callable[[dict], dict[str, Any]],
     *,
     namespace: str = "kube-system",
-    failure_policy_on_create: str | None = None,
 ) -> tuple[bool, str | None]:
     """Merge the supervisor's ``owned`` keys into the HelmChartConfig
     ``name`` and write it back only if that changes anything.
@@ -2617,9 +2626,8 @@ def _merge_owned_overrides(
     ``owned`` may be a callable taking the current document, for overrides
     that depend on it (the slot-image mirror latch, #787).
 
-    ``failure_policy_on_create`` is written as ``spec.failurePolicy`` when
-    this call CREATES the CR, and never on a PATCH (#2826, see
-    ``_CONTROL_FAILURE_POLICY``)."""
+    ``spec.failurePolicy`` is written when this call CREATES the CR, and never
+    on a PATCH (#2826, #6605, see ``_FAILURE_POLICY``)."""
     path = (
         f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}"
         f"/helmchartconfigs/{quote(name)}"
@@ -2697,9 +2705,7 @@ def _merge_owned_overrides(
             return False, "HelmChartConfig changed under us; retrying next heartbeat"
         return False, f"PATCH status {st}: {rb[:200]!r}"
     base = f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}/helmchartconfigs"
-    spec: dict[str, Any] = {"valuesContent": values_yaml}
-    if failure_policy_on_create:
-        spec["failurePolicy"] = failure_policy_on_create
+    spec = {"failurePolicy": _FAILURE_POLICY, "valuesContent": values_yaml}
     body = json.dumps(
         {
             "apiVersion": "helm.cattle.io/v1",
@@ -3509,8 +3515,8 @@ def dns_sizing_memory_mib(timeout: float = 5.0) -> tuple[int | None, str | None]
     return mib, None
 
 
-# #2826: the failure policy the control release's HelmChartConfig is created
-# with.
+# #2826: the failure policy every HelmChartConfig is created with, and (#6605)
+# the role HelmChart's own.
 #
 # helm-controller hands klipper-helm the HelmChartConfig's failurePolicy in
 # place of the HelmChart's whenever the Config carries one, and the
@@ -3526,9 +3532,16 @@ def dns_sizing_memory_mib(timeout: float = 5.0) -> tuple[int | None, str | None]
 # override writes 44 s apart left the release failed and it was uninstalled and
 # installed again, the seed's web ports refused for 34 s.
 #
-# Only the create carries it. An existing Config's policy is the pin's to set,
-# and every later write stays a merge-patch of valuesContent (#2024).
-_CONTROL_FAILURE_POLICY = "retry"
+# #6605: the releases of the DNS and DHCP servers and of MetalLB ran under
+# 'reinstall' on both objects, so one refused helm run stopped every DNS and
+# DHCP server of the cluster at once; where the install was refused as well (a
+# memory request above the limit in the operator's own values), they stayed
+# away until the value was corrected. Under 'retry' they run on as they are.
+#
+# Only the create carries it. An existing Config's policy is the pin's to set
+# (firstboot's pin_failure_policy), and every later write stays a merge-patch of
+# valuesContent (#2024).
+_FAILURE_POLICY = "retry"
 
 
 def postgres_synchronous_values(cfg: Any, instances: int) -> dict[str, Any]:
@@ -3776,10 +3789,8 @@ def apply_control_plane_overrides(
     # supervisor-owned HelmChartConfig (#2024).
     #
     # #2826: a Config this write CREATES runs the release under 'retry', not
-    # the CRD's 'reinstall' (``_CONTROL_FAILURE_POLICY``).
-    return _merge_owned_overrides(
-        "spatium-control", owned, failure_policy_on_create=_CONTROL_FAILURE_POLICY
-    )
+    # the CRD's 'reinstall' (``_FAILURE_POLICY``).
+    return _merge_owned_overrides("spatium-control", owned)
 
 
 def apply_metallb_overrides(
