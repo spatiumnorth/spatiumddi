@@ -995,10 +995,22 @@ export function PreviewPanel({
                 {supportedClasses.map((c) => (
                   <span
                     key={c.name}
-                    className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400"
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium [overflow-wrap:anywhere]",
+                      c.existing
+                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-400"
+                        : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
+                    )}
                   >
-                    <CheckCircle2 className="h-3 w-3" />
+                    {c.existing ? (
+                      <AlertTriangle className="h-3 w-3" />
+                    ) : (
+                      <CheckCircle2 className="h-3 w-3" />
+                    )}
                     {c.name}
+                    {c.existing === "different" &&
+                      " (exists with another rule, which is kept)"}
+                    {c.existing === "same" && " (exists already)"}
                   </span>
                 ))}
               </div>
@@ -1031,9 +1043,10 @@ export function PreviewPanel({
           <p className="mt-1 text-muted-foreground">
             {preview.source === "windows_dhcp"
               ? "Windows is still serving these scopes. Left unticked, they are imported disabled, so two DHCP servers do not answer one subnet. Enable each once Windows has stopped answering it, or use the guided Windows cutover."
-              : "Ticked, each scope is enabled or disabled as the file has it. Untick to import them all disabled, for a server that is still serving them."}{" "}
-            An overwritten scope that is not enabled this way keeps its current
-            state.
+              : "Ticked, each new scope is enabled or disabled as the file has it. Untick to import them disabled, for a server that is still serving them."}{" "}
+            {preview.source === "windows_dhcp"
+              ? "An overwritten scope that is not enabled this way keeps its current state."
+              : "An overwritten scope keeps its current state."}
           </p>
         </div>
       )}
@@ -1072,12 +1085,16 @@ function overwriteDeleted(s: DHCPImportCommitResult["scopes"][number]) {
   return addresses.length > 0 ? `${head}: ${someAddresses(addresses)}` : head;
 }
 
-/** What Overwrite does to the addresses of the old scope's reservations. */
+/** What Overwrite does to the scope and to the addresses of its old
+ *  reservations. */
 function overwriteEffect(conflict?: DHCPImportScopeConflict): string[] {
   const removes = conflict?.overwrite_removes ?? [];
   const keeps = conflict?.overwrite_keeps ?? [];
   const frees = conflict?.overwrite_frees ?? [];
-  const lines: string[] = [];
+  const lines: string[] = (conflict?.overwrite_changes ?? []).map(
+    (change) => `Overwrite changes: ${change}`,
+  );
+  lines.push(...(conflict?.overwrite_settings_kept ?? []));
   if (removes.length > 0) {
     lines.push(
       `Overwrite deletes ${removes.length} reservation IP ${pluralize(removes.length, "address", "addresses")}, with the DNS records published for them: ${someAddresses(removes)}.`,

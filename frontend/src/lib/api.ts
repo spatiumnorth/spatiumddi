@@ -8698,6 +8698,8 @@ export interface DHCPImportedClientClass {
   options: Record<string, unknown>;
   supported: boolean;
   warning: string | null;
+  /** The target group has a class of this name, which the commit keeps. */
+  existing?: "same" | "different" | null;
 }
 
 export interface DHCPImportedScope {
@@ -8733,6 +8735,9 @@ export interface DHCPImportScopeConflict {
   overwrite_removes?: string[];
   overwrite_keeps?: string[];
   overwrite_frees?: string[];
+  /** What Overwrite changes on the scope, and what of it stays. */
+  overwrite_changes?: string[];
+  overwrite_settings_kept?: string[];
 }
 
 export interface DHCPImportPreview {
