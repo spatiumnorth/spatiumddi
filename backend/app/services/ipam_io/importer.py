@@ -1676,7 +1676,10 @@ async def commit_address_import(
         _update_utilization,
         _withdraw_aliases,
     )
-    from app.services.dhcp.static_ipam import sync_static_for_ipam_row
+    from app.services.dhcp.static_ipam import (
+        address_has_reservation,
+        sync_static_for_ipam_row,
+    )
     from app.services.dns.sync_check import NO_DNS_STATUSES, address_own_forward_zone_id
     from app.services.lock_order import lock_zones_for_sync
 
@@ -1687,6 +1690,20 @@ async def commit_address_import(
     # stream identities, so nothing is written (422, as the create path).
     assert_subnet_takes_addresses(subnet)
     result_obj = AddressImportResult(subnet_id=str(subnet.id))
+
+    async def _restore_refused(ip_row: IPAddress, previous: dict[str, Any] | None) -> None:
+        """Give a row whose reservation was refused its earlier status and identity.
+
+        A new row becomes ``allocated``. So does one that already read
+        ``static_dhcp`` with no reservation at its address.
+        """
+        kept = previous or {"status": "allocated"}
+        for key in ("status", "mac_address", "duid"):
+            if key in kept:
+                setattr(ip_row, key, kept[key])
+        if ip_row.status == "static_dhcp" and not await address_has_reservation(db, ip_row):
+            ip_row.status = "allocated"
+        await db.flush()
 
     async def _sync_dhcp(
         ip_row: IPAddress,
@@ -1705,7 +1722,8 @@ async def commit_address_import(
         #6177 — a failed push also undoes the reservation row, and the address
         goes back to the status and identity it had (``previous``; a new row
         becomes ``allocated``). Left as ``static_dhcp`` with no reservation on
-        the server, nothing would ever correct it.
+        the server, nothing would ever correct it. #6482 — the same holds for a
+        row refused because another reservation holds its address or device.
         """
         try:
             async with entity_savepoint(db):
@@ -1715,17 +1733,19 @@ async def commit_address_import(
         except Exception as exc:  # noqa: BLE001
             # The savepoint rollback expired what the sync had changed.
             await db.refresh(ip_row)
-            kept = previous or {"status": "allocated"}
             refused = ip_row.status == "static_dhcp"
-            for key in ("status", "mac_address", "duid"):
-                if key in kept:
-                    setattr(ip_row, key, kept[key])
-            await db.flush()
+            await _restore_refused(ip_row, previous)
             stored = f"; the address is stored as {ip_row.status}" if refused else ""
             result_obj.errors.append(f"{canonical}: DHCP reservation sync failed: {exc}{stored}")
             return
         if sync.warning:
-            result_obj.dhcp_warnings.append(f"{canonical}: {sync.warning}")
+            warning = sync.warning
+            # #6482 — a row refused for a conflict has no reservation either.
+            if sync.conflict and ip_row.status == "static_dhcp":
+                await _restore_refused(ip_row, previous)
+                if ip_row.status != "static_dhcp":
+                    warning = f"{warning} The address is stored as {ip_row.status}."
+            result_obj.dhcp_warnings.append(f"{canonical}: {warning}")
         elif sync.action:
             result_obj.dhcp_synced += 1
         if sync.notice:

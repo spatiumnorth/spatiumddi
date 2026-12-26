@@ -6114,8 +6114,12 @@ export function SubnetDetail({
   const inlineEditMut = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Partial<IPAddress> }) =>
       ipamApi.updateAddress(id, data),
-    onSuccess: (row) => {
+    onSuccess: (row, { data }) => {
       noteReservationChange(row);
+      // #6482 — a refused reservation is not left as Static DHCP: say why the
+      // status did not take.
+      if (data.status === "static_dhcp" && row.status !== data.status)
+        setReservationNote(row.dhcp_static_warning ?? null);
       setInlineEditError(null);
       qc.invalidateQueries({ queryKey: ["addresses"] });
       // A status edit moves the subnet's and its blocks' counts (#3325).
