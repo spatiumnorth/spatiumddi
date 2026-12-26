@@ -8,5 +8,6 @@
   now restarts its own k3s once the promote lets it back in, and it is a
   member again within a few minutes. DNS and DHCP on that box restart
   with it. A box that is still a member, or that nobody promoted, is
-  left alone. A row that stays at `joining` because the box is switched
-  off or cannot reach the control plane now says so.
+  left alone. The first node of the control plane and the box both need
+  this release for it. A row that stays at `joining` because the box is
+  switched off or cannot reach the control plane now says so.

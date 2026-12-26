@@ -40,6 +40,8 @@ SEED = {"ID": 1383042143226534265, "name": "ddipg-seed-ca682b05",
 OTHER = {"ID": 13002144283218227831, "name": "ddipg-member-1-aea9a10e",
          "peerURLs": ["https://192.168.122.163:2380"]}
 ME = {"ID": 14519366014285134966, "name": NAME, "peerURLs": ["https://192.168.122.202:2380"]}
+# What the control plane sends the seed as its peers, once this node is promoted again.
+WANTED = "192.168.122.163/32,192.168.122.202/32"
 
 # From a member's journal on a three-node cluster, the second it was removed (25 Dec
 # 2026, k3s v1.36.7+k3s1). The first line is about a peer and proves nothing on its own.
@@ -67,13 +69,16 @@ YES, NO, NOT_YET = 0, 1, 3
 
 class Node:
     """A joined member's files. By default the node was told that its member is gone,
-    and the seed answers and does not list it: the one case that is a yes."""
+    and the seed answers, does not list it and says that it is wanted again: the one
+    case that is a yes."""
 
     def __init__(self, tmp: Path):
         self.tmp = tmp
         self.etcd = tmp / "server" / "db" / "etcd"
         self.etcd.mkdir(parents=True)
-        (self.etcd / "config").write_text(f"data-dir: {self.etcd}\nname: {NAME}\n")
+        (self.etcd / "config").write_text(
+            f"advertise-client-urls: https://192.168.122.202:2379\ndata-dir: {self.etcd}\n"
+            f"name: {NAME}\n")
         self.tombstone = self.etcd / "tombstone"
         self.tombstone.touch()
         self.dropin = tmp / "config.yaml.d" / "spatium-cluster.yaml"
@@ -82,6 +87,7 @@ class Node:
         self.log = tmp / "k3s.log"
         self.log.write_text("")
         self.seed_lists([SEED, OTHER])
+        self.seed_wants(WANTED)
         self.health = "http://127.0.0.1:1/health"  # nothing listens there
         self.fake_systemctl(":")
 
@@ -96,6 +102,22 @@ class Node:
         seed.write_text(json.dumps({"members": members}))
         self.survivor = f"cat {seed}"
 
+    def seed_wants(self, peers: str | None, *, address: str = "192.168.122.51") -> None:
+        """The cluster's Nodes. Only the seed's own says whom the control plane wants:
+        every other one here names this node, as a list from before the Replace does."""
+        def item(name: str, addresses: list[str], said: str | None) -> dict:
+            notes = {"other": "x"} if said is None else {"spatium.io/cluster-peers": said}
+            return {"metadata": {"name": name, "annotations": notes},
+                    "status": {"addresses": [{"type": "Hostname", "address": name}] + [
+                        {"type": "InternalIP", "address": a} for a in addresses]}}
+
+        nodes = self.tmp / "nodes.json"
+        nodes.write_text(json.dumps({"items": [
+            item("ddipg-member-1", ["192.168.122.163"], WANTED),
+            item("ddipg-seed", ["fd00:122::51", address], peers),
+        ]}))
+        self.nodes = f"cat {nodes}"
+
     def env(self) -> dict[str, str]:
         return {
             **os.environ,
@@ -107,6 +129,7 @@ class Node:
             "SPATIUM_NODE_NAME": HOST,
             "SPATIUM_ETCD_HEALTH_URL": self.health,
             "SPATIUM_ETCD_SURVIVOR_MEMBERS_CMD": self.survivor,
+            "SPATIUM_ETCD_SURVIVOR_NODES_CMD": self.nodes,
             "SPATIUM_K3S_LOG_CMD": f"cat {self.log}",
         }
 
@@ -176,6 +199,61 @@ def test_a_member_the_seed_lists_is_a_member(node: Node, name: str) -> None:
     assert name in said
 
 
+@pytest.mark.parametrize("peers", [
+    "",                                               # the seed is alone: Replace, twice
+    "192.168.122.163/32",
+    "192.168.122.20/32,192.168.122.2/32,2.168.122.202/32",
+])
+def test_a_node_nobody_promoted_is_not_a_yes(node: Node, peers: str) -> None:
+    """The seed's API port is open to every address while the seed is the only member, and
+    to the networks on the Kubernetes API access list. So the seed answers, and the list of
+    members alone would bring the node back."""
+    node.seed_wants(peers)
+    answer, said = node.ask()
+    assert answer == NOT_YET
+    assert "it is not promoted again" in said
+
+
+@pytest.mark.parametrize("own, peers, answer", [
+    ("https://[fd00:122:0::202]:2379", "192.168.122.202/32,FD00:122::202/128", YES),
+    ("https://[fd00:122:0::202]:2379", "192.168.122.202/32,fd00:122::20/128", NOT_YET),
+    # No address of its own to look for, and a seed that wants nobody.
+    ("", "", NOT_YET),
+])
+def test_it_looks_for_its_own_address(node: Node, own: str, peers: str, answer: int) -> None:
+    (node.etcd / "config").write_text(f"advertise-client-urls: {own}\nname: {NAME}\n")
+    node.seed_wants(peers)
+    assert node.ask()[0] == answer
+
+
+@pytest.mark.parametrize("nodes", [
+    None,                                             # a seed that does not write it yet
+    "false",
+    "echo 'curl: (28) Operation timed out'",
+    "echo '{\"items\": []}'",
+    "echo '{\"kind\": \"Status\", \"code\": 403}'",
+])
+def test_a_seed_that_does_not_say_it_is_not_a_yes(node: Node, nodes: str | None) -> None:
+    node.seed_wants(None)
+    node.nodes = nodes or node.nodes
+    answer, said = node.ask()
+    assert answer == NOT_YET
+    assert "does not say whether the control plane wants this node" in said
+
+
+def test_only_the_node_it_joined_is_believed(node: Node) -> None:
+    """The seed takes a node off its list before it evicts it. Another member can still
+    have the list from before."""
+    node.seed_wants(WANTED, address="192.168.122.52")
+    assert node.ask()[0] == NOT_YET
+
+
+def test_the_seed_writes_what_the_node_reads() -> None:
+    k8s_api = APPLIANCE.parent / "agent" / "supervisor" / "spatium_supervisor" / "k8s_api.py"
+    assert '\nCLUSTER_PEERS_ANNOTATION = "spatium.io/cluster-peers"\n' in k8s_api.read_text()
+    assert '\nPEERS_ANNOTATION = "spatium.io/cluster-peers"\n' in EVICT.read_text()
+
+
 @pytest.mark.parametrize("survivor", [
     "false",                                          # no answer
     "echo 'curl: (28) Operation timed out'",          # not a list
@@ -184,7 +262,8 @@ def test_a_member_the_seed_lists_is_a_member(node: Node, name: str) -> None:
     "echo '{\"members\": [{\"name\": \"ddipg-seed-ca682b05\"}]}'",
 ])
 def test_a_seed_that_does_not_answer_is_not_a_yes(node: Node, survivor: str) -> None:
-    """The seed's firewall is closed to a replaced node until it is promoted again."""
+    """While two or more members are left, the seed's firewall is closed to a replaced
+    node until it is promoted again."""
     node.log.write_text(REMOVED_LINE + "\n")
     node.survivor = survivor
     answer, said = node.ask()
@@ -285,11 +364,16 @@ def test_a_removed_member_gets_a_tombstone_and_one_more_start(node: Node,
 
 
 @pytest.mark.parametrize("tombstone", [True, False])
-def test_a_node_nobody_promoted_gets_no_more_than_its_tombstone(node: Node,
+@pytest.mark.parametrize("seed", ["does not answer", "is the only member"])
+def test_a_node_nobody_promoted_gets_no_more_than_its_tombstone(node: Node, seed: str,
                                                                 tombstone: bool) -> None:
     """k3s's log line can be gone by the time it is promoted, and a start without the
     tombstone runs the removed member again."""
-    node.survivor = "false"
+    if seed == "is the only member":
+        node.seed_lists([SEED])
+        node.seed_wants("")
+    else:
+        node.survivor = "false"
     node.log.write_text(REMOVED_LINE + "\n")
     if not tombstone:
         node.tombstone.unlink()

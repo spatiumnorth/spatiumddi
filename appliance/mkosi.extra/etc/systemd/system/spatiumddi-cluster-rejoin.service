@@ -6,7 +6,8 @@ ConditionKernelCommandLine=!boot=live
 [Service]
 Type=oneshot
 # No trigger file. It acts only when etcd told this node that its member was
-# removed and the seed, asked now, lists no member of this node; see do_rejoin.
+# removed and the seed, asked now, lists no member of this node and says that the
+# control plane wants it again; see do_rejoin.
 ExecStart=/usr/local/bin/spatium-cluster-join rejoin
 # Every 30 s: keep the start and finish lines out of the journal. What the
 # runner does goes to /var/log/spatiumddi/cluster-join.log.

@@ -145,6 +145,11 @@ HEALTH_URL = os.environ.get("SPATIUM_ETCD_HEALTH_URL", "http://127.0.0.1:2381/he
 REMOVED_ERROR = "the member has been permanently removed from the cluster"
 # appliance/tests feed a canned log, as they do for spatium-cluster-join.
 K3S_LOG_CMD = os.environ.get("SPATIUM_K3S_LOG_CMD", "")
+# The seed's supervisor writes on the seed's own Node which members the control plane
+# wants beside it, and does so before it evicts anybody. Must stay byte-identical to
+# CLUSTER_PEERS_ANNOTATION in the supervisor's k8s_api.py.
+PEERS_ANNOTATION = "spatium.io/cluster-peers"
+SURVIVOR_NODES_CMD = os.environ.get("SPATIUM_ETCD_SURVIVOR_NODES_CMD", "")
 # k3s acts on its tombstone within seconds of a start, a slow node a little later. No
 # yes sooner than this after a start, or such a node is restarted over and over.
 K3S_START_S = 120.0
@@ -234,15 +239,21 @@ def node_members(members: list[dict], host: str, ips: list[str],
     return out
 
 
-def etcd_name() -> str:
-    """The name of the etcd member this node's k3s runs, from k3s's etcd config;
-    '' when there is none to read."""
+def etcd_config(key: str) -> str:
+    """One value of the etcd config k3s wrote for this node's member; '' when there is
+    none to read."""
     try:
         text = (K3S_SERVER_DIR / "db" / "etcd" / "config").read_text(encoding="utf-8")
     except OSError:
         return ""
-    m = re.search(r"(?m)^name:\s*(\S+)", text)
+    m = re.search(rf"(?m)^{key}:\s*(\S+)", text)
     return m.group(1) if m else ""
+
+
+def etcd_name() -> str:
+    """The name of the etcd member this node's k3s runs, from k3s's etcd config;
+    '' when there is none to read."""
+    return etcd_config("name")
 
 
 def own_names() -> set[str]:
@@ -951,16 +962,41 @@ def told_removed() -> str:
     return ""
 
 
+def wanted_members(server: str) -> set[str]:
+    """The addresses of the members the control plane wants beside the node at
+    ``server``, which that node's supervisor writes on its own Node. Raises when they
+    cannot be read there, or when that supervisor is too old to write them."""
+    if SURVIVOR_NODES_CMD:
+        body = _output("sh", "-c", SURVIVOR_NODES_CMD)
+    else:
+        tls = K3S_SERVER_DIR / "tls"
+        ctx = ssl.create_default_context(cafile=str(tls / "server-ca.crt"))
+        ctx.load_cert_chain(tls / "client-admin.crt", tls / "client-admin.key")
+        with urllib.request.urlopen(f"{server}/api/v1/nodes", context=ctx, timeout=15) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+    for node in json.loads(body)["items"]:
+        if peer_host(server) in {canonical_addr(a["address"]) for a in node["status"]["addresses"]}:
+            cidrs = node["metadata"].get("annotations", {}).get(PEERS_ANNOTATION)
+            if cidrs is None:
+                break
+            return {canonical_addr(c.split("/")[0]) for c in cidrs.split(",") if c}
+    raise LookupError(f"no Node there with that address and a {PEERS_ANNOTATION}")
+
+
 def member_removed() -> int:
     """0, and the member's name on stdout: this node was a member of the cluster it is
-    configured to join, etcd told it that this member was removed, and the node it
-    joined answers now and lists no member of this node. 3, and the name: it was told so,
-    but that node does not answer it. 1 in every other case. The reason is on stderr.
+    configured to join, etcd told it that this member was removed, and the node it joined
+    answers now, lists no member of this node, and says that the control plane wants this
+    node as a member. 3, and the name: it was told so, but it is not let in, or cannot
+    see that it is. 1 in every other case. The reason is on stderr.
 
-    Both must hold. The seed's list alone would also miss a node that is just joining,
-    and what this node was told can be old. A replaced node cannot ask the seed: its
-    firewall closes to it in the second of the removal, and opens when the node is
-    promoted again. So a node that nobody promoted is left as it is."""
+    What this node was told can be old, and the seed's list alone would also miss a node
+    that is just joining. Neither says that anybody promoted this node again, and that
+    the seed answers does not say it either: its API port is open to every address while
+    it is the only member, and to the networks on the Kubernetes API access list. Only
+    the control plane knows. The seed takes a node off its list before it evicts it, so
+    the list is read after the members: a node that is missing there can only be on it
+    because it was promoted again."""
     server, name = survivor_url(), etcd_name()
     if not server or not name:
         return _not_removed("this node joined nobody, or its k3s has no etcd member yet")
@@ -974,16 +1010,28 @@ def member_removed() -> int:
     try:
         members = list_members(url=server, cmd=SURVIVOR_MEMBERS_CMD)
     except Exception as exc:  # noqa: BLE001 (closed to this node, or down: ask again later)
-        _not_removed(f"{told}, but {server} does not answer this node, as until it is "
-                     f"promoted again: {exc}")
-        print(name)
-        return 3
+        return _not_let_in(name, f"{told}, but {server} does not answer this node: {exc}")
     mine = own_members(members)
     if mine:
         return _not_removed(f"{told}, but {server} lists " + "; ".join(describe(m) for m in mine))
-    log(f"member-removed: {told}, and {server} lists no member of this node: {name} is gone")
+    try:
+        wanted = wanted_members(server)
+    except Exception as exc:  # noqa: BLE001 (as above, or a seed that does not say)
+        return _not_let_in(name, f"{told}, but {server} does not say whether the control "
+                                 f"plane wants this node: {exc!r}")
+    if peer_host(etcd_config("advertise-client-urls")) not in wanted:
+        return _not_let_in(name, f"{told}, and the control plane does not want this node as "
+                                 "a member: it is not promoted again")
+    log(f"member-removed: {told}, {server} lists no member of this node, and the control "
+        f"plane wants it again: {name} is gone")
     print(name)
     return 0
+
+
+def _not_let_in(name: str, why: str) -> int:
+    _not_removed(why)
+    print(name)
+    return 3
 
 
 def _not_removed(why: str) -> int:

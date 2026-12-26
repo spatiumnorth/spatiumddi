@@ -1177,11 +1177,10 @@ mark_member_removed() {
 # promoted again stayed `joining` for good.
 #
 # The runner asks spatium-etcd-evict, which answers yes only when etcd told
-# this node that its member was removed AND the seed, asked now, lists no member
-# of this node. The seed's firewall closes to a removed node in the second of
-# the removal and opens when the row is promoted, so a node nobody promoted
-# gets no more than the tombstone k3s owed it, and a member the seed still
-# lists gets nothing.
+# this node that its member was removed, AND the seed, asked now, lists no
+# member of this node, AND the control plane wants this node as a member again
+# (the seed says so on its own Node). A node nobody promoted gets no more than
+# the tombstone k3s owed it, and a member the seed still lists gets nothing.
 #
 # Nothing of this node is wiped here. The join drop-in, the bootstrap manifests
 # set aside and the sidecar stay: the node is on its way back into the same

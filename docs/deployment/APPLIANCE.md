@@ -921,12 +921,19 @@ when all of this holds:
   or k3s's current run logged etcd's `server error` with `the member has been
   permanently removed from the cluster` (k3s does not always write the
   tombstone; the runner writes it as soon as it sees that line);
-- the seed, asked at that moment, answers and lists no member of this node.
+- the seed, asked at that moment, answers and lists no member of this node;
+- the control plane wants this node as a member. The seed's supervisor writes the
+  addresses of the members the control plane wants on the seed's own Kubernetes
+  node (annotation `spatium.io/cluster-peers`) with every heartbeat, and it
+  evicts nobody before that is written. The node looks for its own address there.
 
 A seed that cannot be reached, a cluster without a quorum and a control plane
 restored from a snapshot do not tell a node that it was removed, so a node that
-is still a member is left alone. So is a replaced node nobody promoted: the
-seed's firewall closes to it with the Replace and opens with the promote. A
+is still a member is left alone. So is a replaced node nobody promoted, also
+when it can ask the seed. Port 6443 of the seed is open to every address while
+the seed is the only member, and to the networks on the Kubernetes API access
+list. A seed on a release before this one does not write the annotation: a node
+that was promoted again then waits until the seed is upgraded. A
 `k3s server --cluster-reset` without a snapshot does remove every other member,
 and those nodes join again the same way. The runner deletes nothing, and it
 stays out of a demote that is under way. DNS and DHCP on the node restart with
