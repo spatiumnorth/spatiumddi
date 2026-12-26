@@ -21,6 +21,7 @@ from typing import Any
 
 import structlog
 
+from app.core.address_text import parse_address
 from app.core.dns_names import validate_fqdn
 from app.drivers.dhcp.base import RAConfigDef
 
@@ -96,8 +97,12 @@ def _ipv6_only(values: Sequence[str]) -> list[str]:
     out: list[str] = []
     for v in values:
         try:
-            addr = ipaddress.ip_address(v)
+            # radvd.conf takes bare addresses, and these come from free-form
+            # fields (the subnet's ``dns_servers``).
+            addr = parse_address(v)
         except ValueError:
+            if "%" in v:
+                logger.warning("radvd_rdnss_dropped", value=v[:80])
             continue
         if addr.version == 6:
             out.append(str(addr))

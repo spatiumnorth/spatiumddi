@@ -74,7 +74,10 @@ RENDERED_BY_API = "api"
 # 2: #6198 cuts excluded ranges out of the pools and #6199 drops the client id
 # of a reservation with a MAC; both must reach agents at upgrade.
 # 3: #6272 changes the peer names of a Kea pair.
-RENDERER_REVISION = 3
+# 4: ``radvd_conf`` leaves out a resolver address that carries a zone index.
+# 5: #6539 gives a PXE chain rule its iPXE test, puts chain rules first and
+# adds ``excludes_ipxe`` (1.1.1's revision 2).
+RENDERER_REVISION = 5
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
@@ -226,6 +229,8 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
                 "next_server": p.next_server,
                 "boot_file_name": p.boot_file_name,
                 "is_ipxe_chain": p.is_ipxe_chain,
+                # #6539 — sent only when set, like its ETag input.
+                **({"excludes_ipxe": True} if p.excludes_ipxe else {}),
             }
             for p in bundle.pxe_classes
         ],
