@@ -1408,6 +1408,7 @@ async def preview_address_import(
         _linked_static_for_row,
         candidate_scopes_for_ipam_row,
     )
+    from app.services.dns.sync_check import NO_DNS_STATUSES
 
     scopes_by_family: dict[str, list] = {}
 
@@ -1465,6 +1466,14 @@ async def preview_address_import(
                 "will be created."
             )
         }
+
+    def _dns_flag(fields: dict[str, Any], existing_ip: IPAddress | None) -> dict[str, Any]:
+        """#6621 — say on the row that the commit writes it without DNS."""
+        status = fields.get("status") or (existing_ip.status if existing_ip else None)
+        hostname = fields.get("hostname") or (existing_ip.hostname if existing_ip else None)
+        if status not in NO_DNS_STATUSES or not hostname:
+            return {}
+        return {"dns_warning": f"Status {status}: written without DNS records."}
 
     zone_names = await _subnet_zone_names(db, subnet)
     seen: set[str] = set()
@@ -1542,6 +1551,7 @@ async def preview_address_import(
                 continue
             create_details: dict[str, Any] = {"fields": fields}
             create_details.update(await _dhcp_flag(canonical, fields, None))
+            create_details.update(_dns_flag(fields, None))
             preview.creates.append(
                 DiffRow(
                     kind="address",
@@ -1562,6 +1572,7 @@ async def preview_address_import(
         diff_details = {"old": old, "new": fields}
         if strategy == "overwrite":
             diff_details.update(await _dhcp_flag(canonical, fields, existing_ip))
+            diff_details.update(_dns_flag(fields, existing_ip))
         if strategy == "overwrite":
             preview.updates.append(
                 DiffRow(
@@ -1642,7 +1653,10 @@ async def commit_address_import(
     Matching key: ``(subnet_id, address)``. After each create/update, we
     call the IPAM router's ``_sync_dns_record`` so imported rows with a
     hostname get an A + PTR record published via the same RFC 2136 path
-    that the interactive UI uses. The import is equivalent to N calls to
+    that the interactive UI uses. A row whose status is one IPAM publishes
+    no DNS for (:data:`~app.services.dns.sync_check.NO_DNS_STATUSES`) is
+    written without records, and one the file turns into ``orphan`` or back
+    loses or regains them as Delete and Restore do (#6621). The import is equivalent to N calls to
     ``POST /ipam/addresses`` / ``PUT /ipam/addresses/{id}`` — same audit
     log, same DNS side-effects, and (since #1628) the same server-side
     DHCP reservation sync for ``static_dhcp`` rows.
@@ -1654,15 +1668,20 @@ async def commit_address_import(
     subnet-wide write).
     """
     from app.api.v1.ipam.router import (
+        _aliases_to_restore,
+        _resolve_effective_zone,
+        _restore_aliases_after_orphan,
         _sync_dns_record,
         _update_blocks_utilization,
         _update_utilization,
+        _withdraw_aliases,
     )
     from app.services.dhcp.static_ipam import (
         address_has_reservation,
         sync_static_for_ipam_row,
     )
-    from app.services.dns.sync_check import address_own_forward_zone_id
+    from app.services.dns.sync_check import NO_DNS_STATUSES, address_own_forward_zone_id
+    from app.services.lock_order import lock_zones_for_sync
 
     _refuse_duplicate_headers(payload)
     await _coerce_multi_select_cells(db, payload)
@@ -1732,6 +1751,24 @@ async def commit_address_import(
         if sync.notice:
             result_obj.dhcp_warnings.append(f"{canonical}: {sync.notice}")
 
+    async def _follow_restored_status(ip_row: IPAddress) -> None:
+        """Take DNS out, or put it back, for a row whose status was restored."""
+        if ip_row.status == "orphan":
+            await lock_zones_for_sync(db, ip_row, subnet, action="delete")
+            await _withdraw_aliases(db, current_user, ip_row)
+            await _sync_dns_record(db, ip_row, subnet, action="delete", marking_orphan=True)
+            return
+        aliases = await _aliases_to_restore(db, ip_row, subnet)
+        await _sync_dns_record(
+            db,
+            ip_row,
+            subnet,
+            zone_id=await address_own_forward_zone_id(db, ip_row),
+            action="create",
+            refusal_user=current_user,
+        )
+        await _restore_aliases_after_orphan(db, current_user, ip_row, aliases)
+
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
     existing = await _load_existing_addresses(db, subnet.id)
     zone_names = await _subnet_zone_names(db, subnet)
@@ -1767,6 +1804,8 @@ async def commit_address_import(
     # that sync bumps a zone serial, which deadlocks against a record create
     # holding the zone.
     audit_rows: list[AuditLog] = []
+    # #6621 — named rows written that IPAM publishes no DNS for.
+    without_dns = 0
     for row in payload.addresses:
         canonical, fields, err = _row_address_fields(row)
         if err or canonical is None:
@@ -1831,7 +1870,36 @@ async def commit_address_import(
                     )
                 )
                 await db.flush()
-                if existing_ip.hostname and not had_hostname:
+                was_orphan = old_snapshot["status"] == "orphan"
+                aliases_back: list[Any] = []
+                if was_orphan and existing_ip.status not in NO_DNS_STATUSES:
+                    try:
+                        aliases_back = await _aliases_to_restore(db, existing_ip, subnet)
+                    except HTTPException as exc:
+                        result_obj.errors.append(f"{canonical}: aliases not restored: {exc.detail}")
+                if aliases_back:
+                    # The host's zones and the aliases' together, in id order.
+                    await lock_zones_for_sync(
+                        db,
+                        existing_ip,
+                        subnet,
+                        zone_id=await address_own_forward_zone_id(db, existing_ip),
+                    )
+                if existing_ip.status in NO_DNS_STATUSES:
+                    without_dns += bool(existing_ip.hostname)
+                    if existing_ip.status == "orphan" and not was_orphan:
+                        # As Delete does: aliases withdrawn for Restore, then
+                        # the host record and PTR.
+                        try:
+                            # Every zone of the address in id order first (#3503).
+                            await lock_zones_for_sync(db, existing_ip, subnet, action="delete")
+                            await _withdraw_aliases(db, current_user, existing_ip)
+                            await _sync_dns_record(
+                                db, existing_ip, subnet, action="delete", marking_orphan=True
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
+                elif existing_ip.hostname and not had_hostname:
                     # Hostname was just assigned — publish new DNS record.
                     try:
                         _count_dns_sync(
@@ -1849,7 +1917,18 @@ async def commit_address_import(
                         )
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-                elif had_hostname and "hostname" in fields:
+                elif had_hostname and (
+                    "hostname" in fields
+                    # Back from orphan: only into a remembered zone, as Restore.
+                    # The gateway placeholder has a PTR and no forward zone.
+                    or (
+                        was_orphan
+                        and (
+                            existing_ip.forward_zone_id is not None
+                            or existing_ip.hostname == "gateway"
+                        )
+                    )
+                ):
                     # Hostname changed — republish (sync handles update via re-create).
                     try:
                         _count_dns_sync(
@@ -1867,7 +1946,17 @@ async def commit_address_import(
                         )
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
+                if aliases_back:
+                    await _restore_aliases_after_orphan(db, current_user, existing_ip, aliases_back)
+                published_as = existing_ip.status
                 await _sync_dhcp(existing_ip, canonical, old_snapshot, was)
+                if (existing_ip.status == "orphan") != (published_as == "orphan"):
+                    # A failed push put the old status back (#6177) after DNS
+                    # was written for the new one.
+                    try:
+                        await _follow_restored_status(existing_ip)
+                    except Exception as exc:  # noqa: BLE001
+                        result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
                 result_obj.updated += 1
                 continue
             # strategy == "fail" already raised above; unreachable.
@@ -1914,7 +2003,13 @@ async def commit_address_import(
                 result="success",
             )
         )
-        if new_ip.hostname:
+        if new_ip.hostname and ip_status in NO_DNS_STATUSES:
+            without_dns += 1
+            if ip_status == "orphan":
+                # A deleted address keeps the zone it was in, so that
+                # Restore publishes it there.
+                new_ip.forward_zone_id = row_zone_id or await _resolve_effective_zone(db, subnet)
+        elif new_ip.hostname:
             try:
                 _count_dns_sync(
                     result_obj,
@@ -1946,6 +2041,12 @@ async def commit_address_import(
         result_obj.errors.append(
             f"Permission denied: {result_obj.skipped_no_perm} row(s) fall outside "
             "the subnet or any address set you can write — nothing was imported."
+        )
+
+    if without_dns:
+        result_obj.errors.append(
+            f"{without_dns} address(es) written without DNS records: IPAM publishes "
+            "none for a deleted (orphan), network or broadcast address."
         )
 
     # Recount from the rows with the product's own rule (#2411), then roll the

@@ -54,6 +54,7 @@ from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Sub
 from app.services.ai.uuid_args import OptionalUuidArg, UuidArg
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
+from app.services.dns import signed_zone_ttl
 from app.services.dns.name_targets import absolute_target_error
 from app.services.dns.new_object_defaults import default_zone_ttl
 from app.services.dns.server_move import powerdns_zone_type_refusal
@@ -3211,6 +3212,10 @@ async def _preview_create_dns_record(
     )
     if rdata_err is not None:
         return PreviewResult(ok=False, detail=rdata_err)
+    # #6541 — nor a TTL a signed zone cannot be loaded with.
+    ttl_err = await signed_zone_ttl.record_refusal(db, zone, name, rtype, args.ttl)
+    if ttl_err is not None:
+        return PreviewResult(ok=False, detail=ttl_err)
     # #2060 — nor a dot-less target the group's PowerDNS would refuse.
     target_err = await absolute_target_error(db, zone.group_id, rtype, args.value, zone.name)
     if target_err is not None:
@@ -3881,6 +3886,12 @@ async def _preview_create_dns_zone(
     conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
+    # #6159 — and its Windows zone-type refusal.
+    from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
+
+    conflict = await windows_zone_type_refusal(db, grp.id, args.zone_type)
+    if conflict is not None:
+        return PreviewResult(ok=False, detail=conflict)
     if args.dnssec_enabled:
         # #1762 — single-signer rule; read-only here, re-checked under lock
         # at apply.
@@ -3889,6 +3900,17 @@ async def _preview_create_dns_zone(
         refusal = await sign_refusal(db, grp.id, lock=False)
         if refusal is not None:
             return PreviewResult(ok=False, detail=refusal)
+        # #6541 — apply meets the same refusal when the zone is written.
+        zone_ttl = await _effective_zone_ttl(db, args, grp.id)
+        if zone_ttl > signed_zone_ttl.SIGNED_ZONE_TTL_MAX and "bind9" in drivers:
+            return PreviewResult(
+                ok=False,
+                detail=(
+                    f"A DNSSEC-signed zone on BIND9 takes a TTL of at most "
+                    f"{signed_zone_ttl.SIGNED_ZONE_TTL_MAX} seconds (one day), and this one "
+                    f"would have {zone_ttl}. Give it a TTL of one day or less."
+                ),
+            )
 
     for soa_field in ("primary_ns", "admin_email"):
         soa_err = soa_field_error(getattr(args, soa_field), soa_field)
@@ -3966,6 +3988,11 @@ async def _apply_create_dns_zone(
         raise ValueError(conflict)
     # #4570 — re-checked at apply, like the gates above.
     conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    if conflict is not None:
+        raise ValueError(conflict)
+    from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
+
+    conflict = await windows_zone_type_refusal(db, grp.id, args.zone_type)
     if conflict is not None:
         raise ValueError(conflict)
     # #1762 — the single-signer rule the REST create applies, re-checked at

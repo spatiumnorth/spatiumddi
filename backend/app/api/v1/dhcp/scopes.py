@@ -24,6 +24,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._failover_schemas import ScopeServingResponse
 from app.api.v1.dhcp.phone_profiles import refuse_scope_removal_orphaning_classes
 from app.api.v1.dhcp.pxe_profiles import refuse_if_pxe_pools_lose_class
+from app.core.address_text import parse_address
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
 from app.core.update_nulls import changed_keys, snapshot
@@ -244,7 +245,7 @@ def _validate_relay_addresses(v: list[str] | None) -> list[str]:
         if not addr:
             continue
         try:
-            normalized = str(ipaddress.ip_address(addr))
+            normalized = str(parse_address(addr))
         except ValueError as exc:
             raise ValueError(f"invalid relay address: {addr!r}") from exc
         if normalized not in seen:

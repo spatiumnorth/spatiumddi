@@ -35,6 +35,8 @@ from typing import Any
 
 import structlog
 
+from app.core.address_text import parse_network
+
 log = structlog.get_logger(__name__)
 
 
@@ -54,11 +56,14 @@ def _validated_cidrs(raw: list[Any]) -> list[str]:
         if not s:
             continue
         try:
-            net = ipaddress.ip_network(s, strict=False)
+            net = parse_network(s)
         except (ValueError, TypeError) as exc:
             log.warning("firewall.invalid_cidr", value=s, error=str(exc))
             continue
-        out.append(str(net))
+        # Built from the parsed bytes and prefix length, so nothing of the
+        # text as typed reaches the nft body.
+        address = ipaddress.ip_address(net.network_address.packed)
+        out.append(f"{address}/{net.prefixlen}")
     return out
 
 
@@ -377,6 +382,8 @@ async def firewall_bundle(
     web_ui_allowed_cidrs: list[Any] | None = None,
     ssh_scope_cidrs: list[Any] | None = None,
     firewall_logging_enabled: bool = False,
+    mgmt_cidrs: list[Any] | None = None,
+    vip_cidrs: list[Any] | None = None,
 ) -> dict[str, Any]:
     """The ``firewall_settings`` block shipped on the supervisor heartbeat.
 
@@ -414,6 +421,8 @@ async def firewall_bundle(
         appliance_policy=appliance_policy,
         web_ui_allowed_cidrs=web_ui_allowed_cidrs,
         ssh_scope_cidrs=ssh_scope_cidrs,
+        mgmt_cidrs=mgmt_cidrs,
+        vip_cidrs=vip_cidrs,
     )
     if firewall_logging_enabled:
         # #404 — a rate-limited catch-all log just before the chain's

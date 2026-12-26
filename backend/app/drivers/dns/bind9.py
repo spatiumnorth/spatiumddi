@@ -22,6 +22,7 @@ from typing import Any
 import structlog
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
+from app.core.address_text import parse_address
 from app.core.blocklist_names import exception_name, max_rendered_length, render_name
 from app.core.dns_names import strip_control_chars
 from app.drivers.dns._axfr import resolve_server_address, send_rfc2136_update
@@ -143,6 +144,9 @@ def _redirect_rdata(target: str) -> str | None:
     different policy from the same rows.
     """
     text = str(target).strip()
+    if "%" in text:
+        # A zone index: neither an address nor a name a zone file can hold.
+        return None
     try:
         ip = ipaddress.ip_address(text)
     except ValueError:
@@ -175,7 +179,7 @@ def _sinkhole_rdatas(sinkhole_ip: str | None) -> tuple[str, ...]:
     text = str(sinkhole_ip).strip() if sinkhole_ip is not None else ""
     if text:
         try:
-            ip = ipaddress.ip_address(text)
+            ip = parse_address(text)
         except ValueError:
             pass  # unusable: answer with the defaults, as the agent does
         else:

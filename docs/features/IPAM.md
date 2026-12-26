@@ -176,7 +176,7 @@ IPAddress
     dhcp,           -- currently active DHCP lease
     static_dhcp,    -- has a static DHCP assignment (requires mac_address, or duid on IPv6)
     discovered,     -- seen on network but not in IPAM
-    orphan,         -- was assigned, device no longer seen
+    orphan,         -- deleted with Mark as Orphan (or set by import / API); row kept, see 14.8
     deprecated      -- was assigned, now decommissioned
   )
   hostname: str (nullable)
@@ -1830,7 +1830,7 @@ This maps to the `PlatformSettings` singleton model defined in `SYSTEM_ADMIN.md 
 - Show a **Purge** (Trash) button that permanently deletes after a confirmation modal
 - `DELETE /ipam/addresses/{id}?permanent=true` hard-deletes immediately
 
-The address's host record and PTR are deleted when it becomes an orphan, and re-created on Restore. Its DNS aliases are **withdrawn, not deleted** (#2604): they leave the served zone, sit in Trash under one deletion batch per address, and come back on Restore, a CNAME re-pointed at the address's current name. A record that took an alias's name while the address was an orphan makes the Restore a 409 naming it. The trash retention purge leaves these aliases alone while the address is still an orphan; purging or permanently deleting the address deletes them for good. An address restored with no hostname leaves its aliases withdrawn. Clearing an address's hostname withdraws its aliases the same way (see "CNAME aliases follow the address's name").
+The address's host record and PTR are deleted when it becomes an orphan, and re-created on Restore. This holds whether it becomes one by Delete, by an edit of its status over the API, or by an address import (§15.13). Its DNS aliases are **withdrawn, not deleted** (#2604): they leave the served zone, sit in Trash under one deletion batch per address, and come back on Restore, a CNAME re-pointed at the address's current name. A record that took an alias's name while the address was an orphan makes the Restore a 409 naming it. The trash retention purge leaves these aliases alone while the address is still an orphan; purging or permanently deleting the address deletes them for good. An address restored with no hostname leaves its aliases withdrawn. Clearing an address's hostname withdraws its aliases the same way (see "CNAME aliases follow the address's name").
 
 Note: the current implementation uses `status = "orphan"` instead of a `deleted_at` column. The spec's "Show deleted toggle" and "recycle bin" concept can be revisited in a future density pass.
 
@@ -2356,7 +2356,13 @@ by ``(subnet_id, address)``:
 **DNS sync.** Rows with a ``hostname`` route through
 ``_sync_dns_record(..., action="create")`` so A + PTR records publish
 through the same RFC 2136 / WinRM path the UI uses. Reverse zones
-are backfilled on commit.
+are backfilled on commit. A row whose status is `orphan` (a deleted
+address, §14.8), `network` or `broadcast` is written without records,
+and the result says how many. A row the file changes to `orphan` loses
+its records as Delete does, and one it changes back from `orphan` is
+published again with its aliases, as Restore does. While an
+address stays an orphan, renaming it publishes nothing, in a file or
+over the API.
 
 **Audit.** One ``AuditLog(action="import")`` row per commit with
 counts of created / updated / skipped / failed.
@@ -2580,8 +2586,12 @@ Saving a template checks the editor's rights on what it names, changes
 or removes: zones, server groups, DDNS settings and child layout (see
 ``docs/PERMISSIONS.md``).
 Block templates with ``child_layout`` carve sub-subnets sequentially
-on apply (and on create); idempotent — sub-subnets already at a
-target CIDR are skipped. Admin → Platform → IPAM Templates page
+on apply (and on create); idempotent — a child is skipped when the
+block already holds a subnet at its CIDR, or the same template carved
+one there that another block holds now. A child that overlaps any other
+live subnet of the IP space, under whichever block, is refused (`422`)
+as New Subnet would refuse it (#6623): nothing is created, and
+Reapply to all skips that block with the reason. Admin → Platform → IPAM Templates page
 with list + tabbed editor (General / Tags + CFs + DNS-DHCP / DDNS /
 Child layout). New `manage_ipam_templates` permission seeded into
 the IPAM Editor builtin role.

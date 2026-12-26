@@ -17,7 +17,14 @@ from typing import Annotated, Any, Literal, NamedTuple, cast
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    Field,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import String, asc, desc, func, or_, select, text, tuple_
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import delete as sa_delete
@@ -108,8 +115,14 @@ from app.services.dns.ddns import (
     resolve_effective_ddns,
     resolve_effective_ddns_for_block,
 )
-from app.services.dns.record_ops import purge_trashed_address_records
+from app.services.dns.record_ops import (
+    purge_trashed_address_records,
+    zone_not_on_server_messages,
+    zone_provision_warnings,
+)
+from app.services.dns.signed_zone_ttl import capped_ttl
 from app.services.dns.sync_check import (
+    NO_DNS_STATUSES,
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
     ipam_authors_zone,
@@ -3082,7 +3095,10 @@ async def _restore_aliases_after_orphan(
             rec.deletion_batch_id = None
             await db.flush()
             await _enqueue_dns_op(db, zone, "create", rec.name, rec.record_type, rec.value, rec.ttl)
-            db.add(
+            # Held to commit, as in _withdraw_aliases (#3503): an import has
+            # later rows' zones still to write.
+            defer_audit(
+                db,
                 _audit(
                     user,
                     "restore",
@@ -3090,7 +3106,7 @@ async def _restore_aliases_after_orphan(
                     str(rec.id),
                     rec.fqdn,
                     new_value={"value": rec.value, "alias_of": str(ip.id)},
-                )
+                ),
             )
 
 
@@ -4220,6 +4236,10 @@ async def _sync_dns_record(
             target_zone_domain = target_zone.name.rstrip(".")
             target_fqdn = f"{owner}.{target_zone_domain}"
 
+            # #6541 — a signed zone takes the subnet's ddns_ttl only up to
+            # what named loads.
+            zone_ttl = await capped_ttl(db, target_zone, ttl)
+
             existing = existing_by_zone.get(desired_zone_id)
             if existing is not None and existing.id in skip_existing:
                 forward_published = True
@@ -4260,7 +4280,7 @@ async def _sync_dns_record(
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
-                    ttl=ttl,
+                    ttl=zone_ttl,
                     auto_generated=True,
                     ip_address_id=ip.id,
                     created_by_user_id=ip.created_by_user_id,
@@ -4278,7 +4298,7 @@ async def _sync_dns_record(
                     owner,
                     forward_rtype,
                     str(ip.address),
-                    ttl,
+                    zone_ttl,
                     ip=ip,
                     stamped_record_id=new_rec.id,
                 )
@@ -4326,7 +4346,7 @@ async def _sync_dns_record(
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
-                    ttl=ttl,
+                    ttl=zone_ttl,
                     auto_generated=True,
                     ip_address_id=ip.id,
                     created_by_user_id=ip.created_by_user_id,
@@ -4343,7 +4363,7 @@ async def _sync_dns_record(
                     owner,
                     forward_rtype,
                     str(ip.address),
-                    ttl,
+                    zone_ttl,
                     ip=ip,
                     stamped_record_id=new_rec.id,
                 )
@@ -4417,9 +4437,9 @@ async def _sync_dns_record(
                     )
                 # #3776 — the DDNS path owns the TTL of its records: a
                 # changed effective ddns_ttl reaches an existing record too.
-                ttl_changed = enforce_ttl and existing.ttl != ttl
+                ttl_changed = enforce_ttl and existing.ttl != zone_ttl
                 if ttl_changed:
-                    existing.ttl = ttl
+                    existing.ttl = zone_ttl
                 if name_changed:
                     existing.name = owner
                     existing.fqdn = target_fqdn
@@ -4606,6 +4626,8 @@ async def _sync_dns_record(
         ptr_name = rev_pointer_full[: -(len(rev_zone_name) + 1)]
     ptr_value = fqdn + "."
 
+    ptr_ttl = await capped_ttl(db, rev_zone, ttl)  # #6541, as on the forward side
+
     result = await db.execute(
         select(DNSRecord).where(
             DNSRecord.ip_address_id == ip.id,
@@ -4659,14 +4681,14 @@ async def _sync_dns_record(
             fqdn=rev_pointer_full,
             record_type="PTR",
             value=ptr_value,
-            ttl=ttl,
+            ttl=ptr_ttl,
             auto_generated=True,
             ip_address_id=ip.id,
             created_by_user_id=ip.created_by_user_id,
         )
         db.add(ptr_rec)
         ip.reverse_zone_id = rev_zone.id
-        await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ttl)
+        await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ptr_ttl)
     else:
         for record in existing_ptr:
             if record.id in skip_existing:
@@ -4696,14 +4718,14 @@ async def _sync_dns_record(
                     fqdn=rev_pointer_full,
                     record_type="PTR",
                     value=ptr_value,
-                    ttl=ttl,
+                    ttl=ptr_ttl,
                     auto_generated=True,
                     ip_address_id=ip.id,
                     created_by_user_id=ip.created_by_user_id,
                 )
                 db.add(new_ptr)
                 ip.reverse_zone_id = rev_zone.id
-                await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ttl)
+                await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ptr_ttl)
             else:
                 old_ptr_name, old_ptr_value = record.name, record.value
                 name_changed = old_ptr_name != ptr_name
@@ -4728,9 +4750,9 @@ async def _sync_dns_record(
                     )
                     await db.delete(record)
                     continue
-                ttl_changed = enforce_ttl and record.ttl != ttl  # #3776
+                ttl_changed = enforce_ttl and record.ttl != ptr_ttl  # #3776
                 if ttl_changed:
-                    record.ttl = ttl
+                    record.ttl = ptr_ttl
                 record.name = ptr_name
                 record.fqdn = rev_pointer_full
                 if value_changed:
@@ -4891,6 +4913,15 @@ def _validate_ddns_policy_optional(v: str | None) -> str | None:
             f"ddns_hostname_policy must be one of: {', '.join(sorted(_DDNS_POLICIES))}"
         )
     return v
+
+
+def _no_zone_index(values: list[str] | None) -> list[str] | None:
+    """A subnet's resolvers reach router advertisements as written, so an
+    address with a zone index is refused (see ``app.core.address_text``)."""
+    for value in values or []:
+        if "%" in value:
+            raise ValueError(f"{value!r}: a zone index (%...) is not accepted here")
+    return values
 
 
 class IPSpaceCreate(BaseModel):
@@ -5239,7 +5270,7 @@ class SubnetCreate(BaseModel):
     # (spatiumddi#1066).
     dns_group_id: uuid.UUID | None = None
     skip_reverse_zone: bool = False
-    dns_servers: list[str] | None = None
+    dns_servers: Annotated[list[str] | None, AfterValidator(_no_zone_index)] = None
     domain_name: str | None = None
     tags: dict[str, Any] = {}
     custom_fields: dict[str, Any] = {}
@@ -5418,7 +5449,7 @@ class SubnetUpdate(BaseModel):
     vlan_ref_id: uuid.UUID | None = None
     gateway: str | None = None
     status: str | None = None
-    dns_servers: list[str] | None = None
+    dns_servers: Annotated[list[str] | None, AfterValidator(_no_zone_index)] = None
     domain_name: str | None = None
     tags: dict[str, Any] | None = None
     custom_fields: dict[str, Any] | None = None
@@ -5652,6 +5683,10 @@ class SubnetResponse(BaseModel):
     applied_template_id: uuid.UUID | None = None
     created_at: datetime
     modified_at: datetime
+    # #6157 — set only on the answer to a create / update / resize that needed
+    # a reverse zone an agentless DNS server does not have: what could not be
+    # done there and why. The subnet itself is saved.
+    warnings: list[str] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
 
@@ -5678,14 +5713,18 @@ class SubnetResponse(BaseModel):
             from app.services.integration_ownership import owning_integration
 
             vref = getattr(data, "vlan_ref", None)
+            # Not a column: the handler sets it on the row it returns (#6157).
+            warnings = getattr(data, "warnings", [])
             if vref is None:
                 return {
                     **{c.name: getattr(data, c.name) for c in data.__table__.columns},
                     "integration_owner": owning_integration(data),
+                    "warnings": warnings,
                 }
             return {
                 **{c.name: getattr(data, c.name) for c in data.__table__.columns},
                 "integration_owner": owning_integration(data),
+                "warnings": warnings,
                 "vlan": {
                     "id": vref.id,
                     "router_id": vref.router_id,
@@ -6754,8 +6793,9 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
     await db.flush()
 
     # If the template carries a child_layout, carve sub-subnets into
-    # the new block. Idempotent — sub-subnets already at a target
-    # CIDR are skipped (none should exist on a fresh create).
+    # the new block. A child that overlaps a live subnet anywhere in the
+    # space is refused (#6623); one the template carved earlier at the
+    # same CIDR is skipped.
     carved_children: list[dict[str, Any]] = []
     if template_id is not None:
         from app.services.ipam.templates import (  # noqa: PLC0415
@@ -8048,6 +8088,7 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
     logger.info(
         "subnet_created", subnet_id=str(subnet.id), network=canonical, gateway=subnet.gateway
     )
+    subnet.warnings = await zone_provision_warnings(db, current_user)  # type: ignore[attr-defined]
     return subnet
 
 
@@ -9474,6 +9515,7 @@ async def update_subnet(
 
     await db.commit()
     await db.refresh(subnet)
+    subnet.warnings = await zone_provision_warnings(db, current_user)  # type: ignore[attr-defined]
     return subnet
 
 
@@ -9786,6 +9828,7 @@ async def resize_subnet_commit(
 
     await db.commit()
     await db.refresh(subnet)
+    subnet.warnings = await zone_provision_warnings(db, current_user)  # type: ignore[attr-defined]
     return SubnetResizeCommitResponse(
         subnet=SubnetResponse.model_validate(subnet),
         old_cidr=result.old_cidr,
@@ -10564,6 +10607,8 @@ class DnsSyncPreviewResponse(BaseModel):
     # #5661 — a reverse zone pinned to one view holds the PTRs of addresses
     # whose forward zone is served in every view: the other views get none.
     reverse_view_gap: str | None = None
+    # #6157 — zones of the scope an agentless DNS server does not have, and why.
+    zone_warnings: list[str] = []
     missing: list[_DnsSyncMissingResp]
     mismatched: list[_DnsSyncMismatchResp]
     stale: list[_DnsSyncStaleResp]
@@ -10631,6 +10676,7 @@ class DnsSyncSummaryResponse(BaseModel):
     # As on the preview: why no drift does not mean the PTRs are all there.
     reverse_zone_skipped_reason: str | None = None
     reverse_view_gap: str | None = None
+    zone_warnings: list[str] = []
 
 
 @router.get(
@@ -10663,6 +10709,7 @@ async def dns_sync_summary(
         held_back=len(report.held_back),
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
     )
 
 
@@ -10689,6 +10736,7 @@ async def dns_sync_preview(
         reverse_zone_names=report.reverse_zone_names,
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -11210,6 +11258,7 @@ async def dns_sync_commit(
             )
         )
     await db.commit()
+    errors += await zone_provision_warnings(db, current_user)
     return DnsSyncCommitResponse(
         created=created,
         updated=updated,
@@ -11240,6 +11289,7 @@ async def dns_sync_preview_block(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -11295,6 +11345,7 @@ async def dns_sync_commit_block(
             )
         )
     await db.commit()
+    errors += await zone_provision_warnings(db, current_user)
     return DnsSyncCommitResponse(
         created=created,
         updated=updated,
@@ -11324,6 +11375,7 @@ async def dns_sync_preview_space(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
+        zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -11378,6 +11430,7 @@ async def dns_sync_commit_space(
             )
         )
     await db.commit()
+    errors += await zone_provision_warnings(db, current_user)
     return DnsSyncCommitResponse(
         created=created,
         updated=updated,
@@ -11398,6 +11451,8 @@ async def dns_sync_commit_space(
 class BackfillReverseZonesResponse(BaseModel):
     created: list[dict[str, str]] = []  # [{"subnet": "10.1.0.0/24", "zone": "0.1.10.in-addr.arpa"}]
     skipped: int = 0  # subnets that already had a reverse zone or no DNS group
+    # #6157 — zones among them an agentless DNS server does not have, and why.
+    warnings: list[str] = []
 
 
 async def _backfill_reverse_zones(
@@ -11459,6 +11514,7 @@ async def backfill_reverse_zones_subnet(
     # Asked for by name on this one subnet: overrides its create-time opt-out (#2735).
     resp = await _backfill_reverse_zones(db, [s], current_user, honour_opt_out=False)
     await db.commit()
+    resp.warnings = await zone_provision_warnings(db, current_user)
     return resp
 
 
@@ -11483,6 +11539,7 @@ async def backfill_reverse_zones_block(
     subnets = list(subs_res.scalars().all())
     resp = await _backfill_reverse_zones(db, subnets, current_user)
     await db.commit()
+    resp.warnings = await zone_provision_warnings(db, current_user)
     return resp
 
 
@@ -11501,6 +11558,7 @@ async def backfill_reverse_zones_space(
     subnets = list(subs_res.scalars().all())
     resp = await _backfill_reverse_zones(db, subnets, current_user)
     await db.commit()
+    resp.warnings = await zone_provision_warnings(db, current_user)
     return resp
 
 
@@ -12600,6 +12658,14 @@ async def update_address(
     # dns_zone_id that was actually sent (vs omitted, which means "keep").
     zone_cleared = dns_zone_explicit and not body.dns_zone_id
     hostname_cleared = "hostname" in changes and not ip.hostname
+    # #6621 — a status set to "orphan" here leaves DNS as Delete does.
+    orphaning = old_status != "orphan" and ip.status == "orphan"
+    if subnet and orphaning:
+        # All of the address's zones in id order, before the first is written.
+        from app.services.lock_order import lock_zones_for_sync  # noqa: PLC0415
+
+        await lock_zones_for_sync(db, ip, subnet, action="delete")
+        await _withdraw_aliases(db, current_user, ip)
     if subnet and (hostname_cleared or zone_cleared):
         # Clearing the hostname OR explicitly picking "None" removes the IP's
         # DNS presence. Route through "delete" — an "update" with zone_id=None
@@ -12620,6 +12686,13 @@ async def update_address(
             # the address again brings them back under the new name.
             await _withdraw_aliases(db, current_user, ip)
             await _sync_dns_record(db, ip, subnet, action="delete")
+    elif subnet and orphaning:
+        await _sync_dns_record(db, ip, subnet, action="delete", marking_orphan=True)
+    elif subnet and ip.status in NO_DNS_STATUSES:
+        # #6621 — no record for such a row, so a rename publishes none. A zone
+        # chosen here is kept for Restore.
+        if dns_zone_explicit:
+            ip.forward_zone_id = uuid.UUID(body.dns_zone_id)
     elif (
         subnet
         and old_status == "available"

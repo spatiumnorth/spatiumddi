@@ -71,6 +71,18 @@ def uses_local_password(user: User) -> bool:
     return bool(user.auth_source == "local" and user.hashed_password)
 
 
+def local_password_matches(user: User, password: str | None) -> bool:
+    """True iff ``password`` is the account's local password.
+
+    For a caller who already holds a session: claim an attempt from the shared
+    step-up budget first (``app.api.stepup``). Nothing outside sign-in and
+    this module calls ``verify_password`` itself.
+    """
+    if not password or not user.hashed_password:
+        return False
+    return verify_password(password, user.hashed_password)
+
+
 def reverify_operator(
     user: User,
     *,
