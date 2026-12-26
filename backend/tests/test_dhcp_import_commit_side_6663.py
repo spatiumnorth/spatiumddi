@@ -508,3 +508,82 @@ async def test_overwrite_replaces_the_reservations(
         )
     )
     assert [str(m) for m in macs] == ["02:00:00:00:00:12"]
+
+
+async def test_overwrite_keeps_what_the_file_cannot_say_about_pools_and_reservations(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    env = await _estate(db_session)
+    conf = _isc() + _host("a", "02:00:00:00:00:11", "10.83.5.11")
+    _, done = await _import(client, env, conf)
+    scope_id = uuid.UUID(done["scopes"][0]["scope_id"])
+    pool = await db_session.scalar(select(DHCPPool).where(DHCPPool.scope_id == scope_id))
+    static = await db_session.scalar(
+        select(DHCPStaticAssignment).where(DHCPStaticAssignment.scope_id == scope_id)
+    )
+    assert pool is not None and static is not None
+    pool.name, pool.lease_time_override = "desks", 600
+    pool.options_override = {"domain-name": "pool.example"}
+    static.description, static.tags = "by hand", {"site": "a"}
+    static.options_override = {"domain-name": "host.example"}
+    await db_session.commit()
+
+    plan = await _preview(client, env, conf)
+    [conflict] = plan["conflicts"]
+    assert "Reservations changed: 10.83.5.11 (options)." in conflict["overwrite_changes"]
+    stays = " ".join(conflict["overwrite_settings_kept"])
+    assert "keep their name, lease time and options" in stays
+    assert "keep their description and tags" in stays
+    await _commit(client, env, plan, conflict_actions={CIDR: {"action": "overwrite"}})
+
+    db_session.expire_all()
+    pool = await db_session.scalar(select(DHCPPool).where(DHCPPool.scope_id == scope_id))
+    static = await db_session.scalar(
+        select(DHCPStaticAssignment).where(DHCPStaticAssignment.scope_id == scope_id)
+    )
+    assert pool is not None and static is not None
+    assert (pool.name, pool.lease_time_override) == ("desks", 600)
+    assert pool.options_override == {"domain-name": "pool.example"}
+    assert (static.description, static.tags) == ("by hand", {"site": "a"})
+    assert static.options_override is None
+
+    # The same file again changes nothing, and the preview says nothing changes.
+    plan = await _preview(client, env, conf)
+    assert plan["conflicts"][0]["overwrite_changes"] == []
+
+
+async def test_an_ipv6_range_spelled_long_is_not_a_change(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    env = await _estate(db_session)
+    block = IPBlock(space_id=uuid.UUID(env["space"]), network="2001:db8::/32", name="v6")
+    db_session.add(block)
+    await db_session.commit()
+    env["block"] = str(block.id)
+    conf = json.dumps(
+        {
+            "Dhcp6": {
+                "valid-lifetime": 7200,
+                "subnet6": [
+                    {
+                        "subnet": "2001:db8:5::/64",
+                        "pools": [{"pool": "2001:DB8:5:0::10 - 2001:DB8:5:0::20"}],
+                    }
+                ],
+            }
+        }
+    )
+    await _import(client, env, conf, "kea")
+    plan = await _preview(client, env, conf, "kea")
+    assert plan["conflicts"][0]["overwrite_changes"] == []
+
+
+@pytest.mark.parametrize("block", ["shared-network lab", "group"])
+async def test_a_blocks_default_lease_time_is_not_reported_as_missing(
+    db_session: AsyncSession, client: AsyncClient, block: str
+) -> None:
+    env = await _estate(db_session)
+    conf = f"{block} {{\n default-lease-time 600;\n {_isc()} }}\n"
+    plan = await _preview(client, env, conf)
+    assert plan["scopes"][0]["lease_time"] == 600
+    assert not _said(plan, "No default-lease-time")

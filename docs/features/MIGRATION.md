@@ -283,6 +283,11 @@ preview lists, per scope, what changes and what stays:
 | Enabled / disabled | kept | kept | kept, unless enabling on commit |
 | Relay agents, phone and PXE profiles, tags, router advertisements, IPv6 address mode, lease cache, host-name sync, DNS drift tracking, DDNS host-name policy | kept | kept | kept |
 
+A pool or reservation that the file states again (same range, or same address
+and MAC) keeps what no source states: the pool's name, lease time and options,
+the reservation's description and tags. A reservation whose host name or options
+the file changes is listed in the preview.
+
 No source states a relay address: the Kea importer names `relay` as not
 imported.
 

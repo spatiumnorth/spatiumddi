@@ -699,7 +699,18 @@ def _option_text(value: Any) -> str:
     return ", ".join(str(v) for v in value) if isinstance(value, list) else str(value)
 
 
+def _pool_key(start: Any, end: Any, pool_type: str | None) -> tuple[str, str, str]:
+    """One spelling per range: the database compresses an IPv6 address, a file
+    need not."""
+    return (
+        str(ipaddress.ip_address(str(start))),
+        str(ipaddress.ip_address(str(end))),
+        pool_type or "dynamic",
+    )
+
+
 def _pool_text(start: Any, end: Any, pool_type: str, class_name: str | None) -> str:
+    start, end, pool_type = _pool_key(start, end, pool_type)
     extra = [] if pool_type == "dynamic" else [pool_type]
     if class_name:
         extra.append(f"class {class_name}")
@@ -759,6 +770,28 @@ def _overwrite_changes(
         out.append(f"Reservations removed: {_listed(sorted(gone))}.")
     if new := [ip for key, ip in new_res.items() if key not in old_res]:
         out.append(f"Reservations added: {_listed(sorted(new))}.")
+    in_file = {_reservation_key(r.ip_address, r.mac_address): r for r in parsed.reservations}
+    differs: list[str] = []
+    for st in existing.statics:
+        r = in_file.get(_reservation_key(st.ip_address, st.mac_address))
+        if r is None:
+            continue
+        what = [
+            label
+            for label, is_changed in (
+                ("host name", (st.hostname or "") != (r.hostname or "")),
+                (
+                    "options",
+                    canonical_domain_options(st.options_override or {})
+                    != canonical_domain_options(r.options or {}),
+                ),
+            )
+            if is_changed
+        ]
+        if what:
+            differs.append(f"{r.ip_address} ({', '.join(what)})")
+    if differs:
+        out.append(f"Reservations changed: {_listed(sorted(differs))}.")
     return out
 
 
@@ -815,6 +848,20 @@ async def _overwrite_settings_kept(
     ]
     if also:
         out.append(f"Also stay: {', '.join(also)}.")
+    pools_again = {_pool_key(p.start_ip, p.end_ip, p.pool_type) for p in parsed.pools}
+    if any(
+        (p.name or p.lease_time_override is not None or p.options_override)
+        and _pool_key(p.start_ip, p.end_ip, p.pool_type) in pools_again
+        for p in existing.pools
+    ):
+        out.append("Pools the file states again keep their name, lease time and options.")
+    reserved_again = {_reservation_key(r.ip_address, r.mac_address) for r in parsed.reservations}
+    if any(
+        (st.description or st.tags)
+        and _reservation_key(st.ip_address, st.mac_address) in reserved_again
+        for st in existing.statics
+    ):
+        out.append("Reservations the file states again keep their description and tags.")
     return out
 
 
@@ -1684,7 +1731,16 @@ async def _commit_one_scope(
         )
         overwrote = True
 
+    # What a pool or reservation the file states again had and no source has a
+    # word for (#6677). Read before the rows go.
+    old_pools: dict[tuple[str, str, str], DHCPPool] = {}
+    old_statics: dict[tuple[str, str], DHCPStaticAssignment] = {}
+
     if overwrite is not None and existing is not None:
+        old_pools = {_pool_key(p.start_ip, p.end_ip, p.pool_type): p for p in existing.pools}
+        old_statics = {
+            _reservation_key(st.ip_address, st.mac_address): st for st in existing.statics
+        }
         # The scope row stays, so everything the source has no word for stays
         # with it: relay agents, phone and PXE profiles, a disabled state
         # (#6677). Its pools and reservations are the file's.
@@ -1721,10 +1777,13 @@ async def _commit_one_scope(
 
     pools_created = 0
     for p in parsed.pools:
+        was = old_pools.get(_pool_key(p.start_ip, p.end_ip, p.pool_type))
         db.add(
             DHCPPool(
                 scope_id=scope.id,
-                name=p.name or "",
+                name=p.name or (was.name if was else ""),
+                lease_time_override=was.lease_time_override if was else None,
+                options_override=was.options_override if was else None,
                 start_ip=p.start_ip,
                 end_ip=p.end_ip,
                 pool_type=p.pool_type or "dynamic",
@@ -1748,6 +1807,9 @@ async def _commit_one_scope(
         )
         for r in parsed.reservations
     ]
+    for st in statics:
+        if had := old_statics.get(_reservation_key(st.ip_address, st.mac_address)):
+            st.description, st.tags = had.description, dict(had.tags or {})
     db.add_all(statics)
     res_created = len(statics)
     await db.flush()

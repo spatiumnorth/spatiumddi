@@ -971,7 +971,7 @@ export function PreviewPanel({
                         <td colSpan={7} className="px-3 pb-2">
                           <ul
                             aria-label={`Overwrite of ${sc.subnet_cidr}`}
-                            className="space-y-0.5 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400"
+                            className="sticky left-3 w-[calc(100vw-5rem)] space-y-0.5 sm:static sm:w-auto rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400"
                           >
                             {effect.map((line) => (
                               <li key={line}>{line}</li>

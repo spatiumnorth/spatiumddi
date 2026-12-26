@@ -228,6 +228,11 @@ def _parse_options_and_leases(
     return options, lease_time, min_lt, max_lt, warnings
 
 
+def _block_lease(stmts: list[_Stmt], inherited: int | None) -> int | None:
+    """The default-lease-time in force inside a shared-network or group."""
+    return _parse_options_and_leases(stmts)[1] or inherited
+
+
 def _lease_seconds(value: str, fallback: int | None) -> int | None:
     # ``infinite`` is a lease without end, not a statement to skip (#6674);
     # the commit's lease-time check says what it is stored as.
@@ -471,12 +476,12 @@ def parse_isc_config(data: bytes) -> ImportPreview:
     g_options, g_lease, _, _, g_warn = _parse_options_and_leases(stmts)
     warnings.extend(g_warn)
 
-    def _walk(container: list[_Stmt], depth_label: str | None) -> None:
+    def _walk(container: list[_Stmt], depth_label: str | None, lease: int | None) -> None:
         for st in container:
             kw = st.keyword
             if kw in ("subnet", "subnet6"):
                 scope, _ = _build_scope(
-                    st, inherited_options=g_options, inherited_lease=g_lease, unstated=unstated
+                    st, inherited_options=g_options, inherited_lease=lease, unstated=unstated
                 )
                 if scope is not None:
                     scopes.append(scope)
@@ -486,9 +491,11 @@ def parse_isc_config(data: bytes) -> ImportPreview:
                 warnings.append(
                     "'shared-network' grouping flattened — member subnets imported individually."
                 )
-                _walk(st.children, "shared-network")
+                # A member without its own default-lease-time takes the
+                # block's, so it is not one the file states none for (#6674).
+                _walk(st.children, "shared-network", _block_lease(st.children, lease))
             elif kw == "group" and st.children is not None:
-                _walk(st.children, "group")
+                _walk(st.children, "group", _block_lease(st.children, lease))
             elif kw == "host":
                 res, ip = _parse_host(st)
                 if res is not None:
@@ -502,7 +509,7 @@ def parse_isc_config(data: bytes) -> ImportPreview:
             elif kw in _UNSUPPORTED_KEYWORDS:
                 unsupported.append(_UNSUPPORTED_KEYWORDS[kw])
 
-    _walk(stmts, None)
+    _walk(stmts, None, g_lease)
 
     # Attach global host reservations to the subnet whose CIDR contains
     # the fixed-address.
