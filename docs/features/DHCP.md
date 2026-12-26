@@ -1909,6 +1909,21 @@ removed) or was reassigned to a different MAC — gives operators a
   `PlatformSettings.dhcp_lease_history_retention_days` (default
   90; set to 0 to keep forever).
 
+#### Leases of a server waiting for approval
+
+A server waiting for approval cannot report, so its silence says nothing about
+its leases. The expiry sweep leaves them, their IPAM rows and their DNS records
+as they are, also past their expiry; the lease list goes on showing them as
+`active`. In a server group, an address that an approved partner has seen since
+is not held back: the partner's reports decide, its releases and expiries
+included.
+
+After the approval they are left alone for one more hour, in which the agent
+sends the lease reports it kept and a list of its current leases. Then the sweep
+ages them as usual, whether or not the agent came back. A server that is never
+approved keeps its leases until you approve it or delete it; deleting it removes
+them and their mirrors as for any server.
+
 ---
 
 ## 6. Local Config Caching on DHCP Agents
