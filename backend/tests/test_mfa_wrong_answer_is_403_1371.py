@@ -83,14 +83,20 @@ async def test_a_wrong_answer_is_403_and_counts_once(
     wrong_password: bool,
     detail: str,
 ) -> None:
-    import app.api.v1.auth.router as auth_router
+    import app.api.stepup as stepup_mod
 
     failures: list[object] = []
 
-    async def _record(user_id: object) -> None:
+    async def _claim(user_id: object) -> str | None:
         failures.append(user_id)
+        return "claim"
 
-    monkeypatch.setattr(auth_router, "record_stepup_password_failure", _record)
+    async def _settle(user_id: object, _claim_id: str, *, wrong: bool) -> None:
+        if not wrong:
+            failures.remove(user_id)
+
+    monkeypatch.setattr(stepup_mod, "claim_stepup_attempt", _claim)
+    monkeypatch.setattr(stepup_mod, "settle_stepup_attempt", _settle)
     user, secret, headers = await _mfa_user(db_session, local=local)
     codes_before = user.recovery_codes_encrypted
     body = {"code": pyotp.TOTP(secret).now() if wrong_password else _wrong_code(secret)}
