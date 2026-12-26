@@ -4011,7 +4011,10 @@ async def test_windows_credentials_endpoint(
                 ),
                 {**creds, "host": body.host, "winrm_port": winrm_port({**existing, **creds})},
                 destination=("host", "winrm_port"),
-                secrets={"password": existing.get("password")},
+                secrets={
+                    "password": existing.get("password"),
+                    "username": existing.get("username"),
+                },
             )
             existing.update(creds)
             creds = existing
@@ -4032,7 +4035,7 @@ async def test_windows_credentials_endpoint(
             srv,
             {"host": body.host},
             destination=("host",),
-            secrets={"password": creds.get("password")},
+            secrets={"password": creds.get("password"), "username": creds.get("username")},
         )
         host = body.host or srv.host
     else:
