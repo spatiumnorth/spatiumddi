@@ -19,7 +19,7 @@ from app.api.v1.dns import agents as dns_agents
 from app.core.security import create_access_token, hash_password
 from app.models.audit import AuditLog
 from app.models.auth import User
-from app.models.dhcp import DHCPLease, DHCPServer, DHCPServerGroup
+from app.models.dhcp import DHCPConfigOp, DHCPLease, DHCPServer, DHCPServerGroup
 from app.models.dns import DNSRecordOp, DNSServer, DNSServerGroup, DNSZone
 from app.services.dhcp import agent_token as dhcp_token
 from app.services.dns import agent_token as dns_token
@@ -32,13 +32,15 @@ OPEN_WHILE_HELD = {"/agents/register", "/agents/config", "/agents/heartbeat"}
 
 def _other_routes() -> list[tuple[str, str, str]]:
     """(family, method, path) of every other DNS and DHCP agent route, so a
-    route added later is covered without anyone remembering to list it."""
+    route added later is covered without anyone remembering to list it.
+    A path parameter is filled with a fixed value, so the test ids are the
+    same in every process."""
     out = []
     for family, module in (("dns", dns_agents), ("dhcp", dhcp_agents)):
         for route in module.router.routes:
             if route.path in OPEN_WHILE_HELD:  # type: ignore[attr-defined]
                 continue
-            path = route.path.replace("{op_id}", str(uuid.uuid4()))  # type: ignore[attr-defined]
+            path = route.path.replace("{op_id}", str(uuid.UUID(int=0)))  # type: ignore[attr-defined]
             for method in sorted(route.methods):  # type: ignore[attr-defined]
                 out.append((family, method, f"/api/v1/{family}{path}"))
     return out
@@ -217,6 +219,26 @@ async def test_a_held_server_acknowledges_nothing(
     assert beat.status_code == 200, beat.text
     await db_session.refresh(op)
     assert op.state != "applied"
+
+
+@pytest.mark.asyncio
+async def test_a_held_dhcp_server_acknowledges_nothing(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    server, headers = await _dhcp_server(db_session, held=True)
+    op = DHCPConfigOp(server_id=server.id, op_type="apply_config", payload={}, status="pending")
+    db_session.add(op)
+    await db_session.commit()
+
+    beat = await client.post(
+        "/api/v1/dhcp/agents/heartbeat",
+        headers=headers,
+        json={"ops_ack": [{"op_id": str(op.id), "result": "ok"}]},
+    )
+
+    assert beat.status_code == 200, beat.text
+    await db_session.refresh(op)
+    assert op.status == "pending"
 
 
 @pytest.mark.asyncio
