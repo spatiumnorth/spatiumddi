@@ -112,7 +112,7 @@ async def test_a_moved_peer_asks_for_its_password(
         assert r.status_code == 422, r.text
         assert "re-enter md5_password" in r.json()["detail"]
     await db_session.refresh(peer)
-    assert (peer.peer_address, peer.collector_id) == ("192.0.2.1", col.id)
+    assert (str(peer.peer_address), peer.collector_id) == ("192.0.2.1", col.id)
 
     # An edit that keeps both asks for nothing, resent or not.
     r = await client.patch(
