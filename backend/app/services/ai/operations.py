@@ -3,7 +3,7 @@
 A write tool the LLM fires never executes directly. Instead, the
 ``propose_*`` tool calls the operation's :func:`preview` (read-only)
 and persists an ``ai_operation_proposal`` row. The chat surface
-renders the proposal as an Apply / Discard card; the actual mutation
+renders the proposal as an Approve / Reject card; the actual mutation
 runs only after an explicit POST to ``/api/v1/ai/proposals/{id}/apply``.
 
 This module owns the registry of operations + their preview / apply
@@ -54,7 +54,8 @@ from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Sub
 from app.services.ai.uuid_args import OptionalUuidArg, UuidArg
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
-from app.services.dns.name_targets import absolute_target_error
+from app.services.dns import signed_zone_ttl
+from app.services.dns.name_targets import absolute_target_error, dotless_target
 from app.services.dns.new_object_defaults import default_zone_ttl
 from app.services.dns.server_move import powerdns_zone_type_refusal
 from app.services.dns.sync_check import ipam_authors_zone
@@ -516,6 +517,30 @@ async def _address_target_refusal(
     return refusal or _static_dhcp_write_refusal(user, args)
 
 
+# The portal request being provisioned, if any. The portal runs the Copilot's
+# operations, and what one person asked for and another approved is not an
+# AI's change (#6503).
+_APPLYING_REQUEST: ContextVar[str | None] = ContextVar("applying_request", default=None)
+
+
+@contextmanager
+def applying_request(request_id: str) -> Iterator[None]:
+    """Run an operation's ``apply`` for the portal request ``request_id``."""
+    token = _APPLYING_REQUEST.set(request_id)
+    try:
+        yield
+    finally:
+        _APPLYING_REQUEST.reset(token)
+
+
+def _provenance() -> dict[str, str]:
+    """How the change in an audit row's ``new_value`` came about."""
+    request_id = _APPLYING_REQUEST.get()
+    if request_id is None:
+        return {"via": "ai_proposal"}
+    return {"via": "request", "request_id": request_id}
+
+
 def expires_at_default() -> datetime:
     """Stamp every new proposal with ``now + PROPOSAL_TTL``."""
     return datetime.now(UTC) + PROPOSAL_TTL
@@ -604,8 +629,8 @@ class CreateIPAddressArgs(BaseModel):
 
 
 async def _hostname_from_fqdn(
-    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs
-) -> tuple[CreateIPAddressArgs, str | None]:
+    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs, user: User
+) -> tuple[CreateIPAddressArgs, ValueRefusal | None]:
     """The args with the hostname an ``fqdn`` names, or why it names none (#3348).
 
     The REST create takes only a hostname and publishes ``<hostname>.<zone>``
@@ -616,6 +641,9 @@ async def _hostname_from_fqdn(
     ``fqdn`` outside the zone, or in a subnet with no zone, would be replaced
     by a different name (or by none), so it is refused, as is a hostname that
     names a different host than the ``fqdn``.
+
+    As elsewhere here, the zone is named only to a ``user`` who can read it,
+    and never in text stored on a request.
     """
     if not args.fqdn:
         return args, None
@@ -625,24 +653,36 @@ async def _hostname_from_fqdn(
     zone_id = await _resolve_effective_zone(db, subnet)
     zone = await db.get(DNSZone, zone_id) if zone_id else None
     if zone is None:
-        return args, (
+        no_zone = (
             f"fqdn {args.fqdn} cannot be published: subnet {subnet.network} has no "
             "DNS zone. Give a hostname without an fqdn."
         )
+        return args, ValueRefusal(no_zone, requester_text=no_zone)
+    shows_zone = not _PREVIEW_ZONE_FREE.get() and _can_read_target(user, "dns_zone", zone.id)
     zone_name = zone.name.rstrip(".").lower()
     if not args.fqdn.endswith("." + zone_name):
-        return args, (
+        unnamed = (
+            f"fqdn {args.fqdn} is not a name in the DNS zone bound to this subnet. "
+            "Give a hostname, or an fqdn in that zone."
+        )
+        named = (
             f"fqdn {args.fqdn} is not a name in {zone_name}, the DNS zone bound to "
             f"this subnet. Give a hostname, or an fqdn ending in .{zone_name}."
         )
+        return args, ValueRefusal(named if shows_zone else unnamed, requester_text=unnamed)
     hostname = args.fqdn[: -len(zone_name) - 1]
     # Names compare as DNS does (#5335): ``Web1`` and ``web1.<zone>`` are one
     # host, and the hostname keeps the case it was given.
     if args.hostname and args.hostname.lower() != hostname.lower():
-        return args, (
+        unnamed = (
+            f"hostname {args.hostname} and fqdn {args.fqdn} name different hosts. "
+            "Give one of them."
+        )
+        named = (
             f"hostname {args.hostname} and fqdn {args.fqdn} name different hosts: "
             f"the hostname gives {args.hostname}.{zone_name}. Give one of them."
         )
+        return args, ValueRefusal(named if shows_zone else unnamed, requester_text=unnamed)
     return args.model_copy(update={"hostname": args.hostname or hostname}), None
 
 
@@ -693,9 +733,9 @@ async def _preview_create_ip_address(
     if boundary is not None:
         return PreviewResult(ok=False, detail=boundary)
 
-    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args)
+    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args, user)
     if fqdn_err is not None:
-        return PreviewResult(ok=False, detail=fqdn_err)
+        return PreviewResult(ok=False, detail=str(fqdn_err))
 
     # Check for existing allocation — a non-blocking cue that apply
     # will likely 409. The preview deliberately doesn't reject; the
@@ -966,9 +1006,9 @@ async def _validate_submit_create_ip_address(
     subnet = await db.get(Subnet, args.subnet_id)
     if subnet is None:  # preview already refused; defensive
         return
-    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args)
+    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args, user)
     if fqdn_err is not None:  # preview already refused; defensive
-        raise HTTPException(status_code=422, detail=fqdn_err)
+        raise HTTPException(status_code=422, detail=str(fqdn_err))
     assert_subnet_takes_addresses(subnet)
     assert_static_dhcp_has_mac(args.status, args.mac_address, args.duid, args.address)
     assert_not_boundary_address(subnet, args.address)
@@ -1036,9 +1076,9 @@ async def _apply_create_ip_address(
 
     # #3348 — an fqdn becomes the hostname that publishes it, re-resolved
     # against the zone as it is now, not as it was when the request was made.
-    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args)
+    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args, user)
     if fqdn_err is not None:
-        raise ValueError(fqdn_err)
+        raise fqdn_err
 
     # Re-check for existing allocation under the apply transaction.
     existing = (
@@ -1201,7 +1241,7 @@ async def _apply_create_ip_address(
             "address": args.address,
             "status": args.status,
             "hostname": args.hostname,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.flush()
@@ -1292,7 +1332,7 @@ async def _preview_run_nmap_scan(
     parts.append(f"argv: `{' '.join(argv)}`")
     parts.append(
         "This will issue real network probes from the SpatiumDDI host. "
-        "Apply only if you're authorised to scan this target."
+        "Approve only if you're authorised to scan this target."
     )
     return PreviewResult(ok=True, detail="ready", preview_text="\n".join(parts))
 
@@ -1786,7 +1826,7 @@ async def _preview_create_wol_schedule(
             "(fires only inside this range)."
         )
     lines.append(
-        "Nothing fires until you Apply this proposal"
+        "Nothing fires until you Approve this proposal"
         + ("" if args.enabled else " and enable the schedule")
         + "."
     )
@@ -2313,7 +2353,7 @@ async def _preview_run_packet_capture(
         f"filter: `{bpf}`" if bpf else "filter: (none — all traffic)",
         f"stop: {md or '—'}s / {mp or '—'} pkts / {mb or '—'} bytes, snaplen {sl}",
         f"argv: `{' '.join(argv)}`",
-        "This captures raw traffic (may include credentials/PII). Apply "
+        "This captures raw traffic (may include credentials/PII). Approve "
         "only if you're authorised; the .pcap is downloadable + audited.",
     ]
     return PreviewResult(ok=True, detail="ready", preview_text="\n".join(parts))
@@ -2400,8 +2440,7 @@ register(
         name="run_packet_capture",
         description=(
             "Start an on-demand packet capture (tcpdump) on the "
-            "control-plane vantage. Always go through "
-            "propose_run_packet_capture — never call this directly. "
+            "control-plane vantage. No Copilot tool stages this yet. "
             "Capturing raw traffic is sensitive, so operator approval is "
             "required before each apply."
         ),
@@ -3117,6 +3156,26 @@ def _zone_records_refusal(user: User, zone_id: object) -> OperationPermissionErr
     return OperationPermissionError("write", "dns_zone", "API token is not scoped to this DNS zone")
 
 
+async def _record_provider_refusal(
+    db: AsyncSession, args: CreateDNSRecordArgs, rtype: str, group_id: UUID
+) -> str | None:
+    """Why the zone's group cannot carry this record, in the REST create's
+    words: the record type, the value or the TTL (#6490)."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns.router import (  # noqa: PLC0415 — avoid cycle
+        _check_driver_gated_record_type,
+        _check_driver_refusals,
+    )
+
+    try:
+        await _check_driver_gated_record_type(rtype, group_id, db)
+        await _check_driver_refusals([(rtype, args.value, args.ttl)], group_id, db)
+    except HTTPException as exc:
+        return str(exc.detail)
+    return None
+
+
 def _record_struct_fields(
     args: CreateDNSRecordArgs, rtype: str
 ) -> tuple[int | None, int | None, int | None]:
@@ -3193,6 +3252,11 @@ async def _preview_create_dns_record(
     if not name:
         return PreviewResult(ok=False, detail="name is required (use ``@`` for apex).")
 
+    # #6490 — nor what a provider in the group cannot carry.
+    provider_err = await _record_provider_refusal(db, args, rtype, zone.group_id)
+    if provider_err is not None:
+        return PreviewResult(ok=False, detail=provider_err)
+
     # #1378 — never propose what the group's BIND would refuse; apply
     # refuses it too.
     owner = zone.name if name == "@" else f"{name}.{zone.name}"
@@ -3210,6 +3274,10 @@ async def _preview_create_dns_record(
     )
     if rdata_err is not None:
         return PreviewResult(ok=False, detail=rdata_err)
+    # #6541 — nor a TTL a signed zone cannot be loaded with.
+    ttl_err = await signed_zone_ttl.record_refusal(db, zone, name, rtype, args.ttl)
+    if ttl_err is not None:
+        return PreviewResult(ok=False, detail=ttl_err)
     # #2060 — nor a dot-less target the group's PowerDNS would refuse.
     target_err = await absolute_target_error(db, zone.group_id, rtype, args.value, zone.name)
     if target_err is not None:
@@ -3254,6 +3322,13 @@ async def _preview_create_dns_record(
         parts.append(f"weight={weight}")
     if port is not None:
         parts.append(f"port={port}")
+    # #6487 — a target without its final dot is relative to the zone: say
+    # where it points, as the DNS page does while the value is typed.
+    target = dotless_target(rtype, args.value)
+    if target is not None:
+        apex = zone.name.rstrip(".") + "."
+        points_to = apex if target == "@" else f"{target}.{apex}"
+        parts.append(f"points to `{points_to}` (no trailing dot, so relative to the zone)")
     return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
 
 
@@ -3308,6 +3383,7 @@ async def _apply_create_dns_record(
     from fastapi import HTTPException
 
     from app.api.v1.dhcp._audit import write_audit  # local import to avoid cycle
+    from app.api.v1.dns.router import _agentless_op_warning  # noqa: PLC0415
     from app.core.agent_wake import dns_group_channel, publish_wake
     from app.models.dns import DNSRecord, DNSZone
     from app.services.dns.cname_conflict import (
@@ -3364,6 +3440,10 @@ async def _apply_create_dns_record(
         else f"{name}.{zone.name}".rstrip(".") + ("." if zone.name.endswith(".") else "")
     )
 
+    # #6490 — the same type / value / TTL refusals as the REST create path.
+    provider_err = await _record_provider_refusal(db, args, rtype, zone.group_id)
+    if provider_err is not None:
+        raise ValueError(provider_err)
     # #1378 — the same check-names refusal as the REST create path.
     names_err = bind_check_names_error(rtype, fqdn, args.value, origin=zone.name)
     if names_err is not None:
@@ -3435,7 +3515,7 @@ async def _apply_create_dns_record(
     # here since this runs outside the router's wake_publishing dependency.
     target_serial = bump_zone_serial(zone)
     await db.flush()
-    await enqueue_record_op(
+    record_op = await enqueue_record_op(
         db,
         zone,
         "create",
@@ -3471,7 +3551,7 @@ async def _apply_create_dns_record(
             "priority": priority,
             "weight": weight,
             "port": port,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.commit()
@@ -3479,7 +3559,11 @@ async def _apply_create_dns_record(
     # Instant wake (advisory — the ETag compare is still the source of
     # truth; if Redis is down the agent converges on its poll/safety tick).
     await publish_wake(dns_group_channel(zone.group_id))
+    # #1538 — an agentless provider is called by the commit; say when it did
+    # not take the record, as the REST create does (#6490).
+    provider_warning = _agentless_op_warning(record_op)
     return {
+        **({"provider_warning": provider_warning} if provider_warning else {}),
         "id": str(row.id),
         "zone_id": str(zone.id),
         "fqdn": fqdn,
@@ -3880,6 +3964,12 @@ async def _preview_create_dns_zone(
     conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
+    # #6159 — and its Windows zone-type refusal.
+    from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
+
+    conflict = await windows_zone_type_refusal(db, grp.id, args.zone_type)
+    if conflict is not None:
+        return PreviewResult(ok=False, detail=conflict)
     if args.dnssec_enabled:
         # #1762 — single-signer rule; read-only here, re-checked under lock
         # at apply.
@@ -3888,6 +3978,17 @@ async def _preview_create_dns_zone(
         refusal = await sign_refusal(db, grp.id, lock=False)
         if refusal is not None:
             return PreviewResult(ok=False, detail=refusal)
+        # #6541 — apply meets the same refusal when the zone is written.
+        zone_ttl = await _effective_zone_ttl(db, args, grp.id)
+        if zone_ttl > signed_zone_ttl.SIGNED_ZONE_TTL_MAX and "bind9" in drivers:
+            return PreviewResult(
+                ok=False,
+                detail=(
+                    f"A DNSSEC-signed zone on BIND9 takes a TTL of at most "
+                    f"{signed_zone_ttl.SIGNED_ZONE_TTL_MAX} seconds (one day), and this one "
+                    f"would have {zone_ttl}. Give it a TTL of one day or less."
+                ),
+            )
 
     for soa_field in ("primary_ns", "admin_email"):
         soa_err = soa_field_error(getattr(args, soa_field), soa_field)
@@ -3965,6 +4066,11 @@ async def _apply_create_dns_zone(
         raise ValueError(conflict)
     # #4570 — re-checked at apply, like the gates above.
     conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    if conflict is not None:
+        raise ValueError(conflict)
+    from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
+
+    conflict = await windows_zone_type_refusal(db, grp.id, args.zone_type)
     if conflict is not None:
         raise ValueError(conflict)
     # #1762 — the single-signer rule the REST create applies, re-checked at
@@ -4366,7 +4472,7 @@ async def _apply_create_dhcp_static(
             "mac_address": mac,
             "duid": duid,
             "hostname": args.hostname,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.commit()
@@ -6015,7 +6121,7 @@ register(
         description=(
             "Grant a group a temporary, auto-expiring RBAC permission "
             "(issue #65). Superadmin only. Always route via "
-            "propose_grant_temporary_access — the operator clicks Apply to "
+            "propose_grant_temporary_access — the operator clicks Approve to "
             "mint the grant."
         ),
         args_model=GrantTemporaryAccessArgs,
@@ -6032,7 +6138,7 @@ register(
 # The change-request approval flow is itself an Operation so the Copilot
 # can surface "approve change request X" as a propose→Apply card. The
 # propose tool only persists a proposal (read-only); the human operator
-# who clicks Apply in the chat drawer becomes the *approver*, and the
+# who clicks Approve in the chat drawer becomes the *approver*, and the
 # server-side two-person invariants in apply() still fire — the model can
 # never self-approve. The whole spine (self-approval block, approver !=
 # requester, approver holds {approve, change_request} AND the underlying
@@ -6258,7 +6364,7 @@ register(
             "Approve a pending two-person change request (#62). Re-runs the "
             "underlying operation's preview as a stale-state guard, then "
             "executes it under the approver's identity. Always route via "
-            "propose_approve_change_request — the human operator clicks Apply "
+            "propose_approve_change_request — the human operator clicks Approve "
             "and becomes the approver; the model can never self-approve. "
             "Server enforces approver != requester + the underlying op's "
             "permission."
@@ -7046,7 +7152,7 @@ register(
             "Restart one SpatiumDDI service — a compose container or a "
             "Kubernetes workload rollout (issue #890). Superadmin only. "
             "Always route via propose_restart_service; the operator clicks "
-            "Apply, because this interrupts live DNS / DHCP / API traffic."
+            "Approve, because this interrupts live DNS / DHCP / API traffic."
         ),
         args_model=RestartServiceArgs,
         preview=_preview_restart_service,

@@ -230,6 +230,15 @@ class accepts an option either family accepts.
 Raw `option_data` is refused: it is for internal producers such as the
 E911 location options (#972).
 
+**Commas and backslashes (#6538).** Type a string option (`tftp-server-name`,
+`bootfile-name`, `code:132` / `160` / `161` / `176` / `242`) as the client
+should get it: `MCIPADD=192.0.2.10,MCPORT=1719` reaches the phone whole. Kea
+splits option data at commas, so SpatiumDDI escapes them, and backslashes,
+when it renders the value. A comma you escaped yourself (`\,`, which used to
+be the only way to send one) still means a comma. In list options the comma
+keeps separating items. The server's **Config** tab shows the escaped form,
+which is what Kea is given. The Kea importer reads it back unescaped.
+
 `domain-name-servers`, `interface-mtu` and `boot-file-name` are stored as
 their canonical names. The custom-options editor sends a catalogue name
 (`vendor-encapsulated-options`) with its code. It is stored as `code:43`,
@@ -1900,6 +1909,21 @@ removed) or was reassigned to a different MAC — gives operators a
   `PlatformSettings.dhcp_lease_history_retention_days` (default
   90; set to 0 to keep forever).
 
+#### Leases of a server waiting for approval
+
+A server waiting for approval cannot report, so its silence says nothing about
+its leases. The expiry sweep leaves them, their IPAM rows and their DNS records
+as they are, also past their expiry; the lease list goes on showing them as
+`active`. In a server group, an address that an approved partner has seen since
+is not held back: the partner's reports decide, its releases and expiries
+included.
+
+After the approval they are left alone for one more hour, in which the agent
+sends the lease reports it kept and a list of its current leases. Then the sweep
+ages them as usual, whether or not the agent came back. A server that is never
+approved keeps its leases until you approve it or delete it; deleting it removes
+them and their mirrors as for any server.
+
 ---
 
 ## 6. Local Config Caching on DHCP Agents
@@ -2892,6 +2916,24 @@ an empty `test`: a Kea client class with no test matches every packet,
 which would hand a quarantine's option set and lease time to the whole
 network. The agent renderer fails closed the same way.
 
+**Which value wins (#6540).** A device a policy matches gets the policy's
+value of an option even where the scope or the pool sets that option too. A
+host reservation's own option still wins over the policy. Kea takes an option
+from the pool and the subnet before any class, so SpatiumDDI also writes the
+policy's value into each subnet and pool that sets the option, tagged with the
+policy's class (`client-classes` on the `option-data` entry). Where several
+enabled policies match one device and set the same option, the one with the
+lower `priority` number wins, then the name that sorts first; the same order
+decides the lease time. Kea does not promise an order between tagged entries,
+so a later policy's entry is tagged with a helper class,
+`spatium-device-<slug>-over-<hash>`, which matches the policy's devices that
+no earlier policy setting that option matches. Policies are group-wide, so
+this applies in every DHCPv4 scope of the group. Hand-written client classes
+and phone profiles do not do this. A scope's or pool's own option still wins
+over theirs, and where neither sets the option they are evaluated before
+policies. So for a device that matches both, the policy's value wins where
+the scope sets the option, and the class's or profile's where it does not.
+
 The maximum number of signature terms in one expression is 128. Kea's
 parser is not the constraint (a 1024-term / 32 KB expression loads
 fine); per-packet evaluation cost and operator legibility are. Hitting
@@ -2952,12 +2994,19 @@ server in the group.
 to `pxe_profile`. The scope create / edit modal surfaces a "PXE
 profile" picker; null = no PXE on this scope.
 
-**Kea render.** When a scope has a PXE profile attached, the agent
-renders one `client-class` per arch-match (matching DHCP option 93
-via `option dhcp.client-arch`) plus one `iPXE` class guarded by a
-substring match on `option dhcp.user-class` so legacy PXE clients
-see the BIOS bootfile and iPXE clients (which loop back with the
-`iPXE` user-class set) jump straight to the chained iPXE script.
+**Kea render.** When a scope has a PXE profile attached, each rule
+(arch-match) selects its clients by vendor class (option 60) and
+architecture (option 93). A rule of the kind `ipxe_chain` also requires the
+user class `iPXE` (option 77), so it answers iPXE and nobody else (#6539).
+iPXE sends the same vendor class and architecture as the firmware that loaded
+it, so in a profile that has a chain rule no `first_stage` rule gives iPXE its
+boot fields, whatever the priorities say: the firmware is offered its iPXE
+binary, and iPXE is offered the script URL. Priority orders rules of the same
+kind. A pool restricted to a `first_stage` rule's class still serves iPXE; one
+restricted to a chain rule's class serves iPXE only. An `iPXE` vendor class on
+a chain rule, which the form once suggested, is ignored: iPXE never sends it
+in option 60. In a profile with a chain rule for one architecture only, iPXE
+of another architecture is offered no boot file.
 
 **Admin UI.** New `/dhcp/groups/{id}/pxe` page lists profiles for a
 group with create / edit / delete + an in-line preview of the

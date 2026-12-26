@@ -1581,7 +1581,7 @@ class ProposeAssignRoleArgs(BaseModel):
     description=(
         "Propose role + group assignment for an approved appliance "
         "(superadmin only). The model proposes the assignment + the "
-        "operator clicks Apply for the supervisor to actually start / "
+        "operator clicks Approve for the supervisor to actually start / "
         "stop service containers on the next heartbeat. Server-side "
         "validation rejects roles the supervisor doesn't advertise "
         "capability for, and rejects combining more than one dns-* role "

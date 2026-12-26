@@ -24,7 +24,13 @@ from app.models.dns import DNSBlockList, DNSBlockListEntry, DNSBlockListExceptio
 from app.services.agents.daemon_state import forget_stale_ok
 from app.services.dns_blocklist import looks_like_html, parse_feed_detailed
 from app.services.feature_modules import is_module_enabled
-from app.services.forward_secrets import redact, secret_url_in_flight, url_display
+from app.services.forward_secrets import (
+    MASKED_ADDRESS_MESSAGE,
+    is_masked_address,
+    redact,
+    secret_url_in_flight,
+    url_display,
+)
 from app.tasks._system_audit import add_system_audit
 from app.tasks.module_gate import module_gated
 
@@ -191,6 +197,11 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
         bl.last_synced_at = datetime.now(UTC)
         await db.commit()
         return {"status": "error", "added": 0, "removed": 0}
+
+    if is_masked_address(bl.feed_url):
+        return await _refuse_feed_refresh(
+            db, bl, f"Fetch refused: {MASKED_ADDRESS_MESSAGE}", "blocklist_feed_address_masked"
+        )
 
     # The feed URL is operator-typed and fetched by the control
     # plane, so it goes through the guarded fetch: http/https only,

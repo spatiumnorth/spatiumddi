@@ -99,16 +99,18 @@ async def _post(client: AsyncClient, kind: str, server: object, path: str, body:
     from app.main import app
 
     if kind == "dhcp":
-        from app.api.v1.dhcp.agents import _auth_agent
+        from app.api.v1.dhcp.agents import _auth_agent, _auth_any_agent
     else:
-        from app.api.v1.dns.agents import _auth_agent  # type: ignore[no-redef]
+        from app.api.v1.dns.agents import _auth_agent, _auth_any_agent  # type: ignore[no-redef]
     # An ``exp`` far in the future so the heartbeat does not rotate the token.
     far = int((datetime.now(UTC) + timedelta(days=30)).timestamp())
     app.dependency_overrides[_auth_agent] = lambda: (server, {"exp": far})
+    app.dependency_overrides[_auth_any_agent] = lambda: (server, {"exp": far})
     try:
         return await client.post(f"/api/v1/{kind}/agents/{path}", json=body)
     finally:
         app.dependency_overrides.pop(_auth_agent, None)
+        app.dependency_overrides.pop(_auth_any_agent, None)
 
 
 async def _count(db: AsyncSession, model: type, server_id: uuid.UUID) -> int:

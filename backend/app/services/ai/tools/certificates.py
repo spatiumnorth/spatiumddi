@@ -23,7 +23,7 @@ Each takes ``read`` on ``certificate_store`` (or on ``appliance``), the
 grant the store's own REST reads take (#3067).
 
 Read-only. The matching ``propose_*`` issuance write (model proposes
-"issue a cert for X via Let's Encrypt", operator clicks Apply) is
+"issue a cert for X via Let's Encrypt", operator clicks Approve) is
 deferred — issuance is irreversible at the CA (the serial is logged)
 and the friendly path is the "Issue via Let's Encrypt" flow on the
 Administration → Certificates page (#5071). The Operation/preview seam can be

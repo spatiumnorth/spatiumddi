@@ -44,6 +44,7 @@ import structlog
 from app.core.config_text import has_control_chars
 from app.core.crypto import decrypt_str
 from app.models.settings import PlatformSettings
+from app.services.forward_secrets import is_masked_address
 
 logger = structlog.get_logger(__name__)
 
@@ -102,6 +103,10 @@ def render_sources_list(settings: PlatformSettings) -> str:
                 "# A source was OMITTED — a stored field contains a newline or other "
                 "control character. Re-enter it in the UI."
             )
+            continue
+        if is_masked_address(uri):
+            logger.error("apt_source_omitted_masked")
+            lines.append("# A source was OMITTED — its login was masked. Re-enter it in the UI.")
             continue
         if name:
             lines.append(f"# {name}")
@@ -287,6 +292,13 @@ def render_proxy_conf(settings: PlatformSettings) -> str:
     if _breaks_apt_string(no_proxy):
         logger.error("apt_no_proxy_omitted_illegal_chars")
         no_proxy = ""
+    # A proxy restored from an exclude-secrets backup has ``***`` for a login.
+    if is_masked_address(http):
+        logger.error("apt_proxy_omitted_masked", scheme="http")
+        http = ""
+    if is_masked_address(https):
+        logger.error("apt_proxy_omitted_masked", scheme="https")
+        https = ""
     if not http and not https:
         return ""
     lines = [

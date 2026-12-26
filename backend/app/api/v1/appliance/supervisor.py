@@ -105,6 +105,7 @@ from app.core.permissions import is_effective_superadmin, require_permission
 from app.core.request_meta import sidecar_client_ip
 from app.core.responses import PlainTextStreamResponse
 from app.core.restore_gate import defer_if_restoring
+from app.core.safe_fetch import mask_url_credentials
 from app.core.versions import includes_release, is_installed_target, upgrade_direction
 from app.models.appliance import (
     APPLIANCE_STATE_APPROVED,
@@ -8622,7 +8623,7 @@ async def schedule_appliance_upgrade(
             result="success",
             new_value={
                 "desired_appliance_version": body.desired_appliance_version,
-                "desired_slot_image_url": resolved_url,
+                "desired_slot_image_url": mask_url_credentials(resolved_url or "") or None,
                 "slot_image_id": (str(body.slot_image_id) if body.slot_image_id else None),
                 "schema_check": schema_check,
                 "acknowledge_schema_rollback": body.acknowledge_schema_rollback,

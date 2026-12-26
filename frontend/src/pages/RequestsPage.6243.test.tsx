@@ -145,4 +145,14 @@ describe("the DHCP reservation warning of an approval (#6243)", () => {
     const list = await screen.findByTestId("result-warnings");
     expect([...list.children].map((c) => c.textContent)).toEqual([NOTE, DHCP]);
   });
+
+  it("shows a DNS record's zone warning (result.warning) too", async () => {
+    const zone = "Name server ns1.z1.test. has no address record in the zone.";
+    listPage.mockResolvedValue({
+      items: [req({ state: "executed", result: { id: "r1", warning: zone } })],
+      total: 1,
+    });
+    renderPage();
+    expect(await screen.findByText(zone)).toBeTruthy();
+  });
 });

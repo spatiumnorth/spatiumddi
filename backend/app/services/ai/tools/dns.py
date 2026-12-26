@@ -1916,7 +1916,7 @@ async def find_zone_update_acls(
         "(issue #641) — a full ordered replace of who may send DDNS "
         "updates (by TSIG key id or source IP/CIDR), optionally flipping "
         "``dynamic_update_enabled``. Preview/apply: the model proposes, "
-        "the operator clicks Apply. Security-sensitive (authorizes "
+        "the operator clicks Approve. Security-sensitive (authorizes "
         "third-party writers to a zone), so this is disabled by default."
     ),
     args_model=SetZoneUpdateAclArgs,
@@ -2030,7 +2030,7 @@ async def find_dns_trust_anchors(
         "transports. Only the fields you set change; list a nullable field in "
         "``clear`` to return it to its default. It goes through the same "
         "per-driver refusals as the REST PUT. Preview/apply: the model "
-        "proposes, the operator clicks Apply. Group-wide and superadmin-only, "
+        "proposes, the operator clicks Approve. Group-wide and superadmin-only, "
         "so this is disabled by default."
     ),
     args_model=UpdateDnsGroupOptionsArgs,
@@ -2055,7 +2055,7 @@ async def propose_update_dns_group_options(
     description=(
         "Propose adding a DNSSEC trust anchor to a BIND9 DNS server group "
         "(#4429). The root zone must be an initial-key anchor. Preview/apply: "
-        "the model proposes, the operator clicks Apply. A trust anchor decides "
+        "the model proposes, the operator clicks Approve. A trust anchor decides "
         "what the group's resolvers validate against and is superadmin-only, "
         "so this is disabled by default."
     ),
@@ -2080,7 +2080,7 @@ async def propose_add_dns_trust_anchor(
         "Propose deleting a DNSSEC trust anchor from a DNS server group "
         "(#4429), by the anchor id ``find_dns_trust_anchors`` returns. Refused "
         "for the last anchor of a group validating with ``yes``. Preview/apply: "
-        "the model proposes, the operator clicks Apply. Superadmin-only, so "
+        "the model proposes, the operator clicks Approve. Superadmin-only, so "
         "this is disabled by default."
     ),
     args_model=DeleteDnsTrustAnchorArgs,
