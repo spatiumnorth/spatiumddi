@@ -55,7 +55,7 @@ from app.services.ai.uuid_args import OptionalUuidArg, UuidArg
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns import signed_zone_ttl
-from app.services.dns.name_targets import absolute_target_error
+from app.services.dns.name_targets import absolute_target_error, dotless_target
 from app.services.dns.new_object_defaults import default_zone_ttl
 from app.services.dns.server_move import powerdns_zone_type_refusal
 from app.services.dns.sync_check import ipam_authors_zone
@@ -515,6 +515,30 @@ async def _address_target_refusal(
         return None
     refusal = await _address_write_refusal(db, user, subnet, addr)
     return refusal or _static_dhcp_write_refusal(user, args)
+
+
+# The portal request being provisioned, if any. The portal runs the Copilot's
+# operations, and what one person asked for and another approved is not an
+# AI's change (#6503).
+_APPLYING_REQUEST: ContextVar[str | None] = ContextVar("applying_request", default=None)
+
+
+@contextmanager
+def applying_request(request_id: str) -> Iterator[None]:
+    """Run an operation's ``apply`` for the portal request ``request_id``."""
+    token = _APPLYING_REQUEST.set(request_id)
+    try:
+        yield
+    finally:
+        _APPLYING_REQUEST.reset(token)
+
+
+def _provenance() -> dict[str, str]:
+    """How the change in an audit row's ``new_value`` came about."""
+    request_id = _APPLYING_REQUEST.get()
+    if request_id is None:
+        return {"via": "ai_proposal"}
+    return {"via": "request", "request_id": request_id}
 
 
 def expires_at_default() -> datetime:
@@ -1202,7 +1226,7 @@ async def _apply_create_ip_address(
             "address": args.address,
             "status": args.status,
             "hostname": args.hostname,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.flush()
@@ -3117,6 +3141,26 @@ def _zone_records_refusal(user: User, zone_id: object) -> OperationPermissionErr
     return OperationPermissionError("write", "dns_zone", "API token is not scoped to this DNS zone")
 
 
+async def _record_provider_refusal(
+    db: AsyncSession, args: CreateDNSRecordArgs, rtype: str, group_id: UUID
+) -> str | None:
+    """Why the zone's group cannot carry this record, in the REST create's
+    words: the record type, the value or the TTL (#6490)."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns.router import (  # noqa: PLC0415 — avoid cycle
+        _check_driver_gated_record_type,
+        _check_driver_refusals,
+    )
+
+    try:
+        await _check_driver_gated_record_type(rtype, group_id, db)
+        await _check_driver_refusals([(rtype, args.value, args.ttl)], group_id, db)
+    except HTTPException as exc:
+        return str(exc.detail)
+    return None
+
+
 def _record_struct_fields(
     args: CreateDNSRecordArgs, rtype: str
 ) -> tuple[int | None, int | None, int | None]:
@@ -3193,6 +3237,11 @@ async def _preview_create_dns_record(
     if not name:
         return PreviewResult(ok=False, detail="name is required (use ``@`` for apex).")
 
+    # #6490 — nor what a provider in the group cannot carry.
+    provider_err = await _record_provider_refusal(db, args, rtype, zone.group_id)
+    if provider_err is not None:
+        return PreviewResult(ok=False, detail=provider_err)
+
     # #1378 — never propose what the group's BIND would refuse; apply
     # refuses it too.
     owner = zone.name if name == "@" else f"{name}.{zone.name}"
@@ -3258,6 +3307,13 @@ async def _preview_create_dns_record(
         parts.append(f"weight={weight}")
     if port is not None:
         parts.append(f"port={port}")
+    # #6487 — a target without its final dot is relative to the zone: say
+    # where it points, as the DNS page does while the value is typed.
+    target = dotless_target(rtype, args.value)
+    if target is not None:
+        apex = zone.name.rstrip(".") + "."
+        points_to = apex if target == "@" else f"{target}.{apex}"
+        parts.append(f"points to `{points_to}` (no trailing dot, so relative to the zone)")
     return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
 
 
@@ -3312,6 +3368,7 @@ async def _apply_create_dns_record(
     from fastapi import HTTPException
 
     from app.api.v1.dhcp._audit import write_audit  # local import to avoid cycle
+    from app.api.v1.dns.router import _agentless_op_warning  # noqa: PLC0415
     from app.core.agent_wake import dns_group_channel, publish_wake
     from app.models.dns import DNSRecord, DNSZone
     from app.services.dns.cname_conflict import (
@@ -3368,6 +3425,10 @@ async def _apply_create_dns_record(
         else f"{name}.{zone.name}".rstrip(".") + ("." if zone.name.endswith(".") else "")
     )
 
+    # #6490 — the same type / value / TTL refusals as the REST create path.
+    provider_err = await _record_provider_refusal(db, args, rtype, zone.group_id)
+    if provider_err is not None:
+        raise ValueError(provider_err)
     # #1378 — the same check-names refusal as the REST create path.
     names_err = bind_check_names_error(rtype, fqdn, args.value, origin=zone.name)
     if names_err is not None:
@@ -3439,7 +3500,7 @@ async def _apply_create_dns_record(
     # here since this runs outside the router's wake_publishing dependency.
     target_serial = bump_zone_serial(zone)
     await db.flush()
-    await enqueue_record_op(
+    record_op = await enqueue_record_op(
         db,
         zone,
         "create",
@@ -3475,7 +3536,7 @@ async def _apply_create_dns_record(
             "priority": priority,
             "weight": weight,
             "port": port,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.commit()
@@ -3483,7 +3544,11 @@ async def _apply_create_dns_record(
     # Instant wake (advisory — the ETag compare is still the source of
     # truth; if Redis is down the agent converges on its poll/safety tick).
     await publish_wake(dns_group_channel(zone.group_id))
+    # #1538 — an agentless provider is called by the commit; say when it did
+    # not take the record, as the REST create does (#6490).
+    provider_warning = _agentless_op_warning(record_op)
     return {
+        **({"provider_warning": provider_warning} if provider_warning else {}),
         "id": str(row.id),
         "zone_id": str(zone.id),
         "fqdn": fqdn,
@@ -4392,7 +4457,7 @@ async def _apply_create_dhcp_static(
             "mac_address": mac,
             "duid": duid,
             "hostname": args.hostname,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.commit()

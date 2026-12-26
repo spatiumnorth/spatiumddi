@@ -1,5 +1,4 @@
 import { recordTypeServable } from "@/lib/recordTypeGates";
-import { isNameTargetType, resolveTarget } from "@/lib/dns-target";
 import {
   armRemovalFocus,
   handOffFocusOnRemove,
@@ -37,9 +36,10 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
+import { NameTargetHint } from "./NameTargetHint";
 import { ZoneSerialsLine } from "./ZoneSerialsLine";
 import { servedApexWords, type ZoneServing } from "./servedApexWords";
-import { RefusedChanges, ZoneWarning } from "./ZoneWarnings";
+import { RefusedChanges, ProviderWarning, ZoneWarning } from "./ZoneWarnings";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import {
   Globe,
@@ -908,6 +908,8 @@ function ImportZoneModal({
   const [preview, setPreview] = useState<DNSImportPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [zoneWarning, setZoneWarning] = useState("");
+  // #6491 — saved, but the group's DNS provider did not take it.
+  const [providerWarning, setProviderWarning] = useState("");
   // #2167 — the import works on the shared records only (no view picker), so
   // a group with split-horizon views says so before anything is replaced.
   const { data: views } = useQuery({
@@ -943,8 +945,9 @@ function ImportZoneModal({
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });
-      if (res.zone_warning) {
-        setZoneWarning(res.zone_warning);
+      if (res.zone_warning || res.provider_warning) {
+        setZoneWarning(res.zone_warning ?? "");
+        setProviderWarning(res.provider_warning ?? "");
         setPreview(null);
         return;
       }
@@ -1049,6 +1052,12 @@ function ImportZoneModal({
         </p>
 
         {zoneWarning && <ZoneWarning text={zoneWarning} />}
+        {providerWarning && (
+          <ProviderWarning
+            saved="The records were saved."
+            text={providerWarning}
+          />
+        )}
         {error && (
           <FormError className="rounded border border-destructive/40 bg-destructive/10 px-3 py-2">
             {error}
@@ -4081,6 +4090,8 @@ function RecordModalForm({
   const [error, setError] = useState("");
   // #6242 — saved, but BIND9 will not serve it until an address exists.
   const [zoneWarning, setZoneWarning] = useState("");
+  // #6491 — saved, but the group's DNS provider did not take it.
+  const [providerWarning, setProviderWarning] = useState("");
   // #3637 — a LUA snippet runs inside pdns_server, so writing one is
   // superadmin-only on the server (create and change of its value).
   const { isSuperadmin: canWriteLua } = usePermissions();
@@ -4098,10 +4109,6 @@ function RecordModalForm({
       ? RECORD_TYPES
       : RECORD_TYPES.filter((t) => t !== "LUA" || type === "LUA")
   ).filter((t) => t === type || recordTypeServable(t, driversForTypes));
-  // #5021 — what a name target (CNAME / MX / ...) resolves to in this zone.
-  const nameTarget = isNameTargetType(type)
-    ? resolveTarget(value, zoneName)
-    : null;
   // Owner-name check — permits `_`, a leftmost `*`, and empty/`@` (apex).
   const nameErr = recordOwnerError(name, type, zoneName);
 
@@ -4137,8 +4144,10 @@ function RecordModalForm({
       qc.invalidateQueries({ queryKey: ["zone-server-state"] });
       // An apex NS change alters what Delegate would create (#4310).
       qc.invalidateQueries({ queryKey: ["dns-delegation-preview"] });
-      if (saved.zone_warning) setZoneWarning(saved.zone_warning);
-      else onClose();
+      if (saved.zone_warning || saved.provider_warning) {
+        setZoneWarning(saved.zone_warning ?? "");
+        setProviderWarning(saved.provider_warning ?? "");
+      } else onClose();
     },
     onError: (e: ApiError) => setError(formatApiError(e)),
   });
@@ -4196,10 +4205,18 @@ function RecordModalForm({
     mut.mutate(diff);
   }
 
-  if (zoneWarning)
+  if (zoneWarning || providerWarning)
     return (
       <Modal title={record ? "Edit Record" : "Add Record"} onClose={onClose}>
-        <ZoneWarning text={zoneWarning} />
+        <div className="space-y-2">
+          {providerWarning && (
+            <ProviderWarning
+              saved="The record is saved."
+              text={providerWarning}
+            />
+          )}
+          {zoneWarning && <ZoneWarning text={zoneWarning} />}
+        </div>
         <div className="flex justify-end pt-3">
           <button
             type="button"
@@ -4329,32 +4346,12 @@ function RecordModalForm({
               it.
             </p>
           )}
-          {nameTarget && (
-            <div role="status" className="mt-1 space-y-1">
-              <p className="text-[11px] text-muted-foreground">
-                Points to{" "}
-                <code className="font-mono">
-                  {nameTarget.fqdn ?? value.trim()}
-                </code>
-              </p>
-              {nameTarget.looksLikeOutsideName && (
-                <p className="flex flex-wrap items-center gap-2 text-xs text-amber-600 dark:text-amber-400">
-                  <span>
-                    No trailing dot, so this is relative to the zone. Add a dot
-                    for an outside name.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setValue(`${value.trim()}.`)}
-                    aria-label="Add the trailing dot to the value"
-                    className="rounded border px-1.5 py-0.5 text-[11px] hover:bg-accent"
-                  >
-                    Add the dot
-                  </button>
-                </p>
-              )}
-            </div>
-          )}
+          <NameTargetHint
+            recordType={type}
+            value={value}
+            zoneName={zoneName}
+            onChange={setValue}
+          />
           {isSrv && (
             <p className="mt-1 text-[11px] text-muted-foreground">
               Value is the <strong>target host</strong> only — set priority,
