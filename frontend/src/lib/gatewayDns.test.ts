@@ -86,6 +86,12 @@ describe("staleReasonText", () => {
     expect(staleReasonText("cname-at-label")).toMatch(/holds a CNAME/);
     expect(staleReasonKeepsAddress("cname-at-label")).toBe(true);
   });
+  it("says an orphan address was deleted, not that it left its subnet", () => {
+    const t = staleReasonText("ip-orphan");
+    expect(t).toMatch(/was deleted \(marked as orphan\)/);
+    expect(t).not.toMatch(/managed subnet/);
+    expect(staleReasonKeepsAddress("ip-orphan")).toBe(true);
+  });
   it("falls back to the code for an unknown reason", () => {
     expect(staleReasonText("brand-new")).toContain("brand-new");
   });
