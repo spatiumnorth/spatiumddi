@@ -92,7 +92,9 @@ from app.core.stored_secret_guard import (
     sent_server_credential,
 )
 from app.core.update_nulls import (
+    AUDIT_INCOMPLETE_KEY,
     apply_clear_list,
+    audit_deleted_row,
     audit_diff,
     audit_value,
     resolve_update_changes,
@@ -12498,7 +12500,7 @@ async def update_record(
                 resource_id=str(record.id),
                 resource_display=record.fqdn,
                 changed_fields=["icon"],
-                old_value={"icon": before_icon},
+                old_value={"icon": before_icon, AUDIT_INCOMPLETE_KEY: []},
                 new_value={"icon": record.icon},
                 result="success",
             )
@@ -12764,6 +12766,7 @@ async def delete_record(
 
     ensure_superadmin(current_user)
 
+    deleted_row = await audit_deleted_row(db, record)  # #883
     await db.delete(record)
     await _check_render()
     await _push_delete()
@@ -12776,6 +12779,7 @@ async def delete_record(
             resource_type="dns_record",
             resource_id=str(record.id),
             resource_display=record.fqdn,
+            old_value=deleted_row,
             result="success",
         )
     )
@@ -13433,6 +13437,7 @@ async def bulk_delete_records(
                     resource_type="dns_record",
                     resource_id=str(rec.id),
                     resource_display=rec.fqdn,
+                    old_value=await audit_deleted_row(db, rec),
                     result="success",
                 )
             )

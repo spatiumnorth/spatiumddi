@@ -17,7 +17,12 @@ from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.dns_names import validate_optional_hostname
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import audit_diff, resolve_update_changes, snapshot
+from app.core.update_nulls import (
+    audit_deleted_row,
+    audit_diff,
+    resolve_update_changes,
+    snapshot,
+)
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.ipam import Subnet
@@ -394,6 +399,7 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
     scope = await db.get(DHCPScope, st.scope_id)
     if scope is not None:
         collect_wake(dhcp_group_channel(scope.group_id))
+    deleted_row = await audit_deleted_row(db, st)  # #883 — the whole row, before the teardown
     await push_static_change(db, st, action="delete")
     ip_audits: list[AuditLog] = []
     handovers = await detach_ipam_for_static(db, st, user=user, audits=ip_audits)
@@ -404,6 +410,7 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
         resource_type="dhcp_static_assignment",
         resource_id=str(st.id),
         resource_display=f"{st.mac_address or st.duid}->{st.ip_address}",
+        old_value=deleted_row,
     )
     await db.delete(st)
     # #1274 — a row handed to a live lease gets its DDNS back, but only once

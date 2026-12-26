@@ -14,7 +14,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.update_nulls import AUDIT_VALUE_MAX_CHARS, audit_diff
+from app.core.update_nulls import AUDIT_INCOMPLETE_KEY, AUDIT_VALUE_MAX_CHARS, audit_diff
 from app.models.audit import AuditLog
 from tests.test_dhcp_scope_ddns_inert_2270 import _create, _world
 from tests.test_dns_untouched_save_2463 import _setup
@@ -37,7 +37,11 @@ async def _last_update(db: AsyncSession, rtype: str) -> AuditLog:
 
 def test_audit_diff_records_only_changed_fields_old_and_new() -> None:
     out = audit_diff({"a": 1, "b": "x"}, {"a": 2, "b": "x"})
-    assert out == {"changed_fields": ["a"], "old_value": {"a": 1}, "new_value": {"a": 2}}
+    assert out == {
+        "changed_fields": ["a"],
+        "old_value": {"a": 1, AUDIT_INCOMPLETE_KEY: []},
+        "new_value": {"a": 2},
+    }
     assert audit_diff({"a": 1}, {"a": 1}) == {
         "changed_fields": [],
         "old_value": None,
@@ -60,7 +64,7 @@ def test_audit_diff_never_stores_a_secret_value() -> None:
 def test_audit_diff_truncates_a_long_value() -> None:
     long = "v" * (AUDIT_VALUE_MAX_CHARS + 500)
     out = audit_diff({"value": "short"}, {"value": long})
-    assert out["old_value"] == {"value": "short"}
+    assert out["old_value"] == {"value": "short", AUDIT_INCOMPLETE_KEY: []}
     stored = out["new_value"]["value"]
     assert len(stored) < len(long)
     assert stored.startswith("v" * AUDIT_VALUE_MAX_CHARS) and "truncated" in stored
@@ -87,7 +91,7 @@ async def test_record_update_records_old_and_new(
     assert r.status_code == 200, r.text
     row = await _last_update(db_session, "dns_record")
     assert row.changed_fields == ["value"]
-    assert row.old_value == {"value": "10.98.1.10"}
+    assert row.old_value == {"value": "10.98.1.10", AUDIT_INCOMPLETE_KEY: []}
     assert row.new_value == {"value": "10.98.1.11"}
 
 
@@ -104,7 +108,7 @@ async def test_zone_update_records_old_and_new(
     assert r.status_code == 200, r.text
     row = await _last_update(db_session, "dns_zone")
     assert row.changed_fields == ["ttl"]
-    assert row.old_value == {"ttl": 3600}
+    assert row.old_value == {"ttl": 3600, AUDIT_INCOMPLETE_KEY: []}
     assert row.new_value == {"ttl": 7200}
 
 
@@ -121,7 +125,7 @@ async def test_view_update_records_old_and_new(
     assert r.status_code == 200, r.text
     row = await _last_update(db_session, "dns_view")
     assert row.changed_fields == ["recursion"]
-    assert row.old_value == {"recursion": True}
+    assert row.old_value == {"recursion": True, AUDIT_INCOMPLETE_KEY: []}
     assert row.new_value == {"recursion": False}
 
 
@@ -138,7 +142,10 @@ async def test_server_group_options_update_records_old_and_new(
     assert r.status_code == 200, r.text
     row = await _last_update(db_session, "dns_server_options")
     assert row.changed_fields == ["recursion_enabled"]
-    assert row.old_value == {"recursion_enabled": before["recursion_enabled"]}
+    assert row.old_value == {
+        "recursion_enabled": before["recursion_enabled"],
+        AUDIT_INCOMPLETE_KEY: [],
+    }
     assert row.new_value == {"recursion_enabled": not before["recursion_enabled"]}
 
 
@@ -158,7 +165,7 @@ async def test_tsig_key_update_records_old_and_new_without_the_secret(
     )
     assert r.status_code == 200, r.text
     row = await _last_update(db_session, "dns_tsig_key")
-    assert row.old_value == {"algorithm": "hmac-sha256"}
+    assert row.old_value == {"algorithm": "hmac-sha256", AUDIT_INCOMPLETE_KEY: []}
     assert row.new_value == {"algorithm": "hmac-sha512"}
     assert "secret" not in repr((row.old_value, row.new_value))
 
@@ -181,7 +188,7 @@ async def test_dhcp_scope_update_records_old_and_new(
     assert r.status_code == 200, r.text
     row = await _last_update(db_session, "dhcp_scope")
     assert row.changed_fields == ["lease_time"]
-    assert row.old_value == {"lease_time": 3600}
+    assert row.old_value == {"lease_time": 3600, AUDIT_INCOMPLETE_KEY: []}
     assert row.new_value == {"lease_time": 7200}
 
 
@@ -203,7 +210,7 @@ async def test_dhcp_pool_and_static_update_record_old_and_new(
     assert r.status_code == 200, r.text
     row = await _last_update(db_session, "dhcp_pool")
     assert row.changed_fields == ["end_ip"]
-    assert row.old_value == {"end_ip": "192.0.2.50"}
+    assert row.old_value == {"end_ip": "192.0.2.50", AUDIT_INCOMPLETE_KEY: []}
     assert row.new_value == {"end_ip": "192.0.2.60"}
 
     r = await client.post(
@@ -217,5 +224,5 @@ async def test_dhcp_pool_and_static_update_record_old_and_new(
     assert r.status_code == 200, r.text
     row = await _last_update(db_session, "dhcp_static_assignment")
     assert row.changed_fields == ["hostname"]
-    assert row.old_value == {"hostname": "a"}
+    assert row.old_value == {"hostname": "a", AUDIT_INCOMPLETE_KEY: []}
     assert row.new_value == {"hostname": "b"}

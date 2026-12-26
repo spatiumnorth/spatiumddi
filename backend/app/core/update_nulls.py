@@ -35,6 +35,7 @@ Contract for ``resolve_update_changes(body, clearable, non_nullable)``:
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping
+from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -42,6 +43,8 @@ from typing import Any
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.audit_redact import is_secret_field_name, redact_audit_value
 
@@ -197,6 +200,32 @@ def audit_value(value: Any) -> Any:
     return value
 
 
+# The key, inside ``old_value`` / ``new_value``, that names the fields whose
+# recorded value is not the whole value (cut at the cap, or redacted). An undo
+# must never write such a value back; see ``audit_diff``. ``old_value`` carries
+# it even when the list is empty: a row without it was written before #883 (or
+# by hand) and nothing says its values are whole.
+AUDIT_INCOMPLETE_KEY = "_incomplete_fields"
+
+
+def _record(values: Mapping[str, Any]) -> dict[str, Any] | None:
+    """``values`` as they are stored: JSON-safe, cut to the cap, redacted.
+
+    Names every field whose stored form differs from the value itself under
+    ``AUDIT_INCOMPLETE_KEY``.
+    """
+    if not values:
+        return None
+    # A value that nests a credential under an innocent top-level name (an
+    # option dict, free-form tags, a URL carrying user:pass@) never reaches the
+    # table: the stored row is also forwarded to syslog / webhooks verbatim.
+    stored = redact_audit_value({k: audit_value(v) for k, v in values.items()})
+    partial = [k for k, v in values.items() if stored[k] != jsonable_encoder(v)]
+    if partial:
+        stored[AUDIT_INCOMPLETE_KEY] = partial
+    return stored
+
+
 def audit_diff(
     before: Mapping[str, Any],
     changes: Mapping[str, Any],
@@ -207,37 +236,143 @@ def audit_diff(
     """``AuditLog`` kwargs for an update: the changed names plus old -> new (#883).
 
     ``changed_fields`` is ``changed_keys``; ``old_value`` / ``new_value`` hold
-    the previous and the new value of exactly those fields (the IPAM update
-    shape), which is what a later revert or field-history view reads. A key
-    in ``secret``, or one whose NAME looks like a credential, is never
-    recorded by value: ``new_value`` gets ``<key>_set`` (whether it now holds
-    a value) and ``old_value`` gets nothing. A key absent from ``before``
-    (one the handler added) has a new value only. Spread into ``AuditLog(...)``.
+    the previous and the new value of exactly those fields, which is what a
+    later revert or field-history view reads. A key in ``secret``, or one
+    whose NAME looks like a credential, is never recorded by value:
+    ``new_value`` gets ``<key>_set`` (whether it now holds a value) and
+    ``old_value`` gets nothing. A key absent from ``before`` (one the handler
+    added) has a new value only. A value stored only in part (cut at
+    ``AUDIT_VALUE_MAX_CHARS``, or holding something redacted) is named in the
+    same side's ``AUDIT_INCOMPLETE_KEY``, which ``old_value`` always carries.
+    So an old value can be written back only when ``old_value`` has that key,
+    the field is a key of ``old_value`` and it is not named there.
+    Spread into ``AuditLog(...)``.
     """
     keys = changed_keys(before, changes, unordered=unordered)
     old: dict[str, Any] = {}
     new: dict[str, Any] = {}
+    flags: dict[str, bool] = {}
     for k in keys:
         if k in secret or is_secret_field_name(k):
-            new[f"{k}_set"] = changes[k] not in (None, "")
+            flags[f"{k}_set"] = changes[k] not in (None, "")
             continue
         if k in before:
-            old[k] = audit_value(before[k])
-        new[k] = audit_value(changes[k])
-    # A value that nests a credential under an innocent top-level name (an
-    # option dict, free-form tags, a URL carrying user:pass@) never reaches the
-    # table: the stored row is also forwarded to syslog / webhooks verbatim.
+            old[k] = before[k]
+        new[k] = changes[k]
+    new_value = {**(_record(new) or {}), **flags}
+    old_value = _record(old)
+    if old_value is not None:
+        old_value.setdefault(AUDIT_INCOMPLETE_KEY, [])
     return {
         "changed_fields": keys,
-        "old_value": redact_audit_value(old) if old else None,
-        "new_value": redact_audit_value(new) if new else None,
+        "old_value": old_value,
+        "new_value": new_value or None,
     }
 
 
+# Columns that are not something an edit sets: bookkeeping stamps, recounted
+# totals, what discovery / profiling last saw, and links the DNS / DHCP sync
+# derives from the row. Left out of an update's diff, so ``changed_fields``
+# names what the edit changed and a later undo is not refused over a counter.
+_DERIVED_COLUMNS = frozenset(
+    {
+        "id",
+        "created_at",
+        "modified_at",
+        "user_modified_at",
+        "utilization_percent",
+        "total_ips",
+        "allocated_ips",
+        "last_discovery_at",
+        "last_seen_at",
+        "last_seen_method",
+        "last_profiled_at",
+        "last_profile_scan_id",
+        "fqdn",
+        "dns_record_id",
+        "reverse_zone_id",
+        "static_assignment_id",
+        "internal_ip_address_id",
+        "external_ip_address_id",
+    }
+)
+
+
+def _column_names(obj: Any) -> list[str]:
+    return [a.key for a in sa_inspect(type(obj)).column_attrs]
+
+
+def stored_values(obj: Any) -> dict[str, Any]:
+    """Every editable column of ``obj``, copied: an update's ``before``."""
+    return {k: deepcopy(getattr(obj, k)) for k in _column_names(obj) if k not in _DERIVED_COLUMNS}
+
+
+async def lock_stored_values(db: AsyncSession, obj: Any) -> dict[str, Any]:
+    """``stored_values`` of the row as it is now, locked until commit (#883).
+
+    The row was read earlier in the request. Without the lock another session
+    can change it before the UPDATE: the audit row would then record a value
+    that was not the one replaced, and reading the row back would credit the
+    other session's change to this edit.
+    """
+    # ``of``: an eagerly joined relationship's row is read, not locked.
+    await db.refresh(obj, with_for_update={"key_share": True, "of": type(obj)})
+    return stored_values(obj)
+
+
+def audit_row_diff(before: Mapping[str, Any], obj: Any) -> dict[str, Any]:
+    """``audit_diff`` of every column of ``obj`` against ``stored_values`` (#883).
+
+    For a handler that sets columns itself, clears others as a side effect and
+    so cannot name them all up front. ``before`` comes from
+    ``lock_stored_values``; flush and refresh ``before``'s columns before
+    calling, so ``new_value`` holds each value as the column stores it.
+    """
+    return audit_diff(before, {k: getattr(obj, k) for k in before})
+
+
+async def audit_deleted_row(db: AsyncSession, obj: Any) -> dict[str, Any]:
+    """``old_value`` for a permanent delete: the whole row (#883).
+
+    Every column, so the row can be created again from the audit entry. A
+    credential-named column is recorded only as ``<column>_set`` and named in
+    ``AUDIT_INCOMPLETE_KEY``, as is any value stored only in part. The key is
+    always present.
+    """
+    # A flush earlier in the request can leave a column expired (``modified_at``
+    # is set by the server), and reading it here would be IO outside an await.
+    state = sa_inspect(obj)
+    stale = state.unloaded & set(_column_names(obj))
+    if state.persistent and stale:
+        await db.refresh(obj, attribute_names=sorted(stale))
+    values: dict[str, Any] = {}
+    secrets: dict[str, bool] = {}
+    for k in _column_names(obj):
+        v = getattr(obj, k)
+        if is_secret_field_name(k):
+            secrets[k] = v not in (None, "")
+        else:
+            values[k] = v
+    out = _record(values) or {}
+    out.setdefault(AUDIT_INCOMPLETE_KEY, [])
+    if secrets:
+        out.update({f"{k}_set": is_set for k, is_set in secrets.items()})
+        out[AUDIT_INCOMPLETE_KEY] = [
+            *out[AUDIT_INCOMPLETE_KEY],
+            *(k for k, is_set in secrets.items() if is_set),
+        ]
+    return out
+
+
 __all__ = [
+    "AUDIT_INCOMPLETE_KEY",
     "apply_clear_list",
+    "audit_deleted_row",
     "audit_diff",
+    "audit_row_diff",
     "changed_keys",
+    "lock_stored_values",
     "resolve_update_changes",
     "snapshot",
+    "stored_values",
 ]

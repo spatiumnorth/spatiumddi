@@ -414,14 +414,53 @@ AuditLog
   resource_type: str        -- e.g., "subnet", "ip_address", "dhcp_scope"
   resource_id: str
   resource_display: str     -- human-readable, e.g., "10.1.2.0/24 (Corp LAN)"
-  old_value: JSONB          -- full previous state (null for create)
-  new_value: JSONB          -- full new state (null for delete)
+  old_value: JSONB          -- what the row held before (see "What a row records")
+  new_value: JSONB          -- what it holds now, or request detail
   changed_fields: str[]     -- list of field names that changed (for updates)
   request_id: str           -- the request_id of the log lines that made the change:
                             --   the API request, or the Celery task id (#1245)
   result: enum(success, denied, error)
   error_detail: str (nullable)
 ```
+
+### What a row records
+
+- **Edits** of IPAM spaces, blocks, subnets, addresses and NAT mappings, of
+  DNS zones, records, views, server groups and options, and of DHCP scopes,
+  pools, reservations, servers and classes (#883): `changed_fields` names the
+  fields that moved, and `old_value` / `new_value` hold the previous and the
+  stored new value of exactly those. A save that changed nothing has an empty
+  list. Counters, discovery stamps and the links the DNS / DHCP sync derives
+  (`fqdn`, `dns_record_id`, ...) are not listed. `new_value` can carry request
+  detail beside the fields (`batch_id`, `via`, `manage_auto_addresses`).
+- **Permanent deletes** of an IP address, a DHCP reservation, a DHCP pool and a
+  DNS record: `old_value` holds every column of the deleted row, empty ones
+  included. This covers the bulk paths, the orphan purge, an alias delete and a
+  reservation removed by an IPAM edit or delete. A delete that sends the row to
+  Trash, a purge from Trash, a cascade and an import keep their summary rows.
+- **A value not stored whole** is named in `_incomplete_fields` inside the same
+  `old_value` or `new_value`: it was cut at 2,048 characters, or held something
+  redacted. A secret-named field has no value at all, only `<field>_set`. The
+  edits and deletes above always put `_incomplete_fields` in `old_value`, empty
+  when everything is whole; a row without it was written by an earlier release,
+  or by a writer that records a summary (an import, the reservation sync), and
+  nothing says its old values are complete. So an old value is the whole value
+  only when `old_value._incomplete_fields` exists, the field is a key of
+  `old_value` and it is not named there.
+- **Forward targets and webhooks** receive these rows as stored. An IPAM update
+  row carries only the fields that changed, not the whole request, and a
+  permanent delete carries the whole row. A very large row (hundreds of long
+  custom fields, say) can exceed what one UDP syslog datagram holds (about
+  64 KB) and is then not delivered to a UDP target; use TCP or TLS.
+- **Compliance-change alerts** find a permanently deleted address's subnet in
+  `old_value`, so one fires per address deleted from a PCI, HIPAA or
+  internet-facing subnet.
+- **Personal data.** Because of the two rules above, a row can hold whatever the
+  operator stored on the object: host names, MAC addresses and DUIDs,
+  descriptions, tags, custom fields and owner ids. It is kept as long as the
+  audit log (which is never pruned), is shown to anyone with `read` on
+  `audit_log`, and leaves the install with every audit forward target and typed
+  event webhook you configure.
 
 ### Audit Log UI
 
