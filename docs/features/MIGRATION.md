@@ -260,11 +260,11 @@ Who is served (#6668) is never widened in silence:
 
 | In the file | After the import |
 |---|---|
-| `deny unknown-clients`, `boot-unknown-clients off` (any level) | every pool of the subnet limited to Kea's class `KNOWN` |
+| `deny unknown-clients`, `boot-unknown-clients off` | the pools it applies to (all of the subnet's, or the one that says it) limited to Kea's class `KNOWN` |
 | pool `allow known-clients` / `deny unknown-clients` | pool limited to `KNOWN` |
 | pool `allow unknown-clients` / `deny known-clients` | pool limited to `UNKNOWN` |
 | pool `allow members of "c"` | pool limited to `c`; the preview says nobody gets an address from it until the group has that class |
-| a pool rule that cannot be stored (`deny members of`, `deny all clients`, bootp or authenticated clients, `after`), or rules that together allow nobody | the pool is left out, and named with its range |
+| a pool rule that cannot be stored (`deny members of`, `deny all clients`, bootp or authenticated clients, `after`), known or unknown clients *and* a class (a pool holds one class), or rules that together allow nobody | the pool is left out, and named with its range |
 | `deny booting` on a `host` (or a group around it) | a MAC block in the server group |
 | `deny booting` on a subnet or higher | the scope is imported disabled |
 
@@ -279,7 +279,14 @@ address, identified only by a client identifier), `next-server` and
 `server-name`, lease times of a pool or host, `authoritative`, `if` blocks,
 `include`, options of your own, the `temporary` flag of a `range6` (its
 addresses are given to ordinary clients) and any other statement the importer
-does not read.
+does not read. Of many lines of one kind the first 20 are shown and the rest
+counted. A string, comment or block the file leaves open is named.
+
+Kea refuses its whole configuration for two address pools that overlap, or for
+a delegated prefix that holds addresses of an address pool, so neither is
+stored: the later address pool, or the delegated prefix, is left out and named.
+A `temporary` range that overlaps another range, or that names one address, is
+left out too.
 
 ### IPAM linkage (the DHCP-specific wrinkle)
 

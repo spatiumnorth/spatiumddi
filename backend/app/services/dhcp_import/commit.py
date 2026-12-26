@@ -28,6 +28,7 @@ chosen block fails with a clear, actionable error.
 
 from __future__ import annotations
 
+import bisect
 import ipaddress
 import uuid
 from collections import Counter
@@ -101,6 +102,7 @@ from .canonical import (
     ImportPreview,
     ImportSource,
     ScopeConflict,
+    bounded_lines,
     pd_problem,
     pool_problem,
 )
@@ -243,10 +245,17 @@ def drop_invalid_pools(scopes: list[ImportedScope]) -> list[str]:
     parser's, and on a source whose parser does not check (Windows). The
     scope is still imported, as with every other per-item drop here, and
     each dropped pool is named in the returned warnings.
+
+    An address pool that overlaps an earlier one, and a delegated prefix that
+    holds addresses of an address pool, are dropped too: Kea refuses the whole
+    configuration of the server for either.
     """
     warnings: list[str] = []
+    overlaps: list[str] = []
     for scope in scopes:
-        kept = []
+        kept: list[ImportedPool] = []
+        # The address ranges kept so far, in order of their first address.
+        ranges: list[tuple[int, int]] = []
         # The delegated prefixes kept so far, and every prefix that holds one:
         # two prefixes overlap only when one holds the other, and Kea refuses
         # the whole configuration for two pd-pools that do.
@@ -280,14 +289,39 @@ def drop_invalid_pools(scopes: list[ImportedScope]) -> list[str]:
             pool.pd_prefix = pool.delegated_length = pool.excluded_prefix = None
             problem = pool_problem(pool.start_ip, pool.end_ip, scope.subnet_cidr)
             if problem is None:
+                if pool.pool_type == "dynamic":
+                    low = int(ipaddress.ip_address(pool.start_ip))
+                    high = int(ipaddress.ip_address(pool.end_ip))
+                    at = bisect.bisect_left(ranges, (low, high))
+                    if (at and ranges[at - 1][1] >= low) or (
+                        at < len(ranges) and ranges[at][0] <= high
+                    ):
+                        overlaps.append(
+                            f"{scope.subnet_cidr}: pool {pool.start_ip} - {pool.end_ip} not "
+                            "imported: it overlaps another pool of the scope."
+                        )
+                        continue
+                    ranges.insert(at, (low, high))
                 kept.append(pool)
             else:
                 warnings.append(
                     f"{scope.subnet_cidr}: pool {pool.start_ip!r} - {pool.end_ip!r} "
                     f"not imported: {problem}"
                 )
-        scope.pools = kept
-    return warnings
+        scope.pools = []
+        for pool in kept:
+            if pool.pool_type == "pd":
+                net = ipaddress.IPv6Network(str(pool.pd_prefix))
+                first, last = int(net.network_address), int(net.broadcast_address)
+                at = bisect.bisect_right(ranges, (last, last))
+                if at and ranges[at - 1][1] >= first:
+                    overlaps.append(
+                        f"{scope.subnet_cidr}: prefix delegation pool {pool.pd_prefix} not "
+                        "imported: it holds addresses of an address pool of the scope."
+                    )
+                    continue
+            scope.pools.append(pool)
+    return warnings + bounded_lines(overlaps)
 
 
 def _drop_refused_options(options: dict[str, Any], *, address_family: str, owner: str) -> list[str]:
@@ -508,6 +542,21 @@ def fix_lease_times(scopes: list[ImportedScope]) -> list[str]:
             f"imported with {_lease_text(lease, low, high)}."
         )
     return warnings
+
+
+def _for_what_was_written(warnings: list[str], results: list[CommitScopeResult]) -> list[str]:
+    """The preview's lines as the result can say them: nothing was imported for
+    a scope that was skipped or failed."""
+    unwritten = tuple(
+        f"{r.subnet_cidr}: " for r in results if r.action_taken in ("skipped", "failed")
+    )
+    if not unwritten:
+        return warnings
+    return [
+        w.replace(": imported with a lease time of ", ": a scope this import writes gets ")
+        for w in warnings
+        if not (w.startswith(unwritten) and " imported with " in w)
+    ]
 
 
 def _lease_text(lease: int, low: int | None, high: int | None) -> str:
@@ -2394,6 +2443,7 @@ async def commit_import(
         warnings.extend(result.warnings)
     if progress is not None:
         await progress.reservations_written(done)
+    warnings = _for_what_was_written(warnings, results)
     if held_back:
         # The guided cutover takes Windows servers only.
         cutover = (

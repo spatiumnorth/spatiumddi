@@ -9,6 +9,7 @@ The grammar and its meaning follow dhcpd.conf(5).
 
 from __future__ import annotations
 
+import threading
 import uuid
 from typing import Any
 
@@ -17,6 +18,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.dhcp_import import router as import_router
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dhcp import (
@@ -535,3 +537,139 @@ async def test_a_subnet_that_refuses_booting_is_stored_disabled(
     await _commit(client, env, await _preview(client, env, _one("deny booting;")))
     (scope,) = await _all(db_session, DHCPScope)
     assert scope.is_active is False
+
+
+# ── found on review: what ISC dhcpd 4.4 and Kea do with the same input ──
+
+
+def _net(body: str) -> str:
+    return f"subnet 198.51.100.0 netmask 255.255.255.0 {{\n{body}\n}}\n"
+
+
+def test_a_pools_own_unknown_clients_word_is_read() -> None:
+    # dhcpd offers an unknown client nothing from such a pool.
+    p = _parse(_net("pool { boot-unknown-clients off; range 198.51.100.10 198.51.100.20; }"))
+    assert _pools(p.scopes[0]) == [("198.51.100.10", "198.51.100.20", "KNOWN")]
+    assert "boot-unknown-clients off" in _text(p)
+    # And it opens a pool of a closed subnet, as dhcpd does.
+    p = _parse(
+        _net(
+            "deny unknown-clients;\n"
+            "pool { boot-unknown-clients on; range 198.51.100.10 198.51.100.20; }"
+        )
+    )
+    assert _pools(p.scopes[0]) == [("198.51.100.10", "198.51.100.20", None)]
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        'deny unknown-clients; allow members of "phones";',
+        'allow members of "phones"; deny known-clients;',
+    ],
+)
+def test_a_pool_is_not_widened_to_half_of_its_rule(rules: str) -> None:
+    p = _parse(_net(f"pool {{ {rules} range 198.51.100.10 198.51.100.20; }}"))
+    assert p.scopes[0].pools == []
+    assert "198.51.100.10 - 198.51.100.20 not imported" in _text(p)
+
+
+# The subnet of ISC's own dhcpd6.conf example, in documentation addresses.
+_V6_EXAMPLE = """
+subnet6 2001:db8:100::/64 {
+  range6 2001:db8:100::10 2001:db8:100::11;
+  range6 2001:db8:100:: temporary;
+  range6 2001:db8:100::/64 temporary;
+  prefix6 2001:db8:100:: 2001:db8:111:: /64;
+}
+"""
+
+
+def test_nothing_kea_would_refuse_the_whole_config_for_is_kept() -> None:
+    p = _parse(_V6_EXAMPLE)
+    warnings = drop_invalid_pools(p.scopes)
+    kept = [(x.pool_type, x.pd_prefix or x.start_ip) for x in p.scopes[0].pools]
+    # The /44 holds the address pool; the two prefixes after it do not.
+    assert kept == [
+        ("dynamic", "2001:db8:100::10"),
+        ("pd", "2001:db8:110::/48"),
+        ("pd", "2001:db8:111::/64"),
+    ]
+    assert any("2001:db8:100::/44 not imported" in w for w in warnings)
+    text = _text(p)
+    assert "it names no range of addresses" in text
+    assert "it overlaps another pool of the subnet" in text
+
+
+def test_a_temporary_range_gives_way_wherever_it_stands() -> None:
+    p = _parse(
+        "subnet6 2001:db8::/64 {\n  range6 2001:db8::/120 temporary;\n"
+        "  range6 2001:db8::10 2001:db8::20;\n}\n"
+    )
+    assert [x.start_ip for x in p.scopes[0].pools] == ["2001:db8::10"]
+
+
+def test_overlapping_address_pools_are_not_both_kept() -> None:
+    p = _parse(_net("range 198.51.100.10 198.51.100.50;\n range 198.51.100.40 198.51.100.60;"))
+    warnings = drop_invalid_pools(p.scopes)
+    assert _pools(p.scopes[0]) == [("198.51.100.10", "198.51.100.50", None)]
+    assert any("overlaps another pool" in w for w in warnings)
+
+
+def test_thousands_of_unread_statements_are_counted_not_listed() -> None:
+    unknown = "".join(f"zzz{i} 1;\n" for i in range(5000))
+    checks = "".join(f"set v{i} = 1;\n" for i in range(5000))
+    p = _parse(unknown + _net(unknown + checks + 'include "more.conf";'))
+    notes = p.scopes[0].parse_warnings
+    assert len(notes) < 50 and len(p.warnings) < 50
+    assert any("and 4980 more statement(s) not imported" in n for n in notes)
+    assert any("and 4980 more line(s) like" in n and "variables are not set" in n for n in notes)
+    # One of another kind is not crowded out.
+    assert any("include" in n for n in notes)
+
+
+@pytest.mark.parametrize(
+    ("tail", "said"),
+    [
+        ('option domain-name "abc;\n}\n', "inside a quoted string"),
+        ("/* trailing", "inside a /* comment"),
+        ("group {\n", "not closed"),
+        ("}\n", "closes nothing"),
+    ],
+)
+def test_a_file_left_open_is_named(tail: str, said: str) -> None:
+    p = _parse(_net("range 198.51.100.10 198.51.100.20;") + tail)
+    assert said in "\n".join(p.warnings)
+
+
+@pytest.mark.asyncio
+async def test_the_result_says_nothing_was_imported_for_a_skipped_scope(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    env = await _estate(db_session)
+    conf = "max-lease-time 600;\ndefault-lease-time 900;\n" + _net(
+        "range 198.51.100.10 198.51.100.20;"
+    )
+    plan = await _preview(client, env, conf)
+    first = await _commit(client, env, plan)
+    assert any("imported with lease 600 s" in w for w in first["warnings"])
+
+    second = await _commit(client, env, await _preview(client, env, conf))
+    assert second["total_scopes_skipped"] == 1
+    assert not any("imported with" in w for w in second["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_the_preview_does_not_parse_on_the_event_loop(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = await _estate(db_session)
+    threads: list[int] = []
+
+    def parse(data: bytes) -> ImportPreview:
+        threads.append(threading.get_ident())
+        return parse_isc_config(data)
+
+    monkeypatch.setattr(import_router, "parse_isc_config", parse)
+    await _preview(client, env, _net("range 198.51.100.10 198.51.100.20;"))
+    assert threads and threads[0] != threading.get_ident()

@@ -18,6 +18,7 @@ on DHCP scopes instead of DNS zones.
 from __future__ import annotations
 
 import ipaddress
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -212,6 +213,58 @@ def capped(items: list[str], limit: int = 10) -> str:
     """``items`` joined for one preview line, the rest only counted."""
     more = f" and {len(items) - limit} more" if len(items) > limit else ""
     return ", ".join(items[:limit]) + more
+
+
+# Lines of one kind a preview list shows; a generated file can hold thousands.
+_LINES_OF_A_KIND = 20
+# A statement nothing reads and nothing is known about: all of one kind, so that
+# a file of unknown words cannot grow the list.
+_PLAIN_UNKNOWN = re.compile(r"^'(\S+).*' is not imported(?: \(.*\))?\.$")
+
+
+def _line_kind(line: str) -> str:
+    if _PLAIN_UNKNOWN.match(line):
+        return "unknown"
+    kind = re.sub(r"'(\S+)[^']*'", r"\1", line)
+    kind = re.sub(r"\([^)]*\)", "", kind)
+    # Addresses, prefixes and numbers differ between lines of one kind.
+    return re.sub(r"[0-9a-fA-F:./]*[0-9][0-9a-fA-F:./]*", "#", kind)
+
+
+def bounded_lines(lines: list[str]) -> list[str]:
+    """``lines`` with at most a few of each kind, the rest counted and their
+    statements named."""
+    kept: list[str] = []
+    seen: dict[str, int] = {}
+    left: dict[str, list[str]] = {}
+    for line in lines:
+        kind = _line_kind(line)
+        seen[kind] = seen.get(kind, 0) + 1
+        if seen[kind] <= _LINES_OF_A_KIND:
+            kept.append(line)
+        else:
+            left.setdefault(kind, []).append(line)
+    for kind, rest in left.items():
+        if kind == "unknown":
+            words = dict.fromkeys(line[1:].split(" ", 1)[0].rstrip("'")[:40] for line in rest)
+            kept.append(
+                f"... and {len(rest)} more statement(s) not imported: {capped(list(words), 30)}."
+            )
+        else:
+            kept.append(f"... and {len(rest)} more line(s) like: {rest[0][:300]}")
+    return kept
+
+
+def overlaps_a_pool(start: str, end: str, pools: list[ImportedPool]) -> bool:
+    """Whether ``start``-``end`` shares an address with one of the address pools."""
+    low, high = ipaddress.ip_address(start), ipaddress.ip_address(end)
+    for pool in pools:
+        if pool.pool_type != "dynamic":
+            continue
+        first, last = ipaddress.ip_address(pool.start_ip), ipaddress.ip_address(pool.end_ip)
+        if first.version == low.version and first <= high and low <= last:
+            return True
+    return False
 
 
 def pd_problem(prefix: str | None, length: int | None, excluded: str | None) -> str | None:

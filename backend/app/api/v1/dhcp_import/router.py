@@ -706,7 +706,8 @@ async def isc_preview(
 ) -> PreviewOut:
     data = await _read_upload(file)
     try:
-        preview = parse_isc_config(data)
+        # Off the event loop: a large file is seconds of parsing.
+        preview = await asyncio.to_thread(parse_isc_config, data)
     except IscImportError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     await _attach_conflicts(

@@ -39,8 +39,10 @@ from .canonical import (
     ImportedReservation,
     ImportedScope,
     ImportPreview,
+    bounded_lines,
     capped,
     default_lease_warning,
+    overlaps_a_pool,
     pool_problem,
 )
 from .options import coerce_option_value, isc_option_to_canonical, normalise_mac
@@ -74,7 +76,10 @@ class _Tok:
     value: str = ""
 
 
-def _tokenize(text: str) -> list[_Tok]:
+def _tokenize(text: str, problems: list[str] | None = None) -> list[_Tok]:
+    """``problems`` collects what the file leaves open: dhcpd refuses such a
+    file, and what follows the opening is not read as it looks."""
+    problems = [] if problems is None else problems
     toks: list[_Tok] = []
     i, n = 0, len(text)
     while i < n:
@@ -94,6 +99,10 @@ def _tokenize(text: str) -> list[_Tok]:
             i += 2
             while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
                 i += 1
+            if i + 1 >= n:
+                problems.append(
+                    "The file ends inside a /* comment: everything after its start was not read."
+                )
             i += 2
             continue
         if c == '"':
@@ -106,6 +115,11 @@ def _tokenize(text: str) -> list[_Tok]:
                     continue
                 buf.append(text[i])
                 i += 1
+            if i >= n:
+                problems.append(
+                    "The file ends inside a quoted string: everything after its opening quote "
+                    "was not read. Check the file and import it again."
+                )
             i += 1  # closing quote
             toks.append(_Tok("str", "".join(buf)))
             continue
@@ -151,8 +165,9 @@ class _Stmt:
 _MAX_DEPTH = 32
 
 
-def _parse_block(toks: list[_Tok]) -> list[_Stmt]:
+def _parse_block(toks: list[_Tok], problems: list[str] | None = None) -> list[_Stmt]:
     """The statement tree. Iterative, and bounded in depth."""
+    problems = [] if problems is None else problems
     root: list[_Stmt] = []
     stack: list[list[_Stmt]] = [root]
     cur: list[_Tok] = []
@@ -177,10 +192,19 @@ def _parse_block(toks: list[_Tok]) -> list[_Stmt]:
             # A stray "}" at the top is skipped, so what follows is still read.
             if len(stack) > 1:
                 stack.pop()
+            else:
+                problems.append(
+                    "The file has a '}' that closes nothing: check what is declared around it."
+                )
         else:
             cur.append(t)
     if cur:
         stack[-1].append(_Stmt(parts=cur))
+    if len(stack) > 1:
+        problems.append(
+            f"The file ends with {len(stack) - 1} block(s) not closed: it may be cut off, and "
+            "what stands after a missing '}' is read as part of the block before it."
+        )
     return root
 
 
@@ -283,7 +307,7 @@ def _left_line(st: _Stmt) -> str:
     if keyword in ("if", "elsif", "else", "switch", "on"):
         # Say what the block held, so a rule inside it is not lost unnamed.
         inside = sorted({c.keyword for c in st.children or [] if c.keyword})
-        shown = _text(st) + (f" {{ {', '.join(inside)} }}" if inside else "")
+        shown = _text(st) + (f" {{ {capped(inside)} }}" if inside else "")
     why = _CONSEQUENCES.get(keyword)
     return f"'{shown}' is not imported" + (f": {why}" if why else "")
 
@@ -519,7 +543,7 @@ def _access(pool: _Frame | None, unknown_denied: str | None) -> _Access:
         if "unknown" in allow:
             choices.append("UNKNOWN")
         if not choices:
-            out.refused = f"{'; '.join(out.notes)}, and it allows no other client"
+            out.refused = f"{capped(out.notes, 3)}, and it allows no other client"
             return out
         out.class_restriction = choices[0]
         if len(choices) > 1:
@@ -533,11 +557,10 @@ def _access(pool: _Frame | None, unknown_denied: str | None) -> _Access:
         if len(need) > 1 or (held == "UNKNOWN" and required == "KNOWN"):
             out.refused = "its rules together allow no client"
         elif held is not None and held != required:
-            if required == "KNOWN":
-                out.notes.append(f"the pool cannot also be limited to {held!r}")
-                out.class_restriction = "KNOWN"
-            else:
-                out.refused = f"it cannot be limited to {held!r} and to unknown clients both"
+            # A pool holds one class. Either half alone would serve clients
+            # the file refuses.
+            who = "known" if required == "KNOWN" else "unknown"
+            out.refused = f"it cannot be limited to {held!r} and to {who} clients both"
         else:
             out.class_restriction = required
     name = out.class_restriction
@@ -1008,8 +1031,9 @@ def _build_scope(subnet: _Subnet, unstated: list[str]) -> ImportedScope:
     booting = _innermost(chain, "booting")
     if booting is False:
         subnet.notes[
-            "'deny booting' refuses every client here: the scope is imported disabled. Enable "
-            "it only if these clients should be answered."
+            "'deny booting' refuses every client here: a new scope is imported disabled "
+            "(an overwritten one keeps its state). Enable it only if these clients should "
+            "be answered."
         ] = None
     return ImportedScope(
         subnet_cidr=subnet.cidr,
@@ -1022,8 +1046,8 @@ def _build_scope(subnet: _Subnet, unstated: list[str]) -> ImportedScope:
     )
 
 
-def _add_range(found: _File, item: _Range, nets: _Networks) -> None:
-    """Put one ``range`` / ``prefix6`` on the scope that holds it."""
+def _add_range(found: _File, item: _Range, nets: _Networks) -> list[ImportedPool]:
+    """Put one ``range`` / ``prefix6`` on the scope that holds it; what was put."""
     subnet = item.subnet
     addresses = _range_addresses(item.stmt)
     if subnet is None:
@@ -1040,7 +1064,7 @@ def _add_range(found: _File, item: _Range, nets: _Networks) -> None:
                 else "it stands outside every subnet and shared network"
             )
             found.warnings.append(f"'{_text(item.stmt)}' not imported: {where}.")
-            return
+            return []
     scope = subnet.scope
     assert scope is not None
     chain = subnet.frame.chain()
@@ -1051,16 +1075,16 @@ def _add_range(found: _File, item: _Range, nets: _Networks) -> None:
             subnet.notes[
                 f"'{_text(item.stmt)}' not imported: add the prefix delegation pool by hand."
             ] = None
-            return
+            return []
     else:
         pool = _range_to_pool(item.stmt)
         if pool is None:
             subnet.notes[_no_address_warning(item.stmt)] = None
-            return
+            return []
         problem = pool_problem(pool.start_ip, pool.end_ip, subnet.cidr)
         if problem is not None:
             subnet.notes[f"Range {pool.start_ip} {pool.end_ip} not imported: {problem}."] = None
-            return
+            return []
         pools = [pool]
     name = pools[0].pd_prefix or f"{pools[0].start_ip} - {pools[0].end_ip}"
 
@@ -1069,17 +1093,31 @@ def _add_range(found: _File, item: _Range, nets: _Networks) -> None:
     own = [f for f in item.frame.chain() if f not in chain and f.parent is not None]
     if _innermost(own, "booting") is False:
         subnet.notes[f"Pool {name} not imported: 'deny booting' refuses its clients."] = None
-        return
-    denied = _innermost(chain, "unknown_clients")
+        return []
+    # A pool's own word (``boot-unknown-clients``), or that of a group around
+    # it, is more specific than the subnet's.
+    denied = _innermost(chain + own, "unknown_clients")
     unknown_denied = denied[1] if denied is not None and not denied[0] else None
     access = _access(item.pool, unknown_denied)
     if access.refused:
         subnet.notes[
             f"Pool {name} not imported: {access.refused}. No client gets an address from it."
         ] = None
-        return
+        return []
     for note in access.notes:
         subnet.notes[f"Pool {name}: {note}."] = None
+    if item.stmt.keyword != "prefix6" and "temporary" in _words(item.stmt):
+        # A single address names the prefix that temporary addresses come from
+        # (dhcpd.conf(5)), and Kea refuses its whole configuration for two
+        # address pools that overlap.
+        why = None
+        if len(_range_addresses(item.stmt)) == 1 and "/" not in _range_addresses(item.stmt)[0]:
+            why = "it names no range of addresses"
+        elif any(overlaps_a_pool(p.start_ip, p.end_ip, scope.pools) for p in pools):
+            why = "it overlaps another pool of the subnet"
+        if why:
+            subnet.notes[f"Temporary pool {name} not imported: {why}."] = None
+            return []
     restriction = access.class_restriction
     if restriction == "KNOWN":
         subnet.known_pools.append(name)
@@ -1092,9 +1130,14 @@ def _add_range(found: _File, item: _Range, nets: _Networks) -> None:
             "name. Create it, or take the restriction off the pool, before you retire dhcpd."
         ] = None
     if unknown_denied:
+        where = (
+            f"pool {name} is"
+            if _innermost(own, "unknown_clients") is not None
+            else "the pools of this subnet are"
+        )
         subnet.notes[
-            f"'{unknown_denied}' has no setting of its own: the pools of this subnet are "
-            "limited to Kea's class KNOWN. Limit any pool you add the same way."
+            f"'{unknown_denied}' has no setting of its own: {where} limited to Kea's class "
+            "KNOWN. Limit any pool you add the same way."
         ] = None
 
     if item.stmt.keyword != "prefix6":
@@ -1124,6 +1167,7 @@ def _add_range(found: _File, item: _Range, nets: _Networks) -> None:
         imported.class_restriction = restriction
         imported.options = dict(options)
         scope.pools.append(imported)
+    return pools
 
 
 def _known_notes(subnet: _Subnet, unreserved: list[str], elsewhere: bool) -> None:
@@ -1194,7 +1238,7 @@ def parse_isc_config(data: bytes) -> ImportPreview:
     found = _File()
     _walk(
         found,
-        _parse_block(_tokenize(text)),
+        _parse_block(_tokenize(text, found.warnings), found.warnings),
         found.top,
         subnet=None,
         shared=None,
@@ -1207,8 +1251,15 @@ def parse_isc_config(data: bytes) -> ImportPreview:
         subnet.scope = _build_scope(subnet, unstated)
     scopes = [s.scope for s in found.subnets if s.scope is not None]
     nets = _Networks(found.subnets)
-    for item in found.ranges:
-        _add_range(found, item, nets)
+    # Temporary ranges are placed last, so one that overlaps an ordinary range
+    # gives way; the pools then stand in the order of the file.
+    position: dict[int, int] = {}
+    ranges = sorted(enumerate(found.ranges), key=lambda r: "temporary" in _words(r[1].stmt))
+    for index, item in ranges:
+        for added in _add_range(found, item, nets):
+            position[id(added)] = index
+    for scope in scopes:
+        scope.pools.sort(key=lambda p: position[id(p)])
 
     hosts = _HostResults()
     for host in found.hosts:
@@ -1224,7 +1275,7 @@ def parse_isc_config(data: bytes) -> ImportPreview:
         subnet.notes.update(dict.fromkeys(lines.render()))
     for subnet in found.subnets:
         assert subnet.scope is not None
-        subnet.scope.parse_warnings = list(subnet.notes)
+        subnet.scope.parse_warnings = bounded_lines(list(subnet.notes))
 
     warnings = found.warnings + hosts.top.render()
     if hosts.unattached:
@@ -1270,7 +1321,7 @@ def parse_isc_config(data: bytes) -> ImportPreview:
         scopes=scopes,
         client_classes=list(client_classes.values()),
         conflicts=[],
-        warnings=sorted(set(warnings)),
+        warnings=bounded_lines(sorted(set(warnings))),
         unsupported=sorted(found.unsupported),
         total_pools=sum(len(s.pools) for s in scopes),
         total_reservations=sum(len(s.reservations) for s in scopes),
