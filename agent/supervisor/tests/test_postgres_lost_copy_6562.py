@@ -147,11 +147,12 @@ class World:
         other copy; else the pod waits."""
         node = self.volume_on(copy)
         placed = self._is_ready(node) and node not in self.running().values()
+        ready = {"type": "Ready", "status": str(placed)}
         pod = self._put(
             f"{NS}/pods/{_name(copy)}",
             labels={"cnpg.io/cluster": DB, "cnpg.io/instanceName": _name(copy)},
             spec={"nodeName": node} if placed else {},
-            status={"phase": "Running" if placed else "Pending"},
+            status={"phase": "Running" if placed else "Pending", "conditions": [ready]},
         )
         pod["metadata"]["ownerReferences"] = [{"kind": "Cluster", "name": DB, "controller": True}]
 
@@ -191,6 +192,12 @@ class World:
         path = f"{JOBS}/{_name(copy)}-join"
         self._put(path, labels=labels | {"cnpg.io/jobRole": "join"}, status=done)
 
+    def made(self, copy: int, node: str) -> None:
+        """Its Job has run, there."""
+        self._claim(copy, node, "initializing")
+        self.job(copy, finished=True)
+        self.operator()
+
     # What happens to them.
 
     def later(self, seconds: float) -> None:
@@ -213,7 +220,7 @@ class World:
         self._node(node, "True")
         for pod in self.pods().values():
             if pod["spec"].get("nodeName") == node:
-                pod["status"]["phase"] = leaves
+                pod["status"] = {"phase": leaves}
                 self._changed(pod)
 
     def back(self, node: str, *, old_pod_ends: bool = True) -> None:
@@ -509,11 +516,97 @@ def test_the_copy_jobs_of_the_lost_copy_go_first(world: World, finished: bool) -
     assert world.writes[:2] == ["DELETE 2-join", "PATCH 2"]
     assert sorted(world.running()) == [1, 3]
     assert sorted(world.jobs()) == [3]  # of a live copy: the operator's own
-    world.back("member-1")
+    assert world.notes(2)[SET_ASIDE] == ("ready" if finished else "initializing")
+
+
+def _lose_a_half_made_copy(world: World) -> None:
+    """A replacement joins, and its node is lost while its copy is being made. Then a
+    live node reboots: that is what sets the lost one aside."""
+    del world.objects[f"{NS}/pods/{_name(2)}"]
+    world._claim(2, NODES[2], "initializing")
+    world.job(2, finished=False)
+    world.lose(NODES[2])
+    world.later(postgres_lost_copy.LOST_AFTER_S)
+    world.reboot(NODES[3])
+    assert _pass(world).events == ["lost_copy_set_aside"]
+    assert world.notes(2) == {STATUS: "detached", SET_ASIDE: "initializing"}
+    assert (sorted(world.running()), world.jobs()) == ([1, 3], {})
+    world.writes.clear()
+
+
+def test_a_copy_that_was_being_made_is_made_anew(world: World) -> None:
+    """Its Job is gone, so nobody would finish it. Given back as it was, it would hold up
+    the live copy whose node reboots now, because that one has the higher number."""
+    _lose_a_half_made_copy(world)
+    world.back(NODES[2])
+    assert _pass(world).lines == []
+    world.reboot(NODES[3])
+    assert _pass(world).events == ["half_made_copy_deleted"]
+    assert world.writes == ["DELETE 2"]
+    assert sorted(world.running()) == [1, 3]
+    assert (world.notes(2), sorted(world.jobs())) == ({STATUS: "initializing"}, [2])
+    world.made(2, NODES[2])
+    assert world.running() == NODES
+    assert _pass(world).lines == []
+
+
+@pytest.mark.parametrize("because", ["a pod uses it", "no primary", "not Ready", "it goes"])
+def test_a_half_made_copy_stays_aside(world: World, because: str) -> None:
+    """While it may still be written to, or be a whole one that nobody heard of when the
+    primary is away. It holds nobody up meanwhile."""
+    _lose_a_half_made_copy(world)
+    world.back(NODES[2])
     world.later(postgres_lost_copy.BACK_AFTER_S)
-    _pass(world)
-    # A half-made copy is not taken for a whole one.
-    assert world.notes(2) == {STATUS: "ready" if finished else "initializing"}
+    primary = f"{NS}/pods/{_name(1)}"
+    its_job = f"{NS}/pods/{_name(2)}-join-x7k2p"
+    before = json.dumps(world.objects[primary])
+    if because == "a pod uses it":
+        volume = {"persistentVolumeClaim": {"claimName": _name(2)}}
+        world._put(its_job, spec={"nodeName": NODES[2], "volumes": [{"name": "x"}, volume]})
+    elif because == "no primary":
+        del world.objects[primary]
+    elif because == "not Ready":
+        world.objects[primary]["status"]["conditions"][0]["status"] = "False"
+    else:
+        world.mark(1)
+    log = Log()
+    postgres_lost_copy.let_the_live_copies_start(log, world.now)
+    assert (log.lines, world.writes) == ([], [])
+    world.objects.pop(its_job, None)
+    world.objects[primary] = json.loads(before)
+    assert _pass(world).events == ["half_made_copy_deleted"]
+
+
+def test_a_copy_is_whole_once_its_job_has_finished(world: World) -> None:
+    """The operator was away, on the lost node, before it could say so on the claim."""
+    del world.objects[f"{NS}/pods/{_name(2)}"]
+    world.notes(2)[STATUS] = "initializing"
+    world.job(2, finished=True)
+    _set_aside(world)
+    volume = world.claims()[2]["spec"]["volumeName"]
+    assert world.notes(2) == {STATUS: "detached", SET_ASIDE: "ready"}
+    world.back(NODES[2])
+    world.later(postgres_lost_copy.BACK_AFTER_S)
+    assert _pass(world).events == ["copy_taken_back"]
+    assert world.running() == NODES
+    assert world.claims()[2]["spec"]["volumeName"] == volume
+
+
+def test_a_claim_without_a_status_is_not_taken_for_a_whole_copy(world: World) -> None:
+    del world.notes(2)[STATUS]
+    _set_aside(world)
+    assert world.notes(2) == {STATUS: "detached", SET_ASIDE: "initializing"}
+
+
+def test_a_note_that_was_left_on_a_copy_in_use_says_nothing(world: World) -> None:
+    """Somebody has marked the claim ready by hand, and left the note."""
+    world.notes(2)[SET_ASIDE] = "initializing"
+    world.later(postgres_lost_copy.BACK_AFTER_S)
+    world.reboot(NODES[3])
+    assert _pass(world).lines == [] and world.writes == []
+    assert world.running() == NODES
+    _set_aside(world)
+    assert world.notes(2) == {STATUS: "detached", SET_ASIDE: "ready"}
 
 
 @pytest.mark.parametrize(

@@ -692,12 +692,16 @@ the reference topologies are in
     (`supervisor.postgres.lost_copy_set_aside`): its volume claim gets
     CloudNativePG's status `detached` and the note
     `spatiumddi.org/set-aside`, and its pod loses its owner. The operator
-    goes on without the copy and makes no other one in its place. No volume
+    goes on without the copy and makes no other one in its place. No copy
     is deleted, and the pod is not removed by force, so a copy that still
     runs on a node that is only cut off keeps its volume to itself. When the
     node has been Ready for a minute and that pod is gone, the claim gets its
     status back and the copy goes on with its own data
-    (`supervisor.postgres.copy_taken_back`). An outage alone changes
+    (`supervisor.postgres.copy_taken_back`). A copy that was still being made
+    when its node was lost is not whole, and its Job went when it was set
+    aside: its claim is deleted then, while the primary is Ready, and the
+    operator makes the copy anew
+    (`supervisor.postgres.half_made_copy_deleted`). An outage alone changes
     nothing, and neither does a reboot. The primary's copy is never set
     aside: when its node is lost, the operator first makes another copy the
     primary. Each control-plane member's supervisor looks for this in its

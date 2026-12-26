@@ -20,8 +20,11 @@ So, as soon as a live node waits for its copy, the lost one is set aside:
   removed by force: it stays until the node is back and has stopped it, and until
   then the copy is not started again. No two ever run on one volume.
 
-No volume and no claim is deleted. Once the node is back the claim gets its former
-status, and the copy goes on with the data it has.
+No copy is deleted. Once the node is back the claim gets its former status, and the copy
+goes on with the data it has. Only one that was still being made is not a copy yet, and
+its Job is gone. Given back as it was it would hold up every copy with a higher number,
+until the repair of #6325 takes it away five minutes later. So its claim is deleted once
+the node is back, and the operator makes the copy anew.
 
 The primary's copy is never set aside. When its node is lost the operator makes
 another copy the primary first, and picks the one that is furthest ahead.
@@ -48,6 +51,7 @@ _ITS = "?labelSelector=" + quote(f"cnpg.io/cluster={_DATABASE}")
 
 _STATUS = "cnpg.io/pvcStatus"
 _READY = "ready"
+_INITIALIZING = "initializing"  # until the Job that makes the copy has finished
 _DETACHED = "detached"
 # On the claim of a copy that is set aside: the status it had before.
 SET_ASIDE = "spatiumddi.org/set-aside"
@@ -75,6 +79,26 @@ def _over(pod: dict | None) -> bool:
     """No pod, or one that has ended, as a reboot may leave it: that one never runs
     again, the operator has to make the next."""
     return pod is None or (pod.get("status") or {}).get("phase") in ("Succeeded", "Failed")
+
+
+def _set_aside_as(claims: list[dict]) -> str:
+    """The status that a copy had before it was set aside; "" when it is in use, whatever
+    note was left on its claim."""
+    for claim in claims:
+        noted = _annotations(claim)
+        if noted.get(_STATUS) == _DETACHED and noted.get(SET_ASIDE):
+            return str(noted[SET_ASIDE])
+    return ""
+
+
+def _has_a_pod(claims: list[dict], pods: dict[str, dict]) -> bool:
+    """One of the copy's own, or of a Job."""
+    names = {claim["metadata"]["name"] for claim in claims}
+    return any(
+        (volume.get("persistentVolumeClaim") or {}).get("claimName") in names
+        for pod in pods.values()
+        for volume in pod["spec"].get("volumes") or []
+    )
 
 
 def _nodes(now: datetime) -> dict[str, tuple[bool, float]]:
@@ -148,7 +172,7 @@ def _patch(path: str, obj: dict, change: dict) -> bool:
 def _set_aside(copy: str, claims: list[dict], pod: dict | None) -> bool:
     """Whether there was something left to do. The claims go before the pod: a copy
     without a pod whose claim is still ready is one the operator starts."""
-    done = False
+    done = made = False
     in_use = [claim for claim in claims if _annotations(claim).get(_STATUS) != _DETACHED]
     if in_use:
         # A finished copy Job would have the operator mark the claim ready again,
@@ -156,14 +180,15 @@ def _set_aside(copy: str, claims: list[dict], pod: dict | None) -> bool:
         for job in k8s_api._get_items(_JOBS + _ITS):
             meta = job["metadata"]
             if (meta.get("labels") or {}).get("cnpg.io/instanceName") == copy and not _going(job):
+                made |= k8s_api._job_finished(job)
                 k8s_api._delete_exact(
                     f"{_JOBS}/{quote(meta['name'])}",
                     {"uid": meta["uid"]},
                     propagationPolicy="Background",
                 )
     for claim in in_use:
-        noted = _annotations(claim)
-        before = noted.get(SET_ASIDE) or noted.get(_STATUS) or "initializing"
+        # As the operator has it: ready once the Job has finished, and no status is this one.
+        before = _READY if made else _annotations(claim).get(_STATUS) or _INITIALIZING
         if not _patch(_CLAIMS, claim, {"annotations": {_STATUS: _DETACHED, SET_ASIDE: before}}):
             return done
         done = True
@@ -174,6 +199,23 @@ def _set_aside(copy: str, claims: list[dict], pod: dict | None) -> bool:
         k8s_api._delete_exact(f"{_PODS}/{quote(copy)}", {"uid": pod["metadata"]["uid"]})
         done = True
     return done
+
+
+def _make_anew(claims: list[dict], pods: dict[str, dict], primaries: set[str]) -> bool:
+    """A copy that was never finished: the operator makes another one once its claim is
+    gone. Not while a pod still uses that, and not while the primary is away, which the
+    copy was made from: it may have been finished without anybody hearing of it."""
+    there = {name for name in primaries & set(pods) if not _going(pods[name])}
+    if (
+        _has_a_pod(claims, pods)
+        or there != primaries
+        or not all(k8s_api._is_ready_instance(pods[name]) for name in there)
+    ):
+        return False
+    for claim in claims:
+        meta = claim["metadata"]
+        k8s_api._delete_exact(f"{_CLAIMS}/{quote(meta['name'])}", meta)
+    return True
 
 
 def _take_back(claims: list[dict]) -> bool:
@@ -194,7 +236,7 @@ def _pass(log: Any, now: datetime) -> None:
     if len(copies) < 2:
         return
     pods = {pod["metadata"]["name"]: pod for pod in k8s_api._get_items(_PODS + _ITS)}
-    aside = [c for c, claims in copies.items() if any(SET_ASIDE in _annotations(x) for x in claims)]
+    aside = {copy: was for copy, claims in copies.items() if (was := _set_aside_as(claims))}
     waiting = [
         copy
         for copy, claims in copies.items()
@@ -224,8 +266,17 @@ def _pass(log: Any, now: datetime) -> None:
     if not primaries:
         return
     for copy in back:
-        if _take_back(copies[copy]):
-            log.info("supervisor.postgres.copy_taken_back", copy=copy, node=min(where[copy]))
+        node = min(where[copy])
+        if aside[copy] != _INITIALIZING:
+            if _take_back(copies[copy]):
+                log.info("supervisor.postgres.copy_taken_back", copy=copy, node=node)
+        elif _make_anew(copies[copy], pods, primaries):
+            log.info(
+                "supervisor.postgres.half_made_copy_deleted",
+                copy=copy,
+                node=node,
+                reason="its node was lost while it was being made; the operator makes it anew",
+            )
     for copy in sorted(set(lost) - primaries):
         if _set_aside(copy, copies[copy], pods.get(copy)):
             log.warning(

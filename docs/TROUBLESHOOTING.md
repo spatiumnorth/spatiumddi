@@ -678,8 +678,10 @@ kubectl -n spatium get cluster spatium-control-spatiumddi-postgresql \
 On an appliance the supervisor sees to this by itself (#6562). Once the node has
 been `NotReady` for five minutes and a live node waits for its copy, it sets the
 lost copy aside (`supervisor.postgres.lost_copy_set_aside`), and the others start.
-No volume is deleted. When the node has been back for a minute, the copy starts again
-on its own volume (`supervisor.postgres.copy_taken_back`) and catches up.
+No copy is deleted. When the node has been back for a minute, the copy starts again
+on its own volume (`supervisor.postgres.copy_taken_back`) and catches up. One that was
+still being made when its node was lost was never finished: its volume claim is deleted
+then, and the operator makes the copy anew (`supervisor.postgres.half_made_copy_deleted`).
 
 To do the same by hand, on an older release or on your own Kubernetes:
 
@@ -697,6 +699,10 @@ And once the node is back and that pod is gone:
 kubectl -n spatium annotate pvc $N --overwrite \
   cnpg.io/pvcStatus=ready spatiumddi.org/set-aside-
 ```
+
+If `cnpg.io/pvcStatus` on that claim read `initializing` at the start, the copy was still
+being made. Delete the Job `$N-join` as well then. Once the node is back and no pod uses
+the claim, delete the claim instead of marking it `ready`.
 
 - **Do not remove the pod by force and leave it at that.** The operator makes it
   again, it waits for the lost node, and the copies with a higher number than its
