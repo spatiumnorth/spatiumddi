@@ -165,10 +165,10 @@
           "match": "KUBECONFORM_VERSION:-{version}",
           "count": 1
         },
-        { "path": ".github/workflows/ci.yml", "match": "kubeconform-schemas-{version}-", "count": 1 }
+        { "path": ".github/workflows/ci.yml", "match": "kubeconform-schemas-{version}-", "count": 2 }
       ],
       "upstream": { "kind": "github-release", "repo": "yannh/kubeconform" },
-      "note": "The ci.yml occurrence is the schema cache key, which embeds both this version and kubeconform-k8s-target. Bumping either without the key is a stale-cache bug, so both are asserted against it."
+      "note": "The ci.yml occurrences are the schema cache key and its restore prefix, which embed both this version and kubeconform-k8s-target. Bumping either without the key is a stale-cache bug, so both are asserted against it."
     },
 
     "kubeconform-k8s-target": {
@@ -179,7 +179,7 @@
           "match": "K8S_VERSION:-{version}",
           "count": 1
         },
-        { "path": ".github/workflows/ci.yml", "match": "-k8s-{version}-", "count": 1 }
+        { "path": ".github/workflows/ci.yml", "match": "-k8s-{version}-", "count": 2 }
       ],
       "upstream": { "kind": "none" },
       "note": "The Kubernetes API version `make charts-lint` validates against. Lock-stepped to k3s above -- validating against a Kubernetes the appliance does not run is how a chart that renders in CI fails on the box (#974)."

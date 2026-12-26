@@ -1038,6 +1038,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/kubeconform-schemas
           key: kubeconform-schemas-v0.8.0-k8s-1.36.0-${{ hashFiles('.github/scripts/charts-render-check.sh') }}
+          # A merge-queue run may read only the caches of its own ref and of main,
+          # and main's script has another hash than a release branch's.
+          restore-keys: kubeconform-schemas-v0.8.0-k8s-1.36.0-
 
       - name: Lint, render and validate both charts
         env:

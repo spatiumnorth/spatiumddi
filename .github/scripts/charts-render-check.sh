@@ -162,17 +162,40 @@ mkdir -p "$KUBECONFORM_CACHE"
 # Word-split on purpose (simple flags only).
 POSTURE_ARGS=""
 
-# A custom resource is looked up in the default location first, and that 404 is
-# never cached, so every run still asks GitHub raw and now and then gets an
-# error back. Only such a download failure is tried again; a finding is not.
-schema_check() { # file
+# kubeconform asks the schema locations in turn, and a "not found" is never
+# cached: with both locations given, every custom resource asks GitHub raw again
+# on every run, cache or not. So a render is split by API group and each half
+# asks only the location that has it. The split copies the text, so -strict
+# still sees a repeated key.
+split_by_group() { # file builtin-out custom-out
+    python3 - "$@" <<'PY'
+import re
+import sys
+
+source, builtin, custom = sys.argv[1:]
+halves = {builtin: [], custom: []}
+for doc in re.split(r"(?m)^---.*\n", open(source, encoding="utf-8").read()):
+    found = re.search(r"(?m)^apiVersion:\s*[\"']?([^\s\"']+)", doc)
+    group = found.group(1).rpartition("/")[0] if found else ""
+    # Kubernetes' own groups: "", apps, batch, ... and *.k8s.io. A document
+    # without an apiVersion goes there too, and is refused.
+    own = "." not in group or group.endswith(".k8s.io")
+    halves[builtin if own else custom].append(doc)
+for path, docs in halves.items():
+    with open(path, "w", encoding="utf-8") as out:
+        out.write("---\n".join(["", *docs]))
+PY
+}
+
+# A download can still fail when a schema is not in the cache yet. Only such a
+# failure is tried again; a finding is not.
+schema_check_half() { # file schema-location
     local out rc try
     for try in 1 2 3; do
         rc=0
         out="$(kubeconform -strict -summary \
             -kubernetes-version "$K8S_VERSION" \
-            -schema-location default \
-            -schema-location "$CRD_SCHEMAS" \
+            -schema-location "$2" \
             -skip CustomResourceDefinition,Route,SecurityContextConstraints \
             -cache "$KUBECONFORM_CACHE" \
             "$1" 2>&1)" || rc=$?
@@ -182,6 +205,18 @@ schema_check() { # file
         sleep $((try * 10))
     done
     printf '%s\n' "$out"
+    return "$rc"
+}
+
+schema_check() { # file
+    local name dir="$OUT/.by-group" rc=0
+    name="$(basename "$1" .yaml)"
+    mkdir -p "$dir"
+    split_by_group "$1" "$dir/$name.builtin.yaml" "$dir/$name.custom.yaml" || return 1
+    schema_check_half "$dir/$name.builtin.yaml" default || rc=1
+    if grep -q '^kind:' "$dir/$name.custom.yaml"; then
+        schema_check_half "$dir/$name.custom.yaml" "$CRD_SCHEMAS" || rc=1
+    fi
     return "$rc"
 }
 
