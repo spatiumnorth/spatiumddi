@@ -419,7 +419,79 @@ describe("AI provider dialog", () => {
   });
 });
 
+describe("PAN-OS keygen test", () => {
+  // The test mints a key and puts it in the form itself: that change is the
+  // test's own, so its answer stays.
+  async function keygen() {
+    h.rows = [{ ...BASE, api_key_present: true }];
+    open(<PanosPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    fireEvent.click(await screen.findByRole("radio", { name: /username/i }));
+    type(fieldInput("Username"), "spatiumddi");
+    type(fieldInput("Password"), "secret");
+    // The keygen hint names the button too, so ask for the button itself.
+    fireEvent.click(screen.getByRole("button", { name: /^test connection$/i }));
+    await waitFor(() => expect(h.test).toHaveBeenCalled());
+  }
+
+  it("keeps the answer when the minted key lands in the form", async () => {
+    h.test.mockResolvedValue({ ...PASSED, api_key: "minted-key" });
+    await keygen();
+    expect(await screen.findByText(/reachable, all good/)).toBeTruthy();
+    expect(screen.getByDisplayValue("minted-key")).toBeTruthy();
+    type(screen.getByDisplayValue("192.0.2.40"), "192.0.2.99");
+    expect(answer()).toBeNull();
+  });
+
+  it("hides it when the host was edited while the keygen ran", async () => {
+    let resolve: (v: unknown) => void = () => {};
+    h.test.mockImplementation(() => new Promise((r) => (resolve = r)));
+    await keygen();
+    type(screen.getByDisplayValue("192.0.2.40"), "192.0.2.99");
+    await act(async () => resolve({ ...PASSED, api_key: "minted-key" }));
+    expect(screen.getByDisplayValue("minted-key")).toBeTruthy();
+    expect(answer()).toBeNull();
+  });
+});
+
+describe("DNS stored-credential test", () => {
+  it("drops the answer when the host changes", async () => {
+    const server = {
+      id: "s2",
+      name: "lab",
+      driver: "technitium_api",
+      host: "192.0.2.50",
+      port: 5380,
+      api_port: null,
+      roles: [],
+      notes: "",
+      is_enabled: true,
+      has_credentials: true,
+    };
+    h.rows = [server];
+    h.test.mockResolvedValue(PASSED);
+    open(
+      <ServerModal groupId="g1" server={server as never} onClose={() => {}} />,
+    );
+    await pressAndSee();
+    type(screen.getByDisplayValue("192.0.2.50"), "192.0.2.51");
+    expect(answer()).toBeNull();
+  });
+});
+
 describe("import forms", () => {
+  it("Technitium drops the answer when the token changes", async () => {
+    h.test.mockResolvedValue({ zone_count: 7, importable_zone_count: 7 });
+    open(<DNSImportPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: /technitium/i }));
+    type(screen.getByLabelText("API URL"), "http://dns.example:5380");
+    fillSecrets("token");
+    fireEvent.click(screen.getByText(/^test connection$/i));
+    expect(await screen.findByText(/7 zones found/)).toBeTruthy();
+    fillSecrets("another");
+    expect(screen.queryByText(/7 zones found/)).toBeNull();
+  });
+
   it("NetBox drops a failed test's message when the token changes", async () => {
     h.test.mockRejectedValue(new Error("reachable, all good? no: refused"));
     open(<NetBoxImportPage />);
