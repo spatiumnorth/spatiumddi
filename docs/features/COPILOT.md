@@ -66,9 +66,10 @@ The per-category bullets below are a representative tour, not an exhaustive enum
 - **Scope rules in the system prompt** — Copilot is explicitly *not* a general-purpose coding assistant; refuses code-generation requests outside narrow platform-config contexts
 - **Audit everything** — every tool call, every Apply, every chat turn writes through to the append-only audit log
 
-## Token / cost observability + per-user caps
+## Token / cost observability
 
-- Per-request usage tracked in `ai_chat_message`; pricing table covers the major hosted models; per-user daily token + cost caps; AI usage card on Platform Insights aggregates the last 7 days by provider + model
+- Per-request usage tracked in `ai_chat_message`; pricing table covers the major hosted models; AI usage card on Platform Insights aggregates the last 7 days by provider + model
+- **Per-user daily caps cannot be set yet** — the chat answers 429 once a user's tokens or cost since UTC midnight reach a cap, but the two caps (`ai_per_user_daily_token_cap` and `ai_per_user_daily_cost_cap_usd` on the platform settings row) are empty on a new install, and no page, API route, Copilot tool or environment variable writes them. No user is capped
 - **Daily digest** — optional Operator Copilot summary, fired daily at 08:00 UTC as an `info` event of resource type `ai.digest` to the enabled audit-forward targets (syslog, webhook or SMTP) whose own minimum severity and resource type filters accept it; a target set to `warn` or above, or one whose resource types leave out `ai.digest`, never receives it
 
 ## Self-host with Ollama in five minutes

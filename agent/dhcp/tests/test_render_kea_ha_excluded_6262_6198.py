@@ -103,13 +103,10 @@ def test_load_balancing_shares_only_what_is_served(restriction: dict) -> None:
     assert _rendered(_bundle(pools, "load-balancing", "kea-2")) == primary
 
     first, second, shared = _owned(primary)
-    assert first | second | shared == SERVED
-    # A part of one address cannot be cut, and stays on both.
-    assert shared == {_ip(190)}
-    assert abs(len(first) - len(second)) <= 4  # at most one per part
-    if restriction:
-        lone = next(p for p in primary if "client-classes" not in p)
-        assert lone["client-class"] == "phones"
+    assert first | second == SERVED
+    # The part of one address (.190) goes to one of the two too (#6410).
+    assert shared == set()
+    assert abs(len(first) - len(second)) <= 1
 
 
 @pytest.mark.parametrize("mode", ["load-balancing", "hot-standby"])

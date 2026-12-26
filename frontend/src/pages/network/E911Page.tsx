@@ -459,6 +459,7 @@ function LocationsTab({ canQuery }: { canQuery: boolean }) {
       <Pager
         page={page}
         total={query.data?.total ?? 0}
+        answered={query.data !== undefined && !query.isFetching}
         pageSize={PAGE_SIZE}
         onChange={setPage}
       />
@@ -1076,6 +1077,7 @@ function BindingsTab({ canQuery }: { canQuery: boolean }) {
       <Pager
         page={page}
         total={query.data?.total ?? 0}
+        answered={query.data !== undefined && !query.isFetching}
         pageSize={PAGE_SIZE}
         onChange={setPage}
       />
@@ -1447,6 +1449,7 @@ function TrailTab({ canQuery }: { canQuery: boolean }) {
       <Pager
         page={page}
         total={query.data?.total ?? 0}
+        answered={query.data !== undefined && !query.isFetching}
         pageSize={PAGE_SIZE}
         onChange={setPage}
       />

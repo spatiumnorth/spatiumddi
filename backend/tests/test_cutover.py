@@ -13,20 +13,26 @@ Everything talks to fakes: no Windows box, no WinRM, no live DNS.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.crypto import encrypt_dict
+from app.core.security import create_access_token
+from app.drivers.dhcp import windows as windows_mod
 from app.drivers.dns.base import RecordData
 from app.drivers.dns.windows import PulledRecords
 from app.models.auth import User
 from app.models.cutover import CutoverItem, CutoverPlan
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPServerGroup, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSZone
+from app.models.feature_module import FeatureModule
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.services.cutover import leases as leases_mod
 from app.services.cutover import parity as parity_mod
@@ -84,6 +90,9 @@ class _FakeDHCPDriver:
         return list(self._scopes)
 
     async def get_leases(self, server: Any) -> list[dict[str, Any]]:
+        return list(self._leases)
+
+    async def get_scope_leases(self, server: Any, scope_id: str) -> list[dict[str, Any]]:
         return list(self._leases)
 
     async def set_scope_state(self, server: Any, scope_id: str, *, active: bool) -> None:
@@ -710,7 +719,7 @@ async def test_lease_handover_classifies_every_lease(
         leases=[
             # Carried across.
             {"ip_address": "10.20.0.60", "mac_address": "22:22:22:22:22:22", "hostname": "laptop"},
-            # Outside the managed scope's subnet — belongs to another scope.
+            # In the Windows scope but outside the managed subnet.
             {"ip_address": "192.168.5.10", "mac_address": "33:33:33:33:33:33", "hostname": "far"},
             # MAC already reserved to a DIFFERENT address on this scope.
             {"ip_address": "10.20.0.70", "mac_address": "11:11:11:11:11:11", "hostname": "dup"},
@@ -1474,3 +1483,137 @@ async def test_rollback_commits_before_reactivating_windows(
     assert scope.is_active is False
     assert item.stage == "rolled_back"
     assert item.cut_over_at is None
+
+
+# ── #6193 — the handover reads the item's scope only ───────────────────
+
+
+class _TwoScopeWindows:
+    """Answers the driver's lease scripts for a server holding two scopes."""
+
+    SCOPES = {
+        "10.20.0.0": [("10.20.0.60", "22-22-22-22-22-22"), ("10.20.1.9", "55-55-55-55-55-55")],
+        "10.30.0.0": [("10.30.0.10", "33-33-33-33-33-33"), ("10.30.0.11", "44-44-44-44-44-44")],
+    }
+
+    def __call__(self, server: Any, creds: Any, script: str, **_kw: Any) -> str:
+        wanted = [s for s in self.SCOPES if f"$sid = '{s}'" in script]
+        if not wanted:
+            if "$scopes = Get-DhcpServerv4Scope" not in script:
+                raise RuntimeError("winrm exit=1: no such scope")
+            wanted = list(self.SCOPES)
+        return json.dumps(
+            [
+                {"IPAddress": ip, "ClientId": mac, "HostName": None, "AddressState": "Active"}
+                for s in wanted
+                for ip, mac in self.SCOPES[s]
+            ]
+        )
+
+
+async def test_lease_handover_lists_and_counts_only_the_items_scope(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A /23 Windows scope onto a /24 managed subnet: the lease outside the
+    subnet is told, and the other scope's leases appear nowhere."""
+    monkeypatch.setattr(windows_mod, "_run_ps", _TwoScopeWindows())
+    db_session.add(FeatureModule(id="migration.cutover", enabled=True))
+    user = await _user(db_session)
+    _group, source, scope, _subnet = await _dhcp_side(db_session)
+    source.credentials_encrypted = encrypt_dict({"username": "u", "password": "p"})
+    plan, item = await _plan_with_item(
+        db_session,
+        kind="dhcp_scope",
+        source_ref="10.20.0.0",
+        user=user,
+        source_dhcp=source,
+        scope=scope,
+    )
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    base = f"/api/v1/migration/cutover/plans/{plan.id}/items/{item.id}/lease-handover"
+
+    res = await client.post(f"{base}/preview", headers=headers)
+    assert res.status_code == 200, res.text
+    preview = res.json()
+    assert [e["ip_address"] for e in preview["entries"]] == ["10.20.0.60", "10.20.1.9"]
+    assert (preview["create_count"], preview["skip_count"]) == (1, 1)
+    assert any("outside the managed scope's subnet" in w for w in preview["warnings"])
+
+    res = await client.post(f"{base}/commit", headers=headers, json={"entries": preview["entries"]})
+    assert res.status_code == 200, res.text
+    done = res.json()
+    assert (done["created"], done["skipped"], done["failed"]) == (1, 1, 0)
+    assert done["scope_cidr"] == "10.20.0.0/24"
+    assert any("1 lease(s) are outside" in w for w in done["warnings"])
+
+
+@pytest.mark.parametrize("source_ref", ["10.99.0.0", "office scope"])
+async def test_lease_handover_says_why_a_scope_cannot_be_read(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    source_ref: str,
+) -> None:
+    monkeypatch.setattr(windows_mod, "_run_ps", _TwoScopeWindows())
+    db_session.add(FeatureModule(id="migration.cutover", enabled=True))
+    user = await _user(db_session)
+    _group, source, scope, _subnet = await _dhcp_side(db_session)
+    source.credentials_encrypted = encrypt_dict({"username": "u", "password": "p"})
+    plan, item = await _plan_with_item(
+        db_session,
+        kind="dhcp_scope",
+        source_ref=source_ref,
+        user=user,
+        source_dhcp=source,
+        scope=scope,
+    )
+    await db_session.commit()
+
+    res = await client.post(
+        f"/api/v1/migration/cutover/plans/{plan.id}/items/{item.id}/lease-handover/preview",
+        headers={"Authorization": f"Bearer {create_access_token(str(user.id))}"},
+    )
+    assert res.status_code == 422, res.text
+    assert source_ref in res.json()["detail"]
+
+
+async def test_lease_handover_of_a_quiet_scope_can_be_committed(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scope with no lease of its own previews no entry, whatever the other
+    scopes hold; committing that records the handover instead of a 422."""
+    windows = _TwoScopeWindows()
+    windows.SCOPES = {**windows.SCOPES, "10.20.0.0": []}
+    monkeypatch.setattr(windows_mod, "_run_ps", windows)
+    db_session.add(FeatureModule(id="migration.cutover", enabled=True))
+    user = await _user(db_session)
+    _group, source, scope, _subnet = await _dhcp_side(db_session)
+    source.credentials_encrypted = encrypt_dict({"username": "u", "password": "p"})
+    plan, item = await _plan_with_item(
+        db_session,
+        kind="dhcp_scope",
+        source_ref="10.20.0.0",
+        user=user,
+        source_dhcp=source,
+        scope=scope,
+    )
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    base = f"/api/v1/migration/cutover/plans/{plan.id}/items/{item.id}/lease-handover"
+
+    res = await client.post(f"{base}/preview", headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["entries"] == []
+
+    # A body that names no entries at all, or only unusable ones, is not a preview.
+    for body in ({}, {"entries": [{"ip_address": "10.20.0.5", "mac_address": "x"}]}):
+        refused = await client.post(f"{base}/commit", headers=headers, json=body)
+        assert refused.status_code == 422, refused.text
+
+    res = await client.post(f"{base}/commit", headers=headers, json={"entries": []})
+    assert res.status_code == 200, res.text
+    assert (res.json()["created"], res.json()["skipped"]) == (0, 0)
+    await db_session.refresh(item)
+    assert item.lease_handover["created"] == 0
+    assert item.stage == "preflight_done"
