@@ -653,8 +653,6 @@ async def test_gateway_edit_beside_delete(net: Net, race: Race) -> None:
 async def test_restructure_that_cannot_get_the_space_answers_423(
     net: Net, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.services import lock_order
-
     monkeypatch.setattr(lock_order, "IPAM_SPACE_LOCK_TIMEOUT", "300ms")
     block = await net.block("10.0.0.0/8")
     async with AsyncSession(engine) as importer:
