@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.models  # noqa: F401 — register every model on the metadata
+from app.core.crypto import encrypt_str
 from app.models.backup import BackupTarget
 from app.models.base import Base
 from app.models.dns import DNSBlockList
@@ -36,6 +37,7 @@ from app.services.backup.rewrap import (
     LEGACY_PLAINTEXT_SECRET_COLUMNS,
     PLAIN_CREDENTIAL_VALUES,
 )
+from app.services.backup.runner import run_backup_for_target
 from app.services.backup.targets import DESTINATIONS
 from app.services.backup.targets.base import DestinationConfigError
 from app.services.backup.targets.https_put import HttpsPutDestination
@@ -285,6 +287,40 @@ async def test_a_masked_webhook_is_not_posted_to() -> None:
 def test_a_masked_https_put_target_is_refused(config: dict[str, str]) -> None:
     with pytest.raises(DestinationConfigError, match="masked"):
         HttpsPutDestination().validate_config(config)
+
+
+@pytest.mark.parametrize(
+    ("passphrase", "url", "named", "not_named"),
+    [
+        (b"", "https://store.example/…", ("fresh passphrase", "'url' or 'extra_headers'"), ()),
+        (b"", "https://store.example/up", ("fresh passphrase",), ("extra_headers",)),
+        (None, "https://store.example/…", ("'url' or 'extra_headers'",), ("passphrase",)),
+    ],
+    ids=["both", "passphrase-only", "address-only"],
+)
+async def test_a_refused_run_names_everything_to_enter_again(
+    db_session: AsyncSession,
+    passphrase: bytes | None,
+    url: str,
+    named: tuple[str, ...],
+    not_named: tuple[str, ...],
+) -> None:
+    target = BackupTarget(
+        name="put",
+        kind="https_put",
+        config={"url": url},
+        last_run_status="never",
+        passphrase_encrypted=encrypt_str("hunter2hunter2") if passphrase is None else passphrase,
+    )
+    db_session.add(target)
+    await db_session.flush()
+
+    result = await run_backup_for_target(db_session, target=target, triggered_by="t")
+
+    assert result["success"] is False
+    assert all(words in result["error"] for words in named), result["error"]
+    assert not any(words in result["error"] for words in not_named), result["error"]
+    assert target.last_run_error == result["error"]
 
 
 def test_a_masked_apt_proxy_and_source_are_not_rendered() -> None:
