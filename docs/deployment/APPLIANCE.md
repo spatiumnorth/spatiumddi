@@ -944,6 +944,15 @@ with k3s.
 acted. The seed it asks is the one in the node's join drop-in: while that one is
 down the node waits, and Replace refuses the seed itself.
 
+All of that is about the timer. k3s itself asks nobody: a replaced node whose k3s
+starts with a tombstone there, after a reboot for instance, tries to join whether
+it was promoted or not. What stops it is the seed's firewall, which closes ports
+2379 and 2380 to a node the control plane does not want. After a Replace that
+leaves the seed as the only member they close with the next heartbeat the seed
+gets an answer to, which is about half a minute later, and more while the API is
+away. The seed removes a member that came back in that gap when it sees it within
+five minutes of the Replace.
+
 A node that is switched off joins once it is back. Until then its row reads
 `joining`, and after 5 minutes without a heartbeat it says so.
 
