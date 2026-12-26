@@ -1,0 +1,3 @@
+### Fixed
+
+- **Signing a zone that holds a TTL over one day no longer takes it offline** ([#6541](https://github.com/spatiumnorth/spatiumddi/issues/6541)). BIND9 does not load a DNSSEC-signed zone with a TTL over 86400 seconds: the zone answered SERVFAIL, and once it changed again every apply on its server group failed. Signing such a zone, or giving a signed zone a longer TTL, is now refused with a message that names the record; records written by IPAM, DHCP, DDNS and Sync with Servers are written with 86400. After the upgrade, a zone already in this state is answered again, unsigned, with a message on the server until its TTLs are 86400 or less, and the other zones of the group keep taking changes.

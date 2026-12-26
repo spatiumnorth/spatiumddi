@@ -50,6 +50,9 @@ class HeldZone(NamedTuple):
     #: True: held for its NAME (too long for the agent's files, #3843), not for
     #: anything in its data, so named-checkzone never saw it.
     name_hold: bool = False
+    #: True: only the SIGNING is held (#6541). The zone is served from the new
+    #: file, unsigned, because a signed zone may not hold its TTLs.
+    unsigned: bool = False
 
 
 class DriverBase(ABC):

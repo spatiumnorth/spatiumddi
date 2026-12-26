@@ -2310,6 +2310,74 @@ def _view_share_key(
     ).hexdigest()
 
 
+# ── A signed zone's longest TTL (#6541) ─────────────────────────────────────
+#
+# named holds a signed zone to its dnssec-policy's ``max-zone-ttl``, one day in
+# every policy this agent renders, and does not load a zone over it. Neither
+# ``named-checkconf`` nor a plain ``named-checkzone`` knows about the policy.
+
+_SIGNED_ZONE_MAX_TTL = 86400
+#: What ``named-checkzone -l`` (and named's own load) says of a TTL over it.
+_TTL_OVER_VERDICT = "exceeds configured max-zone-ttl"
+_ZONE_STANZA_LINE = re.compile(r'^\s*zone "([^"]+)" \{ type ')
+_SIGNING_CLAUSE = re.compile(r'dnssec-policy "[^"]*"; inline-signing yes; ')
+
+
+def _zone_stanzas(tree: Path) -> dict[tuple[str, str | None], str]:
+    """``{(zone, view): stanza}`` of a rendered tree's ``named.conf``, keyed
+    like ``_zone_views_under``. Empty when the file cannot be read."""
+    try:
+        text = (tree / "named.conf").read_text(errors="replace")
+    except OSError:
+        return {}
+    out: dict[tuple[str, str | None], str] = {}
+    view: str | None = None
+    for line in text.splitlines():
+        opened = _VIEW_OPEN_LINE.match(line)
+        if opened:
+            view = opened.group(1)
+            continue
+        stanza = _ZONE_STANZA_LINE.match(line)
+        if stanza:
+            out[(stanza.group(1).rstrip("."), view)] = line.strip()
+    return out
+
+
+def _stanza_signed(stanza: str | None) -> bool:
+    return bool(stanza and _SIGNING_CLAUSE.search(stanza))
+
+
+def _unsign_stanzas(tree: Path, zones: Collection[tuple[str, str | None]]) -> None:
+    """Take the signing out of these zones' stanzas in ``tree``'s named.conf."""
+    conf = tree / "named.conf"
+    out: list[str] = []
+    view: str | None = None
+    for line in conf.read_text().splitlines(keepends=True):
+        opened = _VIEW_OPEN_LINE.match(line.rstrip("\n"))
+        if opened:
+            view = opened.group(1)
+        stanza = _ZONE_STANZA_LINE.match(line)
+        if stanza and (stanza.group(1).rstrip("."), view) in zones:
+            line = _SIGNING_CLAUSE.sub("", line)
+        out.append(line)
+    conf.write_text("".join(out))
+
+
+def _zone_file_line(path: Path, reason: str) -> str:
+    """The zone file line a ``<file>:<n>:`` diagnostic names, or ""."""
+    match = re.search(rf"{re.escape(path.name)}:(\d+):", reason)
+    if not match:
+        return ""
+    try:
+        with path.open(errors="replace") as fh:
+            for n, line in enumerate(fh, start=1):
+                if n == int(match.group(1)):
+                    return line.strip()[:120]
+    except OSError:
+        pass  # the reason stands without the line
+    return ""
+
+
 def _zone_label(zname: str, view: str | None) -> str:
     return f"{zname} (view {view})" if view else zname
 
@@ -3607,6 +3675,11 @@ class Bind9Driver(DriverBase):
     #: change, and must render an RPZ one afresh rather than reuse the file
     #: named could not load.
     _unloaded_zones: set[str] = set()
+    #: Signed zone files this process has checked against their longest TTL
+    #: and passed (#6541); one not here is checked though nothing changed.
+    _ttl_checked: frozenset[str] = frozenset()
+    #: Zones the last render left unsigned for their TTLs (#6541).
+    _unsigned_zones: frozenset[str] = frozenset()
 
     # ── Render / validate / swap ────────────────────────────────────────────
 
@@ -4937,7 +5010,11 @@ class Bind9Driver(DriverBase):
         re-renders on every record change, and loading a million-record RPZ
         each time is the load amplification ``_changed_zones`` exists to
         avoid. A zone whose bytes did not change is the one named already
-        loaded.
+        loaded, unless its named.conf entry changed or it is signed and this
+        process has not checked it yet (#6541).
+
+        A signed zone is also held to the longest TTL named allows it
+        (``-l``); ``_hold_signing`` decides what to keep when it is over.
 
         The flags keep the checker from being stricter than named, which
         would refuse zones named loads. ``-k fail`` is named's default
@@ -4951,8 +5028,21 @@ class Bind9Driver(DriverBase):
         """
         live = self.state_dir / self.rendered_dir_name
         changed = _zones_differing(new_dir, live)
+        stanzas = _zone_stanzas(new_dir)
+        live_stanzas = _zone_stanzas(live)
+        every = _zone_views_under(new_dir)
+        signed = {zv for zv in every if _stanza_signed(stanzas.get(zv))}
+        self._unsigned_zones = frozenset()
+        # #6541 — signing and other stanza changes leave the file as it is,
+        # and a signed zone this process never checked may be one named has
+        # refused all along (signed before the upgrade).
         targets = [
-            zv for zv in _zone_views_under(new_dir) if changed is None or zv in changed
+            zv
+            for zv in every
+            if changed is None
+            or zv in changed
+            or stanzas.get(zv) != live_stanzas.get(zv)
+            or (zv in signed and _zone_rel(*zv) not in self._ttl_checked)
         ]
         if not targets:
             return
@@ -4962,7 +5052,10 @@ class Bind9Driver(DriverBase):
                 "validated; refusing to apply them unchecked"
             )
         # A batch screen first (#2180): it clears zones, it never refuses one.
-        cleared = self._screen_zone_batches(new_dir, targets)
+        # The screen cannot hold a signed zone to its longest TTL (#6541).
+        cleared = self._screen_zone_batches(
+            new_dir, [zv for zv in targets if zv not in signed]
+        )
         rest = [zv for zv in targets if zv not in cleared]
         # Large files one at a time, as before, so the pool never holds several
         # million-record RPZ loads in memory at once; the rest on the pool.
@@ -4973,14 +5066,22 @@ class Bind9Driver(DriverBase):
         ]
         small = [zv for zv in rest if zv not in set(large)]
         refused: dict[tuple[str, str | None], str] = {}
-        verdicts = _parallel_map(lambda zv: self._checkzone(new_dir, zv), small)
+        verdicts = _parallel_map(
+            lambda zv: self._checkzone(new_dir, zv, signed=zv in signed), small
+        )
         for zv, reason in zip(small, verdicts):
             if reason is not None:
                 refused[zv] = reason
         for zv in large:
-            reason = self._checkzone(new_dir, zv)
+            reason = self._checkzone(new_dir, zv, signed=zv in signed)
             if reason is not None:
                 refused[zv] = reason
+        unsigned = self._hold_signing(new_dir, live, signed, live_stanzas, refused)
+        self._ttl_checked = frozenset(
+            _zone_rel(*zv)
+            for zv in signed
+            if zv not in refused and zv[0] not in self._unsigned_zones
+        )
         held: list[HeldZone] = []
         for zname, view in targets:
             detail = refused.get((zname, view))
@@ -5043,12 +5144,95 @@ class Bind9Driver(DriverBase):
                 ),
             )
         # After any zone the render could not write at all (#3672).
-        self.held_back = (*self.held_back, *held)
+        self.held_back = (*self.held_back, *unsigned, *held)
 
-    def _checkzone(self, new_dir: Path, zv: tuple[str, str | None]) -> str | None:
+    def _hold_signing(
+        self,
+        new_dir: Path,
+        live: Path,
+        signed: set[tuple[str, str | None]],
+        live_stanzas: dict[tuple[str, str | None], str],
+        refused: dict[tuple[str, str | None], str],
+    ) -> list[HeldZone]:
+        """Leave unsigned each zone whose signing is what named would refuse
+        (#6541); returns their holds and takes them out of ``refused``.
+
+        Taking a zone's signing away breaks every validating resolver when a
+        DS is published, so it is done only on the checker's TTL verdict, and
+        only where named cannot be serving a signed copy. A refused signed
+        zone that named serves signed from a file it can load keeps that copy,
+        as any refused zone does (it stays in ``refused``). So does one
+        refused for anything else (bad data, a checker that was killed). The
+        signing goes where the live file carries a TTL over the limit too
+        (named does not load it), or the zone is not being signed yet and the
+        new file is refused for its TTL: the stanza loses the signing and the
+        new file is served unsigned. A file refused for something else as
+        well stays in ``refused`` too.
+        """
+
+        def over(reason: str | None) -> bool:
+            return reason is not None and _TTL_OVER_VERDICT in reason
+
+        def served_signed(zv: tuple[str, str | None]) -> bool:
+            return (
+                _stanza_signed(live_stanzas.get(zv))
+                and (live / _zone_rel(*zv)).is_file()
+            )
+
+        def may_unsign(zv: tuple[str, str | None]) -> bool:
+            if not served_signed(zv):
+                return zv not in refused or over(refused[zv])
+            return zv in refused and over(self._checkzone(live, zv, signed=True))
+
+        unsignable = {zv: may_unsign(zv) for zv in signed}
+        names = {zv[0] for zv in refused if unsignable.get(zv)}
+        if not names:
+            return []
+        # Every copy of the name not already served signed: one zone, one
+        # set of keys, so no view starts signing while another cannot.
+        unsign = {zv for zv in signed if zv[0] in names and unsignable[zv]}
+        _unsign_stanzas(new_dir, unsign)
+        self._unsigned_zones = frozenset(names)
+        held: list[HeldZone] = []
+        for zv in sorted(unsign, key=lambda zv: (zv[0], zv[1] or "")):
+            reason = refused.pop(zv, None)
+            if reason is not None:
+                line = _zone_file_line(new_dir / _zone_rel(*zv), reason)
+                if line:
+                    reason = f"{reason} (line: {line})"
+            other = self._checkzone(new_dir, zv)
+            if other is not None:
+                refused[zv] = other
+                continue
+            held.append(
+                HeldZone(
+                    zv[0],
+                    zv[1],
+                    reason or "another view's copy of the zone cannot be signed",
+                    True,
+                    unsigned=True,
+                )
+            )
+        if held:
+            log.warning(
+                "bind9_zones_left_unsigned",
+                count=len(held),
+                sample=[f"{_zone_label(h.zone, h.view)}: {h.reason}" for h in held[:5]],
+                detail=(
+                    "BIND9 does not load a signed zone holding a TTL over "
+                    f"{_SIGNED_ZONE_MAX_TTL} seconds; these are served unsigned "
+                    "until their TTLs are lowered."
+                ),
+            )
+        return held
+
+    def _checkzone(
+        self, new_dir: Path, zv: tuple[str, str | None], *, signed: bool = False
+    ) -> str | None:
         """``named-checkzone`` one staged zone file: None if it loads, else the
-        reason, first line, with the staging path stripped. A checker that
-        cannot run (missing, timed out) raises: that is no verdict on the zone."""
+        reason, first line, with the staging path stripped. ``signed``: also
+        hold it to a signed zone's longest TTL (#6541). A checker that cannot
+        run (missing, timed out) raises: that is no verdict on the zone."""
         zname, view = zv
         rel = _zone_rel(zname, view)
         res = subprocess.run(
@@ -5058,6 +5242,7 @@ class Bind9Driver(DriverBase):
                 "none",
                 "-k",
                 "fail",
+                *(["-l", str(_SIGNED_ZONE_MAX_TTL)] if signed else []),
                 zname,
                 str(new_dir / rel),
             ],
@@ -5232,6 +5417,14 @@ class Bind9Driver(DriverBase):
         # tree) whatever the last swap left as the backup.
         prev_tree = current if current.exists() else backup
         changed = self._changed_zones(new_dir, prev_tree)
+        # #6541 — named is also asked about a zone whose stanza alone changed
+        # (signing on or off): reconfig loads it anew, or fails to.
+        before_stanzas = _zone_stanzas(prev_tree)
+        restanzaed = {
+            zv
+            for zv, stanza in _zone_stanzas(new_dir).items()
+            if stanza != before_stanzas.get(zv)
+        } & set(_zone_views_under(new_dir))
         # Dynamic zones whose live copy may hold records no render put there
         # (#2850): frozen with the changed ones, so named writes them out
         # before they are read back, and reloaded with them once the render
@@ -5316,7 +5509,12 @@ class Bind9Driver(DriverBase):
                 self._rpz_refresh_snapshots()
                 return
             verified = self._signal_reload(
-                base if rndc else None, changed, frozen, still_frozen, rendered
+                base if rndc else None,
+                changed,
+                frozen,
+                still_frozen,
+                rendered,
+                restanzaed,
             )
             if rndc:
                 self._sync_set_aside_journals(base, backup, frozen)
@@ -5392,7 +5590,10 @@ class Bind9Driver(DriverBase):
 
         ``sources``: a zone whose live copy is another view's (#3551), read
         from that copy instead of its own path."""
-        held = {(h.zone, h.view) for h in self.held_back if h.served}
+        # A zone only left unsigned (#6541) serves the new render.
+        held = {
+            (h.zone, h.view) for h in self.held_back if h.served and not h.unsigned
+        }
         results = _parallel_map(
             lambda zv: self._carry_zone(
                 new_dir,
@@ -5844,8 +6045,11 @@ class Bind9Driver(DriverBase):
         frozen: dict[tuple[str, str | None], int | None],
         still_frozen: set[tuple[str, str | None]],
         rendered: dict[tuple[str, str | None], int | None],
+        restanzaed: Collection[tuple[str, str | None]] = (),
     ) -> bool:
         """Have the running named take the swapped-in tree, and confirm it did.
+
+        ``restanzaed``: zones only asked about, their files unchanged (#6541).
 
         ``frozen`` maps each zone frozen before the swap to the serial named
         served it under; ``still_frozen`` is emptied once they are thawed.
@@ -5894,7 +6098,12 @@ class Bind9Driver(DriverBase):
                 self._reload_rendered_zones(base, changed, already_frozen=frozen.keys())
                 still_frozen.clear()
                 self._sync_logging_runtime(base)
-                self._verify_zones_loaded(base, changed, before, rendered)
+                self._verify_zones_loaded(
+                    base,
+                    None if changed is None else changed.union(restanzaed),
+                    before,
+                    rendered,
+                )
                 return True
             error = _first_line(res.stderr, res.stdout)
             # "rndc: 'reconfig' failed: TLS error" is named ANSWERING, and
@@ -7541,6 +7750,8 @@ class Bind9Driver(DriverBase):
         for z in bundle.get("zones", []):
             if not z.get("dnssec_enabled"):
                 continue
+            if (z.get("name") or "").rstrip(".") in self._unsigned_zones:
+                continue  # #6541 — served unsigned: no keys to read
             ztype = z.get("type", "primary")
             if ztype not in {"primary", "master"}:
                 continue
