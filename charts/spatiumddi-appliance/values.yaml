@@ -390,6 +390,7 @@ dns:
   # first waits up to a long-poll for its bundle. 10 s x 360 = 60 minutes.
   # Raise failureThreshold for a group much larger than that.
   startupProbe:
+    initialDelaySeconds: 5   # the agent cannot be ready before its first apply
     periodSeconds: 10
     failureThreshold: 360
     timeoutSeconds: 5

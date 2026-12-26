@@ -539,6 +539,10 @@ jobs:
             https://www.postgresql.org/media/keys/ACCC4CF8.asc
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(. /etc/os-release && echo "$VERSION_CODENAME")-pgdg main" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          # The runner image ships a packages.microsoft.com source that nothing
+          # here installs from. It answered 403 on some runners (#5969), and
+          # apt-get update then exits 100 and fails the shard: drop it first.
+          for f in /etc/apt/sources.list.d/*; do if [ -f "$f" ] && grep -q packages.microsoft.com "$f"; then sudo rm -f "$f"; fi; done
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends postgresql-client-16
           # Ahead of the runner's own client on PATH for every later step.
@@ -816,6 +820,8 @@ jobs:
           if ! command -v google-chrome >/dev/null 2>&1 \
              && ! command -v chromium >/dev/null 2>&1 \
              && ! command -v chromium-browser >/dev/null 2>&1; then
+            # The runner's packages.microsoft.com source can 403 (#5969).
+            for f in /etc/apt/sources.list.d/*; do if [ -f "$f" ] && grep -q packages.microsoft.com "$f"; then sudo rm -f "$f"; fi; done
             sudo apt-get update && sudo apt-get install -y chromium
           fi
 

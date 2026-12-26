@@ -92,6 +92,8 @@ describe("Wake Schedules banner close (#5320)", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByLabelText("Disable"));
     await screen.findByText(/Toggle refused/);
+    // #5990 — the refusal is said, not only drawn.
+    expect(screen.getByRole("alert").textContent).toMatch(/Toggle refused/);
     const close = screen.getByRole("button", { name: "✕" });
     close.focus();
     await user.keyboard("{Enter}");

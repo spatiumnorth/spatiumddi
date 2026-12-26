@@ -83,6 +83,8 @@ def _row(**kw: object) -> types.SimpleNamespace:
         "desired_default_slot": None,
         "desired_next_boot_slot": None,
         "frrk8s_hold_boot_id": None,
+        "desired_appliance_version": None,
+        "durable_default": "slot_b",
     }
     base.update(kw)
     return types.SimpleNamespace(**base)
@@ -223,13 +225,76 @@ async def test_set_default_to_an_older_slot_holds_until_the_reboot(
 
 
 @pytest.mark.asyncio
-async def test_an_upgrade_trial_boot_does_not_hold(
+async def test_an_upgrade_trial_boot_holds_until_it_is_committed(
     client: AsyncClient, db_session: AsyncSession, _hold_files: Path  # noqa: F811
 ) -> None:
-    """Running 1.1.0 on trial, durable default still the 1.0.3 slot."""
+    """#5708 — running 1.1.0 on trial, durable default still the 1.0.3 slot:
+    a trial that is not committed reboots into 1.0.3, so the values stay as
+    1.0.3 wrote them until the commit."""
     row, token = await _fleet_node(db_session, current_slot="slot_b", durable_default="slot_a")
     body = await _beat(client, row, token, "b1", "slot_b", "slot_a")
+    assert body["metallb_hold_frrk8s_external"] is True
+    # firstboot commits the slot: the durable default is the running slot.
+    body = await _beat(client, row, token, "b1", "slot_b", "slot_b")
     assert body["metallb_hold_frrk8s_external"] is False
+
+
+def test_the_heartbeat_holds_for_a_scheduled_older_image_and_a_trial() -> None:
+    """#5708 — Schedule OS upgrade with an older image, and the trial boot."""
+    assert _frrk8s_external_hold(_row(desired_appliance_version="1.0.3")) is True
+    assert _frrk8s_external_hold(_row(desired_appliance_version="1.1.1")) is False
+    assert _frrk8s_external_hold(_row(desired_appliance_version="weird")) is False
+    # Trial of a newer slot over a fallback that predates the key.
+    assert _frrk8s_external_hold(_row(durable_default="slot_a")) is True
+    # Trial whose fallback knows the key: nothing to hold.
+    assert _frrk8s_external_hold(_row(durable_default="slot_a", slot_a_version="1.1.0")) is False
+    # Committed: grub's default is the running slot. Unknown state never holds.
+    assert _frrk8s_external_hold(_row(durable_default="slot_b")) is False
+    assert _frrk8s_external_hold(_row(durable_default=None)) is False
+    assert _frrk8s_external_hold(_row(durable_default="slot_a", slot_a_version=None)) is False
+    assert _frrk8s_external_hold(_row(durable_default="bogus")) is False
+
+
+@pytest.mark.asyncio
+async def test_schedule_upgrade_holds_for_an_older_image_and_drops_it_for_a_newer(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    _hold_files: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_schema_rollback import _appliance
+
+    headers = await _superadmin(db_session)
+    row = await _appliance(db_session, control_plane=True)
+    row.frrk8s_hold_boot_id = "b1"
+    slot_service.set_frrk8s_hold(True)
+    await db_session.commit()
+    r = await client.post(
+        f"/api/v1/appliance/appliances/{row.id}/upgrade",
+        json={
+            "desired_appliance_version": "1.1.1",
+            "desired_slot_image_url": "https://example.com/slot.raw.xz",
+        },
+        headers=headers,
+    )
+    assert r.status_code == 200, r.text
+    await db_session.refresh(row)
+    assert row.frrk8s_hold_boot_id is None
+    assert slot_service.frrk8s_hold_active() is False
+    assert _frrk8s_external_hold(row) is False
+    # An older image keeps the node held through the wanted version.
+    r = await client.post(
+        f"/api/v1/appliance/appliances/{row.id}/upgrade",
+        json={
+            "desired_appliance_version": "1.0.3",
+            "desired_slot_image_url": "https://example.com/slot.raw.xz",
+            "acknowledge_schema_rollback": True,
+        },
+        headers=headers,
+    )
+    assert r.status_code == 200, r.text
+    await db_session.refresh(row)
+    assert _frrk8s_external_hold(row) is True
 
 
 @pytest.mark.asyncio

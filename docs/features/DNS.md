@@ -1119,6 +1119,12 @@ fields to change.
   A scheduled deactivation (a delete) moves the record to the Trash, which
   cancels the changes queued behind it. A change whose earlier one is still
   running waits for the next sweep.
+- **Changes due at one instant** (#5921): the Apply at time takes whole minutes,
+  so a cutover's two changes usually share it. They run removals first (deactivate
+  before edit before activate), whichever was made first, so "activate the new A,
+  deactivate the old CNAME" swaps cleanly. The order ranks across records; one
+  record's changes at that instant stay in the order they were made. The panel
+  lists them in the order they run.
 - **Trash**: moving a zone, or a record, to the Trash cancels its pending changes
   (the reason is on the row), and a restore does **not** re-arm them; schedule
   again. A trashed zone's changes are hidden from the API and the Copilot with
@@ -1860,6 +1866,7 @@ carry a startup probe on the same :53 check with a 60-minute budget (10 s x
 listens is still restarted, after the budget. Raise it for a larger group:
 `dns.startupProbe.failureThreshold` on the appliance role chart,
 `dnsAgents.startupProbe` (or `servers[].startupProbe`) on the umbrella chart.
+The probe script (`spatium-dns-ready`) prints one line saying why it failed (marker missing, the status a query got, or no reply), so the `Startup probe failed:` event on a starting pod carries a reason (#5944); the startup probe also waits 5 s (`initialDelaySeconds`) before its first try.
 
 **Resolver cache.** BIND's `max-cache-size` sizes one cache, every view with
 recursion has its own, and the default is 90 % of physical memory for each:

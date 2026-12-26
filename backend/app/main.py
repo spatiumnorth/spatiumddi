@@ -25,6 +25,7 @@ from app.core.denial_audit import audit_unrecorded_denial
 from app.core.maintenance_mode import MaintenanceModeMiddleware
 from app.core.openapi_compat import collapse_nullable_unions
 from app.core.request_meta import LoggingTrustedHostMiddleware, TrustedProxyMiddleware
+from app.core.route_state import build_route_state
 from app.log import configure_logging
 from app.metrics import PrometheusMiddleware, metrics_endpoint
 from app.services.feature_modules import require_module
@@ -522,6 +523,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     _shutdown.reset()
     _shutdown.install_signal_hook()
     logger.info("startup", service="api", version=settings.version, debug=settings.debug)
+    # #5763: FastAPI builds an included router's routes the first time a
+    # request's match walks past them, on the event loop. The first request
+    # to a late route held a new pod silent for seconds just after it turned
+    # Ready. Build them all here, before uvicorn listens and the pod can be
+    # Ready (app/core/route_state.py).
+    build_route_state(app.routes)
     await _seed_default_admin()
     await _seed_builtin_roles()
     _log_backup_section_catalog_gap()

@@ -27,6 +27,7 @@ import {
 import { GROUP_FAILOVER_QUERY_KEY, useGroupFailover } from "./windowsFailover";
 import { v6ScopeLacksHa, v6ScopeNoHaNote } from "@/lib/dhcpHa";
 import { FormError } from "@/components/ui/form-error";
+import { listReadErrorMessage } from "@/lib/refusal";
 
 // A refusal raised by the dialog's own checks before anything is sent; its
 // message is the reason shown to the operator (#3082).
@@ -215,7 +216,7 @@ function ScopeModalForm({
     queryFn: () => ipamApi.listSubnets(),
     enabled: !fixedSubnetId,
   });
-  const { data: dhcpGroups = [] } = useQuery({
+  const { data: dhcpGroups = [], error: dhcpGroupsError } = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: () => dhcpApi.listGroups(),
   });
@@ -226,7 +227,11 @@ function ScopeModalForm({
   // Read fresh on every open (#3865): the subnet's group may have moved since
   // a cached answer was taken, and a scope saved in the old group is pushed to
   // the wrong servers.
-  const { data: effectiveDhcp, isFetching: effectiveReading } = useQuery({
+  const {
+    data: effectiveDhcp,
+    isFetching: effectiveReading,
+    error: effectiveError,
+  } = useQuery({
     queryKey: ["subnet-effective-dhcp", subnetId],
     queryFn: () => ipamApi.getEffectiveSubnetDhcp(subnetId),
     enabled: !editing && !defaultGroupId && !!subnetId,
@@ -840,11 +845,22 @@ function ScopeModalForm({
               hint={
                 effectiveReading && subnetId && !editing
                   ? "Reading this subnet's DHCP group…"
-                  : effectiveGroupId && effectiveGroup
-                    ? `Inherited group "${effectiveGroup.name}" from ${inheritSource}.`
-                    : effectiveGroupId === null && subnetId && !editing
-                      ? "No DHCP group set on this subnet's space/block. Edit the subnet to set one, or pick any group below."
-                      : undefined
+                  : // A refused read is not "no group" (#5977).
+                    dhcpGroupsError
+                    ? listReadErrorMessage(
+                        dhcpGroupsError,
+                        "DHCP server groups",
+                      )
+                    : effectiveError
+                      ? listReadErrorMessage(
+                          effectiveError,
+                          "this subnet's DHCP group",
+                        )
+                      : effectiveGroupId && effectiveGroup
+                        ? `Inherited group "${effectiveGroup.name}" from ${inheritSource}.`
+                        : effectiveGroupId === null && subnetId && !editing
+                          ? "No DHCP group set on this subnet's space/block. Edit the subnet to set one, or pick any group below."
+                          : undefined
               }
             >
               <select

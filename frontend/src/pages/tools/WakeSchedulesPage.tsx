@@ -22,6 +22,7 @@ import {
   Trash2,
 } from "lucide-react";
 
+import { FormError } from "@/components/ui/form-error";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -411,6 +412,9 @@ function TabButton({
   );
 }
 
+/** What a press on a tab answered, drawn in the bar above its list. */
+type Banner = { text: string; refused: boolean };
+
 // ─────────────────────────────────────────────────────────────────────
 // Schedules tab
 // ─────────────────────────────────────────────────────────────────────
@@ -438,21 +442,33 @@ function SchedulesTab() {
     tone: "default" | "destructive";
     run: () => void;
   } | null>(null);
-  const [banner, setBanner] = useState<string | null>(null);
+  const [banner, setBanner] = useState<Banner | null>(null);
 
   const toggle = useMutation({
     mutationFn: (s: WolSchedule) =>
       wakeSchedulesApi.update(s.id, { enabled: !s.enabled }),
+    // Cleared on each press, so the same answer twice is drawn, and said, twice.
+    onMutate: () => {
+      setBanner(null);
+      setDetailRefusal(null);
+    },
     onSuccess: () => qc.invalidateQueries({ queryKey: ["wol-schedules"] }),
-    onError: (e) => setBanner(formatApiError(e, "Failed to toggle schedule")),
+    onError: (e, s) => {
+      const text = formatApiError(e, "Failed to toggle schedule");
+      // The bar is behind the schedule's own dialog while that is open.
+      if (detailSchedule?.id === s.id) setDetailRefusal(text);
+      else setBanner({ text, refused: true });
+    },
   });
 
   const runNow = useMutation({
     mutationFn: (id: string) => wakeSchedulesApi.runNow(id),
+    onMutate: () => setBanner(null),
     onSuccess: (run) => {
-      setBanner(
-        `Wake dispatched — ${run.sent_count} sent, ${run.skipped_count} skipped, ${run.failed_count} failed.`,
-      );
+      setBanner({
+        text: `Wake dispatched — ${run.sent_count} sent, ${run.skipped_count} skipped, ${run.failed_count} failed.`,
+        refused: false,
+      });
       qc.invalidateQueries({ queryKey: ["wol-schedules"] });
       qc.invalidateQueries({ queryKey: ["wol-runs"] });
       qc.invalidateQueries({ queryKey: ["wol-schedule-preview"] });
@@ -469,6 +485,7 @@ function SchedulesTab() {
   });
 
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [detailRefusal, setDetailRefusal] = useState<string | null>(null);
 
   const askRunNow = (s: WolSchedule) =>
     setConfirm({
@@ -532,8 +549,13 @@ function SchedulesTab() {
       </div>
 
       {banner && (
-        <div className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm">
-          <span className="min-w-0 flex-1 break-words">{banner}</span>
+        <div
+          // Keyed so a change of kind draws a new region, not a new role.
+          key={String(banner.refused)}
+          role={banner.refused ? "alert" : "status"}
+          className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm"
+        >
+          <span className="min-w-0 flex-1 break-words">{banner.text}</span>
           <button
             type="button"
             className="shrink-0 text-muted-foreground hover:text-foreground"
@@ -592,7 +614,10 @@ function SchedulesTab() {
                 key={s.id}
                 schedule={s}
                 busyToggle={toggle.isPending && toggle.variables?.id === s.id}
-                onOpen={() => setDetailId(s.id)}
+                onOpen={() => {
+                  setDetailRefusal(null);
+                  setDetailId(s.id);
+                }}
                 onToggle={() => toggle.mutate(s)}
                 onEdit={() => setEditing({ mode: "edit", schedule: s })}
                 onRunNow={() => askRunNow(s)}
@@ -640,6 +665,7 @@ function SchedulesTab() {
           busyToggle={
             toggle.isPending && toggle.variables?.id === detailSchedule.id
           }
+          refusal={detailRefusal}
           onClose={() => setDetailId(null)}
           onToggle={() => toggle.mutate(detailSchedule)}
           onEdit={() => {
@@ -890,6 +916,7 @@ function DSection({ title, children }: { title: string; children: ReactNode }) {
 function ScheduleDetailModal({
   schedule,
   busyToggle,
+  refusal,
   onClose,
   onEdit,
   onRunNow,
@@ -898,6 +925,8 @@ function ScheduleDetailModal({
 }: {
   schedule: WolSchedule;
   busyToggle: boolean;
+  /** Why the switch pressed in this dialog was refused. */
+  refusal: string | null;
   onClose: () => void;
   onEdit: () => void;
   onRunNow: () => void;
@@ -1001,6 +1030,7 @@ function ScheduleDetailModal({
             <Trash2 className="h-3.5 w-3.5" /> Delete
           </button>
         </div>
+        <FormError>{refusal}</FormError>
 
         <div className="grid gap-3 sm:grid-cols-2">
           <DSection title="Status & timing">
@@ -1382,7 +1412,7 @@ function CalendarsTab() {
   const [confirm, setConfirm] = useState<{
     calendar: WolCalendar;
   } | null>(null);
-  const [banner, setBanner] = useState<string | null>(null);
+  const [banner, setBanner] = useState<Banner | null>(null);
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["wol-calendars"] });
@@ -1391,15 +1421,23 @@ function CalendarsTab() {
 
   const syncNow = useMutation({
     mutationFn: (id: string) => wakeSchedulesApi.syncCalendarNow(id),
+    onMutate: () => setBanner(null),
     onSuccess: (res) => {
       setBanner(
         res.status === "success"
-          ? `Sync complete — ${countNoun(res.total, "event")} (${res.added} added, ${res.removed} removed).`
-          : `Sync finished with status "${res.status}"${res.error ? `: ${res.error}` : ""}.`,
+          ? {
+              text: `Sync complete — ${countNoun(res.total, "event")} (${res.added} added, ${res.removed} removed).`,
+              refused: false,
+            }
+          : {
+              text: `Sync finished with status "${res.status}"${res.error ? `: ${res.error}` : ""}.`,
+              refused: true,
+            },
       );
       invalidate();
     },
-    onError: (e) => setBanner(formatApiError(e, "Sync failed")),
+    onError: (e) =>
+      setBanner({ text: formatApiError(e, "Sync failed"), refused: true }),
   });
 
   const del = useMutation({
@@ -1444,8 +1482,13 @@ function CalendarsTab() {
       </div>
 
       {banner && (
-        <div className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm">
-          <span className="min-w-0 flex-1 break-words">{banner}</span>
+        <div
+          // Keyed so a change of kind draws a new region, not a new role.
+          key={String(banner.refused)}
+          role={banner.refused ? "alert" : "status"}
+          className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm"
+        >
+          <span className="min-w-0 flex-1 break-words">{banner.text}</span>
           <button
             type="button"
             className="shrink-0 text-muted-foreground hover:text-foreground"

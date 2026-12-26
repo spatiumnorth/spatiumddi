@@ -9395,7 +9395,13 @@ async def move_block_preview(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
     await _require_move_target_write(current_user, db, block, body.target_parent_id)
     try:
-        plan = await preview_move(db, block, body.target_space_id, body.target_parent_id)
+        plan = await preview_move(
+            db,
+            block,
+            body.target_space_id,
+            body.target_parent_id,
+            name_tenants=is_effective_superadmin(current_user),
+        )
     except BlockMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     # The Trash is left out of the count (#3922), as Resize's preview does

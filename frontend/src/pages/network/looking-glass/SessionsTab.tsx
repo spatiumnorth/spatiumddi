@@ -132,9 +132,9 @@ export function SessionsTab({
   if (collectors.length === 0) {
     return (
       <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
-        No BGP Looking Glass collector has registered yet. Install and start a
-        Looking Glass agent against this control plane, then come back here to
-        add a peer.
+        No BGP Looking Glass collector has registered yet.
+        {!writeGate.disabled &&
+          " Install and start a Looking Glass agent against this control plane, then come back here to add a peer."}
       </div>
     );
   }

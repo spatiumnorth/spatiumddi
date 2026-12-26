@@ -128,7 +128,9 @@ export function TailscalePage() {
               <Waypoints className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">Tailscale Tenants</h1>
               <span className="text-xs text-muted-foreground">
-                {tenants.length} configured
+                {listError
+                  ? "count unavailable"
+                  : `${tenants.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">

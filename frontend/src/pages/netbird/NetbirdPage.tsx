@@ -126,7 +126,9 @@ export function NetbirdPage() {
               <Bird className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">NetBird Instances</h1>
               <span className="text-xs text-muted-foreground">
-                {instances.length} configured
+                {listError
+                  ? "count unavailable"
+                  : `${instances.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">

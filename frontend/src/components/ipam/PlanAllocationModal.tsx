@@ -200,7 +200,7 @@ export function PlanAllocationModal({
         </div>
 
         {result && (
-          <div className="space-y-3 border-t pt-3">
+          <div role="status" className="space-y-3 border-t pt-3">
             <div>
               <h3 className="mb-1.5 text-xs font-semibold">
                 Suggested allocations ({result.allocations.length})

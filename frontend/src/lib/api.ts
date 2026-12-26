@@ -5770,6 +5770,7 @@ export interface ZoneMovePreview {
   pools_repointed: number;
   zone_state_rows: number;
   pending_ops: number;
+  scheduled_changes?: number;
   dnssec_signed: boolean;
   dnssec_key_count: number;
   acme_accounts: number;

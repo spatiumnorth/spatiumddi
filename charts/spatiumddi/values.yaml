@@ -566,6 +566,22 @@ slotImageMirror:
 # ── Frontend (nginx + Vite build) ────────────────────────────────────────────
 frontend:
   replicas: 2
+  # #5722: stopping a web pod while other replicas serve (replicas > 1). The
+  # pod's preStop hook marks it draining (``/nginx-health`` answers 503), the
+  # readiness probe fails within ~4 s, the pod leaves the Service and MetalLB
+  # stops announcing the VIP from its node, while nginx keeps serving for
+  # ``preStopSleepSeconds``; only then is nginx told to stop. The sleep counts
+  # against the pod's default 30 s grace period, which still bounds a stop
+  # exactly as before: keep the sleep at most 20 so nginx keeps 10 s for its
+  # open connections. ``minReadySeconds`` holds a roll on each new pod until
+  # its node is announced again. Sized for MetalLB BGP through frr-k8s, whose
+  # route changes reach the router 4 to 8 s after the Service changes; L2 mode
+  # needs far less. One replica drains 0 s and has no ``minReadySeconds`` (no
+  # other pod could take its traffic). The length reaches the pod through the
+  # frontend-drain ConfigMap, never the pod template, so a promotion does not
+  # roll the seed's pod (#2450).
+  preStopSleepSeconds: 20
+  minReadySeconds: 15
   # #1250 — PodDisruptionBudget so a node drain cannot evict every frontend pod at
   # once. ``maxUnavailable`` (never ``minAvailable``: that blocks drains on a
   # one-pod workload, #3204); rendered only while more than one pod can run.
@@ -666,9 +682,18 @@ frontend:
   # custom DNS topology (e.g. ``10.96.0.10`` for a pinned CoreDNS IP,
   # or ``"1.1.1.1 8.8.8.8"`` for upstream-only resolution).
   nginxLocalResolvers: ""
+  # #5807: no CPU limit. A CPU limit is a CFS quota: at 200m, nginx's
+  # workers (``worker_processes auto``, one per CPU of the node) shared
+  # 20 ms of CPU in each 100 ms period. On a three-node appliance under 10
+  # new HTTPS connections a second per node, nginx used 34 to 40m between
+  # bursts, yet a burst of TLS handshakes used up the quota in period
+  # after period, and every request through that node's web port (the web
+  # UI and /api/) was held 1 to 2.5 s about once a minute. The 50m request
+  # still sets the frontend's share of a busy node's CPU, as before; with
+  # no limit it can also use CPU the node has idle. The memory limit stays.
   resources:
     requests: { cpu: 50m, memory: 64Mi }
-    limits:   { cpu: 200m, memory: 128Mi }
+    limits:   { memory: 128Mi }
   nodeSelector: {}
   # See api.tolerations — fast eviction is an appliance-only override.
   tolerations: []
@@ -1433,6 +1458,7 @@ dnsAgents:
   # failureThreshold / timeoutSeconds here, and per server under
   # servers[].<probe> (deep-merged over these).
   startupProbe:
+    initialDelaySeconds: 5   # the agent cannot be ready before its first apply
     periodSeconds: 10
     failureThreshold: 360
     timeoutSeconds: 5

@@ -552,10 +552,12 @@ function ResetPasswordModal({
             Password reset; the user's sessions were ended.{" "}
             <strong>
               {outcome.api_token_count} API token
-              {outcome.api_token_count === 1 ? " is" : "s are"} still active
+              {outcome.api_token_count === 1 ? " is" : "s are"} blocked until
+              the user sets a new password
             </strong>
-            : a reset does not revoke them. Use "Revoke all API tokens" on the
-            Users page to cut that access too.
+            : every call with them is refused (403) until then, and a reset does
+            not revoke them, so they work again after that change. Use "Revoke
+            all API tokens" on the Users page to end them for good.
           </p>
           <div className="flex justify-end pt-2">
             <button
@@ -606,8 +608,10 @@ function ResetPasswordModal({
           <span>
             Also revoke all of this user's API tokens
             <span className="block text-xs text-muted-foreground">
-              A reset ends the user's sessions but leaves API tokens working;
-              revoking them can break automation that runs on them.
+              A reset ends the user's sessions and leaves API tokens in place,
+              but every call with them is refused (403) until the user sets a
+              new password; after that they work again. Revoking them ends them
+              for good and can break automation that runs on them.
             </span>
           </span>
         </label>
@@ -956,10 +960,13 @@ export function UsersPage() {
         message={
           revokeUser && (
             <>
-              Revoke the {revokeUser.api_token_count} active API token(s) of{" "}
+              Revoke the {revokeUser.api_token_count} unexpired API token(s) of{" "}
               <strong>{revokeUser.username}</strong>? Automation using them
-              stops working. The account and its sessions are not affected. The
-              user can mint new tokens.
+              stops working for good. If the user still has to set a new
+              password (after a reset, say), these tokens are refused until then
+              anyway; revoking them means they do not work again after it. The
+              account and its sessions are not affected. The user can mint new
+              tokens.
             </>
           )
         }
