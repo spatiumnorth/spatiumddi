@@ -166,6 +166,57 @@ async def test_does_not_ask(
     assert await _denied(db_session) == []
 
 
+_AUTH = {"machine": "mirror.example.test", "login": "apt", "password": "stored-pw"}
+_PROXY = "http://apt:stored-pw@proxy.example.test:3128"
+
+
+@pytest.mark.parametrize(
+    "guess",
+    [
+        {"apt_auth": [_AUTH]},
+        {"apt_proxy_http": _PROXY},
+        {"apt_proxy_https": _PROXY},
+        {"apt_sources": [{**_SOURCE, "uri": "https://apt:stored-pw@deb.example.test/debian"}]},
+    ],
+    ids=["apt password", "http proxy", "https proxy", "source uri"],
+)
+async def test_a_stored_credential_cannot_be_guessed_without_the_step_up(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    stepup_budget: list[object],
+    guess: dict[str, Any],
+) -> None:
+    """Sending the stored credential in the clear is answered as a wrong one is."""
+    headers = await _admin(db_session)
+    await _stored(client, headers)
+    res = await client.put(_URL, headers=headers, json={**guess, "stepup_password": _PW})
+    assert res.status_code == 200, res.text
+
+    res = await client.put(_URL, headers=headers, json=guess)
+    assert res.status_code == 403, res.text
+    assert res.headers["X-Stepup-Required"] == "true"
+
+
+async def test_a_masked_credential_sent_back_does_not_ask(
+    client: AsyncClient, db_session: AsyncSession, stepup_budget: list[object]
+) -> None:
+    headers = await _admin(db_session)
+    await _stored(client, headers)
+    body = {"apt_proxy_http": _PROXY, "apt_auth": [_AUTH], "stepup_password": _PW}
+    assert (await client.put(_URL, headers=headers, json=body)).status_code == 200
+    shown = (await client.get(_URL, headers=headers)).json()
+    assert "stored-pw" not in shown["apt_proxy_http"]
+
+    kept = [{"machine": _AUTH["machine"], "login": _AUTH["login"]}]
+    res = await client.put(
+        _URL,
+        headers=headers,
+        json={"apt_proxy_http": shown["apt_proxy_http"], "apt_auth": kept},
+    )
+    assert res.status_code == 200, res.text
+    assert await _denied(db_session) == []
+
+
 async def test_removing_a_key_does_not_ask(
     client: AsyncClient, db_session: AsyncSession, stepup_budget: list[object]
 ) -> None:

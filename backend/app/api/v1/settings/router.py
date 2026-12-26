@@ -71,6 +71,7 @@ from app.services import forward_status, log_stream_forward
 from app.services.api_token_scopes import token_write
 from app.services.appliance.access import console_only_detail, covers, effective_doors
 from app.services.appliance.apt import (
+    carries_credential,
     mask_proxy_url,
     mask_source_uris,
     render_sources_list,
@@ -2377,9 +2378,13 @@ def _host_changes_needing_confirmation(
     onto the appliance hosts, or change what software they install. The
     operator confirms those.
 
-    Compared with the stored values, so sending a section back as it is asks
-    nothing. Removing or renaming a key, tightening SSH and the unattended
+    Compared with the stored values, so sending a section back as it was read
+    asks nothing. Removing or renaming a key, tightening SSH and the unattended
     upgrade switches ask nothing. A field not named here asks when it changes.
+
+    A credential spelled out in the request always asks, the stored one
+    included: answering a right guess differently would let a session that has
+    not confirmed find it by trying.
     """
     return [
         field
@@ -2415,12 +2420,16 @@ def _host_field_needs_confirmation(
         return _sources_widened(list(st.ssh_allowed_source_networks or []), value)
     if field in ("apt_proxy_http", "apt_proxy_https"):
         stored = getattr(st, field) or ""
+        if carries_credential(value):
+            return True
         try:
             return restore_proxy_credentials(value, stored) != stored
         except ValueError:
             return True
     if field == "apt_sources":
         stored_sources = list(st.apt_sources or [])
+        if any(carries_credential(s.uri) for s in (body.apt_sources or [])):
+            return True
         try:
             sent = [
                 _apt_source_row(
@@ -2445,11 +2454,11 @@ def _host_field_needs_confirmation(
         )
     if field == "apt_auth":
         stored_auth = list(st.apt_auth or [])
+        if any(a.password for a in (body.apt_auth or [])):
+            return True
 
         def _auth(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
-            return [
-                (r.get("machine"), r.get("login"), _opened(r.get("password_enc"))) for r in rows
-            ]
+            return [(r.get("machine"), r.get("login"), r.get("password_enc")) for r in rows]
 
         return _auth(_merge_apt_auth(stored_auth, body.apt_auth or [])) != _auth(stored_auth)
     # Every other field, one added later included: any change.

@@ -187,6 +187,13 @@ def mask_proxy_url(url: str | None) -> str:
     return f"{prefix}{PROXY_USERINFO_MASK}@{rest}"
 
 
+def carries_credential(url: str) -> bool:
+    """True when ``url`` spells a credential out, rather than the ``***`` mask
+    that keeps the stored one."""
+    _, userinfo, _ = _split_proxy_userinfo(url)
+    return userinfo is not None and userinfo != PROXY_USERINFO_MASK
+
+
 def _destination(url: str) -> tuple[str, str]:
     """Scheme and ``host[:port]`` of a URL, as apt reads it."""
     prefix, _, rest = _split_proxy_userinfo(url)

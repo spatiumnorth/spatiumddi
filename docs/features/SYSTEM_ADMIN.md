@@ -457,7 +457,9 @@ any of these changes. Until they have, a local superadmin has to do it.
 Turning a destination off, and changing its schedule, retention, name,
 description or restore-drill schedule, do not ask. The server compares each
 field with the stored value, so sending a setting back unchanged does not ask
-either, and one change from the list above makes the whole save ask. Note that
+either, and one change from the list above makes the whole save ask. A
+passphrase or secret sent in the request always asks, even when it is the stored
+one (leave it out, or blank, to keep it). Note that
 a shorter retention removes older archives at the next run.
 
 An **Exclude secrets** archive, scheduled backups, **Run now**, **Test**,

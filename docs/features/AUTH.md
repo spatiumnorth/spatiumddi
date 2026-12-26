@@ -403,7 +403,9 @@ session alone doesn't prove and an SSO account has no local password.
   APT is managed. Removing or renaming a key, tightening SSH, switching
   unattended upgrades or their automatic reboot on or off, their package
   blocklist and reboot time, sending the stored values back unchanged and every
-  other setting do not ask. One change that asks makes the whole save ask. The Copilot cannot
+  other setting do not ask. One change that asks makes the whole save ask. A
+  credential written out in the request (an APT password, or one inside a proxy
+  or source URL) always asks, even when it is the stored one. The Copilot cannot
   approve an appliance, since a proposal has nowhere to take the answer. The
   SSH keys an appliance reports from its installer are imported only once it is
   approved.

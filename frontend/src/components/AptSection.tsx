@@ -170,6 +170,10 @@ export function AptSection({
         })),
       );
       setSources(updated.apt_sources || []);
+      // A credential typed into a proxy URL reads back masked; sending it
+      // spelled out again would ask for the password on every later save.
+      setProxyHttp(updated.apt_proxy_http);
+      setProxyHttps(updated.apt_proxy_https);
       // #164 — re-sync the unattended policy fields from the server response
       // so backend normalisation (dropped-empty origins, stripped whitespace)
       // is reflected instead of the operator's raw textarea input.

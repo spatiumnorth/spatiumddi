@@ -505,7 +505,7 @@ Two more sets of calls need it:
 | Call | When |
 |---|---|
 | `POST /appliance/appliances/{id}/approve` and `…/reauthorize` | Always, for an appliance not already approved. The body is new: these calls took none before |
-| `PUT /settings` | Only when the request adds a key to `ssh_authorized_keys`, loosens SSH access, or changes an `apt_*` setting other than the unattended-upgrade switches, blocklist and reboot time. Sending stored values back unchanged does not count |
+| `PUT /settings` | Only when the request adds a key to `ssh_authorized_keys`, loosens SSH access, or changes an `apt_*` setting other than the unattended-upgrade switches, blocklist and reboot time. Sending stored values back unchanged does not count, except a credential written out in the request (an `apt_auth` password, or one inside a proxy or source URL), which always asks |
 
 ```bash
 # The password is read from a file only the script's user can read.

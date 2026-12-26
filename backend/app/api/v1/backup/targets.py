@@ -360,11 +360,26 @@ def _to_response(t: BackupTarget) -> BackupTargetResponse:
     )
 
 
+def _sent_in_the_clear(value: Any) -> bool:
+    """A secret value in a request, not the blank or placeholder that keeps the
+    stored one."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value != REDACTED_SENTINEL
+        and not value.startswith(ENC_PREFIX)
+    )
+
+
 def _update_needs_stepup(row: BackupTarget, driver: Any, payload: dict[str, Any]) -> bool:
     """Whether an update asks for the step-up, judged on what it would change
-    in the stored row: a new address, path, login or secret, another passphrase
-    or hint, another write-only mode, or turning the target on. Turning it off
-    and the small edits do not. A field not named here asks."""
+    in the stored row: a new address, path or login, another hint or write-only
+    mode, or turning the target on. Turning it off and the small edits do not.
+    A field not named here asks.
+
+    A passphrase or secret sent in the clear always asks, the stored one
+    included: answering a right guess differently would let a session that has
+    not confirmed find it by trying."""
     for key, value in payload.items():
         if key in _NO_STEPUP_UPDATE_KEYS:
             continue
@@ -379,16 +394,13 @@ def _update_needs_stepup(row: BackupTarget, driver: Any, payload: dict[str, Any]
             if value is not None and value != row.passphrase_hint:
                 return True
         elif key == "passphrase":
-            if value is None:
-                continue
-            try:
-                if value != decrypt_str(row.passphrase_encrypted):
-                    return True
-            except ValueError:
+            if value is not None:
                 return True
         elif key == "config":
             if value is None:
                 continue
+            if any(_sent_in_the_clear(value.get(n)) for n in secret_field_names(driver)):
+                return True
             try:
                 check_config_value_types(driver, value)
                 merged = merge_config_for_update(driver, incoming=value, existing=row.config)
@@ -809,8 +821,7 @@ async def update_target(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             row.drill_cron = payload["drill_cron"]
 
-    # Without a confirmation the passphrase sent is the stored one.
-    if method and payload.get("passphrase") is not None:
+    if payload.get("passphrase") is not None:
         row.passphrase_encrypted = encrypt_str(payload["passphrase"])
 
     for key in (

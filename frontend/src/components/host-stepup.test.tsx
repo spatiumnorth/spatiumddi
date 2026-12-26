@@ -150,6 +150,28 @@ describe("host settings confirmation", () => {
   }
 });
 
+describe("package sources after a confirmed save", () => {
+  it("shows the proxy as the server reads it, not the credential typed", async () => {
+    updateApt.mockResolvedValue({
+      ...values,
+      apt_proxy_http: "http://***@proxy.example.test:3128",
+    });
+    mount(
+      <AptSection values={values} isSuperadmin applianceMode inputCls="" />,
+    );
+    const proxy = screen.getByPlaceholderText(
+      /^HTTP proxy/,
+    ) as HTMLInputElement;
+    fireEvent.change(proxy, {
+      target: { value: "http://apt:typed@proxy.example.test:3128" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(proxy.value).toBe("http://***@proxy.example.test:3128"),
+    );
+  });
+});
+
 describe("ApprovalModal", () => {
   it("sends the password with the approval and shows the refusal", () => {
     const onConfirm = vi.fn();

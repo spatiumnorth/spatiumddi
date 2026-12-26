@@ -26,6 +26,7 @@ from app.models.auth import APIToken, User
 from app.models.backup import BackupTarget
 from app.services.backup.runner import run_backup_for_target
 from app.services.backup.targets import get_destination
+from app.services.backup.targets.secrets_config import encrypt_config_secrets
 from app.services.mfa import encrypt_secret, generate_secret
 from app.services.reauth import ReauthOutcome, reverify_operator
 
@@ -424,7 +425,6 @@ _SMALL_EDITS: dict[str, dict[str, Any]] = {
         "enabled": True,
         "write_only": False,
         "passphrase_hint": "",
-        "passphrase": "a-passphrase-long-enough",
     },
     "nulls": {"enabled": None, "write_only": None, "config": None, "passphrase": None},
 }
@@ -481,6 +481,37 @@ async def test_a_risky_edit_of_a_destination_asks(
     assert target.name == "dest" and target.config == {"path": str(tmp_path)}
     res = await client.patch(url, json={**body, "stepup_password": _PW}, headers=headers)
     assert res.status_code == 200, res.text
+
+
+@pytest.mark.asyncio
+async def test_a_stored_passphrase_cannot_be_guessed_without_the_step_up(
+    client: AsyncClient, db_session: AsyncSession, tmp_path: Path
+) -> None:
+    """A right guess answers as a wrong one does, so a session that has not
+    confirmed cannot learn the passphrase by trying."""
+    _, headers = await _admin(db_session)
+    target = await _target(db_session, tmp_path)
+    url = f"/api/v1/backup/targets/{target.id}"
+
+    for guess in ("a-passphrase-long-enough", "another-passphrase-entirely"):
+        res = await client.patch(url, json={"passphrase": guess}, headers=headers)
+        assert res.status_code == 403, res.text
+        assert res.headers["X-Stepup-Required"] == "true"
+
+
+def test_a_secret_sent_in_the_config_asks_whether_or_not_it_is_the_stored_one() -> None:
+    driver = get_destination("s3")
+    stored = encrypt_config_secrets(driver, {"bucket": "b", "secret_access_key": "stored-secret"})
+    row = BackupTarget(kind="s3", config=stored, enabled=True, write_only=False)
+
+    def asks(config: dict[str, Any]) -> bool:
+        return targets_router._update_needs_stepup(row, driver, {"config": config})
+
+    assert asks({"secret_access_key": "stored-secret"})
+    assert asks({"secret_access_key": "a-wrong-guess"})
+    # What the console and a read-back send: the secret left as it is.
+    assert not asks({"bucket": "b", "secret_access_key": ""})
+    assert not asks({"bucket": "b", "secret_access_key": "<set>"})
 
 
 def test_an_update_field_added_later_asks(tmp_path: Path) -> None:
