@@ -2495,18 +2495,23 @@ def heartbeat_once(
     # #6252 — before the promote/demote block below: the join stops k3s and
     # this pod with it, so the ruleset has to be on its way first, and the join
     # waits for it.
-    firewall_hash = _dispatch_firewall(
-        body_out.get("firewall_settings"),
-        role_assignment,
-        log,
-        cluster_peer_cidrs,
-        pod_cidrs=fw_pod_cidrs,
-        service_cidrs=fw_service_cidrs,
-        cp_member_count=fw_cp_member_count,
-        vip_configured=fw_vip_configured,
-        web_ui_allowed_cidrs=fw_web_ui_cidrs,
-        ssh_scope_cidrs=fw_ssh_scope_cidrs,
-    )
+    #
+    # A node not yet approved is told none of the inputs, so it renders
+    # nothing and keeps the ruleset it has.
+    firewall_hash = None
+    if body_out.get("state") != "pending_approval":
+        firewall_hash = _dispatch_firewall(
+            body_out.get("firewall_settings"),
+            role_assignment,
+            log,
+            cluster_peer_cidrs,
+            pod_cidrs=fw_pod_cidrs,
+            service_cidrs=fw_service_cidrs,
+            cp_member_count=fw_cp_member_count,
+            vip_configured=fw_vip_configured,
+            web_ui_allowed_cidrs=fw_web_ui_cidrs,
+            ssh_scope_cidrs=fw_ssh_scope_cidrs,
+        )
 
     # #272 Phase 7b — control-plane promote/demote. The host-side runner
     # (spatium-cluster-join) reconfigures k3s + reports back via the

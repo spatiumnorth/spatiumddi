@@ -36,6 +36,16 @@ the body (the IPAM imports) checks the token itself, and a route whose answer
 covers a whole block or space it was handed (an export) refuses a token bound
 to subnets rather than relying on this admit.
 
+The grant is held to the action as well as the row: ``read`` on one subnet
+and ``write`` on another writes only the second. A read takes any grant on the
+row; a write takes the method's action on it, a ``@read_only_post`` preview
+included, since each one keyed on a row previews a write to it.
+
+A write whose path names no subnet, address or zone (creating a zone, editing
+a server group, anything on a block or space) has no row the binding could
+allow it on, so a bound token is refused. The few that take their rows from
+the body and check each one are marked ``checks_bound_rows``.
+
 Sessions and tokens without resource grants are untouched (one attribute
 read, no query). A token with a wildcard ``subnet`` grant is not checked on
 blocks and spaces. An id that does not parse, or an address that does not
@@ -60,10 +70,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
-from app.api.token_binding import mark_router_token_scoped
+from app.api.token_binding import mark_router_token_scoped, route_checks_bound_rows
 from app.core.permissions import (
     _token_grants_for,
     _user_rbac_allows,
+    action_for_request,
+    method_action_for_request,
     token_scope_allows,
     token_scoped_resource_ids,
 )
@@ -85,6 +97,9 @@ def _deny(what: str) -> HTTPException:
         status_code=status.HTTP_403_FORBIDDEN,
         detail=f"API token is not scoped to this {what}",
     )
+
+
+_ROW_PARAMS = ("subnet_id", "address_id", "zone_id")
 
 
 def _ids(request: Request, name: str) -> list[uuid.UUID]:
@@ -161,17 +176,23 @@ def owner_may_know_address(user: Any, address: IPAddress) -> bool:
 
 
 async def enforce_path_token_scope(request: Request, current_user: CurrentUser, db: DB) -> None:
-    if not _token_grants_for(current_user):
+    grants = _token_grants_for(current_user)
+    if not grants:
         return  # session / unscoped token: nothing to narrow
 
+    # The action each named row must be granted. A preview is ``read`` to the
+    # router gate (``@read_only_post``) but previews a write to the row.
+    reading = action_for_request(request) == "read"
+    action = method_action_for_request(request)
+
     for subnet_id in _ids(request, "subnet_id"):
-        if not token_scope_allows(current_user, "subnet", subnet_id):
+        if not token_scope_allows(current_user, "subnet", subnet_id, action):
             raise _deny("subnet")
 
     for address_id in _ids(request, "address_id"):
         address = await db.get(IPAddress, address_id)
         if address is not None and not token_scope_allows(
-            current_user, "subnet", address.subnet_id
+            current_user, "subnet", address.subnet_id, action
         ):
             if not owner_may_know_address(current_user, address):
                 # The owner holds no grant that shows this address (a grant
@@ -183,7 +204,7 @@ async def enforce_path_token_scope(request: Request, current_user: CurrentUser, 
             raise _deny("subnet")
 
     for zone_id in _ids(request, "zone_id"):
-        if not token_scope_allows(current_user, "dns_zone", zone_id):
+        if not token_scope_allows(current_user, "dns_zone", zone_id, action):
             raise _deny("DNS zone")
 
     # A zone-bound token gets through the DNS gate on ``dns_group`` too
@@ -201,30 +222,56 @@ async def enforce_path_token_scope(request: Request, current_user: CurrentUser, 
                     group_ids.append(server.group_id)
             for group_id in group_ids:
                 if group_id not in zone_groups and not token_scope_allows(
-                    current_user, "dns_group", group_id
+                    current_user, "dns_group", group_id, action
                 ):
                     raise _deny("DNS server group")
 
+    await _enforce_containers(request, current_user, db, action)
+
+    # A write is allowed through the row it names. A route that names none in
+    # its path reaches beyond the grants unless it checks the body's rows. A
+    # grant over a whole type (no API mints one) leaves that to the handler.
+    if (
+        not reading
+        and not any(name in request.path_params for name in _ROW_PARAMS)
+        and not route_checks_bound_rows(request)
+        and all(g.get("resource_id") not in (None, "*") for g in grants)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "This API token is restricted to specific subnets or DNS zones, "
+                "and can change only what is inside them"
+            ),
+        )
+
+
+async def _enforce_containers(
+    request: Request, current_user: CurrentUser, db: AsyncSession, action: str
+) -> None:
+    """403 for a ``block_id`` / ``space_id`` that holds none of the token's
+    subnets and that no grant names."""
     block_ids = _ids(request, "block_id")
     space_ids = _ids(request, "space_id")
-    if block_ids or space_ids:
-        granted = _token_subnet_uuids(current_user)
-        if granted is None:
-            return  # wildcard subnet grant: every block and space is in scope
-        spaces, blocks = await _granted_containers(db, granted)
-        # A grant naming the block or space itself also admits it, so this
-        # floor stays in step with the per-handler checks if those types
-        # ever become grantable.
-        for block_id in block_ids:
-            if block_id not in blocks and not token_scope_allows(
-                current_user, "ip_block", block_id
-            ):
-                raise _deny("IP block")
-        for space_id in space_ids:
-            if space_id not in spaces and not token_scope_allows(
-                current_user, "ip_space", space_id
-            ):
-                raise _deny("IP space")
+    if not block_ids and not space_ids:
+        return
+    granted = _token_subnet_uuids(current_user)
+    if granted is None:
+        return  # wildcard subnet grant: every block and space is in scope
+    spaces, blocks = await _granted_containers(db, granted)
+    # A grant naming the block or space itself also admits it, so this
+    # floor stays in step with the per-handler checks if those types
+    # ever become grantable.
+    for block_id in block_ids:
+        if block_id not in blocks and not token_scope_allows(
+            current_user, "ip_block", block_id, action
+        ):
+            raise _deny("IP block")
+    for space_id in space_ids:
+        if space_id not in spaces and not token_scope_allows(
+            current_user, "ip_space", space_id, action
+        ):
+            raise _deny("IP space")
 
 
 def include_token_scoped(

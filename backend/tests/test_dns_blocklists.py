@@ -643,7 +643,7 @@ async def test_toggling_the_flag_restamps_existing_feed_rows(
 async def test_over_long_domain_422_names_the_limit(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    """#5211: an Add of a name over 512 characters says it is too long."""
+    """#5211: an Add of a name over 253 characters says it is too long."""
     _, token = await _make_user(db_session, superadmin=True, username="bllongadd")
     headers = {"Authorization": f"Bearer {token}"}
     resp = await client.post("/api/v1/dns/blocklists", json={"name": "add-long"}, headers=headers)
@@ -654,27 +654,29 @@ async def test_over_long_domain_422_names_the_limit(
             f"/api/v1/dns/blocklists/{bl_id}/{path}", json={"domain": name}, headers=headers
         )
         assert resp.status_code == 422, resp.text
-        assert "too long" in resp.json()["detail"] and "512" in resp.json()["detail"]
+        assert "too long" in resp.json()["detail"] and "253" in resp.json()["detail"]
 
 
 @pytest.mark.asyncio
-async def test_add_of_a_512_character_name_is_stored_and_audited(
+async def test_add_of_a_253_character_name_is_stored_and_audited(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    """#5211: a name of exactly 512 characters is accepted by a single Add and
-    an Add exception; the audit row's display label, which also carries the
+    """#5211: a name of exactly 253 characters (the longest a DNS name can be,
+    #6418) is accepted by a single Add and an Add exception; the audit row's display label, which also carries the
     list's name, is clipped to its 500-character column instead of failing
     the save."""
     from sqlalchemy import select
 
     from app.models.audit import AuditLog
 
-    _, token = await _make_user(db_session, superadmin=True, username="bl512add")
+    _, token = await _make_user(db_session, superadmin=True, username="bl253add")
     headers = {"Authorization": f"Bearer {token}"}
-    resp = await client.post("/api/v1/dns/blocklists", json={"name": "add-512"}, headers=headers)
+    resp = await client.post(
+        "/api/v1/dns/blocklists", json={"name": "add-253-" + "n" * 247}, headers=headers
+    )
     bl_id = resp.json()["id"]
-    name = ".".join(["a" * 62] * 8) + ".abcd.com"
-    assert len(name) == 512
+    name = ".".join(["a" * 61] * 4) + ".com.a"
+    assert len(name) == 253
     for path in ("entries", "exceptions"):
         resp = await client.post(
             f"/api/v1/dns/blocklists/{bl_id}/{path}", json={"domain": name}, headers=headers

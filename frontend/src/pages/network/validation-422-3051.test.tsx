@@ -91,7 +91,9 @@ describe("a 422 array is shown, not rendered raw (#3051)", () => {
   it("multicast port out of range shows the message and keeps the page", async () => {
     wrap(<PortsTab groupId="g1" />);
     fireEvent.change(await screen.findByPlaceholderText("Port"), {
-      target: { value: "70000" },
+      // In range here: the form refuses 70000 itself now (#6434), and this
+      // test is about the server's 422.
+      target: { value: "7000" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
     await waitFor(() =>

@@ -37,6 +37,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import unicodedata
+from collections.abc import Iterable
 
 import dns.name
 import dns.rdata
@@ -773,6 +774,51 @@ def sanitize_host_label(raw: str | None) -> str:
     # (correctly) rejects and which breaks a BIND9 zone load. Stripping after
     # the cut keeps the sanitizer's output a valid label (issue #597 review).
     return s[:MAX_LABEL_LEN].strip("-")
+
+
+def host_of_fqdn(raw: str | None) -> str | None:
+    """The host label of a name a server reports fully qualified (#6196).
+
+    Windows DHCP reports a lease's ``HostName`` as ``host.domain``. IPAM holds
+    a host name and publishes it in the subnet's own zone, so only the first
+    label is kept, whatever the domain. An IP address is not a qualified name
+    and is left as it is.
+    """
+    name = (raw or "").strip().rstrip(".")
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        name = next((label for label in name.split(".") if label), "")
+    return name or None
+
+
+def reported_reservation_name(
+    reported: str | None, stored: str | None, domains: Iterable[str | None]
+) -> str:
+    """The name to hold for a reservation a Windows server reports (#6196).
+
+    Unlike a lease's, a reservation's name is free text an operator may have
+    typed, so only a domain is taken off it:
+
+    * Windows renames a reservation to the client's full name when the client
+      takes it. When that is just ``stored`` with a domain added (one of
+      ``domains``, or any with a dot in it), ``stored`` is kept.
+    * Otherwise a suffix that is one of ``domains`` (the scope's and subnet's
+      own) is cut off.
+    * A name in any other domain, or with other dots, is taken as reported.
+    """
+    name = (reported or "").strip().rstrip(".")
+    kept = (stored or "").strip().rstrip(".")
+    known = {d.strip().strip(".").lower() for d in domains if d and d.strip(". ")}
+    lowered = name.lower()
+    if kept and lowered.startswith(f"{kept.lower()}."):
+        suffix = lowered[len(kept) + 1 :]
+        if suffix in known or "." in suffix:
+            return kept
+    for domain in sorted(known, key=len, reverse=True):
+        if lowered.endswith(f".{domain}"):
+            return name[: -len(domain) - 1]
+    return name
 
 
 def sanitize_hostname(raw: str | None) -> str:
