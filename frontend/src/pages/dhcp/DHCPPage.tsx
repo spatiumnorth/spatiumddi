@@ -2787,6 +2787,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
           <Pager
             page={page}
             total={total}
+            answered={data !== undefined && !isFetching}
             pageSize={pageSize}
             onChange={setPage}
           />
@@ -2993,6 +2994,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
         <Pager
           page={page}
           total={total}
+          answered={data !== undefined && !isFetching}
           pageSize={pageSize}
           onChange={setPage}
         />

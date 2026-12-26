@@ -253,6 +253,7 @@ export function BACnetDevicesPage() {
               <Pager
                 page={page}
                 total={total}
+                answered={devicesQ.data !== undefined && !devicesQ.isFetching}
                 pageSize={PAGE_SIZE}
                 onChange={setPage}
               />

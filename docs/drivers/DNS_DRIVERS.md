@@ -477,7 +477,8 @@ the control-plane preview template `named.conf.j2`.
   dry-run (count + log drops, drop nothing) for sizing the limit safely.
 - `minimal_responses`, `tcp_clients`, `clients_per_query`,
   `max_clients_per_query`, `recursive_clients` each render only when set.
-- `serve_stale_enabled` renders `stale-answer-enable yes;`; `stale_answer_ttl`
+- `serve_stale_enabled` renders `stale-cache-enable yes;` (keep expired
+  records; without it nothing stale is ever served, #6419) and `stale-answer-enable yes;`; `stale_answer_ttl`
   and `max_stale_ttl` (`stale-answer-ttl`, `max-stale-ttl`) render only while
   it is on (#3567).
 - **Every field defaults to a no-op**, so adding the feature renders
@@ -543,7 +544,7 @@ The catalog is for BIND secondaries outside the group. They point `catalog-zones
 
 Located at [`app/drivers/dns/windows.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/windows.py). Class: `WindowsDNSDriver`. Two capability tiers coexist on the same driver class; which one applies at runtime depends on whether `DNSServer.credentials_encrypted` is set.
 
-### 3.1 Path A — RFC 2136 (always available)
+### 3.1 Path A — RFC 2136 (no credentials)
 
 | Operation | Mechanism | Notes |
 |---|---|---|

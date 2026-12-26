@@ -230,6 +230,15 @@ class accepts an option either family accepts.
 Raw `option_data` is refused: it is for internal producers such as the
 E911 location options (#972).
 
+**Commas and backslashes (#6538).** Type a string option (`tftp-server-name`,
+`bootfile-name`, `code:132` / `160` / `161` / `176` / `242`) as the client
+should get it: `MCIPADD=192.0.2.10,MCPORT=1719` reaches the phone whole. Kea
+splits option data at commas, so SpatiumDDI escapes them, and backslashes,
+when it renders the value. A comma you escaped yourself (`\,`, which used to
+be the only way to send one) still means a comma. In list options the comma
+keeps separating items. The server's **Config** tab shows the escaped form,
+which is what Kea is given. The Kea importer reads it back unescaped.
+
 `domain-name-servers`, `interface-mtu` and `boot-file-name` are stored as
 their canonical names. The custom-options editor sends a catalogue name
 (`vendor-encapsulated-options`) with its code. It is stored as `code:43`,
@@ -1697,10 +1706,11 @@ untouched. A socket that does not open (UDP 67 held by another process) is
 logged as `dhcp_interface_socket_not_added` and tried again, ever more slowly,
 at most five minutes apart. A changed address set still draws a reload (#4428).
 
-Kea 3.2.1 itself uses a full CPU core once an interface it has a socket on is
-set administratively down or removed, and goes on doing so after the interface
-is up again, until a DHCP packet arrives there or Kea reloads. A lost carrier
-(cable out) does not cause it.
+With its default event handler, Kea 3.2.1 uses a full CPU core once an
+interface it has a socket on is set administratively down or removed. The Kea
+image starts Kea with `KEA_EVENT_HANDLER_TYPE=poll` so that it does not (#6224):
+it logs one socket error for the interface and stays idle (see
+[Socket event handler](../drivers/DHCP_DRIVERS.md#socket-event-handler-6224)).
 
 ## 4e. DISCOVER-flood detection (#4737)
 
@@ -1903,6 +1913,21 @@ removed) or was reassigned to a different MAC — gives operators a
 - Daily prune task (`app.tasks.dhcp_lease_history_prune`) honours
   `PlatformSettings.dhcp_lease_history_retention_days` (default
   90; set to 0 to keep forever).
+
+#### Leases of a server waiting for approval
+
+A server waiting for approval cannot report, so its silence says nothing about
+its leases. The expiry sweep leaves them, their IPAM rows and their DNS records
+as they are, also past their expiry; the lease list goes on showing them as
+`active`. In a server group, an address that an approved partner has seen since
+is not held back: the partner's reports decide, its releases and expiries
+included.
+
+After the approval they are left alone for one more hour, in which the agent
+sends the lease reports it kept and a list of its current leases. Then the sweep
+ages them as usual, whether or not the agent came back. A server that is never
+approved keeps its leases until you approve it or delete it; deleting it removes
+them and their mirrors as for any server.
 
 ---
 
@@ -2301,12 +2326,13 @@ When two DHCP server containers serve the same pool, they must not hand the same
 
 Kea's load balancing decides which server *answers* a client. It does not decide which addresses that server may offer: with one shared pool, two new clients that arrive together can be offered the same address, and Kea's own manual requires the pool to be divided. The agent does this when it renders the config, so the pool in SpatiumDDI stays one pool, with one occupancy figure:
 
-- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address.
+- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address, over all the pools of a scope that have the same class restriction.
+- **Excluded ranges** are cut out first, and each part that is left is sliced on its own. A part of a single address cannot be sliced, so the single addresses take turns between the two servers, afresh in each block of 16 addresses (#6410). With every second address excluded, the first server offers one of them, the other server the next. Both work this out from the configuration, so there is nothing to set.
 - Why slices and not two halves: a server with one shared pool hands addresses out from the low end, so a pair that has been running has its leases there. Cut in two, the lower half would be full and the upper one empty right after the upgrade. With slices both servers keep about the same number of free addresses however full the pool is.
 - A server only chooses from its own slices when it answers a **DHCPDISCOVER**. A **DHCPREQUEST** (renew, rebind, or a client rebooting with the address it remembers) may use any of them, so a lease taken before the upgrade keeps its address.
 - In `partner-down` or maintenance the surviving server serves both shares and renews every lease.
 
-In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
+In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. **Changing an exclusion** can move the other single addresses of the same block of 16, and one or two addresses higher up that keep the totals level. A part that is divided or joined by the change is sliced afresh at its new size, so up to about half of its addresses can change server. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
 
 What this costs, compared with one shared pool:
 
@@ -2320,11 +2346,11 @@ What this costs, compared with one shared pool:
   | 100 | 75 % | 86 % | 4 |
   | 250 | 85 % | 91 % | 6 |
   | 1,000 | 90 % | 95 % | 13 |
-- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool you resize past one of the sizes above. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
+- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address, or none while that server has no free address in its share. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases whose address changed server because you resized a pool past one of the sizes above or changed an exclusion. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
 
 Pools that are **not** split:
 
-- A pool of one address. Both servers can offer it.
+- A single address that is the only one of its kind: a scope (or a class restriction within a scope) that serves one address in all. Both servers can offer it.
 - A pool you already divided by hand with a client class that is `HA_<server name>`, or that tests `member('HA_<server name>')`. It is rendered as you wrote it.
 - A pool restricted to a class SpatiumDDI cannot combine with the server's: a class with no match expression (assigned only by reservations), or a name that is not one of the group's classes or a Kea built-in. The agent logs `kea_ha_pool_not_split`, and two clients of that class can still be offered one address.
 
@@ -2757,6 +2783,10 @@ fingerbank device classes and an outcome — an option set, a lease
 time, and optionally a pool — and SpatiumDDI compiles it into a real
 Kea client-class `test` expression.
 
+Each policy has a **Priority**, 100 unless changed, set in the New and
+Edit dialogs. The policy list shows it and is ordered by it: the lower
+number first, then the name.
+
 ### Device classes are fingerbank's strings, not tidy categories
 
 Worth setting expectations before the first policy: `device_class` is
@@ -2891,6 +2921,24 @@ an empty `test`: a Kea client class with no test matches every packet,
 which would hand a quarantine's option set and lease time to the whole
 network. The agent renderer fails closed the same way.
 
+**Which value wins (#6540).** A device a policy matches gets the policy's
+value of an option even where the scope or the pool sets that option too. A
+host reservation's own option still wins over the policy. Kea takes an option
+from the pool and the subnet before any class, so SpatiumDDI also writes the
+policy's value into each subnet and pool that sets the option, tagged with the
+policy's class (`client-classes` on the `option-data` entry). Where several
+enabled policies match one device and set the same option, the one with the
+lower `priority` number wins, then the name that sorts first; the same order
+decides the lease time. Kea does not promise an order between tagged entries,
+so a later policy's entry is tagged with a helper class,
+`spatium-device-<slug>-over-<hash>`, which matches the policy's devices that
+no earlier policy setting that option matches. Policies are group-wide, so
+this applies in every DHCPv4 scope of the group. Hand-written client classes
+and phone profiles do not do this. A scope's or pool's own option still wins
+over theirs, and where neither sets the option they are evaluated before
+policies. So for a device that matches both, the policy's value wins where
+the scope sets the option, and the class's or profile's where it does not.
+
 The maximum number of signature terms in one expression is 128. Kea's
 parser is not the constraint (a 1024-term / 32 KB expression loads
 fine); per-packet evaluation cost and operator legibility are. Hitting
@@ -2951,12 +2999,19 @@ server in the group.
 to `pxe_profile`. The scope create / edit modal surfaces a "PXE
 profile" picker; null = no PXE on this scope.
 
-**Kea render.** When a scope has a PXE profile attached, the agent
-renders one `client-class` per arch-match (matching DHCP option 93
-via `option dhcp.client-arch`) plus one `iPXE` class guarded by a
-substring match on `option dhcp.user-class` so legacy PXE clients
-see the BIOS bootfile and iPXE clients (which loop back with the
-`iPXE` user-class set) jump straight to the chained iPXE script.
+**Kea render.** When a scope has a PXE profile attached, each rule
+(arch-match) selects its clients by vendor class (option 60) and
+architecture (option 93). A rule of the kind `ipxe_chain` also requires the
+user class `iPXE` (option 77), so it answers iPXE and nobody else (#6539).
+iPXE sends the same vendor class and architecture as the firmware that loaded
+it, so in a profile that has a chain rule no `first_stage` rule gives iPXE its
+boot fields, whatever the priorities say: the firmware is offered its iPXE
+binary, and iPXE is offered the script URL. Priority orders rules of the same
+kind. A pool restricted to a `first_stage` rule's class still serves iPXE; one
+restricted to a chain rule's class serves iPXE only. An `iPXE` vendor class on
+a chain rule, which the form once suggested, is ignored: iPXE never sends it
+in option 60. In a profile with a chain rule for one architecture only, iPXE
+of another architecture is offered no boot file.
 
 **Admin UI.** New `/dhcp/groups/{id}/pxe` page lists profiles for a
 group with create / edit / delete + an in-line preview of the

@@ -144,7 +144,9 @@ The worker and beat log through the same pipeline as the api (#1246),
 including Celery's own stdlib lines (`Task … received` / `succeeded`), so
 one filter on `service` / `request_id` covers all three. The effective
 level is the more verbose of `--loglevel` and `LOG_LEVEL`, and `--logfile`
-receives the JSON lines. A worker running an embedded scheduler (`-B`) logs
+receives the JSON lines. The HTTP client libraries (`httpx`, `httpcore`)
+log warnings and errors only, at every level, `DEBUG` included, because
+their request lines hold full URLs. A worker running an embedded scheduler (`-B`) logs
 as `service=worker`; its scheduler lines carry `logger=celery.beat`. The one
 plain-text exception is Celery's startup banner, printed once before logging
 is configured.
@@ -541,10 +543,10 @@ events have no source address.
   counts as new, since the stored one is never returned) while a header is
   stored must send the header again, or `""` to clear it, or it is refused
   with a 422 naming `auth_header`. The legacy webhook's URL and header
-  (`PUT /api/v1/settings`) follow the same re-send rule. httpx's own
-  `HTTP Request: POST …` log line for a delivery shows only that
-  host, and delivery errors are redacted before they are logged or
-  returned by **Test**.
+  (`PUT /api/v1/settings`) follow the same re-send rule. httpx's
+  `HTTP Request: POST …` line for a delivery is not written (see
+  [Log format](#standard-fields-always-present)), and delivery errors are
+  redacted before they are logged or returned by **Test**.
 - **SMTP email** — stdlib `smtplib` driven through
   `asyncio.to_thread` (no extra dep). Supports `starttls` / `ssl` /
   plaintext, optional auth (Fernet-encrypted password at rest).

@@ -910,7 +910,10 @@ async def _pull_leases_core(
                 # sync on uq_ip_address_subnet_address. The helper flush
                 # also assigns the PK so _sync_dns_record can reference
                 # it below.
-                ipam_row, created = await insert_ipam_mirror_row(db, candidate)
+                # #6290: this pull holds mirror rows, so it waits for none.
+                ipam_row, created = await insert_ipam_mirror_row(db, candidate, incumbent="skip")
+                if ipam_row is None:
+                    continue  # its holder is writing it; the next pull reads it
                 if created:
                     await record_mac_history(db, ipam_row.id, mac, source="dhcp_lease")
                     result.ipam_created += 1

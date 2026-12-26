@@ -8,9 +8,10 @@ Lease events from the agent already mirror active leases into IPAM (status='dhcp
 auto_from_lease=True) and remove them on explicit expired/released events. But
 agents can miss events (container restart, lease_cmds hook drop), so we also
 run a periodic sweep: any lease whose ``expires_at < now - grace`` gets marked
-expired and its IPAM row (if auto_from_lease) removed. A backlog (the DHCP
-server was off for longer than its leases last) goes a batch at a time, so the
-agents' lease reports go on beside it (#6447).
+expired and its IPAM row (if auto_from_lease) removed. Leases known only from a
+server waiting for approval are left alone (``lease_held_back``). A backlog (the
+DHCP server was off for longer than its leases last) goes a batch at a time, so
+the agents' lease reports go on beside it (#6447).
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from app.services.dhcp.lease_cleanup import (
     _load_subnet_cache,
     _resolve_lease_subnet_id,
     address_still_held,
+    lease_held_back,
     tear_down_scope_leases,
     trashed_scopes_with_leases,
 )
@@ -131,6 +133,9 @@ def _ran_out(cutoff: datetime, delete_cutoff: datetime) -> ColumnElement[bool]:
     its grace, or ended and past the longer grace."""
     return and_(
         DHCPLease.expires_at.is_not(None),
+        # A server waiting for approval (or just approved) cannot say
+        # what became of its leases: leave them and their mirrors.
+        ~lease_held_back(),
         or_(
             # A declined lease holds its mirror until Kea's probation
             # is over (#6096), which is its expiry.

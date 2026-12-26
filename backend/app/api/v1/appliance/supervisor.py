@@ -69,6 +69,7 @@ from cryptography.hazmat.primitives.serialization import (
     load_der_public_key,
 )
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import func as sa_func
 from sqlalchemy import or_, select, update
@@ -77,8 +78,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pre_body_auth import header_only
+from app.api.stepup import require_local_password
 from app.api.v1.appliance.cluster import VarDiskFinding
 from app.config import settings
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import (
     HOSTCONFIG_ALL,
     WAKE_TICK_SECONDS,
@@ -2772,7 +2775,7 @@ async def supervisor_heartbeat(
     request: Request,
     response: Response,
     db: DB,
-) -> SupervisorHeartbeatResponse:
+) -> SupervisorHeartbeatResponse | JSONResponse:
     """Persist supervisor-reported appliance-host state + return the
     operator's desired state for the supervisor to act on.
 
@@ -2780,7 +2783,10 @@ async def supervisor_heartbeat(
     docstring); after Wave C2/D this endpoint will be mTLS-gated and
     session_token becomes optional.
 
-    On success:
+    A row that is not approved gets only its id and state back, and only its
+    inventory is stored (``_answer_unapproved``).
+
+    On success, for an approved row:
     * Updates last_seen_at / last_seen_ip.
     * Overwrites the slot-telemetry columns when the supervisor
       reports non-None values (None leaves the column alone so a
@@ -2818,7 +2824,12 @@ async def supervisor_heartbeat(
         # or peer list computed in between leaves it out. Answer nothing while
         # the restore lock is held; the supervisor retries a 503.
         await defer_if_restoring(db, "the heartbeat")
-        return await _supervisor_heartbeat(body, request, db)
+        answer = await _supervisor_heartbeat(body, request, db)
+        if isinstance(answer, JSONResponse):
+            # FastAPI does not add the headers set on ``response`` to a
+            # response returned directly.
+            answer.headers.raw.extend(response.headers.raw)
+        return answer
     except HTTPException as exc:
         # #4677 — a restore replays the appliance registry and only then puts
         # the running appliance back, under the install-wide restore lock. A
@@ -2940,11 +2951,120 @@ async def _renew_cert_if_due(db: AsyncSession, row: Appliance) -> bool:
     return True
 
 
+def _record_inventory(row: Appliance, body: SupervisorHeartbeatRequest) -> None:
+    """Store what the Fleet page shows about any node, approved or not."""
+    if body.capabilities is not None:
+        row.capabilities = body.capabilities.model_dump()
+        reported = body.capabilities.supervisor_version
+        if reported and len(reported) <= 64:  # the column's width
+            row.supervisor_version = reported
+
+    # Slot telemetry — only overwrite when the supervisor sent a non-
+    # None value. Lets the supervisor send partial heartbeats (e.g.
+    # NTP sidecar unreadable this tick) without blanking columns it
+    # doesn't currently know about.
+    if body.deployment_kind is not None:
+        row.deployment_kind = body.deployment_kind
+    if body.appliance_variant is not None:
+        # #272 Phase 1 — supervisor reads /etc/spatiumddi-host/role-
+        # config:ROLE and reports here. Leave the existing value alone
+        # if the supervisor didn't ship the field this tick (pre-#272).
+        row.appliance_variant = body.appliance_variant
+    if body.architecture is not None:
+        # #1026 — same partial-heartbeat rule: a supervisor that didn't
+        # ship the field leaves the known value in place rather than
+        # blanking it back to UNKNOWN, which would silently disarm the
+        # upgrade-architecture gate on every node during a rollout.
+        row.architecture = body.architecture
+    if body.installed_appliance_version is not None:
+        row.installed_appliance_version = body.installed_appliance_version
+    if body.current_slot is not None:
+        row.current_slot = body.current_slot
+    if body.durable_default is not None:
+        row.durable_default = body.durable_default
+    if body.slot_a_version is not None:
+        row.slot_a_version = body.slot_a_version
+    if body.slot_b_version is not None:
+        row.slot_b_version = body.slot_b_version
+    if body.is_trial_boot is not None:
+        row.is_trial_boot = body.is_trial_boot
+
+
+async def _answer_unapproved(
+    body: SupervisorHeartbeatRequest,
+    request: Request,
+    db: AsyncSession,
+    row: Appliance,
+) -> JSONResponse:
+    """The heartbeat of a row that is not approved.
+
+    Only what the Fleet page shows about a waiting node is stored: when and
+    from where it was last seen, its inventory and its MTU. Nothing else in
+    the request is read. The answer carries the row's id and state and no
+    host configuration: a field left out is one the supervisor applies
+    nothing from, where an empty block could switch a host setting off.
+    ``desired_console_mode`` is sent because a supervisor reads its absence
+    as ``dashboard``.
+    """
+    row.last_seen_at = datetime.now(UTC)
+    row.last_seen_ip = _client_ip(request)
+    _record_inventory(row, body)
+    if body.cluster_health is not None:
+        report = network_report(body.cluster_health)
+        row.cluster_health = {"network": report} if report is not None else {}
+    console_mode = await db.scalar(
+        select(PlatformSettings.console_mode).where(PlatformSettings.id == 1)
+    )
+    answer = SupervisorHeartbeatResponse(
+        appliance_id=row.id,
+        state=row.state,  # type: ignore[arg-type]
+        long_poll=body.wait_seconds > 0,
+        desired_console_mode=console_mode or "dashboard",
+    )
+    await db.commit()
+    if answer.long_poll:
+        await _hold_unapproved(db, answer.appliance_id, body.wait_seconds)
+    return JSONResponse(
+        answer.model_dump(
+            mode="json",
+            include={"appliance_id", "state", "long_poll", "desired_console_mode"},
+        )
+    )
+
+
+async def _hold_unapproved(db: AsyncSession, appliance_id: uuid.UUID, wait_seconds: int) -> None:
+    """Hold a waiting node's heartbeat until it is approved, its row changes,
+    or the long-poll times out. The answer is the same either way: an approved
+    node gets its configuration from the next heartbeat, which a held answer
+    makes it send at once. A row revoked or deleted meanwhile is refused."""
+    deadline = asyncio.get_running_loop().time() + min(float(wait_seconds), _HEARTBEAT_HOLD_CAP_S)
+    async with wake_subscription([appliance_channel(appliance_id)]) as wake:
+        # Subscribed first, so an approval committed since the row was read is
+        # seen here and a later one wakes the wait.
+        row = await db.get(Appliance, appliance_id, populate_existing=True)
+        unchanged = row is not None and row.state != APPLIANCE_STATE_APPROVED
+        await db.rollback()
+        while unchanged:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            if await wake.wait(min(WAKE_TICK_SECONDS, remaining)) in (
+                WakeResult.WAKE,
+                WakeResult.SHUTDOWN,
+            ):
+                break
+    fresh = await db.get(Appliance, appliance_id, populate_existing=True)
+    refusal = _heartbeat_refusal(fresh, appliance_id)
+    await db.rollback()
+    if refusal is not None:
+        raise refusal
+
+
 async def _supervisor_heartbeat(
     body: SupervisorHeartbeatRequest,
     request: Request,
     db: AsyncSession,
-) -> SupervisorHeartbeatResponse:
+) -> SupervisorHeartbeatResponse | JSONResponse:
     """The heartbeat itself; ``supervisor_heartbeat`` above is the route."""
 
     # #170 Wave D follow-up — cert auth takes precedence when the
@@ -3078,6 +3198,10 @@ async def _supervisor_heartbeat(
     if refusal is not None:
         raise refusal
 
+    # A row nobody has approved yet gets none of what follows.
+    if row.state != APPLIANCE_STATE_APPROVED:
+        return await _answer_unapproved(body, request, db, row)
+
     # #5175 — renew the supervisor cert inside its window, before the
     # response below ships ``row.cert_pem``.
     await _renew_cert_if_due(db, row)
@@ -3088,41 +3212,7 @@ async def _supervisor_heartbeat(
     heartbeat_answered_at = supervisor_prev_seen
     row.last_seen_at = datetime.now(UTC)
     row.last_seen_ip = _client_ip(request)
-    if body.capabilities is not None:
-        row.capabilities = body.capabilities.model_dump()
-        reported = body.capabilities.supervisor_version
-        if reported and len(reported) <= 64:  # the column's width
-            row.supervisor_version = reported
-
-    # Slot telemetry — only overwrite when the supervisor sent a non-
-    # None value. Lets the supervisor send partial heartbeats (e.g.
-    # NTP sidecar unreadable this tick) without blanking columns it
-    # doesn't currently know about.
-    if body.deployment_kind is not None:
-        row.deployment_kind = body.deployment_kind
-    if body.appliance_variant is not None:
-        # #272 Phase 1 — supervisor reads /etc/spatiumddi-host/role-
-        # config:ROLE and reports here. Leave the existing value alone
-        # if the supervisor didn't ship the field this tick (pre-#272).
-        row.appliance_variant = body.appliance_variant
-    if body.architecture is not None:
-        # #1026 — same partial-heartbeat rule: a supervisor that didn't
-        # ship the field leaves the known value in place rather than
-        # blanking it back to UNKNOWN, which would silently disarm the
-        # upgrade-architecture gate on every node during a rollout.
-        row.architecture = body.architecture
-    if body.installed_appliance_version is not None:
-        row.installed_appliance_version = body.installed_appliance_version
-    if body.current_slot is not None:
-        row.current_slot = body.current_slot
-    if body.durable_default is not None:
-        row.durable_default = body.durable_default
-    if body.slot_a_version is not None:
-        row.slot_a_version = body.slot_a_version
-    if body.slot_b_version is not None:
-        row.slot_b_version = body.slot_b_version
-    if body.is_trial_boot is not None:
-        row.is_trial_boot = body.is_trial_boot
+    _record_inventory(row, body)
     # #2021 — what the host reported before this heartbeat, so a host that
     # STARTS applying an upgrade nobody has scheduled is noticed once.
     activity_before = host_upgrade_activity(row)
@@ -3234,6 +3324,7 @@ async def _supervisor_heartbeat(
                         user_id=None,
                         user_display_name=row.hostname,
                         auth_source="supervisor",
+                        source_ip=_client_ip(request),
                         action="appliance.ssh_install_keys_imported",
                         resource_type="appliance",
                         resource_id=str(row.id),
@@ -4072,8 +4163,7 @@ async def _supervisor_heartbeat(
     # supervisor picks them up on the heartbeat right after approval
     # + switches to cert auth on subsequent calls. Always emit them
     # for approved rows (idempotent on the supervisor side — re-saving
-    # the same bytes is a no-op); pending_approval rows have NULL
-    # cert_pem so the field stays None.
+    # the same bytes is a no-op).
     ca_chain_pem: str | None = None
     if row.cert_pem is not None:
         ca = await ensure_ca(db)
@@ -4268,6 +4358,8 @@ async def _supervisor_heartbeat(
         # the ssh plane could disagree about whether SSH is restricted.
         ssh_scope_cidrs=(effective_ssh_scope(cfg_row) if cfg_row else []),
         firewall_logging_enabled=(bool(cfg_row.firewall_logging_enabled) if cfg_row else False),
+        mgmt_cidrs=firewall_mgmt_cidrs(row),
+        vip_cidrs=firewall_vip_cidrs(metallb_vip),
     )
     # Persist the rendered hash so 2d's apply-stalled alarm + the Fleet drift
     # chip can compare it against the runner's reported applied_hash. Only
@@ -4454,6 +4546,25 @@ def _runs_apiserver(row: Appliance) -> bool:
     )
 
 
+def firewall_mgmt_cidrs(row: Appliance) -> list[str]:
+    """Networks of the appliance's primary (management) interface, from the
+    inventory its supervisor reports. Backs the firewall overlay's ``mgmt``
+    source. Empty until the node has reported an inventory; a rule scoped to
+    ``mgmt`` then renders nothing and Preview says so."""
+    from app.services.appliance.netif import management_networks  # noqa: PLC0415
+
+    return management_networks(row.cluster_health)
+
+
+def firewall_vip_cidrs(control_plane_vip: str) -> list[str]:
+    """The control-plane VIP as a host CIDR; backs the overlay's ``vip`` source."""
+    try:
+        addr = ipaddress.ip_address((control_plane_vip or "").strip())
+    except ValueError:
+        return []
+    return [f"{addr}/{128 if addr.version == 6 else 32}"]
+
+
 async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
     """The per-node inputs the #285 fleet-firewall merge consumes — reproduced
     from the heartbeat's own derivation (same ``_build_role_assignment`` /
@@ -4480,6 +4591,10 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
         # fallback renderer needs the same input the server-authoritative
         # render used, or the two would disagree about the floor.
         "ssh_scope_cidrs": (effective_ssh_scope(cfg_row) if cfg_row else []),
+        # Sources for the overlay's ``mgmt`` / ``vip`` kinds; the heartbeat
+        # passes the same two lists, so Preview / Effective match it.
+        "mgmt_cidrs": firewall_mgmt_cidrs(row),
+        "vip_cidrs": firewall_vip_cidrs((cfg_row.control_plane_vip or "") if cfg_row else ""),
     }
 
 
@@ -5132,6 +5247,8 @@ async def approve_appliance(
         )
     )
     await db.commit()
+    # A node waiting in a held heartbeat asks again as soon as it hears this.
+    await publish_wake(appliance_channel(row.id))
     logger.info(
         "appliance_approved",
         appliance_id=str(row.id),
@@ -5338,33 +5455,18 @@ async def delete_appliance(
     Requires the operator's current password — UI mis-click guard
     even with the per-row Delete button + checkbox.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # `error_detail` is the column; `error_message=` raised
-                # TypeError at construction, so the DENIAL path itself
-                # answered 500 — every wrong-password delete attempt, ever.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
@@ -5575,31 +5677,18 @@ async def permanent_delete_appliance(
     invoked by the retention sweep when ``revoked_at`` is older than
     the retention window.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.permanent_delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # Same construction defect as delete_appliance above.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.permanent_delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
@@ -6320,7 +6409,7 @@ def _node_cidrs(ap: Appliance) -> list[str]:
     out: list[str] = []
     for ip in ips:
         try:
-            addr = ipaddress.ip_address(str(ip).strip())
+            addr = parse_address(str(ip).strip())
         except ValueError:
             continue
         out.append(f"{addr}/{128 if addr.version == 6 else 32}")
@@ -7679,17 +7768,17 @@ def _parse_pool_entry(raw: str) -> tuple[int, int, int]:
     s = raw.strip()
     if "-" in s and "/" not in s:
         lo_s, _, hi_s = s.partition("-")
-        lo = ipaddress.ip_address(lo_s.strip())
-        hi = ipaddress.ip_address(hi_s.strip())
+        lo = parse_address(lo_s.strip())
+        hi = parse_address(hi_s.strip())
         if lo.version != hi.version:
             raise ValueError(f"range {raw!r} mixes IPv4 and IPv6")
         if int(lo) > int(hi):
             raise ValueError(f"range {raw!r} is reversed (start > end)")
         return (lo.version, int(lo), int(hi))
     if "/" in s:
-        net = ipaddress.ip_network(s, strict=False)
+        net = parse_network(s)
         return (net.version, int(net.network_address), int(net.broadcast_address))
-    host = ipaddress.ip_address(s)
+    host = parse_address(s)
     return (host.version, int(host), int(host))
 
 
@@ -7783,7 +7872,7 @@ class MetalLBBgpPeer(BaseModel):
     @field_validator("peer_address")
     @classmethod
     def _v_addr(cls, v: str) -> str:
-        ipaddress.ip_address(v.strip())  # raises ValueError -> 422
+        parse_address(v.strip())  # raises ValueError -> 422
         return v.strip()
 
 
@@ -7954,7 +8043,7 @@ class MetalLBConfigUpdate(BaseModel):
         if not s:
             return ""
         try:
-            ipaddress.ip_address(s)
+            parse_address(s)
         except ValueError as exc:
             raise ValueError(f"{info.field_name} must be a single IP: {exc}") from exc
         return s
@@ -9045,6 +9134,10 @@ async def schedule_appliance_reboot(
     ``reboot-pending-fleet`` trigger; the host runner ``systemctl reboot``s
     after a 5s grace. The request stays set until a heartbeat arrives from
     the new boot (#1446).
+
+    A running OS upgrade does not refuse the reboot: the reboot stops it, and
+    it has to be scheduled again. The appliance row's ``last_upgrade_state``
+    reads ``in-flight`` while one runs, as of the node's last heartbeat.
 
     Strict appliance-only — docker / k8s deployments return 409 since
     there's no host to reboot from the supervisor."""
@@ -10608,17 +10701,16 @@ def _validate_cidr(value: str) -> str:
     Strips whitespace, refuses anything that doesn't parse as an
     ip_network or ip_address. Returns the normalised string the
     nft renderer will emit verbatim."""
-    import ipaddress  # noqa: PLC0415
 
     text = value.strip()
     if not text:
         raise ValueError("empty CIDR")
     try:
-        return str(ipaddress.ip_network(text, strict=False))
+        return str(parse_network(text))
     except ValueError:
         # Bare host — nft accepts a single-IP rule the same way.
         try:
-            return str(ipaddress.ip_address(text))
+            return str(parse_address(text))
         except ValueError as exc:
             raise ValueError(f"{text!r} isn't a valid CIDR or IP address") from exc
 

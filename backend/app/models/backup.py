@@ -167,7 +167,9 @@ class RestoreDrill(Base):
     # target is write-only, so its destination cannot be listed or read
     # back *by design*. Neither of the other two fits — ``error``
     # implies a fault to fix, and ``failed`` would assert something
-    # about an archive nothing here has looked at.
+    # about an archive nothing here has looked at. The same state covers
+    # an install that cannot make the drill's temporary database account
+    # (``services/backup/drill_account``).
     state: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
     triggered_by: Mapped[str] = mapped_column(String(20), nullable=False, default="manual")
 
