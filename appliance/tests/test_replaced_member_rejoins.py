@@ -16,9 +16,11 @@ are the ways to a no. They run the real scripts against fake answers.
 
 from __future__ import annotations
 
+import fcntl
 import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -86,6 +88,7 @@ class Node:
         self.dropin.write_text("server: https://192.168.122.51:6443\ntoken: x\n")
         self.log = tmp / "k3s.log"
         self.log.write_text("")
+        self.lock = tmp / "cluster-join.lock"
         self.seed_lists([SEED, OTHER])
         self.seed_wants(WANTED)
         self.health = "http://127.0.0.1:1/health"  # nothing listens there
@@ -131,6 +134,7 @@ class Node:
             "SPATIUM_ETCD_SURVIVOR_MEMBERS_CMD": self.survivor,
             "SPATIUM_ETCD_SURVIVOR_NODES_CMD": self.nodes,
             "SPATIUM_K3S_LOG_CMD": f"cat {self.log}",
+            "SPATIUM_CLUSTER_JOIN_LOCK": str(self.lock),
         }
 
     def files(self) -> dict[str, str]:
@@ -316,31 +320,63 @@ def test_a_node_whose_k3s_has_no_member_yet_is_left_alone(node: Node) -> None:
 
 # ---- the rejoin ----------------------------------------------------------------------
 
+# The runner as a library, with the host's tools stubbed. Each writes down that it ran, and
+# whether the runner held its lock then.
+STUBS = """
+source "$RUNNER"
+did() { if flock -n "$LOCK" true; then echo "$* (no lock)"; else echo "$*"; fi >> "$CALLS"; }
+systemctl() {
+    [ "$1" = is-active ] || did "systemctl $*"
+    case "$1 $2" in
+        stop*) eval "$ON_STOP" ;;
+        "start k3s") eval "$ON_START" ;;      # the one that waits until k3s is up
+        is-active*) [ "$K3S" = active ] ;;
+    esac
+}
+timeout() { shift; "$@"; }
+clean_k3s_runtime() { did clean; }
+wait_ready() { did wait; }
+backup_and_wipe_identity() { did wipe; }
+clear_stale_pod_routes() { :; }
+rerender_bootstrap_manifests() { :; }
+restore_bootstrap_sentinel() { :; }
+"""
+
+
+def _start(node: Node, mode: str, *, evict: str = "", on_stop: str = ":", on_start: str = ":",
+           k3s: str = "active") -> subprocess.Popen[str]:
+    if shutil.which("flock") is None:
+        pytest.skip("needs flock(1), of util-linux")
+    calls = node.tmp / f"calls-{mode}"
+    calls.write_text("")
+    env = {**node.env(), "SPATIUM_CLUSTER_JOIN_LIB": "1", "RUNNER": str(JOIN), "CALLS": str(calls),
+           "ON_STOP": on_stop, "ON_START": on_start, "K3S": k3s,
+           "SPATIUM_FLANNEL_SUBNET_ENV": str(node.tmp / "subnet.env"),
+           "SPATIUM_CNI_NETWORKS_DIR": str(node.tmp / "networks"),
+           "SPATIUM_K3S_CONFIG": str(node.tmp / "config.yaml"),
+           "SPATIUM_ETCD_EVICT": evict or str(EVICT)}
+    return subprocess.Popen(["bash", "-c", f"{STUBS}\ndo_{mode}"], env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def _did(node: Node, mode: str) -> list[str]:
+    return (node.tmp / f"calls-{mode}").read_text().split("\n")[:-1]
+
+
 def _rejoin(node: Node, *, evict: str = "", on_stop: str = ":") -> tuple[list[str], str]:
     """Run do_rejoin with the host's tools stubbed: (what it did, its log)."""
-    calls = node.tmp / "calls"
-    calls.write_text("")
     flannel, cni = node.tmp / "subnet.env", node.tmp / "networks"
     flannel.write_text("FLANNEL_SUBNET=10.42.2.1/24\n")
     cni.mkdir(exist_ok=True)
-    script = f"""
-source "{JOIN}"
-systemctl() {{ echo "systemctl $*" >> "{calls}"; if [ "$1" = stop ]; then {on_stop}; fi; }}
-clean_k3s_runtime() {{ echo clean >> "{calls}"; }}
-do_rejoin
-"""
-    env = {**node.env(), "SPATIUM_CLUSTER_JOIN_LIB": "1",
-           "SPATIUM_FLANNEL_SUBNET_ENV": str(flannel), "SPATIUM_CNI_NETWORKS_DIR": str(cni),
-           "SPATIUM_ETCD_EVICT": evict or str(EVICT)}
-    r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True,
-                       timeout=60, check=False)
-    assert r.returncode == 0, r.stderr
-    done = calls.read_text().split("\n")[:-1]
+    run = _start(node, "rejoin", evict=evict, on_stop=on_stop)
+    _out, log = run.communicate(timeout=60)
+    assert run.returncode == 0, log
+    done = _did(node, "rejoin")
     assert (flannel.exists(), cni.exists()) == ((not done), (not done))
-    return done, r.stderr
+    return done, log
 
 
-RESTARTED = ["systemctl stop k3s", "clean", "systemctl start --no-block k3s"]
+RESTARTED = ["systemctl stop k3s", "clean", "systemctl start k3s"]
 
 
 @pytest.mark.parametrize("tombstone", [True, False])
@@ -433,6 +469,94 @@ def test_a_new_member_does_not_get_the_old_ones_tombstone(node: Node) -> None:
     assert done == RESTARTED
     assert not node.tombstone.exists()
     assert f"etcd member is {HOST}-67cf87c6 now, no longer {NAME}" in log
+
+
+# ---- a join, a leave and a rejoin, one at a time --------------------------------------
+
+@pytest.fixture()
+def ordered(node: Node) -> Node:
+    """A node with a join order and a demote order of its supervisor on it."""
+    (node.tmp / "cluster-join-pending").write_text(
+        "SPATIUMDDI-CLUSTER-JOIN-CONFIRM-V1\nhttps://192.168.122.51:6443\nx\n")
+    (node.tmp / "cluster-leave-pending").write_text("SPATIUMDDI-CLUSTER-LEAVE-CONFIRM-V1\n")
+    leave_self = node.tmp / "leave-self"      # it stops k3s too
+    leave_self.write_text('#!/bin/sh\nflock -n "$SPATIUM_CLUSTER_JOIN_LOCK" true '
+                          '&& echo "leave-self (no lock)" >> "$CALLS"\nexit 0\n')
+    leave_self.chmod(0o755)
+    return node
+
+
+def test_a_rejoin_gives_way_and_the_timer_comes_again(node: Node) -> None:
+    with node.lock.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert _rejoin(node) == ([], "")
+    assert _rejoin(node)[0] == RESTARTED
+
+
+@pytest.mark.parametrize("mode", ["join", "leave"])
+def test_a_join_and_a_leave_wait_for_their_turn(ordered: Node, mode: str) -> None:
+    with ordered.lock.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        run = _start(ordered, mode, evict=str(ordered.tmp / "leave-self"))
+        with pytest.raises(subprocess.TimeoutExpired):
+            run.wait(timeout=1.5)
+        assert _did(ordered, mode) == []
+    _out, log = run.communicate(timeout=60)
+    assert run.returncode == 0, log
+    assert _did(ordered, mode)
+
+
+@pytest.mark.parametrize("mode", ["join", "leave"])
+def test_the_lock_is_theirs_until_k3s_is_ready(ordered: Node, mode: str) -> None:
+    """A join as a new member (this node was in no cluster), and a leave."""
+    if mode == "join":
+        ordered.dropin.unlink()
+    run = _start(ordered, mode, evict=str(ordered.tmp / "leave-self"))
+    _out, log = run.communicate(timeout=60)
+    assert run.returncode == 0, log
+    did = _did(ordered, mode)
+    assert "wipe" in did and did[-2:] == ["systemctl start k3s", "wait"]
+    assert not [d for d in did if "(no lock)" in d]
+
+
+@pytest.mark.parametrize("k3s, did", [
+    # k3s up, without its etcd.
+    ("active", ["wait (no lock)"]),
+    # k3s starting, and waiting for its etcd for good.
+    ("activating", ["systemctl stop k3s", "clean", "systemctl start --no-block k3s",
+                    "systemctl start k3s (no lock)", "wait (no lock)"]),
+])
+def test_a_join_that_waits_for_a_member_leaves_the_rejoin_its_turn(ordered: Node, k3s: str,
+                                                                   did: list[str]) -> None:
+    """The join order of a promoted node finds the member the cluster removed, and waits up
+    to 10 minutes for it to be Ready. Only the rejoin can make it so."""
+    run = _start(ordered, "join", k3s=k3s)
+    _out, log = run.communicate(timeout=60)
+    assert run.returncode == 0, log
+    assert _did(ordered, "join") == did
+
+
+def test_a_join_order_in_the_middle_of_a_rejoin_only_settles_the_row(ordered: Node) -> None:
+    """k3s has moved the old datastore aside and has not joined yet. A join that looked at
+    this node now would find no member, and start over with a wipe."""
+    (ordered.tmp / "cluster-leave-pending").unlink()
+    aside, on = ordered.tmp / "aside", ordered.tmp / "on"
+    config = ordered.etcd / "config"
+    rejoin = _start(ordered, "rejoin", on_start=f"mv {config} {aside}; until [ -e {on} ]; do "
+                    f"sleep 0.05; done; echo 'name: {HOST}-67cf87c6' > {config}")
+    deadline = time.monotonic() + 30
+    while not aside.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not config.exists()
+    join = _start(ordered, "join")
+    with pytest.raises(subprocess.TimeoutExpired):
+        join.wait(timeout=1.5)
+    assert _did(ordered, "join") == []
+    on.touch()
+    assert [run.communicate(timeout=60) and run.returncode for run in (rejoin, join)] == [0, 0]
+    assert _did(ordered, "rejoin") == RESTARTED
+    assert _did(ordered, "join") == ["wait (no lock)"]
+    assert (ordered.tmp / "cluster-join.state").read_text().startswith("ready\t")
 
 
 def test_nothing_is_wiped_by_the_rejoin() -> None:
