@@ -44,6 +44,7 @@ from app.core.permissions import (
     user_has_permission,
 )
 from app.core.request_meta import get_trusted_client_ip
+from app.core.safe_fetch import mask_url_credentials
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.audit_forward import AuditForwardTarget
@@ -4778,7 +4779,7 @@ def _audit_influx(
                 else {
                     "enabled": row.enabled,
                     "version": row.version,
-                    "url": row.url,
+                    "url": mask_url_credentials(row.url),
                     "database": row.database,
                     "org": row.org,
                     "bucket": row.bucket,

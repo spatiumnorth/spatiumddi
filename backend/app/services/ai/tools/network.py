@@ -27,7 +27,7 @@ from app.models.network import (
 from app.services.ai.address_args import OptionalIpArg
 from app.services.ai.tools.base import register_tool
 from app.services.ai.uuid_args import OptionalUuidArg
-from app.services.audit_redact import redact_audit_value
+from app.services.audit_redact import redact_audit_row_value
 from app.services.ipam.probe_policy import check_probe_target
 from app.services.oui import is_voip_phone_vendor, lookup_vendor
 
@@ -297,8 +297,8 @@ async def get_audit_history(
         # off-premises, so the values leave the box only when the question
         # needs them (non-negotiable #13), mirroring ?include_details=true.
         if args.include_details:
-            entry["old_value"] = redact_audit_value(r.old_value)
-            entry["new_value"] = redact_audit_value(r.new_value)
+            entry["old_value"] = redact_audit_row_value(r.resource_type, r.old_value)
+            entry["new_value"] = redact_audit_row_value(r.resource_type, r.new_value)
         out.append(entry)
     return out
 

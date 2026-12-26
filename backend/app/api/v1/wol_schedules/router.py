@@ -65,6 +65,7 @@ from app.models.wol_schedule import (
 )
 from app.services import wol
 from app.services.api_token_scopes import read_only_post
+from app.services.forward_secrets import redact, url_display
 from app.services.wol_scheduler.gating import gate_verdict, load_gate_calendar_events
 from app.services.wol_scheduler.resolver import (
     SKIP_NO_MAC,
@@ -866,7 +867,8 @@ async def create_calendar(
         new_value={
             "name": row.name,
             "kind": row.kind,
-            "url": row.url,
+            # The address can carry the feed's token: scheme and host only.
+            "url": url_display(row.url),
             "enabled": row.enabled,
             "refresh_interval_minutes": row.refresh_interval_minutes,
         },
@@ -938,6 +940,11 @@ async def update_calendar(
         if "password" not in changed:
             changed.append("password")
 
+    audit_value = {k: fields[k] for k in changed if k in fields and k != "password"}
+    if "url" in audit_value:
+        # The displayed URL drops the path, so flag a repoint within one host.
+        audit_value["url"] = url_display(audit_value["url"])
+        audit_value["url_changed"] = True
     write_audit(
         db,
         user=current_user,
@@ -947,7 +954,7 @@ async def update_calendar(
         resource_display=row.name,
         changed_fields=changed,
         # Never echo the password back into the audit trail.
-        new_value={k: fields[k] for k in changed if k in fields and k != "password"},
+        new_value=audit_value,
     )
     await db.commit()
     await db.refresh(row)
@@ -1014,7 +1021,8 @@ async def sync_calendar_now(
             resource_id=str(row.id),
             resource_display=row.name,
             result="failure",
-            new_value={"error": str(exc)[:2000]},
+            # A CalDAV library error can quote the address.
+            new_value={"error": redact(str(exc), row.url)[:2000]},
         )
         await db.commit()
         raise HTTPException(

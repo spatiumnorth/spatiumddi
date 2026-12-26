@@ -31,11 +31,13 @@ import io
 import json
 import lzma
 import os
+import re
 import secrets
 import socket
 import tempfile
 import zipfile
 import zlib
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -237,6 +239,9 @@ def _readme_text(manifest: dict[str, Any]) -> str:
             f"  Credentials, keys and credential digests were scrubbed from {dump_member}\n"
             "  and this archive carries no key. After restoring, re-enter the\n"
             "  integration and auth-provider credentials and reset local passwords.\n"
+            "  A login or token inside an address or header is masked (*** or /\u2026):\n"
+            "  enter the address again for blocklist feeds, webhooks, calendars,\n"
+            "  backup targets and the APT proxy and sources.\n"
             "  There is no key to copy anywhere.\n"
             "  WARNING: every local password hash, session and API token was cleared,\n"
             "  so nobody can sign in after a restore until a password is reset by\n"
@@ -289,8 +294,8 @@ and click Apply. Restoring overwrites the destination install's data.
 async def _run_pg_dump_plain(out_path: Path) -> None:
     """Plain-format variant of :func:`_run_pg_dump` used by the
     exclude-secrets diagnostic mode (Phase 3). Writes SQL text so
-    the caller can post-process encrypted columns to empty bytes
-    in-memory before zipping. ``pg_export_snapshot`` semantics
+    the caller can rewrite encrypted columns to empty bytes
+    before zipping. ``pg_export_snapshot`` semantics
     don't help here — the exported snapshot reflects committed
     state, so a side transaction's uncommitted UPDATEs aren't
     visible to a separate pg_dump subprocess. Text post-processing
@@ -325,7 +330,68 @@ async def _run_pg_dump_plain(out_path: Path) -> None:
         raise BackupArchiveError(f"pg_dump failed (exit {proc.returncode}): {msg}")
 
 
+# What COPY's text format writes for the characters it escapes; a backslash
+# before anything else stands for that character.
+_COPY_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+_COPY_ESCAPE_RE = re.compile(r"\\(.)")
+
+
+def _copy_unescape(raw: str) -> str:
+    """A field of a plain-format COPY row as the value it stands for."""
+    return _COPY_ESCAPE_RE.sub(lambda m: _COPY_ESCAPES.get(m.group(1), m.group(1)), raw)
+
+
+def _copy_escape(value: str) -> str:
+    out = value.replace("\\", r"\\")
+    for letter, char in _COPY_ESCAPES.items():
+        out = out.replace(char, "\\" + letter)
+    return out
+
+
+def _mask_copy_field(raw: str, plain: Any, row: dict[str, str]) -> str:
+    """One ``PLAIN_CREDENTIAL_VALUES`` field, rewritten only if the mask
+    changes it. A document that does not decode is left out as NULL rather
+    than shipped unread."""
+    value: Any = _copy_unescape(raw)
+    if plain.is_json:
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return r"\N"
+    masked = plain.mask(value, row)
+    if masked == value:
+        return raw
+    if masked is None:
+        return r"\N"
+    return _copy_escape(json.dumps(masked, separators=(",", ":")) if plain.is_json else masked)
+
+
+# ``COPY "public"."foo" ("a", "b", ...) FROM stdin;`` — we use
+# ``--quote-all-identifiers`` on the dump, so every name is wrapped in double
+# quotes.
+_COPY_HEADER_RE = re.compile(r'^COPY "(\w+)"\."(\w+)" \(([^)]+)\) FROM stdin;$')
+
+
 def _scrub_dump_text(dump_text: str) -> str:
+    """:func:`_scrub_dump_lines` over a dump that is already in memory."""
+    return "".join(_scrub_dump_lines(io.StringIO(dump_text, newline="\n")))
+
+
+def _scrub_dump_file(source: Path, target: Path) -> None:
+    """:func:`_scrub_dump_lines` from one file to another, a line at a time, so
+    the memory it takes does not grow with the dump (#6585).
+
+    ``newline="\n"`` ends a line at the newline and nowhere else, and changes
+    no line ending on the way through.
+    """
+    with (
+        source.open(encoding="utf-8", newline="\n") as lines,
+        target.open("w", encoding="utf-8", newline="\n") as out,
+    ):
+        out.writelines(_scrub_dump_lines(lines))
+
+
+def _scrub_dump_lines(lines: Iterable[str]) -> Iterator[str]:
     """Walk a plain-format pg_dump and replace REDACTABLE Fernet-encrypted
     values with an empty placeholder — both the ``LargeBinary`` columns and
     the JSONB-embedded secrets registered in ``JSONB_ENCRYPTED_FIELDS``
@@ -341,19 +407,28 @@ def _scrub_dump_text(dump_text: str) -> str:
     digests) are NULLed or replaced with a value nothing hashes to. See
     ``SCRUB_*`` in :mod:`app.services.backup.rewrap`.
 
+    A credential kept in clear inside an address or a config field
+    (``PLAIN_CREDENTIAL_VALUES``) is masked, the host left readable.
+
     Inside a ``COPY public.foo (col1, col2, ...) FROM stdin;`` →
     ``\\.`` block, columns are tab-separated and bytea values are
     serialised as ``\\x<hex>``. We replace those with ``\\x``
     (empty bytea); columns with empty-bytea defaults stay schema-
     valid.
 
+    ``lines`` end at ``\n`` and nowhere else: COPY escapes every newline and
+    carriage return inside a value, so one line is one row. It leaves other
+    characters some readers take for a line end (``\x1c``, U+2028, ...) as
+    they are, which is why ``str.splitlines`` must not cut the dump. A row
+    whose column count is not its header's, or a data block that never ends,
+    raises :class:`BackupArchiveError`: nothing is written that was not read.
+
     Issue #117 Phase 3 — exclude-secrets diagnostic mode.
     """
-    import re  # noqa: PLC0415
-
     from app.services.backup.rewrap import (  # noqa: PLC0415
         JSONB_ENCRYPTED_FIELDS,
         LEGACY_PLAINTEXT_SECRET_COLUMNS,
+        PLAIN_CREDENTIAL_VALUES,
         SCRUB_CREDENTIAL_DIGEST_COLUMNS,
         SCRUB_NULLED_ENCRYPTED_COLUMNS,
         SCRUB_OMITTED_TABLES,
@@ -388,83 +463,80 @@ def _scrub_dump_text(dump_text: str) -> str:
         target = null_by_table if mode == "null" else unmatchable_by_table
         target.setdefault(table, set()).add(column)
 
-    # ``COPY "public"."foo" ("a", "b", ...) FROM stdin;`` — we use
-    # ``--quote-all-identifiers`` on the dump, so every name is
-    # wrapped in double quotes.
-    copy_re = re.compile(r'^COPY "public"\."(\w+)" \(([^)]+)\) FROM stdin;')
-    out: list[str] = []
+    plain_by_table: dict[str, dict[str, Any]] = {}
+    for plain in PLAIN_CREDENTIAL_VALUES:
+        plain_by_table.setdefault(plain.table, {})[plain.column] = plain
+
     in_copy_table: str | None = None
     cols_to_scrub: list[int] = []
     cols_to_null: list[int] = []
     cols_to_unmatch: list[int] = []
     jsonb_cols: list[tuple[int, Any]] = []
+    plain_cols: list[tuple[int, Any]] = []
+    cols_list: list[str] = []
     omit_rows = False
 
-    for line in dump_text.splitlines(keepends=False):
+    for text_line in lines:
+        line = text_line.removesuffix("\n")
+        end = text_line[len(line) :]
         if in_copy_table is None:
-            m = copy_re.match(line)
+            m = _COPY_HEADER_RE.match(line)
             if m:
-                table = m.group(1)
-                cols_list = [c.strip().strip('"') for c in m.group(2).split(",")]
-                scrub_set = by_table.get(table, set())
+                # Every data block is followed, the ones with nothing to
+                # clean too: none of their rows is then read as a header.
+                schema, table = m.group(1), m.group(2)
+                in_copy_table = table
+                cols_list = [c.strip().strip('"') for c in m.group(3).split(",")]
+                key = table if schema == "public" else ""
+                scrub_set = by_table.get(key, set())
                 cols_to_scrub = [i for i, c in enumerate(cols_list) if c in scrub_set]
-                null_set = null_by_table.get(table, set())
+                null_set = null_by_table.get(key, set())
                 cols_to_null = [i for i, c in enumerate(cols_list) if c in null_set]
-                unmatch_set = unmatchable_by_table.get(table, set())
+                unmatch_set = unmatchable_by_table.get(key, set())
                 cols_to_unmatch = [i for i, c in enumerate(cols_list) if c in unmatch_set]
                 jsonb_cols = [
                     (i, spec)
                     for i, c in enumerate(cols_list)
-                    if (spec := jsonb_by_table.get(table, {}).get(c)) is not None
+                    if (spec := jsonb_by_table.get(key, {}).get(c)) is not None
                 ]
-                omit_rows = table in SCRUB_OMITTED_TABLES
-                if cols_to_scrub or cols_to_null or cols_to_unmatch or jsonb_cols or omit_rows:
-                    in_copy_table = table
-            out.append(line)
+                plain_cols = [
+                    (i, plain)
+                    for i, c in enumerate(cols_list)
+                    if (plain := plain_by_table.get(key, {}).get(c)) is not None
+                ]
+                omit_rows = key in SCRUB_OMITTED_TABLES
+            yield text_line
         elif line == r"\.":
             in_copy_table = None
-            cols_to_scrub = []
-            cols_to_null = []
-            cols_to_unmatch = []
-            jsonb_cols = []
-            omit_rows = False
-            out.append(line)
-        elif omit_rows:
-            # The whole row is the secret (the appliance CA): leave it out.
-            continue
+            yield text_line
         else:
             parts = line.split("\t")
+            if len(parts) != len(cols_list):
+                # Never the row itself: it may hold what is being left out.
+                raise BackupArchiveError(
+                    f'the exclude-secrets step cannot read a row of table "{in_copy_table}": '
+                    f"it has {len(parts)} columns and the table's header names "
+                    f"{len(cols_list)}. No archive was made."
+                )
+            if omit_rows:
+                # The whole row is the secret (the appliance CA): leave it out.
+                continue
             for i in cols_to_scrub:
-                if i < len(parts) and parts[i] != r"\N":
+                if parts[i] != r"\N":
                     parts[i] = r"\\x"
             for i in cols_to_null:
-                if i < len(parts):
-                    parts[i] = r"\N"
+                parts[i] = r"\N"
             for i in cols_to_unmatch:
-                if i < len(parts) and parts[i] != r"\N":
+                if parts[i] != r"\N":
                     # Never a hex digest or a bcrypt hash, so no credential
                     # matches it; random so UNIQUE columns stay unique.
                     parts[i] = f"scrubbed-{secrets.token_hex(16)}"
             for idx, spec in jsonb_cols:
-                if not (0 <= idx < len(parts)):
-                    continue
                 raw = parts[idx]
                 if raw in (r"\N", ""):
                     continue
                 try:
-                    # COPY plain-text escapes:
-                    #   ``\\`` → backslash
-                    #   ``\t`` / ``\n`` / ``\r`` → tab/newline/cr
-                    # Decode to the original JSON, blank every registered
-                    # secret, re-encode.
-                    unescaped = (
-                        raw.replace(r"\\", "\x00")
-                        .replace(r"\t", "\t")
-                        .replace(r"\n", "\n")
-                        .replace(r"\r", "\r")
-                        .replace("\x00", "\\")
-                    )
-                    doc = json.loads(unescaped)
+                    doc = json.loads(_copy_unescape(raw))
                 except (json.JSONDecodeError, ValueError):
                     continue
                 sites = _jsonb_secret_sites(spec, doc)
@@ -478,19 +550,19 @@ def _scrub_dump_text(dump_text: str) -> str:
                     # ``backup_target.config`` keeps ``""``, which is what it
                     # has always used and what its reader expects.
                     holder[key] = "" if spec.prefix else None
-                new_json = json.dumps(doc, separators=(",", ":"))
-                parts[idx] = (
-                    new_json.replace("\\", r"\\")
-                    .replace("\t", r"\t")
-                    .replace("\n", r"\n")
-                    .replace("\r", r"\r")
-                )
-            out.append("\t".join(parts))
-    # pg_dump's plain output ends with a trailing newline; preserve
-    # that so the round-trip is byte-clean.
-    if dump_text.endswith("\n"):
-        return "\n".join(out) + "\n"
-    return "\n".join(out)
+                parts[idx] = _copy_escape(json.dumps(doc, separators=(",", ":")))
+            # After the encrypted fields, so a config column that holds both
+            # is masked on top of its blanked values.
+            row = dict(zip(cols_list, parts, strict=True))
+            for idx, plain in plain_cols:
+                if parts[idx] not in (r"\N", ""):
+                    parts[idx] = _mask_copy_field(parts[idx], plain, row)
+            yield "\t".join(parts) + end
+    if in_copy_table is not None:
+        raise BackupArchiveError(
+            f'the exclude-secrets step found no end to the data of table "{in_copy_table}". '
+            "No archive was made."
+        )
 
 
 async def build_backup_archive(
@@ -647,15 +719,14 @@ async def build_backup_archive(
 
     with tempfile.TemporaryDirectory(prefix="spatium-backup-") as tmpdir:
         if exclude_secrets:
-            # Phase 3 exclude-secrets: emit plain SQL, post-process
-            # the text in memory to replace encrypted column values
-            # with empty bytes / scrub ``__enc__:`` JSONB fields.
-            # Live DB is never touched.
-            sql_path = Path(tmpdir) / "database.sql"
-            await _run_pg_dump_plain(sql_path)
-            scrubbed = _scrub_dump_text(sql_path.read_text(encoding="utf-8"))
-            sql_path.write_text(scrubbed, encoding="utf-8")
-            dump_path = sql_path
+            # Phase 3 exclude-secrets: emit plain SQL, then copy it with
+            # the secret values replaced, a line at a time and in a thread
+            # (#6585). Live DB is never touched.
+            raw_path = Path(tmpdir) / "database.raw.sql"
+            await _run_pg_dump_plain(raw_path)
+            dump_path = Path(tmpdir) / "database.sql"
+            await asyncio.to_thread(_scrub_dump_file, raw_path, dump_path)
+            raw_path.unlink()
             dump_member = "database.sql"
         else:
             # ``database.dump`` is the Phase 2+ member name (custom
@@ -668,14 +739,19 @@ async def build_backup_archive(
         # path simple — install sizes that legitimately need
         # disk-backed assembly are well past Phase 1's target.
         buf: io.BytesIO | Path = io.BytesIO() if out_path is None else out_path
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps(manifest, indent=2, sort_keys=True),
-            )
-            zf.write(dump_path, arcname=dump_member)
-            zf.writestr("secrets.enc", secrets_envelope)
-            zf.writestr("README.txt", _readme_text(manifest))
+
+        def _write_zip() -> None:
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "manifest.json",
+                    json.dumps(manifest, indent=2, sort_keys=True),
+                )
+                zf.write(dump_path, arcname=dump_member)
+                zf.writestr("secrets.enc", secrets_envelope)
+                zf.writestr("README.txt", _readme_text(manifest))
+
+        # Compressing a large dump takes seconds: off the event loop.
+        await asyncio.to_thread(_write_zip)
         archive_bytes = buf.getvalue() if isinstance(buf, io.BytesIO) else b""
         archive_size = len(archive_bytes) or (out_path.stat().st_size if out_path else 0)
 
