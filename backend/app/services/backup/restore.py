@@ -1059,10 +1059,11 @@ async def _write_pre_restore_safety_dump(db) -> str | None:
 
 
 def _prune_pre_restore_safety_dumps(*, keep: Path) -> None:
-    """Keep the newest ``PRE_RESTORE_KEEP_LAST_N`` safety dumps of this
-    install in ``PRE_RESTORE_DIR`` and delete the rest. Ones without its
-    owner tag (an older release's, another install's on a shared volume)
-    are left alone (#6578).
+    """Keep the newest ``PRE_RESTORE_KEEP_LAST_N`` safety dumps in
+    ``PRE_RESTORE_DIR`` and delete the rest. This is the install's own local
+    directory, so dumps with no owner tag (an older release wrote them) count
+    with its own; one carrying another install's tag, on a shared volume, is
+    left alone (#6578).
 
     Each dump holds the SECRET_KEY under a passphrase anyone can read in
     this file, so old copies are not harmless clutter. A target's
@@ -1079,7 +1080,7 @@ def _prune_pre_restore_safety_dumps(*, keep: Path) -> None:
             for p in PRE_RESTORE_DIR.iterdir()
             if p.name.startswith(PRE_RESTORE_PREFIX)
             and p.name.endswith(".zip")
-            and ownership.tag_of(p.name) == mine
+            and ownership.tag_of(p.name) in (mine, None)
             and not p.is_symlink()
             and p.is_file()
         ]

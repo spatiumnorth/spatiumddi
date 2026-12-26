@@ -270,7 +270,7 @@ async def test_pre_restore_prune_leaves_other_installs_dumps(
     db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(restore, "PRE_RESTORE_DIR", tmp_path)
-    foreign = {f"pre-restore-2020010{i}-000000-abc123.zip" for i in range(1, 6)}
+    foreign = {f"pre-restore-2020010{i}-000000-abc123-own-{'f' * 16}.zip" for i in range(1, 6)}
     for name in foreign:
         _plant(tmp_path, name, age_days=400)
 

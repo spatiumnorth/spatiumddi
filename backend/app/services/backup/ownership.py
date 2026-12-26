@@ -21,7 +21,9 @@ The one case the tag cannot tell apart is a byte-for-byte clone of a whole
 machine, which has both.
 
 An archive without a matching tag (older release, manual download,
-renamed, another writer) belongs to nobody here and is never pruned.
+renamed, another writer) belongs to nobody here and is never pruned by
+retention. The ones with no tag at all can be deleted by an admin, who is
+shown their names first (:func:`is_unmarked_backup`).
 """
 
 from __future__ import annotations
@@ -36,7 +38,11 @@ import structlog
 from sqlalchemy import text
 
 from app.config import settings
-from app.services.backup.targets.base import ArchiveListing, is_pre_restore_archive
+from app.services.backup.targets.base import (
+    ARCHIVE_NAME_RE,
+    ArchiveListing,
+    is_pre_restore_archive,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -50,6 +56,17 @@ def tag_of(filename: str) -> str | None:
     """The owner tag an archive name ends in, or None."""
     match = _TAG_RE.search(filename)
     return match.group(1) if match else None
+
+
+def is_unmarked_backup(filename: str) -> bool:
+    """A backup archive with no owner tag at all: from a release before the
+    tags, or copied in by hand. Never a safety dump, and never another
+    destination's or install's, which carry theirs."""
+    return (
+        ARCHIVE_NAME_RE.match(filename) is not None
+        and not is_pre_restore_archive(filename)
+        and tag_of(filename) is None
+    )
 
 
 def with_tag(filename: str, tag: str) -> str:
