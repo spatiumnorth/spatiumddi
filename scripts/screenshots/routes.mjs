@@ -141,6 +141,18 @@ export const routes = [
     ],
     crop: DIALOG,
   },
+  {
+    name: "dnssec-policy-editor",
+    path: "/dns/dnssec-policies",
+    waitFor: "h1, h2",
+    viewportHeight: 1400,
+    steps: [
+      { click: { role: "button", name: "New policy" } },
+      { click: { text: "Signature timing and CDS / CDNSKEY (optional)" } },
+      { waitFor: DIALOG },
+    ],
+    crop: DIALOG,
+  },
 
   // IPAM.
   {
