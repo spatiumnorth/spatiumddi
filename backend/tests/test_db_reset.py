@@ -78,3 +78,32 @@ async def test_foreign_keys_are_checked_again_afterwards(db_session: AsyncSessio
     async with _test_engine.connect() as conn:
         role = await conn.execute(text("SHOW session_replication_role"))
         assert role.scalar_one() == "origin"
+
+
+async def _counted() -> set[str]:
+    async with _TestSessionLocal() as db:
+        found = await db.execute(text("""SELECT relname FROM pg_class
+                     WHERE relnamespace = 'public'::regnamespace
+                       AND relkind = 'r' AND reltuples >= 0"""))
+        return set(found.scalars())
+
+
+@pytest.mark.parametrize("filled", [True, False])
+async def test_the_planner_forgets_an_analyzed_table(
+    db_session: AsyncSession, filled: bool
+) -> None:
+    """A plan must not depend on what an earlier test left in the statistics."""
+    if filled:
+        await _fill(db_session)
+    await db_session.execute(text("ANALYZE subnet"))
+    await db_session.commit()
+    assert "subnet" in await _counted()
+    await _db_reset.empty_database(_test_engine)
+    assert await _counted() == set()
+
+
+async def test_autovacuum_leaves_the_tables_alone(db_session: AsyncSession) -> None:
+    left = await db_session.execute(text("""SELECT relname FROM pg_class
+                 WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'
+                   AND NOT coalesce(reloptions, '{}') @> '{autovacuum_enabled=false}'"""))
+    assert left.scalars().all() == []

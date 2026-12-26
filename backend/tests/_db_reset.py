@@ -13,6 +13,12 @@ What ``TRUNCATE ... RESTART IDENTITY CASCADE`` gave is kept:
   are not checked, and every mapped table is emptied.
 * The sequences a column owns start again.
 
+* The planner starts from no statistics. TRUNCATE forgets a table's row count,
+  DELETE does not, and a test that asks which index a plan takes then gets
+  another plan. So autovacuum, which would count the rows at any moment, is
+  off for these tables (:func:`stop_autovacuum`), and a table a test analyzed
+  sends the reset back to TRUNCATE.
+
 Deleted rows leave dead space, which slows every later test on that worker, so
 a table that grew past ``_MAX_BYTES`` sends the whole reset back to
 ``TRUNCATE``, which starts all of them afresh. So does a role that may not set
@@ -28,15 +34,16 @@ from app.models.base import Base
 
 _MAX_BYTES = 1024 * 1024
 
-# Tables that hold a page. A table no test wrote to since its last TRUNCATE has
-# none. TOAST pages count: a small row can carry a large value there.
+# Tables that hold a page, or that something counted (``reltuples`` is -1 until
+# then). A table no test wrote to since its last TRUNCATE has no page. TOAST
+# pages count: a small row can carry a large value there.
 _USED_TABLES = text("""
-    SELECT c.relname, pg_table_size(c.oid) AS bytes
+    SELECT c.relname, pg_table_size(c.oid) AS bytes, c.reltuples >= 0 AS counted
       FROM pg_class c
      WHERE c.relnamespace = 'public'::regnamespace
        AND c.relkind IN ('r', 'p')
        AND c.relname = ANY(:names)
-       AND (c.relkind = 'p' OR pg_relation_size(c.oid) > 0)
+       AND (c.relkind = 'p' OR pg_relation_size(c.oid) > 0 OR c.reltuples >= 0)
     """)
 
 # Sequences owned by a column of those tables (serial and identity), which is
@@ -68,12 +75,18 @@ async def _delete(conn: AsyncConnection, names: list[str]) -> None:
     await conn.execute(text("SET LOCAL session_replication_role = replica"))
     await conn.execute(text(f"LOCK TABLE {_quoted(names)} IN ACCESS EXCLUSIVE MODE"))
     used = (await conn.execute(_USED_TABLES, {"names": names})).all()
-    if any(row.bytes > _MAX_BYTES for row in used):
+    if any(row.counted or row.bytes > _MAX_BYTES for row in used):
         await _truncate(conn, names)
         return
     for row in used:
         await conn.execute(text(f'DELETE FROM "{row.relname}"'))
     await conn.execute(_RESTART_OWNED, {"names": names})
+
+
+async def stop_autovacuum(conn: AsyncConnection) -> None:
+    """Once, on the new schema. It analyzes as well, which is what matters."""
+    for name in _tables():
+        await conn.execute(text(f'ALTER TABLE "{name}" SET (autovacuum_enabled = false)'))
 
 
 async def empty_database(engine: AsyncEngine) -> None:
