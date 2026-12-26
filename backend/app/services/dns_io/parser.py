@@ -5,10 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import dns.exception
+import dns.grange
 import dns.name
 import dns.rdataclass
 import dns.rdatatype
+import dns.tokenizer
 import dns.zone
+import dns.zonefile
 
 from app.models.dns import DNS_TTL_MAX, servable_ttl
 
@@ -36,6 +39,49 @@ SUPPORTED_RECORD_TYPES = {
 
 class ZoneParseError(ValueError):
     """Raised when a zone file cannot be parsed."""
+
+
+#: The most records the ``$GENERATE`` lines of one zone file may make, all
+#: together: the row cap of the spreadsheet import. dnspython sets none, and a
+#: line of a few bytes can name any number of them.
+MAX_GENERATED_RECORDS = 10_000
+
+
+class _BoundedReader(dns.zonefile.Reader):
+    """dnspython's zone reader, counting what ``$GENERATE`` is asked to make.
+
+    The count sits where the reader runs the directive, not in a scan of the
+    text: the reader also runs one that follows another on the same line.
+    """
+
+    generated = 0
+
+    def _generate_line(self) -> None:
+        token = self.tok.get()
+        try:
+            start, stop, step = dns.grange.from_text(token.value)
+        except Exception:  # noqa: BLE001 - the parse reports it
+            pass
+        else:
+            self.generated += (stop - start) // step + 1
+        if self.generated > MAX_GENERATED_RECORDS:
+            raise ZoneParseError(
+                f"The $GENERATE lines of this zone file make more than "
+                f"{MAX_GENERATED_RECORDS:,} records, the most one import takes. "
+                "Use smaller ranges, or import the file in parts."
+            )
+        self.tok.unget(token)
+        super()._generate_line()  # type: ignore[misc]
+
+
+def _read_zone(text: str, origin: str) -> dns.zone.Zone:
+    """``dns.zone.from_text(..., relativize=False, check_origin=False)`` with
+    the bounded reader, which ``from_text`` has no argument for."""
+    zone = dns.zone.Zone(origin, dns.rdataclass.IN, relativize=False)
+    with zone.writer(True) as txn:
+        tokens = dns.tokenizer.Tokenizer(text, "<string>")
+        _BoundedReader(tokens, dns.rdataclass.IN, txn).read()
+    return zone
 
 
 @dataclass(frozen=True)
@@ -143,12 +189,9 @@ def parse_zone_file(text: str, zone_name: str) -> ParsedZone:
     """
     origin_str = _normalize_zone_name(zone_name)
     try:
-        zone = dns.zone.from_text(
-            text,
-            origin=origin_str,
-            relativize=False,
-            check_origin=False,
-        )
+        zone = _read_zone(text, origin_str)
+    except ZoneParseError:
+        raise
     except dns.exception.DNSException as exc:
         raise ZoneParseError(f"Failed to parse zone file: {exc}") from exc
     except Exception as exc:  # pragma: no cover - defensive
