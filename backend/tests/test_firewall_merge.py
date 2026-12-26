@@ -370,6 +370,10 @@ def test_every_accepted_source_kind_resolves_to_a_real_source() -> None:
     nothing but this test stops one growing without the other — which is
     exactly what happened to the frontend's copy when #993 added
     ``kubelet``.
+
+    This hands ``mgmt`` / ``vip`` to the resolver itself, so it cannot see
+    the production paths forgetting to; ``test_firewall_scoped_source``
+    drives those through the heartbeat and ``/effective``.
     """
     from app.api.v1.appliance.firewall import _SOURCE_KINDS
 

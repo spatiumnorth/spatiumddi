@@ -158,6 +158,32 @@ def inventory_nics(cluster_health: Any) -> list[dict[str, Any]]:
     return [nic_fields(e) for e in inv.get("interfaces") or [] if isinstance(e, dict)]
 
 
+def management_networks(cluster_health: Any) -> list[str]:
+    """Networks (CIDR) of the node's primary interface, link-local excluded.
+
+    Empty when the node has not reported an inventory or a primary interface.
+    """
+    inv = _inventory(cluster_health)
+    if inv is None:
+        return []
+    primary = _s(inv.get("primary_interface"), 32)
+    if not primary:
+        return []
+    out: set[str] = set()
+    for nic in inventory_nics(cluster_health):
+        if nic["name"] != primary:
+            continue
+        for a in nic["addresses"]:
+            try:
+                iface = ipaddress.ip_interface(a)
+            except ValueError:
+                continue
+            if iface.ip.is_link_local or iface.ip.is_loopback:
+                continue
+            out.add(str(iface.network))
+    return sorted(out)
+
+
 def inventory_routes(cluster_health: Any) -> list[dict[str, Any]]:
     inv = _inventory(cluster_health)
     if inv is None:

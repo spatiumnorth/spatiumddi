@@ -74,6 +74,7 @@ from app.services.appliance.firewall_merge import (
     load_appliance_policy,
     load_policy_set,
     reset_policy_cache,
+    unresolved_overlay_sources,
 )
 
 router = APIRouter()
@@ -201,11 +202,18 @@ class RuleIn(BaseModel):
         if self.source_kind == "cidr":
             if not self.source_cidrs:
                 raise ValueError("source_kind='cidr' requires source_cidrs")
+            versions: set[int] = set()
             for c in self.source_cidrs:
                 try:
-                    ipaddress.ip_network(c, strict=False)
+                    versions.add(ipaddress.ip_network(c, strict=False).version)
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f"invalid CIDR {c!r}: {exc}") from exc
+            # A family filter that removes every listed CIDR leaves the rule
+            # with no source at all.
+            if self.family == "v4" and 4 not in versions:
+                raise ValueError("family 'v4' but source_cidrs contains no IPv4 CIDR")
+            if self.family == "v6" and 6 not in versions:
+                raise ValueError("family 'v6' but source_cidrs contains no IPv6 CIDR")
         if self.source_kind == "alias" and not self.source_alias:
             raise ValueError("source_kind='alias' requires source_alias")
         return self
@@ -917,6 +925,7 @@ class EffectiveResponse(BaseModel):
     applied_status: str | None
     base_conf_marker: str | None
     drift: bool
+    warnings: list[PreviewWarning] = []
 
 
 class PreviewRequest(BaseModel):
@@ -940,6 +949,20 @@ class PreviewResponse(BaseModel):
     staging_id: str
 
 
+def _merge_ctx_for(inputs: dict[str, Any], ps: PolicySet) -> MergeContext:
+    return MergeContext.build(
+        inputs["role_assignment"],
+        inputs["cluster_peer_cidrs"],
+        pod_cidrs=inputs["pod_cidrs"],
+        service_cidrs=inputs["service_cidrs"],
+        cp_member_count=inputs["cp_member_count"],
+        vip_configured=inputs["vip_configured"],
+        mgmt_cidrs=inputs.get("mgmt_cidrs") or [],
+        vip_cidrs=inputs.get("vip_cidrs") or [],
+        aliases=ps.aliases,
+    )
+
+
 def _render_for(inputs: dict[str, Any], ps: PolicySet, ap: _Policy | None) -> str:
     return compile_firewall_from_policies(
         inputs["role_assignment"],
@@ -952,6 +975,8 @@ def _render_for(inputs: dict[str, Any], ps: PolicySet, ap: _Policy | None) -> st
         appliance_policy=ap,
         web_ui_allowed_cidrs=inputs.get("web_ui_allowed_cidrs") or [],
         ssh_scope_cidrs=inputs.get("ssh_scope_cidrs") or [],
+        mgmt_cidrs=inputs.get("mgmt_cidrs") or [],
+        vip_cidrs=inputs.get("vip_cidrs") or [],
     )
 
 
@@ -987,6 +1012,10 @@ async def effective(
         applied_status=getattr(state, "applied_status", None),
         base_conf_marker=getattr(state, "base_conf_marker", None),
         drift=bool(state and rendered_hash and rendered_hash != state.applied_hash),
+        warnings=[
+            PreviewWarning(**w)
+            for w in unresolved_overlay_sources(ps.fleet, ap, _merge_ctx_for(inputs, ps))
+        ],
     )
 
 
@@ -1002,15 +1031,7 @@ async def preview(body: PreviewRequest, db: DB, current_user: CurrentUser) -> Pr
     inputs = await firewall_render_inputs(db, row)
     ps = await load_policy_set(db)
     ap = await load_appliance_policy(db, row.id)
-    ctx = MergeContext.build(
-        inputs["role_assignment"],
-        inputs["cluster_peer_cidrs"],
-        pod_cidrs=inputs["pod_cidrs"],
-        service_cidrs=inputs["service_cidrs"],
-        cp_member_count=inputs["cp_member_count"],
-        vip_configured=inputs["vip_configured"],
-        aliases=ps.aliases,
-    )
+    ctx = _merge_ctx_for(inputs, ps)
     current_body = _render_for(inputs, ps, ap)
     staged_ps, staged_ap = _apply_staged(ps, ap, body.fleet_rules, body.appliance_rules)
     staged_body = _render_for(inputs, staged_ps, staged_ap)
@@ -1028,7 +1049,10 @@ async def preview(body: PreviewRequest, db: DB, current_user: CurrentUser) -> Pr
         appliance_id=row.id,
         added=added,
         removed=removed,
-        warnings=[PreviewWarning(**w) for w in _analyze_overlay(overlay, ctx)],
+        warnings=[PreviewWarning(**w) for w in _analyze_overlay(overlay, ctx)]
+        + [
+            PreviewWarning(**w) for w in unresolved_overlay_sources(staged_ps.fleet, staged_ap, ctx)
+        ],
         upgrade_in_flight=await upgrade_in_flight(db),
         staging_id=hashlib.sha256(staging_input.encode("utf-8")).hexdigest()[:16],
     )

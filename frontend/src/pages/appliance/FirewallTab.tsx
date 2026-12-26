@@ -1643,6 +1643,18 @@ function EffectiveSection() {
             )}
           </div>
 
+          {(eff.warnings ?? []).length > 0 && (
+            <div className="space-y-1">
+              {eff.warnings.map((w, i) => (
+                <div
+                  key={i}
+                  className="rounded bg-amber-500/15 px-2 py-1 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  <span className="font-medium">{w.kind}</span> — {w.detail}
+                </div>
+              ))}
+            </div>
+          )}
           <div className="grid gap-3 lg:grid-cols-2">
             <div className="space-y-2">
               <div className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -1760,7 +1772,7 @@ function PreviewSection() {
                   key={i}
                   className={cn(
                     "rounded px-2 py-1 text-xs",
-                    w.kind === "conflict"
+                    w.kind === "conflict" || w.kind === "unresolved_source"
                       ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                       : "bg-muted text-muted-foreground",
                   )}

@@ -762,7 +762,10 @@ def _compile_overlay(
 
     nft is first-match-wins, so DROP rules emit before ACCEPT rules. Rules
     sharing (action, protocol, ports, comment) union their resolved CIDR
-    sources into one nft set per family. ``any``-source rules emit bare.
+    sources into one nft set per family. ``any``-source rules emit bare (or with a
+    ``meta nfproto`` match when the rule names one family); a
+    scoped rule whose source resolves to no addresses emits nothing for the
+    family it cannot resolve (see ``unresolved_overlay_sources``).
     """
     collected: list[_Rule] = []
     for pol in (fleet_policy, appliance_policy):
@@ -785,10 +788,13 @@ def _compile_overlay(
         )
         key = (r.action, r.protocol, portset, r.comment or "")
         if key not in groups:
-            groups[key] = {"v4": set(), "v6": set(), "any": False}
+            groups[key] = {"v4": set(), "v6": set(), "any": set()}
             order.append(key)
         if r.source_kind == "any":
-            groups[key]["any"] = True
+            # The families an any-source rule covers: a v4-only rule must not
+            # also match IPv6 (and the other way round).
+            fam = (r.family or "both").lower()
+            groups[key]["any"].update(("v4", "v6") if fam == "both" else (fam,))
         else:
             v4, v6 = ctx.resolve_source(r)
             groups[key]["v4"].update(v4)
@@ -800,10 +806,28 @@ def _compile_overlay(
         action, proto, portset, comment = key
         g = groups[key]
         match = _l4_match(proto, portset)
-        if g["any"] or (not g["v4"] and not g["v6"]):
+        any_fams: set[str] = g["any"]
+        if any_fams >= {"v4", "v6"}:
             c = f' comment "{comment}"' if comment else ""
             lines.append(f"{match} {action}{c}")
+        elif any_fams:
+            for fam, nfproto in (("v4", "ipv4"), ("v6", "ipv6")):
+                if fam in any_fams:
+                    c = f' comment "{comment or proto}-{fam}"'
+                    lines.append(f"meta nfproto {nfproto} {match} {action}{c}")
+            # The family the any-source rule does not cover still gets the
+            # group's scoped sources, if any.
+            _emit_family_rule(
+                lines,
+                [] if "v4" in any_fams else sorted(g["v4"]),
+                [] if "v6" in any_fams else sorted(g["v6"]),
+                f"{match} {action}",
+                comment or proto,
+            )
         else:
+            # A scoped group whose sources resolved to nothing renders no
+            # line at all (``_emit_family_rule`` skips an empty family) —
+            # never the bare rule, which would match every source.
             _emit_family_rule(
                 lines,
                 sorted(g["v4"]),
@@ -814,8 +838,53 @@ def _compile_overlay(
     return lines
 
 
+def unresolved_overlay_sources(
+    fleet_policy: _Policy | None,
+    appliance_policy: _Policy | None,
+    ctx: MergeContext,
+) -> list[dict[str, Any]]:
+    """Warnings for enabled, scoped overlay rules whose source resolves to no
+    addresses on this node. Such a rule renders nothing (see
+    ``_compile_overlay``); the operator is told which rule and why.
+
+    Same ``{kind, detail, seqs}`` shape the Preview endpoint already returns.
+    """
+    out: list[dict[str, Any]] = []
+    for layer, pol in (("fleet", fleet_policy), ("appliance", appliance_policy)):
+        if pol is None or not pol.enabled:
+            continue
+        for r in pol.rules:
+            if not r.enabled or r.source_kind == "any":
+                continue
+            v4, v6 = ctx.resolve_source(r)
+            if v4 or v6:
+                continue
+            if r.source_kind == "alias":
+                what = f"alias {r.source_alias!r}"
+                why = "it does not exist or has no members in the rule's address family"
+            elif r.source_kind == "cidr":
+                what = "its CIDR list"
+                why = f"none of the CIDRs is in the rule's address family ({r.family})"
+            else:
+                what = f"source {r.source_kind!r}"
+                why = "it has no addresses on this appliance"
+            out.append(
+                {
+                    "kind": "unresolved_source",
+                    "detail": (
+                        f"{layer} seq {r.seq} ({r.action} {r.protocol} "
+                        f"{sorted(r.ports) or 'any port'}): {what} resolves to no "
+                        f"addresses — {why}. The rule is not rendered on this appliance."
+                    ),
+                    "seqs": [r.seq],
+                }
+            )
+    return out
+
+
 __all__ = [
     "MergeContext",
+    "unresolved_overlay_sources",
     "PolicySet",
     "builtin_policy_set",
     "compile_firewall_from_policies",

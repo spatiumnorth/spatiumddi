@@ -293,6 +293,8 @@ async def find_firewall_effective(
         appliance_policy=ap,
         web_ui_allowed_cidrs=inputs.get("web_ui_allowed_cidrs") or [],
         ssh_scope_cidrs=inputs.get("ssh_scope_cidrs") or [],
+        mgmt_cidrs=inputs.get("mgmt_cidrs") or [],
+        vip_cidrs=inputs.get("vip_cidrs") or [],
     )
     state = await db.get(FirewallApplyState, row.id)
     enforced = bool(inputs["firewall_enabled"])
