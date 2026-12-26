@@ -36,6 +36,7 @@ from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake
 from app.core.celery_dispatch import dispatch
 from app.core.config_text import has_control_chars, reject_control_chars
 from app.core.demo_mode import forbid_in_demo_mode
+from app.core.denial_audit import note_denial_audited
 from app.core.http_etag import etag_matches, format_etag
 from app.core.permissions import (
     is_effective_superadmin,
@@ -3412,6 +3413,7 @@ async def reveal_snmp_community(
     from app.models.audit import AuditLog
 
     def _audit_denied(reason: str) -> None:
+        note_denial_audited()
         db.add(
             AuditLog(
                 user_id=current_user.id,

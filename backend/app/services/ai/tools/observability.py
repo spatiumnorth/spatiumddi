@@ -50,6 +50,7 @@ from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
 from app.services.agents.metric_samples import counted_minute
 from app.services.ai.tools.base import register_tool, tool_permission_allows
+from app.services.ai.uuid_args import OptionalUuidArg
 from app.services.logs.agent_logs import (
     InvalidLogFilter,
     LogScopeError,
@@ -315,7 +316,7 @@ async def query_logs(db: AsyncSession, user: User, args: QueryLogsArgs) -> dict[
 
 
 class GetDNSQueryRateArgs(BaseModel):
-    server_id: str | None = Field(
+    server_id: OptionalUuidArg = Field(
         default=None,
         description="Optional UUID of a specific DNS server. Default sums across all servers.",
     )
@@ -382,7 +383,7 @@ async def get_dns_query_rate(
 
 
 class GetDHCPLeaseRateArgs(BaseModel):
-    server_id: str | None = Field(
+    server_id: OptionalUuidArg = Field(
         default=None,
         description="Optional UUID of a specific DHCP server. Default sums across all servers.",
     )

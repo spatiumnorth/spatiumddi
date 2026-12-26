@@ -68,7 +68,8 @@ def validate_timezone(tz_name: str) -> ZoneInfo:
         raise InvalidTimezone("timezone is empty")
     try:
         return ZoneInfo(tz_name)
-    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+    # OSError: a name too long to be a file name.
+    except (ZoneInfoNotFoundError, ValueError, KeyError, OSError) as exc:
         raise InvalidTimezone(f"unknown IANA timezone: {tz_name!r}") from exc
 
 

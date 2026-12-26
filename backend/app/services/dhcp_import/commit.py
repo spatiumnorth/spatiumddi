@@ -68,6 +68,7 @@ from app.services.dhcp.static_ipam import (
     settle_planned_rows,
     upsert_ipam_for_static,
 )
+from app.services.dhcp.subnet_choice import choose_group_subnet
 from app.services.import_savepoint import entity_savepoint
 from app.services.integration_ownership import owning_integration
 from app.services.ipam.address_create_rules import boundary_address_refusal
@@ -354,14 +355,38 @@ def _scope_error(exc: Exception) -> str:
     return str(exc)
 
 
-async def _find_subnet(db: AsyncSession, cidr: str, space_id: uuid.UUID | None) -> Subnet | None:
+class _AmbiguousSubnet(Exception):
+    """Several IP spaces hold the network and none is the target group's."""
+
+
+async def _find_subnet(
+    db: AsyncSession, cidr: str, space_id: uuid.UUID | None, group_id: uuid.UUID
+) -> Subnet | None:
+    """The IPAM subnet for ``cidr``. With no space picked and the network in
+    several, the group's own (#6200); raises rather than guess."""
     stmt = select(Subnet).where(Subnet.network == cidr, Subnet.deleted_at.is_(None))
     if space_id is not None:
         stmt = stmt.where(Subnet.space_id == space_id)
-    return (await db.execute(stmt.limit(1))).scalars().first()
+    found = list((await db.execute(stmt)).scalars().all())
+    if len(found) < 2:
+        return found[0] if found else None
+    scoped = set(
+        (await db.execute(select(DHCPScope.subnet_id).where(DHCPScope.group_id == group_id)))
+        .scalars()
+        .all()
+    )
+    chosen = await choose_group_subnet(db, group_id, found, scoped)
+    if chosen is None:
+        raise _AmbiguousSubnet(
+            f"{cidr} is in more than one IP space and none of them is this server group's. "
+            "Pick an IP space, or assign the right subnet to the group."
+        )
+    return chosen
 
 
-async def _hold_subnet(db: AsyncSession, cidr: str, space_id: uuid.UUID | None) -> Subnet | None:
+async def _hold_subnet(
+    db: AsyncSession, cidr: str, space_id: uuid.UUID | None, group_id: uuid.UUID
+) -> Subnet | None:
     """The subnet for ``cidr``, held to the end of this scope's transaction
     (#6396): a delete, split, merge or resize of it waits, then finds the scope
     that was written. ``None`` when there is none to hold.
@@ -370,12 +395,12 @@ async def _hold_subnet(db: AsyncSession, cidr: str, space_id: uuid.UUID | None) 
     so the scope is not written somewhere else without saying so."""
     if space_id is not None:
         await share_ipam_hold(db, [space_id])
-        return await _find_subnet(db, cidr, space_id)
-    found = await _find_subnet(db, cidr, None)
+        return await _find_subnet(db, cidr, space_id, group_id)
+    found = await _find_subnet(db, cidr, None, group_id)
     if found is None:
         return None
     await share_ipam_hold(db, [found.space_id])
-    held = await _find_subnet(db, cidr, found.space_id)
+    held = await _find_subnet(db, cidr, found.space_id, group_id)
     if held is None or held.id != found.id:
         raise ValueError(
             f"the subnet {cidr} was deleted, merged, split or resized while the import ran. "
@@ -428,7 +453,10 @@ async def detect_conflicts(
             cidr = _canonical_cidr(raw)
         except ValueError:
             continue
-        subnet = await _find_subnet(db, cidr, ipam_space_id)
+        try:
+            subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+        except _AmbiguousSubnet:
+            continue  # nothing to show for it; the commit refuses the scope
         existing_scope_id: str | None = None
         pool_count = res_count = 0
         soft_deleted = False
@@ -500,8 +528,9 @@ class _OverwritePlan:
     """What an Overwrite does with each IPAM row of the old reservations.
 
     A row is in exactly one of: ``taken`` (the file's reservation takes it
-    over), ``to_settle`` (something hangs off it and the file has no
-    reservation for it, ``settle_planned_rows``) or neither (deleted).
+    over), ``to_settle`` (the file has no reservation for it, and something
+    hangs off it or another scope reserves the address,
+    ``settle_planned_rows``) or neither (deleted).
     """
 
     kept_statics: dict[tuple[str, str], uuid.UUID]
@@ -699,7 +728,11 @@ async def describe_mirrors(
             cidr = _canonical_cidr(scope.subnet_cidr)
         except ValueError:
             continue
-        subnet = await _find_subnet(db, cidr, ipam_space_id)
+        try:
+            subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+        except _AmbiguousSubnet as exc:
+            out.append(f"{exc} Until then this scope is not imported.")
+            continue
         rows: dict[str, IPAddress] = {}
         replaces = False
         taken: set[uuid.UUID] = set()
@@ -998,7 +1031,10 @@ async def _commit_one_scope(
     rollback so a failed scope doesn't poison the next one."""
     cidr = _canonical_cidr(parsed.subnet_cidr)
 
-    subnet = await _hold_subnet(db, cidr, ipam_space_id)
+    try:
+        subnet = await _hold_subnet(db, cidr, ipam_space_id, target_group_id)
+    except _AmbiguousSubnet as exc:
+        return CommitScopeResult(subnet_cidr=cidr, action_taken="failed", error=str(exc))
     subnet_created = False
     if subnet is None:
         if ipam_space_id is None or ipam_block_id is None:
@@ -1073,6 +1109,9 @@ async def _commit_one_scope(
             user=current_user,
             audits=ip_audits,
             keep=set(overwrite.kept_statics.values()),
+            # Another scope's reservation takes these: settled below (#6079).
+            keep_rows={p.row.id for p in overwrite.plan if p.fate == "hand_over"},
+            hand_over=False,
         )
         if not enable:
             is_active = existing.is_active

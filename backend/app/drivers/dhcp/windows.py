@@ -1,8 +1,8 @@
 """Windows DHCP driver (agentless, WinRM + PowerShell).
 
-Covers both Path A (read-only: lease monitoring, scope import) and
-the core of Path B (write-through: per-object CRUD on scopes, pools,
-reservations, and scope options). Drives a Windows DHCP server over
+Covers reads (lease monitoring, scope import) and write-through
+(per-object CRUD on scopes, pools, reservations, and scope options).
+Drives a Windows DHCP server over
 WinRM by invoking the ``DhcpServer`` PowerShell module.
 
 **What's implemented:**
@@ -72,6 +72,7 @@ from typing import Any
 import structlog
 
 from app.core.crypto import decrypt_dict
+from app.core.dns_names import host_of_fqdn
 from app.drivers._winrm import (
     MAX_ENCODED_COMMAND,
     PROBE_CONNECT_TIMEOUT_SEC,
@@ -125,6 +126,26 @@ foreach ($s in $scopes) {
         }
     }
 }
+$all | ConvertTo-Json -Compress -Depth 3
+"""
+
+
+def _ps_list_scope_leases(scope_id: str) -> str:
+    """``_PS_LIST_LEASES`` for one scope (#6193). A scope the server does not
+    hold fails the script; it does not read as "no leases"."""
+    return f"""$ErrorActionPreference = 'Stop'
+$sid = {_ps_literal(scope_id)}
+$all = @()
+foreach ($l in Get-DhcpServerv4Lease -ScopeId $sid -AllLeases) {{
+    $all += [PSCustomObject]@{{
+        ScopeId       = $sid
+        IPAddress     = $l.IPAddress.ToString()
+        ClientId      = $l.ClientId
+        HostName      = $l.HostName
+        AddressState  = $l.AddressState
+        LeaseExpiryTime = if ($l.LeaseExpiryTime) {{ $l.LeaseExpiryTime.ToString('o') }} else {{ $null }}
+    }}
+}}
 $all | ConvertTo-Json -Compress -Depth 3
 """
 
@@ -501,8 +522,11 @@ def _ps_apply_deny_filter(ops: Sequence[dict[str, str]], enable: bool) -> str:
     ``Remove-DhcpServerv4Filter`` has no ``-List`` parameter. ``adopt``
     rewrites an entry's description with ``Add ... -Force``, which replaces it
     in place, so the address is never unblocked in between. Each op is tried
-    on its own and counted only if Windows accepted it. Values travel as a
-    base64 JSON payload, never as script text.
+    on its own and counted only if Windows accepted it. A refused op is not an
+    error when the list already holds what it asked for (no entry after a
+    remove, the same description after an add): the list is read back rather
+    than matching the error text, which Windows localises (#6281). Values
+    travel as a base64 JSON payload, never as script text.
     """
     payload = base64.b64encode(json.dumps(list(ops)).encode("utf-8")).decode("ascii")
     turn_on = "Set-DhcpServerv4FilterList -Deny $true" if enable else ""
@@ -514,7 +538,16 @@ foreach ($o in $ops) {{
         if ($o.op -eq 'remove') {{ Remove-DhcpServerv4Filter -MacAddress $o.mac; $removed++ }}
         elseif ($o.op -eq 'adopt') {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc -Force }}
         else {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc; $added++ }}
-    }} catch {{ $errors += "$($o.op) $($o.mac): $($_.Exception.Message)" }}
+    }} catch {{
+        $why = "$($_.Exception.Message)"
+        $done = $false
+        try {{
+            $now = @(Get-DhcpServerv4Filter -List Deny | Where-Object {{ $_.MacAddress -eq $o.mac }})
+            if ($o.op -eq 'remove') {{ $done = $now.Count -eq 0 }}
+            else {{ $done = $now.Count -eq 1 -and [string]$now[0].Description -ceq $o.desc }}
+        }} catch {{ }}  # the list cannot be read: report the refusal itself
+        if (-not $done) {{ $errors += "$($o.op) $($o.mac): $why" }}
+    }}
 }}
 {turn_on}
 [PSCustomObject]@{{ added = $added; removed = $removed; errors = $errors }} | ConvertTo-Json -Compress
@@ -608,9 +641,9 @@ _UNLIMITED_LEASE_OPTION_VALUE = 2**32 - 1
 class WindowsDHCPReadOnlyDriver(DHCPDriver):
     """WinRM-driven Windows DHCP driver.
 
-    Name kept for backwards-compat with the initial Path A landing even
-    though the driver is no longer strictly read-only — see module
-    docstring for the current capability set.
+    The name is from the first, read-only version: the driver writes scopes,
+    reservations, exclusions and MAC deny filters to the server. See the
+    module docstring.
     """
 
     name = "windows_dhcp"
@@ -629,6 +662,18 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
         creds = _load_credentials(server)
         raw = await asyncio.to_thread(
             _run_ps, server, creds, _PS_LIST_LEASES, connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC
+        )
+        return _parse_leases(raw)
+
+    async def get_scope_leases(self, server: Any, scope_id: str) -> list[dict[str, Any]]:
+        """Active leases of one scope, in the ``get_leases`` shape (#6193)."""
+        creds = _load_credentials(server)
+        raw = await asyncio.to_thread(
+            _run_ps,
+            server,
+            creds,
+            _ps_list_scope_leases(scope_id),
+            connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC,
         )
         return _parse_leases(raw)
 
@@ -1384,6 +1429,10 @@ $o = @{{ have = @($have) }}
         if it is not. Once the list has been read, only the rows whose change
         was refused stay (``legacy_pending``): the others are settled.
 
+        Callers hold the server's deny-sync lock
+        (``services.dhcp.deny_filter``) from before they read ``desired``, so
+        two syncs never work from the same list (#6281).
+
         SpatiumDDI never turns the list off. Filters are server-global on Windows, so this
         covers every scope.
 
@@ -1604,22 +1653,22 @@ $o = @{{ have = @($have) }}
             "transport": "winrm",
         }
 
-    # ── writes — intentionally unimplemented (Path B) ─────────────────
+    # ── whole-config push — not applicable to Windows ──────────────────
 
     def render_config(self, bundle: ConfigBundle) -> str:
-        raise NotImplementedError("windows_dhcp is read-only (Path A); config management is Path B")
+        raise NotImplementedError("windows_dhcp takes no config push; it has no config to render")
 
     async def apply_config(self, server: Any, bundle: ConfigBundle) -> None:
-        raise NotImplementedError("windows_dhcp is read-only (Path A); apply_config is Path B")
+        raise NotImplementedError("windows_dhcp takes no config push; apply_config does not apply")
 
     async def reload(self, server: Any) -> None:
-        raise NotImplementedError("windows_dhcp is read-only (Path A); reload is Path B")
+        raise NotImplementedError("windows_dhcp takes no config push; reload does not apply")
 
     async def restart(self, server: Any) -> None:
-        raise NotImplementedError("windows_dhcp is read-only (Path A); restart is Path B")
+        raise NotImplementedError("windows_dhcp takes no config push; restart does not apply")
 
     def validate_config(self, bundle: ConfigBundle) -> tuple[bool, list[str]]:
-        return False, ["windows_dhcp is read-only (Path A); validate_config is Path B"]
+        return False, ["windows_dhcp takes no config push; validate_config does not apply"]
 
 
 # ── helpers ───────────────────────────────────────────────────────────
@@ -1695,15 +1744,20 @@ def _parse_leases(raw: str) -> list[dict[str, Any]]:
         client_id = item.get("ClientId") or ""
         if not ip or not client_id:
             continue
-        mac = _normalise_mac(client_id)
-        if mac is None:
-            continue
+        # #6194 — every live lease, MAC or not: one left out here reads to the
+        # reconciler as gone from the server, and its address as free.
+        mac, duid, iaid = _client_identity(client_id)
         out.append(
             {
                 "ip_address": str(ip),
                 "mac_address": mac,
-                "hostname": item.get("HostName") or None,
-                "client_id": client_id,
+                "duid": duid,
+                "iaid": iaid,
+                # #6196 — Windows reports the full name; the zone is the subnet's.
+                "hostname": host_of_fqdn(item.get("HostName")),
+                # Over the column's 255 characters it is left out; ``duid``
+                # still carries the identity.
+                "client_id": client_id if len(client_id) <= 255 else None,
                 "state": "active",
                 "expires_at": _parse_iso(item.get("LeaseExpiryTime")),
             }
@@ -1764,9 +1818,17 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
                 )
 
         statics: list[dict[str, Any]] = []
+        # Reservations SpatiumDDI cannot hold (it keys a DHCPv4 reservation on a
+        # MAC), so the sync can name them instead of dropping them in silence.
+        non_mac_statics: list[dict[str, str]] = []
         for r in item.get("reservations") or []:
             mac = _normalise_mac(r.get("client_id") or "")
-            if not r.get("ip_address") or mac is None:
+            if not r.get("ip_address"):
+                continue
+            if mac is None:
+                non_mac_statics.append(
+                    {"ip_address": r["ip_address"], "client_id": str(r.get("client_id") or "")}
+                )
                 continue
             statics.append(
                 {
@@ -1797,6 +1859,7 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
                 "options": options,
                 "pools": pools,
                 "statics": statics,
+                "non_mac_statics": non_mac_statics,
                 # Did the enumeration behind each list actually succeed? (#620)
                 # The reconciler absence-deletes what the wire stops reporting,
                 # so it must not read a blown-up enumeration's empty list as
@@ -2015,6 +2078,40 @@ def _normalise_mac(client_id: str) -> str | None:
     if not all(re.fullmatch(r"[0-9a-f]{2}", p) for p in parts):
         return None
     return ":".join(parts)
+
+
+# ``duid`` is ``String(400)``: 133 octets in colon form.
+_MAX_IDENTITY_OCTETS = 133
+
+
+def _client_identity(client_id: str) -> tuple[str | None, str | None, int | None]:
+    """``(mac, duid, iaid)`` for a Windows ``ClientId`` (#6194).
+
+    Windows shows option 61 (or the hardware address when a client sends none)
+    as dash-separated hex of any length:
+
+    * 6 octets, or 7 behind the ``01`` Ethernet type: the MAC.
+    * ``ff`` + 4 octets of IAID + a DUID: the RFC 4361 form that
+      systemd-networkd and others send. It carries no MAC.
+    * anything else (a bare DUID, a text identifier, a short ID): kept whole.
+
+    A lease with no MAC is keyed on ``duid``, so the last two forms put their
+    identity there. All ``None`` when the value is not hex or is too long to
+    store.
+    """
+    mac = _normalise_mac(client_id)
+    if mac is not None:
+        return mac, None, None
+    parts = re.split(r"[-:]", client_id.strip().lower())
+    if not all(re.fullmatch(r"[0-9a-f]{2}", p) for p in parts):
+        return None, None, None
+    iaid: int | None = None
+    # 3 octets is the shortest DUID RFC 8415 allows.
+    if parts[0] == "ff" and len(parts) >= 8:
+        iaid, parts = int("".join(parts[1:5]), 16), parts[5:]
+    if len(parts) > _MAX_IDENTITY_OCTETS:
+        return None, None, None
+    return None, ":".join(parts), iaid
 
 
 def _parse_iso(value: Any) -> datetime | None:

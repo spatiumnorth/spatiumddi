@@ -175,6 +175,9 @@ an auto-refreshing *"SpatiumDDI is initialising"* screen rather than errors.
 An **additional node** has no web UI of its own. It registers with the
 control plane on first boot and waits as *pending* until an admin approves
 it; its console shows a **Pairing** row that goes green once registered.
+While it waits it receives only its state: no host configuration, roles or
+upgrade orders. Those start with its first heartbeat after approval, and so
+does the import of the SSH key its installer was given.
 
 ---
 

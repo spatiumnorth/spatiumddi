@@ -482,6 +482,7 @@ def get_pod_logs(
     tail: int = 200,
     since_seconds: int | None = None,
     container: str | None = None,
+    previous: bool = False,
 ) -> str:
     """Fetch tail of pod logs.
 
@@ -497,6 +498,8 @@ def get_pod_logs(
         qs.append(f"sinceSeconds={since_seconds}")
     if container:
         qs.append(f"container={quote(container)}")
+    if previous:
+        qs.append("previous=true")
     path = f"/api/v1/namespaces/{quote(ns)}/pods/{quote(name)}/log?{'&'.join(qs)}"
     status, body = _request("GET", path)
     if status == 404:
