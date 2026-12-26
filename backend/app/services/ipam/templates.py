@@ -31,6 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.json_equality import json_equal
+from app.core.name_templates import name_template_error
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
 from app.services.ipam.holds import hold_overlap_detail
 
@@ -418,6 +419,9 @@ def _validate_child_layout(layout: dict[str, Any], parent_prefix: int) -> list[d
         name_template = raw.get("name_template", "")
         if not isinstance(name_template, str):
             raise TemplateError(f"child_layout.children[{idx}].name_template must be a string.")
+        # A template stored before the bound is refused when it is applied.
+        if error := name_template_error(name_template):
+            raise TemplateError(f"child_layout.children[{idx}].name_template: {error}.")
         cleaned.append(
             {
                 "prefix": prefix,

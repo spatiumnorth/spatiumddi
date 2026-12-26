@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -13631,7 +13632,7 @@ async def import_zone_preview(
     zone_name = _resolve_zone_name(body, zone)
 
     try:
-        parsed = parse_zone_file(body.zone_file, zone_name)
+        parsed = await asyncio.to_thread(parse_zone_file, body.zone_file, zone_name)
     except ZoneParseError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
@@ -13698,7 +13699,7 @@ async def import_zone_commit(
     zone_name = _resolve_zone_name(body, zone)
 
     try:
-        parsed = parse_zone_file(body.zone_file, zone_name)
+        parsed = await asyncio.to_thread(parse_zone_file, body.zone_file, zone_name)
     except ZoneParseError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 

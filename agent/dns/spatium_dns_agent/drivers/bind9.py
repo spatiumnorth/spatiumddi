@@ -2659,7 +2659,8 @@ def _zone_label(zname: str, view: str | None) -> str:
 #: 4 (#6418): a row named cannot load is left out, and a ``*.N`` exception
 #: renders as ``N``.
 #:
-#: 5: a sinkhole or redirect address with a zone index is left out. The control plane's hash does not
+#: 5: a sinkhole or redirect address with a zone index is left out, and so is
+#: a row ending in a policy-zone trigger label. The control plane's hash does not
 #: say which agent wrote a file, so without this one from before is linked
 #: forward.
 _RPZ_RENDER_REVISION = 5
