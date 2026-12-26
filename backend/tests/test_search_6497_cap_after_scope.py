@@ -11,6 +11,7 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -287,3 +288,31 @@ async def test_custom_field_rows_of_an_unreadable_type_do_not_cap(
     assert (body["total"], body["total_capped"]) == (0, False)
     body = await _search(client, create_access_token(str(admin.id)), f"{TAG}-cf")
     assert body["total_capped"] is True
+
+
+class _CountedList(list):
+    reads = 0
+
+    def __iter__(self):
+        self.reads += 1
+        return super().__iter__()
+
+
+def test_a_role_naming_many_rows_is_read_a_fixed_number_of_times() -> None:
+    """Asking about each named row in turn re-reads the whole role every time:
+    seconds of the event loop for a role that names a few thousand."""
+    from app.core.permissions import readable_resource_ids
+
+    ids = [str(uuid.UUID(int=i + 1)) for i in range(50)]
+    permissions = _CountedList(
+        [{"action": "read", "resource_type": "subnet", "resource_id": i} for i in ids]
+        + [{"action": "write", "resource_type": "subnet", "resource_id": str(uuid.UUID(int=99))}]
+    )
+    user = SimpleNamespace(
+        is_active=True,
+        is_superadmin=False,
+        groups=[SimpleNamespace(roles=[SimpleNamespace(permissions=permissions)])],
+    )
+
+    assert readable_resource_ids(user, "subnet") == set(ids)  # type: ignore[arg-type]
+    assert permissions.reads <= 3

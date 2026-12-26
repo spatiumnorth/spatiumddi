@@ -280,11 +280,14 @@ def readable_resource_ids(user: User, resource_type: str) -> set[str] | None:
     narrow before it counts or cuts (#6497).
 
     ``None`` when the user holds a type-level read, so the query runs
-    unfiltered. Otherwise the ids named by grants scoped to one row, each
-    checked with :func:`user_has_permission`. A resource-scoped API token's
-    binding on a type the owner reads whole is not expressed here: intersect
-    with :func:`token_scoped_resource_ids`.
+    unfiltered. Otherwise the ids named by grants scoped to one row, as
+    :func:`user_has_permission` would answer each, read in one pass: a role may
+    name thousands of rows, and asking it row by row reads the whole list every
+    time. A resource-scoped API token's binding on a type the owner reads whole
+    is not expressed here: intersect with :func:`token_scoped_resource_ids`.
     """
+    if not user.is_active:
+        return set()
     if user_has_permission(user, "read", resource_type):
         return None
     perms: list[object] = []
@@ -295,9 +298,17 @@ def readable_resource_ids(user: User, resource_type: str) -> set[str] | None:
     named: set[str] = set()
     for perm in perms:
         triple = _perm_triple(perm)
-        if triple is not None and triple[2] and _resource_type_matches(triple[1], resource_type):
-            named.add(str(triple[2]))
-    return {rid for rid in named if user_has_permission(user, "read", resource_type, rid)}
+        if (
+            triple is not None
+            and triple[2]
+            and _action_matches(triple[0], "read")
+            and _resource_type_matches(triple[1], resource_type)
+        ):
+            named.add(triple[2])
+    grants = _token_grants_for(user)
+    if not grants:
+        return named
+    return {rid for rid in named if _token_grants_allow(grants, "read", resource_type, rid)}
 
 
 def is_effective_superadmin(user: User) -> bool:
