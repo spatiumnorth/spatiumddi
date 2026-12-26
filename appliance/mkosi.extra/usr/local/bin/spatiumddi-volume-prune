@@ -74,6 +74,8 @@ GRACE = 14 * DAY
 LONGEST_GAP = 3600
 
 NAMESPACE = "spatium"
+#: What the control chart's names begin with. It is the same on every appliance.
+CHART = "spatium-control-spatiumddi"
 #: The triggers of spatium-cluster-join and spatium-cluster-restore. Each is
 #: there from before its runner starts until the runner is done.
 BUSY = ("cluster-join-pending", "cluster-leave-pending", "cluster-restore-pending")
@@ -82,11 +84,12 @@ FOLDER = re.compile(
     rf"_{NAMESPACE}_(.+)"
 )
 DATABASE, REDIS, MIRROR = "database", "Redis", "slot-image mirror"
-#: Only folders of these claims are ever looked at.
+#: Only folders of these claims are ever looked at. Another database in the
+#: namespace is not ours, whatever its name ends in.
 KINDS = {
-    DATABASE: re.compile(r".+-postgresql-\d+"),
-    REDIS: re.compile(r"data-.+-redis-\d+"),
-    MIRROR: re.compile(r".+-slot-image-mirror-data"),
+    DATABASE: re.compile(rf"{CHART}-postgresql-\d+"),
+    REDIS: re.compile(rf"data-{CHART}-redis-\d+"),
+    MIRROR: re.compile(rf"{CHART}-slot-image-mirror-data"),
 }
 
 
@@ -251,7 +254,8 @@ def not_healthy(kind: str, items: list[dict], disk: dict[str, dict[str, Path]]) 
         if (claim.get("status") or {}).get("phase") != "Bound":
             return f"{name} is not bound"
     if kind == DATABASE:
-        clusters = of(items, "Cluster")
+        ours = f"{CHART}-postgresql"
+        clusters = [c for c in of(items, "Cluster") if c["metadata"]["name"] == ours]
         if not clusters:
             return "the cluster names no database"
         for cluster in clusters:

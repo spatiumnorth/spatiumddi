@@ -517,6 +517,10 @@ def _no_database(n: Node) -> None:
     n.items.remove(n.item("Cluster", DB))
 
 
+def _only_somebody_elses_database(n: Node) -> None:
+    n.item("Cluster", DB)["metadata"]["name"] = "grafana-postgresql"
+
+
 def _pod_not_ready(n: Node) -> None:
     n.item("Pod", f"pod-of-{DB}-3")["status"]["conditions"][0]["status"] = "False"
 
@@ -549,6 +553,7 @@ def _joined_but_no_copy_yet(n: Node) -> None:
         _status_not_there_yet,
         _no_number_of_copies,
         _no_database,
+        _only_somebody_elses_database,
         _pod_not_ready,
         _pod_going,
         _claim_not_bound,
@@ -661,6 +666,19 @@ def test_other_folders_are_not_looked_at(twice: Node) -> None:
     twice.two_weeks()
     twice.run()
     assert all(p.exists() for p in others)
+    assert [p.exists() for p in twice.old_db] == [False, True]
+
+
+def test_another_database_in_the_namespace_is_not_ours(twice: Node) -> None:
+    """The review of #6648: a claim of another CloudNativePG cluster whose name
+    ends in ``-postgresql-N`` too. Its folders are the newest here. They do not
+    count, they do not go, and it does not matter how that cluster is."""
+    theirs = [twice.folder("grafana-postgresql-1", n, age=60 - n) for n in (51, 52)]
+    cluster = {"spec": {"instances": 3}, "status": {"readyInstances": 1}}
+    twice.items.append({"kind": "Cluster", "metadata": {"name": "grafana-postgresql"}, **cluster})
+    twice.two_weeks()
+    twice.run()
+    assert all(p.exists() for p in theirs)
     assert [p.exists() for p in twice.old_db] == [False, True]
 
 
