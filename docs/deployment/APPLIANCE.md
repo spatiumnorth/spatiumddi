@@ -4849,6 +4849,10 @@ Kubernetes goes on with the live nodes. The log says
 `supervisor.agents.lost_pod_removed`. The lost node gets a new pod when it is
 back. Its pod goes also when it already had the change, because Kubernetes
 counts it all the same: the agent there then starts once more than it needs to.
+A node that was only cut off may still run the old pod when it is back. A new
+DNS or DHCP agent then waits until the old one has ended, 90 seconds at most, so
+that two never serve side by side or work on one state directory or lease file.
+Its log says `waiting_for_the_agent_before_this_one`.
 While that first node still runs an older supervisor, in the middle of an
 upgrade, no node takes the pod out; this starts when that node is upgraded.
 Where the loss leaves one DNS or DHCP server, that service is away while
