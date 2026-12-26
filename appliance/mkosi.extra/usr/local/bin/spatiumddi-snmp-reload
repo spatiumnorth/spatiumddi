@@ -394,6 +394,9 @@ entries = [e.strip() for e in raw.replace(",", " ").split() if e.strip()]
 v4, v6 = [], []
 for e in entries:
     try:
+        # A zone index may hold any text, and str() gives it back.
+        if "%" in e:
+            raise ValueError("zone index")
         net = ipaddress.ip_network(e, strict=False)
     except ValueError:
         print(f"snmp source {e!r} is not a CIDR or address", file=sys.stderr)

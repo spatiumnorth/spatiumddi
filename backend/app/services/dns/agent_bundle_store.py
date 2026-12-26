@@ -120,7 +120,9 @@ _MAX_ERROR = 2000
 #   zones, and a ``*.name`` exception ships as ``name``. Unchanged for every
 #   group whose lists hold only names; for one with such a row the ETag moves,
 #   so its agents re-render at the upgrade without anyone editing the list.
-RENDERER_REVISION = 20
+# 21: an address entry whose zone index (``%...``) is not a usable interface
+#   name is left out. Unchanged for every group without one.
+RENDERER_REVISION = 21
 
 
 def _serves(revision: int | None) -> bool:
