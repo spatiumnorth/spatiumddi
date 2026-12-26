@@ -242,6 +242,21 @@ describe("a refused change is announced (#4970)", () => {
   });
 });
 
+describe("the password attempt limit says how long to wait", () => {
+  it.each([true, false])("voluntary=%s", async (voluntary) => {
+    const wait = "Too many incorrect attempts. Try again in 15 minute(s).";
+    changePassword.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 429, data: { detail: wait } },
+    });
+    locationState = voluntary ? { voluntary: true } : null;
+    const { submit, type } = setup();
+    fill(type, "old", "Abcdefghij12");
+    fireEvent.click(submit);
+    expect((await screen.findByRole("alert")).textContent).toContain(wait);
+  });
+});
+
 describe("the token step does not leave focus on the page body (#5811)", () => {
   it("says the tokens are still active in a status and focuses the heading", async () => {
     changePassword.mockResolvedValue({ api_token_count: 2 });

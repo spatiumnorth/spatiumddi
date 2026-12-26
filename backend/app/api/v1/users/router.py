@@ -843,7 +843,10 @@ async def delete_user(
     if await leaves_no_active_superadmin(db, _change):
         await _refuse_last_superadmin(db, current_user, request, user, "delete")
 
-    db.add(_audit(current_user, "delete", str(user.id), f"Deleted user {user.username}"))
+    # The user's row goes first: a sign-in counts its wrong answers on that row
+    # and audits afterwards, so taking the audit lock first here could deadlock.
     await db.delete(user)
+    await db.flush()
+    db.add(_audit(current_user, "delete", str(target_id), f"Deleted user {user.username}"))
     await db.commit()
     logger.info("user_deleted", username=user.username, by=current_user.username)

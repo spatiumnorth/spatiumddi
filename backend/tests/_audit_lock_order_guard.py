@@ -44,7 +44,7 @@ _BY = "_audit_lock_guard_by"
 
 #: ``app.services.audit_chain.LOCKED_BEFORE_AUDIT_TABLES``, restated so the
 #: guard still runs against a tree without it (proving a test fails unfixed).
-LOCKED_BEFORE_AUDIT_TABLES = frozenset({"dns_zone"})
+LOCKED_BEFORE_AUDIT_TABLES = frozenset({"dns_zone", "user"})
 
 #: Entry points known to take the chain lock before a zone row, NOT fixed here,
 #: each with why. A violation under one of these is not recorded. Keep it short:

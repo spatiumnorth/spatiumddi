@@ -171,7 +171,10 @@ def hash_row(prev_hash: str | None, canonical: str) -> str:
 #: then on, and takes the chain lock only at its commit. A transaction that
 #: took the chain lock first and then wrote that row would wait for the
 #: record create while the record create waited for it: 40P01, a bare 500.
-LOCKED_BEFORE_AUDIT_TABLES: frozenset[str] = frozenset({"dns_zone"})
+#: ``user``: with account lockout on, sign-in holds the account's row while it
+#: counts the attempt and writes its audit row, so an edit of that account in
+#: the same flush as its audit row has to take the row first too.
+LOCKED_BEFORE_AUDIT_TABLES: frozenset[str] = frozenset({"dns_zone", "user"})
 
 
 def _lock_rows_written_before_audit(session: Session) -> None:

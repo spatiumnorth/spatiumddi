@@ -28,10 +28,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
-from app.api.stepup import refuse_if_stepup_blocked
+from app.api.stepup import stepup_attempt
 from app.api.tenant_binding import tenant_aware
 from app.core.agent_wake import publish_wake
-from app.core.auth_throttle import login_rate_limited, record_stepup_password_failure
+from app.core.auth_throttle import login_rate_limited
 from app.core.demo_mode import DEMO_RESTRICTED_MODULES, is_demo_mode
 from app.core.denial_audit import note_denial_audited
 from app.core.permissions import is_effective_superadmin
@@ -41,7 +41,12 @@ from app.models.dhcp import DHCPScope, DHCPServer
 from app.models.dns import DNSServer, DNSZone
 from app.models.settings import PlatformSettings
 from app.services import feature_modules as fm_svc
-from app.services.account_lockout import LockoutPolicy, is_locked, register_failure
+from app.services.account_lockout import (
+    LockoutPolicy,
+    is_locked,
+    lock_for_count,
+    register_failure,
+)
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_control import (
     MODULE_ID as APPROVALS_MODULE_ID,
@@ -516,25 +521,30 @@ async def break_glass(
             f"Confirmation phrase must be exactly {BREAK_GLASS_PHRASE!r}",
         )
 
-    # 3. Password / TOTP re-confirmation (#408 pattern). The shared budget gate
-    # first (#1413): this endpoint keeps its own break-glass audit row and
-    # lockout counter, so it uses the gate rather than require_operator_stepup,
+    # 3. Password / TOTP re-confirmation (#408 pattern). Under the shared budget
+    # (#1413): this endpoint keeps its own break-glass audit row and
+    # lockout counter, so it uses stepup_attempt rather than require_operator_stepup,
     # but a wrong answer spends the same per-account step-up budget.
-    try:
-        await refuse_if_stepup_blocked(current_user)
-    except HTTPException as exc:
-        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
-            _break_glass_audit(
-                db,
-                user=current_user,
-                kind=body.kind,
-                result="forbidden",
-                new_value={"reason": "stepup_blocked"},
-                action=_BREAK_GLASS_ACTION_DENIED,
-            )
-            await db.commit()
-        raise
-    outcome = reverify_operator(current_user, password=body.password, totp_code=body.totp_code)
+    async def _audit_blocked() -> None:
+        _break_glass_audit(
+            db,
+            user=current_user,
+            kind=body.kind,
+            result="forbidden",
+            new_value={"reason": "stepup_blocked"},
+            action=_BREAK_GLASS_ACTION_DENIED,
+        )
+        await db.commit()
+
+    async with stepup_attempt(
+        current_user,
+        answered=bool(body.password or body.totp_code),
+        on_blocked=_audit_blocked,
+    ) as attempt:
+        outcome = reverify_operator(current_user, password=body.password, totp_code=body.totp_code)
+        # Only a wrong answer stays counted against the budget.
+        if outcome is not ReauthOutcome.BAD_CREDENTIAL:
+            attempt.passed()
     if outcome is not ReauthOutcome.OK:
         reason = "mfa_required" if outcome is ReauthOutcome.MFA_REQUIRED else "bad_credential"
         # #4: bump the per-account lockout counter on a genuine BAD CREDENTIAL
@@ -542,9 +552,8 @@ async def break_glass(
         # not a guess). Mirrors /auth/login's register_failure on bad_password.
         if outcome is ReauthOutcome.BAD_CREDENTIAL:
             settings_row = await db.get(PlatformSettings, 1)
+            await lock_for_count(db, current_user)
             register_failure(current_user, LockoutPolicy.from_row(settings_row))
-            if body.password or body.totp_code:
-                await record_stepup_password_failure(current_user.id)
         _break_glass_audit(
             db,
             user=current_user,

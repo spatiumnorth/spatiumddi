@@ -78,6 +78,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pre_body_auth import header_only
+from app.api.stepup import require_local_password
 from app.api.v1.appliance.cluster import VarDiskFinding
 from app.config import settings
 from app.core.agent_wake import (
@@ -98,7 +99,7 @@ from app.core.auth_throttle import (
     refund_pairing_attempt,
 )
 from app.core.db_transient import is_transient_db_error
-from app.core.denial_audit import AgentAuthRefused, note_denial_audited
+from app.core.denial_audit import AgentAuthRefused
 from app.core.permissions import is_effective_superadmin, require_permission
 from app.core.request_meta import sidecar_client_ip
 from app.core.responses import PlainTextStreamResponse
@@ -5428,33 +5429,18 @@ async def delete_appliance(
     Requires the operator's current password — UI mis-click guard
     even with the per-row Delete button + checkbox.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # `error_detail` is the column; `error_message=` raised
-                # TypeError at construction, so the DENIAL path itself
-                # answered 500 — every wrong-password delete attempt, ever.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
@@ -5665,31 +5651,18 @@ async def permanent_delete_appliance(
     invoked by the retention sweep when ``revoked_at`` is older than
     the retention window.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.permanent_delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # Same construction defect as delete_appliance above.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.permanent_delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
