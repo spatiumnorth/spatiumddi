@@ -5485,8 +5485,8 @@ async def _matching_postgres_instance_subjects(
     rule: AlertRule,
     now: datetime,
 ) -> list[tuple[str, str, str, str]]:
-    """``postgres_instance_unhealthy`` — CNPG instances not Ready, or standbys
-    not streaming from the primary, for at least
+    """``postgres_instance_unhealthy`` — CNPG instances not Ready or kept aside
+    (#6609), or standbys not streaming from the primary, for at least
     :data:`_POSTGRES_INSTANCE_WARN_AFTER` (#2856).
 
     Reads the same snapshot the Cluster screen renders and runs the same
@@ -5506,6 +5506,11 @@ async def _matching_postgres_instance_subjects(
     instance with an open event keeps matching even if the clock was lost,
     so a Redis restart cannot resolve and re-open an event. It then counts
     from no later than the event's ``fired_at``.
+
+    A second copy on one node (#6609) stays until somebody has looked, so it
+    is said at once. Its event is its own: the instance's "is not Ready" can
+    have been open, or resolved by hand, for weeks before the supervisor told
+    what it is.
     """
     from app.services.appliance import postgres_instances as pgi  # noqa: PLC0415
 
@@ -5548,7 +5553,9 @@ async def _matching_postgres_instance_subjects(
     out: list[tuple[str, str, str, str]] = []
     for f in findings:
         name = f["instance"]
-        since = clocks.get(name, now)
+        second = f["kind"] == pgi.KIND_SECOND_COPY
+        subject = f"{name}/second-copy" if second else name[:128]
+        since = clocks.get(subject, now)
         if f.get("since"):
             try:
                 since = min(since, pgi.parse_ts(f["since"]))
@@ -5556,24 +5563,34 @@ async def _matching_postgres_instance_subjects(
                 pass  # an unparseable kube timestamp just leaves our own clock
         # An open event is a floor on the age: without it a lost clock would
         # rewrite the event's message as "for 0 min (since now)" (#6124).
-        fired_at = open_since.get(name[:128])
+        fired_at = open_since.get(subject)
         if fired_at is not None:
             since = min(since, fired_at)
-        new_clocks[name] = since
+        new_clocks[subject] = since
         held = now - since
-        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None:
+        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None and not second:
             continue
         sev = "critical" if held >= _POSTGRES_INSTANCE_CRITICAL_AFTER else "warning"
-        node = f.get("node") or "an unknown node"
+        no_node = f["kind"] == pgi.KIND_NO_NODE
+        node = f.get("node") or ("no node" if no_node else "an unknown node")
+        on = "" if no_node else f" on node {node}"
         minutes = max(0, int(held.total_seconds() // 60))
+        how_long = f"since {since.isoformat()}"
+        if minutes:
+            how_long = f"for {minutes} min ({how_long})"
+        row_says = "The database row on Cluster → Overview shows the same finding."
+        if f.get("advice"):
+            what_now = f"{f['advice']} {row_says}"
+        else:
+            what_now = (
+                f"{row_says} A standby that is not replicating leaves the cluster one failure "
+                "from losing writes."
+            )
         out.append(
             (
-                name[:128],
+                subject,
                 f"{name} ({node})",
-                f"PostgreSQL instance {name} on node {node} {f['detail']}, for "
-                f"{minutes} min (since {since.isoformat()}). The database row on "
-                "Cluster → Overview shows the same finding. A standby that is not "
-                "replicating leaves the cluster one failure from losing writes.",
+                f"PostgreSQL instance {name}{on} {f['detail']}, {how_long}. {what_now}",
                 sev,
             )
         )
@@ -7217,7 +7234,9 @@ async def seed_postgres_instance_alert_rule() -> None:
                 description=(
                     "Fires when an instance of the appliance's PostgreSQL cluster "
                     "has not been Ready, or a standby has not been streaming WAL "
-                    "from the primary, for 5 minutes; critical after 15. CNPG "
+                    "from the primary, for 5 minutes; critical after 15. At once "
+                    "for a copy that was set aside because its node has another "
+                    "one. CNPG "
                     "counts a standby that is up but not replicating as healthy, "
                     "so this reads the primary's own list of standbys "
                     "(pg_stat_replication). Names the instance and its node. "
