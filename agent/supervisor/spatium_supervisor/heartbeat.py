@@ -2699,7 +2699,8 @@ def heartbeat_once(
         # #750 — the reconciler now targets the HA shape only once a second
         # node exists, and reverts a single-node box to stock; applying it to
         # one node deadlocked the rollout permanently. So a "changed" here can
-        # mean either direction, and the reconciler logs which.
+        # mean either direction, and the reconciler logs which. #5582 — the
+        # node a demote leaves keeps its template and only its count changes.
         _dns_changed, dns_err = k8s_api.ensure_coredns_ha()
         if dns_err:
             log.warning("supervisor.heartbeat.coredns_ha_failed", error=dns_err)
