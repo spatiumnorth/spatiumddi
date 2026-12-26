@@ -1461,6 +1461,7 @@ def create_app() -> FastAPI:
 
     from app.core.dependency_down import (  # noqa: PLC0415
         dependency_down_response,
+        first_leaf,
         is_dependency_down,
         is_only_dependency_down,
     )
@@ -1470,14 +1471,29 @@ def create_app() -> FastAPI:
     # PendingRollbackError) lives in ``app.core.dependency_down`` so the
     # maintenance-mode middleware and ``get_db``'s cleanup, which run outside
     # these handlers, agree with it (#3017).
-    def _dependency_down_response(request: Request, exc: BaseException) -> Response:
-        return dependency_down_response(request.method, request.url.path, exc, logger)
+    async def _dependency_down_response(request: Request, exc: BaseException) -> Response:
+        response: Response = dependency_down_response(request.method, request.url.path, exc, logger)
+        # #6152 — a change that timed out on a row a running DHCP import holds
+        # is not a database fault, and is told so.
+        leaf = first_leaf(exc)
+        if request.method not in ("GET", "HEAD", "OPTIONS") and isinstance(leaf, TimeoutError):
+            from app.services.dhcp_import.runs import import_hold_detail  # noqa: PLC0415
+
+            if detail := await import_hold_detail(leaf):
+                from fastapi.responses import JSONResponse  # noqa: PLC0415
+
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": detail},
+                    headers={"Retry-After": "30"},
+                )
+        return response
 
     @app.exception_handler(TimeoutError)
     @app.exception_handler(ConnectionError)
     @app.exception_handler(SAPoolTimeoutError)
     async def _dependency_unavailable(request: Request, exc: Exception) -> Response:
-        return _dependency_down_response(request, exc)
+        return await _dependency_down_response(request, exc)
 
     # A plain OSError is dependency-down only for an unreachable host or
     # network (EHOSTUNREACH / ENETUNREACH are not ConnectionError subclasses)
@@ -1488,7 +1504,7 @@ def create_app() -> FastAPI:
     async def _dependency_unavailable_oserror(request: Request, exc: OSError) -> Response:
         if not is_dependency_down(exc):
             raise exc
-        return _dependency_down_response(request, exc)
+        return await _dependency_down_response(request, exc)
 
     # A session whose connection was invalidated mid-request. Only that shape;
     # the flush-failure PendingRollbackError is a logic error and re-raises.
@@ -1498,7 +1514,7 @@ def create_app() -> FastAPI:
     ) -> Response:
         if not is_dependency_down(exc):
             raise exc
-        return _dependency_down_response(request, exc)
+        return await _dependency_down_response(request, exc)
 
     # The same errors sometimes arrive WRAPPED. SQLAlchemy's asyncpg driver
     # runs the connection on an anyio task group, so they can surface as an
@@ -1510,7 +1526,7 @@ def create_app() -> FastAPI:
     async def _dependency_unavailable_group(request: Request, exc: ExceptionGroup) -> Response:
         if not is_only_dependency_down(exc):
             raise exc
-        return _dependency_down_response(request, exc)
+        return await _dependency_down_response(request, exc)
 
     from sqlalchemy.exc import DBAPIError as SADBAPIError  # noqa: PLC0415
     from sqlalchemy.exc import IntegrityError as SAIntegrityError  # noqa: PLC0415
@@ -1635,7 +1651,7 @@ def create_app() -> FastAPI:
         # first because this handler is the one Starlette picks for every
         # DBAPIError subclass, OperationalError and InterfaceError included.
         if is_dependency_down(exc):
-            return _dependency_down_response(request, exc)
+            return await _dependency_down_response(request, exc)
         orig = getattr(exc, "orig", None)
         sqlstate = str(getattr(orig, "sqlstate", "") or "")
         is_data = sqlstate.startswith("22") or any(
