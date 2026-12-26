@@ -1135,7 +1135,8 @@ async def _apply_create_ip_address(
             "id": str(created.id),
             "address": args.address,
             "subnet_id": str(subnet.id),
-            "status": args.status,
+            # What was stored: a refused reservation is not left static_dhcp.
+            "status": created.status,
             "hostname": args.hostname,
         }
         # The pre-flight above refuses every case the sync would decline

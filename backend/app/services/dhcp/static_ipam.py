@@ -52,7 +52,7 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from typing import Any, cast
 
@@ -3029,7 +3029,7 @@ async def settle_moved_reservation(
             row is not None
             and row.status == "static_dhcp"
             and str(row.mac_address or "").lower() == mac
-            and not await _reserved_here(db, scope, address)
+            and not await address_has_reservation(db, row)
         ):
             before = _mirror_audit_view(row)
             row.status = "allocated"
@@ -3042,15 +3042,49 @@ async def settle_moved_reservation(
     return warnings
 
 
-async def _reserved_here(db: AsyncSession, scope: DHCPScope, address: str) -> bool:
-    """Whether a live reservation of ``scope`` holds ``address``."""
+async def address_has_reservation(db: AsyncSession, row: IPAddress) -> bool:
+    """Whether a live reservation of the row's subnet holds its address."""
     found = await db.execute(
-        select(DHCPStaticAssignment.id).where(
-            DHCPStaticAssignment.scope_id == scope.id,
-            DHCPStaticAssignment.ip_address == address,
+        select(DHCPStaticAssignment.id)
+        .join(DHCPScope, DHCPStaticAssignment.scope_id == DHCPScope.id)
+        .where(
+            DHCPScope.subnet_id == row.subnet_id,
+            DHCPStaticAssignment.ip_address == str(row.address),
         )
+        .limit(1)
     )
     return found.first() is not None
+
+
+async def settle_refused_reservation(
+    db: AsyncSession,
+    row: IPAddress,
+    sync: IPAMStaticSync,
+    *,
+    was: AddressState | None = None,
+    reserved_until: datetime | None = None,
+) -> IPAMStaticSync:
+    """Do not leave a saved address ``static_dhcp`` when its reservation was refused (#6482).
+
+    ``sync`` is what :func:`sync_static_for_ipam_row` answered for ``row``. After
+    a conflict no reservation stands behind the row, so it goes back to the
+    status it had before the save (``was``; ``None`` for a new address), else
+    ``allocated``. What the caller typed stays. A row that already read
+    ``static_dhcp`` changes unasked, so that is said as a ``notice`` (#6120).
+    """
+    if not sync.conflict or row.status != "static_dhcp" or await address_has_reservation(db, row):
+        return sync
+    kept = "allocated"
+    if was is not None and was.status not in ("static_dhcp", "available", "orphan"):
+        kept = was.status
+    row.status = kept
+    if kept == "reserved":
+        row.reserved_until = reserved_until
+    await db.flush()
+    warning = f"{sync.warning} The address is stored as {kept}."
+    if was is not None and was.status == "static_dhcp":
+        return replace(sync, warning=None, notice=warning)
+    return replace(sync, warning=warning)
 
 
 async def _mac_clash_warning(

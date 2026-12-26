@@ -88,7 +88,11 @@ from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.pool_ranges import subnet_served_ranges
-from app.services.dhcp.static_ipam import audit_static_removed, sync_static_for_ipam_row
+from app.services.dhcp.static_ipam import (
+    audit_static_removed,
+    settle_refused_reservation,
+    sync_static_for_ipam_row,
+)
 from app.services.dhcp.sync_notes import address_state
 from app.services.dhcp.windows_writethrough import (
     push_statics_bulk_delete,
@@ -12037,6 +12041,7 @@ async def create_address(
     dhcp_sync = await sync_static_for_ipam_row(
         db, ip, created_by_user_id=current_user.id, user=current_user
     )
+    dhcp_sync = await settle_refused_reservation(db, ip, dhcp_sync)
 
     db.add(
         _audit(
@@ -12045,7 +12050,10 @@ async def create_address(
             "ip_address",
             str(ip.id),
             body.address,
-            new_value=body.model_dump(mode="json", exclude={"dns_zone_id", "force"}),
+            new_value={
+                **body.model_dump(mode="json", exclude={"dns_zone_id", "force"}),
+                "status": ip.status,
+            },
         )
     )
     await db.flush()
@@ -12368,6 +12376,7 @@ async def update_address(
     }
     old_status = ip.status
     was = address_state(ip)
+    old_reserved_until = ip.reserved_until
 
     # Collision check — only on fields the client actually touched. We use
     # ``exclude_unset`` rather than value-equality so an unchanged field
@@ -12683,6 +12692,11 @@ async def update_address(
     dhcp_sync = await sync_static_for_ipam_row(
         db, ip, created_by_user_id=current_user.id, user=current_user, was=was
     )
+    dhcp_sync = await settle_refused_reservation(
+        db, ip, dhcp_sync, was=was, reserved_until=old_reserved_until
+    )
+    if ip.status != changes.get("status", old_status):
+        changes_for_audit["status"] = ip.status
 
     db.add(
         _audit(
@@ -14186,6 +14200,7 @@ async def allocate_next_ip(
     dhcp_sync = await sync_static_for_ipam_row(
         db, ip, created_by_user_id=current_user.id, user=current_user
     )
+    dhcp_sync = await settle_refused_reservation(db, ip, dhcp_sync)
 
     db.add(
         _audit(
@@ -14197,6 +14212,7 @@ async def allocate_next_ip(
             new_value={
                 **body.model_dump(mode="json", exclude={"dns_zone_id", "force"}),
                 "address": str(chosen),
+                "status": ip.status,
             },
         )
     )
@@ -15225,6 +15241,7 @@ async def bulk_edit_addresses(
             was = address_state(ip)
             old: dict[str, Any] = {}
             old_status = ip.status
+            old_reserved_until = ip.reserved_until
             for k in scalar_changes:
                 old[k] = getattr(ip, k, None)
             for k, v in scalar_changes.items():
@@ -15292,19 +15309,6 @@ async def bulk_edit_addresses(
                         if held:
                             warnings.append(f"{ip.address}: {held}")
 
-            audit_rows.append(
-                _audit(
-                    current_user,
-                    "update",
-                    "ip_address",
-                    str(ip.id),
-                    str(ip.address),
-                    old_value={
-                        k: (str(v) if isinstance(v, uuid.UUID) else v) for k, v in old.items()
-                    },
-                    new_value={**changes, "batch_id": str(batch_id)},
-                )
-            )
             # #1629 walk — bulk edit ran no reservation sync at all: rows
             # bulk-set to ``static_dhcp`` got no reservation, and a linked
             # row bulk-set away from it kept serving its reservation in
@@ -15315,14 +15319,38 @@ async def bulk_edit_addresses(
             dhcp_sync = await sync_static_for_ipam_row(
                 db, ip, created_by_user_id=current_user.id, user=current_user, was=was
             )
-            if dhcp_sync.notice:
-                sync_notices.append(dhcp_sync.notice)
-            if dhcp_sync.warning:
+            settled = await settle_refused_reservation(
+                db, ip, dhcp_sync, was=was, reserved_until=old_reserved_until
+            )
+            stored: dict[str, Any] = {}
+            if ip.status != scalar_changes.get("status", old_status):
+                # #6482 — the reservation was refused: say so, and count the
+                # row as what it is stored as.
+                stored["status"] = ip.status
+                old.setdefault("status", old_status)
+                touched_subnets.add(ip.subnet_id)
+                warnings.append(f"{ip.address}: {settled.warning or settled.notice}")
+            elif settled.notice:
+                sync_notices.append(settled.notice)
+            if settled.warning:
                 logger.warning(
                     "ip_address_bulk_edit_dhcp_sync_warning",
                     address=str(ip.address),
-                    warning=dhcp_sync.warning,
+                    warning=settled.warning,
                 )
+            audit_rows.append(
+                _audit(
+                    current_user,
+                    "update",
+                    "ip_address",
+                    str(ip.id),
+                    str(ip.address),
+                    old_value={
+                        k: (str(v) if isinstance(v, uuid.UUID) else v) for k, v in old.items()
+                    },
+                    new_value={**changes, **stored, "batch_id": str(batch_id)},
+                )
+            )
             updated += 1
 
     db.add_all(audit_rows)

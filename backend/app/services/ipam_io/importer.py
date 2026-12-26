@@ -39,7 +39,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_wake import collect_wake
 from app.core.dns_names import validate_fqdn, validate_hostname
 from app.models.audit import AuditLog
-from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.dns import DNSZone
 from app.models.ipam import (
     IP_STATUSES,
@@ -1659,7 +1658,10 @@ async def commit_address_import(
         _update_blocks_utilization,
         _update_utilization,
     )
-    from app.services.dhcp.static_ipam import sync_static_for_ipam_row
+    from app.services.dhcp.static_ipam import (
+        address_has_reservation,
+        sync_static_for_ipam_row,
+    )
     from app.services.dns.sync_check import address_own_forward_zone_id
 
     _refuse_duplicate_headers(payload)
@@ -1680,18 +1682,8 @@ async def commit_address_import(
         for key in ("status", "mac_address", "duid"):
             if key in kept:
                 setattr(ip_row, key, kept[key])
-        if ip_row.status == "static_dhcp":
-            held = await db.scalar(
-                select(DHCPStaticAssignment.id)
-                .join(DHCPScope, DHCPStaticAssignment.scope_id == DHCPScope.id)
-                .where(
-                    DHCPScope.subnet_id == ip_row.subnet_id,
-                    DHCPStaticAssignment.ip_address == str(ip_row.address),
-                )
-                .limit(1)
-            )
-            if held is None:
-                ip_row.status = "allocated"
+        if ip_row.status == "static_dhcp" and not await address_has_reservation(db, ip_row):
+            ip_row.status = "allocated"
         await db.flush()
 
     async def _sync_dhcp(

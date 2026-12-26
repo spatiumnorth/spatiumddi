@@ -696,6 +696,12 @@ the hostname on the freed address to withdraw them.
   and the response (or import result) carries a `dhcp_static_warning` saying
   so instead of silently skipping it. Create exactly one scope for the
   subnet, then re-save the row.
+- **A conflicting reservation is not left as `static_dhcp`.** If another
+  reservation already holds the device's MAC or the address, no reservation is
+  made and the address is stored as `allocated` (an existing `reserved` row
+  stays `reserved`), with the MAC, hostname and description as typed and a
+  warning saying so. This applies to a create, an edit, a bulk edit and an
+  address import (#6482).
 - **The sync needs the `dhcp_static` permission.** Creating or updating a
   reservation through IPAM requires the acting user's `write` grant on
   `dhcp_static`; removing one requires `delete` — the same grants the DHCP
