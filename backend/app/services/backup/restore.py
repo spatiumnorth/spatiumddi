@@ -62,7 +62,7 @@ import structlog
 
 from app.core.restore_gate import RESTORE_LOCK_HOLDERS_SQL, RESTORE_LOCK_KEY
 from app.services import forward_status
-from app.services.backup import appliance_identity, host_intents
+from app.services.backup import appliance_identity, host_intents, ownership
 from app.services.backup.archive import (
     BackupArchiveError,
     _pg_env_from_url,
@@ -1034,7 +1034,10 @@ async def _write_pre_restore_safety_dump(db) -> str | None:
     # with the second — destroying exactly the copy the first
     # restore might need. O_EXCL makes a residual collision fail
     # this dump (soft-fail path below) instead of overwriting.
-    out_path = PRE_RESTORE_DIR / f"pre-restore-{timestamp}-{secrets.token_hex(3)}.zip"
+    name = f"pre-restore-{timestamp}-{secrets.token_hex(3)}.zip"
+    # #6578 — tagged, so that pruning (here and by a destination's retention)
+    # only ever touches this install's own dumps.
+    out_path = PRE_RESTORE_DIR / ownership.with_tag(name, await ownership.safety_dump_tag(db))
     try:
         archive_bytes, _filename = await build_backup_archive(
             db,
@@ -1056,8 +1059,10 @@ async def _write_pre_restore_safety_dump(db) -> str | None:
 
 
 def _prune_pre_restore_safety_dumps(*, keep: Path) -> None:
-    """Keep the newest ``PRE_RESTORE_KEEP_LAST_N`` safety dumps in
-    ``PRE_RESTORE_DIR`` and delete the rest.
+    """Keep the newest ``PRE_RESTORE_KEEP_LAST_N`` safety dumps of this
+    install in ``PRE_RESTORE_DIR`` and delete the rest. Ones without its
+    owner tag (an older release's, another install's on a shared volume)
+    are left alone (#6578).
 
     Each dump holds the SECRET_KEY under a passphrase anyone can read in
     this file, so old copies are not harmless clutter. A target's
@@ -1067,12 +1072,14 @@ def _prune_pre_restore_safety_dumps(*, keep: Path) -> None:
     and only touches regular files named like a safety dump. A failure to
     delete is logged and does not fail the restore.
     """
+    mine = ownership.tag_of(keep.name)
     try:
         dumps = [
             p
             for p in PRE_RESTORE_DIR.iterdir()
             if p.name.startswith(PRE_RESTORE_PREFIX)
             and p.name.endswith(".zip")
+            and ownership.tag_of(p.name) == mine
             and not p.is_symlink()
             and p.is_file()
         ]

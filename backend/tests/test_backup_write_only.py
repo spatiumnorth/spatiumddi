@@ -31,6 +31,7 @@ from app.api.v1.backup.targets import (
     _resolve_write_only,
 )
 from app.core.http_etag import etag_matches, format_etag
+from app.services.backup import ownership
 from app.services.backup.targets import (
     DESTINATIONS,
     RetentionLockedError,
@@ -49,6 +50,20 @@ from app.services.backup.targets.https_put import (
     is_single_object_url,
 )
 from app.services.backup.targets.s3 import _lock_headers, _lock_mode
+
+
+@pytest.fixture(autouse=True)
+def _every_archive_is_ours(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are about retention's arithmetic, not about whose archives
+    it may count (test_backup_retention_ownership_6578.py)."""
+
+    async def _tag(*_args: object) -> str:
+        return "ours"
+
+    monkeypatch.setattr(ownership, "target_tag", _tag)
+    monkeypatch.setattr(ownership, "safety_dump_tag", _tag)
+    monkeypatch.setattr(ownership, "tag_of", lambda _name: "ours")
+
 
 # ── item 1: the locked-object classification ──────────────────────────
 

@@ -476,6 +476,19 @@ function TargetRow({
               {runMut.data.deleted > 0 && (
                 <> — pruned {runMut.data.deleted} per retention</>
               )}
+              {(runMut.data.kept_unowned ?? 0) > 0 && (
+                <p className="mt-1 text-amber-700 dark:text-amber-300">
+                  Retention left {runMut.data.kept_unowned}{" "}
+                  {runMut.data.kept_unowned === 1 ? "archive" : "archives"} at
+                  this destination alone: this destination did not make{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"}, or made{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"} before the
+                  upgrade. Delete{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"} from the
+                  archive list if nobody needs{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"}.
+                </p>
+              )}
             </>
           ) : (
             <>
@@ -489,6 +502,11 @@ function TargetRow({
         <ArchiveList
           targetId={target.id}
           lastRunFilename={target.last_run_filename}
+          hasRetention={
+            !target.write_only &&
+            (target.retention_keep_last_n != null ||
+              target.retention_keep_days != null)
+          }
           onAfterChange={onAfterChange}
         />
       )}
@@ -499,10 +517,12 @@ function TargetRow({
 function ArchiveList({
   targetId,
   lastRunFilename,
+  hasRetention,
   onAfterChange,
 }: {
   targetId: string;
   lastRunFilename?: string | null;
+  hasRetention: boolean;
   onAfterChange: () => void;
 }) {
   const qc = useQueryClient();
@@ -609,6 +629,14 @@ function ArchiveList({
                       title="The node whose disk holds this archive"
                     >
                       node <code className="font-mono">{a.node_name}</code>
+                    </span>
+                  )}
+                  {hasRetention && a.retention_owned === false && (
+                    <span
+                      className="shrink-0 text-amber-700 dark:text-amber-300"
+                      title="Retention never deletes this archive: this destination of this install did not make it, or it is from before the upgrade. Delete it here if nobody needs it."
+                    >
+                      kept by retention
                     </span>
                   )}
                   <span className="text-muted-foreground">
@@ -1554,6 +1582,12 @@ function TargetFormModal({
               />
               days
             </label>
+            <p className="text-[11px] text-muted-foreground">
+              Retention counts and deletes only the archives this destination
+              made on this install. Everything else in the same folder or bucket
+              is kept, including backups made before this release: delete those
+              from the archive list when you no longer need them.
+            </p>
           </fieldset>
 
           <label className="flex items-center gap-2 text-xs">

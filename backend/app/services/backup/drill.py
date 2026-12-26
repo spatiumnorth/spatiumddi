@@ -65,7 +65,7 @@ from app.config import settings
 from app.core.crypto import decrypt_str
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget, RestoreDrill
-from app.services.backup import drill_account, node_local
+from app.services.backup import drill_account, node_local, ownership
 from app.services.backup.archive import (
     MAX_ARCHIVE_BYTES,
     BackupArchiveError,
@@ -1510,6 +1510,18 @@ async def _record_outcome(
     )
 
 
+async def _own_tag(target: BackupTarget, *, live_db_url: str) -> str:
+    """:func:`ownership.target_tag` for the drill, which holds no session here."""
+    try:
+        identity = await _query_scalar(
+            ownership.DATABASE_IDENTITY_SQL, live_db_url=live_db_url, timeout=30
+        )
+    except Exception as exc:  # noqa: BLE001 — only decides which archive is preferred
+        logger.warning("backup_database_identity_unavailable", error=str(exc)[:200])
+        identity = ""
+    return ownership.owner_tag(f"target:{target.id}", identity.strip())
+
+
 async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
     """Do the work, translating every failure mode into a verdict.
 
@@ -1528,7 +1540,8 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
     except DrillError as exc:
         return DrillOutcome(state="error", error=str(exc))
 
-    # 1. Fetch the newest archive from the destination. Pre-restore
+    # 1. Fetch the newest archive from the destination, this destination's
+    #    own before anyone else's in the same place (#6578). Pre-restore
     #    safety dumps are not this target's backups (#1574): they are
     #    encrypted with the public constant passphrase, so drilling one
     #    would report a healthy target's archive as unrestorable.
@@ -1588,8 +1601,15 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
         )
         return DrillOutcome(state="failed", assertions=assertions)
 
-    newest = max(listings, key=lambda a: a.created_at)
+    own_tag = await _own_tag(target, live_db_url=live_db_url)
+    newest = ownership.newest_backup(listings, own_tag)
+    assert newest is not None  # ``listings`` is non-empty and holds no dumps
     available = f"{newest.filename} ({newest.size_bytes} bytes)"
+    if ownership.tag_of(newest.filename) != own_tag:
+        available += (
+            "; no archive made by this destination is here, so this is the newest "
+            "of those that are"
+        )
     # #1838 — the newest archive VISIBLE here is older than the target's
     # last run when that run's archive sits on another node's disk. Drill
     # what is here, but say it is not the newest backup.

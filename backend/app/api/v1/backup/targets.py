@@ -35,7 +35,7 @@ from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget
 from app.services.api_token_scopes import token_outbound
-from app.services.backup import node_local
+from app.services.backup import node_local, ownership
 from app.services.backup.archive import MAX_ARCHIVE_BYTES
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
 from app.services.backup.restore_audit import record_failed_restore
@@ -865,6 +865,9 @@ class RunNowResponse(BaseModel):
     duration_ms: int | None
     deleted: int
     error: str | None
+    # Backups at the destination that retention left alone because this
+    # destination of this install did not make them (#6578).
+    kept_unowned: int = 0
     # The node whose pod wrote the archive (#1838); null off the appliance.
     node_name: str | None = None
     # Set when the archive was written but the retention sweep failed.
@@ -951,6 +954,9 @@ class ArchiveListingResponse(BaseModel):
     # The node whose disk holds the archive (node-local ``local_volume``
     # on the appliance, #1838); null for network destinations.
     node_name: str | None = None
+    # False for an archive retention never deletes: this destination of
+    # this install did not make it (#6578).
+    retention_owned: bool = True
 
 
 async def _archive_miss(db: DB, row: BackupTarget, filename: str, exc: Exception) -> HTTPException:
@@ -1017,12 +1023,16 @@ async def list_target_archives(
     # than reading as the complete list. When the last successful run's
     # archive is not in it, it is on another node, not missing.
     await _set_listing_note(db, response, row, [a.filename for a in archives])
+    mine = await ownership.target_tag(db, row.id)
+    my_dumps = await ownership.safety_dump_tag(db)
     return [
         ArchiveListingResponse(
             filename=a.filename,
             size_bytes=a.size_bytes,
             created_at=a.created_at,
             node_name=a.node_name,
+            retention_owned=ownership.tag_of(a.filename)
+            == (my_dumps if is_pre_restore_archive(a.filename) else mine),
         )
         for a in archives
     ]
@@ -1044,7 +1054,8 @@ async def download_latest_target_archive(
     request: Request,
 ):
     """One-shot 'give me the newest archive at this target'
-    download (issue #117 Phase 3). Resolves to the same code path
+    download (issue #117 Phase 3): the newest one this destination made,
+    or the newest of the place when it has made none (#6578). Resolves to the same code path
     as the explicit-filename download below — we just look up the
     newest entry from ``driver.list_archives`` first. Returns 404
     when the target has no archives yet.
@@ -1088,17 +1099,16 @@ async def download_latest_target_archive(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     if not archives:
         raise HTTPException(status_code=404, detail=f"no archives at target {row.name!r}")
-    # ``list_archives`` already returns newest-first by contract.
-    # "Latest" means the newest real BACKUP (#1574): a pre-restore
+    # "Latest" is the newest this destination made, so a neighbour sharing
+    # the place is not served in its stead (#6578). And "latest" means the newest real BACKUP (#1574): a pre-restore
     # safety dump shares this listing on the recommended local-volume
     # path, is newest by mtime right after a restore, and is encrypted
     # with the public constant passphrase rather than this target's —
     # serving it here hands the puller an archive their passphrase
     # cannot open. Safety dumps stay listed and downloadable by name.
-    real_archives = [a for a in archives if not is_pre_restore_archive(a.filename)]
-    if not real_archives:
+    newest = ownership.newest_backup(archives, await ownership.target_tag(db, row.id))
+    if newest is None:
         raise HTTPException(status_code=404, detail=f"no archives at target {row.name!r}")
-    newest = real_archives[0]
     # ``format_etag`` / ``etag_matches`` from app.core.http_etag rather
     # than a local pair: that module already handles ``*``, comma lists,
     # the ``W/`` prefix and the legacy unquoted spelling, and it mints a

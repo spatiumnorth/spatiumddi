@@ -3658,6 +3658,9 @@ export interface BackupArchiveListing {
   /** The node whose disk holds the archive (`local_volume` on the
    *  appliance, #1838); null for network destinations. */
   node_name?: string | null;
+  /** False for an archive retention never deletes: this destination of
+   *  this install did not make it (#6578). */
+  retention_owned?: boolean;
 }
 
 /** An archive listing plus the server's `X-Archive-Listing-Note` (#1838):
@@ -3678,6 +3681,9 @@ export interface BackupRunNowOutcome {
   error: string | null;
   /** The node whose pod wrote the archive (#1838); null off the appliance. */
   node_name?: string | null;
+  /** Backups retention left alone because this destination of this install
+   *  did not make them (#6578). */
+  kept_unowned?: number;
 }
 
 export interface BackupTestOutcome {

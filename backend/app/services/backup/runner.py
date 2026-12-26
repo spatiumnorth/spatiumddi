@@ -40,6 +40,7 @@ from app.config import settings
 from app.core.crypto import decrypt_str
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget
+from app.services.backup import ownership
 from app.services.backup.archive import (
     BackupArchiveError,
     build_backup_archive,
@@ -466,8 +467,13 @@ async def _retention_sweep(
     target: BackupTarget,
     config: dict[str, Any],
     just_written: str | None = None,
+    unowned: list[str] | None = None,
 ) -> int:
-    """Drop archives outside the target's retention window. One of
+    """Drop archives outside the target's retention window.
+
+    Only archives this destination of this install wrote are counted or
+    deleted (:mod:`app.services.backup.ownership`, #6578); the names of the
+    other backups in the listing are added to ``unowned``. One of
     ``retention_keep_last_n`` / ``retention_keep_days`` may be set
     (mutually exclusive at the validator layer); both NULL means
     "no automatic pruning" of BACKUPS — pre-restore safety dumps
@@ -515,8 +521,24 @@ async def _retention_sweep(
     # the rollback copy on the backups' schedule. Safety dumps are
     # listed (an operator may still want one) but pruned under their
     # own keep-last-N, below.
-    backups = [a for a in archives if not is_pre_restore_archive(a.filename)]
-    safety_dumps = [a for a in archives if is_pre_restore_archive(a.filename)]
+    #
+    # And before that, drop what is not ours (#6578): the place may hold the
+    # archives of another destination or another install.
+    mine = await ownership.target_tag(db, target.id)
+    my_dumps = await ownership.safety_dump_tag(db)
+    listed = [a for a in archives if not is_pre_restore_archive(a.filename)]
+    backups = [a for a in listed if ownership.tag_of(a.filename) == mine]
+    safety_dumps = [
+        a
+        for a in archives
+        if is_pre_restore_archive(a.filename) and ownership.tag_of(a.filename) == my_dumps
+    ]
+    if unowned is not None and backup_retention:
+        unowned.extend(
+            a.filename
+            for a in listed
+            if ownership.tag_of(a.filename) != mine and a.filename != just_written
+        )
     # Archives an Object Lock refused. Counted and reported rather than
     # only logged at DEBUG: a target with a 30-day lock and a keep-7
     # policy prunes NOTHING every night while the run reports success and
@@ -676,7 +698,8 @@ async def run_backup_for_target(
     (``"manual"`` / ``"schedule"``) which lands in the audit row.
 
     Returns a result dict the caller can render straight to the
-    UI: ``{success, filename, bytes, duration_ms, error, deleted}``.
+    UI: ``{success, filename, bytes, duration_ms, error, deleted,
+    kept_unowned}``.
 
     The run is claimed atomically first (:func:`claim_backup_run`);
     a target already ``in_progress`` raises
@@ -696,6 +719,7 @@ async def run_backup_for_target(
         "duration_ms": None,
         "error": None,
         "deleted": 0,
+        "kept_unowned": 0,
         "node_name": None,
     }
 
@@ -723,9 +747,10 @@ async def run_backup_for_target(
         deleted = 0
         retention_error: str | None = None
         retention_exc: Exception | None = None
+        unowned: list[str] = []
         try:
             deleted = await _retention_sweep(
-                db, target=target, config=plain_config, just_written=filename
+                db, target=target, config=plain_config, just_written=filename, unowned=unowned
             )
         except Exception as exc:  # noqa: BLE001
             retention_exc = exc
@@ -761,6 +786,7 @@ async def run_backup_for_target(
                 "bytes": len(archive_bytes),
                 "duration_ms": duration_ms,
                 "deleted": deleted,
+                "kept_unowned": len(unowned),
                 "node_name": target.last_run_node,
             }
         )
