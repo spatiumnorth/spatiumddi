@@ -1,6 +1,6 @@
 """Of the copies a node keeps from a cluster it left, only the newest stays (#6564).
 
-The older ones go once they have been old ones for 14 days.
+The older ones go 14 days after a newer one was found.
 
 When a node leaves the control plane (a demote, or Replace), its Node is gone
 before the claims of its database and Redis are, and k3s's volume provisioner
@@ -176,12 +176,12 @@ class Node:
         return res
 
     def days(self) -> dict[str, int | None]:
-        """What the record says, in its order: ``{folder: seconds it has been an
-        old one}``, None for one in use."""
+        """What the record says, in its order: ``{folder: seconds it has been one
+        that goes}``, None for one in use and for the old one that stays."""
         return {f["folder"]: f["old_for_s"] for f in json.loads(self.record.read_text())["folders"]}
 
     def set_days(self, old_for: int) -> None:
-        """Say in the record that every old folder is one for so many seconds."""
+        """Say in the record that all that go have been such for so many seconds."""
         doc = json.loads(self.record.read_text())
         for seen in doc["folders"]:
             if seen["old_for_s"] is not None:
@@ -284,10 +284,43 @@ def test_not_a_look_before_the_14_days_are_over(twice: Node) -> None:
     assert [p.exists() for p in twice.old_db] == [False, True]
 
 
+def test_the_days_begin_when_a_newer_old_copy_is_found(node: Node) -> None:
+    """The second review of #6648. A node leaves and comes back, and only weeks
+    later somebody notices that rows are missing. While they try things, the
+    node leaves once more. The copy with the rows is not the newest any more,
+    and now it is needed."""
+    node.run()
+    rows = node.comes_back(401, age=0)
+    node.run()
+    node.run()
+    assert node.days()[rows.name] is None, "it stays, so it has no days that run"
+    node.set_days(TWO_WEEKS)
+    newer = node.comes_back(402, age=0)
+    node.run()
+    assert rows.exists() and node.days()[rows.name] == 0
+    assert rows.name in node.log.read_text() and "goes in 14 days" in node.log.read_text()
+    node.set_days(TWO_WEEKS - 601)
+    node.run()
+    assert rows.exists()
+    node.run(after=1)
+    assert [p.exists() for p in (rows, newer, node.db)] == [False, True, True]
+
+
+def test_the_one_that_comes_to_stay_has_no_days_any_more(twice: Node) -> None:
+    """The newest was renamed, to keep it for longer."""
+    older, newest = twice.old_db
+    newest.rename(f"{newest}.keep")
+    twice.run()
+    assert older.exists() and twice.days()[older.name] is None
+    left = twice.comes_back(401, age=0)
+    twice.run()
+    assert older.exists() and left.exists() and twice.days()[older.name] == 0
+
+
 def test_only_time_in_which_the_node_ran_and_looked_counts(node: Node) -> None:
     """No date is in it, so no clock can shorten it: a node that starts in 1970
     and is moved to today by a time server has gained nothing."""
-    old = node.folder(f"{DB}-3", 11, age=24).name
+    old, _newer = (node.folder(f"{DB}-3", n, age=100 - n).name for n in (11, 12))
     node.run()
     assert node.days()[old] == 0, "it counts from when it is first seen"
     node.run()
@@ -302,7 +335,7 @@ def test_only_time_in_which_the_node_ran_and_looked_counts(node: Node) -> None:
 
 
 def test_a_look_that_gets_no_answer_does_not_count(node: Node) -> None:
-    old = node.folder(f"{DB}-3", 11, age=24).name
+    old, _newer = (node.folder(f"{DB}-3", n, age=100 - n).name for n in (11, 12))
     node.run()
     node.answer = {"rc": 1}
     for _ in range(3):
@@ -392,10 +425,12 @@ def test_a_folder_that_is_named_again_starts_anew(twice: Node) -> None:
     volume = {"kind": "PersistentVolume", "metadata": {"name": again.name.split("_")[0]}}
     twice.items.append(volume)
     twice.run()
-    assert twice.days().get(again.name) is None
+    assert twice.days()[again.name] is None
     twice.items.remove(volume)
+    left = twice.comes_back(401, age=0)
     twice.run()
     assert again.exists() and twice.days()[again.name] == 0
+    assert twice.days()[left.name] is None, "what was in use until now is the newest"
 
 
 def test_the_record_is_written_only_while_something_counts(node: Node) -> None:
@@ -405,6 +440,12 @@ def test_the_record_is_written_only_while_something_counts(node: Node) -> None:
     node.run()
     assert node.record.stat().st_mtime_ns == first, "one folder of each kind"
     node.folder(f"{DB}-3", 11, age=24)
+    node.run()
+    one = node.record.stat().st_mtime_ns
+    node.run()
+    assert node.record.stat().st_mtime_ns == one, "one that is old, and it stays"
+    node.folder(f"{DB}-3", 12, age=12)
+    _short_of_a_copy(node)
     node.two_weeks()
     done = node.record.stat().st_mtime_ns
     node.run()

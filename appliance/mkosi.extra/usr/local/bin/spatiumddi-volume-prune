@@ -17,8 +17,8 @@ volume (the database, Redis, the slot-image mirror) the newest old folder
 stays, as something to fall back on. The older ones are deleted, but only when
 all of this holds:
 
-* it has been an old one for 14 days, so that whoever misses data has the time
-  to look into it;
+* 14 days are over since the look that found a newer one, so that whoever
+  misses data has the time to look into it;
 * no volume and no claim of the cluster names the folder;
 * the cluster answered the whole question, and it lists volumes at all;
 * the database is healthy: it has every copy it is to have, each in a pod that
@@ -30,10 +30,12 @@ all of this holds:
 Whatever cannot be read counts as "no", and the next run looks again. A node
 with one folder of each kind ends at once and asks nobody.
 
-RECORD holds how long each folder has been an old one. The wall clock does not
-tell that: a wrong time at boot or a time server can move it by years. Only the
-time between two looks of one boot counts, when both found the folder old.
-Whatever is wrong with the record, the days start anew.
+RECORD holds how long each folder has been one that goes. The one that stays has
+no such time, however long it has been there: its days begin when a newer one
+is found. The wall clock does not tell the time: a wrong one at boot or a time
+server can move it by years. Only the time between two looks of one boot
+counts, when both found that the folder goes. Whatever is wrong with the
+record, the days start anew.
 
 It holds the order in which the folders came too, and the newest is the one
 that came last. Only folders that were there before the first look have no such
@@ -66,7 +68,7 @@ KUBECTL = shlex.split(os.environ.get("SPATIUM_KUBECTL", "/usr/local/bin/k3s kube
 KUBECONFIG = os.environ.get("SPATIUM_KUBECONFIG", "/etc/rancher/k3s/k3s.yaml")
 
 DAY = 86400
-#: How long a folder has to be an old one before it is deleted, in seconds the
+#: How long a folder has to be one that goes before it is deleted, in seconds the
 #: node was running. A node that is off does not count.
 GRACE = 14 * DAY
 #: The time between two looks counts when they are at most this far apart. The
@@ -154,10 +156,10 @@ def changed(folder: Path) -> int:
 
 def read_record(where: dict[str, Path]) -> tuple[str, int, dict[str, int | None]]:
     """Boot and time of the last look, and ``{volume name: seconds it has been
-    an old one}`` in the order the folders came, None for one in use and when
-    the folder is gone or is not the one it was. Nothing at all when the file
-    is not there or is not what ``write_record`` wrote. ``where`` is ``{volume
-    name: folder}`` of what is on the disk."""
+    one that goes}`` in the order the folders came. None for one in use, for the
+    old one that stays, and when the folder is gone or is not the one it was.
+    Nothing at all when the file is not there or is not what ``write_record``
+    wrote. ``where`` is ``{volume name: folder}`` of what is on the disk."""
     try:
         doc = json.loads(RECORD.read_text(encoding="utf-8"))
         boot, at = doc["boot"], doc["uptime"]
@@ -283,6 +285,12 @@ def of_use(kind: str, folder: Path) -> bool:
     return size(folder) > 0
 
 
+def that_stays(kind: str, found: dict[str, Path], old: list[str]) -> str | None:
+    """The newest of the ``old`` ones, which are in the order they came, with
+    something in it to fall back on. When none has that, the newest."""
+    return next((v for v in reversed(old) if of_use(kind, found[v])), old[-1] if old else None)
+
+
 def last_write(folder: Path) -> float:
     written = 0.0
     for path in (folder, folder / "pgdata" / "global" / "pg_control", *folder.glob("*")):
@@ -336,7 +344,7 @@ def in_mb(folder: Path) -> str:
 def count(
     disk: dict[str, dict[str, Path]], named: set[str] | None, dry_run: bool
 ) -> tuple[dict[str, int | None], dict[str, int | None]]:
-    """How long each folder has been an old one, as in ``read_record``: what
+    """How long each folder has been one that goes, as in ``read_record``: what
     the record said, and what it says with this look. ``named`` is what the
     cluster names, None when it was not asked or did not say: then no time
     counts, and only the new folders are added."""
@@ -353,22 +361,26 @@ def count(
     if named is not None:
         gap = now - last if boot and boot == last_boot else 0
         gap = gap if gap <= LONGEST_GAP else 0
-        old = {
+        old = [volume for volume in seen if volume not in named]
+        stay = {that_stays(kind, d, [v for v in old if v in d]) for kind, d in disk.items()}
+        goes = {
             volume: 0 if s is None else min(s + gap, GRACE)
             for volume, s in seen.items()
-            if volume not in named
+            if volume in old and volume not in stay
         }
         # What is in use came last, whatever the record said of it.
-        seen = old | dict.fromkeys(volume for volume in seen if volume in named)
+        used = dict.fromkeys(volume for volume in seen if volume in named)
+        seen = {volume: goes.get(volume) for volume in old} | used
         last_boot, last = boot, now
-        counting = any(s < GRACE for s in old.values())
+        counting = any(s < GRACE for s in goes.values())
     if not dry_run and (counting or list(seen.items()) != list(before.items())):
         write_record(last_boot, last, {where[volume]: s for volume, s in seen.items()})
     return before, seen
 
 
 def days_left(old_for: int | None) -> int | None:
-    """Whole days until ``GRACE`` is over, 0 when it is. None for one in use."""
+    """Whole days until ``GRACE`` is over, 0 when it is. None for one that does
+    not go."""
     return None if old_for is None else -((old_for - GRACE) // DAY)
 
 
@@ -422,7 +434,7 @@ def main(argv: list[str]) -> int:
         if len(old) < 2:
             note(f"{kind}: {len(old)} old folder(s), nothing to delete")
             continue
-        newest = next((v for v in reversed(old) if of_use(kind, found[v])), old[-1])
+        newest = next(v for v in old if seen[v] is None)
         due = []
         for volume in (v for v in old if v != newest):
             days = days_left(seen[volume])

@@ -819,7 +819,7 @@ Appliance only. Tracked in [#6564](https://github.com/spatiumnorth/spatiumddi/is
 
 **Symptom.** A control-plane node that was demoted and promoted again, or replaced and promoted again, has less room on `/var` each time, by about the size of the database.
 
-**Cause.** The node gets a new copy of the database in a new folder, and nothing deletes the old one: when the node left, the volume provisioner had no node to delete it on. Releases with #6564's fix keep the newest old folder, and delete an older one by themselves once it has been left over for 14 days. There, `spatiumddi-volume-prune --dry-run` names the folder that stays and the ones that go, with the days each has left, or says why it deletes nothing. The days are in `/var/lib/spatiumddi/volume-prune.json`.
+**Cause.** The node gets a new copy of the database in a new folder, and nothing deletes the old one: when the node left, the volume provisioner had no node to delete it on. Releases with #6564's fix keep the newest old folder, and delete an older one by themselves 14 days after they found a newer one. There, `spatiumddi-volume-prune --dry-run` names the folder that stays and the ones that go, with the days each has left, or says why it deletes nothing. The days are in `/var/lib/spatiumddi/volume-prune.json`.
 
 **If data is missing on your install**, look at the old folders before the 14 days are over: each one of the database is a whole copy of it, from the day the node left. To keep one for longer, give it another name (`mv <folder> <folder>.keep`). Only a folder with the name of a volume is ever deleted.
 

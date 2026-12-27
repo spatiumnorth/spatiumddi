@@ -1071,12 +1071,14 @@ ones, and an old folder of the database is a whole copy of it.
 `spatiumddi-volume-prune.timer` looks every ten minutes, on every appliance.
 Of each kind of volume (the database, Redis, the slot-image mirror) the
 newest folder that no volume of the cluster names stays. An older one is
-deleted once it has been left over for 14 days, so that there is time to look
-into it when data is missing. So a node that has left and joined again holds
-the copy in use, one old one, and those of the last 14 days.
+deleted 14 days after the look that found a newer one, so that there is time to
+look into it when data is missing. So a node that has left and joined again
+holds the copy in use, the newest old one, and each that was the newest old one
+within the last 14 days.
 
-- **The days** count from the first look that finds the folder, also for one
-  from before the upgrade to this version. Only time in which the node runs
+- **The days** begin when a newer old folder is found. The newest has none,
+  however long it has been there. For folders from before the upgrade to this
+  version they begin at the first look. Only time in which the node runs
   counts, and a clock that is wrong or is moved does not shorten it.
   `/var/lib/spatiumddi/volume-prune.json` holds them. Without that file they
   start anew, and so do those of a folder that was changed since or was put
