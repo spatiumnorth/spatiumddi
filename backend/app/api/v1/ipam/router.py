@@ -1783,6 +1783,14 @@ def _refuse_tenant_probing(db: AsyncSession, detail: str = TENANT_REFUSED_DETAIL
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
+def _refuse_tenant_aliases(db: AsyncSession, aliases: list[Any]) -> None:
+    """Aliases are DNS records, and a tenant user is refused the alias endpoints
+    (``tenant_policy``), so an address create or Next available may not carry
+    any either."""
+    if aliases and session_scope(db) is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=TENANT_REFUSED_DETAIL)
+
+
 _TENANT_PROBE_TUNING_DETAIL = (
     "A tenant user cannot make discovery or profiling run more often or change the scan preset"
 )
@@ -1857,17 +1865,36 @@ async def _redact_foreign_collisions(
     db: AsyncSession, user: Any, subnet_id: uuid.UUID, warnings: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Strip the details of a collision with a row in another subnet that the
-    caller cannot read.
+    caller cannot read, and of a PTR already at the name that the caller may
+    not be told about.
 
     A scoped subnet holder (#2438), an address-set delegate or a token bound to
     specific subnets (#374) still learns that a hostname or MAC is in use,
     which is what the warning is for, but not where: otherwise every address
     create is an oracle for the rest of the estate. Each row is asked about by
-    its own subnet and id, so a caller granted that subnet keeps the details."""
-    if not _subnet_write_is_scoped(user):
+    its own subnet and id, so a caller granted that subnet keeps the details.
+
+    A tenant user (#4263) is checked whatever its grants: DNS zones are shared
+    between tenants, so a PTR's value and id are shown only when the record
+    belongs to an address the caller can read (a scoped caller that may read
+    the zone sees them too; DNS is closed to a tenant user)."""
+    tenant_user = session_scope(db) is not None
+    if not tenant_user and not _subnet_write_is_scoped(user):
         return warnings  # type-level subnet write, as before (#2438)
+    ptr_ids = {w["existing_record_id"] for w in warnings if w.get("existing_record_id")}
+    records: dict[str, tuple[uuid.UUID, uuid.UUID | None]] = {}
+    if ptr_ids:
+        for rec_id, zone_id, ip_id in (
+            await db.execute(
+                select(DNSRecord.id, DNSRecord.zone_id, DNSRecord.ip_address_id).where(
+                    DNSRecord.id.in_([uuid.UUID(r) for r in ptr_ids])
+                )
+            )
+        ).all():
+            records[str(rec_id)] = (zone_id, ip_id)
     row_ids = {w["existing_ip_id"] for w in warnings if w.get("existing_ip_id")}
-    if not row_ids:
+    row_ids |= {str(ip_id) for _, ip_id in records.values() if ip_id is not None}
+    if not row_ids and not ptr_ids:
         return warnings
     rows = await db.execute(
         select(IPAddress.id, IPAddress.subnet_id).where(
@@ -1882,14 +1909,24 @@ async def _redact_foreign_collisions(
         or user_has_permission(user, "read", "ip_address", row_id)
     }
     hidden = ("existing_ip", "existing_hostname", "existing_subnet", "existing_ip_id")
-    return [
-        (
-            {k: v for k, v in w.items() if k not in hidden}
-            if w.get("existing_ip_id") and w["existing_ip_id"] not in shown
-            else w
-        )
-        for w in warnings
-    ]
+
+    def _cut(w: dict[str, Any]) -> dict[str, Any]:
+        if w.get("existing_ip_id") and w["existing_ip_id"] not in shown:
+            return {k: v for k, v in w.items() if k not in hidden}
+        if w.get("existing_record_id"):
+            zone_id, ip_id = records.get(w["existing_record_id"], (None, None))
+            readable = str(ip_id) in shown or (
+                not tenant_user
+                and zone_id is not None
+                and user_has_permission(user, "read", "dns_zone", str(zone_id))
+            )
+            if not readable:
+                return {
+                    k: v for k, v in w.items() if k not in ("existing_value", "existing_record_id")
+                }
+        return w
+
+    return [_cut(w) for w in warnings]
 
 
 def _static_delete_refusal(user: Any, statics: list[DHCPStaticAssignment], what: str) -> str | None:
@@ -2684,13 +2721,25 @@ def _is_own_alias(rec: DNSRecord, ip_id: uuid.UUID) -> bool:
     return bool(rec.ip_alias) and rec.ip_address_id == ip_id
 
 
-async def _alias_duplicate_detail(db: AsyncSession, rec: DNSRecord, rtype: str, fqdn: str) -> str:
-    """The 409 detail for an alias whose record something else holds (#2122)."""
+def _reads_zone(db: AsyncSession, user: Any, zone_id: uuid.UUID) -> bool:
+    """Whether a refusal may describe another record of ``zone_id`` to ``user``.
+    DNS is closed to a tenant user (#4263), whatever its roles say."""
+    return session_scope(db) is None and user_has_permission(user, "read", "dns_zone", str(zone_id))
+
+
+async def _alias_duplicate_detail(
+    db: AsyncSession, rec: DNSRecord, rtype: str, fqdn: str, *, user: Any
+) -> str:
+    """The 409 detail for an alias whose record something else holds (#2122).
+    The address holding it is named only to a ``user`` who may read it."""
     article = "an" if rtype.startswith("A") else "a"
     holder = f"{article} {rtype} record"
     if rec.ip_address_id is not None:
         other_ip = await db.get(IPAddress, rec.ip_address_id)
-        if other_ip is not None:
+        if other_ip is not None and (
+            user_has_permission(user, "read", "subnet", other_ip.subnet_id)
+            or user_has_permission(user, "read", "ip_address", other_ip.id)
+        ):
             role = "an alias of" if rec.ip_alias else "the host record of"
             holder = f"{article} {rtype} record, {role} address {other_ip.address}"
     return (
@@ -2707,6 +2756,7 @@ async def _assert_alias_cname_rules(
     hostname: str | None,
     address: Any,
     zone_id: uuid.UUID | None,
+    user: Any,
     own_ip_id: uuid.UUID | None = None,
 ) -> None:
     """Refuse an alias set that would put a CNAME beside other data (#2080),
@@ -2722,6 +2772,10 @@ async def _assert_alias_cname_rules(
     is a CNAME. It also covers the IP's own host name and the aliases of the
     same request, which are not in the database yet. Rows are matched in
     every view, since an alias is a no-view row and renders into all of them.
+
+    A ``user`` who cannot read the zone is told the rule, not the other
+    record, and names the alias without the zone, as
+    :func:`hostname_cname_refusal` does.
 
     #2122 — an alias whose ``(zone, name, type)`` is already held by another
     record is refused here too (409, naming the alias and its holder), where
@@ -2746,6 +2800,7 @@ async def _assert_alias_cname_rules(
     if zone is None or not ipam_authors_zone(zone):
         return
     zone_domain = zone.name.rstrip(".")
+    readable = _reads_zone(db, user, effective_zone_id)
     try:
         is_v6 = isinstance(ipaddress.ip_address(str(address)), ipaddress.IPv6Address)
     except ValueError:
@@ -2767,7 +2822,7 @@ async def _assert_alias_cname_rules(
         if (name.lower(), rtype) in seen:
             continue
         seen.add((name.lower(), rtype))
-        fqdn = f"{name}.{zone_domain}"
+        fqdn = f"{name}.{zone_domain}" if readable else name
         if rtype == "CNAME" and is_apex(name):
             raise HTTPException(status_code=422, detail=APEX_CNAME_DETAIL)
         held = await _alias_record_at(db, effective_zone_id, name, rtype)
@@ -2783,7 +2838,8 @@ async def _assert_alias_cname_rules(
         )
         if other is not None:
             raise HTTPException(
-                status.HTTP_409_CONFLICT, describe_cname_conflict(rtype, fqdn, other)
+                status.HTTP_409_CONFLICT,
+                describe_cname_conflict(rtype, fqdn, other, requester_safe=not readable),
             )
         if rtype == host_rtype and name.lower() == hostname.strip().rstrip(".").lower():
             if hostname.strip() != "gateway":
@@ -2798,7 +2854,7 @@ async def _assert_alias_cname_rules(
         if held is not None:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                await _alias_duplicate_detail(db, held, rtype, fqdn),
+                await _alias_duplicate_detail(db, held, rtype, fqdn, user=user),
             )
         is_cname = rtype == "CNAME"
         what = f"{'an' if rtype.startswith('A') else 'a'} {rtype} alias"
@@ -2862,6 +2918,8 @@ async def _create_alias_records(
     subnet: Subnet,
     aliases: list[Any],
     zone_id: uuid.UUID | None = None,
+    *,
+    user: Any,
 ) -> None:
     """Create user-specified alias DNS records tied to this IP.
 
@@ -2918,9 +2976,12 @@ async def _create_alias_records(
         if dup is not None:
             if _is_own_alias(dup, ip.id):
                 continue
+            fqdn = name
+            if _reads_zone(db, user, effective_zone_id):
+                fqdn = f"{name}.{zone_domain}"
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                await _alias_duplicate_detail(db, dup, rtype, f"{name}.{zone_domain}"),
+                await _alias_duplicate_detail(db, dup, rtype, fqdn, user=user),
             )
         value = primary_fqdn if rtype == "CNAME" else str(ip.address)
         rec = DNSRecord(
@@ -3044,7 +3105,7 @@ async def _has_host_records(db: AsyncSession, ip: IPAddress) -> bool:
 
 
 async def _aliases_to_restore(
-    db: AsyncSession, ip: IPAddress, subnet: Subnet
+    db: AsyncSession, ip: IPAddress, subnet: Subnet, *, user: Any
 ) -> list[tuple[DNSZone, list[DNSRecord]]]:
     """The aliases withdrawn with the address (Mark as Orphan, or a cleared
     hostname) that naming or restoring it brings back (#2604, #6028).
@@ -3090,6 +3151,7 @@ async def _aliases_to_restore(
             hostname=ip.hostname,
             address=ip.address,
             zone_id=zone_id,
+            user=user,
             own_ip_id=ip.id,
         )
         out.append((zone, recs))
@@ -3665,7 +3727,7 @@ async def hostname_cname_refusal(
         else {}
     )
     for zid, zone in zones.items():
-        readable = user_has_permission(user, "read", "dns_zone", str(zid))
+        readable = _reads_zone(db, user, zid)
         alias = own.get(zid)
         if alias is not None and ip is not None:
             if not readable:
@@ -12015,6 +12077,7 @@ async def address_create_warnings(
 async def create_address(
     subnet_id: uuid.UUID, body: IPAddressCreate, current_user: CurrentUser, db: DB
 ) -> IPAddress:
+    _refuse_tenant_aliases(db, body.aliases)
     await share_address_write(db, [subnet_id])  # #6448: first lock
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
@@ -12119,6 +12182,7 @@ async def create_address(
         hostname=body.hostname,
         address=body.address,
         zone_id=explicit_zone,
+        user=current_user,
     )
     # An ``available`` row at this address is a free slot (#2980): taken over
     # in place (its DNS retracted, its identity kept), not duplicated.
@@ -12152,7 +12216,9 @@ async def create_address(
         )
     # User-specified alias records (CNAME / A) tied to this IP
     if body.aliases and not no_dns:
-        await _create_alias_records(db, ip, subnet, body.aliases, zone_id=explicit_zone)
+        await _create_alias_records(
+            db, ip, subnet, body.aliases, zone_id=explicit_zone, user=current_user
+        )
 
     # #1628 — a ``static_dhcp`` row must own a real DHCPStaticAssignment or
     # it never reaches the rendered Kea bundle. The server creates it here
@@ -12704,7 +12770,7 @@ async def update_address(
     # withdrew.
     named_again = "hostname" in changes and not old["hostname"] and bool(ip.hostname)
     if subnet and ip.status != "orphan" and (old_status == "orphan" or named_again):
-        aliases_back = await _aliases_to_restore(db, ip, subnet)
+        aliases_back = await _aliases_to_restore(db, ip, subnet, user=current_user)
     # Issue #25 — re-sync when ``extra_zone_ids`` changes too. The
     # sync helper handles fanout + cleanup-on-shrink in one call so a
     # pure extras edit (no hostname / zone change) still triggers the
@@ -12946,6 +13012,7 @@ async def add_alias(
         address=ip.address,
         zone_id=zone_id,
         own_ip_id=ip.id,
+        user=current_user,
     )
     # Find the record by the type that is written: an A alias on an IPv6
     # address is stored as AAAA (#2081).
@@ -12960,7 +13027,7 @@ async def add_alias(
     if existing is not None and _is_own_alias(existing, ip.id):
         response.status_code = status.HTTP_200_OK
         return existing
-    await _create_alias_records(db, ip, subnet, [body], zone_id=zone_id)
+    await _create_alias_records(db, ip, subnet, [body], zone_id=zone_id, user=current_user)
     res = await db.execute(
         select(DNSRecord).where(
             DNSRecord.zone_id == zone_id,
@@ -14154,6 +14221,7 @@ async def allocate_next_ip(
     subnet_id: uuid.UUID, body: NextIPRequest, current_user: CurrentUser, db: DB
 ) -> IPAddress:
     """Atomically allocate the next available IP in the subnet."""
+    _refuse_tenant_aliases(db, body.aliases)
     await validate_custom_field_values(db, "ip_address", body.custom_fields)
     # Lock the subnet row to serialise concurrent allocations. `of=Subnet`
     # restricts the FOR UPDATE to the base table; Subnet has joined-eager
@@ -14303,6 +14371,7 @@ async def allocate_next_ip(
         hostname=body.hostname,
         address=chosen,
         zone_id=explicit_zone,
+        user=current_user,
     )
     ip = await take_address_row(
         db,
@@ -14340,7 +14409,9 @@ async def allocate_next_ip(
         )
     # User-specified alias records (CNAME / A) tied to this IP
     if body.aliases and not no_dns:
-        await _create_alias_records(db, ip, subnet, body.aliases, zone_id=explicit_zone)
+        await _create_alias_records(
+            db, ip, subnet, body.aliases, zone_id=explicit_zone, user=current_user
+        )
 
     # #1628 — same server-side reservation sync as create_address.
     dhcp_sync = await sync_static_for_ipam_row(

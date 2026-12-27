@@ -1758,7 +1758,7 @@ async def commit_address_import(
             await _withdraw_aliases(db, current_user, ip_row)
             await _sync_dns_record(db, ip_row, subnet, action="delete", marking_orphan=True)
             return
-        aliases = await _aliases_to_restore(db, ip_row, subnet)
+        aliases = await _aliases_to_restore(db, ip_row, subnet, user=current_user)
         await _sync_dns_record(
             db,
             ip_row,
@@ -1874,7 +1874,9 @@ async def commit_address_import(
                 aliases_back: list[Any] = []
                 if was_orphan and existing_ip.status not in NO_DNS_STATUSES:
                     try:
-                        aliases_back = await _aliases_to_restore(db, existing_ip, subnet)
+                        aliases_back = await _aliases_to_restore(
+                            db, existing_ip, subnet, user=current_user
+                        )
                     except HTTPException as exc:
                         result_obj.errors.append(f"{canonical}: aliases not restored: {exc.detail}")
                 if aliases_back:

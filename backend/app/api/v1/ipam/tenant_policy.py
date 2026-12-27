@@ -5,6 +5,10 @@ by the session filter (``app.services.tenancy``). These do not, by endpoint
 function name, because they act on install-wide DNS / DHCP objects (zones, server
 groups, leases, DDNS), on the shared NAT and template catalogues, or send traffic
 into the customer's network. DNS and DHCP per tenant are later phases of #695.
+
+A route that serves tenant users may not take the same act in its body either:
+the address create and Next available refuse ``aliases`` as ``add_alias`` does.
+``tests/test_tenant_request_fields.py`` holds the reviewed list of such fields.
 """
 
 from __future__ import annotations
