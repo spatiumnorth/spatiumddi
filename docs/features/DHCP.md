@@ -632,6 +632,12 @@ changing its MAC / hostname updates the reservation in place, and flipping
 it away (or clearing the reservation state) removes the reservation. A save
 never overwrites a reservation's description with the IPAM row's empty one.
 
+**A status change that gets no reservation says so (#6492).** Setting
+`static_dhcp` from the address table or by Bulk edit shows why none was made (no
+scope or several, a MAC clash, no `dhcp_static` grant, or no MAC): in
+`dhcp_static_warning` on a single edit, in `warnings` on a bulk edit. The DHCP
+Pool cell reads **No reservation** for such a row.
+
 **A save says what it changed on the other side (#6120).** An address and its
 reservation can be out of step: an edit the acting user had no `dhcp_static`
 grant to carry over, a MAC clash, or a Restore from the Trash that kept an
@@ -660,7 +666,26 @@ Either way, the Kea agent picks up the new `ConfigBundle` (a group wake fires +
 the ETag shifts) and renders the host reservation within seconds. The **Static
 Assignments** tab lists every reservation across the group's scopes.
 
-**Deleting a reservation** frees its address (#6134). The IPAM row goes back to
+**Addresses a reservation asks about, or is refused (#6488, #6489).** The
+network and broadcast address of an IPv4 subnet are refused (409), as Allocate IP
+refuses them. Two cases need a confirmation: the subnet's **gateway**, and an
+address IPAM holds for **another host** (allocated, reserved, deprecated,
+discovered or leased, with another MAC, or with no MAC and another name; this
+includes an address another server group reserves for a different device). The
+REST create, and an update that moves the reservation, answer 409 with
+`{"warnings": [...], "requires_confirmation": true}`; send `"force": true` to go
+on. The console shows the lines and a **Save anyway** button. A request and a
+Copilot proposal say the same sentence in their preview, and approving is the
+confirmation. A reservation for the same device (its MAC or DUID, or its name on
+a row that has neither) is taken without a question. Imports, the Windows pull
+and a `static_dhcp` status set from IPAM do not ask.
+
+**Deleting a reservation** gives back what was there before. A row it took over
+(another host's, a hand allocation of the same device, or the gateway's) returns
+to its earlier status, and for another host its earlier name, MAC and DNS
+records. Where two server groups reserve the address, the last of the two to go
+gives it back. The gateway, network and broadcast rows stay what they are. Any other
+address is freed (#6134): the IPAM row goes back to
 `available` and loses what the reservation put on it (name, MAC, DUID); the
 description, tags, custom fields and owner stay. The A / AAAA and PTR records
 are removed. Where a live lease already holds the address, the row becomes that

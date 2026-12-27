@@ -65,13 +65,16 @@ def otpauth_uri(secret: str, username: str, issuer: str = "SpatiumDDI") -> str:
     return pyotp.TOTP(secret).provisioning_uri(name=username, issuer_name=issuer)
 
 
-def verify_totp(secret: str, code: str) -> bool:
+def verify_totp(secret: str, code: str, *, at: datetime | None = None) -> bool:
     """Validate a 6-digit code against the secret. ``valid_window=1``
     accepts ±1 step (30s) of clock drift in either direction —
-    standard practice; GitHub / AWS use the same window."""
+    standard practice; GitHub / AWS use the same window.
+
+    ``at`` judges the code at that moment instead of now, for a request whose
+    body took long to arrive."""
     if not code or not code.strip().isdigit():
         return False
-    return pyotp.TOTP(secret).verify(code.strip(), valid_window=1)
+    return pyotp.TOTP(secret).verify(code.strip(), for_time=at, valid_window=1)
 
 
 def generate_recovery_codes() -> list[str]:

@@ -30,6 +30,9 @@ from app.services.backup.targets.base import (
     safe_url,
 )
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 SIGNED = "https://bucket.example.com/backups/x.zip?X-Amz-Signature=SIGSECRET123&sig=SIGSECRET456"
 
 

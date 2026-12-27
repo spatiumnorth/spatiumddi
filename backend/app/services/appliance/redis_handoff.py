@@ -21,8 +21,8 @@ never promotes such a replica), and when the master itself is on a leaving
 node a ``SENTINEL FAILOVER`` hands it to a replica on a node that stays.
 Sentinel picks by the priority in the last ``INFO`` it read, not by the one
 a pod has now, so the failover is asked for a moment after the priorities
-are set, and once more if the master lands on another leaving node all the
-same (#6566).
+are set, and again if the master lands on another leaving node all the same
+or does not move at all (#6566).
 The demote goes ahead only once a Sentinel names that replica and it
 answers ``ROLE`` as master. If that cannot be done, the priorities are put
 back and the demote is refused, because going ahead would take the api
@@ -67,6 +67,13 @@ POLL_S = 1.0
 #: it, so on a busy node it can still go by the old one. For that, the
 #: failover is asked for once more below. Part of the time above.
 PRIORITY_READ_S = 1.5
+#: How long after a request the master may still stay where it is before the
+#: failover is asked for again (#6566). By then the request has come to
+#: nothing: the failover it was to start, or the one it met (``INPROG``). The
+#: slowest of 59 failovers on a three-node appliance ended 8.9 s after the
+#: request, and a Sentinel whose failover still runs answers ``INPROG`` once
+#: more. Leaves room for two more requests in the time above.
+ASK_AGAIN_S = 10.0
 #: Every Redis and Sentinel call is bounded (#925): a pod on a node that is
 #: going away must cost its timeout, not minutes.
 _TIMEOUTS: dict[str, Any] = {"socket_connect_timeout": 2.0, "socket_timeout": 5.0}
@@ -273,7 +280,7 @@ def hand_off(
             f"Sentinel would fail it over to a node that stays ({last or 'no Sentinel'})"
         )
 
-    moved_from = master
+    asked_for, asked_at = master, clock()
     while True:
         try:
             address, _port = sentinel.discover_master(name)
@@ -297,15 +304,16 @@ def hand_off(
                 last = f"{now_on} answers ROLE {role[0] if role else '?'}"
             else:
                 last = f"Sentinel still names {now_on or address}"
-                if now_on and now_on != moved_from:
-                    # The failover ended on another node that leaves, and the
-                    # master stays there until it is asked for again (#6566).
-                    # Ask the Sentinel that just named it (the client puts it
-                    # first). It refuses until it has read ``INFO`` from the
-                    # new master's replicas: then the next round asks again.
-                    logger.warning("redis_handoff_landed_on_a_leaving_node", pod=now_on)
+                if now_on and (now_on != asked_for or clock() - asked_at >= ASK_AGAIN_S):
+                    # The failover ended on another node that leaves, or came
+                    # to nothing, and the master stays there until it is asked
+                    # for again (#6566). Ask the Sentinel that just named it
+                    # (the client puts it first). It refuses until it has read
+                    # ``INFO`` from a new master's replicas, and while it still
+                    # runs a failover: then the next round asks again.
+                    logger.warning("redis_handoff_asks_again", pod=now_on, asked_for=asked_for)
                     sentinel.sentinels[0].sentinel_failover(name)
-                    moved_from = now_on
+                    asked_for, asked_at = now_on, clock()
         except (MasterNotFoundError, redis_sync.RedisError) as exc:
             last = f"{type(exc).__name__}: {exc}"
         if clock() >= deadline:

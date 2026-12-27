@@ -150,6 +150,7 @@ class CloudDNSZone:
     is_reverse: bool = False
     dnssec_enabled: bool = False
     record_count: int | None = None
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -394,9 +395,17 @@ class CloudDNSDriverBase(DNSDriver):
                 "dnssec_enabled": z.dnssec_enabled,
                 "zone_id": z.zone_id,
                 "record_count": z.record_count,
+                **({"private": True} if z.private else {}),
             }
             for z in zones
         ]
+
+    async def zone_signed(self, server: Any, zone: dict[str, Any]) -> bool | None:
+        """Whether the provider signs ``zone`` (a ``pull_zones_from_server``
+        entry), for the import preview (#6670). None, or raising, means it
+        could not be told. The zone list answers it unless a provider
+        overrides this with its own read."""
+        return bool(zone.get("dnssec_enabled"))
 
     async def pull_zone_records(
         self,

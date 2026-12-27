@@ -6103,11 +6103,11 @@ export function SubnetDetail({
   // needs-MAC 422 / DHCP-lease 409 / RBAC 403) — without it the cell silently
   // reverts on refetch and the operator thinks the edit saved.
   const [inlineEditError, setInlineEditError] = useState<string | null>(null);
-  // #6120 — what an inline edit or a restore changed on the reservation.
+  // #6120 — what an inline edit or a restore changed on the reservation, or
+  // (#6492) why an inline edit made none.
   const [reservationNote, setReservationNote] = useState<string | null>(null);
   const noteReservationChange = (row: IPAddress) => {
-    if (row.dhcp_static_changed && row.dhcp_static_warning)
-      setReservationNote(row.dhcp_static_warning);
+    if (row.dhcp_static_warning) setReservationNote(row.dhcp_static_warning);
   };
   // Inline (double-click) edits of hostname / description / status on the IP
   // table.
@@ -6318,6 +6318,15 @@ export function SubnetDetail({
     return p ? { type: p.type, name: p.name } : null;
   }
 
+  // What the DHCP Pool column reads. A static reservation sits outside every
+  // dynamic pool (validation forbids overlap), so the range match never hits
+  // it; it is labelled for what it is.
+  function ipPoolLabel(addr: IPAddress): string {
+    if (addr.status === "static_dhcp")
+      return addr.static_assignment_id ? "Reservation" : "No reservation";
+    return ipPoolInfo(addr)?.name ?? "";
+  }
+
   const { data: dnsDrift } = useQuery({
     queryKey: ["dns-sync-preview", "subnet", subnet.id],
     queryFn: () => ipamApi.dnsSyncPreview(subnet.id),
@@ -6384,16 +6393,31 @@ export function SubnetDetail({
         const cf = colFilters;
         const fm = filterModes;
         if (!applyFilter(a.address, cf.address, fm.address)) return false;
-        if (!applyFilter(a.hostname ?? "", cf.hostname, fm.hostname))
+        // The column shows the full name; the short one matches too (#6638).
+        if (
+          !applyFilter(
+            displayHost(a.hostname, a.fqdn),
+            cf.hostname,
+            fm.hostname,
+          ) &&
+          !applyFilter(a.hostname ?? "", cf.hostname, fm.hostname)
+        )
           return false;
         // MAC column filters either the MAC itself (with punctuation stripped
         // so ``00:11`` and ``0011`` both match) or the OUI vendor name, so
         // "apple" / "cisco" work when the operator knows the maker but not
         // the prefix. Vendor only matches when OUI lookup is enabled and the
         // row carries a vendor value.
+        // Not in Regex mode's expression, where ``.`` and ``-`` mean something
+        // else: that one is tried on the MAC as shown, then without its
+        // punctuation (#6638).
         const macNorm = (a.mac_address ?? "").replace(/[:\-.]/g, "");
-        const macFilter = cf.mac.replace(/[:\-.]/g, "");
-        const macHit = applyFilter(macNorm, macFilter, fm.mac);
+        const macFilter =
+          fm.mac === "regex" ? cf.mac : cf.mac.replace(/[:\-.]/g, "");
+        const macHit =
+          (fm.mac === "regex" &&
+            applyFilter(a.mac_address ?? "", cf.mac, fm.mac)) ||
+          applyFilter(macNorm, macFilter, fm.mac);
         const vendorHit = applyFilter(a.vendor ?? "", cf.mac, fm.mac);
         if (cf.mac && !macHit && !vendorHit) return false;
         if (!applyFilter(a.description ?? "", cf.description, fm.description))
@@ -6420,6 +6444,7 @@ export function SubnetDetail({
           )
         )
           return false;
+        if (!applyFilter(ipPoolLabel(a), cf.pool, fm.pool)) return false;
         if (cf.status && a.status !== cf.status) return false;
         if (cf.dns && ipDnsState(a) !== cf.dns) return false;
         return true;
@@ -6431,6 +6456,8 @@ export function SubnetDetail({
       addressTagFilters,
       dnsDrift,
       subnetHasDnsZone,
+      // The pools are read after the addresses.
+      colFilters.pool ? poolBounds : null,
     ],
   );
   const hasActiveFilter =
@@ -6461,23 +6488,23 @@ export function SubnetDetail({
       }
     };
     // Precompute one sort key per row so the comparator does no parsing
-    // (``Date.parse`` / ``ipStringToInt``) — O(n) key extraction instead of
+    // (``Date.parse`` / ``ipToBigInt``) — O(n) key extraction instead of
     // the O(n log n) parsing a comparator-side parse would cost on a large
-    // subnet. ``num`` carries the numeric key (last_seen epoch / address int,
-    // NaN for a non-v4 address), ``str`` the string key.
+    // subnet. ``num`` carries the last_seen epoch, ``ip`` the address as an
+    // integer of either family (#6638), ``str`` the string key.
     const decorated = filteredAddresses.map((addr) => {
       let num: number | null = null;
       let str = "";
+      let ip: bigint | null = null;
       if (key === "last_seen") {
         num = addr.last_seen_at ? Date.parse(addr.last_seen_at) : null;
       } else if (key === "address") {
-        const ai = ipStringToInt(String(addr.address));
-        num = Number.isFinite(ai) ? ai : NaN;
+        ip = ipToBigInt(String(addr.address));
         str = String(addr.address);
       } else {
         str = strOf(addr);
       }
-      return { addr, num, str };
+      return { addr, num, ip, str };
     });
     // Directional compare (a<b ⇒ negative). ``last_seen`` nulls always
     // sort last irrespective of direction (handled before the mul).
@@ -6489,8 +6516,8 @@ export function SubnetDetail({
         return mul * (a.num - b.num);
       }
       if (key === "address") {
-        if (Number.isFinite(a.num) && Number.isFinite(b.num))
-          return mul * ((a.num as number) - (b.num as number));
+        if (a.ip !== null && b.ip !== null)
+          return a.ip === b.ip ? 0 : mul * (a.ip < b.ip ? -1 : 1);
         return mul * a.str.localeCompare(b.str);
       }
       return mul * a.str.localeCompare(b.str);
@@ -7571,6 +7598,7 @@ export function SubnetDetail({
                                 pool: "",
                               });
                               setFilterModes({});
+                              setAddressTagFilters([]);
                             }}
                             title="Clear all filters"
                             className="rounded p-0.5 text-primary hover:text-destructive"
@@ -7598,15 +7626,22 @@ export function SubnetDetail({
                                 className="w-full rounded border bg-background px-1.5 py-0.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
                               >
                                 <option value="">All</option>
+                                {/* The usual ones, and whatever else a row
+                                    here carries (#6638). */}
                                 {[
-                                  "allocated",
-                                  "available",
-                                  "reserved",
-                                  "dhcp",
-                                  "static_dhcp",
-                                  "network",
-                                  "broadcast",
-                                  "orphan",
+                                  ...new Set([
+                                    "allocated",
+                                    "available",
+                                    "reserved",
+                                    "deprecated",
+                                    "discovered",
+                                    "dhcp",
+                                    "static_dhcp",
+                                    "network",
+                                    "broadcast",
+                                    "orphan",
+                                    ...(addresses?.map((a) => a.status) ?? []),
+                                  ]),
                                 ].map((s) => (
                                   <option key={s} value={s}>
                                     {s}
@@ -8072,17 +8107,22 @@ export function SubnetDetail({
                               {dhcpOn && (
                                 <td className="px-4 py-2">
                                   {(() => {
-                                    // A static reservation sits outside every
-                                    // dynamic pool (validation forbids overlap),
-                                    // so the range match below never hits and the
-                                    // cell would read "—" for a DHCP-managed IP.
-                                    // Label it explicitly.
-                                    if (addr.status === "static_dhcp")
+                                    // See ``ipPoolLabel``.
+                                    if (addr.status === "static_dhcp") {
+                                      // #6492: the status alone makes no
+                                      // reservation.
+                                      if (!addr.static_assignment_id)
+                                        return (
+                                          <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400">
+                                            {ipPoolLabel(addr)}
+                                          </span>
+                                        );
                                       return (
                                         <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-violet-100 text-violet-800 dark:bg-violet-900/30 dark:text-violet-400">
-                                          Reservation
+                                          {ipPoolLabel(addr)}
                                         </span>
                                       );
+                                    }
                                     const pi = ipPoolInfo(addr);
                                     if (!pi)
                                       return (
@@ -16696,6 +16736,8 @@ export function BlockDetailView({
             .slice(1)
             .map((r) => ({ ...r, depth: Math.max(0, r.depth) }));
 
+          const rowsBeforeFilters = allRows.length;
+
           // Apply filters
           const hasBlockFilter = Object.values(blockFilter).some(Boolean);
           const hasTagFilter = tagFilters.length > 0;
@@ -16772,7 +16814,12 @@ export function BlockDetailView({
             });
           }
 
-          if (allRows.length === 0) {
+          // #6635 — a column filter that matches nothing keeps the table: its
+          // head holds the boxes and "Clear all filters".
+          if (
+            allRows.length === 0 &&
+            !(hasBlockFilter && rowsBeforeFilters > 0)
+          ) {
             return (
               <div className="flex flex-col items-center justify-center py-16 text-center">
                 <Layers className="mb-3 h-10 w-10 text-muted-foreground/20" />
@@ -16972,12 +17019,7 @@ export function BlockDetailView({
                                 className="w-full rounded border bg-background px-1.5 py-0.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
                               >
                                 <option value="">All</option>
-                                {[
-                                  "active",
-                                  "reserved",
-                                  "deprecated",
-                                  "quarantine",
-                                ].map((s) => (
+                                {SUBNET_STATUSES.map((s) => (
                                   <option key={s} value={s}>
                                     {s}
                                   </option>
@@ -17016,6 +17058,16 @@ export function BlockDetailView({
                   )}
                 </thead>
                 <tbody className={zebraBodyCls}>
+                  {allRows.length === 0 && (
+                    <tr>
+                      <td
+                        colSpan={10 + subnetCfDefs.length}
+                        className="px-6 py-6 text-left text-sm text-muted-foreground"
+                      >
+                        No results match the active filters.
+                      </td>
+                    </tr>
+                  )}
                   {allRows.map((item) => {
                     const indent = item.depth * 20;
                     if (item.type === "block" && item.block) {
@@ -17699,8 +17751,9 @@ export function SpaceTableView({
             return false;
           if (
             spaceFilter.name &&
-            b.name &&
-            !b.name.toLowerCase().includes(spaceFilter.name.toLowerCase())
+            !(b.name ?? "")
+              .toLowerCase()
+              .includes(spaceFilter.name.toLowerCase())
           )
             return false;
           return true;
@@ -17711,8 +17764,9 @@ export function SpaceTableView({
             return false;
           if (
             spaceFilter.name &&
-            s.name &&
-            !s.name.toLowerCase().includes(spaceFilter.name.toLowerCase())
+            !(s.name ?? "")
+              .toLowerCase()
+              .includes(spaceFilter.name.toLowerCase())
           )
             return false;
           if (
@@ -17740,7 +17794,9 @@ export function SpaceTableView({
       })
     : rows;
 
-  const isEmpty = !isLoading && filteredSpaceRows.length === 0;
+  // #6635 — the space's own rows, not the filtered ones: a filter that matches
+  // nothing keeps the table and its boxes.
+  const isEmpty = !isLoading && rows.length === 0;
 
   const selectableKeysInView = [
     ...filteredSpaceRows
@@ -18063,7 +18119,7 @@ export function SpaceTableView({
                               className="w-full rounded border border-border bg-background px-1.5 py-0.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
                             >
                               <option value="">All</option>
-                              {["active", "reserved", "deprecated"].map((s) => (
+                              {SUBNET_STATUSES.map((s) => (
                                 <option key={s} value={s}>
                                   {s}
                                 </option>
@@ -18100,6 +18156,16 @@ export function SpaceTableView({
                 )}
               </thead>
               <tbody className={zebraBodyCls}>
+                {filteredSpaceRows.length === 0 && (
+                  <tr>
+                    <td
+                      colSpan={10 + subnetCfDefs.length}
+                      className="px-6 py-6 text-left text-sm text-muted-foreground"
+                    >
+                      No results match the active filters.
+                    </td>
+                  </tr>
+                )}
                 {filteredSpaceRows.map((item) => {
                   const indent = item.depth * 20;
                   if (item.type === "block" && item.block) {
@@ -18763,19 +18829,32 @@ export function SpaceSection({
     },
   });
 
+  // #6634 — a page open on a deleted block, or on anything inside it, closes
+  // with it, as a deleted subnet's page does.
+  const closeIfInside = (deletedId: string) => {
+    let cur: string | null | undefined =
+      selectedBlockId ??
+      subnets?.find((s) => s.id === selectedSubnetId)?.block_id;
+    while (cur) {
+      if (cur === deletedId) return onSelectSubnet(null);
+      cur = blocks?.find((b) => b.id === cur)?.parent_block_id;
+    }
+  };
+
   const [blockDeleteError, setBlockDeleteError] = useState<string | null>(null);
   const [blockDeleteNotice, setBlockDeleteNotice] = useState<string | null>(
     null,
   );
   const deleteBlockMut = useMutation({
     mutationFn: (id: string) => ipamApi.deleteBlock(id),
-    onSuccess: (resp) => {
+    onSuccess: (resp, id) => {
       // Two-person approval (#62): queued, not deleted (#1915).
       if (handleApprovalQueued(resp)) {
         setBlockDeleteNotice(APPROVAL_QUEUED_MESSAGE);
         qc.invalidateQueries({ queryKey: CHANGE_REQUEST_QUERY_KEY });
         return;
       }
+      closeIfInside(id);
       qc.invalidateQueries({ queryKey: ["blocks", space.id] });
       qc.invalidateQueries({ queryKey: ["subnets", space.id] });
       setBlockToDelete(null);
@@ -19085,7 +19164,10 @@ export function SpaceSection({
             if (updated)
               qc.invalidateQueries({ queryKey: ["blocks", space.id] });
           }}
-          onDeleted={() => setEditBlock(null)}
+          onDeleted={() => {
+            closeIfInside(editBlock.id);
+            setEditBlock(null);
+          }}
         />
       )}
 

@@ -326,10 +326,8 @@ class CloudflareDNSDriver(CloudDNSDriverBase):
                             name=name,
                             zone_id=str(z["id"]),
                             is_reverse=is_reverse,
-                            # Cloudflare reports DNSSEC via a separate
-                            # endpoint; we leave it False on the list pull
-                            # and treat capability advertising as the source
-                            # of truth for online-signing support.
+                            # The list does not say; the import asks
+                            # per zone (``zone_signed``).
                             dnssec_enabled=False,
                             record_count=None,
                         )
@@ -340,6 +338,16 @@ class CloudflareDNSDriver(CloudDNSDriverBase):
                     break
                 page += 1
         return zones
+
+    async def zone_signed(self, server: Any, zone: dict[str, Any]) -> bool | None:
+        # GET /zones/{id}/dnssec takes the same "DNS Read" token permission.
+        token = self._token(self._load_credentials(server))
+        async with self._client(token) as client:
+            body = self._unwrap(await client.get(f"/zones/{zone['zone_id']}/dnssec"))
+        status = str((body.get("result") or {}).get("status") or "")
+        if status in {"active", "pending", "pending-disabled"}:
+            return True
+        return False if status == "disabled" else None
 
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str

@@ -40,6 +40,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -2680,7 +2681,18 @@ def heartbeat_once(
         # time out at 10 s each, and the next heartbeat waited for every one.
         # It reads only this heartbeat's answer, so the role env render below no
         # longer waits for it either.
-        from . import k8s_api  # noqa: PLC0415
+        from . import k8s_api, postgres_lost_copy  # noqa: PLC0415
+
+        # #6514 — first of all, so that a node which is promoted again does not
+        # wait for the rest: the members the control plane wants beside this
+        # node. It is the control plane's own list, never the one the firewall
+        # step fills in from live membership (defence 1 in _maybe_apply_firewall).
+        peers_published, peers_err = k8s_api.publish_cluster_peers(
+            os.environ.get("NODE_NAME") or os.environ.get("APPLIANCE_HOSTNAME") or "",
+            [str(c) for c in cluster_peer_cidrs],
+        )
+        if not peers_published:
+            log.warning("supervisor.heartbeat.cluster_peers_publish_failed", error=peers_err)
 
         # #272 — write the supervisor-owned overrides to HelmChartConfigs
         # (reboot-safe). Patching the HelmChart CR directly is clobbered
@@ -2893,7 +2905,10 @@ def heartbeat_once(
         evict_names = [str(n) for n in (body_out.get("evict_node_names") or [])]
         evict_addresses = body_out.get("evict_node_addresses") or {}
         evicted_now: list[str] = []
-        for name in evict_names:
+        # #6514 — a removed node that finds itself on the list published above
+        # joins again. So nobody is evicted while the list there can be older
+        # than this answer; the next heartbeat tries again.
+        for name in evict_names if peers_published else []:
             if name in _evicted_pending or name in _nodes_deleted:
                 continue
             ok, evict_err = k8s_api.delete_node(name)
@@ -2988,8 +3003,12 @@ def heartbeat_once(
         # tick are handed in as authoritative (the Node DELETE is
         # milliseconds old and the name can still be listed), so a
         # replica's claim goes on the eviction tick itself.
+        #
+        # #6609 — and the claim of a copy that the database still wants is not
+        # deleted before a node is free for the next one: it keeps the place.
         pg = k8s_api.reclaim_stranded_postgres_storage(
-            evicted_nodes=set(evicted_now) | _stranded_pending
+            evicted_nodes=set(evicted_now) | _stranded_pending,
+            keep_place=partial(postgres_lost_copy.keep_the_place, log),
         )
         # Mutated in place rather than rebound: the module-level set is the
         # state, and a ``global`` rebinding reads as a never-read assignment

@@ -5679,6 +5679,11 @@ def read_base_conf_marker() -> tuple[str | None, bool | None]:
     return marker, lanwide
 
 
+#: #6609: the copies of the database that the main loop keeps aside, as its last look
+#: found them (``postgres_lost_copy``). For the console's database row and its alert.
+postgres_instances: list[dict[str, object]] = []
+
+
 def collect() -> dict[str, object]:
     """Snapshot the agent's slot + deployment state for the heartbeat.
 
@@ -5793,6 +5798,8 @@ def collect() -> dict[str, object]:
         _switch_failure = read_slot_action_failure()
         if _switch_failure is not None:
             _extra["slot_action_failure"] = _switch_failure
+        if postgres_instances:
+            _extra["postgres_instances"] = postgres_instances
         cluster_health = {**(cluster_health or {}), **_extra}
     k3s_version = read_k3s_version() if is_appliance else None
     kubeconfig = read_kubeconfig() if is_appliance else None

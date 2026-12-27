@@ -58,6 +58,17 @@ export KEA_EVENT_HANDLER_TYPE="${KEA_EVENT_HANDLER_TYPE:-poll}"
 
 # Ensure state + runtime dirs are writable by the agent user.
 mkdir -p /var/lib/spatium-dhcp-agent /var/lib/kea /run/kea /var/log/kea
+
+# #6563 — one agent at a time on a node. When a node that was cut off is back,
+# the pod this one replaces may still run, and its Kea still writes the lease
+# files below. The lock is on the state directory, held by descriptor 9. Every
+# process started from here on inherits it, so it is free once all of them have
+# ended. Nothing in it keeps this container from starting (see the module).
+if [ -r /var/lib/spatium-dhcp-agent ]; then
+    exec 9</var/lib/spatium-dhcp-agent
+    python3 -m spatium_dhcp_agent.one_at_a_time 9 || true
+fi
+
 if [ "$(id -u)" = "0" ]; then
     # The usual start (Docker Compose, the appliance, a plain Kubernetes pod):
     # chown, then drop to ``spatium`` for every process below.

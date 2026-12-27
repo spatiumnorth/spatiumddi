@@ -74,6 +74,7 @@ from .canonical import (
     ImportedSOA,
     ImportedZone,
     ImportPreview,
+    signed_at_source_note,
 )
 
 
@@ -353,7 +354,10 @@ async def parse_technitium_server(
                 )
                 continue
 
-            zones.append(_build_imported_zone(name, rec_body.get("records") or []))
+            zone = _build_imported_zone(name, rec_body.get("records") or [])
+            if str(summary.get("dnssecStatus") or "Unsigned") != "Unsigned":
+                zone.parse_warnings.append(signed_at_source_note(zone.name, "on Technitium"))
+            zones.append(zone)
 
     total_records = sum(len(z.records) for z in zones)
     histogram: dict[str, int] = {}
