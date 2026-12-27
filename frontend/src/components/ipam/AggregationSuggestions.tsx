@@ -1,5 +1,11 @@
 import { armRemovalFocus } from "@/components/ui/focus-return";
-import { useCallback, useMemo, useRef } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BellOff, Combine, Lightbulb, RotateCcw, X } from "lucide-react";
 import { ipamApi, type AggregationSuggestion } from "@/lib/api";
@@ -86,6 +92,30 @@ export function AggregationCandidatesBadge({ blockId }: { blockId: string }) {
     ? data
     : data.filter((s) => s.snoozed_until === null);
 
+  // The panel hangs from the badge's right edge. Where the badge stands near
+  // the left of the page, that ran under the tree and was cut off (#6637), so
+  // it is moved and narrowed to stay inside whatever would clip it.
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const placePanel = useCallback(() => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    let clip = panel.parentElement;
+    while (clip && /^(visible)?$/.test(getComputedStyle(clip).overflowX))
+      clip = clip.parentElement;
+    const bounds = (clip ?? document.documentElement).getBoundingClientRect();
+    panel.style.right = "0px";
+    panel.style.maxWidth = bounds.width ? `${bounds.width - 16}px` : "";
+    const cut = bounds.left + 8 - panel.getBoundingClientRect().left;
+    if (cut > 0) panel.style.right = `${-cut}px`;
+  }, []);
+  // After every render: the toolbar beside the badge can wrap differently.
+  useLayoutEffect(placePanel);
+  useEffect(() => {
+    if (!open) return;
+    window.addEventListener("resize", placePanel);
+    return () => window.removeEventListener("resize", placePanel);
+  }, [open, placePanel]);
+
   // Render nothing when there's no signal worth surfacing — neither
   // open candidates nor snoozed ones the operator might want to revisit.
   if (activeCount === 0 && snoozedCount === 0) return null;
@@ -117,7 +147,10 @@ export function AggregationCandidatesBadge({ blockId }: { blockId: string }) {
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full z-30 mt-1 w-[440px] max-w-[90vw] rounded-md border bg-popover shadow-lg">
+        <div
+          ref={panelRef}
+          className="absolute right-0 top-full z-30 mt-1 w-[440px] max-w-[90vw] rounded-md border bg-popover shadow-lg"
+        >
           <div className="flex items-center justify-between border-b px-3 py-2">
             <div className="flex items-center gap-2">
               <Combine className="h-3.5 w-3.5 text-amber-600 dark:text-amber-500" />
