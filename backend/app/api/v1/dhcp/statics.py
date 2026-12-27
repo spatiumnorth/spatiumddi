@@ -481,8 +481,9 @@ class StaticAlias(BaseModel):
 
 
 class StaticDeletePreview(BaseModel):
-    # Every DNS alias of the reserved address: deleting the reservation moves
-    # them to the Trash (#6135). ``aliases`` names those the caller may read.
+    # The DNS aliases deleting the reservation moves to the Trash (#6135), not
+    # those that stay with an address it gives back (#6712). ``aliases`` names
+    # those the caller may read.
     alias_count: int
     aliases: list[StaticAlias]
 

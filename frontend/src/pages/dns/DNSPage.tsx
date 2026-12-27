@@ -1776,6 +1776,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
         : {}),
     },
     () => {
+      setWinUsername("");
       setWinPassword("");
       setCloudCreds((c) => {
         const { api_token: _drop, ...rest } = c;

@@ -65,6 +65,33 @@ async def test_the_password_alone_is_not_enough_for_a_new_address(
 
 
 @pytest.mark.parametrize("kind", sorted(SERVERS))
+async def test_one_refusal_names_every_missing_half(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    probed: list[dict[str, Any]],  # noqa: F811
+    kind: str,
+) -> None:
+    driver, test_path = SERVERS[kind]
+    h, server = await _server(db_session, kind, driver, STORED)
+    probe = {"server_id": str(server.id)}
+
+    for body in (
+        {**probe, "host": NEW_HOST, "credentials": {}},
+        {**probe, "host": server.host, "credentials": {"winrm_port": 8099}},
+    ):
+        r = await client.post(test_path, headers=h, json=body)
+        assert r.status_code == 422, r.text
+        assert "re-enter password and username in" in r.json()["detail"]
+    for change in ({"winrm_port": 8099}, {"verify_tls": False}):
+        r = await client.put(
+            _server_url(kind, server), headers=h, json={"windows_credentials": change}
+        )
+        assert r.status_code == 422, r.text
+        assert "re-enter password and username in" in r.json()["detail"]
+    assert probed == []
+
+
+@pytest.mark.parametrize("kind", sorted(SERVERS))
 async def test_a_new_password_at_the_same_address_keeps_the_user_name(
     client: AsyncClient,
     db_session: AsyncSession,

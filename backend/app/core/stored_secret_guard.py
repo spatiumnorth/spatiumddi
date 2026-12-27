@@ -248,43 +248,49 @@ def require_secret_with_destination_change(
     moved += weakened
     if not moved:
         return
-    for name, stored in secrets.items():
-        sent = changes.get(name)
-        if sent == "" and name in keeps_blank:
-            sent = None
-        if _present(stored) and sent is None:
-            if moved[0] in set(trust):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"{moved[0]} changed (the trusted host keys are different): "
-                        f"re-enter {name} in the same request"
-                    ),
-                )
-            if moved[0] in set(transport):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"{moved[0]} changed to a less protected transport: "
-                        f"re-enter {name} in the same request"
-                    ),
-                )
-            if moved[0] in set(weakened):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"{(labels or {}).get(moved[0], moved[0])} changed "
-                        "(the server's certificate is checked less "
-                        f"strictly): re-enter {name} in the same request"
-                    ),
-                )
+    missing = [
+        name
+        for name, stored in secrets.items()
+        if _present(stored)
+        and (changes.get(name) is None or (name in keeps_blank and changes[name] == ""))
+    ]
+    if missing:
+        # One refusal names them all (#6711).
+        *others, name = missing
+        if others:
+            name = f"{', '.join(others)} and {name}"
+        if moved[0] in set(trust):
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"{moved[0]} changed: re-enter {name} in the same request "
-                    "(stored credentials are not re-sent to a different destination)"
+                    f"{moved[0]} changed (the trusted host keys are different): "
+                    f"re-enter {name} in the same request"
                 ),
             )
+        if moved[0] in set(transport):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{moved[0]} changed to a less protected transport: "
+                    f"re-enter {name} in the same request"
+                ),
+            )
+        if moved[0] in set(weakened):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{(labels or {}).get(moved[0], moved[0])} changed "
+                    "(the server's certificate is checked less "
+                    f"strictly): re-enter {name} in the same request"
+                ),
+            )
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{moved[0]} changed: re-enter {name} in the same request "
+                "(stored credentials are not re-sent to a different destination)"
+            ),
+        )
 
 
 def checked_credential_block(model: type[BaseModel], value: Any) -> Any:
