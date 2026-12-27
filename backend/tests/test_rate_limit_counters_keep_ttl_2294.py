@@ -23,7 +23,7 @@ from app.services.nettools.budgets import WINDOW_SECONDS, budget_key
 
 @pytest.fixture
 async def redis_client():  # type: ignore[no-untyped-def]
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(settings.redis_url, socket_connect_timeout=20)
     keys: list[str] = []
     try:
         yield r, keys

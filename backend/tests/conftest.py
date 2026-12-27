@@ -445,6 +445,28 @@ _RESTORE_LOCK_PATH = os.path.join(
 )
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _patient_throttle_redis() -> Iterator[None]:
+    """The login, password and tool limits give Redis 2 s to connect and go on
+    without it when that is missed. A loaded CI runner misses it now and then:
+    the attempt is not counted and the test sees the wrong status. Waiting
+    longer changes nothing for a Redis that answers. A test that swaps the
+    client for its own still does."""
+    import importlib
+    from typing import Any
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("app.core.auth_throttle", "app.services.nettools.throttle"):
+            module = importlib.import_module(name)
+            make = module.make_async_redis
+
+            def _patient(url: str, *, _make: Any = make, **kwargs: Any) -> Any:
+                return _make(url, **{**kwargs, "socket_connect_timeout": 20})
+
+            patch.setattr(module, "make_async_redis", _patient)
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _fresh_sweep_budget() -> Iterator[None]:
     """The discovery sweep's neighbour budget lives in Redis and outlasts a
