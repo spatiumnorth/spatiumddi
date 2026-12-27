@@ -16696,6 +16696,8 @@ export function BlockDetailView({
             .slice(1)
             .map((r) => ({ ...r, depth: Math.max(0, r.depth) }));
 
+          const rowsBeforeFilters = allRows.length;
+
           // Apply filters
           const hasBlockFilter = Object.values(blockFilter).some(Boolean);
           const hasTagFilter = tagFilters.length > 0;
@@ -16772,7 +16774,12 @@ export function BlockDetailView({
             });
           }
 
-          if (allRows.length === 0) {
+          // #6635 — a column filter that matches nothing keeps the table: its
+          // head holds the boxes and "Clear all filters".
+          if (
+            allRows.length === 0 &&
+            !(hasBlockFilter && rowsBeforeFilters > 0)
+          ) {
             return (
               <div className="flex flex-col items-center justify-center py-16 text-center">
                 <Layers className="mb-3 h-10 w-10 text-muted-foreground/20" />
@@ -17016,6 +17023,16 @@ export function BlockDetailView({
                   )}
                 </thead>
                 <tbody className={zebraBodyCls}>
+                  {allRows.length === 0 && (
+                    <tr>
+                      <td
+                        colSpan={10 + subnetCfDefs.length}
+                        className="px-6 py-6 text-left text-sm text-muted-foreground"
+                      >
+                        No results match the active filters.
+                      </td>
+                    </tr>
+                  )}
                   {allRows.map((item) => {
                     const indent = item.depth * 20;
                     if (item.type === "block" && item.block) {
@@ -17740,7 +17757,9 @@ export function SpaceTableView({
       })
     : rows;
 
-  const isEmpty = !isLoading && filteredSpaceRows.length === 0;
+  // #6635 — the space's own rows, not the filtered ones: a filter that matches
+  // nothing keeps the table and its boxes.
+  const isEmpty = !isLoading && rows.length === 0;
 
   const selectableKeysInView = [
     ...filteredSpaceRows
@@ -18100,6 +18119,16 @@ export function SpaceTableView({
                 )}
               </thead>
               <tbody className={zebraBodyCls}>
+                {filteredSpaceRows.length === 0 && (
+                  <tr>
+                    <td
+                      colSpan={10 + subnetCfDefs.length}
+                      className="px-6 py-6 text-left text-sm text-muted-foreground"
+                    >
+                      No results match the active filters.
+                    </td>
+                  </tr>
+                )}
                 {filteredSpaceRows.map((item) => {
                   const indent = item.depth * 20;
                   if (item.type === "block" && item.block) {
