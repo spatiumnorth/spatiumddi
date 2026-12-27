@@ -2212,7 +2212,8 @@ def heartbeat_once(
             action=(
                 "the session token was not accepted either, so the control plane "
                 "cannot renew the certificate; revoke this appliance on the Fleet "
-                "page so it registers again. Role services keep serving"
+                "page, delete it there for good and pair it again. Role services "
+                "keep serving"
             ),
         )
         return False
@@ -2238,7 +2239,9 @@ def heartbeat_once(
         # REVOCATION_STRIKE_LIMIT in a row, which de-noises a short
         # control-plane restart.
         prior_state = approval_state.read_state(cfg.state_dir)
-        new_state, strikes = approval_state.record_revocation_signal(cfg.state_dir)
+        new_state, strikes = approval_state.record_revocation_signal(
+            cfg.state_dir, revocation
+        )
         log.warning(
             "supervisor.heartbeat.rejected",
             status_code=resp.status_code,
@@ -3163,7 +3166,8 @@ def heartbeat_once(
     # definition and re-applying it just keeps the supervisor sliding
     # toward a state the control plane no longer expects. The console
     # dashboard surfaces the red ``Approval revoked`` chip so the
-    # operator knows the recovery is "re-pair from /appliance/pairing".
+    # operator knows the recovery is Re-authorize on the Fleet page, or delete
+    # it there for good and pair again (#6738).
     lifecycle_held = approval_state.role_services_hold(cfg.state_dir) is not None
     run_lifecycle = (
         not lifecycle_held

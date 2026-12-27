@@ -63,6 +63,7 @@ from .register import (
     RegisterDisabled,
     RegisterFatal,
     RegisterProofRefused,
+    RegisterRevoked,
     RegisterThrottled,
     register,
 )
@@ -253,16 +254,18 @@ def _maybe_register(
 
     cached_appliance_id = load_appliance_id(cfg.state_dir)
     restore_roles: dict[str, object] | None = None
+    recovering = False  # the revoke recovery: replacing a kept identity
     if cached_appliance_id is not None:
         # Issue #170 Wave E follow-up + #272 Phase 1 audit — revoke
         # recovery. If the supervisor flipped to
-        # ``approval-state=revoked`` (control plane returning 403/404
-        # for our cached identity) we need to clear the stale soft
-        # state (appliance_id / session_token / cert.pem / approval-
-        # state / strikes) so the register call below mints a fresh
-        # identity. The Ed25519 keypair stays — it's stable across
-        # re-pairs and the control plane creates a new appliance row
-        # + cert against it on the next approve.
+        # ``approval-state=revoked`` (control plane refusing our cached
+        # identity) it registers again, and only an accepted registration
+        # replaces the stale soft state (appliance_id / session_token /
+        # cert.pem / approval-state / strikes). A refused one keeps it
+        # (#6738): a re-authorized row is then accepted on the next
+        # heartbeat. The Ed25519 keypair stays — it's stable across
+        # re-pairs, and once the row is deleted for good the control plane
+        # creates a new appliance row + cert against it.
         #
         # Re-pair sources, in order of precedence:
         #   1. ``cfg.bootstrap_pairing_code`` — operator handed us a
@@ -282,13 +285,11 @@ def _maybe_register(
         ):
             via_self_bootstrap = can_self_bootstrap and not cfg.bootstrap_pairing_code
             if via_self_bootstrap:
-                # #2696: mint the new code BEFORE clearing anything. The
-                # self-bootstrap mints only while no live appliance row
-                # exists (409 otherwise). This node's own row can still be
-                # there: a revoked row stays until it is deleted. Clearing
-                # first would then leave the node with no identity and no
-                # code, and nothing could bring it back. Kept, it is approved
-                # again on its own row as soon as its heartbeats are accepted.
+                # #2696: the self-bootstrap mints only while no live appliance
+                # row exists (409 otherwise). This node's own row can still be
+                # there: a revoked row stays until it is deleted. Without a
+                # code the identity is kept, and the node is approved again on
+                # its own row as soon as its heartbeats are accepted.
                 minted = _self_bootstrap_or_skip(cfg, "control-plane", log)
                 if not minted.bootstrap_pairing_code:
                     log.info(
@@ -314,10 +315,7 @@ def _maybe_register(
                 via_self_bootstrap=via_self_bootstrap,
                 restore_roles=(restore_roles or {}).get("roles", []),
             )
-            clear_appliance_id(cfg.state_dir)
-            clear_session_token(cfg.state_dir)
-            clear_cert(cfg.state_dir)
-            approval_state.clear(cfg.state_dir)
+            recovering = True
             # Fall through to the register call below.
         else:
             log.info(
@@ -345,6 +343,8 @@ def _maybe_register(
         log.warning("supervisor.register.skipped", reason="no bootstrap_pairing_code")
         return cfg
 
+    if recovering and retry is not None:
+        retry.defer()  # reset below if the registration is accepted
     try:
         # #1219 — verified against the control plane's pinned certificate;
         # on first contact this is where the pin is taken.
@@ -362,7 +362,17 @@ def _maybe_register(
                 # supervisors (no role-config bind mount).
                 appliance_variant=appliance_state.detect_appliance_variant(),
                 restore_roles=restore_roles,
+                # One try: the loop paces the next, and heartbeats go on.
+                **({"max_attempts": 1} if recovering else {}),
             )
+    except RegisterRevoked as exc:
+        # #6738 — the code is kept: once the row is deleted for good it
+        # registers this node, if it is still valid then.
+        log.error("supervisor.register.revoked", reason=str(exc))
+        approval_state.mark_revoked(cfg.state_dir, "revoked")
+        if not recovering and proof_retry is not None:
+            proof_retry.defer()
+        return cfg
     except RegisterDisabled as exc:
         log.warning("supervisor.register.disabled", reason=str(exc))
         return cfg
@@ -417,6 +427,12 @@ def _maybe_register(
 
     import uuid
 
+    if recovering:
+        clear_session_token(cfg.state_dir)
+        clear_cert(cfg.state_dir)
+        if retry is not None:
+            retry.reset()
+    approval_state.clear(cfg.state_dir)
     save_appliance_id(cfg.state_dir, uuid.UUID(result.appliance_id))
     # Stash the cleartext session token alongside the appliance_id
     # so the heartbeat loop can authenticate without a fresh register
@@ -592,34 +608,44 @@ def main() -> int:
             if proof_retry.due():
                 cfg = _maybe_register(cfg, log, proof_retry=proof_retry)
                 appliance_id = load_appliance_id(cfg.state_dir)
-        elif (
-            approval_state.read_state(cfg.state_dir) == "revoked"
-            and appliance_state.detect_appliance_variant() == "control-plane"
-        ):
+        elif approval_state.read_state(cfg.state_dir) == "revoked":
             # #2696: the revoke recovery runs while the supervisor runs, not
             # only at start-up. A Fleet row that went away leaves the cached
             # appliance id in place, so the branch above never ran it, and
             # the node stayed revoked (role services torn down) until its pod
-            # restarted. Control-plane nodes only: they re-register through
-            # the self-bootstrap, which mints a code only once no live row is
-            # left. A data-plane appliance keeps its identity, so Re-authorize
-            # on the Fleet page restores it on the same row. A code this
-            # process registered with earlier is spent, so the recovery asks
-            # for a fresh one instead of presenting it again.
+            # restarted. Control-plane nodes re-register through the
+            # self-bootstrap, which mints a code only once no live row is
+            # left. A code this process registered with earlier is spent, so
+            # the recovery asks for a fresh one instead of presenting it again.
+            # A data-plane appliance keeps its identity while the control plane
+            # says ``revoked``, so Re-authorize restores it on the same row;
+            # once it says ``unknown`` (deleted for good) it presents the
+            # pairing code it holds (#6738).
+            control_plane = (
+                appliance_state.detect_appliance_variant() == "control-plane"
+            )
+            held_code = (
+                cfg.bootstrap_pairing_code
+                and approval_state.read_reason(cfg.state_dir) == "unknown"
+            )
             # #2789: not on every tick. While a live row is left (this node's own,
             # revoked but not deleted, or a cluster peer's) the
             # self-bootstrap refuses, so an attempt that brought no code back
             # waits a minute, doubling to four, before the next.
-            if reregister_retry.due():
+            if (control_plane or held_code) and reregister_retry.due():
                 cfg = _maybe_register(
-                    dataclasses.replace(cfg, bootstrap_pairing_code=""),
+                    (
+                        dataclasses.replace(cfg, bootstrap_pairing_code="")
+                        if control_plane
+                        else cfg
+                    ),
                     log,
                     retry=reregister_retry,
                 )
                 appliance_id = load_appliance_id(cfg.state_dir)
         else:
-            # #2789: not revoked (or not a node that runs the recovery), so a later
-            # revocation is handled at once and its waits start from the first again.
+            # #2789: not revoked, so a later revocation is handled at once and
+            # its waits start from the first again.
             reregister_retry.reset()
         # #272 — cluster members heartbeat the in-cluster api Service
         # (resolved here so the skip-gate matches what heartbeat_once

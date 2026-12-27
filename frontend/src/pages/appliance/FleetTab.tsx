@@ -2132,7 +2132,7 @@ export function SupervisorCertChip({ iso }: { iso: string }) {
     cls = "bg-rose-500/10 text-rose-700 dark:text-rose-300";
     label = `expired ${-days}d ago`;
     title +=
-      ". It renews on the appliance's next heartbeat. If the supervisor logs supervisor_cert_expired, it has no valid session token either: revoke the appliance so it registers again.";
+      ". It renews on the appliance's next heartbeat. If the supervisor logs supervisor_cert_expired, it has no valid session token either: revoke the appliance, delete it for good and pair it again.";
   } else if (remainingMs <= SUPERVISOR_CERT_RENEWAL_DAYS * 86_400_000) {
     cls = "bg-amber-500/10 text-amber-700 dark:text-amber-300";
     label = `renewal due · ${days}d`;

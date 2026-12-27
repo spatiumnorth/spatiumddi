@@ -882,7 +882,9 @@ def _heartbeat_refusal(
     not this row's) → 403 ``unknown``; a revoked row → 403 ``revoked``.
     Used before the long-poll hold AND after it (#2807), so a heartbeat
     whose row was revoked or deleted while it was held answers exactly what
-    a fresh heartbeat would, instead of 500ing on the response model."""
+    a fresh heartbeat would, instead of 500ing on the response model. The
+    registration of an existing key and the poll answer a revoked row with it
+    too (#6738): their response models have no ``revoked`` state either."""
     if row is None:
         return AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
@@ -1223,6 +1225,16 @@ _REGISTER_PROOF_MESSAGES = {
     "replayed": "Registration refused: the registration proof was already used. Retrying.",
 }
 
+
+async def _lock_appliance(db: AsyncSession, appliance_id: uuid.UUID) -> Appliance | None:
+    """Re-read the row and hold it until the commit, so a revoke cannot land
+    between the check of its state and the writes that follow (#6738).
+    ``FOR NO KEY UPDATE``: the lock those writes take anyway."""
+    return await db.get(
+        Appliance, appliance_id, with_for_update={"key_share": True}, populate_existing=True
+    )
+
+
 # First release whose supervisor signs its registration.
 _FIRST_SIGNING_RELEASE = "1.0.1"
 
@@ -1323,10 +1335,11 @@ async def supervisor_register(
     # case (the original registration already burned it, and re-
     # submitting the same code would 403 here, locking the supervisor
     # out of recovery). The supervisor's local state-dir is the
-    # source of truth for its identity; if the operator wants to
-    # force a fresh registration they delete the row in the fleet UI,
-    # which causes the supervisor to clear its identity + claim a new
-    # pairing code on next boot.
+    # source of truth for its identity. A revoked row is refused here as on
+    # the heartbeat (#6738), so a fresh pairing code does not bring it back:
+    # the operator re-authorizes it on the Fleet page, or deletes it there
+    # for good (the Fleet page's Delete on the revoked row), after which this
+    # key registers as a new appliance.
     existing_stmt = select(Appliance).where(Appliance.public_key_fingerprint == pubkey_fingerprint)
     existing = (await db.execute(existing_stmt)).scalar_one_or_none()
     if existing is not None:
@@ -1338,7 +1351,11 @@ async def supervisor_register(
         # unreadable version counts as older). Each acceptance is audited
         # and spends an attempt from the registration budget.
         if not key_proven:
-            if not _unsigned_register_permitted(existing):
+            # A revoked row answers an unsigned caller as any row that may not
+            # re-register unsigned: only a proven key learns it is revoked.
+            if existing.state == APPLIANCE_STATE_REVOKED or not _unsigned_register_permitted(
+                existing
+            ):
                 logger.warning(
                     "supervisor_register_unsigned_refused",
                     appliance_id=str(existing.id),
@@ -1393,6 +1410,31 @@ async def supervisor_register(
                 ip=client_ip,
                 hint="this supervisor registers without a key signature; upgrade it",
             )
+            # The audit row's chain lock before the row lock below, the order
+            # the Fleet page's writes take the two in.
+            await db.flush()
+        existing = await _lock_appliance(db, existing.id)
+        if existing is None:
+            # Deleted for good since it was read: this key is new again.
+            await db.rollback()
+    if existing is not None:
+        if existing.state == APPLIANCE_STATE_REVOKED:
+            # #6738 — nothing is written: the session token and last_seen_at
+            # stay, and the pairing code is not used up.
+            refusal = _heartbeat_refusal(existing)
+            assert refusal is not None
+            if not key_proven:
+                # Revoked while this unsigned request was in flight.
+                refusal = AgentAuthRefused(
+                    status.HTTP_403_FORBIDDEN,
+                    _UNSIGNED_REGISTER_REFUSED,
+                    agent="supervisor",
+                    reason="unsigned_registration",
+                    subject_id=existing.id,
+                )
+            # Released first: the refusal is audited in a session of its own.
+            await db.rollback()
+            raise refusal
         # Idempotent re-register. Touch last_seen_at so the heartbeat
         # path stays useful even before A2+ ships a separate
         # heartbeat endpoint. Update capabilities + supervisor_version
@@ -1865,6 +1907,8 @@ async def supervisor_poll(
     the cert + CA chain are populated; the supervisor switches to
     mTLS for everything subsequent.
 
+    A revoked row answers as its heartbeat does (#6738).
+
     Unauth — the session_token IS the auth. After approval the
     session_token is cleared from the row and this endpoint returns
     403; the supervisor is expected to be using mTLS by then.
@@ -1887,7 +1931,13 @@ async def supervisor_poll(
             subject_id=body.appliance_id,
         )
 
-    assert row is not None  # narrowed by valid above
+    # #6738 — a revoked row is refused before anything is written.
+    row = await _lock_appliance(db, body.appliance_id)
+    refusal = _heartbeat_refusal(row, body.appliance_id)
+    if refusal is not None:
+        await db.rollback()
+        raise refusal
+    assert row is not None
 
     # Touch last-seen on every poll so the fleet UI knows the
     # supervisor is alive even before mTLS / heartbeat lands.

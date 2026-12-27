@@ -3995,14 +3995,26 @@ def pairing_status(env: dict[str, str], role: str, ps_rows: list[dict]) -> tuple
 
     # Revoked is the loudest signal — read it first so an operator
     # who deleted the row but didn't yet ``rm`` cert.pem doesn't see
-    # a stale green chip. The recovery path is documented in the
-    # label text (re-pair from /appliance/pairing).
+    # a stale green chip. The label names the ways back: a fresh pairing
+    # code alone does not bring a revoked row back (#6738).
     try:
         approval_state_text = approval_state_file.read_text(encoding="utf-8").strip()
     except OSError:
         approval_state_text = ""
     if approval_state_text == "revoked":
-        return ("Approval revoked — re-pair from /appliance/pairing", "bold red")
+        try:
+            reason = (state_dir / "revocation-reason").read_text(encoding="utf-8")
+        except OSError:
+            reason = ""
+        if reason.strip() == "unknown":
+            # The row is gone (or does not accept this node): nothing to
+            # re-authorize.
+            return ("Removed from the Fleet page — pair again (spatium-pair)", "bold red")
+        return (
+            "Approval revoked — Re-authorize it on the Fleet page, or delete it "
+            "there for good and pair again",
+            "bold red",
+        )
 
     if cert_file.exists() and cert_file.stat().st_size > 0:
         return ("Approved ●", "bold green")

@@ -229,3 +229,26 @@ def test_a_box_without_state_is_never_held(tmp_path: Path) -> None:
 def test_the_live_iso_is_never_held(tmp_path: Path) -> None:
     ns = _console(_box(tmp_path, cmdline="boot=live components quiet"), state_mounted=False)
     assert ns["_state_not_mounted"]() is False
+
+
+@pytest.mark.parametrize(
+    ("reason", "says"),
+    [
+        ("revoked", "Re-authorize it on the Fleet page, or delete it there for good"),
+        (None, "Re-authorize it on the Fleet page, or delete it there for good"),
+        ("unknown", "pair again (spatium-pair)"),
+    ],
+    ids=["revoked", "older-supervisor", "deleted"],
+)
+def test_identity_row_says_the_way_back_from_a_revoke(
+    tmp_path: Path, reason: str | None, says: str
+) -> None:
+    """#6738 — a fresh pairing code alone does not bring a revoked row back."""
+    root = _box(tmp_path, approved=True)
+    state = root / "var/persist/spatium-supervisor"
+    (state / "approval-state").write_text("revoked\n", encoding="utf-8")
+    if reason:
+        (state / "revocation-reason").write_text(reason + "\n", encoding="utf-8")
+    label, style = _console(root, state_mounted=True)["pairing_status"]({}, "appliance", [])
+    assert says in label
+    assert style == "bold red"
