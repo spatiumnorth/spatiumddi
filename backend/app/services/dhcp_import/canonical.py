@@ -25,12 +25,15 @@ from typing import Any, Literal
 # sync with the values the migration writes into ``import_source``.
 ImportSource = Literal["kea", "windows_dhcp", "isc_dhcp"]
 
+# The longest lease a scope can hold (its columns are int4).
+MAX_LEASE_SECONDS = 2**31 - 1
+
 # Per-scope conflict resolution. Unlike the DNS importer there is no
 # ``rename`` — a DHCP scope is keyed by its subnet, not a name, and you
 # can't meaningfully rename a subnet. ``skip`` leaves the existing scope
-# alone; ``overwrite`` deletes it (cascading pools + statics) and
-# recreates from the import, keeping the reservation addresses something
-# hangs off (#6000).
+# alone; ``overwrite`` replaces its pools + statics and the settings the
+# source states, keeping the rest of the scope (#6677) and the reservation
+# addresses something hangs off (#6000).
 ConflictAction = Literal["skip", "overwrite"]
 
 
@@ -87,6 +90,9 @@ class ImportedClientClass:
     options: dict[str, Any] = field(default_factory=dict)
     supported: bool = True
     warning: str | None = None
+    # Set by the preview when the target group has a class of this name, which
+    # the commit keeps: with the "same" rule, or a "different" one (#6672).
+    existing: Literal["same", "different"] | None = None
 
 
 @dataclass
@@ -155,6 +161,10 @@ class ScopeConflict:
     overwrite_removes: list[str] = field(default_factory=list)
     overwrite_keeps: list[str] = field(default_factory=list)
     overwrite_frees: list[str] = field(default_factory=list)
+    # What ``overwrite`` changes on the scope, and what of it stays as it is
+    # because the source has no word for it (#6677).
+    overwrite_changes: list[str] = field(default_factory=list)
+    overwrite_settings_kept: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -199,3 +209,12 @@ def pool_problem(start: str, end: str, subnet_cidr: str) -> str | None:
     if a not in net or b not in net:
         return f"outside {net}"
     return None
+
+
+def default_lease_warning(keyword: str, cidrs: list[str], seconds: int, whose: str) -> str:
+    """The preview's line for the subnets a file gives no lease time (#6674)."""
+    more = f" and {len(cidrs) - 10} more" if len(cidrs) > 10 else ""
+    return (
+        f"No {keyword} for {', '.join(cidrs[:10])}{more}: imported with a lease time of "
+        f"{seconds} seconds, {whose} own default."
+    )

@@ -2283,8 +2283,9 @@ async def _pick_next_available_ip(
     used: set[str] = {str(row[0]) for row in used_result}
     # A live reservation holds its address with no IPAM row too (#6078).
     used.update(str(ip) for ip in await db.scalars(reserved_addresses(subnet.id)))
-    # #6489: the router's address is never offered, whatever its row says (an
-    # install that already freed it keeps an ``available`` row there).
+    # The router's address is never offered, whatever its row says (an install
+    # that already freed it keeps an ``available`` row there, #6489) and with
+    # no row at all (a subnet made without placeholder rows, #6663).
     if subnet.gateway is not None:
         used.add(str(subnet.gateway).split("/")[0])
 

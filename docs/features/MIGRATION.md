@@ -293,14 +293,22 @@ commit either:
 
 - **links** to an existing IPAM subnet whose CIDR matches the scope, or
 - **auto-creates** a subnet under the operator-chosen **IP space +
-  block** (containment + non-overlap validated; the network /
-  broadcast / gateway placeholder rows the manual create path adds are
-  skipped — the imported pools + reservations are the real occupancy).
+  block** (containment + non-overlap validated). It gets the rows New
+  Subnet makes (#6663): the network and broadcast address and, when the
+  scope has a `routers` option, the first router as the subnet's gateway
+  with its reserved `Gateway` row. Further routers get reserved rows too.
+  When the file reserves a router's address, that reservation holds it
+  instead. A scope without a router leaves the subnet without a gateway.
 
 Leave the IP space + block blank for **link-only** mode: scopes with no
 matching subnet report an actionable per-scope error rather than
 silently creating something. The auto-created (or linked) subnet gets
 its `dhcp_server_group_id` set so IPAM reflects DHCP ownership.
+
+A linked subnet keeps its gateway and rows. When its gateway is not the
+scope's router, or the router's address is free in it, the preview and the
+result say so. They also name a router that lies outside the subnet or on its
+network or broadcast address, and one inside a dynamic pool.
 
 While a scope is being written, a delete, split, merge, resize or block move of
 subnets and blocks in its IP space waits (`423` after 20 s, retry). A scope
@@ -309,10 +317,47 @@ with a message saying so, or is matched like any scope whose subnet does not
 exist yet.
 
 Per-scope conflict actions when the target group **already serves a
-scope on the matched subnet**: **skip** (default) or **overwrite**
-(delete the existing scope — cascading its pools + statics — and
-recreate). Client classes are group-scoped and created once, skipping
-any that already exist by name.
+scope on the matched subnet**: **skip** (default) or **overwrite**.
+Client classes are group-scoped and created once. One whose name the group
+already has is not created; the preview and the result name it and say
+whether its rule differs, and which pools follow the kept rule (#6672).
+
+**Overwrite** keeps the scope and replaces what the file states (#6677). The
+preview lists, per scope, what changes and what stays:
+
+| Scope setting | Kea | ISC | Windows |
+|---|---|---|---|
+| Pools, reservations | replaced | replaced | replaced |
+| Options | replaced (an option the file lacks is removed) | replaced | replaced |
+| Lease time | the file's, or the source server's default | same | the server's |
+| Minimum / maximum lease time | the file's | the file's | kept (cleared if the new lease falls outside) |
+| Name | the file's `comment`, else kept | kept | the server's, else kept |
+| Description | kept | kept | the server's, else kept |
+| DDNS flag | the file's | kept | kept |
+| Enabled / disabled | kept | kept | kept, unless enabling on commit |
+| Relay agents, phone and PXE profiles, tags, router advertisements, IPv6 address mode, lease cache, host-name sync, DNS drift tracking, DDNS host-name policy | kept | kept | kept |
+
+A pool or reservation that the file states again (same range, or same address
+and MAC) keeps what no source states: the pool's name, lease time and options,
+the reservation's description and tags. A reservation whose host name or options
+the file changes is listed in the preview.
+
+No source states a relay address: the Kea importer names `relay` as not
+imported.
+
+### Lease times, duplicate reservations
+
+Kea refuses its whole configuration for a scope whose lease time is above its
+maximum or below its minimum (#6674). `dhcpd` takes such a set and holds the
+lease between the limits, so that is what is stored: the lease capped by the
+maximum, then raised to the minimum. A lease without end (`-1`, `infinite`,
+`4294967295`) is stored as 86400 seconds, or as the maximum or minimum when
+that bounds it. A file with no lease time gets its source server's default:
+43200 seconds for `dhcpd`, 7200 for Kea. The preview says each of these.
+
+A scope holds one reservation per MAC address and per IP address. A further
+one (a second network card on the same address, say) is not imported; the
+preview and the result name it and the reservation it collides with.
 
 ### Reservations and IPAM addresses
 
@@ -415,11 +460,12 @@ To enable them on commit instead, tick **Enable the imported scopes on
 commit**, or send `enable_scopes: true` to
 `POST /dhcp/import/windows/commit`; do that only if no client can reach both
 servers. A scope that is disabled on Windows stays disabled either way. A Kea
-or ISC file import keeps each scope's state from the file, as before;
+or ISC file import keeps each new scope's state from the file, as before;
 unticking the box (`enable_scopes: false`) imports them disabled.
 
-**Overwrite** never disables a scope that is already enabled here unless the
-scopes are being enabled from the source, whose state they then take.
+**Overwrite** keeps the scope's enabled or disabled state. The one exception
+is a Windows import with enabling asked for, where the scope takes the state
+it has on Windows: a `dhcpd.conf` or Kea file has no such state.
 
 ### Not imported
 

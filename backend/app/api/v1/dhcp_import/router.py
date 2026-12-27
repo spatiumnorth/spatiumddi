@@ -43,13 +43,17 @@ from app.services.dhcp_import import (
     KeaImportError,
     WindowsDHCPImportError,
     commit_import,
+    describe_client_classes,
     describe_mirrors,
     describe_overwrites,
+    describe_routers,
     detect_conflicts,
+    drop_duplicate_reservations,
     drop_invalid_options,
     drop_invalid_pools,
     drop_invalid_reservations,
     drop_unservable_hostnames,
+    fix_lease_times,
     parse_isc_config,
     parse_kea_config,
     parse_windows_dhcp_server,
@@ -103,6 +107,8 @@ class ImportedClientClassOut(BaseModel):
     options: dict = Field(default_factory=dict)
     supported: bool = True
     warning: str | None = None
+    # The target group has a class of this name, which the commit keeps.
+    existing: Literal["same", "different"] | None = None
 
 
 class ImportedScopeOut(BaseModel):
@@ -137,6 +143,8 @@ class ScopeConflictOut(BaseModel):
     overwrite_removes: list[str] = Field(default_factory=list)
     overwrite_keeps: list[str] = Field(default_factory=list)
     overwrite_frees: list[str] = Field(default_factory=list)
+    overwrite_changes: list[str] = Field(default_factory=list)
+    overwrite_settings_kept: list[str] = Field(default_factory=list)
 
 
 class PreviewOut(BaseModel):
@@ -557,16 +565,30 @@ async def _attach_conflicts(
     # #3335 — a reservation outside its subnet is never stored; say so here.
     # First, so a dropped reservation is not also named for its hostname.
     preview.warnings.extend(drop_invalid_reservations(preview.scopes))
+    # #6672 — nor is a second one of a MAC or an address.
+    preview.warnings.extend(drop_duplicate_reservations(preview.scopes))
     # #2919 — the preview shows what the commit will store.
     preview.warnings.extend(drop_unservable_hostnames(preview.scopes))
     # #3037 — Kea / ISC drop a bad pool at parse; this covers Windows too.
     preview.warnings.extend(drop_invalid_pools(preview.scopes))
+    # #6674 — a set of lease times Kea refuses is never stored.
+    preview.warnings.extend(fix_lease_times(preview.scopes))
     # #3730 — an option the scope API refuses is never stored; say so here.
     preview.warnings.extend(drop_invalid_options(preview.scopes, preview.client_classes))
     # #6000 — what Overwrite would delete and keep, after the drops above.
     await describe_overwrites(db, preview)
     preview.total_pools = sum(len(s.pools) for s in preview.scopes)
     preview.total_reservations = sum(len(s.reservations) for s in preview.scopes)
+    # #6663 — a router IPAM will not hold.
+    preview.warnings.extend(
+        await describe_routers(
+            db, preview, target_group_id=target_group_id, ipam_space_id=ipam_space_id
+        )
+    )
+    # #6672 — classes the group already has.
+    preview.warnings.extend(
+        await describe_client_classes(db, preview, target_group_id=target_group_id)
+    )
     # #6078 — how many IPAM addresses and DNS records the commit will make.
     preview.warnings.extend(
         await describe_mirrors(

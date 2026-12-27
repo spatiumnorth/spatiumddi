@@ -147,8 +147,9 @@ def _in_any(ip_int: int, ranges: list[tuple[int, int, DHCPPool]]) -> DHCPPool | 
 async def _taken_addresses(db: AsyncSession, scope: DHCPScope, subnet: Subnet) -> set[str]:
     """Every address something already holds in this subnet.
 
-    The gateway, with or without an IPAM row (#6489), an IPAM row of any status (reservations and lease mirrors each have one),
-    plus reservations and live leases directly — a lease the mirror has not
+    The subnet's gateway, with or without an IPAM row (#6489, #6663), an IPAM
+    row of any status (reservations and lease mirrors each have one), plus
+    reservations and live leases directly — a lease the mirror has not
     caught up with yet must not be handed to someone else.
     """
     taken: set[str] = set()

@@ -2246,7 +2246,7 @@ async def settle_planned_rows(
     """Give every row ``plan`` kept a state that names no deleted reservation.
 
     ``scope`` is the one the rows' reservations are going from, or the one an
-    import replaces it with. Rows that scope's new reservations take over are
+    import gives its new reservations. Rows that scope's new reservations take over are
     the import's to write and are not in ``plan``. Call once the old
     reservations are deleted and flushed (their not-kept rows already
     removed). A row left pointing at a deleted reservation would

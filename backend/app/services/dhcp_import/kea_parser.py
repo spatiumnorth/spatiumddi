@@ -44,6 +44,7 @@ from .canonical import (
     ImportedReservation,
     ImportedScope,
     ImportPreview,
+    default_lease_warning,
     pool_problem,
 )
 from .options import coerce_option_value, kea_option_to_canonical, normalise_mac
@@ -106,6 +107,10 @@ def _unmodelled_keys(entry: dict[str, Any]) -> list[str]:
     keys = [k for k in _UNMODELLED_SUBNET_KEYS if k in entry]
     keys += sorted(k for k in entry if k.startswith("ddns-") and k != "ddns-send-updates")
     return keys
+
+
+# Kea's valid-lifetime when a configuration sets none.
+_KEA_DEFAULT_LEASE = 7200
 
 
 class KeaImportError(ValueError):
@@ -277,9 +282,10 @@ def _parse_subnet(
     *,
     address_family: str,
     global_options: dict[str, Any],
-    global_lease_time: int,
+    global_lease_time: int | None,
     global_ddns: bool,
     warnings: list[str],
+    unstated: list[str],
 ) -> ImportedScope | None:
     cidr = entry.get("subnet")
     if not cidr or not isinstance(cidr, str):
@@ -375,7 +381,10 @@ def _parse_subnet(
             "set it up by hand after the import."
         )
 
-    lease_time = int(entry.get("valid-lifetime") or global_lease_time or 86400)
+    stated_lease = entry.get("valid-lifetime") or global_lease_time
+    lease_time = int(stated_lease or _KEA_DEFAULT_LEASE)
+    if not stated_lease:
+        unstated.append(canonical)
     min_lt = entry.get("min-valid-lifetime")
     max_lt = entry.get("max-valid-lifetime")
     ddns_enabled = bool(entry.get("ddns-send-updates", global_ddns))
@@ -500,13 +509,15 @@ def parse_kea_config(data: bytes) -> ImportPreview:
     unsupported: list[str] = []
     scopes: list[ImportedScope] = []
     client_classes: list[ImportedClientClass] = []
+    # Subnets the file gives no lease time, named in one warning.
+    unstated: list[str] = []
 
     for wrapper, subnet_key, af in (("Dhcp4", "subnet4", "ipv4"), ("Dhcp6", "subnet6", "ipv6")):
         block = _dhcp_block(obj, wrapper, subnet_key)
         if block is None:
             continue
         global_options = _parse_option_data(block.get("option-data"), address_family=af)
-        global_lease_time = int(block.get("valid-lifetime") or 86400)
+        global_lease_time = int(block.get("valid-lifetime") or 0) or None
         global_ddns = bool(block.get("ddns-send-updates", False))
         if global_options:
             warnings.append(
@@ -563,6 +574,7 @@ def parse_kea_config(data: bytes) -> ImportPreview:
                 global_lease_time=global_lease_time,
                 global_ddns=global_ddns,
                 warnings=warnings,
+                unstated=unstated,
             )
             if scope is not None:
                 scopes.append(scope)
@@ -572,6 +584,10 @@ def parse_kea_config(data: bytes) -> ImportPreview:
                 unsupported.append(note)
 
     client_classes = _merge_family_twins(client_classes)
+    if unstated:
+        warnings.append(
+            default_lease_warning("valid-lifetime", unstated, _KEA_DEFAULT_LEASE, "Kea's")
+        )
 
     if not scopes and not client_classes:
         raise KeaImportError(

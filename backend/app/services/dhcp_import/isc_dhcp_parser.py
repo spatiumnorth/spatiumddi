@@ -38,6 +38,7 @@ from .canonical import (
     ImportedReservation,
     ImportedScope,
     ImportPreview,
+    default_lease_warning,
     pool_problem,
 )
 from .options import coerce_option_value, isc_option_to_canonical, normalise_mac
@@ -212,11 +213,11 @@ def _parse_options_and_leases(
             name = isc_option_to_canonical(st.parts[1].value)
             options[name] = _value_tokens(st.parts, 2)
         elif kw == "default-lease-time" and len(st.parts) >= 2:
-            lease_time = _safe_int(st.parts[1].value, lease_time)
+            lease_time = _lease_seconds(st.parts[1].value, lease_time)
         elif kw == "max-lease-time" and len(st.parts) >= 2:
-            max_lt = _safe_int(st.parts[1].value, max_lt)
+            max_lt = _lease_seconds(st.parts[1].value, max_lt)
         elif kw == "min-lease-time" and len(st.parts) >= 2:
-            min_lt = _safe_int(st.parts[1].value, min_lt)
+            min_lt = _lease_seconds(st.parts[1].value, min_lt)
         elif kw == "next-server":
             warnings.append(
                 "'next-server' (PXE boot server) not auto-imported — wire it via a PXE profile "
@@ -227,7 +228,16 @@ def _parse_options_and_leases(
     return options, lease_time, min_lt, max_lt, warnings
 
 
-def _safe_int(value: str, fallback: int | None) -> int | None:
+def _block_lease(stmts: list[_Stmt], inherited: int | None) -> int | None:
+    """The default-lease-time in force inside a shared-network or group."""
+    return _parse_options_and_leases(stmts)[1] or inherited
+
+
+def _lease_seconds(value: str, fallback: int | None) -> int | None:
+    # ``infinite`` is a lease without end, not a statement to skip (#6674);
+    # the commit's lease-time check says what it is stored as.
+    if value.lower() == "infinite":
+        return -1
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -353,11 +363,16 @@ def _subnet_cidr(st: _Stmt) -> str | None:
     return None
 
 
+# dhcpd.conf(5): the lease time of a file that sets no default-lease-time.
+_DHCPD_DEFAULT_LEASE = 43200
+
+
 def _build_scope(
     st: _Stmt,
     *,
     inherited_options: dict[str, Any],
     inherited_lease: int | None,
+    unstated: list[str],
 ) -> tuple[ImportedScope | None, list[ImportedReservation]]:
     cidr = _subnet_cidr(st)
     if cidr is None:
@@ -384,11 +399,15 @@ def _build_scope(
 
     af = "ipv6" if st.keyword == "subnet6" else "ipv4"
     merged_options = {**inherited_options, **options}
+    lease = lease_time or inherited_lease
+    if not lease:
+        lease = _DHCPD_DEFAULT_LEASE
+        unstated.append(cidr)
     return (
         ImportedScope(
             subnet_cidr=cidr,
             address_family=af,
-            lease_time=lease_time or inherited_lease or 86400,
+            lease_time=lease,
             min_lease_time=min_lt,
             max_lease_time=max_lt,
             options=merged_options,
@@ -449,17 +468,21 @@ def parse_isc_config(data: bytes) -> ImportPreview:
     global_hosts: list[ImportedReservation] = []
     warnings: list[str] = []
     unsupported: list[str] = []
+    # Subnets the file gives no lease time, named in one warning.
+    unstated: list[str] = []
 
     # Global defaults (top-level options + lease times) become the base
     # every subnet inherits.
     g_options, g_lease, _, _, g_warn = _parse_options_and_leases(stmts)
     warnings.extend(g_warn)
 
-    def _walk(container: list[_Stmt], depth_label: str | None) -> None:
+    def _walk(container: list[_Stmt], depth_label: str | None, lease: int | None) -> None:
         for st in container:
             kw = st.keyword
             if kw in ("subnet", "subnet6"):
-                scope, _ = _build_scope(st, inherited_options=g_options, inherited_lease=g_lease)
+                scope, _ = _build_scope(
+                    st, inherited_options=g_options, inherited_lease=lease, unstated=unstated
+                )
                 if scope is not None:
                     scopes.append(scope)
                 else:
@@ -468,9 +491,11 @@ def parse_isc_config(data: bytes) -> ImportPreview:
                 warnings.append(
                     "'shared-network' grouping flattened — member subnets imported individually."
                 )
-                _walk(st.children, "shared-network")
+                # A member without its own default-lease-time takes the
+                # block's, so it is not one the file states none for (#6674).
+                _walk(st.children, "shared-network", _block_lease(st.children, lease))
             elif kw == "group" and st.children is not None:
-                _walk(st.children, "group")
+                _walk(st.children, "group", _block_lease(st.children, lease))
             elif kw == "host":
                 res, ip = _parse_host(st)
                 if res is not None:
@@ -484,7 +509,7 @@ def parse_isc_config(data: bytes) -> ImportPreview:
             elif kw in _UNSUPPORTED_KEYWORDS:
                 unsupported.append(_UNSUPPORTED_KEYWORDS[kw])
 
-    _walk(stmts, None)
+    _walk(stmts, None, g_lease)
 
     # Attach global host reservations to the subnet whose CIDR contains
     # the fixed-address.
@@ -513,6 +538,11 @@ def parse_isc_config(data: bytes) -> ImportPreview:
         warnings.append(
             f"{unattached} global host reservation(s) couldn't be matched to an imported subnet "
             "(no containing subnet, or a non-IP fixed-address) — skipped."
+        )
+
+    if unstated:
+        warnings.append(
+            default_lease_warning("default-lease-time", unstated, _DHCPD_DEFAULT_LEASE, "dhcpd's")
         )
 
     if not scopes and not client_classes:
