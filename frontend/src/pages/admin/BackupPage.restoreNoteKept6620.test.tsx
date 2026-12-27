@@ -2,13 +2,17 @@
  * @vitest-environment jsdom
  *
  * A restore that answers has still ended the session: the sign-in note has to
- * survive the answer (#6620), unless no session was touched.
+ * survive the answer (#6620), unless no session was touched. After an
+ * Exclude-secrets archive it says that no password is left (#6695).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   hasRestoreInFlight,
+  markRestoreInFlight,
+  restoreClearedPasswords,
+  settleRestoreNote,
 } from "@/lib/restoreInFlight";
 
 const previewManifest = vi.fn();
@@ -95,10 +99,23 @@ describe("restore sign-in note after the answer (#6620)", () => {
   it("is kept when the restore ended the sessions", async () => {
     await restoreAnswering(1);
     expect(hasRestoreInFlight()).toBe(true);
+    expect(restoreClearedPasswords()).toBe(false);
   });
 
   it("is cleared when the restore left the sessions alone", async () => {
     await restoreAnswering(null);
     expect(hasRestoreInFlight()).toBe(false);
+  });
+});
+
+describe("restore sign-in note of an Exclude-secrets archive (#6695)", () => {
+  it("records that the passwords are gone, until the next restore", () => {
+    settleRestoreNote({
+      sessions_ended: 1,
+      manifest: { secrets_excluded: true },
+    });
+    expect(restoreClearedPasswords()).toBe(true);
+    markRestoreInFlight();
+    expect(restoreClearedPasswords()).toBe(false);
   });
 });

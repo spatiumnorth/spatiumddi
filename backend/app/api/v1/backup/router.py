@@ -286,7 +286,19 @@ def _restore_note(outcome: Any) -> str:
     """The operator-facing summary line(s) of a restore outcome."""
     migration = outcome.migration
     rewrap = outcome.rewrap
-    if rewrap is None or rewrap.same_install:
+    # An Exclude-secrets archive cleared every password, so none of the
+    # "credentials are usable, sign in again" wording holds for it (#6695).
+    excluded = bool(outcome.manifest.get("secrets_excluded"))
+    if excluded:
+        note = (
+            "Restore complete. The archive was made with Exclude secrets and held no "
+            "credentials: every local password and API token is cleared, so no local "
+            "user can sign in until a password is reset by hand (Resetting the admin "
+            "password in docs/TROUBLESHOOTING.md; on an appliance or Helm install run "
+            "it inside the api container or pod). Then enter the credentials of "
+            "integrations and auth providers again."
+        )
+    elif rewrap is None or rewrap.same_install:
         note = (
             "Restore complete. Source archive came from this install — " "no key rewrap was needed."
         )
@@ -350,7 +362,9 @@ def _restore_note(outcome: Any) -> str:
         note += f" Schema-version skew check skipped: {migration.error or 'unknown reason'}."
 
     if outcome.sessions_ended is not None and outcome.sessions_ended >= 0:
-        note += " Every session was ended; sign in again."
+        note += (
+            " Every session was ended." if excluded else " Every session was ended; sign in again."
+        )
 
     if outcome.pre_restore_path is None:
         note += (

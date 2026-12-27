@@ -14,8 +14,12 @@ export const RESTORE_IN_FLIGHT_KEY = "spatium.restoreInFlight";
 
 export const RESTORE_NOTE_TTL_MS = 10 * 60 * 1000;
 
+/** Set beside the note when the restored archive held no passwords (#6695). */
+export const RESTORE_NO_PASSWORDS_KEY = "spatium.restoreNoPasswords";
+
 export function markRestoreInFlight(): void {
   try {
+    sessionStorage.removeItem(RESTORE_NO_PASSWORDS_KEY);
     sessionStorage.setItem(RESTORE_IN_FLIGHT_KEY, String(Date.now()));
   } catch {
     // storage blocked: the sign-in page just loses its explanation.
@@ -39,6 +43,7 @@ export function hasRestoreInFlight(): boolean {
 
 export function clearRestoreInFlight(): void {
   try {
+    sessionStorage.removeItem(RESTORE_NO_PASSWORDS_KEY);
     sessionStorage.removeItem(RESTORE_IN_FLIGHT_KEY);
   } catch {
     // nothing to clear.
@@ -50,10 +55,29 @@ export function clearRestoreInFlight(): void {
  *  left the sessions alone (``sessions_ended`` null) takes it away. */
 export function settleRestoreNote(outcome: {
   sessions_ended?: number | null;
+  manifest?: { secrets_excluded?: boolean };
 }): void {
   if (outcome.sessions_ended == null) {
     clearRestoreInFlight();
     return;
   }
   markRestoreInFlight();
+  if (!outcome.manifest?.secrets_excluded) return;
+  try {
+    sessionStorage.setItem(RESTORE_NO_PASSWORDS_KEY, "1");
+  } catch {
+    // storage blocked: as above.
+  }
+}
+
+/** True when a fresh note is of a restore that cleared every password. */
+export function restoreClearedPasswords(): boolean {
+  try {
+    return (
+      hasRestoreInFlight() &&
+      sessionStorage.getItem(RESTORE_NO_PASSWORDS_KEY) !== null
+    );
+  } catch {
+    return false;
+  }
 }
