@@ -186,17 +186,40 @@ mkdir -p "$KUBECONFORM_CACHE"
 # Word-split on purpose (simple flags only).
 POSTURE_ARGS=""
 
-# A custom resource is looked up in the default location first, and that 404 is
-# never cached, so every run still asks GitHub raw and now and then gets an
-# error back. Only such a download failure is tried again; a finding is not.
-schema_check() { # file
+# kubeconform asks the schema locations in turn, and a "not found" is never
+# cached: with both locations given, every custom resource asks GitHub raw again
+# on every run, cache or not. So a render is split by API group and each half
+# asks only the location that has it. The split copies the text, so -strict
+# still sees a repeated key.
+split_by_group() { # file builtin-out custom-out
+    python3 - "$@" <<'PY'
+import re
+import sys
+
+source, builtin, custom = sys.argv[1:]
+halves = {builtin: [], custom: []}
+for doc in re.split(r"(?m)^---.*\n", open(source, encoding="utf-8").read()):
+    found = re.search(r"(?m)^apiVersion:\s*[\"']?([^\s\"']+)", doc)
+    group = found.group(1).rpartition("/")[0] if found else ""
+    # Kubernetes' own groups: "", apps, batch, ... and *.k8s.io. A document
+    # without an apiVersion goes there too, and is refused.
+    own = "." not in group or group.endswith(".k8s.io")
+    halves[builtin if own else custom].append(doc)
+for path, docs in halves.items():
+    with open(path, "w", encoding="utf-8") as out:
+        out.write("---\n".join(["", *docs]))
+PY
+}
+
+# A download can still fail when a schema is not in the cache yet. Only such a
+# failure is tried again; a finding is not.
+schema_check_half() { # file schema-location
     local out rc try
     for try in 1 2 3; do
         rc=0
         out="$(kubeconform -strict -summary \
             -kubernetes-version "$K8S_VERSION" \
-            -schema-location default \
-            -schema-location "$CRD_SCHEMAS" \
+            -schema-location "$2" \
             -skip CustomResourceDefinition,Route,SecurityContextConstraints \
             -cache "$KUBECONFORM_CACHE" \
             "$1" 2>&1)" || rc=$?
@@ -206,6 +229,18 @@ schema_check() { # file
         sleep $((try * 10))
     done
     printf '%s\n' "$out"
+    return "$rc"
+}
+
+schema_check() { # file
+    local name dir="$OUT/.by-group" rc=0
+    name="$(basename "$1" .yaml)"
+    mkdir -p "$dir"
+    split_by_group "$1" "$dir/$name.builtin.yaml" "$dir/$name.custom.yaml" || return 1
+    schema_check_half "$dir/$name.builtin.yaml" default || rc=1
+    if grep -q '^kind:' "$dir/$name.custom.yaml"; then
+        schema_check_half "$dir/$name.custom.yaml" "$CRD_SCHEMAS" || rc=1
+    fi
     return "$rc"
 }
 
@@ -1976,6 +2011,106 @@ for d in yaml.safe_load_all(open(sys.argv[1])):
 if not seen:
     sys.exit("   FAIL: no dns-bind9 container rendered")
 print("   ok: startup and readiness probe values of 0 rendered as 0")
+PYEOF
+
+# #6101 — a 0 is rendered as 0 by the umbrella chart too, not replaced by the
+# default. Not through render(): a zero budget or grace period is nobody's
+# recommended posture.
+echo "── values of 0 are kept (umbrella, #6101)"
+cat > "$OUT/zero-values.yaml" <<'YAMLEOF'
+beat: {fastRescheduleSeconds: 0}
+worker: {terminationGracePeriodSeconds: 0}
+migrate: {ttlSecondsAfterFinished: 0}
+dnsAgents:
+  enabled: true
+  servers:
+    - {name: none-down, replicas: 2, podDisruptionBudget: {enabled: true, maxUnavailable: 0}}
+    - {name: all-down, replicas: 2, podDisruptionBudget: {enabled: true, minAvailable: 0}}
+YAMLEOF
+helm template zero "$UMBRELLA" --kube-version "$K8S_VERSION" -f "$OUT/zero-values.yaml" \
+    > "$OUT/umbrella-zero.yaml" || failures=$((failures + 1))
+python3 - "$OUT/umbrella-zero.yaml" <<'PYEOF' || failures=$((failures + 1))
+import sys, yaml
+got = {}
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if not d:
+        continue
+    kind, name, spec = d["kind"], d["metadata"]["name"], d.get("spec") or {}
+    if kind == "Job" and "-migrate-" in name:
+        got["migrate ttl"] = spec.get("ttlSecondsAfterFinished")
+    if kind == "Deployment" and name.endswith("-worker"):
+        got["worker grace"] = spec["template"]["spec"].get("terminationGracePeriodSeconds")
+    if kind == "Deployment" and name.endswith("-beat"):
+        got["beat tolerations"] = sorted(
+            t["tolerationSeconds"]
+            for t in spec["template"]["spec"]["tolerations"]
+            if "tolerationSeconds" in t
+        )
+    if kind == "PodDisruptionBudget" and name.endswith(("none-down", "all-down")):
+        key = "dns " + name.rsplit("-", 2)[-2] + "-down"
+        got[key] = {k: v for k, v in spec.items() if k != "selector"}
+want = {
+    "migrate ttl": 0,
+    "worker grace": 0,
+    "beat tolerations": [0, 0],
+    "dns none-down": {"maxUnavailable": 0},
+    "dns all-down": {"minAvailable": 0},
+}
+if got != want:
+    sys.exit(f"   FAIL: values set to 0 rendered as {got}, wanted {want}")
+print("   ok: umbrella values of 0 rendered as 0")
+PYEOF
+
+# ... and a null or "" is the default. An empty ``maxUnavailable:`` is a budget
+# that allows no eviction, so a node drain never ends.
+echo "── empty values take the default (umbrella, #6101)"
+cat > "$OUT/empty-values.yaml" <<'YAMLEOF'
+beat: {fastRescheduleSeconds: ""}
+worker: {terminationGracePeriodSeconds: ""}
+migrate: {ttlSecondsAfterFinished: ""}
+dnsAgents:
+  enabled: true
+  servers:
+    - name: ns
+      replicas: 2
+      podDisruptionBudget: {enabled: true, maxUnavailable: null}
+      startupProbe: {failureThreshold: null}
+YAMLEOF
+helm template empty "$UMBRELLA" --kube-version "$K8S_VERSION" -f "$OUT/empty-values.yaml" \
+    > "$OUT/umbrella-empty.yaml" || failures=$((failures + 1))
+python3 - "$OUT/umbrella-empty.yaml" <<'PYEOF' || failures=$((failures + 1))
+import sys, yaml
+got = {}
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if not d:
+        continue
+    kind, name, spec = d["kind"], d["metadata"]["name"], d.get("spec") or {}
+    if kind == "Job" and "-migrate-" in name:
+        got["migrate ttl"] = spec.get("ttlSecondsAfterFinished")
+    if kind == "Deployment" and name.endswith("-worker"):
+        got["worker grace"] = spec["template"]["spec"].get("terminationGracePeriodSeconds")
+    if kind == "Deployment" and name.endswith("-beat"):
+        got["beat tolerations"] = sorted(
+            str(t["tolerationSeconds"])
+            for t in spec["template"]["spec"]["tolerations"]
+            if "tolerationSeconds" in t
+        )
+    if kind == "PodDisruptionBudget" and name.endswith("-ns"):
+        got["pdb ns"] = spec.get("maxUnavailable")
+    if kind == "StatefulSet" and name.endswith("-ns"):
+        for c in spec["template"]["spec"]["containers"]:
+            if "startupProbe" in c:
+                got["startup"] = c["startupProbe"].get("failureThreshold")
+want = {
+    "migrate ttl": 600,
+    "worker grace": 90,
+    "beat tolerations": ["30", "30"],
+    "pdb ns": 1,
+    "startup": 360,
+}
+if got != want:
+    sys.exit(f"   FAIL: empty values rendered as {got}, wanted {want}")
+print("   ok: umbrella null and empty values rendered as the defaults")
 PYEOF
 
 # #992 — the two release shapes this chart is ACTUALLY installed as, on every

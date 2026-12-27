@@ -33,6 +33,7 @@ from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dhcp.static_ipam import (
     detach_ipam_for_static,
     publish_handover_ddns,
+    settle_moved_reservation,
     static_aliases,
     static_hostname_cname_error,
     static_hostname_zone_error,
@@ -300,7 +301,7 @@ async def create_static(
     )
     db.add(st)
     await db.flush()
-    await push_static_change(db, st, action="create")
+    removed = await push_static_change(db, st, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
     notes: list[str] = []
     await upsert_ipam_for_static(
@@ -311,6 +312,7 @@ async def create_static(
         warnings=notes,
         asked=requested_of_new(st),
     )
+    notes += await settle_moved_reservation(db, scope, st, removed, user=user)
     await _recount_subnet(db, scope.subnet_id)
     write_audit(
         db,
@@ -399,7 +401,7 @@ async def update_static(
         # Nothing differs from what is stored: no push, no IPAM / DNS write.
         await db.refresh(st)
         return st
-    await push_static_change(db, st, action="update", prev_mac=prev_mac, prev_ip=prev_ip)
+    removed = await push_static_change(db, st, action="update", prev_mac=prev_mac, prev_ip=prev_ip)
     collect_wake(dhcp_group_channel(scope.group_id))
     notes: list[str] = []
     await upsert_ipam_for_static(
@@ -411,6 +413,7 @@ async def update_static(
         warnings=notes,
         asked=requested_labels(changes),
     )
+    notes += await settle_moved_reservation(db, scope, st, removed, user=user)
     await _recount_subnet(db, scope.subnet_id)
     write_audit(
         db,

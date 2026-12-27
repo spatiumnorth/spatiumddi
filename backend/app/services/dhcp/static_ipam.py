@@ -51,8 +51,8 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from typing import Any, cast
 
@@ -2279,7 +2279,8 @@ class IPAMStaticSync:
     the row itself is *not* an error, so callers surface it as a warning
     rather than failing the IPAM write. ``notice`` says what was changed on the
     reservation (or, through it, on the address) beyond what the caller asked
-    for (#6120).
+    for (#6120). ``conflict`` marks a refusal because another reservation
+    already holds the address or the device (#6482).
     """
 
     static: DHCPStaticAssignment | None = None
@@ -2287,6 +2288,7 @@ class IPAMStaticSync:
     action: str | None = None
     warning: str | None = None
     notice: str | None = None
+    conflict: bool = False
 
 
 async def candidate_scopes_for_ipam_row(db: AsyncSession, row: IPAddress) -> list[DHCPScope]:
@@ -2857,12 +2859,15 @@ async def sync_static_for_ipam_row(
         linked.hostname = (row.hostname or "").strip()
         linked.description = effective_description
         await db.flush()
+        removed: list[str] = []
         if changed:
-            await push_static_change(
+            removed = await push_static_change(
                 db, linked, action="update", prev_mac=prev_mac, prev_ip=prev_ip
             )
             collect_wake(dhcp_group_channel(scope.group_id))
         await upsert_ipam_for_static(db, scope, linked, action="update", user=acting_user)
+        moved = await settle_moved_reservation(db, scope, linked, removed, user=acting_user)
+        notice = " ".join(filter(None, [notice, *moved])) or None
         _audit_static_change(
             db,
             acting_user,
@@ -2950,6 +2955,7 @@ async def sync_static_for_ipam_row(
             )
         return IPAMStaticSync(
             scope=scope,
+            conflict=True,
             warning=(
                 f"A conflicting DHCP reservation already exists on this scope for "
                 f"{row.address} / {mac or duid}; no reservation was created."
@@ -2959,6 +2965,7 @@ async def sync_static_for_ipam_row(
     if clash is not None:
         return IPAMStaticSync(
             scope=scope,
+            conflict=True,
             warning=await _mac_clash_warning(db, mac, clash, acting_user),
         )
 
@@ -2974,9 +2981,10 @@ async def sync_static_for_ipam_row(
     )
     db.add(st)
     await db.flush()
-    await push_static_change(db, st, action="create")
+    removed = await push_static_change(db, st, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
     await upsert_ipam_for_static(db, scope, st, action="create", user=acting_user)
+    moved = await settle_moved_reservation(db, scope, st, removed, user=acting_user)
     _audit_static_change(
         db,
         acting_user,
@@ -2986,7 +2994,97 @@ async def sync_static_for_ipam_row(
         ip=str(st.ip_address),
         new_value=_static_audit_value(st, scope.id, row),
     )
-    return IPAMStaticSync(static=st, scope=scope, action="create")
+    return IPAMStaticSync(static=st, scope=scope, action="create", notice=" ".join(moved) or None)
+
+
+async def settle_moved_reservation(
+    db: AsyncSession,
+    scope: DHCPScope,
+    st: DHCPStaticAssignment,
+    removed: Sequence[str],
+    *,
+    user: User | None,
+) -> list[str]:
+    """Say which reservations a Windows write removed, and free their rows (#6481).
+
+    ``removed`` is what ``push_static_change`` returned. An address in IPAM that
+    still reads ``static_dhcp`` for this device, with no reservation behind it
+    any more, becomes ``allocated``. Returns one warning per address.
+    """
+    mac = str(st.mac_address or "").lower()
+    warnings: list[str] = []
+    for address in removed:
+        warning = (
+            f"Windows DHCP held a reservation for this device at {address}; it was removed, "
+            "because Windows keeps one reservation per device in a scope."
+        )
+        row = (
+            await db.execute(
+                select(IPAddress).where(
+                    IPAddress.subnet_id == scope.subnet_id, IPAddress.address == address
+                )
+            )
+        ).scalar_one_or_none()
+        if (
+            row is not None
+            and row.status == "static_dhcp"
+            and str(row.mac_address or "").lower() == mac
+            and not await address_has_reservation(db, row)
+        ):
+            before = _mirror_audit_view(row)
+            row.status = "allocated"
+            row.static_assignment_id = None
+            db.add(_audit_mirror(user, "update", row, old=before, new=_mirror_audit_view(row)))
+            warning += " The address is now stored as allocated."
+        warnings.append(warning)
+    if warnings:
+        await db.flush()
+    return warnings
+
+
+async def address_has_reservation(db: AsyncSession, row: IPAddress) -> bool:
+    """Whether a live reservation of the row's subnet holds its address."""
+    found = await db.execute(
+        select(DHCPStaticAssignment.id)
+        .join(DHCPScope, DHCPStaticAssignment.scope_id == DHCPScope.id)
+        .where(
+            DHCPScope.subnet_id == row.subnet_id,
+            DHCPStaticAssignment.ip_address == str(row.address),
+        )
+        .limit(1)
+    )
+    return found.first() is not None
+
+
+async def settle_refused_reservation(
+    db: AsyncSession,
+    row: IPAddress,
+    sync: IPAMStaticSync,
+    *,
+    was: AddressState | None = None,
+    reserved_until: datetime | None = None,
+) -> IPAMStaticSync:
+    """Do not leave a saved address ``static_dhcp`` when its reservation was refused (#6482).
+
+    ``sync`` is what :func:`sync_static_for_ipam_row` answered for ``row``. After
+    a conflict no reservation stands behind the row, so it goes back to the
+    status it had before the save (``was``; ``None`` for a new address), else
+    ``allocated``. What the caller typed stays. A row that already read
+    ``static_dhcp`` changes unasked, so that is said as a ``notice`` (#6120).
+    """
+    if not sync.conflict or row.status != "static_dhcp" or await address_has_reservation(db, row):
+        return sync
+    kept = "allocated"
+    if was is not None and was.status not in ("static_dhcp", "available", "orphan"):
+        kept = was.status
+    row.status = kept
+    if kept == "reserved":
+        row.reserved_until = reserved_until
+    await db.flush()
+    warning = f"{sync.warning} The address is stored as {kept}."
+    if was is not None and was.status == "static_dhcp":
+        return replace(sync, warning=None, notice=warning)
+    return replace(sync, warning=warning)
 
 
 async def _mac_clash_warning(

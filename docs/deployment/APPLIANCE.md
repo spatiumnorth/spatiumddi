@@ -935,6 +935,11 @@ node that never will). The check exists because the leaving node removes its
 member through its own etcd, whose view of the other members can be stale:
 with a member powered off, that removal can cost the survivors their quorum.
 
+A demote also moves the Redis master first when it runs on a node that leaves
+(#1860): Sentinel hands it to a node that stays while every Sentinel is still up
+to agree. That takes about ten seconds. If the master is not on a node that stays
+after 30 seconds, the demote is refused (409) and nothing has changed.
+
 Once a multi-node control plane exists, the **Control plane** table
 surfaces a dismissible amber banner prompting the operator to configure a
 VIP if none is set yet (a single-node-IP URL is a latent SPOF for every
@@ -1635,6 +1640,21 @@ cannot be authored away by a rule, and no rule may `drop` 22). The ssh/22 half
 of that floor *can* be source-scoped, but only by the separate `ssh_lockdown`
 setting ([#1009](https://github.com/spatiumnorth/spatiumddi/issues/1009)) — a
 deliberate act with its own guards, never a consequence of a firewall rule.
+
+**What a rule's source matches.** `any` is every address, of both families
+unless the rule names one. `cidr` and `alias` are the listed networks. `mgmt` is
+the network of each address on the node's primary interface (the interfaces with
+a default route when the install names none, as with DHCP on any port),
+link-local excluded. It is read from the inventory the node reports, and it is as
+wide as the prefix the node holds: a `/32` or `/128` address, which DHCPv6 and
+some providers hand out, matches only the node itself. `vip` is the control plane
+VIP as one host address: it matches traffic sent **from** the VIP, not traffic
+sent to it. `cluster_peers`, `pod_cidr`, `service_cidr`, `kubeapi` and `kubelet`
+come from the cluster. A source that has no address on a node renders **no line**
+there, for `accept` and for `drop`; **Preview changes**, **Effective render** and
+`find_firewall_effective` name the rule and say why. This is how fleet and
+per-appliance rules render. In a role policy other than the built-in
+control-plane one, only an `any` accept rule opens a port, for both families.
 
 **Appliance → Firewall tab.** A **left sub-nav** (#404 — was top sub-tabs) over
 five sections: **Policies** (fleet/role/appliance list + rule editor, with the

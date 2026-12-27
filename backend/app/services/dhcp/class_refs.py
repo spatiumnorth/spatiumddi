@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Iterable
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -65,6 +66,17 @@ def reserved_name_reason(name: str) -> str | None:
     if _GENERATED_RE.match(name) or _GENERATED_BOOT_RE.match(name):
         return f"'{name}' is a name generated for a PXE / phone profile"
     return None
+
+
+def is_device_policy_tagged(option_data: dict[str, Any]) -> bool:
+    """True for a Kea ``option-data`` entry tagged for device policies only
+    (#6540), which no other client of the subnet is given."""
+    tags = option_data.get("client-classes")
+    return (
+        isinstance(tags, list)
+        and bool(tags)
+        and all(str(t).startswith(_DEVICE_POLICY_PREFIX) for t in tags)
+    )
 
 
 def is_generated(name: str) -> bool:

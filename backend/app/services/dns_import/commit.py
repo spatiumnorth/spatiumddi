@@ -16,7 +16,6 @@ partial-success state cleanly.
 
 from __future__ import annotations
 
-import ipaddress
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -26,6 +25,7 @@ import structlog
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.address_text import parse_address
 from app.core.dns_names import contains_control_chars, primary_ns_error, structured_rdata_error
 from app.drivers.dns import is_agentless
 from app.models.audit import AuditLog
@@ -226,6 +226,11 @@ async def _build_records_for_zone(
                 "in the record name or value"
             )
             continue
+        if r.record_type.upper() in ("A", "AAAA") and "%" in r.value:
+            skipped.append(
+                f"{r.name or '@'} {r.record_type}: dropped — an address with a zone " "index (%...)"
+            )
+            continue
         # #2502 — rdata the agent would write verbatim and BIND would refuse
         # is dropped here, not stored: one such row quarantines the server's
         # whole config bundle.
@@ -273,7 +278,7 @@ def _is_master(entry: str) -> bool:
     """``ip`` or ``ip@port``, the shapes the zone API stores."""
     host, sep, port = entry.partition("@")
     try:
-        ipaddress.ip_address(host)
+        parse_address(host, zone_ok=True)
     except ValueError:
         return False
     return not sep or (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535)

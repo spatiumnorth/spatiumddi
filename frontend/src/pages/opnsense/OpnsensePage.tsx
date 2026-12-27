@@ -38,6 +38,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // Steps an operator follows in the OPNsense web UI to mint a read-only
@@ -466,20 +467,21 @@ function RouterModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<OPNsenseTestResult | null>(null);
+  const testBody = {
+    router_id: router?.id,
+    host: host || undefined,
+    port,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    api_key: apiKey || undefined,
+    api_secret: apiSecret || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<OPNsenseTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      opnsenseApi.testConnection({
-        router_id: router?.id,
-        host: host || undefined,
-        port,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        api_key: apiKey || undefined,
-        api_secret: apiSecret || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => opnsenseApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
