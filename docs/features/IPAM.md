@@ -1442,9 +1442,12 @@ tenant. With one space per VRF / section, those previews also warn when a tenant
 of one of the names: the import does not write into it and does not match the rows in it.
 
 What a tenant user cannot do in phase 1: assign DNS or DHCP server groups to IPAM rows,
-use the NAT and IPAM template catalogues, the DNS-sync and reverse-zone routes, the
+use the NAT and IPAM template catalogues, DNS aliases (through the alias routes or the
+`aliases` field of an address create and Next available), the DNS-sync and reverse-zone routes, the
 effective DNS / DHCP views, discovery and WoL, or the vendor rollups (they join install-wide
-leases). Those routes answer `403`. Spaces and tenants are managed under Administration →
+leases). Those routes answer `403`. A subnet a tenant user creates or resizes makes no new
+reverse zones either; an operator creates them, for example with the reverse-zone backfill
+(see [DNS.md](DNS.md)). Spaces and tenants are managed under Administration →
 Tenants (superadmin); the tenant is shown as a badge beside the space in the tree. See
 [AUTH.md](AUTH.md#tenants-and-tenant-users-4263) and
 [PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263).

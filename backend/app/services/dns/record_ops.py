@@ -1621,6 +1621,20 @@ def note_zone_provision(db: AsyncSession, zone_id: uuid.UUID) -> None:
     db.sync_session.info.setdefault(_ZONE_PROVISIONS_KEY, set()).add(zone_id)
 
 
+# A tenant user's write that left a subnet without a reverse zone for part of
+# its range: it creates none (``ensure_reverse_zones_for_subnet``).
+_REVERSE_ZONE_WITHHELD_KEY = "spatium_reverse_zone_withheld"
+REVERSE_ZONE_WITHHELD_WARNING = (
+    "Reverse DNS is not set up for all of this network, so some of its addresses "
+    "get no PTR record. A tenant user's subnet does not create reverse zones; ask "
+    "an administrator to set up reverse DNS for it."
+)
+
+
+def note_reverse_zone_withheld(db: AsyncSession) -> None:
+    db.sync_session.info[_REVERSE_ZONE_WITHHELD_KEY] = True
+
+
 def zone_not_on_server_message(zone: DNSZone, *, with_answer: bool) -> str | None:
     """One sentence for a zone that is waiting for its provider create, or None
     when there is nothing to say.
@@ -1673,11 +1687,14 @@ def zone_not_on_server_messages(zones: Sequence[DNSZone], user: User | None) -> 
 
 
 async def zone_provision_warnings(db: AsyncSession, user: User | None) -> list[str]:
-    """What the caller of this request has to be told about the zones it needed
-    on an agentless server. Call AFTER the commit: the create runs from it."""
+    """What the caller of this request has to be told about the zones it
+    needed: one it may not create, and those an agentless server does not have
+    yet. Call AFTER the commit: the create runs from it."""
+    withheld = db.sync_session.info.pop(_REVERSE_ZONE_WITHHELD_KEY, False)
+    notes = [REVERSE_ZONE_WITHHELD_WARNING] if withheld else []
     ids = db.sync_session.info.get(_ZONE_PROVISIONS_KEY)
     if not ids:
-        return []
+        return notes
     zones = (
         (
             await db.execute(
@@ -1689,7 +1706,7 @@ async def zone_provision_warnings(db: AsyncSession, user: User | None) -> list[s
         .scalars()
         .all()
     )
-    return zone_not_on_server_messages(zones, user)
+    return notes + zone_not_on_server_messages(zones, user)
 
 
 async def _ensure_pending_zones_for_ops(

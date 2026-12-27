@@ -56,6 +56,7 @@ from app.services.dns.record_identity import (
 )
 from app.services.integration_ownership import dns_record_owned_elsewhere
 from app.services.ipam.zone_binding import stored_uuid_list, stored_zone_uuid
+from app.services.tenancy import every_tenant
 
 logger = structlog.get_logger(__name__)
 
@@ -519,11 +520,14 @@ async def load_reverse_candidates(
     # widen the search once an ancestor's settings have taken over.
     wide_groups = stored_uuid_list(group_ids) or own_groups
     if wide_groups:
-        rows = await db.execute(
-            select(DNSZone, Subnet.space_id, Subnet.network)
-            .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
-            .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
-        )
+        # The owner's space and network, whoever asks (#844): through a
+        # tenant's filter another tenant's zone would read as ownerless.
+        with every_tenant(db):
+            rows = await db.execute(
+                select(DNSZone, Subnet.space_id, Subnet.network)
+                .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
+                .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
+            )
         for z, space_id, network in rows.all():
             out[z.id] = ReverseCandidate(z, space_id, network, True)
     return list(out.values())
