@@ -53,6 +53,10 @@ async def test_a_moved_address_asks_for_the_user_name(
         assert "re-enter username" in r.json()["detail"]
     assert (await client.get(url, headers=h)).json()["port"] == 443
 
+    r = await client.put(url, headers=h, json={"port": 8443})
+    assert r.status_code == 422, r.text
+    assert "re-enter username and password in" in r.json()["detail"]
+
     # With both halves of the login the move goes through, both ways.
     both = {"port": 8443, "username": "svc2", "password": "pw2"}
     r = await client.post(_TEST, headers=h, json={"controller_id": cid, **both})
