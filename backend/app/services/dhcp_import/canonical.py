@@ -181,10 +181,12 @@ class ScopeConflict:
     # What ``overwrite`` would do to the addresses of the existing scope's
     # reservations (#6000): delete them, keep them (something hangs off them,
     # or the file reserves the address again for the same MAC, #6078),
-    # or free them and deactivate their E911 binding (#3964).
+    # or free them and deactivate their E911 binding (#3964), or give them
+    # back to what they were before the reservation took them over (#6786).
     overwrite_removes: list[str] = field(default_factory=list)
     overwrite_keeps: list[str] = field(default_factory=list)
     overwrite_frees: list[str] = field(default_factory=list)
+    overwrite_returns: list[str] = field(default_factory=list)
     # What ``overwrite`` changes on the scope, and what of it stays as it is
     # because the source has no word for it (#6677).
     overwrite_changes: list[str] = field(default_factory=list)

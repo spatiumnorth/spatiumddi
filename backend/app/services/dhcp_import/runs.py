@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import uuid
 from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import event, select
+from sqlalchemy import event, or_, select
 from sqlalchemy.engine import Engine
 
 from app.db import AsyncSessionLocal
@@ -266,6 +267,36 @@ def _note_timed_out_statement(context: Any) -> None:
         context.original_exception.statement_values = repr(context.parameters)
 
 
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+async def _rows_in_subnets(
+    db: Any, ids: list[str], subnets: list[str]
+) -> list[tuple[Any, list[str]]]:
+    """The address rows and reservations of ``subnets`` that ``ids`` name: an
+    address by its own id or its reservation's, a reservation by its own."""
+    from app.models.dhcp import DHCPScope, DHCPStaticAssignment  # noqa: PLC0415
+    from app.models.ipam import IPAddress  # noqa: PLC0415
+
+    wanted = [uuid.UUID(i) for i in ids]
+    held = [uuid.UUID(i) for i in subnets]
+    addresses = await db.scalars(
+        select(IPAddress.id).where(
+            IPAddress.subnet_id.in_(held),
+            or_(IPAddress.id.in_(wanted), IPAddress.static_assignment_id.in_(ids)),
+        )
+    )
+    statics = await db.scalars(
+        select(DHCPStaticAssignment.id)
+        .join(DHCPScope, DHCPScope.id == DHCPStaticAssignment.scope_id)
+        .where(DHCPScope.subnet_id.in_(held), DHCPStaticAssignment.id.in_(wanted))
+    )
+    return [
+        (IPAddress, [str(i) for i in addresses]),
+        (DHCPStaticAssignment, [str(i) for i in statics]),
+    ]
+
+
 async def _held_detail(values: str) -> str | None:
     from app.models.dns import DNSZone  # noqa: PLC0415
     from app.models.ipam import Subnet  # noqa: PLC0415
@@ -278,11 +309,18 @@ async def _held_detail(values: str) -> str | None:
     # Only the rows the timed-out statement named.
     subnets = [i for r in running for i in r.get("held_subnets", []) if i in values]
     zones = [i for r in running for i in r.get("held_zones", []) if i in values]
-    if not subnets and not zones:
+    held = [i for r in running for i in r.get("held_subnets", [])]
+    named = sorted(set(_UUID.findall(values))) if held else []
+    if not subnets and not zones and not named:
         return None
     async with session_factory() as db:
         try:
-            for model, ids in ((Subnet, subnets), (DNSZone, zones)):
+            checks: list[tuple[Any, list[str]]] = [(Subnet, subnets), (DNSZone, zones)]
+            if named:
+                # A wait on an address or a reservation names no subnet
+                # (#6788).
+                checks += await _rows_in_subnets(db, named, held)
+            for model, ids in checks:
                 if ids and await _any_locked(db, model, ids):
                     return HELD_DETAIL
             return None
@@ -293,9 +331,9 @@ async def _held_detail(values: str) -> str | None:
 async def import_hold_detail(exc: BaseException) -> str | None:
     """The text for a change that timed out on a row a running import holds, or
     None. Asked only after a timeout: the statement that timed out must name a
-    subnet or zone an import reports, and that row is checked, without waiting,
-    to really be locked, so another lock or a database that is away keeps its
-    own answer."""
+    subnet or zone an import reports, or an address or reservation of such a
+    subnet, and that row is checked, without waiting, to really be locked, so
+    another lock or a database that is away keeps its own answer."""
     values = getattr(exc, "statement_values", "")
     if not values:
         return None
