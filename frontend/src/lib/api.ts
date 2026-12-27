@@ -11313,6 +11313,9 @@ export interface DHCPPool {
   end_ip: string;
   pool_type: string; // "dynamic" | "excluded" | "reserved" | "pd"
   class_restriction: string | null;
+  // Set by the pool list (#6740): the group has no class of that name, so the
+  // pool serves no one.
+  class_missing?: boolean | null;
   // Legacy, never served (#1689): Kea has no per-pool lease time. The API
   // refuses a non-null value; send null only, to clear an old row.
   lease_time_override: number | null;

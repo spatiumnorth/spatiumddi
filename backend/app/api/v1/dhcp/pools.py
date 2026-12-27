@@ -23,6 +23,7 @@ from app.models.dhcp import DHCPClientClass, DHCPLease, DHCPPool, DHCPScope, DHC
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp.class_refs import (
+    dangling_restrictions,
     generated_class_problem,
     is_builtin_or_generated,
     is_generated,
@@ -162,6 +163,9 @@ class PoolResponse(BaseModel):
     delegated_length: int | None = None
     excluded_prefix: str | None = None
     existing_ips_in_range: list[dict[str, str]] | None = None
+    # #6740 — set by the list: ``class_restriction`` names a class the group
+    # does not have, so no client gets an address from the pool.
+    class_missing: bool | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -403,9 +407,17 @@ async def _existing_ips_in_range(
 
 
 @router.get("/scopes/{scope_id}/pools", response_model=list[PoolResponse])
-async def list_pools(scope_id: uuid.UUID, db: DB, _: CurrentUser) -> list[DHCPPool]:
+async def list_pools(scope_id: uuid.UUID, db: DB, _: CurrentUser) -> list[PoolResponse]:
     res = await db.execute(select(DHCPPool).where(DHCPPool.scope_id == scope_id))
-    return list(res.scalars().all())
+    pools = [PoolResponse.model_validate(p, from_attributes=True) for p in res.scalars().all()]
+    missing: dict[str, str] = {}
+    if any(p.class_restriction for p in pools) and (scope := await db.get(DHCPScope, scope_id)):
+        restricted = [(str(p.id), p.class_restriction or "") for p in pools]
+        defined = await known_class_names(db, scope.group_id)
+        missing = dict(dangling_restrictions(restricted, defined))
+    for p in pools:
+        p.class_missing = str(p.id) in missing
+    return pools
 
 
 @router.post(
