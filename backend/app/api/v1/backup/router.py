@@ -286,10 +286,18 @@ def _restore_note(outcome: Any) -> str:
     """The operator-facing summary line(s) of a restore outcome."""
     migration = outcome.migration
     rewrap = outcome.rewrap
-    # An Exclude-secrets archive cleared every password, so none of the
+    # An Exclude-secrets archive holds no credentials, so none of the
     # "credentials are usable, sign in again" wording holds for it (#6695).
+    # ``sessions_ended`` is None when a selective restore left the accounts,
+    # which stand in the same section, alone.
     excluded = bool(outcome.manifest.get("secrets_excluded"))
-    if excluded:
+    if excluded and outcome.sessions_ended is None:
+        note = (
+            "Restore complete. The archive was made with Exclude secrets and held no "
+            "credentials: enter those of the restored sections again. Users, passwords "
+            "and API tokens were not part of this restore and stay as they were."
+        )
+    elif excluded:
         note = (
             "Restore complete. The archive was made with Exclude secrets and held no "
             "credentials: every local password and API token is cleared, so no local "
