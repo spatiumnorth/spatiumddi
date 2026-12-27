@@ -4880,6 +4880,19 @@ bootstrap and control charts on this path, and the seed's own boot
 renders them from its new slot: upgrade the members first and the seed
 last, or use the Rolling Upgrade, which holds those too.
 
+**A member that was off while the others were upgraded (#6607).** The seed's
+boot into the new release gives every supervisor the new image. A member that
+was switched off comes back on its old release, which does not have that image,
+and the pod never pulls it. The supervisors of the upgraded nodes see that its
+supervisor waits (`ErrImageNeverPull`), and after a minute they set the image of
+that pod to the newest older one the node has. The node reports to Fleet
+again, and **Schedule OS upgrade** works on its row as on any other. The log of
+an upgraded node's supervisor says `supervisor.left_behind.older_image_set`. As
+soon as the member's upgrade has brought the new image, the pod is replaced by
+one with that image. The same happens to every member when the seed is upgraded
+first. For releases without this, see
+[Troubleshooting](../TROUBLESHOOTING.md#a-node-without-a-supervisor-after-an-upgrade).
+
 **Rollouts while a member is lost (#6516).** The api, the worker and the web
 UI run one copy per control-plane node, and a rollout replaces one copy at a
 time. A copy whose node is gone is missing already. It used to count as the
@@ -4889,7 +4902,9 @@ happened where the backup of a larger control plane had been restored onto
 one node. Now the control chart counts the nodes each time it is rendered,
 which is when a rollout starts, and lets the rollout do without the copies
 that have none (`maxUnavailable` in the Deployments' strategy). It goes on
-one live node at a time. The supervisors' DaemonSet follows the same rule.
+one live node at a time. The supervisors' DaemonSet follows the same rule, and
+there a node that does not have the new image counts as gone too: its pod cannot
+start, and must not keep the others on the old supervisor (#6607).
 
 - A node counts as gone once it has not been Ready for five minutes, or
   has no Node at all. One that only reboots is back before that, and a

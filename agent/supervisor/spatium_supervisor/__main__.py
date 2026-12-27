@@ -53,6 +53,7 @@ from .identity import (
     save_appliance_id,
     save_session_token,
 )
+from .left_behind_supervisor import start_left_behind_supervisors
 from .log import configure_logging
 from .nettools_proxy import start_nettool_thread
 from .register import (
@@ -686,6 +687,11 @@ def main() -> int:
             float(cfg.heartbeat_interval_seconds),
             held_rearm_floor_s,
         )
+        # #6607: a node that was off during an upgrade cannot start its supervisor.
+        try:
+            start_left_behind_supervisors(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.left_behind.check_crashed", error=str(exc))
         waited = 0.0
         while waited < sleep_budget:
             if stop:
