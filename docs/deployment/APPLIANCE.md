@@ -1995,7 +1995,7 @@ Four MCP tools surface the fleet to the Operator Copilot (superadmin-gated):
 
 - `find_pending_appliances` — read-only list of pending pairings + advertised capabilities.
 - `find_appliance_fleet` — full state across the fleet with filters (state / role / tag key:value).
-- `propose_approve_appliance` — apply-gated write proposal. The operator clicks Apply in the chat drawer to actually sign the cert.
+- `propose_approve_appliance` — apply-gated write proposal. The operator clicks Approve in the chat drawer to actually sign the cert.
 - `propose_assign_role` — apply-gated write proposal for role + group assignment.
 
 ### Superseded issues
