@@ -4,7 +4,7 @@ Layout (matches the spec in the issue body):
 
 .. code-block:: text
 
-    spatiumddi-backup-{hostname}-{YYYYMMDD-HHMMSS}-{random}.zip
+    spatiumddi-backup-{hostname}-{YYYYMMDD-HHMMSS}-{random}[-own-{tag}].zip
     ├── manifest.json     # version, schema head, hostname, created_at
     ├── database.sql      # pg_dump --format=plain
     ├── secrets.enc       # passphrase-wrapped SECRET_KEY + metadata
@@ -48,6 +48,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.services.backup import ownership
 from app.services.backup.crypto import encrypt_secrets, hint_reveals_passphrase
 
 logger = structlog.get_logger(__name__)
@@ -582,7 +583,8 @@ async def build_backup_archive(
 
     Caller (the API endpoint) streams the bytes back to the
     operator. Filename pattern:
-    ``spatiumddi-backup-{hostname}-{YYYYMMDD-HHMMSS}-{random}.zip``.
+    ``spatiumddi-backup-{hostname}-{YYYYMMDD-HHMMSS}-{random}.zip``, with
+    ``-own-{tag}`` before the suffix when ``run_target_id`` is given (#6578).
 
     ``exclude_secrets`` (Phase 3 diagnostic mode): the plain dump is
     post-processed by :func:`_scrub_dump_text` so every secret —
@@ -639,6 +641,13 @@ async def build_backup_archive(
     # the overwritten target's passphrase while both runs reported
     # success. A short random suffix makes each name unique.
     filename = f"spatiumddi-backup-{safe_host}-{timestamp}-{secrets.token_hex(3)}.zip"
+    # #6578 — an archive written for a destination says so in its name, the
+    # only thing retention can read off a listing. A manual download has no
+    # destination and stays untagged, so no sweep ever deletes it.
+    if run_target_id is not None:
+        tag = await ownership.target_tag(db, run_target_id)
+        if tag is not None:
+            filename = ownership.with_tag(filename, tag)
 
     # Exclude-secrets archives use plain SQL format (Phase 3) so
     # the post-dump text scrub can find + replace encrypted column

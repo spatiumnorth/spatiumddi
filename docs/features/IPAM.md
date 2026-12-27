@@ -905,7 +905,7 @@ Import behavior:
 - **Dry run first**: always show a preview table of what will be created/updated before committing
 - **Conflict handling**: `skip` / `overwrite` / `fail` on existing networks (selectable per import)
 - **Parent detection**: automatically places imported subnets under the correct block in the hierarchy
-- **While a subnet import runs** ([#6312](https://github.com/spatiumnorth/spatiumddi/issues/6312)): a write that adds or widens a range in the same IP space waits its turn (423 after 20 s, retry). Other writes and logins go on until the import's final write, when it takes the audit log's lock; with `overwrite` that write includes the changes to existing subnets, which is long when the file moves many gateways. A block or subnet the import writes into that is deleted or moved to another space meanwhile makes the import answer 409 and change nothing, as does a change to the same blocks or subnets that collides with the final write. A permanent delete of a block or space waits for the import like any write that adds a range
+- **While a subnet import runs** ([#6312](https://github.com/spatiumnorth/spatiumddi/issues/6312)): a write that adds or widens a range in the same IP space waits its turn (423 after 20 s, retry). Other writes and logins go on until the import's final write, when it takes the audit log's lock; with `overwrite` that write includes the changes to existing subnets, which is long when the file moves many gateways. A block or subnet the import writes into that is deleted or moved to another space meanwhile makes the import answer 409 and change nothing, as does a change to the same blocks or subnets that collides with the final write. A delete of a block or space, soft or permanent, waits for the import like any write that adds a range
 - **Custom fields**: mapped by column name / JSON key
 
 ### IP Range Export
@@ -1344,6 +1344,7 @@ enabled-gate + interval. Each sweep writes one summary audit row.
 
 ## 9. Utilization Tracking
 
+- Next available never offers `subnet.gateway`, whatever the row at that address says (#6489).
 - `Subnet.utilization_percent` is computed and stored (updated on every IP change + on schedule). It is `allocated_ips / total_ips` over the subnet's **usable** addresses: an IPv4 subnet shorter than /31 leaves its network and broadcast addresses out of both figures, so a full /29 reads 6 / 6, 100% (#2411). A host is refused (409) on those two addresses even when the subnet was made with skip auto addresses and holds no rows for them (#3321); the Copilot / request-portal create and the address import refuse it too. Rows recorded from the wire (DHCP lease mirrors, discovery, integrations) are not refused, and a host stored there before #3321 stays, so such a subnet can still read over its total. Bulk allocate takes over an `available` row in its range as Next available does, and refuses (422) a range covering such an edge address (#3319). An IPv6 subnet keeps its whole range, so its `network` placeholder row counts.
 - `IPBlock.utilization_percent` is the share of the block's **whole CIDR** in use (#2982). `total_ips` is the CIDR size (clamped to 2^63 - 1 for huge IPv6 blocks). `allocated_ips` rolls up every descendant subnet's `allocated_ips` **plus that subnet's non-usable addresses** — network and broadcast for IPv4 below /31, the network address for IPv6 below /127, nothing for /31, /32, /127 and /128 — each counted once even when a row already sits on it. So a /30 block holding one full /30 subnet reads 4 / 4, 100%, while the subnet itself reads 2 / 2. A block is clamped to its CIDR size and never reads over 100%. Both counters are rewritten on every write under the block and by the hourly `recount_ipam_utilization` sweep.
 - Alerts are configured in the notification system when utilization exceeds thresholds (default: warn at 80%, critical at 95%)
@@ -2648,11 +2649,21 @@ already wires this up for every delete / allocate / create flow.
   block holds. Only the permanent delete (`?permanent=true`, super-admin
   only) answers `409` while blocks or subnets remain, rows in the Trash
   included (*"Block 10.0.0.0/8 still contains 3 child block(s) and 5
-  subnet(s)"*). Before that check it waits for a create or an import running
-  in the same space, whose rows it cannot see yet (`423` after 20 s, retry).
+  subnet(s)"*). Both kinds wait for a create or an import running in the same
+  space, whose rows they cannot see yet (`423` after 20 s, retry).
   `backend/app/api/v1/ipam/router.py`;
   `backend/app/services/ai/operations_risky.py` (`delete_space`,
   `delete_block`).
+- **A DHCP import keeps its subnets as they are.** While a DHCP import writes
+  a scope, a delete, split, merge, resize or block move in that IP space waits
+  for it, then checks again and does what it would do after the import (`423`
+  after 20 s, retry). A merge of a subnet that now has a scope in a server
+  group the other source does not share is refused, as at any other time.
+- **Address writes and restructures take turns.** A delete, split, merge,
+  resize or move of blocks and subnets waits for the address creates, edits and
+  deletes running in the same IP space, a long bulk one included, and new ones
+  wait behind it; "Next available" likewise waits for the writes in its subnet.
+  Whoever waits more than 20 s gets `423` and can retry.
 - **Re-provision a lease-mirror row to static (#1287).** A
   `auto_from_lease` row's context menu offers **Re-provision to static…**
   (superadmin): the same preview-then-commit move to a reserved-range

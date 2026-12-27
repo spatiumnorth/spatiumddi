@@ -107,3 +107,15 @@ async def test_autovacuum_leaves_the_tables_alone(db_session: AsyncSession) -> N
                  WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'
                    AND NOT coalesce(reloptions, '{}') @> '{autovacuum_enabled=false}'"""))
     assert left.scalars().all() == []
+
+
+async def test_the_emptied_tables_hold_no_page(db_session: AsyncSession) -> None:
+    """Between deleted rows a later row can land in an earlier page, and the
+    tests that read without an ORDER BY then see it first."""
+    await _fill(db_session)
+    await _db_reset.empty_database(_test_engine)
+    left = await db_session.execute(text("""SELECT relname FROM pg_class
+                 WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'
+                   AND relname <> 'alembic_version' AND pg_relation_size(oid) > 0"""))
+    assert left.scalars().all() == []
+    assert await _counted() == set()

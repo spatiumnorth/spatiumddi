@@ -19,8 +19,12 @@ What ``TRUNCATE ... RESTART IDENTITY CASCADE`` gave is kept:
   off for these tables (:func:`stop_autovacuum`), and a table a test analyzed
   sends the reset back to TRUNCATE.
 
-Deleted rows leave dead space, which slows every later test on that worker, so
-a table that grew past ``_MAX_BYTES`` sends the whole reset back to
+* The few rows a test writes come back in the order they were written. Many
+  tests read without an ORDER BY, which an empty file makes work. In the space left by deleted rows a
+  later row can land in an earlier page, so the emptied tables are vacuumed,
+  which gives their pages back. It counts the rows too, and that is undone.
+
+A table that grew past ``_MAX_BYTES`` sends the whole reset back to
 ``TRUNCATE``, which starts all of them afresh. So does a role that may not set
 ``session_replication_role`` (a superuser may, and CI's and the dev
 container's are).
@@ -71,16 +75,25 @@ async def _truncate(conn: AsyncConnection, names: list[str]) -> None:
     await conn.execute(text(f"TRUNCATE {_quoted(names)} RESTART IDENTITY CASCADE"))
 
 
-async def _delete(conn: AsyncConnection, names: list[str]) -> None:
+# What VACUUM wrote about the tables' size, back to "never counted".
+_FORGET_COUNT = text("""
+    UPDATE pg_class SET reltuples = -1, relpages = 0, relallvisible = 0
+     WHERE relnamespace = 'public'::regnamespace AND relname = ANY(:names)
+    """)
+
+
+async def _delete(conn: AsyncConnection, names: list[str]) -> list[str]:
+    """Returns the tables whose pages are still to be given back."""
     await conn.execute(text("SET LOCAL session_replication_role = replica"))
     await conn.execute(text(f"LOCK TABLE {_quoted(names)} IN ACCESS EXCLUSIVE MODE"))
     used = (await conn.execute(_USED_TABLES, {"names": names})).all()
     if any(row.counted or row.bytes > _MAX_BYTES for row in used):
         await _truncate(conn, names)
-        return
+        return []
     for row in used:
         await conn.execute(text(f'DELETE FROM "{row.relname}"'))
     await conn.execute(_RESTART_OWNED, {"names": names})
+    return [row.relname for row in used]
 
 
 async def stop_autovacuum(conn: AsyncConnection) -> None:
@@ -95,7 +108,13 @@ async def empty_database(engine: AsyncEngine) -> None:
         return
     try:
         async with engine.begin() as conn:
-            await _delete(conn, names)
+            emptied = await _delete(conn, names)
+        if emptied:
+            async with engine.connect() as conn:
+                # VACUUM refuses to run inside a transaction.
+                conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+                await conn.execute(text(f"VACUUM {_quoted(emptied)}"))
+                await conn.execute(_FORGET_COUNT, {"names": emptied})
     except DBAPIError as exc:
         # 42501 insufficient_privilege. Anything else is a real failure.
         if getattr(exc.orig, "sqlstate", None) != "42501":

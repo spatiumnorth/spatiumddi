@@ -3716,6 +3716,18 @@ export interface BackupArchiveListing {
   /** The node whose disk holds the archive (`local_volume` on the
    *  appliance, #1838); null for network destinations. */
   node_name?: string | null;
+  /** False for an archive retention never deletes: this destination of
+   *  this install did not make it (#6578). */
+  retention_owned?: boolean;
+  /** A backup with no owner tag: retention never deletes it, an admin may
+   *  (#6578). */
+  unmarked?: boolean;
+}
+
+export interface BackupCleanupResult {
+  filename: string;
+  outcome: "deleted" | "not_found" | "refused" | "failed";
+  detail?: string | null;
 }
 
 /** An archive listing plus the server's `X-Archive-Listing-Note` (#1838):
@@ -3736,6 +3748,9 @@ export interface BackupRunNowOutcome {
   error: string | null;
   /** The node whose pod wrote the archive (#1838); null off the appliance. */
   node_name?: string | null;
+  /** Backups retention left alone because this destination of this install
+   *  did not make them (#6578). */
+  kept_unowned?: number;
 }
 
 export interface BackupTestOutcome {
@@ -3807,6 +3822,13 @@ export const backupTargetsApi = {
     api
       .get<RestoreDrillReadiness>("/backup/drills/readiness")
       .then((r) => r.data),
+  /** Delete the named unmarked backups (#6578), at most 100 a call. */
+  deleteUnmarked: (id: string, filenames: string[]) =>
+    api
+      .post<{
+        results: BackupCleanupResult[];
+      }>(`/backup/targets/${id}/archives/delete-unmarked`, { filenames })
+      .then((r) => r.data.results),
   deleteArchive: (id: string, filename: string) =>
     api
       .delete<void>(
@@ -5034,6 +5056,10 @@ export interface AuthProviderCreate {
   secrets?: Record<string, unknown> | null;
   auto_create_users?: boolean;
   auto_update_users?: boolean;
+  // The caller's step-up, asked for when an enabled password-type provider is
+  // added while the directory reaches superadmin.
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
 }
 
 export interface AuthProviderUpdate {
@@ -5046,7 +5072,8 @@ export interface AuthProviderUpdate {
   auto_create_users?: boolean;
   auto_update_users?: boolean;
   // The caller's step-up, asked for when the edit changes who signs in
-  // through a provider that reaches superadmin.
+  // through a provider that reaches superadmin, or who is handed a password
+  // at sign-in, and in what order.
   stepup_password?: string | null;
   stepup_totp_code?: string | null;
 }
@@ -11379,7 +11406,11 @@ export type DHCPStaticAssignmentWrite = Partial<
     | "options_override"
     | "ip_address_id"
   >
-> & { tags?: Record<string, unknown> };
+> & {
+  tags?: Record<string, unknown>;
+  // Take the gateway's address, or one held for another host (#6488, #6489).
+  force?: boolean;
+};
 
 export interface DHCPStaticAssignment {
   id: string;
@@ -16268,9 +16299,12 @@ export interface ClusterPostgresInstance {
 export interface ClusterPostgresFinding {
   instance: string;
   node: string | null;
-  /** "not_ready" | "not_streaming" | "supervisor_reported" */
+  /** "not_ready" | "not_streaming" | "supervisor_reported" | "no_node" |
+   *  "second_copy" */
   kind: string;
   detail: string;
+  /** #6609 — what to do about it, for a copy that is kept aside. */
+  advice?: string | null;
   since: string | null;
 }
 

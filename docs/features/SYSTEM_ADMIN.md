@@ -489,7 +489,7 @@ curl -sS -f -o backup.zip \
 
 #### What's in the archive
 
-A single `.zip` per backup, named `spatiumddi-backup-{hostname}-{YYYYMMDD-HHMMSS}.zip`:
+A single `.zip` per backup, named `spatiumddi-backup-{hostname}-{YYYYMMDD-HHMMSS}-{random}.zip` (an archive written for a destination also ends in an [owner tag](#which-archives-retention-deletes)):
 
 | Member | Role |
 |---|---|
@@ -861,9 +861,39 @@ Each target carries:
 | Field | Behaviour |
 |---|---|
 | `schedule_cron` | 5-field UTC cron (`0 2 * * *` for "daily at 02:00 UTC"). Optional — leave blank for manual-only. |
-| `retention_keep_last_n` | Keep the N newest archives matching the archive-name regex. |
-| `retention_keep_days` | Drop archives whose mtime is older than N days. |
+| `retention_keep_last_n` | Keep the N newest archives [this destination made](#which-archives-retention-deletes). |
+| `retention_keep_days` | Drop archives [this destination made](#which-archives-retention-deletes) whose mtime is older than N days. |
 | `last_run_status` / `last_run_at` / `last_run_filename` / `last_run_bytes` / `last_run_duration_ms` / `last_run_error` | Surfaced inline on the target row. `last_run_status=in_progress` acts as a per-target mutex so a slow run can't double up on the next tick. |
+
+##### Which archives retention deletes
+
+A destination's retention counts and deletes only the archives that **this destination of this install** wrote. Their names end in `-own-` and 16 characters, derived from the destination, the install's `SECRET_KEY` and its database (the PostgreSQL cluster and the database in it). So two destinations, or two installs, can share a folder, bucket or repository without deleting each other's backups, and a server holding a restored copy of another's configuration leaves the original's archives alone.
+
+Every other archive is **kept**, however old:
+
+- backups written by a release before this one, including this destination's own;
+- another destination's or install's archives, a manual download you copied there, and renamed files;
+- this destination's older archives after `SECRET_KEY` is rotated, the database or its cluster is recreated (a new server, a PostgreSQL major upgrade), or the destination is deleted and created again.
+
+They no longer age out by themselves, so **check the storage after upgrading**. **Run now** says how many were left alone, and the destination's archive list marks each one "kept by retention". A write-only destination is pruned by the destination's own policy, as before.
+
+###### Deleting old backups
+
+For the backups with **no owner tag** (written before this release, or copied in by hand), the expanded archive list says how many there are and how large, and offers **Delete old backups…**. The dialog names every file before anything is deleted. Read it: these files carry nothing that says whose they are, so they may belong to another destination or another install using the same place. Only the files listed are deleted; one that appeared since stays.
+
+The button is disabled until the destination has a backup of its own there, so the clean-up can never remove the last backup: run one first. Archives tagged by another destination or install are never part of it (delete one with its own delete button if you know it is yours), and nor are safety dumps.
+
+The same is `POST /api/v1/backup/targets/{id}/archives/delete-unmarked` with `{"filenames": [...]}`, at most 100 a request. It answers `deleted`, `not_found`, `refused` or `failed` for each name, and each delete is audited. It is refused on a write-only destination, like a single delete.
+
+`pre-restore-*.zip` safety dumps in the install's own backup folder are pruned to the newest three after a restore, the untagged ones from an earlier release included. On a shared or remote destination an untagged dump is kept; each holds its install's `SECRET_KEY` under a public passphrase, so delete it there when you no longer want the rollback copy.
+
+An install still on an older release sweeps everything it finds, the new names included, so upgrade every install that writes to a shared place.
+
+One case cannot be told apart: a byte-for-byte clone of a whole machine (a copied VM), or a physical copy of the database (a base backup, a point-in-time or CloudNativePG recovery) run with the same `SECRET_KEY`, has the same key and the same database. Disable the backup destinations on the copy before it runs.
+
+The database cluster is read with `pg_control_system()`, which PostgreSQL lets every role execute by default. If it cannot be read, nothing is deleted: new archives are written without an owner tag and the destination's last-run line says retention could not run.
+
+`latest/download` and the restore drill take the newest archive this destination made, and the newest of the place only when it has made none there.
 
 Both must be at least 1 (0 is rejected), and retention never deletes the newest archive or the one a run has just written, whatever the setting; a stored 0 from an older release behaves as 1. A retention failure after a successful write leaves the run `success` and shows the problem on the target's last-run error line. Set exactly one of `retention_keep_last_n` / `retention_keep_days`, or neither for no auto-prune. A single Celery beat task (every 60 s) walks all enabled targets, checks each one against its `next_run_at`, and dispatches a one-off backup task per target that's due.
 
@@ -890,7 +920,7 @@ The proxy-download endpoint streams `driver.download(filename)` straight back to
 Same code path is hit whether the archive comes from an upload or a destination download.
 
 1. **Pre-flight.** Validates archive shape, manifest `format_version` (1 or 2 currently), passphrase. The passphrase verify happens **before** any destructive step so a wrong passphrase is rejected up front.
-2. **Pre-restore safety dump.** The current state of the database is snapshotted to `/var/lib/spatiumddi/backups/pre-restore-{ts}.zip` (passphrase `pre-restore-safety`). If the apply fails for any reason, the operator can roll back from this dump. Only the newest three safety dumps are kept in that directory; older ones are deleted when a new one is written, because each carries the install's `SECRET_KEY` under that public passphrase.
+2. **Pre-restore safety dump.** The current state of the database is snapshotted to `/var/lib/spatiumddi/backups/pre-restore-{ts}.zip` (passphrase `pre-restore-safety`). If the apply fails for any reason, the operator can roll back from this dump. Only the newest three safety dumps are kept in that directory (another install's tagged ones on a shared volume are not counted); older ones are deleted when a new one is written, because each carries the install's `SECRET_KEY` under that public passphrase.
 3. **Connection pool teardown.** SQLAlchemy's engine is disposed and `pg_terminate_backend` kicks every other connection so the replay's drops don't deadlock against the worker / beat / agents.
 4. **Data replay.**
    - Full restore: the schema is **cleared, then the archive replayed, in one transaction** (#1363). `psql --set=ON_ERROR_STOP=1` reads one script on stdin, between a `BEGIN` and a `COMMIT`: first a block that drops every table, view, sequence, standalone type and routine in `public` (extension members excepted), then the archive's SQL. For a Phase 2+ archive (`dump_format: custom`) that SQL is `pg_restore --no-owner --no-acl --file=-`'s output, streamed rather than staged on disk. For a Phase 1 archive (plain SQL) it is the dump itself. If `pg_restore` fails part way, psql is killed before it reaches the `COMMIT`. A replay counts as complete only when psql acknowledges the end of the script: a per-run token is `\echo`-ed after the `COMMIT`, so a psql that left early with exit 0 is reported as a partial restore, not a success. Any failure before psql is given end of input (a bad statement, a `pg_restore` error, a timeout) rolls back and leaves the database exactly as it was, unless the archive's own SQL had already ended the transaction (see **Restore only archives you trust** below). The one exception is a timeout after end of input, while psql may be committing. It is reported as an unknown outcome, not as a rollback, so check the database (or restore the pre-restore safety dump) before relying on it.

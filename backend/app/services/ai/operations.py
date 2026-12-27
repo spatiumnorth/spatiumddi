@@ -1175,7 +1175,8 @@ async def _apply_create_ip_address(
             "id": str(created.id),
             "address": args.address,
             "subnet_id": str(subnet.id),
-            "status": args.status,
+            # What was stored: a refused reservation is not left static_dhcp.
+            "status": created.status,
             "hostname": args.hostname,
         }
         # The pre-flight above refuses every case the sync would decline
@@ -1194,7 +1195,9 @@ async def _apply_create_ip_address(
         _update_utilization,
     )
     from app.services.dhcp.static_ipam import sync_static_for_ipam_row
+    from app.services.lock_order import share_address_write  # noqa: PLC0415
 
+    await share_address_write(db, [subnet.id])  # #6448: before any row lock
     # An ``available`` row is a free slot, taken over in place (#2980).
     row = await take_address_row(
         db,
@@ -4250,6 +4253,7 @@ async def _preview_create_dhcp_static(
     from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
     from app.models.dhcp import DHCPScope, DHCPStaticAssignment
     from app.models.ipam import Subnet
+    from app.services.dhcp.static_conflicts import static_takeover_warnings  # noqa: PLC0415
 
     scope = await db.get(DHCPScope, args.scope_id)
     # A scope the caller can neither read nor add reservations to (the REST
@@ -4295,9 +4299,20 @@ async def _preview_create_dhcp_static(
     from fastapi import HTTPException  # noqa: PLC0415
 
     try:
-        resolve_static_identity(scope, args.mac_address, args.duid)
+        canonical_mac, canonical = resolve_static_identity(scope, args.mac_address, args.duid)
     except HTTPException as exc:
         return PreviewResult(ok=False, detail=str(exc.detail))
+    # #6489: refused at apply, so say so here. Worded without the network for
+    # a reader of the scope alone.
+    if boundary_address_refusal(subnet, args.ip_address) is not None:
+        named = f"of {subnet.network}" if shows_network else "of the scope's subnet"
+        return PreviewResult(
+            ok=False,
+            detail=(
+                f"Address {args.ip_address} is the network or broadcast address {named} "
+                "and cannot hold a host"
+            ),
+        )
     # #5258 — a name the zone cannot hold is refused at apply, as by REST.
     from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
 
@@ -4342,6 +4357,20 @@ async def _preview_create_dhcp_static(
         parts.append(f"desc={d!r}")
     # #2901 — apply mirrors the reservation into IPAM, as the REST create does.
     parts.append("mirrors into IPAM as a static_dhcp address")
+    # #6488 / #6489: what the REST create asks the person to confirm. Here the
+    # confirmation is the approval, so it is said before the press. The text
+    # stored on a portal request names nobody.
+    takeover = await static_takeover_warnings(
+        db,
+        scope,
+        args.ip_address,
+        canonical_mac,
+        canonical,
+        args.hostname,
+        user=user,
+        name_holder=not _PREVIEW_ZONE_FREE.get(),
+    )
+    suffix += "".join(f" — note: {w['message']}" for w in takeover)
     return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
 
 
@@ -4405,7 +4434,10 @@ async def _apply_create_dhcp_static(
     from app.models.dhcp import DHCPScope, DHCPStaticAssignment
     from app.models.ipam import Subnet
     from app.services.dhcp.static_conflicts import check_static_conflicts  # noqa: PLC0415
-    from app.services.dhcp.static_ipam import upsert_ipam_for_static  # noqa: PLC0415
+    from app.services.dhcp.static_ipam import (  # noqa: PLC0415
+        settle_moved_reservation,
+        upsert_ipam_for_static,
+    )
     from app.services.dhcp.sync_notes import requested_of_new  # noqa: PLC0415
     from app.services.dhcp.windows_writethrough import push_static_change  # noqa: PLC0415
 
@@ -4450,12 +4482,13 @@ async def _apply_create_dhcp_static(
     # Windows / cloud write-through (raises before anything commits), agent
     # wake, the IPAM ``static_dhcp`` mirror, then the cached subnet / block
     # counts. All in this one transaction, committed below.
-    await push_static_change(db, row, action="create")
+    removed = await push_static_change(db, row, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
     notes: list[str] = []
     await upsert_ipam_for_static(
         db, scope, row, user=user, warnings=notes, asked=requested_of_new(row)
     )
+    notes += await settle_moved_reservation(db, scope, row, removed, user=user)
     await _recount_subnet(db, scope.subnet_id)
 
     write_audit(
@@ -5979,7 +6012,7 @@ class GrantTemporaryAccessArgs(BaseModel):
 
 _GRANT_MAKES_SUPERADMIN = (
     "This grant would make {who} superadmins, and that needs "
-    "your password or authenticator code, which a chat Apply cannot ask for "
+    "your password or authenticator code, which a chat approval cannot ask for "
     "(#1412). Grant it from Administration → Groups → Time-bound grants instead."
 )
 
@@ -6256,7 +6289,7 @@ async def _preview_approve_change_request(
     preview_text = (
         f"Approve + execute change request `{cr.id}` "
         f"({cr.operation} on {cr.resource_display}), requested by "
-        f"{cr.requested_by_display}. On Apply it runs under YOUR identity "
+        f"{cr.requested_by_display}. On Approve it runs under YOUR identity "
         f"after re-validating state. Underlying preview:\n{inner.preview_text}"
     )
     return PreviewResult(ok=True, detail="ready", preview_text=preview_text)
