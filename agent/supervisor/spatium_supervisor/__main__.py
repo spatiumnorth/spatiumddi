@@ -196,10 +196,10 @@ class RevokedReregisterRetry:
         self._clock = clock or _monotonic
         self._wait = 0.0
         self._next_at: float | None = None
-        # #6738: this process had the pairing code it holds refused as revoked,
-        # so no registration has accepted it. Not part of ``reset()``: only an
-        # accepted registration clears it.
-        self.code_refused = False
+        # #6738: this process tried the pairing code it holds to recover (or had
+        # it refused as revoked) and no registration has accepted it. Not part
+        # of ``reset()``: only an accepted registration clears it.
+        self.code_unaccepted = False
 
     def due(self) -> bool:
         return self._next_at is None or self._clock() >= self._next_at
@@ -348,6 +348,8 @@ def _maybe_register(
 
     if recovering and retry is not None:
         retry.defer()  # reset below if the registration is accepted
+        # Whatever stops this attempt, the loop may present the code again.
+        retry.code_unaccepted = True
     try:
         # #1219 — verified against the control plane's pinned certificate;
         # on first contact this is where the pin is taken.
@@ -374,7 +376,7 @@ def _maybe_register(
         log.error("supervisor.register.revoked", reason=str(exc))
         approval_state.mark_revoked(cfg.state_dir, "revoked")
         if retry is not None:
-            retry.code_refused = True
+            retry.code_unaccepted = True
         if not recovering and proof_retry is not None:
             proof_retry.defer()
         return cfg
@@ -433,7 +435,7 @@ def _maybe_register(
     import uuid
 
     if retry is not None:
-        retry.code_refused = False
+        retry.code_unaccepted = False
     if recovering:
         clear_session_token(cfg.state_dir)
         clear_cert(cfg.state_dir)
@@ -629,16 +631,16 @@ def main() -> int:
             # A data-plane appliance keeps its identity while the control plane
             # says ``revoked``, so Re-authorize restores it on the same row;
             # once it says ``unknown`` (deleted for good) it presents a code
-            # that was refused as revoked, and so never accepted (#6738). A
-            # code an accepted registration used is not presented again: with a
-            # persistent one, a rejected or deleted node would be back in the
-            # waiting list each time.
+            # it has tried to recover with and that is not accepted yet
+            # (#6738). A code an accepted registration used is not presented
+            # again: with a persistent one, a rejected or deleted node would be
+            # back in the waiting list each time.
             control_plane = (
                 appliance_state.detect_appliance_variant() == "control-plane"
             )
             held_code = (
                 cfg.bootstrap_pairing_code
-                and reregister_retry.code_refused
+                and reregister_retry.code_unaccepted
                 and approval_state.read_reason(cfg.state_dir) == "unknown"
             )
             # #2789: not on every tick. While a live row is left (this node's own,

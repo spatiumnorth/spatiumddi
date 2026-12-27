@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -192,6 +193,55 @@ def test_an_accepted_code_is_not_presented_again_when_the_row_goes(
     assert load_appliance_id(tmp_path) == STALE
     assert approval_state.read_state(tmp_path) == "revoked"
     assert approval_state.read_reason(tmp_path) == "unknown"
+
+
+@pytest.mark.parametrize("failure", ["connection-error", "http-500"])
+def test_a_failed_start_up_attempt_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """The row is already gone when ``spatium-pair`` restarts the supervisor and
+    that one attempt does not get through: the loop tries again."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if failure == "connection-error":
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(500, text="Internal Server Error")
+
+    class _Flaky(_DataPlane):
+        def register(self, **kwargs: Any) -> RegisterResult:
+            if self.presented:
+                return super().register(**kwargs)
+            self.presented.append(kwargs["pairing_code"])
+            with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+                return register(**{**kwargs, "client": client})
+
+    cp = _Flaky()
+    _registered_before(tmp_path, cp)
+    del cp.rows[STALE]
+    for _ in range(approval_state.REVOCATION_STRIKE_LIMIT):
+        approval_state.record_revocation_signal(tmp_path, "unknown")
+
+    now = [0.0]
+
+    def clock() -> float:
+        now[0] += 45.0
+        return now[0]
+
+    monkeypatch.setattr(main_mod, "_monotonic", clock)
+    monkeypatch.setattr(register_mod, "time", SimpleNamespace(sleep=lambda _s: None))
+
+    _run_main(
+        monkeypatch,
+        tmp_path,
+        cp,
+        variant="appliance",
+        ticks=8,
+        events={},
+        env=_ENV,
+    )
+
+    assert cp.presented == [_CODE, _CODE]
+    assert load_appliance_id(tmp_path) == FRESH
 
 
 def test_refusal_without_an_identity_is_paced_and_said_in_plain_words(
