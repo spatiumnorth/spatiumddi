@@ -487,16 +487,43 @@ async def _apply_router_and_vlans(
     )
     by_tag: dict[int, VLAN] = {v.vlan_id: v for v in existing_vlans}
 
+    # #6835 — a network whose VLAN ID was changed: its row takes the new tag
+    # rather than being replaced, which keeps its id and what refers to it (an
+    # E911 binding). Only when the name says so without doubt: one row of that
+    # name whose tag is gone, one new tag of that name.
+    gone = [row for tag, row in by_tag.items() if tag not in desired_by_tag]
+    new_tags = [tag for tag in desired_by_tag if tag not in by_tag]
+    for tag in new_tags:
+        name = desired_by_tag[tag]
+        rows = [r for r in gone if r.name.removesuffix(f" (vlan {r.vlan_id})") == name]
+        if len(rows) != 1 or [t for t in new_tags if desired_by_tag[t] == name] != [tag]:
+            continue
+        row = rows[0]
+        gone.remove(row)
+        del by_tag[row.vlan_id]
+        row.vlan_id = tag
+        by_tag[tag] = row
+        summary.vlans_updated += 1
+        # Trash included, as when the tag is edited by hand (#5416).
+        subnets = await db.scalars(
+            select(Subnet)
+            .where(Subnet.vlan_ref_id == row.id)
+            .execution_options(include_deleted=True)
+        )
+        for subnet in subnets.unique():
+            subnet.vlan_id = tag
+
     # Drop VLANs whose tag is no longer in the desired set. Subnets
     # that referenced them get their ``vlan_ref_id`` cleared by the
     # FK ON DELETE SET NULL. A VLAN an E911 binding is keyed to is kept:
     # the binding would CASCADE with it, and a network switched off for an
     # hour must not lose its emergency location (#6834, #3899). It is taken
     # up again by its tag when the network is back.
-    gone = [row for tag, row in by_tag.items() if tag not in desired_by_tag]
     bound = await _e911_bound_vlans(db, gone)
+    kept_names: set[str] = set()
     for row in gone:
         if row.id in bound:
+            kept_names.add(row.name)
             summary.warnings.append(
                 f"VLAN {row.vlan_id} ({row.name}) was kept: an E911 location binding points at it"
             )
@@ -505,33 +532,70 @@ async def _apply_router_and_vlans(
         summary.vlans_deleted += 1
         del by_tag[row.vlan_id]
 
+    # The deletes before any name or INSERT: the unit of work sends them last,
+    # and ``uq_vlan_router_name`` would see two VLANs of one name (#6835).
+    await db.flush()
+
+    names = _vlan_names(by_tag, desired_by_tag, kept_names)
+    renamed = [
+        (row, names[tag]) for tag, row in by_tag.items() if tag in names and row.name != names[tag]
+    ]
+    # In two steps: networks that trade names would otherwise collide on the
+    # first UPDATE, in whichever order the rows are written (#6835).
+    for row, _ in renamed:
+        row.name = f"renaming-{row.id}"
+    await db.flush()
+    for row, wanted_name in renamed:
+        row.name = wanted_name
+    await db.flush()
+
+    renamed_ids = {row.id for row, _ in renamed}
     for tag, name in desired_by_tag.items():
         existing = by_tag.get(tag)
+        wanted_desc = f"Mirrored from UniFi network “{name}”"
         if existing is None:
-            v = VLAN(
-                router_id=router.id,
-                vlan_id=tag,
-                name=_unique_vlan_name(by_tag, tag, name),
-                description=f"Mirrored from UniFi network “{name}”",
-            )
+            v = VLAN(router_id=router.id, vlan_id=tag, name=names[tag], description=wanted_desc)
             db.add(v)
             await db.flush()
             by_tag[tag] = v
             summary.vlans_created += 1
-        else:
-            changed = False
-            wanted_name = _unique_vlan_name(by_tag, tag, name, exclude_id=existing.id)
-            if existing.name != wanted_name:
-                existing.name = wanted_name
-                changed = True
-            wanted_desc = f"Mirrored from UniFi network “{name}”"
-            if existing.description != wanted_desc:
-                existing.description = wanted_desc
-                changed = True
-            if changed:
-                summary.vlans_updated += 1
+            continue
+        changed = existing.id in renamed_ids
+        if existing.description != wanted_desc:
+            existing.description = wanted_desc
+            changed = True
+        if changed:
+            summary.vlans_updated += 1
 
     return by_tag
+
+
+def _vlan_names(
+    by_tag: dict[int, VLAN], desired_by_tag: dict[int, str], kept_names: set[str]
+) -> dict[int, str]:
+    """The name each desired tag's VLAN is to have. ``vlan`` carries a
+    ``unique(router_id, name)`` constraint, so two UniFi networks that share
+    a name (e.g. ``"LAN"`` on different sites) get it once plain and then
+    suffixed with the tag. A row that has the plain name keeps it, so the
+    names do not swap between syncs. ``kept_names`` are taken by VLANs this
+    pass leaves as they are."""
+    taken = set(kept_names)
+    names: dict[int, str] = {}
+    for tag, name in desired_by_tag.items():
+        row = by_tag.get(tag)
+        if row is not None and row.name == name and name not in taken:
+            names[tag] = name
+            taken.add(name)
+    for tag, name in desired_by_tag.items():
+        if tag in names:
+            continue
+        wanted, n = name, 1
+        while wanted in taken:
+            wanted = f"{name} (vlan {tag})" if n == 1 else f"{name} (vlan {tag}) {n}"
+            n += 1
+        names[tag] = wanted
+        taken.add(wanted)
+    return names
 
 
 async def _e911_bound_vlans(db: AsyncSession, vlans: list[VLAN]) -> set[Any]:
@@ -542,24 +606,6 @@ async def _e911_bound_vlans(db: AsyncSession, vlans: list[VLAN]) -> set[Any]:
         select(ERLBinding.vlan_ref_id).where(ERLBinding.vlan_ref_id.in_([v.id for v in vlans]))
     )
     return set(res.scalars().all())
-
-
-def _unique_vlan_name(
-    by_tag: dict[int, VLAN], tag: int, name: str, exclude_id: Any | None = None
-) -> str:
-    """``vlan`` carries a ``unique(router_id, name)`` constraint, so
-    two UniFi networks that happen to share a name (e.g. ``"LAN"`` on
-    different sites) would collide. Suffix the second one with its
-    tag.
-    """
-    for t, row in by_tag.items():
-        if t == tag:
-            continue
-        if exclude_id is not None and row.id == exclude_id:
-            continue
-        if row.name == name:
-            return f"{name} (vlan {tag})"
-    return name
 
 
 # ── Apply: blocks + subnets ──────────────────────────────────────────
