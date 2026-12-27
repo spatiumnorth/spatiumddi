@@ -233,6 +233,8 @@ async def preview_subnet_split(
     db: AsyncSession,
     subnet: Subnet,
     new_prefix_length: int,
+    *,
+    name_wake_schedules: bool = False,
 ) -> SubnetSplitPreview:
     """Pure read; safe to call from GET-style flows.
 
@@ -525,7 +527,13 @@ async def preview_subnet_split(
             "and additional zones."
         )
 
-    warnings.extend(split_warnings(await load_dependents(db, [subnet.id]), list(children_nets)))
+    warnings.extend(
+        split_warnings(
+            await load_dependents(db, [subnet.id]),
+            list(children_nets),
+            name_schedules=name_wake_schedules,
+        )
+    )
 
     return SubnetSplitPreview(
         parent_cidr=str(parent),
