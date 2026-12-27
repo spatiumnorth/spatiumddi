@@ -8503,12 +8503,27 @@ export interface DNSImportedZone {
 /** #1892 — what commit does with an apex NS outside the target group. */
 export type DNSImportApexNsPolicy = "keep" | "replace";
 
+/** #6662 — what Overwrite does (preview) or did (commit) to a zone that is
+ *  already here. Record counts are by type, `kept` by who keeps them. */
+export interface DNSImportOverwrite {
+  refusal: string | null;
+  added: Record<string, number>;
+  changed: Record<string, number>;
+  removed: Record<string, number>;
+  unchanged: number;
+  kept: Record<string, number>;
+  stays: string[];
+  settings: string[];
+  notes: string[];
+}
+
 export interface DNSImportZoneConflict {
   zone_name: string;
   existing_zone_id: string;
   existing_record_count: number;
   action: DNSImportConflictAction;
   rename_to: string | null;
+  overwrite?: DNSImportOverwrite | null;
 }
 
 export interface DNSImportPreview {
@@ -8531,7 +8546,10 @@ export interface DNSImportCommitResultZone {
   zone_id: string | null;
   records_created: number;
   records_deleted: number;
+  records_updated?: number;
   error: string | null;
+  overwrite?: DNSImportOverwrite | null;
+  provider_warning?: string | null;
 }
 
 export interface DNSImportCommitResult {

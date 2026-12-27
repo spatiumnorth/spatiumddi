@@ -114,6 +114,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                             zone_id=str(z.get("Id", "")).split("/")[-1],
                             is_reverse=name.rstrip(".").endswith("arpa"),
                             record_count=z.get("ResourceRecordSetCount"),
+                            private=bool((z.get("Config") or {}).get("PrivateZone")),
                         )
                     )
                 if resp.get("IsTruncated"):
@@ -125,6 +126,18 @@ class Route53DNSDriver(CloudDNSDriverBase):
         return zones
 
     # ── Record listing ──────────────────────────────────────────────────
+    async def zone_signed(self, server: Any, zone: dict[str, Any]) -> bool | None:
+        # A private hosted zone cannot be signed. GetDNSSEC needs
+        # ``route53:GetDNSSEC``; a policy without it raises, i.e. unknown.
+        if zone.get("private"):
+            return False
+        client = self._client(self._load_credentials(server))
+        resp = await asyncio.to_thread(client.get_dnssec, HostedZoneId=zone["zone_id"])
+        serving = (resp.get("Status") or {}).get("ServeSignature")
+        if not serving:
+            return None
+        return serving != "NOT_SIGNING" or bool(resp.get("KeySigningKeys"))
+
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str
     ) -> list[RecordData]:
