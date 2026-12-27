@@ -6094,7 +6094,7 @@ class GrantTemporaryAccessArgs(BaseModel):
 
 _GRANT_MAKES_SUPERADMIN = (
     "This grant would make {who} superadmins, and that needs "
-    "your password or authenticator code, which a chat Apply cannot ask for "
+    "your password or authenticator code, which a chat approval cannot ask for "
     "(#1412). Grant it from Administration → Groups → Time-bound grants instead."
 )
 
@@ -6371,7 +6371,7 @@ async def _preview_approve_change_request(
     preview_text = (
         f"Approve + execute change request `{cr.id}` "
         f"({cr.operation} on {cr.resource_display}), requested by "
-        f"{cr.requested_by_display}. On Apply it runs under YOUR identity "
+        f"{cr.requested_by_display}. On Approve it runs under YOUR identity "
         f"after re-validating state. Underlying preview:\n{inner.preview_text}"
     )
     return PreviewResult(ok=True, detail="ready", preview_text=preview_text)
