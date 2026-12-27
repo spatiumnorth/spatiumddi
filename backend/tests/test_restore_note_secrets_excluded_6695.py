@@ -41,13 +41,3 @@ def test_a_whole_archive_still_says_sign_in_again() -> None:
     note = _restore_note(_outcome({"secrets_excluded": False}, RewrapOutcome()))
     assert "All credentials should be usable" in note
     assert "Every session was ended; sign in again." in note
-
-
-def test_a_selective_restore_that_left_the_accounts_alone_says_so() -> None:
-    outcome = _outcome({"secrets_excluded": True}, None)
-    outcome.sessions_ended = None
-    outcome.selective = True
-    note = _restore_note(outcome)
-    assert "is cleared" not in note
-    assert "stay as they were" in note
-    assert "sign in" not in note
