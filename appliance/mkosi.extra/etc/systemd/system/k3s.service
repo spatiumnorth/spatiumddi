@@ -141,6 +141,10 @@ ExecStartPre=-/bin/sh -c 'test ! -e /var/lib/rancher/k3s/server/db/etcd/tombston
 # then reboots the old way.
 ExecStartPre=-/usr/bin/install -d -m 0700 /var/lib/rancher/k3s/agent/etc/kubelet.conf.d
 ExecStartPre=-/usr/bin/install -m 0600 /usr/lib/spatiumddi/kubelet.conf.d/50-spatium-graceful-shutdown.conf /var/lib/rancher/k3s/agent/etc/kubelet.conf.d/50-spatium-graceful-shutdown.conf
+# #6745: the same for a second drop-in, with which the node lists all of its
+# images in its status and not only the 50 biggest. ``-``: a failed copy never
+# keeps k3s down; the node then has the kubelet's own limit.
+ExecStartPre=-/usr/bin/install -m 0600 /usr/lib/spatiumddi/kubelet.conf.d/50-spatium-node-images.conf /var/lib/rancher/k3s/agent/etc/kubelet.conf.d/50-spatium-node-images.conf
 # ``server`` boots an all-in-one node (control plane + agent). Single
 # node — no joining a cluster. All other flags live in /etc/rancher/
 # k3s/config.yaml so they're operator-editable without touching the

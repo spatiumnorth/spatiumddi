@@ -70,7 +70,8 @@ def _waits(pod: dict, now: datetime) -> bool:
 
 
 def _images_there() -> dict[str, set[str]]:
-    """The images each Ready node has, by the node's name."""
+    """The images each Ready node has, by the node's name. A node on a release before
+    #6745 names only its 50 biggest."""
     out: dict[str, set[str]] = {}
     for node in k8s_api._get_items("/api/v1/nodes"):
         status = node.get("status") or {}

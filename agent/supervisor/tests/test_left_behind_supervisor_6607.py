@@ -432,7 +432,7 @@ def test_an_image_that_comes_in_late(cluster: Cluster) -> None:
 
 
 def test_a_supervisor_that_runs_is_left_alone_whatever_its_node_lists(cluster: Cluster) -> None:
-    """A kubelet lists 50 images at most."""
+    """On a release before #6745 a node lists 50 images at most."""
     _upgrade_without(cluster, ONE)
     cluster.run(120)
     cluster.steps_in = set()
