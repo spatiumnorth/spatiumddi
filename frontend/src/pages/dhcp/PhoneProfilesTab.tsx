@@ -522,7 +522,11 @@ function PhoneProfileEditorForm({
               autoFocus
             />
           </Field>
-          <Field label="Curated vendor (optional)">
+          <Field
+            label="Curated vendor (optional)"
+            // #6577: which phones and firmware the entry covers.
+            hint={vendors.find((v) => v.vendor === vendor)?.description}
+          >
             <select
               className={inputCls}
               value={vendor}
@@ -549,7 +553,7 @@ function PhoneProfileEditorForm({
             rows={2}
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            placeholder="Free-text notes operators see in the profile list."
+            placeholder="Free-text notes about this profile."
           />
         </Field>
 
