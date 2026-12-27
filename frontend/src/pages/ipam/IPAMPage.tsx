@@ -6318,6 +6318,14 @@ export function SubnetDetail({
     return p ? { type: p.type, name: p.name } : null;
   }
 
+  // What the DHCP Pool column reads. A static reservation sits outside every
+  // dynamic pool (validation forbids overlap), so the range match never hits
+  // it; it is labelled for what it is.
+  function ipPoolLabel(addr: IPAddress): string {
+    if (addr.status === "static_dhcp") return "Reservation";
+    return ipPoolInfo(addr)?.name ?? "";
+  }
+
   const { data: dnsDrift } = useQuery({
     queryKey: ["dns-sync-preview", "subnet", subnet.id],
     queryFn: () => ipamApi.dnsSyncPreview(subnet.id),
@@ -6384,16 +6392,31 @@ export function SubnetDetail({
         const cf = colFilters;
         const fm = filterModes;
         if (!applyFilter(a.address, cf.address, fm.address)) return false;
-        if (!applyFilter(a.hostname ?? "", cf.hostname, fm.hostname))
+        // The column shows the full name; the short one matches too (#6638).
+        if (
+          !applyFilter(
+            displayHost(a.hostname, a.fqdn),
+            cf.hostname,
+            fm.hostname,
+          ) &&
+          !applyFilter(a.hostname ?? "", cf.hostname, fm.hostname)
+        )
           return false;
         // MAC column filters either the MAC itself (with punctuation stripped
         // so ``00:11`` and ``0011`` both match) or the OUI vendor name, so
         // "apple" / "cisco" work when the operator knows the maker but not
         // the prefix. Vendor only matches when OUI lookup is enabled and the
         // row carries a vendor value.
+        // Not in Regex mode's expression, where ``.`` and ``-`` mean something
+        // else: that one is tried on the MAC as shown, then without its
+        // punctuation (#6638).
         const macNorm = (a.mac_address ?? "").replace(/[:\-.]/g, "");
-        const macFilter = cf.mac.replace(/[:\-.]/g, "");
-        const macHit = applyFilter(macNorm, macFilter, fm.mac);
+        const macFilter =
+          fm.mac === "regex" ? cf.mac : cf.mac.replace(/[:\-.]/g, "");
+        const macHit =
+          (fm.mac === "regex" &&
+            applyFilter(a.mac_address ?? "", cf.mac, fm.mac)) ||
+          applyFilter(macNorm, macFilter, fm.mac);
         const vendorHit = applyFilter(a.vendor ?? "", cf.mac, fm.mac);
         if (cf.mac && !macHit && !vendorHit) return false;
         if (!applyFilter(a.description ?? "", cf.description, fm.description))
@@ -6420,6 +6443,7 @@ export function SubnetDetail({
           )
         )
           return false;
+        if (!applyFilter(ipPoolLabel(a), cf.pool, fm.pool)) return false;
         if (cf.status && a.status !== cf.status) return false;
         if (cf.dns && ipDnsState(a) !== cf.dns) return false;
         return true;
@@ -6431,6 +6455,8 @@ export function SubnetDetail({
       addressTagFilters,
       dnsDrift,
       subnetHasDnsZone,
+      // The pools are read after the addresses.
+      colFilters.pool ? poolBounds : null,
     ],
   );
   const hasActiveFilter =
@@ -6461,23 +6487,23 @@ export function SubnetDetail({
       }
     };
     // Precompute one sort key per row so the comparator does no parsing
-    // (``Date.parse`` / ``ipStringToInt``) — O(n) key extraction instead of
+    // (``Date.parse`` / ``ipToBigInt``) — O(n) key extraction instead of
     // the O(n log n) parsing a comparator-side parse would cost on a large
-    // subnet. ``num`` carries the numeric key (last_seen epoch / address int,
-    // NaN for a non-v4 address), ``str`` the string key.
+    // subnet. ``num`` carries the last_seen epoch, ``ip`` the address as an
+    // integer of either family (#6638), ``str`` the string key.
     const decorated = filteredAddresses.map((addr) => {
       let num: number | null = null;
       let str = "";
+      let ip: bigint | null = null;
       if (key === "last_seen") {
         num = addr.last_seen_at ? Date.parse(addr.last_seen_at) : null;
       } else if (key === "address") {
-        const ai = ipStringToInt(String(addr.address));
-        num = Number.isFinite(ai) ? ai : NaN;
+        ip = ipToBigInt(String(addr.address));
         str = String(addr.address);
       } else {
         str = strOf(addr);
       }
-      return { addr, num, str };
+      return { addr, num, ip, str };
     });
     // Directional compare (a<b ⇒ negative). ``last_seen`` nulls always
     // sort last irrespective of direction (handled before the mul).
@@ -6489,8 +6515,8 @@ export function SubnetDetail({
         return mul * (a.num - b.num);
       }
       if (key === "address") {
-        if (Number.isFinite(a.num) && Number.isFinite(b.num))
-          return mul * ((a.num as number) - (b.num as number));
+        if (a.ip !== null && b.ip !== null)
+          return a.ip === b.ip ? 0 : mul * (a.ip < b.ip ? -1 : 1);
         return mul * a.str.localeCompare(b.str);
       }
       return mul * a.str.localeCompare(b.str);
@@ -7571,6 +7597,7 @@ export function SubnetDetail({
                                 pool: "",
                               });
                               setFilterModes({});
+                              setAddressTagFilters([]);
                             }}
                             title="Clear all filters"
                             className="rounded p-0.5 text-primary hover:text-destructive"
@@ -7598,15 +7625,22 @@ export function SubnetDetail({
                                 className="w-full rounded border bg-background px-1.5 py-0.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
                               >
                                 <option value="">All</option>
+                                {/* The usual ones, and whatever else a row
+                                    here carries (#6638). */}
                                 {[
-                                  "allocated",
-                                  "available",
-                                  "reserved",
-                                  "dhcp",
-                                  "static_dhcp",
-                                  "network",
-                                  "broadcast",
-                                  "orphan",
+                                  ...new Set([
+                                    "allocated",
+                                    "available",
+                                    "reserved",
+                                    "deprecated",
+                                    "discovered",
+                                    "dhcp",
+                                    "static_dhcp",
+                                    "network",
+                                    "broadcast",
+                                    "orphan",
+                                    ...(addresses?.map((a) => a.status) ?? []),
+                                  ]),
                                 ].map((s) => (
                                   <option key={s} value={s}>
                                     {s}
@@ -8072,15 +8106,11 @@ export function SubnetDetail({
                               {dhcpOn && (
                                 <td className="px-4 py-2">
                                   {(() => {
-                                    // A static reservation sits outside every
-                                    // dynamic pool (validation forbids overlap),
-                                    // so the range match below never hits and the
-                                    // cell would read "—" for a DHCP-managed IP.
-                                    // Label it explicitly.
+                                    // See ``ipPoolLabel``.
                                     if (addr.status === "static_dhcp")
                                       return (
                                         <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-violet-100 text-violet-800 dark:bg-violet-900/30 dark:text-violet-400">
-                                          Reservation
+                                          {ipPoolLabel(addr)}
                                         </span>
                                       );
                                     const pi = ipPoolInfo(addr);
@@ -16979,12 +17009,7 @@ export function BlockDetailView({
                                 className="w-full rounded border bg-background px-1.5 py-0.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
                               >
                                 <option value="">All</option>
-                                {[
-                                  "active",
-                                  "reserved",
-                                  "deprecated",
-                                  "quarantine",
-                                ].map((s) => (
+                                {SUBNET_STATUSES.map((s) => (
                                   <option key={s} value={s}>
                                     {s}
                                   </option>
@@ -17716,8 +17741,9 @@ export function SpaceTableView({
             return false;
           if (
             spaceFilter.name &&
-            b.name &&
-            !b.name.toLowerCase().includes(spaceFilter.name.toLowerCase())
+            !(b.name ?? "")
+              .toLowerCase()
+              .includes(spaceFilter.name.toLowerCase())
           )
             return false;
           return true;
@@ -17728,8 +17754,9 @@ export function SpaceTableView({
             return false;
           if (
             spaceFilter.name &&
-            s.name &&
-            !s.name.toLowerCase().includes(spaceFilter.name.toLowerCase())
+            !(s.name ?? "")
+              .toLowerCase()
+              .includes(spaceFilter.name.toLowerCase())
           )
             return false;
           if (
@@ -18082,7 +18109,7 @@ export function SpaceTableView({
                               className="w-full rounded border border-border bg-background px-1.5 py-0.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
                             >
                               <option value="">All</option>
-                              {["active", "reserved", "deprecated"].map((s) => (
+                              {SUBNET_STATUSES.map((s) => (
                                 <option key={s} value={s}>
                                   {s}
                                 </option>
