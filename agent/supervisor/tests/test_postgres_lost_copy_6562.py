@@ -112,7 +112,8 @@ class World:
             assert self.others or sent["preconditions"]["uid"] == meta["uid"]
             assert "gracePeriodSeconds" not in sent, "nothing is removed by force"
             # A Job's pod on the lost node never goes: a Job that waits for it stays.
-            assert "/jobs/" not in path or sent["propagationPolicy"] == "Background"
+            background = sent.get("propagationPolicy") == "Background"
+            assert self.others or "/jobs/" not in path or background
             del self.objects[path]
         self.writes.append(f"{method} {path.rpartition('/')[2].removeprefix(DB + '-')}")
         return 200, b"{}"
@@ -135,12 +136,15 @@ class World:
         claim = self._put(path, labels=labels, spec=spec)
         claim["metadata"]["annotations"] = {STATUS: status}
         if node:
-            host = {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}
-            terms = {"nodeSelectorTerms": [{"matchExpressions": [host]}]}
-            self._put(
-                f"/api/v1/persistentvolumes/pv-{copy}", spec={"nodeAffinity": {"required": terms}}
-            )
+            self._volume(copy, node)
         return claim
+
+    def _volume(self, copy: int, node: str) -> None:
+        host = {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}
+        terms = {"nodeSelectorTerms": [{"matchExpressions": [host]}]}
+        self._put(
+            f"/api/v1/persistentvolumes/pv-{copy}", spec={"nodeAffinity": {"required": terms}}
+        )
 
     def _pod(self, copy: int) -> None:
         """The scheduler: on the node of its volume, if that is Ready and has no

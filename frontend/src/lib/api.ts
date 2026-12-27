@@ -16244,9 +16244,12 @@ export interface ClusterPostgresInstance {
 export interface ClusterPostgresFinding {
   instance: string;
   node: string | null;
-  /** "not_ready" | "not_streaming" | "supervisor_reported" */
+  /** "not_ready" | "not_streaming" | "supervisor_reported" | "no_node" |
+   *  "second_copy" */
   kind: string;
   detail: string;
+  /** #6609 — what to do about it, for a copy that is kept aside. */
+  advice?: string | null;
   since: string | null;
 }
 

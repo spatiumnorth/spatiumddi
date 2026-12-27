@@ -118,7 +118,8 @@ rules:
     # #6562 — patch: postgres_lost_copy marks the claim of a lost node's
     # database copy ``cnpg.io/pvcStatus: detached``, so that the operator
     # starts the copies of the live nodes, and marks it back once the node is
-    # there again. Annotations only.
+    # there again. #6609 — so it does after a Replace, until a node is free for
+    # the next copy, and with the second one on a node. Annotations only.
     verbs: ["get", "list", "delete", "create", "patch"]
   - apiGroups: [""]
     resources: ["pods"]

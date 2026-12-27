@@ -1337,6 +1337,7 @@ def reclaim_stranded_postgres_storage(
     evicted_nodes: Iterable[str] = (),
     namespace: str = "spatium",
     cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+    keep_place: Callable[[list[dict]], bool] | None = None,
 ) -> PostgresReclaim:
     """Delete the CloudNativePG instance claims (with the instance's Jobs and
     its Pending pod) pinned to a node that no longer exists, so the operator
@@ -1388,6 +1389,12 @@ def reclaim_stranded_postgres_storage(
     back, such as an unfinished Job. Otherwise the operator makes the claim
     again within seconds and takes a finished Job for its copy, and somebody
     has to delete that Job, the claim and the pod by hand.
+
+    #6609: with the claim gone the operator asks for the next copy at once, and
+    after a Replace no node is free for it before the replacement is there: a live
+    node that rebooted got it. So the claims of a copy that the database still
+    wants are handed to ``keep_place``, which has them keep its place until there
+    is a node. Only those it wants no more, after a demote, are deleted here.
     """
     forced = {str(n) for n in evicted_nodes if n}
     cr_path = (
@@ -1460,12 +1467,17 @@ def reclaim_stranded_postgres_storage(
     sources: dict[str, str] = {}
     pinned_to: dict[str, set[str]] = {}
     already_terminating: set[str] = set()
+    counted: set[str] = set()  # as the operator does, whatever a claim's status is
+    objects: dict[str, dict] = {}
     for pvc in items:
         instance = _cnpg_instance_of(pvc, cluster_name)
         if instance is None:
             continue
         meta = pvc.get("metadata") or {}
         name = str(meta.get("name") or "")
+        objects[name] = pvc
+        if not meta.get("deletionTimestamp"):
+            counted.add(instance)
         pinned, source, pin_err = _pvc_pinned_hostnames(pvc)
         if pin_err:
             return PostgresReclaim(error=f"{name}: {pin_err}")
@@ -1486,6 +1498,7 @@ def reclaim_stranded_postgres_storage(
     deferred: list[str] = []
     terminating: list[str] = []
     deferred_reason = ""
+    unwanted = len(counted) - want
     for instance, claims in sorted(stranded.items()):
         if primary_unknown:
             deferred.append(instance)
@@ -1495,6 +1508,19 @@ def reclaim_stranded_postgres_storage(
             deferred.append(instance)
             deferred_reason = "instance is the current or target primary; retrying next tick"
             continue
+        if keep_place and unwanted <= 0 and not already_terminating & set(claims):
+            try:
+                kept = keep_place([objects[name] for name in sorted(claims)])
+            except RuntimeError as exc:
+                return answer(reclaimed, deferred, str(exc), sources,
+                              deferred_reason, terminating=terminating)
+            if not kept:
+                deferred.append(instance)
+                deferred_reason = "a claim has changed since it was read; retrying next tick"
+                continue
+            claims = []  # they stay, and only the pod goes
+        elif instance in counted:
+            unwanted -= 1
         for name in sorted(claims):
             if name in already_terminating:
                 # Deleted on an earlier tick; pvc-protection is holding it

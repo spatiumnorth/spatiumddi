@@ -720,6 +720,32 @@ the reference topologies are in
     primary. Each control-plane member's supervisor looks for this in its
     main loop, because without a database no heartbeat is answered. By hand:
     [Troubleshooting](../TROUBLESHOOTING.md#the-database-does-not-come-back-on-a-node-that-reboots-while-another-one-is-lost-cnpg).
+  - **A new copy while no node is free (#6609).** After a **Replace** the
+    operator made a new copy, and its Job waited for a control-plane node
+    without one. A live node that reboots is that for a few seconds, and so
+    it got a second copy. It runs one of the two, and after the next reboot
+    that could be the older one; when no other copy ran, the database was
+    back at the day that one was made. Now the operator is not asked for a
+    copy before a node is free for it. The volume claim of the lost copy
+    stays after the **Replace**, set aside with the note
+    `spatiumddi.org/stays-aside: no-node`, and keeps the place
+    (`supervisor.postgres.place_kept`). Once a node without a copy is Ready,
+    the supervisor deletes that claim, and the operator makes the new copy
+    there (`supervisor.postgres.new_copy_no_longer_waits`). After a demote
+    the claim goes at once: the database then wants one copy less. Where the
+    Job of a new copy waits all the same, from before an upgrade or because
+    the free node went away, its empty claim is set aside in the same way
+    and the Job is deleted (`supervisor.postgres.new_copy_waits_for_a_node`).
+    A node that is only on its way up is waited for, for two minutes. Where
+    a node has two copies already, the one that waits is set aside with the
+    note `extra` (`supervisor.postgres.second_copy_set_aside`). It is neither
+    started nor deleted until a person has looked, because only the data
+    shows which of the two is newer. The database row on **Cluster → Overview** and the
+    `postgres_instance_unhealthy` alert name both kinds, and say what to do:
+    [Troubleshooting](../TROUBLESHOOTING.md#a-node-has-two-copies-of-the-database).
+    A version before 1.1.2 knows neither note. After a rollback to one both
+    kinds stay aside, so no old data comes back, but a replacement gets no
+    copy until you delete the claim that has the note `no-node`.
 - **Redis HA = Sentinel.** Each member pairs a redis-server + a sentinel
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
