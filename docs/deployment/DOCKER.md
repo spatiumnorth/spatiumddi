@@ -278,6 +278,8 @@ The `SECRET_KEY`-derived fallback is never removed, so a missed value still decr
 
 Needed when an install has been running on the `.env.example` placeholder or another weak key: from #1222 the api refuses to start on one, and an upgrade stops there with an error pointing here. It is also how you rotate a key you suspect has leaked.
 
+Rotating it also means backup retention no longer recognises the archives written under the old key, so it keeps them: [delete them by hand](../features/SYSTEM_ADMIN.md#which-archives-retention-deletes).
+
 `SECRET_KEY` does two jobs. It signs session tokens, which simply stop verifying, so everyone signs in again. And unless `CREDENTIAL_ENCRYPTION_KEY` is set, it is the source of the key every stored credential is encrypted with (LDAP binds, integration tokens, AI provider keys, TSIG secrets, backup-target passwords). Those have to be re-encrypted for the new key before the api uses them, or they all become unreadable:
 
 ```bash

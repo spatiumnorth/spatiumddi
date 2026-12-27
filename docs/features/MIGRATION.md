@@ -358,6 +358,12 @@ scope's router, or the router's address is free in it, the preview and the
 result say so. They also name a router that lies outside the subnet or on its
 network or broadcast address, and one inside a dynamic pool.
 
+While a scope is being written, a delete, split, merge, resize or block move of
+subnets and blocks in its IP space waits (`423` after 20 s, retry). A scope
+whose subnet was deleted, merged or split before the import got to it fails
+with a message saying so, or is matched like any scope whose subnet does not
+exist yet.
+
 Per-scope conflict actions when the target group **already serves a
 scope on the matched subnet**: **skip** (default) or **overwrite**.
 Client classes are group-scoped and created once. One whose name the group
@@ -1028,7 +1034,7 @@ snapshot, so a restore always returns the true pre-migration values.
 > **SpatiumDDI does not lower the TTLs on the Windows side, and that is
 > deliberate** — even though those are the values resolvers are
 > actually caching today, and therefore the ones that matter. Record
-> writes to a Windows DNS server ride RFC 2136, where "change the TTL"
+> writes to a Windows DNS server without credentials ride RFC 2136, where "change the TTL"
 > is expressed as a **delete of the rrset followed by an add**, and
 > SpatiumDDI will not issue an unattended delete against a zone that is
 > still live and authoritative for production. The WinRM Path B

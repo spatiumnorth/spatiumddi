@@ -92,7 +92,8 @@ async def _reserve(
     r = await client.post(
         f"/api/v1/dhcp/scopes/{scope_id}/statics",
         headers=ids["h"],
-        json={"ip_address": IP, "mac_address": mac, "hostname": host},
+        # The second of the two is another device on a held address (#6488).
+        json={"ip_address": IP, "mac_address": mac, "hostname": host, "force": True},
     )
     assert r.status_code == 201, r.text
     return uuid.UUID(r.json()["id"])

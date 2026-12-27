@@ -30,6 +30,7 @@ import { IPSpacePicker } from "@/components/ipam/space-picker";
 import { DEVICE_SECONDS_BOUNDS, secondsFieldError } from "@/lib/seconds";
 import { DEVICE_TYPE_OPTIONS, Field, errMsg, inputCls } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Static option lists ──────────────────────────────────────────────
 
@@ -212,8 +213,24 @@ function DeviceForm({
 
   // Errors + test results
   const [error, setError] = useState<string | null>(null);
-  const [testResult, setTestResult] =
-    useState<NetworkTestConnectionResult | null>(null);
+  // What the SNMP test reaches the device with; its answer is shown only while
+  // these hold.
+  const [testResult, setTestResult, startTest] =
+    useTestResult<NetworkTestConnectionResult>({
+      ipAddress,
+      snmpVersion,
+      snmpPort,
+      snmpTimeout,
+      snmpRetries,
+      community,
+      v3SecurityName,
+      v3SecurityLevel,
+      v3AuthProtocol,
+      v3AuthKey,
+      v3PrivProtocol,
+      v3PrivKey,
+      v3ContextName,
+    });
 
   // ── Validation helpers ──
 
@@ -382,6 +399,7 @@ function DeviceForm({
       }
       return networkApi.testConnection(id);
     },
+    onMutate: startTest,
     onSuccess: (result) => {
       setTestResult(result);
       qc.invalidateQueries({ queryKey: ["network-devices"] });

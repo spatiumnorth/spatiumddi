@@ -1299,7 +1299,7 @@ class SetZoneUpdateAclArgs(BaseModel):
         default=None,
         description=(
             "Leave unset. The proposal pins the ACL version current when it is "
-            "proposed, and Apply refuses if the ACL has changed since."
+            "proposed, and Approve is refused if the ACL has changed since."
         ),
     )
 

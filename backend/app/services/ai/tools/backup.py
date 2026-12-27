@@ -54,7 +54,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.backup import BackupTarget, RestoreDrill
 from app.services.ai.tools.base import register_tool
-from app.services.audit_redact import redact_audit_value
+from app.services.audit_redact import redact_audit_row_value, redact_audit_value
 
 
 def _superadmin_gate(user: User) -> dict[str, Any] | None:
@@ -213,7 +213,8 @@ class ListBackupArchivesArgs(BaseModel):
         "(superadmin only). Calls the driver's ``list_archives`` so "
         "the result matches what the Backup admin page's Archives "
         "drawer shows. Returns filename / size_bytes / created_at "
-        "newest-first. Use for 'what's on my S3 bucket?' or 'how "
+        "newest-first, and how many are old backups without an owner "
+        "tag, which retention never deletes. Use for 'what's on my S3 bucket?' or 'how "
         "many archives are at the corp-vault target?'. Errors from "
         "the destination (auth failed, bucket not found, etc.) are "
         "returned in the response rather than raised."
@@ -241,6 +242,7 @@ async def list_backup_archives_at_target(
         return {"error": f"backup target {args.target!r} not found (by id or name)"}
 
     # Lazy imports to keep the module's top-level cheap on startup.
+    from app.services.backup import ownership  # noqa: PLC0415
     from app.services.backup.targets import (  # noqa: PLC0415
         BackupDestinationError,
         SecretFieldError,
@@ -285,6 +287,9 @@ async def list_backup_archives_at_target(
             "kind": target.kind,
         },
         "count": len(archives),
+        # Backups with no owner tag, which retention never deletes (#6578).
+        # An admin cleans them up on the Backup page; there is no tool for it.
+        "unmarked_count": sum(ownership.is_unmarked_backup(a.filename) for a in archives),
         "archives": [
             {
                 "filename": a.filename,
@@ -369,7 +374,7 @@ async def find_backup_audit_history(
             "result": r.result,
             # Redacted as the audit API redacts them (#2009 / #2015).
             "error_detail": redact_audit_value(r.error_detail),
-            "new_value": redact_audit_value(r.new_value),
+            "new_value": redact_audit_row_value(r.resource_type, r.new_value),
         }
         for r in rows
     ]

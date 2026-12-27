@@ -1,5 +1,4 @@
 import { recordTypeServable } from "@/lib/recordTypeGates";
-import { isNameTargetType, resolveTarget } from "@/lib/dns-target";
 import {
   armRemovalFocus,
   handOffFocusOnRemove,
@@ -37,9 +36,10 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
+import { NameTargetHint } from "./NameTargetHint";
 import { ZoneSerialsLine } from "./ZoneSerialsLine";
 import { servedApexWords, type ZoneServing } from "./servedApexWords";
-import { RefusedChanges, ZoneWarning } from "./ZoneWarnings";
+import { RefusedChanges, ProviderWarning, ZoneWarning } from "./ZoneWarnings";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import {
   Globe,
@@ -179,6 +179,7 @@ import {
   syncJobToGroupResult,
   type ResolverPreset,
 } from "@/lib/api";
+import { WarningNotes } from "@/components/ui/warning-notes";
 import { readWholeNumber } from "@/lib/wholeNumber";
 import {
   allowListCaption,
@@ -235,6 +236,7 @@ import {
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
 import { countNoun } from "@/lib/count-noun";
+import { useTestResult } from "@/lib/testResult";
 
 // #1338 — a read-only user is offered no DNS write it would be refused.
 // Each DNS route needs the HTTP method's action on the type it serves
@@ -906,6 +908,8 @@ function ImportZoneModal({
   const [preview, setPreview] = useState<DNSImportPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [zoneWarning, setZoneWarning] = useState("");
+  // #6491 — saved, but the group's DNS provider did not take it.
+  const [providerWarning, setProviderWarning] = useState("");
   // #2167 — the import works on the shared records only (no view picker), so
   // a group with split-horizon views says so before anything is replaced.
   const { data: views } = useQuery({
@@ -941,8 +945,9 @@ function ImportZoneModal({
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });
-      if (res.zone_warning) {
-        setZoneWarning(res.zone_warning);
+      if (res.zone_warning || res.provider_warning) {
+        setZoneWarning(res.zone_warning ?? "");
+        setProviderWarning(res.provider_warning ?? "");
         setPreview(null);
         return;
       }
@@ -1047,6 +1052,12 @@ function ImportZoneModal({
         </p>
 
         {zoneWarning && <ZoneWarning text={zoneWarning} />}
+        {providerWarning && (
+          <ProviderWarning
+            saved="The records were saved."
+            text={providerWarning}
+          />
+        )}
         {error && (
           <FormError className="rounded border border-destructive/40 bg-destructive/10 px-3 py-2">
             {error}
@@ -1726,10 +1737,6 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   const [winUseTLS, setWinUseTLS] = useState(winInitial.useTls);
   const [winVerifyTLS, setWinVerifyTLS] = useState(winInitial.verifyTls);
   const [winClearCreds, setWinClearCreds] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    ok: boolean;
-    message: string;
-  } | null>(null);
 
   // Cloud DNS credential state (issue #37, Part B). Provider-specific dict
   // keyed by field. On edit, fields render blank ("leave blank to keep") and
@@ -1788,6 +1795,12 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               : cloudCreds.verify_tls === "true",
         },
   );
+  // The API returns neither half of the WinRM login, so both are asked.
+  const mustEnterWinUsername =
+    driver === "windows_dns" &&
+    reask.asks(hasExistingCreds) &&
+    !winClearCreds &&
+    !winUsername;
   const mustEnterWinPassword =
     driver === "windows_dns" &&
     reask.asks(hasExistingCreds) &&
@@ -1805,6 +1818,27 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
     reask.asks(hasExistingCreds) &&
     !cloudClearCreds &&
     !(cloudCreds.api_token ?? "").trim();
+
+  // What either Test Connection is about; the answer is shown only while these
+  // hold. The stored-credential test too: beside a changed field it would read
+  // as an answer for what the dialog now shows.
+  const [testResult, setTestResult, startTest] = useTestResult<{
+    ok: boolean;
+    message: string;
+  }>({
+    driver,
+    host,
+    port,
+    winUsername,
+    winPassword,
+    winPort,
+    winTransport,
+    winUseTLS,
+    winVerifyTLS,
+    winClearCreds,
+    cloudCreds,
+    cloudClearCreds,
+  });
 
   const testMut = useMutation({
     mutationFn: () => {
@@ -1825,7 +1859,8 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
         ...(editing && hasExistingCreds ? { server_id: server!.id } : {}),
       });
     },
-    onSuccess: setTestResult,
+    onMutate: startTest,
+    onSuccess: (result) => setTestResult(result),
     onError: (e: ApiError) =>
       setTestResult({ ok: false, message: formatApiError(e, "Test failed") }),
   });
@@ -1836,7 +1871,8 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   // why the button only appears when editing.
   const credTestMut = useMutation({
     mutationFn: () => dnsApi.testServerConnection(groupId, server!.id),
-    onSuccess: setTestResult,
+    onMutate: startTest,
+    onSuccess: (result) => setTestResult(result),
     onError: (e: ApiError) =>
       setTestResult({ ok: false, message: formatApiError(e, "Test failed") }),
   });
@@ -1902,7 +1938,9 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
       ...(rolesReadOnly ? {} : { roles: roleList }),
       notes,
       is_enabled: isEnabled,
-      ...(apiKey && !cloud ? { api_key: apiKey } : {}),
+      ...(apiKey && !cloud && driver !== "windows_dns"
+        ? { api_key: apiKey }
+        : {}),
       // #934 — only on edit, and only when actually changed. Sending an
       // unchanged group_id is a server-side no-op, but sending is_primary
       // unchanged would still take the demotion path on every save.
@@ -2113,12 +2151,13 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
         {driver === "windows_dns" && (
           <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
             <strong>Windows DNS:</strong>{" "}
-            <span className="font-medium">Path A</span> (always on): record CRUD
-            via RFC 2136 — zones must exist in Windows DNS Manager with
-            <em> Nonsecure and secure</em> dynamic updates enabled.{" "}
-            <span className="font-medium">Path B</span> (optional, configure
-            credentials below): adds WinRM-backed zone topology reads so you can
-            import existing zones into SpatiumDDI. No agent container required
+            <span className="font-medium">Path A</span> (no credentials):
+            records are written via RFC 2136 — zones must exist in Windows DNS
+            Manager with <em>Nonsecure and secure</em> dynamic updates enabled.{" "}
+            <span className="font-medium">Path B</span> (credentials below):
+            records are written with PowerShell over WinRM, secure-only zones
+            included, primary zones can be created and existing zones imported.
+            DNSSEC signing is done in DNS Manager. No agent container required
             either way.
           </div>
         )}
@@ -2199,7 +2238,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                 those two exist for the agent-managed drivers. Host + DNS
                 port above stay meaningful: they're the DNS service address
                 shown in the UI and used by health checks. */}
-            {driver !== "technitium_api" && (
+            {driver !== "technitium_api" && driver !== "windows_dns" && (
               <div className="grid grid-cols-2 gap-3">
                 <Field label="API Port (rndc / REST)">
                   <input
@@ -2368,10 +2407,11 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                 Path B — WinRM / PowerShell (optional)
               </div>
               <p className="mt-1 text-muted-foreground">
-                Fill the fields below to unlock zone-topology reads (import
-                existing Windows DNS zones into SpatiumDDI). Credentials are
-                stored Fernet-encrypted and never returned by the API. Leave
-                blank to stay on Path A only (record CRUD via RFC 2136).
+                With credentials, SpatiumDDI writes records with PowerShell over
+                WinRM, creates primary zones and imports existing ones.
+                Credentials are stored Fernet-encrypted and never returned by
+                the API. Leave blank to stay on Path A only (records via RFC
+                2136).
               </p>
             </div>
 
@@ -2396,10 +2436,10 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                     Add the account to{" "}
                     <code className="font-mono">Remote Management Users</code>{" "}
                     (transport) and to{" "}
-                    <code className="font-mono">DnsAdmins</code> for zone CRUD
-                    (read-only needs only the first). DCs have the same domain
-                    group quirks as Windows DHCP — see the DHCP server checklist
-                    if you hit <code>0x80080005</code>.
+                    <code className="font-mono">DnsAdmins</code> for record and
+                    zone writes (read-only needs only the first). DCs have the
+                    same domain group quirks as Windows DHCP — see the DHCP
+                    server checklist if you hit <code>0x80080005</code>.
                   </p>
                 </div>
                 <div>
@@ -2448,12 +2488,18 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             <div
               className={`grid grid-cols-2 gap-3 ${winClearCreds ? "opacity-40 pointer-events-none" : ""}`}
             >
-              <Field label="Username">
+              <Field
+                label="Username"
+                hint={mustEnterWinUsername ? reask.hint : undefined}
+              >
                 <input
                   className={inputCls}
                   value={winUsername}
                   onChange={(e) => setWinUsername(e.target.value)}
-                  placeholder={"CORP\\dnsreader"}
+                  required={mustEnterWinUsername}
+                  placeholder={
+                    mustEnterWinUsername ? reask.placeholder : "CORP\\dnsreader"
+                  }
                   autoComplete="off"
                 />
               </Field>
@@ -2528,14 +2574,12 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             >
               <button
                 type="button"
-                onClick={() => {
-                  setTestResult(null);
-                  testMut.mutate();
-                }}
+                onClick={() => testMut.mutate()}
                 disabled={
                   testMut.isPending ||
                   !host ||
                   mustEnterWinPassword ||
+                  mustEnterWinUsername ||
                   (!winUsername && !(editing && hasExistingCreds))
                 }
                 className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
@@ -2545,6 +2589,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               {editing &&
                 hasExistingCreds &&
                 !mustEnterWinPassword &&
+                !mustEnterWinUsername &&
                 !(winUsername && winPassword) && (
                   <span className="text-[11px] text-muted-foreground">
                     {winUsername
@@ -2729,10 +2774,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    setTestResult(null);
-                    credTestMut.mutate();
-                  }}
+                  onClick={() => credTestMut.mutate()}
                   disabled={credTestMut.isPending}
                   className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
                 >
@@ -2766,7 +2808,9 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
           onClose={onClose}
           pending={mut.isPending}
           label={server ? "Save" : "Add Server"}
-          disabled={mustEnterWinPassword || mustEnterApiToken}
+          disabled={
+            mustEnterWinPassword || mustEnterWinUsername || mustEnterApiToken
+          }
         />
       </form>
     </Modal>
@@ -2791,11 +2835,14 @@ function DnssecCard({
   zoneId,
   zoneName,
   initiallyEnabled,
+  canSign,
 }: {
   groupId: string;
   zoneId: string;
   zoneName: string;
   initiallyEnabled: boolean;
+  /** #6159 — the group's ``dnssec_signing_supported``. */
+  canSign: boolean;
 }) {
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
@@ -2877,6 +2924,9 @@ function DnssecCard({
   const signingUnmanaged = info.data?.signing_unmanaged ?? false;
   const unmanagedNote =
     "DNSSEC is not supported on the agentless Technitium API driver: there is no agent to keep the zone signed on a new server, a re-created zone or a lost volume. Use an agent-managed Technitium, BIND9 or PowerDNS group for signed zones.";
+  // The agentless Technitium API driver keeps its own disabled button and
+  // explanation; any other group without signing shows no Sign button.
+  const cannotSign = !canSign && !signingUnmanaged;
   const busy =
     signMut.isPending || unsignMut.isPending || rolloverMut.isPending;
 
@@ -2951,10 +3001,10 @@ function DnssecCard({
               </>
             ) : (
               <>
-                Zone is <span className="font-medium">unsigned</span>. Sign to
-                generate the signing keys (a single CSK on BIND&rsquo;s default
-                policy, a KSK + ZSK pair on a custom one) and publish DS records
-                to the parent registrar. BIND9 (inline-signing) + PowerDNS.
+                Zone is <span className="font-medium">unsigned</span>.{" "}
+                {cannotSign
+                  ? "Signing is not available here: a server in this group cannot sign zones."
+                  : "Sign to generate the signing keys (a single CSK on BIND’s default policy, a KSK + ZSK pair on a custom one) and publish DS records to the parent registrar. BIND9 (inline-signing) + PowerDNS."}
               </>
             )}
           </div>
@@ -2965,20 +3015,22 @@ function DnssecCard({
         >
           {enabled ? (
             <>
-              <button
-                type="button"
-                disabled={busy || signingUnmanaged}
-                onClick={() => signMut.mutate(undefined)}
-                className="rounded border px-2 py-1 text-xs hover:bg-accent disabled:opacity-50"
-                title={
-                  signingUnmanaged
-                    ? unmanagedNote
-                    : "Re-run sign (keeps the current policy)"
-                }
-                {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
-              >
-                {signMut.isPending ? "Re-signing…" : "Re-sign"}
-              </button>
+              {!cannotSign && (
+                <button
+                  type="button"
+                  disabled={busy || signingUnmanaged}
+                  onClick={() => signMut.mutate(undefined)}
+                  className="rounded border px-2 py-1 text-xs hover:bg-accent disabled:opacity-50"
+                  title={
+                    signingUnmanaged
+                      ? unmanagedNote
+                      : "Re-run sign (keeps the current policy)"
+                  }
+                  {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
+                >
+                  {signMut.isPending ? "Re-signing…" : "Re-sign"}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={busy}
@@ -2989,7 +3041,7 @@ function DnssecCard({
                 {unsignMut.isPending ? "Unsigning…" : "Unsign"}
               </button>
             </>
-          ) : (
+          ) : cannotSign ? null : (
             <>
               <select
                 value={policyId}
@@ -3224,8 +3276,12 @@ function ZoneModalForm({
     queryFn: () => dnsApi.listGroups(),
     staleTime: 30_000,
   });
-  const groupDrivers =
-    groupList?.find((g) => g.id === groupId)?.server_drivers ?? [];
+  const group = groupList?.find((g) => g.id === groupId);
+  const groupDrivers = group?.server_drivers ?? [];
+  // #6159 — what the group's servers cannot do is not offered (the API
+  // refuses it).
+  const unsupportedTypes = group?.unsupported_zone_types ?? [];
+  const canSign = group?.dnssec_signing_supported !== false;
   const technitiumApi = groupDrivers.includes("technitium_api");
   // PowerDNS serves primary and secondary zones only (#4570).
   const powerdns = groupDrivers.includes("powerdns");
@@ -3250,11 +3306,15 @@ function ZoneModalForm({
   );
   // The agentless Technitium driver applies only a Primary zone, so a stored
   // default zone type it would refuse is not offered.
+  const defaultType = dnsDefaults?.dns_default_zone_type ?? "primary";
   const zoneType =
     pickedZoneType ??
-    (technitiumApi || powerdns
+    (technitiumApi || powerdns || unsupportedTypes.includes(defaultType)
       ? "primary"
-      : (dnsDefaults?.dns_default_zone_type ?? "primary"));
+      : defaultType);
+  // A stored type stays selectable, so an existing zone saves as it is.
+  const offersType = (type: string) =>
+    !unsupportedTypes.includes(type) || zone?.zone_type === type;
   const setZoneType = setPickedZoneType;
   const ttl = pickedTtl ?? String(dnsDefaults?.dns_default_ttl ?? 3600);
   const setTtl = setPickedTtl;
@@ -3430,7 +3490,7 @@ function ZoneModalForm({
     // DnssecCard. Sending the value the dialog opened with would re-send a
     // stale flag (unsigning a zone signed since), and for a non-superadmin
     // any change to it is refused (#1861).
-    if (!zone) payload.dnssec_enabled = dnssec;
+    if (!zone) payload.dnssec_enabled = canSign && dnssec;
     // A new zone whose TTL the operator left alone sends none, and the server
     // takes it from Settings as stored now (#4309); the agentless Technitium
     // driver's fixed stock TTL is sent.
@@ -3582,15 +3642,16 @@ function ZoneModalForm({
               }
             >
               <option value="primary">Primary</option>
-              {(!technitiumApi || zoneType === "secondary") && (
-                <option value="secondary">Secondary</option>
-              )}
-              {(!technitiumApi || zoneType === "stub") &&
-                (!powerdns || zone?.zone_type === "stub") && (
-                  <option value="stub">Stub</option>
+              {(!technitiumApi || zoneType === "secondary") &&
+                offersType("secondary") && (
+                  <option value="secondary">Secondary</option>
                 )}
+              {(!technitiumApi || zoneType === "stub") &&
+                (!powerdns || zone?.zone_type === "stub") &&
+                offersType("stub") && <option value="stub">Stub</option>}
               {(!technitiumApi || zoneType === "forward") &&
-                (!powerdns || zone?.zone_type === "forward") && (
+                (!powerdns || zone?.zone_type === "forward") &&
+                offersType("forward") && (
                   <option value="forward">Forward</option>
                 )}
             </select>
@@ -3823,6 +3884,10 @@ function ZoneModalForm({
               <div className="mt-1 text-xs text-muted-foreground">
                 Manage signing in the panel below.
               </div>
+            ) : !canSign ? (
+              <div className="mt-1 text-xs text-muted-foreground">
+                Not available: a server in this group cannot sign zones.
+              </div>
             ) : (
               <label className="flex items-center gap-2 mt-2 cursor-pointer">
                 <input
@@ -3843,6 +3908,7 @@ function ZoneModalForm({
             zoneId={zone.id}
             zoneName={zone.name}
             initiallyEnabled={zone.dnssec_enabled}
+            canSign={canSign}
           />
         )}
         <Field label="Color">
@@ -4040,6 +4106,8 @@ function RecordModalForm({
   const [error, setError] = useState("");
   // #6242 — saved, but BIND9 will not serve it until an address exists.
   const [zoneWarning, setZoneWarning] = useState("");
+  // #6491 — saved, but the group's DNS provider did not take it.
+  const [providerWarning, setProviderWarning] = useState("");
   // #3637 — a LUA snippet runs inside pdns_server, so writing one is
   // superadmin-only on the server (create and change of its value).
   const { isSuperadmin: canWriteLua } = usePermissions();
@@ -4057,10 +4125,6 @@ function RecordModalForm({
       ? RECORD_TYPES
       : RECORD_TYPES.filter((t) => t !== "LUA" || type === "LUA")
   ).filter((t) => t === type || recordTypeServable(t, driversForTypes));
-  // #5021 — what a name target (CNAME / MX / ...) resolves to in this zone.
-  const nameTarget = isNameTargetType(type)
-    ? resolveTarget(value, zoneName)
-    : null;
   // Owner-name check — permits `_`, a leftmost `*`, and empty/`@` (apex).
   const nameErr = recordOwnerError(name, type, zoneName);
 
@@ -4096,8 +4160,10 @@ function RecordModalForm({
       qc.invalidateQueries({ queryKey: ["zone-server-state"] });
       // An apex NS change alters what Delegate would create (#4310).
       qc.invalidateQueries({ queryKey: ["dns-delegation-preview"] });
-      if (saved.zone_warning) setZoneWarning(saved.zone_warning);
-      else onClose();
+      if (saved.zone_warning || saved.provider_warning) {
+        setZoneWarning(saved.zone_warning ?? "");
+        setProviderWarning(saved.provider_warning ?? "");
+      } else onClose();
     },
     onError: (e: ApiError) => setError(formatApiError(e)),
   });
@@ -4155,10 +4221,18 @@ function RecordModalForm({
     mut.mutate(diff);
   }
 
-  if (zoneWarning)
+  if (zoneWarning || providerWarning)
     return (
       <Modal title={record ? "Edit Record" : "Add Record"} onClose={onClose}>
-        <ZoneWarning text={zoneWarning} />
+        <div className="space-y-2">
+          {providerWarning && (
+            <ProviderWarning
+              saved="The record is saved."
+              text={providerWarning}
+            />
+          )}
+          {zoneWarning && <ZoneWarning text={zoneWarning} />}
+        </div>
         <div className="flex justify-end pt-3">
           <button
             type="button"
@@ -4288,32 +4362,12 @@ function RecordModalForm({
               it.
             </p>
           )}
-          {nameTarget && (
-            <div role="status" className="mt-1 space-y-1">
-              <p className="text-[11px] text-muted-foreground">
-                Points to{" "}
-                <code className="font-mono">
-                  {nameTarget.fqdn ?? value.trim()}
-                </code>
-              </p>
-              {nameTarget.looksLikeOutsideName && (
-                <p className="flex flex-wrap items-center gap-2 text-xs text-amber-600 dark:text-amber-400">
-                  <span>
-                    No trailing dot, so this is relative to the zone. Add a dot
-                    for an outside name.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setValue(`${value.trim()}.`)}
-                    aria-label="Add the trailing dot to the value"
-                    className="rounded border px-1.5 py-0.5 text-[11px] hover:bg-accent"
-                  >
-                    Add the dot
-                  </button>
-                </p>
-              )}
-            </div>
-          )}
+          <NameTargetHint
+            recordType={type}
+            value={value}
+            zoneName={zoneName}
+            onChange={setValue}
+          />
           {isSrv && (
             <p className="mt-1 text-[11px] text-muted-foreground">
               Value is the <strong>target host</strong> only — set priority,
@@ -5513,6 +5567,14 @@ export function ZoneDetailView({
             {zone.primary_ns && ` · ${zone.primary_ns}`}
             {serverState && <ZoneSyncPill state={serverState} />}
           </p>
+          <WarningNotes
+            notes={
+              zone.provider_create_warning
+                ? [zone.provider_create_warning]
+                : undefined
+            }
+            className="mt-1"
+          />
         </div>
         {/* #996 — three visible actions, the rest folded into two menus.
             This row had ELEVEN peer buttons and did not wrap, so at

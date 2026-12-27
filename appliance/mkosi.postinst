@@ -75,12 +75,14 @@ for unit in chrony.service ssh.service \
             spatiumddi-netif-reload.path \
             spatiumddi-netif-tick.timer \
             spatiumddi-trigger-rearm.timer \
+            spatiumddi-cluster-rejoin.timer \
             spatiumddi-optin-services-boot.service \
             spatium-firewall-reload.path \
             spatium-cluster-scope.service \
             spatium-cluster-scope-watch.service \
             spatiumddi-firewall-revert.timer \
             spatiumddi-image-prune.timer \
+            spatiumddi-volume-prune.timer \
             spatiumddi-image-unpack.service \
             spatiumddi-webui-selfcheck.timer \
             spatiumddi-helm-stuck-recover.timer \
@@ -431,6 +433,10 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-image-prune"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-image-prune.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-image-prune.timer"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-image-unpack.service"
+# #6564: bounds the old database copies a node keeps from a cluster it left.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-volume-prune"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-volume-prune.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-volume-prune.timer"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-chrony-reload"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-reload.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-reload.service"
@@ -500,6 +506,9 @@ chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-join.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-join.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-leave.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-leave.service"
+# #6514: lets a member that Replace took out rejoin once it is promoted again.
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-rejoin.timer"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-rejoin.service"
 # #272 Phase 9b — guided etcd-restore host runner (single-node cluster-reset).
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-cluster-restore"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-restore.path"

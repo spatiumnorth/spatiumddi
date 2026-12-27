@@ -48,6 +48,11 @@ vi.mock("@tanstack/react-query", () => ({
   useQuery: ({ queryFn }: { queryFn: () => unknown }) => ({ data: queryFn() }),
 }));
 
+// Reads the branding query; its own test is ChangePasswordBanner6592.
+vi.mock("@/components/layout/EnvironmentBanner", () => ({
+  EnvironmentBanner: () => null,
+}));
+
 const { ChangePasswordPage } = await import("./ChangePasswordPage");
 
 const POLICY: PasswordPolicy = {

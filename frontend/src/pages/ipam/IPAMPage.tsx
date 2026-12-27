@@ -177,6 +177,7 @@ import {
 import { FreshRowError } from "@/components/FreshRowError";
 import { useRowHighlight } from "@/lib/useRowHighlight";
 import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
+import { WarningNotes } from "@/components/ui/warning-notes";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
@@ -3079,6 +3080,7 @@ export function CreateSubnetModal({
   const [skipAuto, setSkipAuto] = useState(false);
   const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
   const [error, setError] = useState<string | null>(null);
+  const [notes, setNotes] = useState<string[]>([]);
 
   // "Find by size" state
   const [prefixLen, setPrefixLen] = useState("24");
@@ -3381,18 +3383,33 @@ export function CreateSubnetModal({
             ...common,
           });
     },
-    onSuccess: () => {
+    onSuccess: (created: Subnet) => {
       qc.invalidateQueries({ queryKey: ["subnets", spaceId] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
       qc.invalidateQueries({ queryKey: ["spaces"] });
       // Refresh the VLAN detail page's "Subnets using this VLAN" list
       qc.invalidateQueries({ queryKey: ["subnets-by-vlan"] });
+      // #6157 — the subnet is saved, but the DNS server refused something:
+      // stay open until that has been read.
+      if (created.warnings?.length) {
+        setNotes(created.warnings);
+        return;
+      }
       onClose();
     },
     onError: (err: unknown) => {
       setError(formatApiError(err, "Failed to create subnet"));
     },
   });
+
+  if (notes.length > 0)
+    return (
+      <SavedNoticeModal
+        title="Subnet created"
+        notes={notes}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal title="New Subnet" onClose={onClose} wide>
@@ -5377,6 +5394,7 @@ function ReconciliationModal({
 const NEEDS_SPACE_WRITE = "Requires write permission on IP spaces";
 const NEEDS_BLOCK_WRITE = "Requires write permission on IP blocks";
 const NEEDS_SUBNET_WRITE = "Requires write permission on subnets";
+const NEEDS_ADDRESS_SEARCH = "Requires read permission on IP addresses";
 const NEEDS_ADDRESS_READ_TO_EDIT =
   "Opening an address's edit form needs read permission on IP addresses";
 const NEEDS_ADDRESS_WRITE =
@@ -6085,19 +6103,23 @@ export function SubnetDetail({
   // needs-MAC 422 / DHCP-lease 409 / RBAC 403) — without it the cell silently
   // reverts on refetch and the operator thinks the edit saved.
   const [inlineEditError, setInlineEditError] = useState<string | null>(null);
-  // #6120 — what an inline edit or a restore changed on the reservation.
+  // #6120 — what an inline edit or a restore changed on the reservation, or
+  // (#6492) why an inline edit made none.
   const [reservationNote, setReservationNote] = useState<string | null>(null);
   const noteReservationChange = (row: IPAddress) => {
-    if (row.dhcp_static_changed && row.dhcp_static_warning)
-      setReservationNote(row.dhcp_static_warning);
+    if (row.dhcp_static_warning) setReservationNote(row.dhcp_static_warning);
   };
   // Inline (double-click) edits of hostname / description / status on the IP
   // table.
   const inlineEditMut = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Partial<IPAddress> }) =>
       ipamApi.updateAddress(id, data),
-    onSuccess: (row) => {
+    onSuccess: (row, { data }) => {
       noteReservationChange(row);
+      // #6482 — a refused reservation is not left as Static DHCP: say why the
+      // status did not take.
+      if (data.status === "static_dhcp" && row.status !== data.status)
+        setReservationNote(row.dhcp_static_warning ?? null);
       setInlineEditError(null);
       qc.invalidateQueries({ queryKey: ["addresses"] });
       // A status edit moves the subnet's and its blocks' counts (#3325).
@@ -7014,6 +7036,14 @@ export function SubnetDetail({
             );
           })()}
         </div>
+
+        {/* #6157 — a zone of this subnet the DNS server does not have. */}
+        {dnsOn && (
+          <WarningNotes
+            notes={dnsDriftSummary?.zone_warnings}
+            className="rounded-none border-x-0 border-b-0 px-6"
+          />
+        )}
 
         {/* DNS drift banner — only shows when records exist out-of-sync
             with IPAM's expected state. Clicking opens the Sync DNS modal.
@@ -8047,12 +8077,21 @@ export function SubnetDetail({
                                     // so the range match below never hits and the
                                     // cell would read "—" for a DHCP-managed IP.
                                     // Label it explicitly.
-                                    if (addr.status === "static_dhcp")
+                                    if (addr.status === "static_dhcp") {
+                                      // #6492: the status alone makes no
+                                      // reservation.
+                                      if (!addr.static_assignment_id)
+                                        return (
+                                          <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400">
+                                            No reservation
+                                          </span>
+                                        );
                                       return (
                                         <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-violet-100 text-violet-800 dark:bg-violet-900/30 dark:text-violet-400">
                                           Reservation
                                         </span>
                                       );
+                                    }
                                     const pi = ipPoolInfo(addr);
                                     if (!pi)
                                       return (
@@ -8641,6 +8680,7 @@ export function DnsSyncModal({
   const [backfillResult, setBackfillResult] = useState<{
     created: { subnet: string; zone: string }[];
     skipped: number;
+    warnings?: string[];
   } | null>(null);
   const [backfillError, setBackfillError] = useState<string | null>(null);
 
@@ -8833,6 +8873,7 @@ export function DnsSyncModal({
               </span>
             </div>
           )}
+          <WarningNotes notes={backfillResult?.warnings} />
           {commitMut.isError && (
             <p role="alert" className="text-sm text-destructive">
               Apply failed. {formatApiError(commitMut.error)}
@@ -8913,6 +8954,8 @@ export function DnsSyncModal({
                 </div>
               )}
 
+              <WarningNotes notes={data.zone_warnings} />
+
               {result && (
                 <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs">
                   <div role="status">
@@ -8947,7 +8990,13 @@ export function DnsSyncModal({
                 data.stale.length === 0 &&
                 !data.blocked?.length &&
                 !result &&
-                (data.reverse_zone_skipped_reason || data.reverse_view_gap ? (
+                (data.zone_warnings?.length ? (
+                  <p className="text-sm text-amber-700 dark:text-amber-400">
+                    No drift in SpatiumDDI's records, but see the DNS server
+                    warning above.
+                  </p>
+                ) : data.reverse_zone_skipped_reason ||
+                  data.reverse_view_gap ? (
                   // Not a green check while PTRs are not where they are
                   // looked up (#5927).
                   <p className="text-sm text-amber-700 dark:text-amber-400">
@@ -9881,12 +9930,19 @@ function EditSubnetModalForm({
       qc.invalidateQueries({ queryKey: ["subnet", subnet.id] });
       // Refresh "Subnets using this VLAN" lists on the VLANs page
       qc.invalidateQueries({ queryKey: ["subnets-by-vlan"] });
+      // #6157 — saved, with something the DNS server refused: say it first.
+      if (updated.warnings?.length) {
+        setSavedWithNotes(updated);
+        return;
+      }
       onClose(updated);
     },
     onError: (err: unknown) => {
       setError(formatApiError(err, "Failed to save"));
     },
   });
+
+  const [savedWithNotes, setSavedWithNotes] = useState<Subnet | null>(null);
 
   const [deleteError, setDeleteError] = useState<string | null>(null);
   // A delete the approval queue took (#62) is not an error: it gets the
@@ -10044,6 +10100,15 @@ function EditSubnetModalForm({
   if (onDeleted) {
     tabsList.push({ key: "danger", label: "Danger zone" });
   }
+
+  if (savedWithNotes)
+    return (
+      <SavedNoticeModal
+        title="Subnet saved"
+        notes={savedWithNotes.warnings ?? []}
+        onClose={() => onClose(savedWithNotes)}
+      />
+    );
 
   return (
     <Modal title={`Edit ${subnet.network}`} onClose={() => onClose()} wide>
@@ -10757,6 +10822,7 @@ export function SyncAllModal({
           {dnsLoading && (
             <p className="text-xs text-muted-foreground">Checking drift…</p>
           )}
+          <WarningNotes notes={dnsSummary?.zone_warnings} className="mb-2" />
           {dnsSummary &&
             !dnsSummary.has_drift &&
             (dnsSummary.reverse_zone_skipped_reason ||
@@ -10770,7 +10836,8 @@ export function SyncAllModal({
                   {dnsSummary.reverse_view_gap}
                 </p>
               </div>
-            ) : dnsSummary.held_back ? null : (
+            ) : dnsSummary.held_back ||
+              dnsSummary.zone_warnings?.length ? null : (
               // Nor while addresses are held back: the note below (#6134).
               <p className="text-sm text-emerald-600 dark:text-emerald-400">
                 In sync — no DNS drift detected.
@@ -19242,6 +19309,8 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
 
   const items = data?.items ?? [];
   const total = data?.total ?? 0;
+  // A search that was refused or failed has no count and no "no match" (#6498).
+  const failed = !!error && !data;
 
   const runSearch = () => {
     setOffset(0);
@@ -19383,7 +19452,7 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
             </FormError>
           )}
 
-          {hasQuery && (
+          {hasQuery && !failed && (
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
               <span>
                 {isFetching ? (
@@ -19431,7 +19500,7 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
             <p className="text-xs text-amber-600">{selectAllError}</p>
           )}
 
-          {hasQuery && (
+          {hasQuery && !failed && (
             <div className="max-h-[45vh] overflow-auto rounded-md border">
               {items.length === 0 && !isFetching ? (
                 <p className="px-3 py-6 text-center text-sm text-muted-foreground">
@@ -19608,6 +19677,7 @@ export function IPAMPage() {
   const perms = usePermissions();
   const canWriteSpaces = perms.can("write", "ip_space");
   const canImportSubnets = perms.can("write", "subnet");
+  const canSearchAddresses = perms.can("read", "ip_address");
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   // Location key of the palette navigation already applied. A boolean latch
@@ -19935,9 +20005,12 @@ export function IPAMPage() {
             </button>
             <button
               onClick={() => setShowIpSearch(true)}
-              className="rounded p-1 text-muted-foreground hover:text-foreground"
+              className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-40"
               title="Find IP addresses across all subnets"
               aria-label="Find IP addresses across all subnets"
+              // ``GET /addresses/search`` takes read on IP addresses as a type
+              // (#3058): a grant on one subnet does not open it (#6498).
+              {...permissionGate(canSearchAddresses, NEEDS_ADDRESS_SEARCH)}
             >
               <Search className="h-3.5 w-3.5" />
             </button>

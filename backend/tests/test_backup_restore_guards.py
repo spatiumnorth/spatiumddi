@@ -29,7 +29,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_str
-from app.services.backup import restore
+from app.services.backup import ownership, restore
 from app.services.backup import runner as runner_mod
 from app.services.backup.restore import BackupRestoreError
 from app.services.backup.targets import BackupDestinationError, DestinationConfigError
@@ -38,6 +38,19 @@ from app.services.backup.targets.base import (
     ArchiveListing,
     is_pre_restore_archive,
 )
+
+
+@pytest.fixture(autouse=True)
+def _every_archive_is_ours(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are about retention's arithmetic, not about whose archives
+    it may count (test_backup_retention_ownership_6578.py)."""
+
+    async def _identity(_db: object) -> str:
+        return "cluster"
+
+    monkeypatch.setattr(ownership, "database_identity", _identity)
+    monkeypatch.setattr(ownership, "is_own", lambda _name, _tag: True)
+
 
 # ══════════════════════════════════════════════════════════════════════
 # #1575 — selective restore validates before the safety dump
@@ -220,15 +233,16 @@ async def test_keep_days_does_not_delete_fresh_safety_dumps(monkeypatch) -> None
 
 
 def test_latest_download_skips_safety_dumps() -> None:
-    """Source-level pin, matching the write-only suite's style: the
-    latest endpoint must filter before it picks ``[0]``."""
-    import inspect
-
-    from app.api.v1.backup import targets as api_targets
-
-    src = inspect.getsource(api_targets.download_latest_target_archive)
-    assert "is_pre_restore_archive" in src
-    assert src.index("is_pre_restore_archive") < src.index("newest = real_archives[0]")
+    """The newest archive "latest" and the drill take is never a safety dump."""
+    now = datetime.now(UTC)
+    dump = ArchiveListing(filename="pre-restore-20261004-120000.zip", size_bytes=1, created_at=now)
+    backup = ArchiveListing(
+        filename="spatiumddi-backup-h-20261004-020000.zip",
+        size_bytes=1,
+        created_at=now - timedelta(days=1),
+    )
+    assert ownership.newest_backup([dump, backup], "ours") is backup
+    assert ownership.newest_backup([dump], "ours") is None
 
 
 # ══════════════════════════════════════════════════════════════════════
