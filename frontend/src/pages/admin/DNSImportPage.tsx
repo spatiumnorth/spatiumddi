@@ -44,6 +44,7 @@ import {
   permissionGate,
   usePermissions,
 } from "@/hooks/usePermissions";
+import { useTestResult } from "@/lib/testResult";
 
 // Tab metadata. Every source is live; ``available: false`` remains the
 // hook for rendering a not-yet-shipped source (so the operator sees the
@@ -214,7 +215,7 @@ export function DNSImportPage() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto p-4 pb-24">
         <div className="mb-4 rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
           <div className="mb-1 font-medium text-foreground">
             {active.label} — {active.short}
@@ -1071,7 +1072,6 @@ interface PowerDNSState {
   serverName: string;
   groupId: string;
   viewId: string;
-  testInfo: PowerDNSConnectionInfo | null;
   preview: DNSImportPreview | null;
   decisions: Record<string, DNSImportConflictDecision>;
   result: DNSImportCommitResult | null;
@@ -1086,7 +1086,6 @@ function emptyPowerDNSState(): PowerDNSState {
     serverName: "localhost",
     groupId: "",
     viewId: "",
-    testInfo: null,
     preview: null,
     decisions: {},
     result: null,
@@ -1109,6 +1108,12 @@ function PowerDNSTab() {
     enabled: Boolean(state.groupId),
   });
 
+  // The last test's answer, shown only while the form holds what was tested.
+  const [test, setTest, startTest] = useTestResult<{
+    info?: PowerDNSConnectionInfo;
+    error?: string;
+  }>([state.apiUrl, state.apiKey, state.serverName]);
+
   const testMut = useMutation({
     mutationFn: () => {
       if (!state.apiUrl || !state.apiKey) {
@@ -1120,13 +1125,12 @@ function PowerDNSTab() {
         server_name: state.serverName || "localhost",
       });
     },
-    onSuccess: (info) => {
-      setState((s) => ({ ...s, testInfo: info, error: null }));
+    onMutate: () => {
+      startTest();
+      setState((s) => ({ ...s, error: null }));
     },
-    onError: (err: unknown) => {
-      const detail = formatApiError(err);
-      setState((s) => ({ ...s, testInfo: null, error: detail }));
-    },
+    onSuccess: (info) => setTest({ info }),
+    onError: (err: unknown) => setTest({ error: formatApiError(err) }),
   });
 
   const previewMut = useMutation({
@@ -1193,13 +1197,13 @@ function PowerDNSTab() {
 
   return (
     <div className="space-y-4">
-      {state.error && (
+      {(state.error ?? test?.error) && (
         <div
           role="alert"
           className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
-          <div>{state.error}</div>
+          <div>{state.error ?? test?.error}</div>
         </div>
       )}
 
@@ -1212,9 +1216,11 @@ function PowerDNSTab() {
             setState={setState}
             groups={groupsQ.data ?? []}
             views={viewsQ.data ?? []}
+            testInfo={test?.info}
             onTest={() => testMut.mutate()}
             testing={testMut.isPending}
             onPreview={() => {
+              if (test?.error) setTest(null); // a failed test's message goes too
               setState((s) => ({ ...s, phase: "previewing", error: null }));
               previewMut.mutate();
             }}
@@ -1248,6 +1254,7 @@ function PowerDNSPullForm({
   setState,
   groups,
   views,
+  testInfo,
   onTest,
   testing,
   onPreview,
@@ -1257,6 +1264,7 @@ function PowerDNSPullForm({
   setState: React.Dispatch<React.SetStateAction<PowerDNSState>>;
   groups: { id: string; name: string }[];
   views: { id: string; name: string }[];
+  testInfo?: PowerDNSConnectionInfo;
   onTest: () => void;
   testing: boolean;
   onPreview: () => void;
@@ -1296,7 +1304,6 @@ function PowerDNSPullForm({
                 setState((s) => ({
                   ...s,
                   apiUrl: e.target.value,
-                  testInfo: null,
                 }))
               }
               placeholder="http://pdns.internal:8081"
@@ -1323,7 +1330,6 @@ function PowerDNSPullForm({
                 setState((s) => ({
                   ...s,
                   apiKey: e.target.value,
-                  testInfo: null,
                 }))
               }
               placeholder="pdns api key"
@@ -1362,14 +1368,13 @@ function PowerDNSPullForm({
             >
               {testing ? "Testing…" : "Test connection"}
             </HeaderButton>
-            {state.testInfo && (
+            {testInfo && (
               <span
                 role="status"
                 className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
               >
                 <CheckCircle2 className="h-3 w-3" />
-                {state.testInfo.daemon_type || "PowerDNS"}{" "}
-                {state.testInfo.version || ""}
+                {testInfo.daemon_type || "PowerDNS"} {testInfo.version || ""}
               </span>
             )}
           </div>
@@ -1452,7 +1457,6 @@ interface TechnitiumState {
   apiToken: string;
   groupId: string;
   viewId: string;
-  testInfo: TechnitiumConnectionInfo | null;
   preview: DNSImportPreview | null;
   decisions: Record<string, DNSImportConflictDecision>;
   result: DNSImportCommitResult | null;
@@ -1466,7 +1470,6 @@ function emptyTechnitiumState(): TechnitiumState {
     apiToken: "",
     groupId: "",
     viewId: "",
-    testInfo: null,
     preview: null,
     decisions: {},
     result: null,
@@ -1489,6 +1492,12 @@ function TechnitiumTab() {
     enabled: Boolean(state.groupId),
   });
 
+  // The last test's answer, shown only while the form holds what was tested.
+  const [test, setTest, startTest] = useTestResult<{
+    info?: TechnitiumConnectionInfo;
+    error?: string;
+  }>([state.apiUrl, state.apiToken]);
+
   const testMut = useMutation({
     mutationFn: () => {
       if (!state.apiUrl || !state.apiToken) {
@@ -1499,13 +1508,12 @@ function TechnitiumTab() {
         api_token: state.apiToken,
       });
     },
-    onSuccess: (info) => {
-      setState((s) => ({ ...s, testInfo: info, error: null }));
+    onMutate: () => {
+      startTest();
+      setState((s) => ({ ...s, error: null }));
     },
-    onError: (err: unknown) => {
-      const detail = formatApiError(err);
-      setState((s) => ({ ...s, testInfo: null, error: detail }));
-    },
+    onSuccess: (info) => setTest({ info }),
+    onError: (err: unknown) => setTest({ error: formatApiError(err) }),
   });
 
   const previewMut = useMutation({
@@ -1571,13 +1579,13 @@ function TechnitiumTab() {
 
   return (
     <div className="space-y-4">
-      {state.error && (
+      {(state.error ?? test?.error) && (
         <div
           role="alert"
           className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
-          <div>{state.error}</div>
+          <div>{state.error ?? test?.error}</div>
         </div>
       )}
 
@@ -1590,9 +1598,11 @@ function TechnitiumTab() {
             setState={setState}
             groups={groupsQ.data ?? []}
             views={viewsQ.data ?? []}
+            testInfo={test?.info}
             onTest={() => testMut.mutate()}
             testing={testMut.isPending}
             onPreview={() => {
+              if (test?.error) setTest(null); // a failed test's message goes too
               setState((s) => ({ ...s, phase: "previewing", error: null }));
               previewMut.mutate();
             }}
@@ -1626,6 +1636,7 @@ function TechnitiumPullForm({
   setState,
   groups,
   views,
+  testInfo,
   onTest,
   testing,
   onPreview,
@@ -1635,6 +1646,7 @@ function TechnitiumPullForm({
   setState: React.Dispatch<React.SetStateAction<TechnitiumState>>;
   groups: { id: string; name: string }[];
   views: { id: string; name: string }[];
+  testInfo?: TechnitiumConnectionInfo;
   onTest: () => void;
   testing: boolean;
   onPreview: () => void;
@@ -1674,7 +1686,6 @@ function TechnitiumPullForm({
                 setState((s) => ({
                   ...s,
                   apiUrl: e.target.value,
-                  testInfo: null,
                 }))
               }
               placeholder="http://pdns.internal:8081"
@@ -1701,7 +1712,6 @@ function TechnitiumPullForm({
                 setState((s) => ({
                   ...s,
                   apiToken: e.target.value,
-                  testInfo: null,
                 }))
               }
               placeholder="pdns api key"
@@ -1718,13 +1728,13 @@ function TechnitiumPullForm({
             >
               {testing ? "Testing…" : "Test connection"}
             </HeaderButton>
-            {state.testInfo && (
+            {testInfo && (
               <p role="status" className="text-xs text-emerald-600">
-                Connected — {state.testInfo.zone_count} zone
-                {state.testInfo.zone_count === 1 ? "" : "s"} found,{" "}
-                {state.testInfo.importable_zone_count} importable. Only Primary
-                zones are imported; secondary, stub, forwarder and catalog zones
-                are reported as warnings.
+                Connected — {testInfo.zone_count} zone
+                {testInfo.zone_count === 1 ? "" : "s"} found,{" "}
+                {testInfo.importable_zone_count} importable. Only Primary zones
+                are imported; secondary, stub, forwarder and catalog zones are
+                reported as warnings.
               </p>
             )}
           </div>

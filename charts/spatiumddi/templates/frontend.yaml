@@ -29,30 +29,26 @@ spec:
   # A Deployment field, outside the pod template: scaling does not roll it.
   minReadySeconds: {{ .Values.frontend.minReadySeconds | int }}
   {{- end }}
-  {{- if and .Values.frontend.hostNetwork (le (int .Values.frontend.replicas) 1) }}
-  # hostPort:80 is exclusive on a single node — a RollingUpdate
-  # would create the new pod before terminating the old, and it
-  # would sit Pending forever ("didn't have free ports for the
-  # requested pod ports"). Recreate ensures the old pod
-  # terminates first, freeing :80 for the new one. ~5 s of
-  # downtime on a chart upgrade is acceptable for an
-  # appliance-scale single-instance frontend.
-  strategy:
-    type: Recreate
-  {{- else }}
-  {{- /* #590 — every OTHER shape wants "terminate one, then replace it".
-         * hostNetwork + replicas > 1 (the multi-node appliance): Recreate
-           would take the ENTIRE UI down for a chart upgrade. One pod per
-           node means retiring a single pod frees that node's :80 for its
-           own replacement, so the other nodes keep serving.
+  {{- /* #590 — every shape wants "terminate one, then replace it".
+         * hostNetwork (the appliance): the host ports 80 and 443 are one per
+           node, so a new pod beside the old one would sit Pending forever
+           ("didn't have free ports for the requested pod ports"). Retiring a
+           pod frees them for its own replacement. With more than one node
+           the others keep serving; on a single node the web UI is away for
+           a few seconds.
          * No hostNetwork (VIP path): required anti-affinity still makes a
            surge pod unschedulable once replicas == nodes.
          The strategy helper resolves both: surge-first when it is safe,
          terminate-first when a per-node exclusive resource (a hostPort, or
          an anti-affinity slot) has to be freed before the replacement can
-         land. */}}
-  {{- include "spatiumddi.deploymentStrategy" (dict "mode" (ternary "hard" .Values.frontend.podAntiAffinity .Values.frontend.hostNetwork) "replicas" .Values.frontend.replicas) | nindent 2 }}
-  {{- end }}
+         land.
+         #6516 — one replica on the host network used Recreate until then.
+         A Deployment under Recreate whose count changes while a rollout is
+         under way never moves again: with pods of two ReplicaSets left,
+         Kubernetes only rescales, and under Recreate it rescales nothing.
+         That kept a control plane shrunk from two copies to one in the
+         middle of an upgrade on the old web UI. */}}
+  {{- include "spatiumddi.deploymentStrategy" (dict "mode" (ternary "hard" .Values.frontend.podAntiAffinity .Values.frontend.hostNetwork) "replicas" .Values.frontend.replicas "cluster" $) | nindent 2 }}
   selector:
     matchLabels:
       {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 6 }}

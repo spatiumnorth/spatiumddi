@@ -260,7 +260,8 @@ async def test_guard_rule_cases() -> None:
 
     assert sent_server_credential(None, None) is None
     assert sent_server_credential({}, None) == ""
-    assert sent_server_credential({"password": "p"}, None) == "p"
+    assert sent_server_credential({"username": "u", "password": "p"}, None) == "p"
+    assert sent_server_credential({"password": "p"}, None) is None  # half a WinRM login
     assert sent_server_credential(None, {"vdom": "root"}) is None
 
 

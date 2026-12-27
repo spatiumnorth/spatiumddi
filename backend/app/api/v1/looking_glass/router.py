@@ -69,6 +69,7 @@ from app.api.deps import DB, CurrentUser
 from app.core.agent_wake import collect_wake, looking_glass_collector_channel
 from app.core.crypto import encrypt_str
 from app.core.permissions import require_resource_permission
+from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.core.update_nulls import resolve_update_changes
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.asn import ASN
@@ -524,6 +525,15 @@ async def update_peer(peer_id: uuid.UUID, body: PeerUpdate, db: DB, user: Curren
         and (await db.get(NetworkDevice, changes["peer_router_id"])) is None
     ):
         raise HTTPException(status_code=422, detail="peer_router_id not found")
+
+    # The stored password goes with the neighbor (and the collector) it was
+    # entered for; "" clears it here, so a blank needs no ``blank_keeps``.
+    require_secret_with_destination_change(
+        p,
+        {**changes, "md5_password": md5_password},
+        destination=("peer_address", "collector_id"),
+        secrets={"md5_password": p.md5_password_encrypted},
+    )
 
     for k, v in changes.items():
         setattr(p, k, v)

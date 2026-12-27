@@ -424,12 +424,31 @@ session alone doesn't prove and an SSO account has no local password.
   an account linked to it holds superadmin, and the edit changes who signs in
   through it: its connection or attribute settings, its secrets, turning it on,
   or letting it create accounts (`app.services.provider_sign_in` lists the
-  fields; name, priority, timeouts, retries and profile fields ask nothing).
+  fields; timeouts, retries and profile fields ask nothing).
   Linking a superadmin account to a provider asks, as resetting its password
   does. An administrator without a local password needs an enrolled
   authenticator for these; turning a provider off asks nothing. If no
   superadmin can confirm while a directory is broken, sign in with a local
   superadmin ([recovery](../TROUBLESHOOTING.md#resetting-the-admin-password)).
+
+  LDAP, RADIUS and TACACS+ providers are also [tried in order](#provider-priority)
+  with whatever was typed at sign-in, so one placed ahead of another receives
+  it first. Once any mapping of one of them feeds a group granting `*` / `*`,
+  or any account that signs in with a directory password holds superadmin,
+  these ask too, whichever provider is edited:
+
+  - adding an enabled LDAP, RADIUS or TACACS+ provider, at any priority;
+  - turning one on;
+  - changing the connection, attribute settings or secrets of one that is on;
+  - changing the order the enabled ones are tried in, by priority or by a
+    rename that moves a name past another at the same priority. Moving a
+    provider behind counts, since it moves the other one ahead.
+
+  Turning a provider off or deleting it asks nothing, so a broken directory can
+  always be taken out. The providers after it move up, and they were already
+  set up to be tried. While no directory account or mapping reaches superadmin,
+  none of this asks. A restored backup brings its providers and their order as
+  they were saved.
 
 ## External identity providers
 
@@ -763,8 +782,8 @@ When a password-grant login arrives at `/auth/login`:
    `PASSWORD_PROVIDER_TYPES = ("ldap", "radius", "tacacs")` in
    `(priority, name)` order. Each `authenticate_*()` call runs in a worker
    thread (`asyncio.to_thread`) with a 20 s timeout.
-3. The first definitive answer wins. Service errors (unreachable /
-   misconfigured) are logged and fall through to the next provider.
+3. The first provider that accepts wins. A rejection, or a service error
+   (unreachable / misconfigured, which is logged), moves on to the next.
 4. If nothing accepted, a single `401` + a `login` audit row are emitted.
 
 OIDC and SAML are redirect flows — they are never tried at `/auth/login`.
@@ -1164,6 +1183,12 @@ rather than swallowing the failure. Permission-related rejections
 
 ### Login & session
 
+- **Another person in the same tab.** The console keeps recent searches, the
+  Copilot draft, the last page of a module and open folders in the tab's
+  session storage. It is emptied when somebody else signs in there; the same
+  person keeps it across a reload or a sign-in after a timeout. An open tab
+  whose refresh answers for another account loads afresh. Theme and pane widths
+  stay with the browser.
 - **Invalid credentials.** Local password verification failure returns
   `401`. Enforced at `backend/app/api/v1/auth/router.py`.
 - **Account disabled.** Login is refused with `403` when

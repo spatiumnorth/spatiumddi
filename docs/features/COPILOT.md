@@ -43,7 +43,7 @@ The per-category bullets below are a representative tour, not an exhaustive enum
 - **Rolling upgrade orchestrator** — `find_upgrade_preflight`, `find_upgrade_runs`, `find_upgrade_lease` — read state of the multi-node A/B slot rolling upgrade so the LLM can answer "what's in flight?" without operator copy-paste
 - **Commercial DDI mirror** (tagged `migration.ddi_mirror`, default-enabled with the module) — `list_ddi_mirror_targets`, `find_ddi_mirror_objects`, `count_ddi_mirror_objects` and `find_ddi_mirror_rehearsal` read the mirror store and the rehearsal diff against live IPAM / DNS / DHCP (#4729). All four are reads of stored rows and make no call to the source; the stored password never appears.
 - **Windows cutover** (superadmin-gated, tagged `migration.cutover`) — `find_cutover_plans`, `find_cutover_plan_status`, `count_cutover_blockers` read plan and item state straight from the database. `find_cutover_parity_check` is the one **default-off** member of the set, because it runs a live WinRM pull against the Windows server rather than reading a stored report
-- **Write proposals** (Apply-gated, default-off, double-validated in the Tool Catalog UI) — every `propose_*` returns a planned diff first; the operator clicks Apply in the chat drawer to actually write. Apply lands an audit row with `via=ai_proposal` so the trail distinguishes operator vs. AI-driven mutations
+- **Write proposals** (Apply-gated, default-off, double-validated in the Tool Catalog UI) — every `propose_*` returns a planned diff first; the operator clicks Approve in the chat drawer to actually write. Approving lands an audit row with `via=ai_proposal` so the trail distinguishes operator vs. AI-driven mutations. The request portal runs the same operations; a row of an approved request reads `via=request` with its `request_id` instead
 
 ## MCP integration
 
@@ -55,7 +55,7 @@ The per-category bullets below are a representative tour, not an exhaustive enum
 - **Per-message footer** — token-count + copy + info popover (sent timestamp, tokens in / out, latency, role) on every assistant reply; matches the OpenWebUI footer pattern
 - **Daily token + cost chip** — live in the drawer header; refetches automatically when you delete chats
 - **Multi-select session history** — checkbox column on every history row; "Select all" + "Delete N" + "Delete all" toolbar; bulk delete fans out per-id and updates the daily tally on success
-- **Live nmap proposal results** — when a `propose_run_nmap_scan` Apply lands, the proposal card polls `GET /nmap/scans/{id}` every 2 s and renders the full results table (alive flag, open ports + service / version, OS guess, CIDR-host list) inline once status flips to `completed`
+- **Live nmap proposal results** — when a `propose_run_nmap_scan` proposal is approved, the proposal card polls `GET /nmap/scans/{id}` every 2 s and renders the full results table (alive flag, open ports + service / version, OS guess, CIDR-host list) inline once status flips to `completed`
 - **Custom prompts library** — operator-curated templates persisted per platform; none ship built in — a fresh install has an empty library until an operator creates a prompt
 - **Cmd-K palette "Ask AI" entry** — top entry in the global palette, pre-fills with the current page's context
 

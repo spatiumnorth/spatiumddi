@@ -92,7 +92,7 @@ async def test_zone_option_shows_view_name_with_group_read(
     )
     await db_session.commit()
     opts = await _options(client, token, "dns_zone")
-    assert opts[0]["sublabel"] == "inside-view"
+    assert opts[0]["sublabel"].endswith("/ view inside-view")
 
 
 @pytest.mark.asyncio
@@ -158,5 +158,6 @@ async def test_superadmin_sees_parent_names(client: AsyncClient, db_session: Asy
     await _scope(db_session)
     _, token = await _user(db_session, superadmin=True)
     await db_session.commit()
-    assert (await _options(client, token, "dns_zone"))[0]["sublabel"] == "inside-view"
-    assert (await _options(client, token, "dhcp_scope"))[0]["sublabel"] == "10.77.0.0/24"
+    assert "view inside-view" in (await _options(client, token, "dns_zone"))[0]["sublabel"]
+    scope = (await _options(client, token, "dhcp_scope"))[0]["sublabel"]
+    assert scope.startswith("10.77.0.0/24 · IP space ")

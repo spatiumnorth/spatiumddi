@@ -45,7 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import is_full_grant
 from app.models.auth import Role, User, group_role, user_group
-from app.models.auth_provider import AuthGroupMapping
+from app.models.auth_provider import PASSWORD_PROVIDER_TYPES, AuthGroupMapping, AuthProvider
 from app.models.time_bound_grant import TimeBoundGrant
 
 
@@ -159,6 +159,26 @@ async def provider_reaches_superadmin(db: AsyncSession, provider_id: uuid.UUID) 
     if any(model.group_grants_superadmin(g) for g in groups.scalars()):
         return True
     accounts = await db.execute(select(User.id).where(User.auth_provider_id == provider_id))
+    return not model.superadmins().isdisjoint(accounts.scalars())
+
+
+async def password_sign_in_reaches_superadmin(db: AsyncSession) -> bool:
+    """Whether a password typed at sign-in and handed to the password-type
+    providers can be a superadmin's: a mapping of any of them feeds a group
+    that grants ``*`` / ``*``, or an account that signs in with such a
+    provider's password holds superadmin. That last includes an account whose
+    provider was deleted: its owner types the same password."""
+    model = await load_model(db)
+    groups = await db.execute(
+        select(AuthGroupMapping.internal_group_id)
+        .join(AuthProvider, AuthProvider.id == AuthGroupMapping.provider_id)
+        .where(AuthProvider.type.in_(PASSWORD_PROVIDER_TYPES))
+    )
+    if any(model.group_grants_superadmin(g) for g in groups.scalars()):
+        return True
+    accounts = await db.execute(
+        select(User.id).where(User.auth_source.in_(PASSWORD_PROVIDER_TYPES))
+    )
     return not model.superadmins().isdisjoint(accounts.scalars())
 
 
@@ -283,6 +303,7 @@ __all__ = [
     "lock_superadmin_changes",
     "loaded_user_holds_superadmin",
     "newly_superadmin",
+    "password_sign_in_reaches_superadmin",
     "permissions_grant_superadmin",
     "provider_reaches_superadmin",
 ]

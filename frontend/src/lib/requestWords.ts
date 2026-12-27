@@ -99,7 +99,7 @@ const WORDS: Record<string, FieldWords> = {
   record_type: { label: "Record type", options: DNS_RECORD_TYPES },
   ttl: {
     label: "TTL (seconds)",
-    hint: "Leave blank to use the zone's default. Between 60 and 604800.",
+    hint: "Leave blank to use the zone's default. Between 60 and 604800; some DNS providers accept a narrower range.",
   },
   priority: {
     label: "Priority",

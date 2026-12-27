@@ -44,6 +44,7 @@ from app.core.permissions import (
     user_has_permission,
 )
 from app.core.request_meta import get_trusted_client_ip
+from app.core.safe_fetch import mask_url_credentials
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.audit_forward import AuditForwardTarget
@@ -2227,8 +2228,10 @@ def _column_defaults() -> dict[str, Any]:
     of truth for "reset to defaults" — the same values Postgres would insert
     for a fresh row. Only user-settable fields (those present on
     `SettingsUpdate`) are returned; server-managed columns like
-    `*_last_run_at` are omitted."""
-    out: dict[str, Any] = {}
+    `*_last_run_at` are omitted. A list whose default is "no list" (a NULL
+    column) is answered as ``[]``, which the save stores (#6594)."""
+    # NULL cannot be the answer: the save drops null fields.
+    out: dict[str, Any] = {"reverse_dns_resolvers": []}
     for col in PlatformSettings.__table__.columns:
         if col.name not in _USER_SETTABLE_FIELDS:
             continue
@@ -4778,7 +4781,7 @@ def _audit_influx(
                 else {
                     "enabled": row.enabled,
                     "version": row.version,
-                    "url": row.url,
+                    "url": mask_url_credentials(row.url),
                     "database": row.database,
                     "org": row.org,
                     "bucket": row.bucket,

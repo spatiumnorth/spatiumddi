@@ -312,7 +312,8 @@ A route whose answer carries several types needs each of them:
 values a subnet inherits from its block and space are part of how the subnet
 behaves. A `read` on `subnet` reaches that subnet's addresses through its own
 routes, as a grant scoped to one subnet does (#2438); the address routes that
-are not under a subnet (by id, search, reports) need `ip_address`.
+are not under a subnet (by id, search, reports) need `ip_address`. The console's
+**Find IP addresses** button is disabled without it.
 
 An API token bound to subnets (#374) is checked against its owner's grants
 this way, and is narrowed to its subnets (and their blocks and spaces) as

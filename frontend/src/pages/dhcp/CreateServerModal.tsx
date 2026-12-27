@@ -17,6 +17,7 @@ import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 type CreateServerModalProps = {
   server?: DHCPServer;
@@ -94,11 +95,6 @@ function ServerModalForm({
   const [fgCaBundle, setFgCaBundle] = useState("");
   const [fgClearCreds, setFgClearCreds] = useState(false);
 
-  const [testResult, setTestResult] = useState<{
-    ok: boolean;
-    message: string;
-  } | null>(null);
-
   // A driver switch drops the stored credential, so the new driver has none.
   const hasExistingCreds =
     !!server?.has_credentials && server.driver === driver;
@@ -145,11 +141,39 @@ function ServerModalForm({
     reask.asks(hasExistingCreds) &&
     !fgClearCreds &&
     !fgToken;
+  // The API returns neither half of the WinRM login, so both are asked.
+  const mustEnterWinUsername =
+    driver === "windows_dhcp" &&
+    reask.asks(hasExistingCreds) &&
+    !winClearCreds &&
+    !winUsername;
   const mustEnterWinPassword =
     driver === "windows_dhcp" &&
     reask.asks(hasExistingCreds) &&
     !winClearCreds &&
     !winPassword;
+
+  // What Test Connection uses; its answer is shown only while these hold.
+  const [testResult, setTestResult, startTest] = useTestResult<{
+    ok: boolean;
+    message: string;
+  }>({
+    driver,
+    host,
+    port,
+    winUsername,
+    winPassword,
+    winPort,
+    winTransport,
+    winUseTLS,
+    winVerifyTLS,
+    winClearCreds,
+    fgToken,
+    fgVdom,
+    fgVerifyTLS,
+    fgCaBundle,
+    fgClearCreds,
+  });
 
   const testMut = useMutation({
     mutationFn: () => {
@@ -186,7 +210,8 @@ function ServerModalForm({
         ...stored,
       });
     },
-    onSuccess: setTestResult,
+    onMutate: startTest,
+    onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({ ok: false, message: errMsg(e, "Test failed") }),
   });
@@ -585,10 +610,7 @@ function ServerModalForm({
             >
               <button
                 type="button"
-                onClick={() => {
-                  setTestResult(null);
-                  testMut.mutate();
-                }}
+                onClick={() => testMut.mutate()}
                 disabled={
                   testMut.isPending ||
                   !host ||
@@ -825,14 +847,21 @@ function ServerModalForm({
               <Field
                 label="Username"
                 hint={
-                  "CORP\\user   or   user@corp.local   or bare 'user' for a local account"
+                  mustEnterWinUsername
+                    ? reask.hint
+                    : "CORP\\user   or   user@corp.local   or bare 'user' for a local account"
                 }
               >
                 <input
                   className={inputCls}
                   value={winUsername}
                   onChange={(e) => setWinUsername(e.target.value)}
-                  placeholder={"CORP\\dhcpreader"}
+                  required={mustEnterWinUsername}
+                  placeholder={
+                    mustEnterWinUsername
+                      ? reask.placeholder
+                      : "CORP\\dhcpreader"
+                  }
                   autoComplete="off"
                 />
               </Field>
@@ -907,14 +936,12 @@ function ServerModalForm({
             >
               <button
                 type="button"
-                onClick={() => {
-                  setTestResult(null);
-                  testMut.mutate();
-                }}
+                onClick={() => testMut.mutate()}
                 disabled={
                   testMut.isPending ||
                   !host ||
                   mustEnterWinPassword ||
+                  mustEnterWinUsername ||
                   // Either the form has fresh creds, or the stored ones fill
                   // the blanks (only for an already-saved server with
                   // has_credentials=true).
@@ -927,6 +954,7 @@ function ServerModalForm({
               {editing &&
                 hasExistingCreds &&
                 !mustEnterWinPassword &&
+                !mustEnterWinUsername &&
                 !(winUsername && winPassword) && (
                   <span className="text-[11px] text-muted-foreground">
                     {winUsername
@@ -955,7 +983,9 @@ function ServerModalForm({
         <Btns
           onClose={onClose}
           pending={mut.isPending}
-          disabled={mustEnterFgToken || mustEnterWinPassword}
+          disabled={
+            mustEnterFgToken || mustEnterWinPassword || mustEnterWinUsername
+          }
         />
       </form>
     </Modal>
