@@ -40,7 +40,6 @@ from pydantic import (
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import update as sa_update
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -3759,16 +3758,23 @@ async def update_server(
     # one request, and so the demotion sweep targets the group the server
     # ends up in rather than the one it left.
     if body.is_primary is not None and body.is_primary != server.is_primary:
-        if body.is_primary:
-            await db.execute(
-                sa_update(DNSServer)
-                .where(
-                    DNSServer.group_id == server.group_id,
-                    DNSServer.id != server.id,
-                    DNSServer.is_primary.is_(True),
+        # Read without a flush and demoted through the session, so that every
+        # row this request changes is written in the one flush that also takes
+        # the audit-chain lock and the group's rows (#6855). An UPDATE of its
+        # own had the old primary's row in hand when it asked for those.
+        with db.no_autoflush:
+            others = (
+                await db.scalars(
+                    select(DNSServer).where(
+                        DNSServer.group_id == server.group_id,
+                        DNSServer.id != server.id,
+                        DNSServer.is_primary.is_(True),
+                    )
                 )
-                .values(is_primary=False)
-            )
+            ).all()
+        if body.is_primary:
+            for other in others:
+                other.is_primary = False
             server.is_primary = True
         else:
             # Clearing the LAST primary would not stick: since #2276 the
@@ -3776,16 +3782,7 @@ async def update_server(
             # sweep re-stamps the flag — very likely on this same server, the
             # oldest. Refuse, and point at the operation that does what the
             # operator means: promote a replacement, which demotes this one.
-            others = await db.execute(
-                select(DNSServer.id)
-                .where(
-                    DNSServer.group_id == server.group_id,
-                    DNSServer.id != server.id,
-                    DNSServer.is_primary.is_(True),
-                )
-                .limit(1)
-            )
-            if others.first() is None:
+            if not others:
                 raise HTTPException(
                     status_code=422,
                     detail=(

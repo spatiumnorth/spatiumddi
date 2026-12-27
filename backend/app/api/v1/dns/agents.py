@@ -88,6 +88,7 @@ from app.services.appliance.ownership import (
     owning_appliance_for_dns_agent,
     owning_appliance_for_dns_server,
 )
+from app.services.audit_chain import lock_audit_chain
 from app.services.dns import agent_bundle_store as bundle_store
 from app.services.dns import dnssec_signers
 from app.services.dns.agent_bundle_render import render_and_store
@@ -661,6 +662,14 @@ async def agent_register(
             select(DNSServer).where(DNSServer.group_id == group.id, DNSServer.name == body.hostname)
         )
         server = res.scalar_one_or_none()
+
+    # #6855 — the audit row comes last, after queries that write the server's
+    # row, and a record change has the audit-chain lock when it asks for that
+    # row. So the lock first. Not for a row that gets another agent id: that
+    # write waits for every open change that queued an op for this server, and
+    # such a change may need this lock to finish.
+    if server is None or (body.agent_id and server.agent_id == uuid.UUID(body.agent_id)):
+        await lock_audit_chain(db)
 
     # Auto-generate group TSIG key on first registration if not set.
     # Used by the agent's RFC 2136 dynamic update path over loopback.

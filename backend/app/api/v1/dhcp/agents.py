@@ -3203,10 +3203,16 @@ async def _publish_ddns_chunk(
     grants: dict[tuple[Any, str], tuple[str | None, str | None]] | None,
     server_id: str,
     clients: dict[tuple[Any, str], tuple[str | None, str | None]] | None = None,
+    *,
+    again: bool = True,
 ) -> _DDNSChunk | None:
     """One chunk's transaction. Returns what it did, timed from the zone locks
     to the commit (the wait for them is the other member's hold, not ours), or
     ``None`` when it published nothing.
+
+    A chunk that a deadlock cancelled runs once more (``again``, #6855). It was
+    rolled back whole, and the second run reads every address again under its
+    locks, so a lease that ended meanwhile publishes nothing.
 
     Every zone the chunk writes has its serial bumped once for the chunk
     (``coalesced_zone_serials``), not once per name: still a higher serial
@@ -3265,6 +3271,12 @@ async def _publish_ddns_chunk(
         # The batch is committed but its publishes are not: the 503 has
         # the agent resend it, and the replay finishes them.
         _reraise_if_database_gone(exc)
+        deadlock = getattr(getattr(exc, "orig", None), "sqlstate", None) == "40P01"
+        if again and deadlock:
+            logger.info("dhcp_agent_lease_ddns_chunk_again", server=server_id, error=str(exc))
+            return await _publish_ddns_chunk(
+                db, chunk, deferred, grants, server_id, clients, again=False
+            )
         logger.warning("dhcp_agent_lease_ddns_chunk_failed", server=server_id, error=str(exc))
         return None
 
