@@ -70,6 +70,11 @@ class Cluster:
         self.asked: list[int] = []  # which Sentinel each failover was asked of
         self.failover_error = ""
         self.under_way = ""  # the pod a failover ends on that runs already
+        self.busy_until = 0.0  # a failover runs till then and moves nothing
+        self.come_to_nothing: set[int] = set()  # accepted failovers, by number
+        self.accepted = 0
+        self.takes = 0.0  # seconds from an accepted failover to its end
+        self.landing: tuple[float, str] | None = None
         self.stall = False
         self.named = ""  # an address Sentinel names instead of a pod's
 
@@ -80,7 +85,10 @@ class Cluster:
         self.known, self.info_at = dict(self.priority), self.clock()
 
     def failover(self) -> None:
-        if self.stall:
+        if self.landing or self.clock() < self.busy_until:
+            raise redis_sync.ResponseError("INPROG Failover already in progress")
+        self.accepted += 1
+        if self.stall or self.accepted in self.come_to_nothing:
             return
         if self.late_info:
             self.late_info -= 1
@@ -88,9 +96,16 @@ class Cluster:
             self.read_info()
         for pod in self.order:
             if pod != self.master and self.known.get(self.ip(pod), "0") != "0":
-                self.land(pod)
+                self.landing = (self.clock() + self.takes, pod)
+                self.look()
                 return
+        self.accepted -= 1
         raise redis_sync.ResponseError("NOGOODSLAVE No suitable replica to promote")
+
+    def look(self) -> None:
+        if self.landing and self.clock() >= self.landing[0]:
+            self.land(self.landing[1])
+            self.landing = None
 
     def land(self, pod: str) -> None:
         """``+switch-master``: Sentinel lists the new master's replicas afresh
@@ -146,6 +161,7 @@ class FakeSentinel:
         self.sentinels = [FakeSentinelClient(cluster, n) for n in range(3)]
 
     def discover_master(self, name: str):
+        self.cluster.look()
         if self.cluster.named:
             return self.cluster.named, 6379
         if self.cluster.master is None:
@@ -290,13 +306,56 @@ def test_a_failover_that_is_under_way_is_waited_for(cluster: Cluster) -> None:
     assert set(cluster.asked) == {0}, "no other Sentinel was asked"
 
 
-def test_a_master_that_stays_put_is_asked_for_once(cluster: Cluster) -> None:
-    """A failover that does not end is not asked for again and again."""
+def test_a_failover_is_given_its_time(cluster: Cluster) -> None:
+    """The slowest of 59 on a three-node appliance ended 8.9 s after it was
+    asked for. A second request before that would start another beside it."""
+    cluster.master = "spatium-redis-1"
+    cluster.takes = 9.0
+    got = _hand_off({"m1", "m2"}, cluster)
+    assert got.outcome == "moved" and got.master_after == "spatium-redis-0", got
+    assert cluster.asked == [0]
+
+
+@pytest.mark.parametrize("busy_until", [6.0, 14.0])
+def test_a_failover_under_way_that_moves_nothing_is_followed_by_another(
+    cluster: Cluster, busy_until: float
+) -> None:
+    """The review of #6649: the request met a failover that ran already
+    (``INPROG``), and that one ended without moving the master. Nobody asked
+    again, and the demote was refused after 30 seconds."""
+    cluster.master = "spatium-redis-1"
+    cluster.busy_until = busy_until
+    got = _hand_off({"m1", "m2"}, cluster)
+    assert got.outcome == "moved" and got.master_after == "spatium-redis-0", got
+    assert set(cluster.asked) == {0} and cluster.accepted == 1
+    assert cluster.clock.t < 16
+
+
+@pytest.mark.parametrize("late_info", [0, 1])
+def test_a_failover_that_comes_to_nothing_is_asked_for_again(
+    cluster: Cluster, late_info: int
+) -> None:
+    """The review of #6649, its second half: a request that Sentinel accepts
+    and nothing comes of. With ``late_info`` it is the second one, after the
+    master has landed on the other leaving node."""
+    cluster.master = "spatium-redis-1"
+    cluster.order = ["spatium-redis-2", "spatium-redis-0", "spatium-redis-1"]
+    cluster.late_info = late_info
+    cluster.come_to_nothing = {1 + late_info}
+    got = _hand_off({"m1", "m2"}, cluster)
+    assert got.outcome == "moved" and got.master_after == "spatium-redis-0", got
+    assert cluster.accepted == 2 + late_info
+    assert cluster.clock.t < 20
+    assert cluster.priority["10.42.1.10"] == cluster.priority["10.42.2.10"] == "0"
+
+
+def test_a_master_that_never_moves_is_asked_for_every_ten_seconds(cluster: Cluster) -> None:
+    """Not at every look, and the 30 seconds stay the end of it."""
     cluster.master = "spatium-redis-1"
     cluster.stall = True
     with pytest.raises(redis_handoff.RedisHandoffError):
         _hand_off({"m1", "m2"}, cluster)
-    assert cluster.asked == [0]
+    assert cluster.asked == [0, 0, 0]
 
 
 def test_a_failover_that_never_lands_refuses_and_puts_the_priorities_back(

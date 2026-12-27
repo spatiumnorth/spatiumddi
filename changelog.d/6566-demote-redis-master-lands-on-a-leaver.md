@@ -7,5 +7,6 @@
   them, and picked by the old ones. The demote was then refused after 30
   seconds with a reason that pointed at Redis's health, although nothing
   was wrong with it. The demote now waits until Sentinel can know the
-  change, which adds a second and a half, and has the master moved once
-  more if it lands on a leaving node all the same.
+  change, which adds a second and a half. It asks for the move again if
+  the master lands on a leaving node all the same, or has not moved after
+  ten seconds.
