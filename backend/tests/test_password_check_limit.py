@@ -424,12 +424,22 @@ async def test_sixty_wrong_answers_sent_together_get_five_checked(
 ) -> None:
     send = await _wrong_answer_site(client, db_session, site)
     app.dependency_overrides[get_db] = _own_sessions
+    # Ten side by side, twice the limit. All sixty at once, in two xdist
+    # workers, were more connections than the test database takes.
+    places = asyncio.Semaphore(10)
 
-    answers = await asyncio.gather(*(send() for _ in range(60)))
+    async def send_in_turn() -> Any:
+        async with places:
+            return await send()
+
+    answers = await asyncio.gather(*(send_in_turn() for _ in range(60)))
 
     statuses = [a.status_code for a in answers]
-    assert statuses.count(429) == 55, statuses
-    assert set(statuses) - {429} <= {400, 401, 403}, statuses
+    # 503 is a refusal as well: on a loaded machine a request may not reach Redis
+    # in time, and is then turned away without its answer being checked.
+    checked = [s for s in statuses if s not in (429, 503)]
+    assert len(checked) == 5, statuses
+    assert set(checked) <= {400, 401, 403}, statuses
 
 
 @pytest.mark.parametrize(

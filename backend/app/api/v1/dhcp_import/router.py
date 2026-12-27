@@ -43,13 +43,18 @@ from app.services.dhcp_import import (
     KeaImportError,
     WindowsDHCPImportError,
     commit_import,
+    describe_client_classes,
+    describe_mac_blocks,
     describe_mirrors,
     describe_overwrites,
+    describe_routers,
     detect_conflicts,
+    drop_duplicate_reservations,
     drop_invalid_options,
     drop_invalid_pools,
     drop_invalid_reservations,
     drop_unservable_hostnames,
+    fix_lease_times,
     parse_isc_config,
     parse_kea_config,
     parse_windows_dhcp_server,
@@ -58,6 +63,7 @@ from app.services.dhcp_import import (
 from app.services.dhcp_import.canonical import (
     ConflictAction,
     ImportedClientClass,
+    ImportedMACBlock,
     ImportedPool,
     ImportedReservation,
     ImportedScope,
@@ -81,10 +87,12 @@ _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 class ImportedReservationOut(BaseModel):
     ip_address: str
-    mac_address: str
+    # Null only for a DHCPv6 reservation keyed on ``duid``.
+    mac_address: str | None = None
     hostname: str = ""
     client_id: str | None = None
     options: dict = Field(default_factory=dict)
+    duid: str | None = None
 
 
 class ImportedPoolOut(BaseModel):
@@ -93,6 +101,15 @@ class ImportedPoolOut(BaseModel):
     pool_type: str = "dynamic"
     name: str = ""
     class_restriction: str | None = None
+    options: dict = Field(default_factory=dict)
+    pd_prefix: str | None = None
+    delegated_length: int | None = None
+    excluded_prefix: str | None = None
+
+
+class ImportedMACBlockOut(BaseModel):
+    mac_address: str
+    description: str = ""
 
 
 class ImportedClientClassOut(BaseModel):
@@ -103,6 +120,8 @@ class ImportedClientClassOut(BaseModel):
     options: dict = Field(default_factory=dict)
     supported: bool = True
     warning: str | None = None
+    # The target group has a class of this name, which the commit keeps.
+    existing: Literal["same", "different"] | None = None
 
 
 class ImportedScopeOut(BaseModel):
@@ -137,6 +156,8 @@ class ScopeConflictOut(BaseModel):
     overwrite_removes: list[str] = Field(default_factory=list)
     overwrite_keeps: list[str] = Field(default_factory=list)
     overwrite_frees: list[str] = Field(default_factory=list)
+    overwrite_changes: list[str] = Field(default_factory=list)
+    overwrite_settings_kept: list[str] = Field(default_factory=list)
 
 
 class PreviewOut(BaseModel):
@@ -152,6 +173,8 @@ class PreviewOut(BaseModel):
     total_pools: int
     total_reservations: int
     address_family_histogram: dict[str, int]
+    # Clients the source refuses to answer; blocked group-wide on commit.
+    mac_blocks: list[ImportedMACBlockOut] = Field(default_factory=list)
     # #6197 — what a commit does to the scopes' enabled state unless
     # ``enable_scopes`` says otherwise. Set for a live Windows pull.
     activation_note: str | None = None
@@ -216,6 +239,7 @@ class CommitOut(BaseModel):
     target_group_id: uuid.UUID
     scopes: list[CommitScopeOut]
     client_classes_created: int
+    mac_blocks_created: int = 0
     warnings: list[str]
     total_scopes_created: int
     total_scopes_overwrote: int
@@ -282,7 +306,10 @@ def _scope_to_pydantic(s: ImportedScope) -> ImportedScopeOut:
         # #2924 — the domain options in the DNS form commit stores, so the
         # preview shows what the scope will hold.
         options=canonical_domain_options(s.options),
-        pools=[ImportedPoolOut(**p.__dict__) for p in s.pools],
+        pools=[
+            ImportedPoolOut(**{**p.__dict__, "options": canonical_domain_options(p.options)})
+            for p in s.pools
+        ],
         reservations=[
             ImportedReservationOut(**{**r.__dict__, "options": canonical_domain_options(r.options)})
             for r in s.reservations
@@ -310,6 +337,7 @@ def _preview_to_pydantic(p: ImportPreview) -> PreviewOut:
         total_pools=p.total_pools,
         total_reservations=p.total_reservations,
         address_family_histogram=dict(p.address_family_histogram),
+        mac_blocks=[ImportedMACBlockOut(**b.__dict__) for b in p.mac_blocks],
     )
 
 
@@ -346,6 +374,7 @@ def _preview_from_pydantic(o: PreviewOut) -> ImportPreview:
         total_pools=o.total_pools,
         total_reservations=o.total_reservations,
         address_family_histogram=dict(o.address_family_histogram),
+        mac_blocks=[ImportedMACBlock(**b.model_dump()) for b in o.mac_blocks],
     )
 
 
@@ -372,6 +401,7 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
             for s in r.scopes
         ],
         client_classes_created=r.client_classes_created,
+        mac_blocks_created=r.mac_blocks_created,
         warnings=list(r.warnings),
         total_scopes_created=r.total_scopes_created,
         total_scopes_overwrote=r.total_scopes_overwrote,
@@ -557,16 +587,32 @@ async def _attach_conflicts(
     # #3335 — a reservation outside its subnet is never stored; say so here.
     # First, so a dropped reservation is not also named for its hostname.
     preview.warnings.extend(drop_invalid_reservations(preview.scopes))
+    # #6672 — nor is a second one of a MAC or an address.
+    preview.warnings.extend(drop_duplicate_reservations(preview.scopes))
     # #2919 — the preview shows what the commit will store.
     preview.warnings.extend(drop_unservable_hostnames(preview.scopes))
     # #3037 — Kea / ISC drop a bad pool at parse; this covers Windows too.
     preview.warnings.extend(drop_invalid_pools(preview.scopes))
+    # #6674 — a set of lease times Kea refuses is never stored.
+    preview.warnings.extend(fix_lease_times(preview.scopes))
     # #3730 — an option the scope API refuses is never stored; say so here.
     preview.warnings.extend(drop_invalid_options(preview.scopes, preview.client_classes))
     # #6000 — what Overwrite would delete and keep, after the drops above.
     await describe_overwrites(db, preview)
     preview.total_pools = sum(len(s.pools) for s in preview.scopes)
     preview.total_reservations = sum(len(s.reservations) for s in preview.scopes)
+    # #6663 — a router IPAM will not hold.
+    preview.warnings.extend(
+        await describe_routers(
+            db, preview, target_group_id=target_group_id, ipam_space_id=ipam_space_id
+        )
+    )
+    # #6672 — classes the group already has.
+    preview.warnings.extend(
+        await describe_client_classes(db, preview, target_group_id=target_group_id)
+    )
+    # Blocks the group already has.
+    preview.warnings.extend(await describe_mac_blocks(db, preview, target_group_id=target_group_id))
     # #6078 — how many IPAM addresses and DNS records the commit will make.
     preview.warnings.extend(
         await describe_mirrors(
@@ -663,7 +709,8 @@ async def isc_preview(
 ) -> PreviewOut:
     data = await _read_upload(file)
     try:
-        preview = parse_isc_config(data)
+        # Off the event loop: a large file is seconds of parsing.
+        preview = await asyncio.to_thread(parse_isc_config, data)
     except IscImportError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     await _attach_conflicts(

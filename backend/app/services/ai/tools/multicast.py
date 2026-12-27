@@ -291,7 +291,8 @@ class CountGroupsByVRFArgs(BaseModel):
     permission=("read", "multicast"),
     description=(
         "Count multicast groups bucketed by their PIM domain's VRF "
-        "binding. Returns one row per VRF (with name + ID) plus a "
+        "binding. Returns one row per VRF (with name + ID; the name needs "
+        "read on VRFs, else ``withheld``) plus a "
         "``no_domain`` bucket for groups that don't yet sit inside a "
         "PIM domain. Use for capacity-planning asks like 'how many "
         "streams run in the studio VRF'."
@@ -303,6 +304,8 @@ class CountGroupsByVRFArgs(BaseModel):
 async def count_multicast_groups_by_vrf(
     db: AsyncSession, user: User, args: CountGroupsByVRFArgs
 ) -> list[dict[str, Any]]:
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
     # Left join groups → domain → vrf so groups without a domain (or
     # a domain without a VRF) bucket under ``no_domain`` rather than
     # vanishing from the count.
@@ -319,10 +322,21 @@ async def count_multicast_groups_by_vrf(
         .order_by(func.count(MulticastGroup.id).desc())
     )
     rows = (await db.execute(stmt)).all()
+    # The gate is read on multicast; a VRF's name needs read on VRFs.
+    names_vrfs = user_has_permission(user, "read", "vrf")
     out: list[dict[str, Any]] = []
     for vrf_id, vrf_name, count in rows:
         if vrf_id is None:
             out.append({"vrf_id": None, "vrf_name": "no_domain", "group_count": int(count)})
+        elif not names_vrfs:
+            out.append(
+                {
+                    "vrf_id": str(vrf_id),
+                    "vrf_name": None,
+                    "group_count": int(count),
+                    "withheld": ["vrf"],
+                }
+            )
         else:
             out.append(
                 {

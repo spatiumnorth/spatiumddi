@@ -31,6 +31,9 @@ from app.services.backup.archive import _pg_env_from_url
 from app.services.backup.crypto import encrypt_secrets
 from app.services.upgrades import schema_rollback as sr
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 URL = "/api/v1/backup/pre-upgrade-snapshot/put-back"
 NAME = "pre-upgrade-aaa111-20261130T100000Z.zip"
 FROM, TO = "aaa111", "bbb222"

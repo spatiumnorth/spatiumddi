@@ -758,7 +758,8 @@ def test_isc_range6_prefix_and_temporary_3037() -> None:
         ("2001:db8::", "2001:db8::ff"),
         ("2001:db8::1:0", "2001:db8::1:ff"),
     ]
-    assert sc.parse_warnings == []
+    # The temporary range is kept as an ordinary pool, and said (#6668).
+    assert len(sc.parse_warnings) == 1 and "temporary" in sc.parse_warnings[0]
 
 
 @pytest.mark.asyncio

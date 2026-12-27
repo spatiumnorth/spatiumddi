@@ -2283,6 +2283,11 @@ async def _pick_next_available_ip(
     used: set[str] = {str(row[0]) for row in used_result}
     # A live reservation holds its address with no IPAM row too (#6078).
     used.update(str(ip) for ip in await db.scalars(reserved_addresses(subnet.id)))
+    # The router's address is never offered, whatever its row says (an install
+    # that already freed it keeps an ``available`` row there, #6489) and with
+    # no row at all (a subnet made without placeholder rows, #6663).
+    if subnet.gateway is not None:
+        used.add(str(subnet.gateway).split("/")[0])
 
     dynamic_ranges = await _load_dynamic_pool_ranges(db, subnet.id)
 
@@ -10344,13 +10349,19 @@ async def split_subnet_preview(
     db: DB,
 ) -> SplitSubnetPreviewResponse:
     _require_type_write(current_user, "subnet")
+    from app.services.ipam.subnet_dependents import may_name_wake_schedules
     from app.services.ipam.subnet_split import preview_subnet_split
 
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
 
-    preview = await preview_subnet_split(db, subnet, body.new_prefix_length)
+    preview = await preview_subnet_split(
+        db,
+        subnet,
+        body.new_prefix_length,
+        name_wake_schedules=await may_name_wake_schedules(db, current_user),
+    )
     return SplitSubnetPreviewResponse(
         parent_cidr=preview.parent_cidr,
         new_prefix_length=preview.new_prefix_length,
@@ -10496,13 +10507,19 @@ async def merge_subnet_preview(
 ) -> MergeSubnetPreviewResponse:
     _require_type_write(current_user, "subnet")
     _require_merge_sources_writable(current_user, subnet_id, body.sibling_subnet_ids)
+    from app.services.ipam.subnet_dependents import may_name_wake_schedules
     from app.services.ipam.subnet_merge import preview_subnet_merge
 
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
 
-    preview = await preview_subnet_merge(db, subnet, body.sibling_subnet_ids)
+    preview = await preview_subnet_merge(
+        db,
+        subnet,
+        body.sibling_subnet_ids,
+        name_wake_schedules=await may_name_wake_schedules(db, current_user),
+    )
     return MergeSubnetPreviewResponse(
         merged_cidr=preview.merged_cidr,
         source_subnets=[_MergeSourceResp(id=s.id, cidr=s.cidr) for s in preview.source_subnets],
@@ -15196,7 +15213,8 @@ class IPAddressBulkEditResponse(BaseModel):
     # Updated addresses whose DNS could not follow the edit, one line each: a
     # CNAME holds the name in the new zone (#6090).
     # What the edit changed on the addresses' DHCP reservations beyond what was
-    # asked for, one sentence each (#6120).
+    # asked for, one sentence each (#6120), and why a status change made or
+    # removed none (#6492).
     warnings: list[str] = []
 
 
@@ -15445,8 +15463,9 @@ async def bulk_edit_addresses(
             # row bulk-set away from it kept serving its reservation in
             # Kea. Run the same per-row sync the single edit runs. A sync
             # warning (no grant / ambiguous scope / conflict) is logged
-            # with the address; what the sync changed beyond the edit is
-            # returned in ``warnings`` (#6120).
+            # with the address and, when this edit set the status, returned
+            # in ``warnings`` (#6492), as is what the sync changed beyond the
+            # edit (#6120).
             dhcp_sync = await sync_static_for_ipam_row(
                 db, ip, created_by_user_id=current_user.id, user=current_user, was=was
             )
@@ -15469,6 +15488,17 @@ async def bulk_edit_addresses(
                     address=str(ip.address),
                     warning=settled.warning,
                 )
+            # #6492: only for a status this edit set, so a tags edit of a row
+            # that has long had no reservation says nothing. A status that was
+            # put back is named above.
+            if "status" in scalar_changes and not stored:
+                reason = settled.warning
+                if reason is None and ip.status == "static_dhcp":
+                    if not (ip.mac_address or ip.duid):
+                        reason = "No MAC address or DUID, so no DHCP reservation was created."
+                if reason is not None:
+                    named = str(ip.address) in reason
+                    sync_notices.append(reason if named else f"{ip.address}: {reason}")
             audit_rows.append(
                 _audit(
                     current_user,

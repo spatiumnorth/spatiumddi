@@ -658,6 +658,169 @@ kubectl -n spatium delete pod <cluster>-<n>
 CNPG joins a fresh copy from the primary. Do one instance at a time and wait for it
 to be Ready.
 
+## The database does not come back on a node that reboots while another one is lost (CNPG)
+
+A control-plane node is gone and the other two work on. Then one of them reboots,
+as in an upgrade. It comes back without its copy of the database, and once the
+second one has rebooted too there is no database at all: the web UI loads and
+sign-in answers 502 or 503.
+
+No node has to be lost for it. A demote that failed after its reset (#6399) leaves
+the member's old Node in the cluster, `NotReady`, with a database pod on it. The
+seed then holds the only copy that runs, and one reboot of the seed is enough.
+
+CloudNativePG starts no copy while one of the database's pods is on its way out or
+waits for a node. The pod on a lost node is one of the two for as long as the node
+is away:
+
+```bash
+kubectl get nodes                             # one node NotReady
+kubectl -n spatium get pods -o wide -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql
+# Terminating on that node, or Pending without a node, and a live node has no pod
+kubectl -n spatium get cluster spatium-control-spatiumddi-postgresql \
+  -o jsonpath='{.status.currentPrimary}{" / "}{.status.phase}{"\n"}'
+# Waiting for the instances to become active
+```
+
+On an appliance the supervisor sees to this by itself (#6562). Once the node has
+been `NotReady` for five minutes and a live node waits for its copy, it sets the
+lost copy aside (`supervisor.postgres.lost_copy_set_aside`), and the others start.
+No copy is deleted. When the node has been back for a minute, the copy starts again
+on its own volume (`supervisor.postgres.copy_taken_back`) and catches up. One that was
+still being made when its node was lost was never finished: its volume claim is deleted
+then, and the operator makes the copy anew (`supervisor.postgres.half_made_copy_deleted`).
+
+To do the same by hand, on an older release or on your own Kubernetes:
+
+```bash
+N=spatium-control-spatiumddi-postgresql-<n>   # the copy on the lost node
+kubectl -n spatium annotate pvc $N --overwrite \
+  cnpg.io/pvcStatus=detached spatiumddi.org/set-aside=ready
+kubectl -n spatium patch pod $N --type=merge -p '{"metadata":{"ownerReferences":null}}'
+# Only if that pod reads Pending, without a node: delete it instead.
+```
+
+And once the node is back and that pod is gone:
+
+```bash
+kubectl -n spatium annotate pvc $N --overwrite \
+  cnpg.io/pvcStatus=ready spatiumddi.org/set-aside-
+```
+
+If `cnpg.io/pvcStatus` on that claim read `initializing` at the start, the copy was still
+being made. Delete the Job `$N-join` as well then. Once the node is back and no pod uses
+the claim, delete the claim instead of marking it `ready`.
+
+- **Do not remove the pod by force and leave it at that.** The operator makes it
+  again, it waits for the lost node, and the copies with a higher number than its
+  own still do not start.
+- **Do not delete the volume claim.** The operator then makes a new copy, and
+  starts no other one until a node is free for it.
+- **Not while the lost copy is the primary** (the name in front of the phase
+  above). As long as another copy runs, the operator makes that one the primary by
+  itself, in about a minute and a half. If none runs, bring the lost node back: its
+  copy is the one with all the data. The supervisor leaves this to you and says so
+  (`supervisor.postgres.live_copy_waits`, with the reason in `error`; it logs the
+  same event once when the Kubernetes API does not answer).
+- **When the node does not come back**, use **Replace** in Fleet. The replacement gets
+  a copy of its own, and the lost copy's volume claim goes then. Until the replacement
+  is there, the console says that the copy is not made yet, and the other nodes can be
+  rebooted. **On a version before 1.1.2 reboot or upgrade none of them** before
+  the database row has all its copies (3 of 3 on three nodes): the new copy is then
+  made on the node that reboots (#6609). See the next section.
+
+### A node has two copies of the database
+
+The database row on **Cluster → Overview** reads 2/3, and below it stands for example:
+
+> spatium-control-spatiumddi-postgresql-3 (member-1) is kept aside: its node runs
+> spatium-control-spatiumddi-postgresql-2.
+
+The `postgres_instance_unhealthy` alert says the same.
+
+**How it comes to this (#6609).** After a **Replace** the operator makes a new copy of
+the database. Before 1.1.2 it did so on the next live node that rebooted, if the
+replacement had no copy by then. That node has a copy already, and runs only one of the
+two. The other one keeps the data of the moment when it last ran, or was made. After
+another reboot it could start in place of the first one, and if no copy ran elsewhere
+then, it became the primary: everything written since was gone.
+
+**What the supervisor does.** It keeps the copy that waits aside: that one is not started
+any more, so a node that reboots gets the copy back that ran there last. It deletes
+nothing, because only the data shows which of the two is newer. Until you have decided,
+no new copy is made, also when the replacement is there.
+
+**1. Look whether something is missing.** The audit log in the console has to go on
+without a hole from the **Replace** until now, with the promotion of the replacement in
+it if there was one.
+
+**2. Nothing is missing:** the copy that is kept aside is not needed. Delete its claim,
+once a node without a copy is there. Until then it does no harm: if a replacement is
+still to come, let it join first.
+
+```bash
+P=spatium-control-spatiumddi-postgresql
+kubectl -n spatium delete pvc $P-3   # the one that the console names
+```
+
+The operator makes a new copy on the node that has none.
+
+**3. Something is missing,** or Fleet shows the replacement as `left` while its node is
+in the cluster: the database runs on old data, and the copy that is kept aside has what
+is missing, up to the last reboot of its node. Do not delete it, and do not reboot, demote
+or replace that node. That copy can be made the primary again. What was written since the loss is not in
+it, and goes into a file first. The database, and with it sign-in, is away for about half
+a minute:
+
+```bash
+NEW=$P-3      # the one that is kept aside
+OLD=$P-2      # the one that runs on the same node
+THIRD=$P-1    # the one on the other node: it went back to the old data as well
+
+# What was written since the loss, into a file that only root can read: it is the
+# whole database, password hashes and stored credentials included.
+( umask 077; kubectl -n spatium exec $OLD -c postgres -- \
+    pg_dump -U postgres -Fc spatiumddi > /var/tmp/since-the-loss.dump )
+
+# The operator waits, NEW takes the place of the two others, the operator goes on.
+kubectl -n spatium annotate cluster.postgresql.cnpg.io $P --overwrite cnpg.io/reconciliationLoop=disabled
+kubectl -n spatium annotate pvc $OLD $THIRD --overwrite cnpg.io/pvcStatus=detached
+kubectl -n spatium annotate pvc $NEW --overwrite cnpg.io/pvcStatus=ready spatiumddi.org/stays-aside-
+kubectl -n spatium patch cluster.postgresql.cnpg.io $P --subresource=status --type=merge \
+  -p "{\"status\":{\"currentPrimary\":\"$NEW\",\"targetPrimary\":\"$NEW\"}}"
+kubectl -n spatium delete job $OLD-join --ignore-not-found
+kubectl -n spatium delete pod $OLD $THIRD
+kubectl -n spatium annotate cluster.postgresql.cnpg.io $P cnpg.io/reconciliationLoop-
+
+# Look, before anything is deleted: does it run, and is the newer data there?
+kubectl -n spatium get pod $NEW
+kubectl -n spatium exec $NEW -c postgres -- psql -U postgres -d spatiumddi -c 'select max(timestamp) from audit_log'
+
+# Only then: the other two are made anew from it, one after the other.
+kubectl -n spatium delete pvc $OLD $THIRD
+```
+
+Delete `/var/tmp/since-the-loss.dump` as soon as you have what you need from it.
+
+**On a version before 1.1.2** nothing is set aside: one of the two pods stays `Pending`,
+also once every node is Ready. Reboot no control-plane node then, **and do not upgrade
+yet**: an upgrade reboots every one of them, and the supervisor that keeps the copy aside
+only comes with the seed's reboot. We have seen the old data come back at just that one.
+Delete no volume, and do what the supervisor would do, before you go on with 1:
+
+```bash
+kubectl get pv -o custom-columns='COPY:.spec.claimRef.name,NODE:.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]' | grep postgresql
+# two copies on one node
+kubectl -n spatium get pods -o wide -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql
+
+N=spatium-control-spatiumddi-postgresql-<n>   # the one of those two that reads Pending
+kubectl -n spatium delete job $N-join --ignore-not-found
+kubectl -n spatium annotate pvc $N --overwrite cnpg.io/pvcStatus=detached
+kubectl -n spatium delete pod $N
+```
+
+---
+
 ## The database stays down while a `join` Job is unfinished (CNPG)
 
 On a multi-node control plane the whole application can stop answering and not
@@ -939,6 +1102,36 @@ k3s ctr -n k8s.io leases ls | awk '/containerd\.io\/gc\.expire=/ {print $1}' \
     | xargs -r -n1 k3s ctr -n k8s.io leases rm --sync
 
 df -h /var
+```
+
+---
+
+## Appliance `/var` fills with old copies of the database
+
+Appliance only. Tracked in [#6564](https://github.com/spatiumnorth/spatiumddi/issues/6564).
+
+**Symptom.** A control-plane node that was demoted and promoted again, or replaced and promoted again, has less room on `/var` each time, by about the size of the database.
+
+**Cause.** The node gets a new copy of the database in a new folder, and nothing deletes the old one: when the node left, the volume provisioner had no node to delete it on. Releases with #6564's fix keep the newest old folder, and delete an older one by themselves 14 days after they found a newer one. There, `spatiumddi-volume-prune --dry-run` names the folder that stays and the ones that go, with the days each has left, or says why it deletes nothing. The days are in `/var/lib/spatiumddi/volume-prune.json`.
+
+**If data is missing on your install**, look at the old folders before the 14 days are over: each one of the database is a whole copy of it, from the day the node left. To keep one for longer, give it another name (`mv <folder> <folder>.keep`). Only a folder with the name of a volume is ever deleted.
+
+**Recovery** on a release without the fix, or when you need the space before the 14 days are over. Run as root on that node, while it is a member, no join or leave is under way, and the Cluster page shows the database healthy with a copy on this node:
+
+```bash
+# 1. The folders on this node that no volume of the cluster names. It prints
+#    nothing when the cluster does not answer or lists no volumes.
+pvs=$(k3s kubectl get pv -o name) && [ -n "$pvs" ] &&
+    for d in /var/lib/rancher/k3s/storage/pvc-*_spatium_*; do
+        pv=${d##*/}; pv=${pv%%_*}
+        echo "$pvs" | grep -qx "persistentvolume/$pv" || du -sh --time "$d"
+    done
+
+# 2. Keep the newest of each kind (the dry run names it) and delete the older
+#    ones, one at a time and by their full names. A database folder of a few
+#    kilobytes is a copy that was never finished: it is not the one to keep,
+#    and neither is an empty folder of another kind.
+rm -rf /var/lib/rancher/k3s/storage/pvc-<uid>_spatium_<claim>
 ```
 
 ---

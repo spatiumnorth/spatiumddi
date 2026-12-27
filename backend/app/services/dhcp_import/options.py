@@ -60,10 +60,19 @@ _ISC_NAME_TO_CANONICAL: dict[str, str] = {
 }
 
 
+# The DHCPv6 options a scope holds, in dhcpd's ``dhcp6.`` option space.
+_ISC_V6_NAME_TO_CANONICAL: dict[str, str] = {
+    "dhcp6.name-servers": "dns-servers",
+    "dhcp6.domain-search": "domain-search",
+    "dhcp6.sntp-servers": "ntp-servers",
+    "dhcp6.bootfile-url": "bootfile-name",
+}
+
+
 def isc_option_to_canonical(name: str) -> str:
     """Map an ISC option name to the SpatiumDDI canonical name, falling
     back to the name verbatim when unrecognised."""
-    return _ISC_NAME_TO_CANONICAL.get(name, name)
+    return _ISC_NAME_TO_CANONICAL.get(name, _ISC_V6_NAME_TO_CANONICAL.get(name, name))
 
 
 # ── MAC normalisation ────────────────────────────────────────────────
@@ -73,7 +82,8 @@ def isc_option_to_canonical(name: str) -> str:
 # Windows ClientId ``aa-bb-..`` sometimes 7-octet with a ``01-`` hw-type
 # prefix). Normalise everything to lower-case colon form.
 
-_MAC_OCTET_RE = re.compile(r"^[0-9a-f]{2}$")
+# One digit or two: dhcpd.conf(5) writes its own example ``0:c0:c3:49:2b:57``.
+_MAC_OCTET_RE = re.compile(r"^[0-9a-f]{1,2}$")
 
 
 def normalise_mac(raw: str | None) -> str | None:
@@ -85,13 +95,13 @@ def normalise_mac(raw: str | None) -> str | None:
     if not raw:
         return None
     parts = re.split(r"[-:]", raw.strip().lower())
-    if len(parts) == 7 and parts[0] == "01":
+    if len(parts) == 7 and parts[0] in ("01", "1"):
         parts = parts[1:]
     if len(parts) != 6:
         return None
     if not all(_MAC_OCTET_RE.fullmatch(p) for p in parts):
         return None
-    return ":".join(parts)
+    return ":".join(p.zfill(2) for p in parts)
 
 
 def coerce_option_value(value: Any) -> Any:

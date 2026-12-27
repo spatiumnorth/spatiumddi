@@ -29,6 +29,10 @@
 #      and renames the trigger to .done / .failed so the .path unit
 #      doesn't re-fire.
 #
+# `spatium-cluster-join rejoin` (#6514) has no trigger. A timer runs it twice
+# a minute, and it does something only on a member that Fleet's Replace took
+# out and that is promoted again: see do_rejoin.
+#
 # k3s HA model: the seed booted `cluster-init: true` (a 1-member etcd
 # cluster). A joining server runs `k3s server --server https://<seed>:
 # 6443 --token <token>` with `cluster-init` OFF and a CLEAN etcd data
@@ -107,6 +111,9 @@ IDENTITY_BAK_ROOT="$RELEASE_STATE/k3s-identity"
 # build) or an etcdctl the appliance does not ship.
 ETCD_CONFIG_FILE="${SPATIUM_ETCD_CONFIG_FILE:-$K3S_SERVER_DIR/db/etcd/config}"
 ETCD_MEMBER_SIDECAR="${SPATIUM_ETCD_MEMBER_SIDECAR:-/var/lib/spatiumddi-host/release-state/etcd-member}"
+# #6514: k3s's own mark beside that config: its next start moves the datastore
+# aside and joins as a new member (k3s pkg/etcd/etcd.go).
+ETCD_TOMBSTONE="$K3S_SERVER_DIR/db/etcd/tombstone"
 # A join that has registered with the seed's etcd is not failed at
 # READY_TIMEOUT, only slow; give it this much longer to turn Ready before the
 # rollback is even considered (a busy/slow seed, or a CPU-starved joiner).
@@ -175,6 +182,11 @@ BOOTSTRAP_SENTINEL="${SPATIUM_NFT_DIR:-/etc/nftables.d}/00-spatium-k3s-bootstrap
 
 LOG_DIR="${SPATIUM_LOG_DIR:-/var/log/spatiumddi}"
 LOG="$LOG_DIR/cluster-join.log"
+# #6514: held by a join, a leave or a rejoin while it is at work on k3s (lock_k3s).
+LOCK="${SPATIUM_CLUSTER_JOIN_LOCK:-/run/spatium-cluster-join.lock}"
+# #6514: there while a rejoin has k3s stopped, with the name of the member the
+# cluster removed. In /run, because a boot starts k3s without it.
+REJOIN_MARK="${SPATIUM_CLUSTER_REJOIN_MARK:-/run/spatium-cluster-rejoin}"
 READY_TIMEOUT=180  # seconds to wait for the node to report Ready
 # #6397 — the pause before k3s is started a second time after etcd refused the
 # join with "member count is unequal".
@@ -262,6 +274,14 @@ clean_k3s_runtime() {
         | sort -r | while read -r m; do umount "$m" 2>/dev/null || true; done
 }
 
+# #6514: a join, a leave and a rejoin each stop k3s, clean up after it and start
+# it, and right after a promote a join and a rejoin come at the same time. One of
+# them at a time: the cleanup above kills what a k3s that somebody else has just
+# started is running, and a join that finds a rejoin half done would start over.
+# `lock_k3s -n` does not wait. The lock goes with the process that took it.
+lock_k3s() { { exec 9>"$LOCK"; } 2>/dev/null && flock "$@" 9; }
+unlock_k3s() { exec 9>&-; }
+
 # State sidecar the supervisor reads (state<TAB>reason). Keep the
 # vocabulary in lock-step with the supervisor's appliance_state.py:
 #   joining | ready | leaving | left | failed
@@ -281,6 +301,13 @@ require_appliance() {
         log "k3s not installed — refusing"
         exit 0
     fi
+}
+
+# #277: the pod subnet of the cluster this node was in, and the addresses its
+# pods held there (see backup_and_wipe_identity). Flannel writes both again.
+drop_pod_network_state() {
+    rm -f "$FLANNEL_SUBNET_ENV" 2>/dev/null || true
+    rm -rf "$CNI_NETWORKS_DIR" 2>/dev/null || true
 }
 
 # Back up + WIPE the node's full cluster identity (recoverable: moved
@@ -343,8 +370,7 @@ backup_and_wipe_identity() {
     # creation block until flannel writes the new subnet, so every pod
     # lands on the correct CIDR. Host-local IPAM allocations cleared too.
     # Regenerated network state — not backed up.
-    rm -f "$FLANNEL_SUBNET_ENV" 2>/dev/null || true
-    rm -rf "$CNI_NETWORKS_DIR" 2>/dev/null || true
+    drop_pod_network_state
     log "wiped cluster identity → $bak (k3s binary + airgap images kept)"
     _prune_identity_backups
     # Only this backup keeps its image store: the join or leave that set
@@ -829,6 +855,8 @@ do_join() {
 
     log "JOIN: server=$server_url (joining the control-plane cluster)"
     write_state joining "$server_url"
+    # Before the first look at what this node is: a rejoin is changing that.
+    lock_k3s || log "WARN: could not take $LOCK; going on without it"
 
     # #1052 — a re-driven join on a node this runner previously KEPT as a
     # member of THIS seed (an earlier attempt joined etcd but did not turn
@@ -841,9 +869,19 @@ do_join() {
             && grep -qxF "server: $server_url" "$JOIN_DROPIN" 2>/dev/null \
             && [ -f "$ETCD_CONFIG_FILE" ]; then
         log "JOIN: this node already joined $server_url's etcd — re-driving without an identity wipe (#1052)"
-        # is-active is also false while k3s is "activating" (starting, or
-        # waiting for Restart=always), so stop it before the cleanup.
-        systemctl is-active --quiet k3s || { systemctl stop k3s || true; clean_k3s_runtime; systemctl start k3s || true; }
+        # #6514: not under the lock while it waits. A k3s that runs a member the
+        # cluster removed never gets up, and only the rejoin can bring it up.
+        if systemctl is-active --quiet k3s; then
+            unlock_k3s
+        else
+            # is-active is also false while k3s is "activating" (starting, or
+            # waiting for Restart=always), so stop it before the cleanup.
+            systemctl stop k3s || true
+            clean_k3s_runtime
+            systemctl start --no-block k3s || true
+            unlock_k3s
+            systemctl start k3s || true    # waits for the start above
+        fi
         if wait_ready "$JOINED_READY_TIMEOUT"; then
             log "JOIN ok — node is Ready as a control-plane member (re-drive, no wipe)"
             _drop_backup_image_stores
@@ -1054,6 +1092,7 @@ do_leave() {
     _drop_backup_image_stores
     log "LEAVE: resetting to a single-node seed"
     write_state leaving ""
+    lock_k3s || log "WARN: could not take $LOCK; going on without it"    # #6514
 
     # #1541 — leave etcd BEFORE wiping. A wipe that left the member behind
     # gave the seed a voter nobody would ever answer for, and demoting both
@@ -1138,18 +1177,99 @@ do_leave() {
     exit 1
 }
 
+# #6514: k3s's own mark that its etcd member is gone, for the times k3s did not
+# write it. Only for the member the answer was about: k3s restarts itself
+# (Restart=always), can have joined again since, and a new member has a new name.
+mark_member_removed() {
+    local now
+    now="$(sed -n 's/^name:[[:space:]]*//p' "$ETCD_CONFIG_FILE" 2>/dev/null | head -n 1)"
+    if [ "$now" != "$1" ]; then
+        log "REJOIN: this node's etcd member is ${now:-not set up yet} now, no longer $1"
+        return 0
+    fi
+    [ ! -e "$ETCD_TOMBSTONE" ] || return 0
+    log "REJOIN: the cluster removed this node's etcd member $1 and k3s left no tombstone; writing it"
+    : > "$ETCD_TOMBSTONE" && chmod 0600 "$ETCD_TOMBSTONE" \
+        || log "REJOIN: could not write $ETCD_TOMBSTONE"
+}
+
+# #6514: the way back in for a member that Fleet's Replace removed.
+#
+# etcd tells such a node that its member is gone, and k3s needs one more start
+# to join as a new member: it finds its tombstone, moves its old datastore
+# aside itself and takes a new member name. Nothing gave it that start, and
+# when etcd's own main loop was first to read the error, k3s had written no
+# tombstone and every start ran the removed member again. A row that was
+# promoted again stayed `joining` for good.
+#
+# The runner asks spatium-etcd-evict, which answers yes only when etcd told
+# this node that its member was removed, AND the seed, asked now, lists no
+# member of this node, AND the control plane wants this node as a member again
+# (the seed says so on its own Node). A node nobody promoted gets no more than
+# the tombstone k3s owed it, and a member the seed still lists gets nothing.
+#
+# Nothing of this node is wiped here. The join drop-in, the bootstrap manifests
+# set aside and the sidecar stay: the node is on its way back into the same
+# cluster. The supervisor then finds the join order in its heartbeat, and the
+# join runner sees the node Ready and settles it (#1052, #1903).
+do_rejoin() {
+    local name="" rc=0
+    # A join or a leave is at work on k3s: the timer comes again.
+    lock_k3s -n || exit 0
+    # A demote removes this node's member too, and then wipes the node (do_leave).
+    # Its trigger is there from before the removal until the wipe is done, so this
+    # also keeps out of one that waits for the lock, or was cut short.
+    [ ! -e "$LEAVE_TRIGGER" ] || exit 0
+    # A rejoin that was cut short while it had k3s stopped is finished, whatever
+    # the seed says now or whether it answers. A k3s that somebody else stopped has
+    # no mark, and stays stopped.
+    case "$(systemctl is-active k3s)" in
+        active | activating | reloading) rm -f "$REJOIN_MARK" ;;
+        *) name="$(cat "$REJOIN_MARK" 2>/dev/null)" ;;
+    esac
+    if [ -n "$name" ]; then
+        log "REJOIN: an earlier run for etcd member $name was cut short and left k3s stopped. Starting it"
+    else
+        name="$("$ETCD_EVICT" --member-removed 2>/dev/null)" || rc=$?
+        [ -n "$name" ] || exit 0
+        if [ "$rc" != 0 ]; then
+            # Not let in yet. The line in k3s's log that said so can be gone by then.
+            mark_member_removed "$name"
+            exit 0
+        fi
+        log "REJOIN: the cluster removed this node's etcd member $name and lets this node in again. Restarting k3s, which joins as a new member (#6514)"
+        echo "$name" > "$REJOIN_MARK"
+    fi
+    systemctl stop k3s || true
+    mark_member_removed "$name"
+    # As after a reboot: no pod of the old membership, and no address of it.
+    clean_k3s_runtime
+    drop_pod_network_state
+    # From here systemd brings k3s up.
+    ! systemctl start --no-block k3s || rm -f "$REJOIN_MARK"
+    # k3s is up only once it has joined, which can take minutes. The lock is held
+    # until then, so that the join runner finds this node a member again and only
+    # settles the row. One that takes too long does not hold up a join or a leave.
+    timeout "$JOINED_READY_TIMEOUT" systemctl start k3s \
+        || log "REJOIN: k3s is not up yet (rc=$?); systemd restarts it"
+    exit 0
+}
+
 # Sourced as a library by appliance/tests/ — expose the helpers without
 # running (or gating on) the destructive dispatch below.
 if [ "${SPATIUM_CLUSTER_JOIN_LIB:-}" = "1" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# The timer asks on every appliance: say nothing on one that joined nobody.
+[ "$MODE" != rejoin ] || node_was_cluster_member || exit 0
 require_appliance
 case "$MODE" in
     join)  do_join ;;
     leave) do_leave ;;
+    rejoin) do_rejoin ;;
     *)
-        log "usage: spatium-cluster-join join|leave (got: '${MODE}')"
+        log "usage: spatium-cluster-join join|leave|rejoin (got: '${MODE}')"
         exit 2
         ;;
 esac

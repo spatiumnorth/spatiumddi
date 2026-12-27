@@ -26,7 +26,7 @@ preview → commit idiom, so it sits in the same table.
 |---|---|---|---|---|
 | Feature module | `dns.import` | `dhcp.import` | `ipam.import.netbox` | `migration.cutover` |
 | Admin surface | Import → DNS | Import → DHCP | Import → NetBox | Import → Windows cutover |
-| Sources | BIND9 archive · Windows DNS live-pull · PowerDNS REST · Technitium REST · Cloud DNS live-pull (Cloudflare / Route 53 / Azure DNS / Google Cloud DNS) | Kea JSON file · Windows DHCP live-pull · ISC `dhcpd.conf` | NetBox REST live-pull (v3.x–4.6+) | live Windows DNS + Windows DHCP over WinRM |
+| Sources | BIND9 archive · Windows DNS live-pull · PowerDNS REST · Technitium REST · Cloud DNS live-pull (Cloudflare / Route 53 / Azure DNS / Google Cloud DNS / DigitalOcean / Hetzner / Linode / Vultr) | Kea JSON file · Windows DHCP live-pull · ISC `dhcpd.conf` | NetBox REST live-pull (v3.x–4.6+) | live Windows DNS + Windows DHCP over WinRM |
 | Target | DNS server group (+ optional view) | DHCP server group (+ IPAM linkage) | native IPAM rows (space / block / subnet / address + VRF / VLAN / Customer / Site) | zones + scopes that already exist here — it creates none |
 | Provenance columns | `dns_zone` / `dns_record` `import_source` + `imported_at` | `dhcp_scope` / `dhcp_pool` / `dhcp_static_assignment` / `dhcp_client_class` `import_source` + `imported_at` | IPAM / network rows `import_source` + `imported_at` + `netbox_id` (in `custom_fields` / `tags`) | `dhcp_static_assignment` `import_source="windows_cutover"` + `imported_at` (lease handover only) |
 | Conflict actions | skip / overwrite / rename (per zone) | skip / overwrite (per scope) | skip / overwrite (per entity) | — parity report + readiness blockers instead |
@@ -86,6 +86,21 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   each is named in the preview's warnings. ACL / controls / logging / key declarations
   stay out of scope; DNSSEC records (DNSKEY / RRSIG / NSEC* / DS) are
   stripped with a warning — re-sign post-import via the zone DNSSEC tab.
+
+  *How to pack the archive.* Keep the paths that `named.conf` uses, for
+  example `tar czf bind.tar.gz /etc/bind /var/cache/bind`. A zone's file
+  is first looked for at its own path (absolute, under `directory`, or
+  relative to `named.conf`). If it is not there, the file of the same name
+  whose path fits best is taken and the preview names it; if several fit
+  equally, or the only one fits another zone's path better, none is taken
+  and the preview says so (#6669).
+
+  *Signed zones (#6670).* A zone that `named` signs itself
+  (`dnssec-policy` other than `none`, `inline-signing`, `auto-dnssec`, at
+  zone, view or `options` level) has an unsigned file, so the preview
+  names it from those statements; `dnssec-policy insecure` is reported as
+  signing being removed. Statements in `include`d files and `template`
+  blocks are not read.
 - **Windows DNS live-pull** — pick a registered `windows_dns` server
   with WinRM credentials; the importer walks `Get-DnsServerZone` +
   `Get-DnsServerResourceRecord`. Records of a type the read cannot carry
@@ -111,7 +126,8 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   Unknown enum members pass through unchanged, so a future Technitium
   release degrades to one odd record rather than an exception mid-import.
 - **Cloud DNS live-pull** *(issue #37)* — pick a registered cloud DNS
-  server (driver in `{cloudflare, route53, azure_dns, google_dns}`)
+  server (driver in `{cloudflare, route53, azure_dns, google_dns,
+  digitalocean, hetzner, linode, vultr}`)
   that has its provider credentials configured. The control plane
   pulls every hosted zone + its records through the agentless driver's
   `pull_zones_from_server` / `pull_zone_records` reads — the same
@@ -121,7 +137,12 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   (rewritten from the zone's own `primary_ns` / `admin_email` at push
   time) and surfaces a per-zone warning; a DNSSEC-signed source zone
   warns that signing state isn't imported and must be re-established on
-  the destination driver after commit.
+  the destination driver after commit. Cloudflare (`DNS Read`), Route 53
+  (`route53:GetDNSSEC`), Azure DNS (Reader), Google Cloud DNS and Vultr
+  are asked whether each zone is signed; where the answer cannot be had,
+  the preview says once which zones it could not tell for. DigitalOcean,
+  Hetzner and Linode do not sign zones. Windows DNS, PowerDNS and
+  Technitium report signing too.
 
 Endpoints: `GET /dns/import/cloud/servers` (the credentialled
 server picker), `POST /dns/import/cloud/preview`, and
@@ -130,13 +151,40 @@ per-zone conflict actions (below). This is also the engine behind a
 cloud DNS server's **Sync from provider** button.
 
 Per-zone conflict actions: **skip** (default — never trample an
-existing zone), **overwrite** (delete + recreate), **rename** (create
-under an operator-typed FQDN).
+existing zone), **overwrite** (bring the existing zone up to date, see
+below), **rename** (create under an operator-typed FQDN).
+
+**Overwrite (#6662).** The zone stays, with the same id. Subnets, blocks,
+spaces and addresses stay bound to it; its DNS pools, dynamic-update grants,
+scheduled changes, ACME accounts, DNSSEC signing and keys, view, group and
+access settings stay. What changes:
+
+- **Records**: the records an operator or an earlier import wrote are made to
+  match the source (added, TTL / priority updated, removed). Records that
+  IPAM, DHCP / dynamic updates, a DNS pool, ACME or an integration keep are
+  left alone, as in a zone-file import (#2167). A source record that would add
+  a different address to a name one of those keeps is not imported, and the
+  result says so. Apex NS rows are kept when the source lists none.
+- **Settings**: zone type, forwarders, primaries, and, from a source that has
+  a real SOA (BIND9, PowerDNS, Technitium), the SOA timers, default TTL,
+  primary name and admin email. Windows and cloud sources have no SOA to give,
+  so those stay. The serial never goes backwards. In a DNSSEC-signed zone on
+  BIND9, TTLs above one day are imported as one day.
+- **Refused**, with the reason and nothing changed: a primary zone with
+  records or anything bound to it that the source now has as a forward,
+  secondary or stub zone; a source that gave no records for the zone (file not
+  found, pull failed) when that would remove records; a zone an integration
+  maintains.
+
+The preview shows, on each conflicting zone, the records it would add, change
+and remove by type, those left to their owners, and what stays bound; the
+result shows the same with the numbers written. The changes reach the servers
+as record updates, like any edit.
 
 **Per-provider provenance.** Unlike the other DNS sources (which stamp
 a single `bind9` / `windows_dns` / `powerdns` / `technitium` label), the cloud source
 stamps the **provider name** — `cloudflare`, `route53`, `azure_dns`,
-or `google_dns` — into every created row's `import_source` column, so
+`google_dns`, `digitalocean`, `hetzner`, `linode` or `vultr` — into every created row's `import_source` column, so
 provenance stays queryable per provider. The plan's `source` field
 must match the endpoint or the commit is rejected.
 
@@ -198,7 +246,8 @@ internals.
 ## DHCP importer (#129)
 
 Three sources, all reducing to canonical `ImportedScope` +
-`ImportedPool` + `ImportedReservation` + `ImportedClientClass`:
+`ImportedPool` + `ImportedReservation` + `ImportedClientClass` +
+`ImportedMACBlock`:
 
 - **Kea JSON** *(Phase 1)* — upload a `kea-dhcp4.conf` /
   `kea-dhcp6.conf` from a non-managed daemon. Cleanest source: it's
@@ -228,15 +277,64 @@ Three sources, all reducing to canonical `ImportedScope` +
   Path A read driver (`Get-DhcpServerv4Scope` + option values +
   exclusion ranges + reservations). IPv4 only.
 - **ISC `dhcpd.conf`** *(Phase 3)* — upload a `dhcpd.conf`. A hand-rolled
-  tokeniser + recursive-descent walker maps `subnet` / `subnet6` →
-  scopes, `range` / `range6` / `pool {}` → pools, `host` → reservations
-  (a global `host` attaches to the subnet whose CIDR contains its
-  `fixed-address`), and scope `option` statements → canonical options.
-  ISC classifier expressions don't translate to SpatiumDDI's
-  constrained class model, so `class` declarations are surfaced for
-  **manual review** (`supported=false`) and never auto-created;
-  `failover` / `key` / `zone` / `include` are listed in the "didn't
-  import" panel.
+  tokeniser + walker maps `subnet` / `subnet6` → scopes, `range` /
+  `range6` / `prefix6` / `pool {}` → pools, `host` → reservations (a
+  global `host` attaches to the subnet whose CIDR contains its
+  `fixed-address`), and `option` statements → canonical options. See
+  [What a `dhcpd.conf` becomes](#what-a-dhcpdconf-becomes). ISC classifier
+  expressions don't translate to SpatiumDDI's constrained class model, so
+  `class` declarations are surfaced for **manual review**
+  (`supported=false`) and never auto-created; `failover` / `key` / `zone` /
+  `include` are listed in the "didn't import" panel.
+
+### What a `dhcpd.conf` becomes
+
+Statements are inherited as `dhcpd` reads them: top of the file,
+`shared-network`, `group`, `subnet`, `group`, `pool`, `host`, and the
+innermost one wins (#6665). That covers options, `default-` / `min-` /
+`max-lease-time`, `filename` (the `bootfile-name` option) and the rules below.
+A `dhcp6.` option applies to the IPv6 scopes only. A pool that a shared network
+keeps beside its subnets goes to the member subnet that contains its range. A
+pool's own options become the pool's options.
+
+A `host` becomes a reservation (#6666): a MAC address may write its octets with
+one digit; a host in a `group` gets the group's settings as reservation
+options; a DHCPv6 host is reserved by its DUID (`host-identifier option
+dhcp6.client-id`); a `dhcp-client-identifier` of the form `1:<mac>` gives the
+MAC. A MAC address has one reservation in a server group, so of
+`fixed-address a, b` one is reserved.
+
+Who is served (#6668) is never widened in silence:
+
+| In the file | After the import |
+|---|---|
+| `deny unknown-clients`, `boot-unknown-clients off` | the pools it applies to (all of the subnet's, or the one that says it) limited to Kea's class `KNOWN` |
+| pool `allow known-clients` / `deny unknown-clients` | pool limited to `KNOWN` |
+| pool `allow unknown-clients` / `deny known-clients` | pool limited to `UNKNOWN` |
+| pool `allow members of "c"` | pool limited to `c`; the preview says nobody gets an address from it until the group has that class |
+| a pool rule that cannot be stored (`deny members of`, `deny all clients`, bootp or authenticated clients, `after`), known or unknown clients *and* a class (a pool holds one class), or rules that together allow nobody | the pool is left out, and named with its range |
+| `deny booting` on a `host` (or a group around it) | a MAC block in the server group |
+| `deny booting` on a subnet or higher | the scope is imported disabled |
+
+Kea counts a client as *known* only when the scope has a reservation for it,
+and such a client gets its reserved address. So a `KNOWN` pool gives an address
+to nobody else, and a host without a fixed address, which `dhcpd` counted as
+known, is not. The preview names those hosts.
+
+Everything else is named on the preview, on its scope or in the warnings, with
+what the clients will notice: hosts that cannot be a reservation (no fixed
+address, identified only by a client identifier), `next-server` and
+`server-name`, lease times of a pool or host, `authoritative`, `if` blocks,
+`include`, options of your own, the `temporary` flag of a `range6` (its
+addresses are given to ordinary clients) and any other statement the importer
+does not read. Of many lines of one kind the first 20 are shown and the rest
+counted. A string, comment or block the file leaves open is named.
+
+Kea refuses its whole configuration for two address pools that overlap, or for
+a delegated prefix that holds addresses of an address pool, so neither is
+stored: the later address pool, or the delegated prefix, is left out and named.
+A `temporary` range that overlaps another range, or that names one address, is
+left out too.
 
 ### IPAM linkage (the DHCP-specific wrinkle)
 
@@ -245,14 +343,22 @@ commit either:
 
 - **links** to an existing IPAM subnet whose CIDR matches the scope, or
 - **auto-creates** a subnet under the operator-chosen **IP space +
-  block** (containment + non-overlap validated; the network /
-  broadcast / gateway placeholder rows the manual create path adds are
-  skipped — the imported pools + reservations are the real occupancy).
+  block** (containment + non-overlap validated). It gets the rows New
+  Subnet makes (#6663): the network and broadcast address and, when the
+  scope has a `routers` option, the first router as the subnet's gateway
+  with its reserved `Gateway` row. Further routers get reserved rows too.
+  When the file reserves a router's address, that reservation holds it
+  instead. A scope without a router leaves the subnet without a gateway.
 
 Leave the IP space + block blank for **link-only** mode: scopes with no
 matching subnet report an actionable per-scope error rather than
 silently creating something. The auto-created (or linked) subnet gets
 its `dhcp_server_group_id` set so IPAM reflects DHCP ownership.
+
+A linked subnet keeps its gateway and rows. When its gateway is not the
+scope's router, or the router's address is free in it, the preview and the
+result say so. They also name a router that lies outside the subnet or on its
+network or broadcast address, and one inside a dynamic pool.
 
 While a scope is being written, a delete, split, merge, resize or block move of
 subnets and blocks in its IP space waits (`423` after 20 s, retry). A scope
@@ -261,10 +367,51 @@ with a message saying so, or is matched like any scope whose subnet does not
 exist yet.
 
 Per-scope conflict actions when the target group **already serves a
-scope on the matched subnet**: **skip** (default) or **overwrite**
-(delete the existing scope — cascading its pools + statics — and
-recreate). Client classes are group-scoped and created once, skipping
-any that already exist by name.
+scope on the matched subnet**: **skip** (default) or **overwrite**.
+Client classes are group-scoped and created once. One whose name the group
+already has is not created; the preview and the result name it and say
+whether its rule differs, and which pools follow the kept rule (#6672).
+MAC blocks are group-scoped too: one the group has is kept and named, also when
+it is switched off.
+
+**Overwrite** keeps the scope and replaces what the file states (#6677). The
+preview lists, per scope, what changes and what stays:
+
+| Scope setting | Kea | ISC | Windows |
+|---|---|---|---|
+| Pools, reservations | replaced | replaced | replaced |
+| Options | replaced (an option the file lacks is removed) | replaced | replaced |
+| Lease time | the file's, or the source server's default | same | the server's |
+| Pool options | the file's, else kept | the file's, else kept | kept |
+| Minimum / maximum lease time | the file's | the file's | kept (cleared if the new lease falls outside) |
+| Name | the file's `comment`, else kept | kept | the server's, else kept |
+| Description | kept | kept | the server's, else kept |
+| DDNS flag | the file's | kept | kept |
+| Enabled / disabled | kept | kept | kept, unless enabling on commit |
+| Relay agents, phone and PXE profiles, tags, router advertisements, IPv6 address mode, lease cache, host-name sync, DNS drift tracking, DDNS host-name policy | kept | kept | kept |
+
+A pool or reservation that the file states again (same range, or same address
+and MAC or DUID) keeps what the source does not state: the pool's name, lease
+time and options,
+the reservation's description and tags. A reservation whose host name or options
+the file changes is listed in the preview.
+
+No source states a relay address: the Kea importer names `relay` as not
+imported.
+
+### Lease times, duplicate reservations
+
+Kea refuses its whole configuration for a scope whose lease time is above its
+maximum or below its minimum (#6674). `dhcpd` takes such a set and holds the
+lease between the limits, so that is what is stored: the lease capped by the
+maximum, then raised to the minimum. A lease without end (`-1`, `infinite`,
+`4294967295`) is stored as 86400 seconds, or as the maximum or minimum when
+that bounds it. A file with no lease time gets its source server's default:
+43200 seconds for `dhcpd`, 7200 for Kea. The preview says each of these.
+
+A scope holds one reservation per MAC address (or DUID) and per IP address. A further
+one (a second network card on the same address, say) is not imported; the
+preview and the result name it and the reservation it collides with.
 
 ### Reservations and IPAM addresses
 
@@ -367,11 +514,12 @@ To enable them on commit instead, tick **Enable the imported scopes on
 commit**, or send `enable_scopes: true` to
 `POST /dhcp/import/windows/commit`; do that only if no client can reach both
 servers. A scope that is disabled on Windows stays disabled either way. A Kea
-or ISC file import keeps each scope's state from the file, as before;
+or ISC file import keeps each new scope's state from the file, as before;
 unticking the box (`enable_scopes: false`) imports them disabled.
 
-**Overwrite** never disables a scope that is already enabled here unless the
-scopes are being enabled from the source, whose state they then take.
+**Overwrite** keeps the scope's enabled or disabled state. The one exception
+is a Windows import with enabling asked for, where the scope takes the state
+it has on Windows: a `dhcpd.conf` or Kea file has no such state.
 
 ### Not imported
 
@@ -1054,7 +1202,8 @@ All three importers are safe to re-run. A second commit of the same
 source re-detects conflicts against the live DB and defaults every
 conflicting object to **skip**, so a fat-fingered "Commit" twice
 doesn't duplicate or trample. To intentionally refresh an imported
-object, set its conflict action to **overwrite** (DNS also offers
+object, set its conflict action to **overwrite** (for a DNS zone this updates
+it in place and keeps what IPAM and others put there; DNS also offers
 **rename**; NetBox keys re-runs off the stored `netbox_id`).
 
 ---
@@ -1068,7 +1217,7 @@ _Moved here from the README feature tour (#3410), so the detail stays in the doc
 one-shot migration tool that turns existing zone data into native SpatiumDDI zones + records.
 
 - Five sources, one canonical IR + commit pipeline:
-  - **BIND9** — upload a `.zip` / `.tar.gz` of the `named.conf` tree; the parser reads `named.conf` itself (an `include`d file is not read, and the preview names each include so you can paste its zone declarations into `named.conf`), resolves zone files via four strategies (relative path, absolute path, `directory` option, search), tolerates `view {}` blocks, reads a secondary / stub zone's `masters` / `primaries` list (addresses, `port`, IPv6, named lists; a `key` / `tls` clause is not carried) and imports that zone with its masters and no records (they come from the masters, #4259; one with no readable master is skipped with a warning), and feeds the same canonical-zone shape the other sources do
+  - **BIND9** — upload a `.zip` / `.tar.gz` of the `named.conf` tree; the parser reads `named.conf` itself (an `include`d file is not read, and the preview names each include so you can paste its zone declarations into `named.conf`), resolves each zone file at its own path, else the best-fitting file of that name, named in the preview, tolerates `view {}` blocks, reads a secondary / stub zone's `masters` / `primaries` list (addresses, `port`, IPv6, named lists; a `key` / `tls` clause is not carried) and imports that zone with its masters and no records (they come from the masters, #4259; one with no readable master is skipped with a warning), and feeds the same canonical-zone shape the other sources do
   - **Windows DNS** — live pull over WinRM via the existing `WindowsDNSDriver`; honours system zones (TrustAnchors / `_msdcs.*`) by routing them through a dedicated branch instead of trying to migrate them
   - **PowerDNS** — live pull over the authoritative REST API (`X-API-Key` auth, hard cap of 5000 zones / 60 s socket timeout); hoists SOA from rrset content, splits MX / SRV priority into the dedicated columns, drops disabled records + DNSSEC records with distinct warnings; SVCB / HTTPS / DNAME always import, and ALIAS / LUA import only when every server in the target group runs the PowerDNS driver (otherwise they are dropped with a warning naming the target's driver)
   - **Technitium** — live pull over the console REST API (token auth); only `Primary` zones import, with secondary / stub / forwarder / catalog reported as warnings rather than minted as rows SpatiumDDI would then serve authoritatively. Technitium returns structured `rData` whose field names differ from its own *write* API and which renders numeric rdata as enum names, so the importer inverts that back to wire values (`DANE-EE` / `SPKI` / `SHA2-256` → `3 1 1 <hex>`), passing unknown enum members through unchanged

@@ -61,7 +61,7 @@ const TABS: TabDef[] = [
     label: "ISC DHCP",
     short: "dhcpd.conf",
     description:
-      "Upload an ISC dhcpd.conf. The importer tokenises subnet / pool / range / host / class declarations and maps the modellable subset. ISC classifier expressions (class match rules) don't translate to SpatiumDDI's class model — they're surfaced for manual review, never auto-created. failover / key / zone / include declarations are listed in the 'didn't import' panel.",
+      "Upload an ISC dhcpd.conf. The importer tokenises subnet / pool / range / host / class declarations, with what a shared-network or group states, and maps the modellable subset. What it cannot store is named on the preview. ISC classifier expressions (class match rules) don't translate to SpatiumDDI's class model — they're surfaced for manual review, never auto-created. failover / key / zone / include declarations are listed in the 'didn't import' panel.",
   },
   {
     id: "kea",
@@ -847,7 +847,7 @@ export function PreviewPanel({
           <WarnBlock title="Didn't import" items={preview.unsupported} />
         )}
 
-        <div className="overflow-x-auto rounded-md border bg-background">
+        <div className="overflow-x-auto [container-type:inline-size] rounded-md border bg-background">
           <table className="w-full text-sm">
             <thead className="bg-muted/30 text-[11px] uppercase tracking-wider text-muted-foreground">
               <tr>
@@ -971,7 +971,7 @@ export function PreviewPanel({
                         <td colSpan={7} className="px-3 pb-2">
                           <ul
                             aria-label={`Overwrite of ${sc.subnet_cidr}`}
-                            className="space-y-0.5 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400"
+                            className="sticky left-3 w-[calc(100cqw-1.5rem)] space-y-0.5 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400"
                           >
                             {effect.map((line) => (
                               <li key={line}>{line}</li>
@@ -987,18 +987,45 @@ export function PreviewPanel({
           </table>
         </div>
 
+        {(preview.mac_blocks?.length ?? 0) > 0 && (
+          <div className="mt-3 space-y-1 rounded-md border bg-background p-3 text-xs [overflow-wrap:anywhere]">
+            <div className="font-medium">
+              MAC blocks ({preview.mac_blocks!.length})
+            </div>
+            <p className="text-muted-foreground">
+              The file refuses to answer these clients. Commit adds them to the
+              server group&apos;s MAC blocklist.
+            </p>
+            <div className="font-mono">
+              {someAddresses(preview.mac_blocks!.map((b) => b.mac_address))}
+            </div>
+          </div>
+        )}
+
         {(supportedClasses.length > 0 || unsupportedClasses.length > 0) && (
-          <div className="mt-3 space-y-2 rounded-md border bg-background p-3 text-xs">
+          <div className="mt-3 space-y-2 rounded-md border bg-background p-3 text-xs [overflow-wrap:anywhere]">
             <div className="font-medium">Client classes</div>
             {supportedClasses.length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {supportedClasses.map((c) => (
                   <span
                     key={c.name}
-                    className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400"
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium [overflow-wrap:anywhere]",
+                      c.existing
+                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-400"
+                        : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
+                    )}
                   >
-                    <CheckCircle2 className="h-3 w-3" />
+                    {c.existing ? (
+                      <AlertTriangle className="h-3 w-3" />
+                    ) : (
+                      <CheckCircle2 className="h-3 w-3" />
+                    )}
                     {c.name}
+                    {c.existing === "different" &&
+                      " (exists with another rule, which is kept)"}
+                    {c.existing === "same" && " (exists already)"}
                   </span>
                 ))}
               </div>
@@ -1031,9 +1058,10 @@ export function PreviewPanel({
           <p className="mt-1 text-muted-foreground">
             {preview.source === "windows_dhcp"
               ? "Windows is still serving these scopes. Left unticked, they are imported disabled, so two DHCP servers do not answer one subnet. Enable each once Windows has stopped answering it, or use the guided Windows cutover."
-              : "Ticked, each scope is enabled or disabled as the file has it. Untick to import them all disabled, for a server that is still serving them."}{" "}
-            An overwritten scope that is not enabled this way keeps its current
-            state.
+              : "Ticked, each new scope is enabled or disabled as the file has it. Untick to import them disabled, for a server that is still serving them."}{" "}
+            {preview.source === "windows_dhcp"
+              ? "An overwritten scope that is not enabled this way keeps its current state."
+              : "An overwritten scope keeps its current state."}
           </p>
         </div>
       )}
@@ -1072,12 +1100,16 @@ function overwriteDeleted(s: DHCPImportCommitResult["scopes"][number]) {
   return addresses.length > 0 ? `${head}: ${someAddresses(addresses)}` : head;
 }
 
-/** What Overwrite does to the addresses of the old scope's reservations. */
+/** What Overwrite does to the scope and to the addresses of its old
+ *  reservations. */
 function overwriteEffect(conflict?: DHCPImportScopeConflict): string[] {
   const removes = conflict?.overwrite_removes ?? [];
   const keeps = conflict?.overwrite_keeps ?? [];
   const frees = conflict?.overwrite_frees ?? [];
-  const lines: string[] = [];
+  const lines: string[] = (conflict?.overwrite_changes ?? []).map(
+    (change) => `Overwrite changes: ${change}`,
+  );
+  lines.push(...(conflict?.overwrite_settings_kept ?? []));
   if (removes.length > 0) {
     lines.push(
       `Overwrite deletes ${removes.length} reservation IP ${pluralize(removes.length, "address", "addresses")}, with the DNS records published for them: ${someAddresses(removes)}.`,
@@ -1167,6 +1199,13 @@ export function CommitResultPanel({
               value={result.client_classes_created}
               tone="success"
             />
+            {(result.mac_blocks_created ?? 0) > 0 && (
+              <Stat
+                label="MAC blocks"
+                value={result.mac_blocks_created!}
+                tone="success"
+              />
+            )}
           </div>
         </div>
 

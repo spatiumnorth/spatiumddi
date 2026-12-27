@@ -55,7 +55,9 @@ from .identity import (
 )
 from .left_behind_supervisor import start_left_behind_supervisors
 from .log import configure_logging
+from .lost_agent_pods import remove_lost_agent_pods
 from .nettools_proxy import start_nettool_thread
+from .postgres_lost_copy import let_the_live_copies_start
 from .register import (
     RegisterCodeRejected,
     RegisterDisabled,
@@ -573,6 +575,11 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
             log.warning("supervisor.postgres_claimless_job_crashed", error=str(exc))
         appliance_id = load_appliance_id(cfg.state_dir)
+        # #6562: ahead of the heartbeat too, for the same reason.
+        try:
+            let_the_live_copies_start(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.postgres_lost_copy_crashed", error=str(exc))
         # #272 Phase 1 — retry the register path each loop iteration
         # while we haven't successfully registered. Catches the
         # control-plane self-bootstrap case where the
@@ -670,6 +677,12 @@ def main() -> int:
                 # effective_url is empty here only when this is a
                 # remote agent with no configured CONTROL_PLANE_URL.
             )
+        # #6563: whatever became of the heartbeat. While a lost node's agent is
+        # still listed, Kubernetes replaces no agent on the others.
+        try:
+            remove_lost_agent_pods(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.agents.lost_pod_check_crashed", error=str(exc))
         # #358 Phase 1b — when the control plane long-poll-held this
         # heartbeat it already blocked ~heartbeat_interval server-side, so
         # re-arm the hold after a short floor instead of sleeping the full

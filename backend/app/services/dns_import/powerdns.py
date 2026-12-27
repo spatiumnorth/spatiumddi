@@ -49,6 +49,7 @@ from .canonical import (
     ImportedZone,
     ImportPreview,
     settle_replica_zones,
+    signed_at_source_note,
 )
 
 
@@ -515,7 +516,12 @@ async def parse_powerdns_server(
                     )
                 )
                 continue
-            zones.append(_build_imported_zone(summary, full, target_drivers, alias_resolvable))
+            zone = _build_imported_zone(summary, full, target_drivers, alias_resolvable)
+            # #6670 — PowerDNS signs on the fly, so the rrsets show no
+            # signatures; the zone object says it.
+            if full.get("dnssec") or summary.get("dnssec"):
+                zone.parse_warnings.append(signed_at_source_note(zone.name, "on PowerDNS"))
+            zones.append(zone)
 
     if not zones:
         overall_warnings.append(

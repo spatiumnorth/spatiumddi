@@ -38,7 +38,7 @@ from app.services.ai.operations_writes import (
     SetZoneUpdateAclArgs,
     UpdateDnsGroupOptionsArgs,
 )
-from app.services.ai.tools.base import register_tool
+from app.services.ai.tools.base import register_tool, tool_permission_allows
 from app.services.ai.tools.scope import token_allows_zone, token_zone_ids
 from app.services.ai.uuid_args import OptionalUuidArg
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
@@ -107,8 +107,9 @@ def _missing_read(user: User, *types: str) -> dict[str, Any] | None:
 
     A tool's ``permission`` declaration is any-of, so a tool whose REST twin
     needs several DNS types (#3073: the zone export needs ``dns_zone`` and
-    ``dns_record``, drift also ``dns_group`` for its per-server rows) declares
-    one and checks the rest here, with the same function the REST gate uses.
+    ``dns_record``, drift also ``dns_group`` for its per-server rows, the
+    update ACL and the secondaries' health ``dns_zone`` and ``dns_group``)
+    declares one and checks the rest here, with the same function the REST gate uses.
     """
     # Lazy: ``app.core.permissions`` must not load on the tool-registry
     # import path (see ``tool_permission_allows``).
@@ -489,6 +490,9 @@ async def find_dns_secondary_health(
 ) -> list[dict[str, Any]]:
     from app.services.dns.secondary_health import load_health  # noqa: PLC0415
 
+    # As both REST routes: a row names the zone and one of the group's servers.
+    if (denied := _missing_read(user, "dns_zone", "dns_group")) is not None:
+        return [denied]
     try:
         zone_id = uuid.UUID(args.zone_id) if args.zone_id else None
         server_id = uuid.UUID(args.server_id) if args.server_id else None
@@ -2120,7 +2124,9 @@ class FindDNSEncryptedTransportsArgs(BaseModel):
         "forward zone carries its own (see list_dns_zones, #2121). Use this to "
         "answer 'is encrypted DNS on?', 'what port is DoH on?', 'are we "
         "still forwarding in cleartext?', or 'why isn't DoT working?'. "
-        "Read-only; never returns certificate or key material."
+        "Read-only; never returns certificate or key material. The "
+        "certificate's name needs read on the certificate store, else "
+        "``withheld``."
     ),
     args_model=FindDNSEncryptedTransportsArgs,
     category="dns",
@@ -2135,6 +2141,10 @@ async def find_dns_encrypted_transports(
     # many groups exist, on the LLM's synchronous request path. Only the
     # name + a usability flag are selected: the row also carries an
     # encrypted private key, and an LLM surface has no business paging it.
+    # The gate is read on DNS groups; a certificate's name needs the read the
+    # certificate store's own routes take.
+    names_certs = tool_permission_allows(user, ("read", ("certificate_store", "appliance")))
+
     stmt = (
         select(
             DNSServerOptions,
@@ -2194,7 +2204,7 @@ async def find_dns_encrypted_transports(
                 # Stored flag AND a driver that can serve it; False on a
                 # BIND9 / PowerDNS group carrying a stale doq_enabled.
                 "doq_wanted": doq_wanted,
-                "tls_certificate_name": cert_name,
+                "tls_certificate_name": cert_name if names_certs else None,
                 "tls_certificate_usable": cert_usable,
                 # The honest answer to "is it actually serving?" — the agent
                 # renderers skip a listener whose cert is missing rather than
@@ -2210,6 +2220,7 @@ async def find_dns_encrypted_transports(
     return {
         "groups": groups,
         "count": len(groups),
+        **({} if names_certs else {"withheld": ["certificate_store"]}),
         "summary": {
             "groups_serving_encrypted": sum(1 for g in groups if g["listeners_effective"]),
             "groups_forwarding_encrypted": sum(1 for g in groups if g["upstream_encrypted"]),

@@ -15,6 +15,7 @@ helm or a cluster.
 | `test_cluster_join_failure_reason.py` | `spatium-cluster-join`'s failure-reason classifier (#590) |
 | `test_cluster_join_identity.py` | `spatium-cluster-join`'s cluster-identity wipe (#590) |
 | `test_firewall_webui_sentinel.py` | Web UI reachability before the supervisor exists (#769) |
+| `test_replaced_member_rejoins.py` | `spatium-etcd-evict --member-removed` and `spatium-cluster-join rejoin`: a member that Replace removed gets the k3s start it needs once it is promoted again, and a node that is still a member, is being demoted, was not promoted again, or cannot ask the seed is left alone; a k3s that joins again forgets the old pod subnet (#6514) |
 | `test_etcd_peer_reset.py` | `spatium-etcd-peer-reset`: a kept single-node etcd whose address changed gets one `--cluster-reset`; multi-member, joined and unrelated cases untouched (#4591) |
 | `test_firstboot_member_guard.py` | `spatiumddi-firstboot` not re-seeding manifests on a joined member (#590) |
 | `test_firstboot_priority_class_reassert.py` | `spatiumddi-firstboot` having spatium-bootstrap re-create a missing `spatium-control-plane` before the control chart is released, and every guard around it, driven against a stub apiserver (#1123) |
@@ -35,6 +36,7 @@ helm or a cluster.
 | `test_release_state_root_writes.py` | Root host runners writing in the release-state directory (and the supervisor-owned `pcap/` / `storage/`, a removable disk, `tls/`) only under fresh temp names renamed over with `-T`, executed against planted symlinks and directories, plus a whole-tree sweep for direct writes |
 | `test_slot_status_active_version.py` | `spatium-upgrade-slot status` reading the active slot's version without a mount (#788) |
 | `test_slot_upgrade_runner.py` | `spatiumddi-slot-upgrade` dead/stalled-apply guards (#421) |
+| `test_volume_prune.py` | `spatiumddi-volume-prune`: which old volume folders go from a node that left the cluster and joined again, and every case in which nothing may be deleted, against a stub `kubectl` and a made-up `/proc` (#6564) |
 
 ## How to run
 
