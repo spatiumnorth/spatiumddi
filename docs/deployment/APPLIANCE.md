@@ -5507,7 +5507,10 @@ There are two ways back:
   minutes. A code the appliance was already accepted with
   is not presented again until the supervisor restarts.
 
-The appliance console's **Identity** row says which applies. A supervisor
+The appliance console's header then has a red **Pairing** line that says which
+applies, and the box-level verdict reads `CRITICAL`. The line is there
+whenever the appliance is not approved (also `Awaiting approval`,
+`Bootstrapping…`, a failed pairing, or STATE not mounted). A supervisor
 older than this fix drops its identity when it is refused: after either
 step, run `spatium-pair` with a new code.
 

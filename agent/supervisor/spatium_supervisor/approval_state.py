@@ -22,8 +22,8 @@ an explicit three-state machine:
                   an unmarked 403 is never one). The appliance row was deleted
                   (or its supervisor cert was revoked) on the control
                   plane; the supervisor stops applying role
-                  assignments and surfaces a red ``Approval revoked``
-                  chip on the console dashboard.
+                  assignments, and the console dashboard's header shows
+                  a red ``Pairing`` line.
 
 The strike counter is the de-noise layer: a control-plane restart
 or migration window can produce a short burst of refusals that shouldn't

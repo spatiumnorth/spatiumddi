@@ -3165,9 +3165,8 @@ def heartbeat_once(
     # compose state. The cached role-compose.env is stale by
     # definition and re-applying it just keeps the supervisor sliding
     # toward a state the control plane no longer expects. The console
-    # dashboard surfaces the red ``Approval revoked`` chip so the
-    # operator knows the recovery is Re-authorize on the Fleet page, or delete
-    # it there for good and pair again (#6738).
+    # header's red Pairing line says the recovery is Re-authorize on the Fleet
+    # page, or delete it there and pair again (#6738).
     lifecycle_held = approval_state.role_services_hold(cfg.state_dir) is not None
     run_lifecycle = (
         not lifecycle_held

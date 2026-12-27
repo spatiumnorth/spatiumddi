@@ -19,7 +19,7 @@ The render's guard, run here against stubbed ``blkid`` / ``mountpoint`` /
   STATE, says so on the kernel log, and keeps the hostname the last good boot
   rendered into /etc.
 
-The console's Identity row then reads "Held — STATE not mounted" instead of
+The console's Pairing line then reads "Held: STATE not mounted" instead of
 "Bootstrapping…".
 
     python3 -m pytest appliance/tests/test_state_mount_guard.py -v
@@ -169,7 +169,7 @@ def test_the_started_unit_is_the_fstab_mount_of_state() -> None:
 
 CONSOLE = BIN / "spatium-console"
 _CONSOLE_NAMES = {"_state_not_mounted", "pairing_status"}
-HELD = ("Held — STATE not mounted (see /var/log/spatiumddi/etc-render.log)", "bold red")
+HELD = ("Held: STATE not mounted, see /var/log/spatiumddi/etc-render.log", "bold red")
 
 
 def _console(root: Path, *, state_mounted: bool) -> dict[str, Any]:
@@ -177,7 +177,12 @@ def _console(root: Path, *, state_mounted: bool) -> dict[str, Any]:
     psutil at load, which this suite does not install) and run them against a
     fake root: every absolute path is read under ``root``."""
     tree = ast.parse(CONSOLE.read_text(encoding="utf-8"))
-    body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in _CONSOLE_NAMES]
+    body = [
+        n for n in tree.body
+        if (isinstance(n, ast.FunctionDef) and n.name in _CONSOLE_NAMES)
+        or (isinstance(n, ast.Assign)
+            and all(isinstance(t, ast.Name) and t.id.startswith("_PAIR") for t in n.targets))
+    ]
     namespace: dict[str, Any] = {
         "Path": lambda p: root / str(p).lstrip("/"),
         "os": SimpleNamespace(path=SimpleNamespace(
@@ -234,8 +239,8 @@ def test_the_live_iso_is_never_held(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("reason", "says"),
     [
-        ("revoked", "Re-authorize it on the Fleet page, or delete it there for good"),
-        (None, "Re-authorize it on the Fleet page, or delete it there for good"),
+        ("revoked", "Re-authorize on Fleet, or delete it there and pair again"),
+        (None, "Re-authorize on Fleet, or delete it there and pair again"),
         ("unknown", "pair again (spatium-pair)"),
     ],
     ids=["revoked", "older-supervisor", "deleted"],
