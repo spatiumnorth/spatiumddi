@@ -49,6 +49,7 @@ import {
   type UpgradeImage,
   type SchemaRollbackCheck,
   formatApiError,
+  type StepUpFields,
 } from "@/lib/api";
 import {
   schemaRollbackAckLabel,
@@ -62,6 +63,7 @@ import { BlocklistCoverageWarning } from "@/components/dns/BlocklistCoverageWarn
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { ApprovalModal } from "./ApprovalModal";
 import { RebootUpgradeNotice } from "./RebootUpgradeNotice";
 import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
 import { caKeyUnreadable } from "./caKeyUnreadable";
@@ -959,10 +961,16 @@ export function FleetTab({
   const rememberCaKeyError = (err: unknown) => {
     if (caKeyUnreadable(err)) setCaKeyError(err);
   };
+  // Approve and Re-authorize both ask for the operator's password or code.
+  const [approvalTarget, setApprovalTarget] = useState<ApplianceRow | null>(
+    null,
+  );
   const approve = useMutation({
-    mutationFn: (id: string) => applianceApprovalApi.approve(id),
+    mutationFn: ({ id, stepUp }: { id: string; stepUp: StepUpFields }) =>
+      applianceApprovalApi.approve(id, stepUp),
     onError: rememberCaKeyError,
     onSuccess: (row) => {
+      setApprovalTarget(null);
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       // Refresh the open drilldown with the updated row so the
       // operator sees ``approved`` state + cert serial + role
@@ -1060,18 +1068,26 @@ export function FleetTab({
       if (drilldown && drilldown.id === row.id) setDrilldown(row);
     },
   });
-  // Issue #170 Wave E follow-up — re-authorize a revoked appliance.
-  // No password gate (low-risk: just flipping back to approved); the
-  // supervisor's three-strike detector self-clears on the next 200.
+  // Issue #170 Wave E follow-up — re-authorize a revoked appliance. It
+  // approves the appliance again, so it goes through the same dialog as
+  // Approve; the supervisor's three-strike detector self-clears on the next
+  // 200.
   // The operator may still need to re-fire role assignment to bring
   // services back up since the revoke teardown ran a ``compose stop``.
   const reauthorize = useMutation({
-    mutationFn: (id: string) => applianceApprovalApi.reauthorize(id),
+    mutationFn: ({ id, stepUp }: { id: string; stepUp: StepUpFields }) =>
+      applianceApprovalApi.reauthorize(id, stepUp),
     onSuccess: (row) => {
+      setApprovalTarget(null);
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       if (drilldown && drilldown.id === row.id) setDrilldown(row);
     },
   });
+  const openApproval = (row: ApplianceRow) => {
+    approve.reset();
+    reauthorize.reset();
+    setApprovalTarget(row);
+  };
   const [permanentDeleteTarget, setPermanentDeleteTarget] =
     useState<ApplianceRow | null>(null);
   const [permanentDeletePwError, setPermanentDeletePwError] = useState<
@@ -1673,17 +1689,17 @@ export function FleetTab({
                     emptyMessage="No control-plane appliances registered yet."
                     busyId={
                       approve.isPending
-                        ? approve.variables
+                        ? approve.variables.id
                         : rekey.isPending
                           ? rekey.variables
                           : null
                     }
                     onOpen={(row) => setDrilldown(row)}
-                    onApprove={(row) => approve.mutate(row.id)}
+                    onApprove={openApproval}
                     onReject={(row) => setRejectTarget(row)}
                     onRekey={(row) => setRekeyTarget(row)}
                     onDelete={(row) => setDeleteTarget(row)}
-                    onReauthorize={(row) => reauthorize.mutate(row.id)}
+                    onReauthorize={openApproval}
                     onPermanentDelete={(row) => setPermanentDeleteTarget(row)}
                     onReplace={(row) => setReplaceTarget(row)}
                     onClearClusterState={(row) => setClearStateTarget(row)}
@@ -1698,17 +1714,17 @@ export function FleetTab({
                     emptyMessage="No service-agent appliances registered yet."
                     busyId={
                       approve.isPending
-                        ? approve.variables
+                        ? approve.variables.id
                         : rekey.isPending
                           ? rekey.variables
                           : null
                     }
                     onOpen={(row) => setDrilldown(row)}
-                    onApprove={(row) => approve.mutate(row.id)}
+                    onApprove={openApproval}
                     onReject={(row) => setRejectTarget(row)}
                     onRekey={(row) => setRekeyTarget(row)}
                     onDelete={(row) => setDeleteTarget(row)}
-                    onReauthorize={(row) => reauthorize.mutate(row.id)}
+                    onReauthorize={openApproval}
                     onPermanentDelete={(row) => setPermanentDeleteTarget(row)}
                   />
                 </div>
@@ -1734,7 +1750,7 @@ export function FleetTab({
           // row briefly drops out of the list (e.g. mid-refetch).
           row={data?.find((r) => r.id === drilldown.id) ?? drilldown}
           onClose={() => setDrilldown(null)}
-          onApprove={() => approve.mutate(drilldown.id)}
+          onApprove={() => openApproval(drilldown)}
           approving={approve.isPending}
           onReject={() => setRejectTarget(drilldown)}
           onRekey={() => setRekeyTarget(drilldown)}
@@ -1744,6 +1760,22 @@ export function FleetTab({
             setDrilldown(null);
             setView("upgrade-images");
           }}
+        />
+      )}
+
+      {approvalTarget && (
+        <ApprovalModal
+          key={approvalTarget.id}
+          hostname={approvalTarget.hostname}
+          reauthorize={approvalTarget.state === "revoked"}
+          pending={approve.isPending || reauthorize.isPending}
+          error={approve.error ?? reauthorize.error}
+          onConfirm={(stepUp) =>
+            (approvalTarget.state === "revoked" ? reauthorize : approve).mutate(
+              { id: approvalTarget.id, stepUp },
+            )
+          }
+          onClose={() => setApprovalTarget(null)}
         />
       )}
 
@@ -6888,8 +6920,8 @@ export function SchemaRollbackWayBack({
           ), confirmed with the filename{" "}
           <code className="break-all">
             {check.pre_upgrade_snapshot.filename}
-          </code>
-          . Everything changed after{" "}
+          </code>{" "}
+          and your password. Everything changed after{" "}
           {check.pre_upgrade_snapshot.created_at ?? "the snapshot was taken"} is
           lost.
         </p>

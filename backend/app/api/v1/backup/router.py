@@ -17,7 +17,7 @@ prefix.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import structlog
@@ -26,6 +26,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     UploadFile,
 )
 from fastapi.responses import StreamingResponse
@@ -33,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import DB, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthRoute
+from app.api.stepup import require_operator_stepup
 from app.config import settings
 from app.core.content_disposition import content_disposition
 from app.core.responses import ZipResponse
@@ -49,10 +51,19 @@ from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_pas
 from app.services.backup.restore_audit import record_failed_restore
 from app.services.backup.sections import SECTIONS, SECTIONS_BY_KEY, also_restored_by_section
 
+
+class _ArrivalStampedRoute(PreBodyAuthRoute):
+    """Also notes when a request began to arrive, so an authenticator code sent
+    with an upload is judged at that moment and not when the upload ends."""
+
+    async def before_body(self, request: Request) -> None:
+        request.state.received_at = datetime.now(UTC)
+
+
 # nginx admits up to 2 GiB on /api/v1/backup/ with request buffering off,
 # so every body here is authorised from its headers before it is read
 # (app.api.pre_body_auth).
-router = APIRouter(route_class=PreBodyAuthRoute)
+router = APIRouter(route_class=_ArrivalStampedRoute)
 logger = structlog.get_logger(__name__)
 
 # Hard ceiling on uploaded backup archives. SpatiumDDI installs are
@@ -137,6 +148,8 @@ async def create_and_download_backup(
     passphrase: str = Form(..., min_length=8, max_length=512),
     passphrase_hint: str = Form(default="", max_length=200),
     exclude_secrets: bool = Form(default=False),
+    stepup_password: str | None = Form(default=None),
+    stepup_totp_code: str | None = Form(default=None),
 ) -> StreamingResponse:
     """Build a backup archive synchronously and stream it as a
     zip download. Operator passphrase is required (min 8 chars) so
@@ -152,6 +165,10 @@ async def create_and_download_backup(
     inside an address or header line is masked, the host kept.
     Restoring such an archive yields an install with empty credential
     fields and masked addresses; the operator re-enters them by hand.
+
+    Unless ``exclude_secrets`` is set, the archive carries the install's own
+    keys, so it needs the operator step-up: ``stepup_password``, or
+    ``stepup_totp_code`` for an account with no local password.
     """
     if hint_reveals_passphrase(passphrase, passphrase_hint):
         raise HTTPException(status_code=422, detail=HINT_REVEALS_PASSPHRASE)
@@ -164,6 +181,18 @@ async def create_and_download_backup(
     )
 
     await assert_no_upgrade_in_flight(db, operation_hint="backup creation")
+    method: str | None = None
+    if not exclude_secrets:
+        method = await require_operator_stepup(
+            db,
+            current_user,
+            password=stepup_password,
+            totp_code=stepup_totp_code,
+            action="backup_created",
+            resource_type="platform",
+            resource_id="backup",
+            resource_display="full backup download",
+        )
     try:
         archive_bytes, filename = await build_backup_archive(
             db,
@@ -189,6 +218,7 @@ async def create_and_download_backup(
                 "bytes": len(archive_bytes),
                 "passphrase_hint": passphrase_hint or None,
                 "secrets_excluded": exclude_secrets,
+                **({"stepup_method": method} if method else {}),
             },
         )
     )
@@ -362,8 +392,60 @@ def _restore_note(outcome: Any) -> str:
     return note
 
 
+class RestorePreflightRequest(BaseModel):
+    """The operator step-up, checked before an archive is uploaded."""
+
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+async def _assert_restore_possible_now(db: DB) -> None:
+    """The refusals a restore makes whatever archive it is given."""
+    # #296 Phase H — restoring a backup mid-upgrade would rip the
+    # schema + data state out from under the orchestrator. Refuse.
+    from app.services.upgrades.safety import (  # noqa: PLC0415
+        assert_no_upgrade_in_flight,
+    )
+
+    await assert_no_upgrade_in_flight(db, operation_hint="backup restore")
+
+    # #4678 — not while the booted slot and the serving api are different releases.
+    from app.services.upgrades.schema_rollback import (  # noqa: PLC0415
+        assert_restore_allowed_for_release,
+    )
+
+    assert_restore_allowed_for_release()
+
+
+@router.post("/restore/preflight", status_code=204)
+@token_write(
+    "Checks the operator's password or code ahead of a restore upload; it spends the attempt budget and audits a refusal"
+)
+async def restore_preflight(
+    db: DB, current_user: SuperAdmin, body: RestorePreflightRequest | None = None
+) -> None:
+    """Check the step-up of a restore before its archive is uploaded.
+
+    ``POST /backup/restore`` asks for the same answer again, so this grants
+    nothing. It only spares an operator an upload that would be refused.
+    """
+    await _assert_restore_possible_now(db)
+    body = body or RestorePreflightRequest()
+    await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="backup_restored",
+        resource_type="platform",
+        resource_id="backup",
+        resource_display="restore from an uploaded archive",
+    )
+
+
 @router.post("/restore", response_model=RestoreOutcomeResponse)
 async def restore_backup(
+    request: Request,
     db: DB,
     current_user: SuperAdmin,
     archive: UploadFile = File(...),
@@ -371,9 +453,15 @@ async def restore_backup(
     confirmation_phrase: str = Form(...),
     sections: str = Form(default=""),
     allow_newer_schema: bool = Form(default=False),
+    stepup_password: str | None = Form(default=None),
+    stepup_totp_code: str | None = Form(default=None),
 ) -> RestoreOutcomeResponse:
     """Apply a backup archive — hard overwrite OR selective per
-    sections. The operator must type the literal phrase
+    sections. It needs the operator step-up (``stepup_password``, or
+    ``stepup_totp_code`` for an account with no local password). The answer
+    is a form field, so the server has already received the upload when it
+    checks it (the console asks ``/restore/preflight`` first); without it the
+    archive is never opened. The operator must type the literal phrase
     ``RESTORE-FROM-BACKUP`` so accidental drag-and-drops don't
     nuke the install. A pre-restore safety dump is taken before
     any destructive change so botched restores have a recovery
@@ -398,20 +486,18 @@ async def restore_backup(
     override is audited, and the response warns that the api's
     schema-head readiness gate may now fail.
     """
-    # #296 Phase H — restoring a backup mid-upgrade would rip the
-    # schema + data state out from under the orchestrator. Refuse.
-    from app.services.upgrades.safety import (  # noqa: PLC0415
-        assert_no_upgrade_in_flight,
+    await _assert_restore_possible_now(db)
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=stepup_password,
+        totp_code=stepup_totp_code,
+        action="backup_restored",
+        resource_type="platform",
+        resource_id="backup",
+        resource_display="restore from an uploaded archive",
+        totp_at=getattr(request.state, "received_at", None),
     )
-
-    await assert_no_upgrade_in_flight(db, operation_hint="backup restore")
-
-    # #4678 — not while the booted slot and the serving api are different releases.
-    from app.services.upgrades.schema_rollback import (  # noqa: PLC0415
-        assert_restore_allowed_for_release,
-    )
-
-    assert_restore_allowed_for_release()
 
     archive_bytes = await archive.read()
     sections_list = [s.strip() for s in sections.split(",") if s.strip()] or None
@@ -486,6 +572,7 @@ async def restore_backup(
                 user_display_name=current_user.username,
                 result="success",
                 new_value={
+                    "stepup_method": method,
                     "manifest": outcome.manifest,
                     "pre_restore_safety_path": outcome.pre_restore_path,
                     "duration_ms": outcome.duration_ms,
@@ -673,6 +760,8 @@ class PutBackRequest(BaseModel):
         ...,
         description="Must be true: every change made since the snapshot's created_at is lost.",
     )
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
 
 
 class PutBackResponse(BaseModel):
@@ -697,6 +786,9 @@ async def put_back_pre_upgrade_snapshot(
 ) -> PutBackResponse:
     """Replace the database with the pre-upgrade snapshot (#5101).
 
+    A restore like any other, so it needs the operator step-up
+    (``stepup_password`` / ``stepup_totp_code``).
+
     Only for the state after an acknowledged schema rollback: the database is
     at the snapshot's ``to_head`` and the host has booted the release built
     with its ``from_head``. Anything else is a 409 with a ``code``. The
@@ -716,6 +808,16 @@ async def put_back_pre_upgrade_snapshot(
     except PutBackRefused as exc:
         logger.warning("pre_upgrade_put_back_refused", code=exc.code, message=exc.message)
         raise HTTPException(status_code=exc.status, detail=exc.detail()) from exc
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="pre_upgrade_put_back",
+        resource_type="platform",
+        resource_id="backup",
+        resource_display=plan.filename,
+    )
     try:
         outcome = await put_back(db, plan)
     except (BackupArchiveError, BackupCryptoError, BackupRestoreError) as exc:
@@ -730,6 +832,7 @@ async def put_back_pre_upgrade_snapshot(
     # after the commit, into the database that is now live. The structured line
     # is the record that does not depend on that table.
     summary = {
+        "stepup_method": method,
         "snapshot": plan.filename,
         "snapshot_created_at": plan.created_at,
         "from_head": plan.from_head,

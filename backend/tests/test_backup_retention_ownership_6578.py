@@ -276,6 +276,7 @@ async def test_remote_destination_shared_by_two(
     assert {n.removeprefix("backups/") for n in listed} == of_a | {of_b[1]}
 
 
+@pytest.mark.usefixtures("backup_confirmed")
 async def test_latest_download_and_listing_prefer_this_destinations_own(
     client: AsyncClient, db_session: AsyncSession, tmp_path: Path
 ) -> None:
@@ -297,7 +298,7 @@ async def test_latest_download_and_listing_prefer_this_destinations_own(
 
     # Nothing of its own yet: the newest of the place, as before.
     _plant(tmp_path, _OLD, age_days=1)
-    r = await client.get(f"{url}/latest/download", headers=headers)
+    r = await client.post(f"{url}/latest/download", headers=headers, json={})
     assert r.status_code == 200 and _OLD in r.headers["content-disposition"]
 
     mine = (await _run(db_session, target))["filename"]
@@ -305,7 +306,7 @@ async def test_latest_download_and_listing_prefer_this_destinations_own(
     then = time.time() + 60
     os.utime(tmp_path / newer, (then, then))
 
-    r = await client.get(f"{url}/latest/download", headers=headers)
+    r = await client.post(f"{url}/latest/download", headers=headers, json={})
     assert r.status_code == 200 and mine in r.headers["content-disposition"]
     listing = (await client.get(url, headers=headers)).json()
     assert {a["filename"]: a["retention_owned"] for a in listing} == {

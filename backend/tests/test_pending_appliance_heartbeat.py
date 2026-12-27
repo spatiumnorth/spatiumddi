@@ -173,7 +173,7 @@ async def test_waiting_node_stores_inventory_only_and_gets_only_its_state(
 
 
 async def test_after_approval_the_next_heartbeat_imports_keys_and_configures(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, stepup_budget: list[object]
 ) -> None:
     await _settings(db_session)
     row, token = await _pending(db_session)
@@ -186,7 +186,11 @@ async def test_after_approval_the_next_heartbeat_imports_keys_and_configures(
     before = await client.post(_HEARTBEAT, json=beat)
     assert set(before.json()) == _WAITING_KEYS
 
-    approved = await client.post(f"/api/v1/appliance/appliances/{row_id}/approve", headers=headers)
+    approved = await client.post(
+        f"/api/v1/appliance/appliances/{row_id}/approve",
+        headers=headers,
+        json={"stepup_password": "Password123!"},
+    )
     assert approved.status_code == 200, approved.text
 
     # No client certificate yet: the session token carries this one.
@@ -250,7 +254,7 @@ async def _held_beat(client: AsyncClient, row_id: uuid.UUID, token: str) -> Resp
 
 
 async def test_approval_wakes_a_held_waiting_heartbeat(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, stepup_budget: list[object]
 ) -> None:
     row, token = await _pending(db_session)
     headers = await _superadmin(db_session)
@@ -261,7 +265,11 @@ async def test_approval_wakes_a_held_waiting_heartbeat(
     task = asyncio.create_task(_held_beat(client, row_id, token))
     await asyncio.sleep(2.0)
     assert not task.done()
-    approved = await client.post(f"/api/v1/appliance/appliances/{row_id}/approve", headers=headers)
+    approved = await client.post(
+        f"/api/v1/appliance/appliances/{row_id}/approve",
+        headers=headers,
+        json={"stepup_password": "Password123!"},
+    )
     assert approved.status_code == 200, approved.text
     r = await task
 

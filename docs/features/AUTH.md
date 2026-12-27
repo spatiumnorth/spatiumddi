@@ -297,7 +297,7 @@ session alone doesn't prove and an SSO account has no local password.
   | Change password (`POST /auth/change-password`) | `400` | `change_password` |
   | Appliance delete and permanent delete | `403` | `appliance.delete_denied`, `appliance.permanent_delete_denied` |
   | Factory reset | `401` | `factory_reset_denied` |
-  | The operator step-up (secret reveals, API token mint and edit, superadmin grants) | `403` | the endpoint's own |
+  | The operator step-up (secret reveals, API token mint and edit, superadmin grants, [backup and restore](SYSTEM_ADMIN.md#what-asks-you-to-confirm-again)) | `403` | the endpoint's own |
   | Approval-control break-glass | `403` | the break-glass row |
   | MFA enrolment begin, disable, recovery-code regeneration | `403` | `mfa.enrol_begin`, `mfa.disable`, `mfa.recovery_regenerate` |
   | MFA enrolment verify (the first code) | `403` | none |
@@ -389,8 +389,26 @@ session alone doesn't prove and an SSO account has no local password.
   (fails closed; an omitted answer is refused without spending it), a refusal is `403`, and every attempt is audited with the
   method used (`stepup_method`). Once the budget is spent the step-up
   answers `429` with `Retry-After` set to the time left on the block, and
-  that refusal is audited too (`error_detail: stepup_blocked`, #1413). An SSO account must enrol TOTP before it can
-  mint an API token.
+  that refusal is audited too (`error_detail: stepup_blocked`, #1413). An account
+  that signs in through a directory or SSO has no local password: it must set up
+  an authenticator before it can do anything that needs the step-up, or a local
+  admin does it.
+- **So do approving an appliance and opening up the appliance hosts.**
+  `POST /appliance/appliances/{id}/approve` and `…/reauthorize` ask, because an
+  approved appliance is handed the install's agent keys. `PUT /settings` asks
+  when the request adds an SSH key, loosens SSH access (password sign-in or
+  root login switched on, the source restriction switched off, the allowed
+  networks widened or emptied, the port changed) or changes the package
+  sources, their origins, signing keys or credentials, the proxies, or whether
+  APT is managed. Removing or renaming a key, tightening SSH, switching
+  unattended upgrades or their automatic reboot on or off, their package
+  blocklist and reboot time, sending the stored values back unchanged and every
+  other setting do not ask. One change that asks makes the whole save ask. A
+  credential written out in the request (an APT password, or one inside a proxy
+  or source URL) always asks, even when it is the stored one. The Copilot cannot
+  approve an appliance, since a proposal has nowhere to take the answer. The
+  SSH keys an appliance reports from its installer are imported only once it is
+  approved.
 - **So does granting superadmin through a group (#1412).** A user is also
   a superadmin when one of their groups holds a role carrying `*` / `*`, or
   a live `*` / `*` time-bound grant. So the step-up is required by any
