@@ -11,6 +11,12 @@ from sqlalchemy import select
 
 from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
+from app.core.auth.name_fold import NAME_KEYED_TYPES
+from app.core.auth.user_sync import (
+    account_with_name,
+    lock_account_name,
+    name_keyed_accounts,
+)
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.permissions import refuse_and_audit
 from app.core.security import hash_password
@@ -303,6 +309,43 @@ async def _refuse_last_superadmin(
     )
 
 
+async def _refuse_taken_name(db: DB, username: str) -> None:
+    """409 when an account already has ``username`` in any letter case. Holds
+    the name until commit, so no sign-in creates it meanwhile."""
+    await lock_account_name(db, username)
+    held = await account_with_name(db, username)
+    if held is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Username already in use: '{held.username}' exists, and names that differ "
+                "only in letter case count as the same."
+            ),
+        )
+
+
+async def _refuse_second_link(db: DB, provider: AuthProvider, target: User) -> None:
+    """409 when ``provider`` is RADIUS / TACACS+ and linking ``target`` to it
+    would give one person there a second account: the name is the person,
+    whatever its letter case."""
+    if provider.type not in NAME_KEYED_TYPES:
+        return
+    await lock_account_name(db, target.username)
+    accounts = await name_keyed_accounts(
+        db, provider, f"{provider.id}:{target.username}", target.username
+    )
+    for other in accounts:
+        if other.id != target.id and other.auth_provider_id == provider.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"'{other.username}' is already this person at {provider.name}: RADIUS "
+                    "and TACACS+ names are the same whatever their letter case. Delete one "
+                    "of the two accounts first."
+                ),
+            )
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 
@@ -365,6 +408,9 @@ async def create_user(body: CreateUserRequest, current_user: SuperAdmin, db: DB)
             resource_id=body.username,
             resource_display=f"superadmin {body.username}",
         )
+
+    # After the step-up above, which commits and would release the name lock.
+    await _refuse_taken_name(db, body.username)
 
     if provider is not None:
         # #1291 — a pending external account: bound to the provider, no
@@ -770,6 +816,8 @@ async def link_provider(
             resource_id=str(user.id),
             resource_display=f"link superadmin {user.username} to {provider.name}",
         )
+    if user.auth_provider_id != provider.id:
+        await _refuse_second_link(db, provider, user)
     old = {
         "auth_source": user.auth_source,
         "auth_provider_id": str(user.auth_provider_id) if user.auth_provider_id else None,
