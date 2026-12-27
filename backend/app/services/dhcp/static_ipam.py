@@ -1039,6 +1039,20 @@ def _state_to_give_back(
     return None
 
 
+def address_is_given_back(
+    st: DHCPStaticAssignment | None, row: IPAddress, subnet: Subnet | None
+) -> bool:
+    """Would releasing ``st`` give ``row`` back rather than free it?"""
+    return _state_to_give_back(st, row, subnet) is not None
+
+
+def _aliases_stay(st: DHCPStaticAssignment, state: dict[str, Any] | None) -> bool:
+    """Deleting ``st`` alone leaves the row's aliases on it: the row is given
+    back (``state``, from ``_state_to_give_back``) and was taken over, so they
+    are the earlier host's."""
+    return state is not None and _taken_over(st) is not None
+
+
 async def _give_back(
     db: AsyncSession,
     row: IPAddress,
@@ -1456,7 +1470,7 @@ async def detach_ipam_for_static(
         state = _state_to_give_back(st, row, subnet_row) if to_status == "available" else None
         # A row the reservation took over keeps its aliases: they are its own.
         if state is not None and subnet_row is not None:
-            if _taken_over(st) is None:
+            if not _aliases_stay(st, state):
                 await _withdraw_aliases(
                     db,
                     user,
@@ -1791,17 +1805,22 @@ async def remove_ipam_for_static(
 
 async def static_aliases(db: AsyncSession, st: DHCPStaticAssignment) -> list[DNSRecord]:
     """The DNS aliases deleting ``st`` sends to the Trash (#6135): none for an
-    address another live reservation takes over (#6079)."""
+    address another live reservation takes over (#6079), or one the delete
+    gives back to its earlier host (#6712)."""
     rows = list(
         await db.scalars(select(IPAddress).where(IPAddress.static_assignment_id == str(st.id)))
     )
-    held = await _rows_held_elsewhere(db, rows, removing_statics={st.id})
+    stay = await _rows_held_elsewhere(db, rows, removing_statics={st.id})
+    for row in rows:
+        subnet = await db.get(Subnet, row.subnet_id)
+        if _aliases_stay(st, _state_to_give_back(st, row, subnet)):
+            stay.add(row.id)
     res = await db.execute(
         select(DNSRecord)
         .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
         .where(
             IPAddress.static_assignment_id == str(st.id),
-            IPAddress.id.not_in(list(held)),
+            IPAddress.id.not_in(list(stay)),
             DNSRecord.auto_generated.is_(True),
             DNSRecord.ip_alias.is_(True),
         )
@@ -1812,7 +1831,8 @@ async def static_aliases(db: AsyncSession, st: DHCPStaticAssignment) -> list[DNS
 
 async def scope_alias_count(db: AsyncSession, scope_ids: list[uuid.UUID]) -> int:
     """How many DNS aliases sit on the addresses that go with these scopes'
-    reservations (not those another live reservation takes over, #6079)."""
+    reservations (not those another live reservation takes over, #6079, or
+    those given back to their earlier host, #6712)."""
     if not scope_ids:
         return 0
     reservations = select(sql_cast(DHCPStaticAssignment.id, String)).where(
@@ -1825,14 +1845,27 @@ async def scope_alias_count(db: AsyncSession, scope_ids: list[uuid.UUID]) -> int
             .execution_options(include_deleted=True)
         )
     )
-    held = await _rows_held_elsewhere(db, rows, removing_scopes=scope_ids)
+    stay = await _rows_held_elsewhere(db, rows, removing_scopes=scope_ids)
+    statics = {
+        str(st.id): st
+        for st in await db.scalars(
+            select(DHCPStaticAssignment)
+            .where(DHCPStaticAssignment.scope_id.in_(scope_ids))
+            .execution_options(include_deleted=True)
+        )
+    }
+    for row in rows:
+        subnet = await db.get(Subnet, row.subnet_id, execution_options={"include_deleted": True})
+        # A scope's delete withdraws no alias from a row it gives back.
+        if address_is_given_back(statics.get(str(row.static_assignment_id)), row, subnet):
+            stay.add(row.id)
     res = await db.execute(
         select(func.count())
         .select_from(DNSRecord)
         .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
         .where(
             IPAddress.static_assignment_id.in_(reservations),
-            IPAddress.id.not_in(list(held)),
+            IPAddress.id.not_in(list(stay)),
             DNSRecord.auto_generated.is_(True),
             DNSRecord.ip_alias.is_(True),
             DNSRecord.deleted_at.is_(None),

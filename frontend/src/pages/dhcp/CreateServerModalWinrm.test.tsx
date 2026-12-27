@@ -152,6 +152,19 @@ describe("a changed WinRM port asks for the stored password", () => {
     expect(password().required).toBe(false);
   });
 
+  it("the old address put back empties the typed sign-in (#6711)", async () => {
+    ui(STORED);
+    await ready();
+    const host = () => control<HTMLInputElement>("Host");
+    const username = () => control<HTMLInputElement>("Username");
+    fireEvent.change(host(), { target: { value: "other.corp.example" } });
+    fireEvent.change(username(), { target: { value: "CORP\\svc" } });
+    fireEvent.change(password(), { target: { value: "typed" } });
+    fireEvent.change(host(), { target: { value: STORED.host } });
+    expect(username().value).toBe("");
+    expect(password().value).toBe("");
+  });
+
   it("clearing the box is the default port, which is the stored one", async () => {
     ui(STORED);
     await ready();

@@ -121,6 +121,7 @@ function ServerModalForm({
     },
     () => {
       setFgToken("");
+      setWinUsername("");
       setWinPassword("");
     },
     driver === "fortigate"
