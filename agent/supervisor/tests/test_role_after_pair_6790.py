@@ -39,9 +39,13 @@ def _run_spatium_pair(host: Path, bindir: Path) -> None:
         PAIR.read_text(encoding="utf-8")
         .replace("/etc/spatiumddi/", f"{host}/")
         .replace("/var/persist/", f"{host}/persist/")
+        .replace("/var/lib/spatium-state/", f"{host}/state/")
         .replace("/etc/rancher/k3s/k3s.yaml", f"{host}/no-kubeconfig")
     )
     _stub(bindir, "id", "echo 0")
+    # The shipped URL check, which is on PATH on an appliance.
+    check = PAIR.with_name("spatium-preseed-parse")
+    _stub(bindir, check.name, f'exec python3 "{check}" "$@"')
     # The URL and code dialogs answer on stderr, as whiptail does.
     _stub(
         bindir,
