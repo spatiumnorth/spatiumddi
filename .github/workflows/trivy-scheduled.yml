@@ -487,9 +487,13 @@ jobs:
           # starts "0 behind upstream" when every single lookup failed — a
           # rate-limited token, a GitHub outage, no egress — so a consumer that
           # scraped only the first number would report the whole fleet current
-          # and CLOSE the drift issue on the one run that knew nothing. Any
-          # component we could not check makes the result indeterminate, which
-          # is a third state, not a clean bill of health.
+          # and CLOSE the drift issue on the one run that knew nothing. So a
+          # run with a failed lookup never reports "current".
+          #
+          # It does still report what IS behind (#1811): one lookup that failed
+          # every week used to suppress the whole report, and the issue went
+          # stale for two months while pins fell behind. The failed components
+          # are named in the table, in the issue and as warnings here.
           result="$(grep -m1 '^RESULT ' "$report" || true)"
           behind=""; failed=""
           for field in $result; do
@@ -502,13 +506,19 @@ jobs:
           if [ -z "$behind" ] || [ -z "$failed" ]; then
             echo "::warning::could not parse the RESULT line from the drift report"
             echo "status=error" >> "$GITHUB_OUTPUT"
-          elif [ "$failed" -gt 0 ]; then
-            echo "::warning::$failed component(s) could not be checked — result is indeterminate"
-            echo "status=error" >> "$GITHUB_OUTPUT"
-          elif [ "$behind" -gt 0 ]; then
-            echo "status=behind" >> "$GITHUB_OUTPUT"
           else
-            echo "status=current" >> "$GITHUB_OUTPUT"
+            echo "failed=$failed" >> "$GITHUB_OUTPUT"
+            if [ "$failed" -gt 0 ]; then
+              echo "::warning::$failed component(s) could not be checked"
+              { grep -F '⚠️ check failed' "$report" || true; } | sort -u | sed 's/^/::warning::/'
+            fi
+            if [ "$behind" -gt 0 ]; then
+              echo "status=behind" >> "$GITHUB_OUTPUT"
+            elif [ "$failed" -gt 0 ]; then
+              echo "status=error" >> "$GITHUB_OUTPUT"
+            else
+              echo "status=current" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
           {
@@ -522,6 +532,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           DRIFT_STATUS: ${{ steps.drift.outputs.status }}
+          DRIFT_FAILED: ${{ steps.drift.outputs.failed }}
         with:
           script: |
             const fs = require('fs');
@@ -529,9 +540,10 @@ jobs:
             const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             const today = new Date().toISOString().slice(0, 10);
 
-            // Same fail-safe as the Trivy job: an indeterminate result leaves
-            // any existing issue exactly as it is. Closing on "we could not
-            // tell" would report stale pins as current.
+            // Same fail-safe as the Trivy job: a run that found nothing behind
+            // but could not check everything leaves any existing issue exactly
+            // as it is. Closing on "we could not tell" would report stale pins
+            // as current.
             const status = process.env.DRIFT_STATUS;
             if (status !== 'behind' && status !== 'current') {
               core.warning(
@@ -539,6 +551,12 @@ jobs:
                 `leaving any tracking issue untouched.`);
               return;
             }
+
+            const failed = Number(process.env.DRIFT_FAILED || 0);
+            const incomplete = failed > 0
+              ? `⚠️ ${failed} component(s) could not be checked in this run; their ` +
+                `rows below say why.\n\n`
+              : '';
 
             const label = 'dependencies';
             const title = 'Version pins behind upstream (versions.json)';
@@ -559,6 +577,7 @@ jobs:
                 `the \`hold\` field on that component, and they are NOT what this issue ` +
                 `is about.\n\n` +
                 `- Check run: ${runUrl}\n- Last updated: ${today}\n\n` +
+                incomplete +
                 `${table}\n\n---\n` +
                 `Reproduce locally with \`make versions-upstream\`. Bumping a component ` +
                 `is one edit to \`versions.json\` plus whatever \`make versions-check\` ` +
