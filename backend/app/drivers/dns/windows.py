@@ -153,7 +153,9 @@ def _format_rdata(r: RecordData) -> str:
     """Render ``RecordData`` into the wire-format string dnspython expects."""
     rtype = r.record_type.upper()
     if rtype == "MX":
-        return f"{r.priority or 10} {r.value}"
+        # 0 is a priority, not a missing one (#6748).
+        prio = r.priority if r.priority is not None else 10
+        return f"{prio} {r.value}"
     if rtype == "SRV":
         return f"{r.priority or 0} {r.weight or 0} {r.port or 0} {r.value}"
     if rtype == "TXT":

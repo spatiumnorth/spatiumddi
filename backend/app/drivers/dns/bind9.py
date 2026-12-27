@@ -564,7 +564,8 @@ class BIND9Driver(DNSDriver):
                 update.delete(rel_name, rdtype)
             rdata = rr.value
             if rr.record_type.upper() == "MX":
-                rdata = f"{rr.priority or 10} {rr.value}"
+                prio = rr.priority if rr.priority is not None else 10
+                rdata = f"{prio} {rr.value}"
             elif rr.record_type.upper() == "SRV":
                 rdata = f"{rr.priority or 0} {rr.weight or 0} {rr.port or 0} {rr.value}"
             elif rr.record_type.upper() == "TXT":
