@@ -14,6 +14,12 @@ metadata:
     {{- include "spatiumddi-appliance.labels" . | nindent 4 }}
     app.kubernetes.io/component: supervisor
 spec:
+  # One node at a time. A node that is gone is not that one (#6516), or the
+  # nodes that are left would keep the old release's supervisor.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: {{ add1 (int (include "spatiumddi-appliance.nodesGone" (dict))) }}
   selector:
     matchLabels:
       app.kubernetes.io/name: spatium-supervisor

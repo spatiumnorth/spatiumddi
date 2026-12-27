@@ -68,6 +68,30 @@ Returns the bare type string, or nothing when disabled.
 
 
 {{/*
+#6516: how many nodes are gone, that is not Ready for 5 minutes. A reboot is over
+before that. The DaemonSet controller counts the pod of such a node as the one a
+rolling update may do without, so the pods of the nodes that are left would never
+be replaced.
+
+``spatiumddi.copiesWithoutNode`` in the umbrella chart reads a node the same way.
+``nodes`` stands in for the lookup in .github/scripts/charts-render-check.sh.
+*/}}
+{{- define "spatiumddi-appliance.nodesGone" -}}
+{{- $nodes := default (get (default (dict) (lookup "v1" "Node" "" "")) "items") .nodes -}}
+{{- $gone := 0 -}}
+{{- range $node := default (list) $nodes -}}
+  {{- range $cond := default (list) (dig "status" "conditions" (list) $node) -}}
+    {{- if and (eq (toString $cond.type) "Ready") (ne (toString $cond.status) "True") $cond.lastTransitionTime -}}
+      {{- $since := toDate "2006-01-02T15:04:05Z07:00" (toString $cond.lastTransitionTime) -}}
+      {{- if ge (sub (now | unixEpoch) ($since | unixEpoch)) 300 -}}{{- $gone = add1 $gone -}}{{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $gone -}}
+{{- end -}}
+
+
+{{/*
 #1281 — an agent given the EXTERNAL control-plane URL (an off-cluster
 appliance) verifies it against the certificate its supervisor pinned, in
 place of the SPATIUM_INSECURE_SKIP_TLS_VERIFY=1 these pods used to set. That
