@@ -2831,6 +2831,55 @@ def control_plane_resources(
     return out
 
 
+#: #5582 — how far past the current size ``_postgres_across_shrink`` looks for
+#: the control plane the live Postgres limit was sized for.
+_SHRINK_LOOKBACK_NODES = 32
+
+
+def _postgres_across_shrink(
+    sized: dict[str, Any], mem_total_mib: int | None, cp_size: int, current_doc: dict
+) -> dict[str, Any]:
+    """PURE (#5582): ``sized``, the ``postgresql`` block of
+    ``control_plane_resources``, with the memory limit and ``max_connections``
+    that are live in ``current_doc`` kept when they are exactly what this
+    release sizes for a LARGER control plane on the same RAM.
+
+    The limit holds the connections ``cp_size`` nodes can open (#2156), so it
+    fell with the node count, and CloudNativePG restarts an instance to change
+    its limit. After a demote to one node there is one instance left to
+    restart: the database went away for the length of the restart, the api with
+    it, and nothing had been gained, because a limit is a ceiling and not a
+    reservation. The larger limit also holds every connection the smaller
+    control plane can open, and a later promote back finds it in place.
+
+    The two are kept as the pair one size gives, so whatever else is live (a
+    RAM change, #1585; a release that sizes differently; a hand edit of a key
+    the supervisor owns) is replaced by ``sized`` as before. ``shared_buffers``
+    and the memory request do not depend on the node count."""
+
+    def live(*keys: str) -> Any:
+        node: Any = current_doc
+        for key in keys:
+            node = node.get(key) if isinstance(node, dict) else None
+        return node
+
+    if not mem_total_mib or mem_total_mib <= 0:
+        return sized
+    limit = live("postgresql", "resources", "limits", "memory")
+    connections = live("postgresql", "cnpg", "parameters", "max_connections")
+    for size in range(cp_size + 1, cp_size + 1 + _SHRINK_LOOKBACK_NODES):
+        larger = control_plane_sizing(mem_total_mib, size)
+        if (limit, connections) == (f"{larger['postgres']}Mi", str(larger["max_connections"])):
+            return _deep_merge(
+                sized,
+                {
+                    "resources": {"limits": {"memory": limit}},
+                    "cnpg": {"parameters": {"max_connections": connections}},
+                },
+            )
+    return sized
+
+
 def node_memory_mib() -> int | None:
     """MemTotal from /proc/meminfo in MiB; ``None`` when unreadable."""
     try:
@@ -3239,13 +3288,15 @@ def apply_control_plane_overrides(
     it; the #1005 guard in ``_merge_owned_overrides`` keeps every later
     heartbeat quiet.
 
-    #2156 — the Postgres limit follows ``cp_size``, so a promote or demote
-    that moves it is also one CloudNativePG rolling restart (replicas first,
+    #2156 — the Postgres limit grows with ``cp_size``, so a promote that
+    raises it is also one CloudNativePG rolling restart (replicas first,
     then, with two or more instances, a switchover to an updated replica, so
     the primary moves to another node: the chart sets
     ``primaryUpdateMethod: switchover``, #2831; a single instance is still
     restarted in place), and a promote past four nodes is one api rollout
-    for the smaller pool.
+    for the smaller pool. #5582 — a demote keeps the limit it finds (see
+    ``_postgres_across_shrink``): lowering it bought nothing and restarted
+    the one instance a demote to one node leaves.
 
     #1313 — CNPG instances are ``cnpg_instances`` when given: the count
     ``patch_cnpg_instances`` left on the Cluster this tick
@@ -3375,7 +3426,10 @@ def apply_control_plane_overrides(
                         current_doc,
                     )
                 },
-                sized.get("postgresql", {}),
+                # #5582 — a render for fewer nodes does not lower the limit.
+                _postgres_across_shrink(
+                    sized.get("postgresql", {}), mem_total_mib, cp_size, current_doc
+                ),
             ),
             # ``kind`` is stated, not assumed: ``sentinel.replicas`` is only
             # read by the chart under ``kind: sentinel``, and firstboot is the
@@ -3930,6 +3984,33 @@ def _merge_patch(target: Any, patch: Any) -> Any:
     return merged
 
 
+def _coredns_rollout_settled(dep: dict) -> bool:
+    """PURE (#5582): whether every CoreDNS pod runs the Deployment's current
+    template, and one of them answers when more than one is wanted.
+
+    The other half of #750's question. A rollout that cannot finish on one node
+    always has a pod of an OLDER template (the one that holds the node), so
+    ``updatedReplicas`` is below ``replicas``. With one replica wanted and
+    none of an older template there is nothing to heal, ready or not: the pod
+    is starting, after a reboot say. A status that is missing, unreadable or
+    older than the spec settles nothing."""
+    status = dep.get("status")
+    if not isinstance(status, dict):
+        return False
+    try:
+        generation = int((dep.get("metadata") or {}).get("generation") or 0)
+        observed = int(status.get("observedGeneration") or 0)
+        pods = int(status.get("replicas") or 0)
+        updated = int(status.get("updatedReplicas") or 0)
+        ready = int(status.get("readyReplicas") or 0)
+        wanted = int((dep.get("spec") or {}).get("replicas") or 0)
+    except (TypeError, ValueError):
+        return False
+    if generation < 1 or observed < generation or updated != pods:
+        return False
+    return wanted <= 1 or ready >= 1
+
+
 def ensure_coredns_ha() -> tuple[bool, str | None]:
     """Match the k3s-bundled CoreDNS to the cluster's NODE COUNT — returns
     (changed, error); ``(False, None)`` means converged or deferred.
@@ -4000,6 +4081,19 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     many hostname domains exist, and they survive NotReady, so a node
     *outage* cannot scale cluster DNS down at the moment #590 needs it up.
 
+    #5582 — a demote to one node keeps the template it finds. Putting the
+    stock one back is a rollout, and it replaced the only CoreDNS pod the last
+    node has: for the seconds until its successor was up nothing on the node
+    resolved a name, in the same minute in which the api and Postgres were
+    being sized down. The required spread costs a lone pod nothing (there is
+    no second pod for it to repel), and at one replica a later rollout cannot
+    deadlock on it, because ``maxUnavailable: 1`` then lets the old pod go
+    first. So once every pod runs the HA template and one answers
+    (``_coredns_rollout_settled``), only ``replicas`` changes, and promoting
+    again only scales. #750's stuck rollout has a pod of an older template by
+    definition and still goes back to stock, as does any template this build
+    does not send.
+
     Consequences worth knowing:
 
     * A fresh single-node install is now a total no-op. Stock already *is*
@@ -4063,7 +4157,15 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     # "not what we send", and all get repaired. Tolerations we do not manage
     # ride along in ``keep``, so this never fights another controller.
     keep = [t for t in tolerations if t.get("key") not in _FAST_EVICT_KEYS]
-    if want_ha:
+    # #5582 — the last node of a demote: its pod already runs the HA template,
+    # so leave that alone and change the replica count only.
+    keep_spread = (
+        not want_ha
+        and keep == tolerations
+        and affinity.get("podAntiAffinity") == _COREDNS_SPREAD["podAntiAffinity"]
+        and _coredns_rollout_settled(dep)
+    )
+    if want_ha or keep_spread:
         affinity_patch: Any = _COREDNS_SPREAD
     elif set(affinity) <= {"podAntiAffinity"}:
         # ``null`` DELETES the key under a JSON merge-patch, restoring the
@@ -4095,6 +4197,21 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     )
 
     if current_replicas == desired and not rewrites_template:
+        return False, None
+
+    ready = int((dep.get("status") or {}).get("readyReplicas") or 0) if keep_spread else 0
+    if ready > registered:
+        # #5582 — more DNS pods read ready than there are nodes, so some of
+        # them belong to a node that is gone: they keep their last status until
+        # Kubernetes collects them, about a minute after the Node. Kubernetes
+        # picks which ready pod a scale-down deletes, and it could pick the one
+        # on this node and keep one of theirs. Wait for the next heartbeat.
+        log.info(
+            "supervisor.k8s_api.coredns_scale_deferred",
+            registered_nodes=registered,
+            ready_pods=ready,
+            desired_replicas=desired,
+        )
         return False, None
 
     if rewrites_template and schedulable < desired:
@@ -4140,7 +4257,7 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
             "supervisor.k8s_api.coredns_reconciled",
             registered_nodes=registered,
             replicas=desired,
-            shape="ha" if want_ha else "stock",
+            shape="ha" if want_ha else "kept" if keep_spread else "stock",
         )
         return True, None
     return False, f"kubeapi status {status}: {resp[:200]!r}"

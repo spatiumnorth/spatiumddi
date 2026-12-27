@@ -1034,8 +1034,8 @@ postgresql:
     # lets the sessions already open keep committing, but the services'
     # pooled sessions never end on their own, so it always runs to this
     # timeout. With one instance (a single node, or a cluster demoted to
-    # one) nothing switches over: a spec change that rolls it, such as the
-    # Postgres limit a demote moves (#2156), restarts it in place, and the
+    # one) nothing switches over: a spec change that rolls it, such as a
+    # release that changes a parameter, restarts it in place, and the
     # api and worker reach no database until the new pod is up. 15 s lets
     # a transaction already running commit, then the instance stops fast.
     # A switchover is not affected (it fast-shuts the old primary under

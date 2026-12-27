@@ -121,8 +121,11 @@ not the operator's:
   worker processes); `max_connections` stays at the appliance floor of 200
   until that passes it, then follows it. One node of 8 GiB or more keeps the share
   above; a three-node cluster on a 12 GiB seed gets 3019Mi, a nine-node one
-  4507Mi. A promote or demote that moves the limit is one CloudNativePG
-  rolling restart.
+  4507Mi. A promote that raises the limit is one CloudNativePG rolling
+  restart. A demote keeps the limit and the `max_connections` it finds
+  (#5582): a limit is a ceiling, not a reservation, the larger one holds
+  every connection fewer nodes can open, and lowering it would restart the
+  one database a demote to one node leaves.
   These limits are keys the supervisor **owns**, so a different value written
   into that HelmChartConfig by hand is put back on the next heartbeat; there
   is no supported per-install override for them today (see "Who owns which
@@ -442,12 +445,18 @@ that is a function of the **registered node count**:
 
 | Nodes | Target |
 |---|---|
-| 1 | Stock: 1 replica, no fast-evict toleration, no anti-affinity — both buy nothing with one node, and a 20 s toleration would evict the only DNS pod with nowhere to put it |
+| 1 | Stock: 1 replica, no fast-evict toleration, no anti-affinity — both buy nothing with one node, and a 20 s toleration would evict the only DNS pod with nowhere to put it. After a demote to one node: 1 replica, the rest as below (#5582) |
 | ≥2 | One replica per node, k3s's own tolerations, and **required** (not preferred) pod anti-affinity; the kube-dns Service gets `trafficDistribution: PreferSameNode` |
 
 Required anti-affinity is deliberate and #633 has the evidence: *preferred*
 parked both replicas on the seed, and Kubernetes never rebalances running
 pods, so the "HA" DNS died with the seed anyway.
+
+A demote to one node changes only the replica count (#5582). Putting the stock
+template back would replace the one CoreDNS pod the last node has, and nothing
+on the node could resolve a name until the new one was up. The anti-affinity
+costs a lone pod nothing. A rollout that is stuck half way on one node (#750)
+still goes back to stock.
 
 One replica per node, with node-local routing, is #1718. Until a lost node
 reads NotReady (about 40 s), its CoreDNS pod stays a ready kube-dns endpoint.
@@ -587,11 +596,10 @@ the reference topologies are in
   could lower the block. Lower `number`, switch to *preferred*, or turn
   synchronous replication off, first. *Preferred* is not refused: the
   block is lowered (`number` reduced, or removed when one member stays) on the
-  `Cluster`, as its own patch, **before the primary can move off a leaving
-  member**. That move is triggered by the leaving member's own supervisor
-  firing its leave (its k3s stops, and CloudNativePG fails over from it within
-  seconds), so each leaving supervisor lowers the block itself, through its
-  own apiserver, and holds its leave until that succeeds, for at most 90 s (a
+  `Cluster`, as its own patch, **before a leaving member's k3s stops**, so each
+  leaving supervisor lowers the block itself, through its own apiserver, and
+  holds its leave until that succeeds. It then holds it until the primary runs
+  on a node that stays (#5582, below). Both waits together end after about 90 s (a
   refusing webhook cannot wedge a demote: the leave then goes ahead and the
   seed's own lowering stays the fallback). The seed supervisor does the same
   patch on the heartbeat that carries the demote's target, and the demote
@@ -859,7 +867,31 @@ count (a dead-node Replace, by contrast, holds the old size until the
 replacement is promoted), and re-creates the slot-image mirror's volume on
 a live node if the removed node held it. On a one-node control plane the
 api and worker roll out by retiring the old pod first, so each rollout there
-costs a brief api outage.
+costs a brief api outage. The scale-down to one node itself does not (#5582):
+the last node's api pod serves until the one that replaces it is ready, and
+its CoreDNS and Postgres pods stay as they are. A request or two can still fail
+in the second the old api pod stops. The new one needs 544 MiB of free memory
+requests on that node. Without them it stays `Pending` and the old one serves
+on, and a later change to the api's own settings waits with it, until there is
+room or the next upgrade replaces both.
+
+What a demote to any size can interrupt is the database's move. A demoted node
+is cordoned first, and CloudNativePG then moves the primary off it. Sign-in and
+the API stop for up to about 20 seconds while it does; they do not when the
+primary already runs on a node that stays. The demote dialog says so.
+
+Every demoted node waits for that move before it leaves (#5582), the ones
+without the primary too: CloudNativePG's operator does the move, it may run on
+any of them, and it asks every instance before it points the `-rw` Service at
+the new primary. The node's supervisor looks once a second and starts the leave
+when the `Cluster` names a primary on a node that stays and its pod carries the
+role label that Service follows. It only reads, and after about 90 seconds it
+leaves anyway (two minutes at the latest: it looks only while a heartbeat runs),
+so a primary that cannot move does not wedge a demote. Sign-in then stops until
+CloudNativePG has promoted an instance on a node that stays.
+`supervisor.heartbeat.primary_leave_held` and `primary_leave_unheld` in the
+supervisor's log say why and for how long. A database without replicas has
+nothing to wait for.
 
 A member whose leave was refused keeps everything a member has (#5632): its
 `spatium.io/role-control-plane` label, so control-plane pods and its own

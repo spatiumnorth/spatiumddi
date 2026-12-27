@@ -1400,7 +1400,14 @@ nodes to one renders a single replica with no anti-affinity, but the old
 pod it replaces still carries the 3-node required term, which keeps a
 surged pod off the only node. So a one-node appliance takes a brief api /
 worker outage on each rollout, as its frontend already does with
-`Recreate`.
+`Recreate`. Two rollouts at one replica surge first and keep the old pod
+serving until the new one is ready. One is a rollback to an older release
+(#3780). The other is the api's own part of a demote to one node (#5582):
+above one replica its pods carry the label `spatiumddi.org/one-per-node`
+and their required term selects only pods that carry it, so they still keep
+to one per node, and the last of them does not keep the one-node pod off.
+The worker keeps the component-wide term and retires first, so background
+jobs wait while its new pod starts.
 
 > **The raw HA prototypes in `k8s/ha/`** (`postgres-cluster.yaml`,
 > `redis-sentinel.yaml`) are non-Helm references — useful if you're

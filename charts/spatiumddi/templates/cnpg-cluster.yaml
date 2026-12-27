@@ -112,11 +112,12 @@ spec:
 
   # #2878: how long an instance's smart shutdown may turn new connections
   # away before the instance manager fast-shuts it. One instance has no
-  # replica to switch to, so a spec change that rolls it (the Postgres
-  # limit a demote to one node moves, #2156) restarts it in place, and
-  # CNPG's default 180 s was the whole outage: the services' pooled
-  # sessions never end on their own. Rendered at every instance count, so
-  # a Cluster already carries it when a demote leaves it one instance.
+  # replica to switch to, so a spec change that rolls it (a release that
+  # changes a parameter, a limit re-sized to the node's new RAM) restarts
+  # it in place, and CNPG's default 180 s was the whole outage: the
+  # services' pooled sessions never end on their own. Rendered at every
+  # instance count, so a Cluster already carries it when a demote leaves
+  # it one instance.
   smartShutdownTimeout: {{ .Values.postgresql.cnpg.smartShutdownTimeout }}
   {{- if .Values.postgresql.cnpg.nodeLocalApiServer.enabled }}
 
