@@ -30,6 +30,7 @@ import { useCredentialReask } from "@/hooks/useCredentialReask";
 import {
   clearRestoreInFlight,
   markRestoreInFlight,
+  settleRestoreNote,
 } from "@/lib/restoreInFlight";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { ListReadError } from "@/components/ui/list-read-error";
@@ -734,7 +735,10 @@ function RestoreFromArchiveModal({
         sections: mode === "selective" ? sections : null,
       });
     },
-    onSuccess: (data) => onSuccess(data.warnings ?? []),
+    onSuccess: (data) => {
+      settleRestoreNote(data);
+      onSuccess(data.warnings ?? []);
+    },
     onError: (err: unknown) => {
       // As BackupPage: only a cut connection (no response) keeps the note.
       const status = (err as { response?: { status?: number } })?.response

@@ -22,6 +22,7 @@ import {
 import {
   markRestoreInFlight,
   clearRestoreInFlight,
+  settleRestoreNote,
 } from "@/lib/restoreInFlight";
 import { FormError } from "@/components/ui/form-error";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
@@ -338,7 +339,7 @@ function RestoreBackupCard() {
       );
     },
     onSuccess: (data) => {
-      clearRestoreInFlight();
+      settleRestoreNote(data);
       setOutcome(data);
     },
     onError: (err: unknown) => {

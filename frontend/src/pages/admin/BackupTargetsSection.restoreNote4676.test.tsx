@@ -114,10 +114,25 @@ describe("destination restore sign-in note (#4676)", () => {
       filename: NAME,
       duration_ms: 5,
       warnings: ["note"],
+      sessions_ended: 1,
     });
     await fillAndApply();
     await screen.findByText("Close");
     expect(sessionStorage.getItem(RESTORE_IN_FLIGHT_KEY)).not.toBeNull();
+  });
+
+  it("is cleared when the restore left the sessions alone (#6620)", async () => {
+    await openModal(preview("custom"));
+    restoreFromArchive.mockResolvedValue({
+      success: true,
+      filename: NAME,
+      duration_ms: 5,
+      warnings: ["note"],
+      sessions_ended: null,
+    });
+    await fillAndApply();
+    await screen.findByText("Close");
+    expect(sessionStorage.getItem(RESTORE_IN_FLIGHT_KEY)).toBeNull();
   });
 
   it("is cleared when the restore is refused", async () => {
