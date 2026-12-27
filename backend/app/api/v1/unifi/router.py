@@ -45,6 +45,7 @@ from app.models.dns import DNSServerGroup
 from app.models.ipam import IPAddress, IPSpace, Subnet
 from app.models.unifi import UnifiController
 from app.models.vlans import VLAN, Router
+from app.services.e911.delete_guard import refuse_if_e911_bound
 from app.services.integration_ownership import release_integration_rows
 
 router = APIRouter(
@@ -904,6 +905,16 @@ async def delete_controller(
         armed=c.block_sync_enabled,
         force=force,
     )
+    # #6834 — the controller's Router and its VLANs go with it, and so would
+    # the E911 bindings keyed to them: refused, as Delete Router is (#3891).
+    vlan_ids = (
+        await db.scalars(
+            select(VLAN.id)
+            .join(Router, Router.id == VLAN.router_id)
+            .where(Router.unifi_controller_id == c.id)
+        )
+    ).all()
+    await refuse_if_e911_bound(db, f"UniFi controller '{c.name}'", vlan_ids=vlan_ids)
     # #601 — sweep any active block-sync push rows for this target (polymorphic
     # target_id, no cascade). Disarm the target first if the controller should
     # stop quarantining the MACs (disarm lifts them; delete does not).

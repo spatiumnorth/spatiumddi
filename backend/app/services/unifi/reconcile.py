@@ -40,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import decrypt_str
 from app.models.audit import AuditLog
+from app.models.e911 import ERLBinding
 from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.unifi import UnifiController
 from app.models.vlans import VLAN, Router
@@ -488,12 +489,21 @@ async def _apply_router_and_vlans(
 
     # Drop VLANs whose tag is no longer in the desired set. Subnets
     # that referenced them get their ``vlan_ref_id`` cleared by the
-    # FK ON DELETE SET NULL.
-    for tag, row in list(by_tag.items()):
-        if tag not in desired_by_tag:
-            await db.delete(row)
-            summary.vlans_deleted += 1
-            del by_tag[tag]
+    # FK ON DELETE SET NULL. A VLAN an E911 binding is keyed to is kept:
+    # the binding would CASCADE with it, and a network switched off for an
+    # hour must not lose its emergency location (#6834, #3899). It is taken
+    # up again by its tag when the network is back.
+    gone = [row for tag, row in by_tag.items() if tag not in desired_by_tag]
+    bound = await _e911_bound_vlans(db, gone)
+    for row in gone:
+        if row.id in bound:
+            summary.warnings.append(
+                f"VLAN {row.vlan_id} ({row.name}) was kept: an E911 location binding points at it"
+            )
+            continue
+        await db.delete(row)
+        summary.vlans_deleted += 1
+        del by_tag[row.vlan_id]
 
     for tag, name in desired_by_tag.items():
         existing = by_tag.get(tag)
@@ -522,6 +532,16 @@ async def _apply_router_and_vlans(
                 summary.vlans_updated += 1
 
     return by_tag
+
+
+async def _e911_bound_vlans(db: AsyncSession, vlans: list[VLAN]) -> set[Any]:
+    """The ids among ``vlans`` that an E911 binding is keyed to."""
+    if not vlans:
+        return set()
+    res = await db.execute(
+        select(ERLBinding.vlan_ref_id).where(ERLBinding.vlan_ref_id.in_([v.id for v in vlans]))
+    )
+    return set(res.scalars().all())
 
 
 def _unique_vlan_name(
