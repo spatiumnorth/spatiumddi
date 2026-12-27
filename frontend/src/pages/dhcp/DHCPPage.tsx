@@ -2694,23 +2694,25 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
     queryFn: () => ipamApi.listSubnets(),
   });
 
-  // Server-side pagination + search (#455). `search` (ip / mac / hostname) and
-  // `state` filter on the server so a busy server's older leases are reachable
-  // past page 1; subnet + device-class stay client-side refinements over the
-  // current page.
+  // Server-side pagination + search (#455). `search` (ip / mac / hostname),
+  // `state` and `subnet_id` (#6553) filter on the server so a busy server's
+  // older leases are reachable past page 1; device-class stays a client-side
+  // refinement over the current page.
   const params = useMemo(() => {
     const p: {
       page: number;
       page_size: number;
       search?: string;
       state?: string;
+      subnet_id?: string;
     } = { page, page_size: pageSize };
     if (search.trim()) p.search = search.trim();
     if (state) p.state = state;
+    if (subnetId) p.subnet_id = subnetId;
     return p;
-  }, [page, search, state]);
+  }, [page, search, state, subnetId]);
 
-  const { data, isFetching, refetch } = useQuery({
+  const { data, error, isFetching, refetch } = useQuery({
     queryKey: ["dhcp-leases", server.id, params],
     queryFn: () => dhcpApi.getLeases(server.id, params),
   });
@@ -2719,16 +2721,18 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
   const total = data?.total ?? 0;
   // Distinct fingerbank device classes on the current page — drives the
   // device-class refinement (#373), client-side over the visible page.
+  // The chosen class stays listed, so it can be unchosen on a page (another
+  // subnet, say) that has no lease of it.
   const deviceClasses = Array.from(
     new Set(
-      allLeases.map((l) => l.device_class).filter((c): c is string => !!c),
+      [...allLeases.map((l) => l.device_class), deviceClass].filter(
+        (c): c is string => !!c,
+      ),
     ),
   ).sort();
-  const leases = allLeases.filter((l) => {
-    if (subnetId && l.scope_id !== subnetId) return false;
-    if (deviceClass && l.device_class !== deviceClass) return false;
-    return true;
-  });
+  const leases = allLeases.filter(
+    (l) => !deviceClass || l.device_class === deviceClass,
+  );
 
   return (
     <div className="space-y-3">
@@ -2759,7 +2763,10 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
         <select
           className="rounded-md border bg-background px-2 py-1 text-xs"
           value={subnetId}
-          onChange={(e) => setSubnetId(e.target.value)}
+          onChange={(e) => {
+            setSubnetId(e.target.value);
+            setPage(1);
+          }}
         >
           <option value="">All subnets</option>
           {subnets.map((s) => (
@@ -2828,7 +2835,17 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
                   colSpan={isSuperadmin ? 8 : 7}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No leases."}
+                  {error ? (
+                    <ListReadError
+                      error={error}
+                      what="leases"
+                      onRetry={() => refetch()}
+                    />
+                  ) : isFetching ? (
+                    "Loading…"
+                  ) : (
+                    "No leases."
+                  )}
                 </td>
               </tr>
             )}
@@ -2987,9 +3004,9 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
       </div>
       <div className="flex items-center justify-between text-xs text-muted-foreground">
         <span>
-          {total.toLocaleString()} lease{total === 1 ? "" : "s"}
-          {(subnetId || deviceClass) && " (page filtered)"}
-          {isFetching && " · loading…"}
+          {data && `${total.toLocaleString()} lease${total === 1 ? "" : "s"}`}
+          {deviceClass && " (page filtered)"}
+          {isFetching && (data ? " · loading…" : "Loading…")}
         </span>
         <Pager
           page={page}
@@ -3034,7 +3051,7 @@ function defaultHistorySince(): string {
   return d.toISOString();
 }
 
-function LeaseHistoryTab({ server }: { server: DHCPServer }) {
+export function LeaseHistoryTab({ server }: { server: DHCPServer }) {
   const [state, setState] = useState<string>("");
   const [mac, setMac] = useState<string>("");
   const [ip, setIp] = useState<string>("");
@@ -3056,7 +3073,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
     [state, mac, ip, hostname, since, page],
   );
 
-  const { data, isFetching, refetch } = useQuery({
+  const { data, error, isFetching, refetch } = useQuery({
     queryKey: ["dhcp-lease-history", server.id, params],
     queryFn: () => dhcpLeaseHistoryApi.list(server.id, params),
     placeholderData: (prev) => prev,
@@ -3150,7 +3167,17 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
                   colSpan={6}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No history entries match."}
+                  {error ? (
+                    <ListReadError
+                      error={error}
+                      what="the lease history"
+                      onRetry={() => refetch()}
+                    />
+                  ) : isFetching ? (
+                    "Loading…"
+                  ) : (
+                    "No history entries match."
+                  )}
                 </td>
               </tr>
             )}

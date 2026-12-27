@@ -10697,6 +10697,7 @@ export const dhcpApi = {
       search?: string;
       state?: string;
       device_class?: string;
+      subnet_id?: string;
       page?: number;
       page_size?: number;
     },
