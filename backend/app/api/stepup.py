@@ -3,8 +3,11 @@
 #408 put a step-up on secret reveals so a stolen session cannot simply read
 them. That only holds if a session cannot mint itself a fresh credential
 without one, so the same step-up guards creating or promoting a superadmin,
-resetting a superadmin's password, minting an API token, and reading an auth
-provider's secrets.
+resetting a superadmin's password, minting an API token, reading an auth
+provider's secrets, the backup actions that hand out or load the whole
+install (a backup with secrets, a restore, reading a stored archive, adding or
+changing a backup destination), approving an appliance, and the host settings
+that let someone onto the appliance hosts or decide what they install.
 
 Every other password check inside a session follows the same attempt limit and
 audit rule: :func:`require_local_password` for the routes that take only a
@@ -31,6 +34,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -282,10 +286,12 @@ async def require_operator_stepup(
     resource_type: str,
     resource_id: str,
     resource_display: str,
+    totp_at: datetime | None = None,
 ) -> str:
     """Re-confirm ``user`` or raise. Returns the method used, for the
     caller's success audit row. A refusal is audited and committed here,
-    since the caller's transaction never reaches its own commit."""
+    since the caller's transaction never reaches its own commit.
+    ``totp_at``: see :func:`app.services.reauth.reverify_operator`."""
     audit = {
         "action": action,
         "resource_type": resource_type,
@@ -299,7 +305,7 @@ async def require_operator_stepup(
     async with stepup_attempt(
         user, answered=not missing, on_blocked=audit_blocked_stepup(db, user, **audit)
     ) as attempt:
-        outcome = reverify_operator(user, password=password, totp_code=totp_code)
+        outcome = reverify_operator(user, password=password, totp_code=totp_code, totp_at=totp_at)
         # Only a wrong answer stays counted against the budget.
         if outcome is not ReauthOutcome.BAD_CREDENTIAL:
             attempt.passed()

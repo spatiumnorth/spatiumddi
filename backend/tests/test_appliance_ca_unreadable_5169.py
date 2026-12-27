@@ -77,13 +77,17 @@ async def _break_ca(db: AsyncSession) -> None:
 
 @pytest.mark.parametrize("verb", ["approve", "rekey"])
 async def test_approve_and_rekey_answer_coded_409(
-    client: AsyncClient, db_session: AsyncSession, verb: str
+    client: AsyncClient, db_session: AsyncSession, stepup_budget: list[object], verb: str
 ) -> None:
     headers = await _admin(db_session)
     await _break_ca(db_session)
     state = "pending" if verb == "approve" else APPLIANCE_STATE_APPROVED
     row = await _appliance(db_session, state=state)
-    resp = await client.post(f"{_BASE}/appliances/{row.id}/{verb}", headers=headers)
+    resp = await client.post(
+        f"{_BASE}/appliances/{row.id}/{verb}",
+        headers=headers,
+        json={"stepup_password": "password123"},
+    )
     assert resp.status_code == 409, resp.text
     detail = resp.json()["detail"]
     assert detail["code"] == "appliance_ca_key_unreadable"
@@ -160,20 +164,6 @@ async def test_health_counts_unreadable_rows_without_values(
     data = resp.json()
     assert data["ok"] is False
     assert any(c["column"] == "appliance_ca.key_encrypted" for c in data["columns"])
-
-
-async def test_copilot_approve_reports_the_code(db_session: AsyncSession) -> None:
-    from app.services.ai.operations import ApproveApplianceArgs, _apply_approve_appliance
-
-    await _admin(db_session)
-    user = (await db_session.execute(select(User))).scalars().one()
-    await db_session.refresh(user, ["groups"])
-    await _break_ca(db_session)
-    row = await _appliance(db_session, state="pending")
-    with pytest.raises(ValueError, match="appliance_ca_key_unreadable"):
-        await _apply_approve_appliance(
-            db_session, user, ApproveApplianceArgs(appliance_id=str(row.id))
-        )
 
 
 async def test_regenerate_refuses_a_readable_ca_unless_forced(

@@ -1,0 +1,3 @@
+### Fixed
+
+- **DNS import: Overwrite no longer takes a zone off its subnets or deletes the records IPAM put in it** ([#6662](https://github.com/spatiumnorth/spatiumddi/issues/6662)). The zone is now updated in place: bindings, DNS pools, update grants, scheduled changes, ACME accounts and DNSSEC keys stay, and only the records an operator or an earlier import wrote are replaced. The preview says per zone what is added, changed, removed and kept, and the result says the same with the real numbers. An Overwrite that cannot be done safely (a type change on a zone in use, or a source that gave no records) is refused with the reason.

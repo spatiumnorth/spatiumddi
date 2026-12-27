@@ -3396,6 +3396,20 @@ export interface BackupManifestPreviewResponse {
   secrets_excluded?: boolean;
 }
 
+/** The operator step-up: a local account's password, or an authenticator
+ *  code for an account with none (build it with ``stepUpBody``). */
+export interface StepUpFields {
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
+}
+
+function appendStepUp(fd: FormData, stepUp?: StepUpFields) {
+  if (stepUp?.stepup_password)
+    fd.append("stepup_password", stepUp.stepup_password);
+  if (stepUp?.stepup_totp_code)
+    fd.append("stepup_totp_code", stepUp.stepup_totp_code);
+}
+
 export const backupApi = {
   /**
    * Build a backup archive on the backend and download it as a zip.
@@ -3408,11 +3422,14 @@ export const backupApi = {
     passphrase: string,
     passphraseHint: string,
     excludeSecrets: boolean = false,
+    /** Needed unless ``excludeSecrets``: the archive carries the keys. */
+    stepUp?: StepUpFields,
   ): Promise<void> => {
     const fd = new FormData();
     fd.append("passphrase", passphrase);
     fd.append("passphrase_hint", passphraseHint);
     if (excludeSecrets) fd.append("exclude_secrets", "true");
+    else appendStepUp(fd, stepUp);
     let res;
     try {
       res = await api.post<Blob>("/backup/create-and-download", fd, {
@@ -3465,6 +3482,11 @@ export const backupApi = {
     return res.data;
   },
 
+  /** Check the step-up of a restore before uploading its archive. The
+   *  restore asks for the same answer again. */
+  restorePreflight: (stepUp: StepUpFields) =>
+    api.post<void>("/backup/restore/preflight", stepUp).then((r) => r.data),
+
   /** Apply a backup archive to the running install. Hard overwrite
    *  by default; pass a non-empty ``sections`` list for selective
    *  restore (Phase 2b). Operator must type
@@ -3474,6 +3496,7 @@ export const backupApi = {
     passphrase: string,
     confirmationPhrase: string,
     sections?: string[],
+    stepUp?: StepUpFields,
   ): Promise<BackupRestoreResponse> => {
     const fd = new FormData();
     fd.append("archive", file);
@@ -3482,6 +3505,7 @@ export const backupApi = {
     if (sections && sections.length > 0) {
       fd.append("sections", sections.join(","));
     }
+    appendStepUp(fd, stepUp);
     const res = await api.post<BackupRestoreResponse>("/backup/restore", fd, {
       headers: { "Content-Type": "multipart/form-data" },
     });
@@ -3595,7 +3619,7 @@ export interface BackupTarget {
   modified_at: string;
 }
 
-export interface BackupTargetCreate {
+export interface BackupTargetCreate extends StepUpFields {
   name: string;
   description?: string;
   kind: string;
@@ -3609,7 +3633,7 @@ export interface BackupTargetCreate {
   write_only?: boolean;
 }
 
-export interface BackupTargetUpdate {
+export interface BackupTargetUpdate extends StepUpFields {
   name?: string;
   description?: string;
   enabled?: boolean;
@@ -3820,11 +3844,16 @@ export const backupTargetsApi = {
    * ``Content-Disposition`` for the filename, synthetic anchor
    * click.
    */
-  downloadArchive: async (id: string, filename: string): Promise<void> => {
+  downloadArchive: async (
+    id: string,
+    filename: string,
+    stepUp: StepUpFields,
+  ): Promise<void> => {
     let res;
     try {
-      res = await api.get<Blob>(
+      res = await api.post<Blob>(
         `/backup/targets/${id}/archives/${encodeURIComponent(filename)}/download`,
+        stepUp,
         { responseType: "blob" },
       );
     } catch (err) {
@@ -3865,7 +3894,7 @@ export const backupTargetsApi = {
       passphrase: string;
       confirmation_phrase: string;
       sections?: string[] | null;
-    },
+    } & StepUpFields,
   ) =>
     api
       .post<{
@@ -4881,7 +4910,7 @@ export const settingsApi = {
    *  the `PlatformSettingsPublic` fields. Readers outside Settings must use
    *  no others. */
   get: () => api.get<PlatformSettings>("/settings").then((r) => r.data),
-  update: (data: Partial<PlatformSettings>) =>
+  update: (data: Partial<PlatformSettings> & StepUpFields) =>
     api.put<PlatformSettings>("/settings", data).then((r) => r.data),
   /** Issue #886 — upload the branding logo (PNG, ≤512 KB). Superadmin
    *  only, audited server-side. */
@@ -4927,7 +4956,7 @@ export const settingsApi = {
       .then((r) => r.data),
   /** Issue #155 — PUT the APT host-config block (carries write shapes
    *  for the secret-bearing gpg-key / auth fields). */
-  updateApt: (data: AptSettingsUpdate) =>
+  updateApt: (data: AptSettingsUpdate & StepUpFields) =>
     api.put<PlatformSettings>("/settings", data).then((r) => r.data),
   /** Issue #155 — structural pre-apply check for a candidate APT config
    *  (no save). The host runner does the real apt-get-update validation;
@@ -8503,12 +8532,27 @@ export interface DNSImportedZone {
 /** #1892 — what commit does with an apex NS outside the target group. */
 export type DNSImportApexNsPolicy = "keep" | "replace";
 
+/** #6662 — what Overwrite does (preview) or did (commit) to a zone that is
+ *  already here. Record counts are by type, `kept` by who keeps them. */
+export interface DNSImportOverwrite {
+  refusal: string | null;
+  added: Record<string, number>;
+  changed: Record<string, number>;
+  removed: Record<string, number>;
+  unchanged: number;
+  kept: Record<string, number>;
+  stays: string[];
+  settings: string[];
+  notes: string[];
+}
+
 export interface DNSImportZoneConflict {
   zone_name: string;
   existing_zone_id: string;
   existing_record_count: number;
   action: DNSImportConflictAction;
   rename_to: string | null;
+  overwrite?: DNSImportOverwrite | null;
 }
 
 export interface DNSImportPreview {
@@ -8531,7 +8575,10 @@ export interface DNSImportCommitResultZone {
   zone_id: string | null;
   records_created: number;
   records_deleted: number;
+  records_updated?: number;
   error: string | null;
+  overwrite?: DNSImportOverwrite | null;
+  provider_warning?: string | null;
 }
 
 export interface DNSImportCommitResult {
@@ -15324,9 +15371,9 @@ export const applianceApprovalApi = {
     api.get<ApplianceListResponse>("/appliance/appliances").then((r) => r.data),
   get: (id: string) =>
     api.get<ApplianceRow>(`/appliance/appliances/${id}`).then((r) => r.data),
-  approve: (id: string) =>
+  approve: (id: string, stepUp: StepUpFields) =>
     api
-      .post<ApplianceRow>(`/appliance/appliances/${id}/approve`)
+      .post<ApplianceRow>(`/appliance/appliances/${id}/approve`, stepUp)
       .then((r) => r.data),
   reject: (id: string) =>
     api.post<void>(`/appliance/appliances/${id}/reject`).then((r) => r.data),
@@ -15377,9 +15424,9 @@ export const applianceApprovalApi = {
         }>;
       }>(`/appliance/appliances/${id}/dependents`)
       .then((r) => r.data),
-  reauthorize: (id: string) =>
+  reauthorize: (id: string, stepUp: StepUpFields) =>
     api
-      .post<ApplianceRow>(`/appliance/appliances/${id}/reauthorize`)
+      .post<ApplianceRow>(`/appliance/appliances/${id}/reauthorize`, stepUp)
       .then((r) => r.data),
   permanentDelete: (id: string, password: string) =>
     api

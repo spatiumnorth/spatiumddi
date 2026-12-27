@@ -26,6 +26,7 @@ import {
   type DNSImportCommitResult,
   type DNSImportConflictDecision,
   type DNSImportedZone,
+  type DNSImportOverwrite,
   type DNSImportPreview,
   type DNSImportSource,
   type DNSImportZoneConflict,
@@ -80,7 +81,7 @@ const TABS: TabDef[] = [
     short: "provider API live pull",
     available: true,
     description:
-      "Live-pull every hosted zone + record set from a cloud DNS provider (Cloudflare / AWS Route 53 / Azure DNS / Google Cloud DNS) already registered as a cloud-driver DNS server in SpatiumDDI. Pick the server — its stored provider credentials drive the pull — and the importer walks the provider's hosted-zone + record APIs. Provider-managed apex records (SOA / provider NS) get default values you can edit post-import.",
+      "Live-pull every hosted zone + record set from a cloud DNS provider (Cloudflare / AWS Route 53 / Azure DNS / Google Cloud DNS / DigitalOcean / Hetzner / Linode / Vultr) already registered as a cloud-driver DNS server in SpatiumDDI. Pick the server — its stored provider credentials drive the pull — and the importer walks the provider's hosted-zone + record APIs. Provider-managed apex records (SOA / provider NS) get default values you can edit post-import.",
   },
   {
     id: "powerdns",
@@ -931,9 +932,9 @@ function CloudDNSPullForm({
           </label>
           <p className="mb-2 text-[11px] text-muted-foreground">
             Pick a registered cloud-driver DNS server (Cloudflare / Route 53 /
-            Azure DNS / Google Cloud DNS) with provider credentials configured.
-            The pull walks the provider's hosted-zone + record APIs.{" "}
-            <NoCredentialsHint />
+            Azure DNS / Google Cloud DNS / DigitalOcean / Hetzner / Linode /
+            Vultr) with provider credentials configured. The pull walks the
+            provider's hosted-zone + record APIs. <NoCredentialsHint />
           </p>
           <select
             id="dnsimport-cloud-dns-server"
@@ -1990,6 +1991,73 @@ function ApexNsPolicyChoice({
   );
 }
 
+function countsByKey(counts: Record<string, number>): string {
+  return Object.entries(counts)
+    .map(([key, n]) => `${n} ${key}`)
+    .join(", ");
+}
+
+/** #6662 — what Overwrite replaces, removes and leaves on an existing zone:
+ *  before the commit on the conflict's row, and after it with the real
+ *  numbers. */
+export function OverwriteDetails({
+  overwrite,
+  done = false,
+}: {
+  overwrite: DNSImportOverwrite;
+  done?: boolean;
+}) {
+  if (overwrite.refusal) {
+    return (
+      <div className="mt-1 max-w-md font-sans text-[11px] text-destructive [overflow-wrap:anywhere]">
+        Overwrite is not possible: {overwrite.refusal}.
+      </div>
+    );
+  }
+  const records: [string, string][] = [
+    [done ? "Added" : "Adds", countsByKey(overwrite.added)],
+    [done ? "Changed" : "Changes", countsByKey(overwrite.changed)],
+    [
+      done
+        ? "Removed (not in the source)"
+        : "Removes (not in the source, hand-made records too)",
+      countsByKey(overwrite.removed),
+    ],
+  ];
+  return (
+    <div className="mt-1 max-w-md space-y-0.5 font-sans text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+      {!done && (
+        <div className="font-medium text-foreground">
+          Overwrite keeps the zone and updates it:
+        </div>
+      )}
+      {records.map(([label, text]) => (
+        <div key={label}>
+          {label}: {text || "no records"}
+        </div>
+      ))}
+      <div>Unchanged: {countNoun(overwrite.unchanged, "record")}</div>
+      {Object.keys(overwrite.kept).length > 0 && (
+        <div>Left to their owners: {countsByKey(overwrite.kept)}</div>
+      )}
+      {overwrite.settings.length > 0 && (
+        <div>
+          Zone settings {done ? "changed" : "that change"}:{" "}
+          {overwrite.settings.join(", ")}
+        </div>
+      )}
+      <div>Stays on the zone: {overwrite.stays.join("; ")}</div>
+      {overwrite.notes.length > 0 && (
+        <ul className="list-disc space-y-0.5 pl-4 text-amber-700 dark:text-amber-400">
+          {overwrite.notes.map((note, i) => (
+            <li key={i}>{note}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function PreviewPanel({
   preview,
   decisions,
@@ -2118,6 +2186,9 @@ export function PreviewPanel({
                             <li key={i}>{w}</li>
                           ))}
                         </ul>
+                      )}
+                      {conflict?.overwrite && (
+                        <OverwriteDetails overwrite={conflict.overwrite} />
                       )}
                     </td>
                     <td className="px-3 py-2 align-top">
@@ -2285,6 +2356,14 @@ function CommitResultPanel({
                 <tr key={z.zone_name} className="border-t">
                   <td className="px-3 py-2 align-top font-mono text-xs">
                     {z.zone_name}
+                    {z.overwrite && (
+                      <OverwriteDetails overwrite={z.overwrite} done />
+                    )}
+                    {z.provider_warning && (
+                      <div className="mt-1 max-w-md font-sans text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400">
+                        {z.provider_warning}
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-2 align-top">
                     <ActionPill action={z.action_taken} />

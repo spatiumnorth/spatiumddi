@@ -159,6 +159,11 @@ def test_sigterm_to_a_pool_process_releases_the_lease_through_asyncio_run(
 # ── the worker's shutdown stops the drives it runs ────────────────────────
 
 
+#: Above Linux's highest pid (2**22), so it is never the test run's own: the hook
+#: leaves its own process alone, and the test then found no signal sent.
+_POOL_PID = 5_000_000
+
+
 def _request(name: str, pid: int | None) -> Any:
     return SimpleNamespace(name=name, worker_pid=pid, id=str(uuid.uuid4()), args=("run-1",))
 
@@ -170,17 +175,17 @@ def test_a_worker_shutdown_sends_sigterm_to_the_pool_process_running_a_drive(
 
     drive = "app.tasks.upgrade_orchestrator.drive_upgrade_run"
     requests = [
-        _request(drive, 4101),
-        _request("app.tasks.dns.something_else", 4102),
+        _request(drive, _POOL_PID),
+        _request("app.tasks.dns.something_else", _POOL_PID + 1),
         _request(drive, None),  # not yet accepted by a pool process
         _request(drive, os.getpid()),  # solo/threads pool: the main process itself
-        _request(drive, 4103),  # already gone
+        _request(drive, _POOL_PID + 2),  # already gone
     ]
     monkeypatch.setattr(state, "active_requests", requests)
     sent: list[tuple[int, int]] = []
 
     def _kill(pid: int, sig: int) -> None:
-        if pid == 4103:
+        if pid == _POOL_PID + 2:
             raise ProcessLookupError(pid)
         sent.append((pid, sig))
 
@@ -188,7 +193,7 @@ def test_a_worker_shutdown_sends_sigterm_to_the_pool_process_running_a_drive(
 
     task._stop_drives_on_worker_shutdown(sig="TERM", how="Warm", exitcode=0)
 
-    assert sent == [(4101, signal.SIGTERM)]
+    assert sent == [(_POOL_PID, signal.SIGTERM)]
 
 
 def test_the_workers_shutdown_signal_reaches_the_hook(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,11 +203,11 @@ def test_the_workers_shutdown_signal_reaches_the_hook(monkeypatch: pytest.Monkey
     monkeypatch.setattr(
         state,
         "active_requests",
-        [_request("app.tasks.upgrade_orchestrator.drive_upgrade_run", 4201)],
+        [_request("app.tasks.upgrade_orchestrator.drive_upgrade_run", _POOL_PID)],
     )
     sent: list[tuple[int, int]] = []
     monkeypatch.setattr(task.os, "kill", lambda pid, sig: sent.append((pid, sig)))
 
     worker_shutting_down.send(sender="celery@worker-x", sig="TERM", how="Warm", exitcode=0)
 
-    assert sent == [(4201, signal.SIGTERM)]
+    assert sent == [(_POOL_PID, signal.SIGTERM)]

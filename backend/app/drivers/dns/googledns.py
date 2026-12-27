@@ -178,7 +178,11 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                     # scope by it, so keep it for the import provenance.
                     zone_id=z.name,
                     is_reverse=name.rstrip(".").endswith("arpa"),
-                    dnssec_enabled=False,
+                    # ``dnssecConfig`` comes with the list itself (#6670).
+                    dnssec_enabled=(getattr(z, "_properties", {}).get("dnssecConfig") or {}).get(
+                        "state"
+                    )
+                    in ("on", "transfer"),
                 )
             )
         return zones

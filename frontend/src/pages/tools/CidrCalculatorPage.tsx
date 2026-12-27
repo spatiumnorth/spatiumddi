@@ -42,7 +42,16 @@ function formatIPv4(n: bigint): string {
   ].join(".");
 }
 
-function parseIPv6(addr: string): bigint | null {
+function parseIPv6(input: string): bigint | null {
+  let addr = input;
+  // RFC 4291 §2.2: the last 32 bits may be written as an IPv4 address, as
+  // mapped and NAT64 addresses usually are (#6639). Fold it into two groups.
+  const dotted = /^(.*:)([^:]*\.[^:]*)$/.exec(addr);
+  if (dotted) {
+    const v4 = parseIPv4(dotted[2]);
+    if (v4 === null) return null;
+    addr = `${dotted[1]}${(v4 >> 16n).toString(16)}:${(v4 & 0xffffn).toString(16)}`;
+  }
   // Reject obviously malformed inputs early.
   if (!/^[0-9a-fA-F:]+$/.test(addr)) return null;
   const doubleColonCount = (addr.match(/::/g) || []).length;

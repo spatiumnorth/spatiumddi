@@ -176,7 +176,7 @@ async def _rows(db_session) -> list[Any]:
     return list(res.scalars())
 
 
-async def test_a_refused_upload_leaves_an_audit_row(client, db_session) -> None:
+async def test_a_refused_upload_leaves_an_audit_row(client, db_session, stepup_budget) -> None:
     user, headers = await _superadmin(db_session)
     body = _archive(b"SELECT 1;\n")
     user_id = user.id  # the endpoint rolls the shared test session back
@@ -184,7 +184,11 @@ async def test_a_refused_upload_leaves_an_audit_row(client, db_session) -> None:
         "/api/v1/backup/restore",
         headers=headers,
         files={"archive": ("spatiumddi-backup-kept.zip", body, "application/zip")},
-        data={"passphrase": "not the passphrase", "confirmation_phrase": "RESTORE-FROM-BACKUP"},
+        data={
+            "passphrase": "not the passphrase",
+            "confirmation_phrase": "RESTORE-FROM-BACKUP",
+            "stepup_password": "password123",
+        },
     )
     assert resp.status_code == 400, resp.text
     (row,) = await _rows(db_session)
@@ -200,7 +204,7 @@ async def test_a_refused_upload_leaves_an_audit_row(client, db_session) -> None:
 
 
 async def test_a_failed_destination_restore_leaves_one_without_archive_text(
-    client, db_session, monkeypatch, tmp_path
+    client, db_session, monkeypatch, tmp_path, stepup_budget
 ) -> None:
     from app.models.backup import BackupTarget
 
@@ -230,6 +234,7 @@ async def test_a_failed_destination_restore_leaves_one_without_archive_text(
             "filename": "spatiumddi-backup-kept.zip",
             "passphrase": _PASSPHRASE,
             "confirmation_phrase": "RESTORE-FROM-BACKUP",
+            "stepup_password": "password123",
         },
     )
     assert resp.status_code == 400, resp.text

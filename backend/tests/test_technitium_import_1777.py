@@ -124,3 +124,19 @@ async def test_technitium_plan_may_name_a_technitium_api_server(db_session: Any)
     await _assert_source_server(db_session, srv.id, "technitium")
     with pytest.raises(HTTPException):
         await _assert_source_server(db_session, bind.id, "technitium")
+
+
+@pytest.mark.asyncio
+async def test_preview_names_a_signed_technitium_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#6670 — ``dnssecStatus`` on the zone list."""
+    pages = [
+        [
+            _z("a.example", dnssecStatus="SignedWithNSEC"),
+            _z("b.example", dnssecStatus="Unsigned"),
+        ]
+    ]
+    _fake(monkeypatch, pages, [])
+    preview = await parse_technitium_server(api_url="http://t:5380", api_token="x")
+
+    signed = {z.name for z in preview.zones if any("DNSSEC-signed" in w for w in z.parse_warnings)}
+    assert signed == {"a.example."}

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from urllib.parse import quote
 
 import structlog
 
@@ -218,6 +219,42 @@ class AzureDNSDriver(CloudDNSDriverBase):
         return out
 
     # ── Record listing ───────────────────────────────────────────────────
+    async def zone_signed(self, server: Any, zone: dict[str, Any]) -> bool | None:
+        # ``azure-mgmt-dns`` has no DNSSEC operation, so read the zone's
+        # configuration as a generic resource. The Reader role covers it.
+        creds = self._load_credentials(server)
+        client = self._resource_client(creds)
+        resource_id = (
+            f"/subscriptions/{quote(str(creds['subscription_id']), safe='')}"
+            f"/resourceGroups/{quote(self._resource_group(creds), safe='')}"
+            f"/providers/Microsoft.Network/dnsZones/{quote(str(zone['zone_id']), safe='')}"
+            "/dnssecConfigs/default"
+        )
+
+        def _get() -> bool:
+            from azure.core.exceptions import ResourceNotFoundError  # noqa: PLC0415
+
+            try:
+                client.resources.get_by_id(resource_id, api_version="2023-07-01-preview")
+            except ResourceNotFoundError:
+                return False
+            return True
+
+        return await asyncio.to_thread(_get)
+
+    def _resource_client(self, creds: dict[str, Any]) -> Any:
+        """A ``ResourceManagementClient``, for what ``_client`` cannot read."""
+        self._validate_credentials(creds)
+        from azure.identity import ClientSecretCredential  # noqa: PLC0415
+        from azure.mgmt.resource.resources import ResourceManagementClient  # noqa: PLC0415
+
+        credential = ClientSecretCredential(
+            tenant_id=creds["tenant_id"],
+            client_id=creds["client_id"],
+            client_secret=creds["client_secret"],
+        )
+        return ResourceManagementClient(credential, creds["subscription_id"])
+
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str
     ) -> list[RecordData]:

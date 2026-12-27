@@ -910,8 +910,12 @@ scrape_configs:
     scheme: https
 ```
 
+`/metrics?business=false` answers with the process metrics only and builds
+none of the business series below. It needs the same token.
+
 The appliance console's API panel reads the scrape token from the
-chart's Secret. `PROMETHEUS_METRICS_REQUIRE_AUTH=false` serves `/metrics`
+chart's Secret, and asks with `business=false`.
+`PROMETHEUS_METRICS_REQUIRE_AUTH=false` serves `/metrics`
 to anyone again; it isn't recommended for any deployment whose web port
 or API port is reachable.
 
@@ -928,7 +932,9 @@ or API port is reachable.
 
 Rendered at scrape time by `backend/app/services/business_metrics.py`,
 cached for 15 s, and a constant number of queries per scrape however large
-the estate. The subnet and scope families come from the collectors the
+the estate. Scrapes that arrive together share one build, and the per-subnet,
+per-scope and per-pool work runs off the API's event loop, so other requests
+are not held for the length of the build on a large estate. The subnet and scope families come from the collectors the
 InfluxDB push (#889) uses (`services/influxdb/collect.py`), so both
 exporters report the same numbers: utilization is the stored
 `allocated_ips` / `total_ips` counters, and the lease gauge counts
@@ -966,7 +972,8 @@ on them is wrong.
 
 **Cardinality:** one series per live subnet, scope, dynamic pool, server or
 appliance disk per family (three per DNS server for the query rate), capped at 10,000
-series per family. There are never per-IP, per-lease or per-client labels.
+series per family. Past the cap the oldest subnets and scopes are the ones
+kept. There are never per-IP, per-lease or per-client labels.
 
 **Who sees what.** The labels carry subnet CIDRs and space, group, scope,
 pool and server names, so:
