@@ -22,7 +22,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.dns_names import canonical_record_fields, dns_form_target
+from app.core.dns_names import canonical_record_fields
 from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.models.acme import ACMEAccount
 from app.models.dns import (
@@ -405,7 +405,7 @@ async def _leave_held_names(
     stated: dict[tuple[str, str], set[str]] = {}
     for p in file_rows:
         stated.setdefault((p.name.lower(), p.record_type.upper()), set()).add(
-            dns_form_target(p.record_type, p.value).lower()
+            canonical_record_fields(p.record_type, p.value).value.lower()
         )
 
     keep: list[RecordChange] = []
@@ -415,7 +415,8 @@ async def _leave_held_names(
         if key in pools:
             why = "a DNS pool answers for this name"
         elif rows and not any(
-            dns_form_target(r.record_type, r.value).lower() in stated[key] for r in rows
+            canonical_record_fields(r.record_type, r.value).value.lower() in stated[key]
+            for r in rows
         ):
             owner = _OWNER_LABELS[managed_by(rows[0]) or "ipam"]
             why = f"{owner} keeps {', '.join(sorted(r.value for r in rows))} at this name"
@@ -465,11 +466,10 @@ async def apply_overwrite(
             name=c.name,
             fqdn=(base if c.name == "@" else f"{c.name.rstrip('.')}.{base}").lower(),
             record_type=c.record_type,
-            value=dns_form_target(c.record_type, c.value),
+            **canonical_record_fields(
+                c.record_type, c.value, c.priority, c.weight, c.port
+            )._asdict(),
             ttl=c.ttl,
-            priority=c.priority,
-            weight=c.weight,
-            port=c.port,
             import_source=source,
             imported_at=now,
         )

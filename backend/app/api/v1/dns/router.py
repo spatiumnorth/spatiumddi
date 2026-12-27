@@ -12242,7 +12242,8 @@ async def update_record(
         await _check_driver_refusals(
             [(record.record_type, changes.get("value"), changes.get("ttl"))], group_id, db
         )
-    before_name, before_value = record.name, record.value
+    before_name = record.name
+    before_value = canonical_record_fields(record.record_type, record.value).value
     before_view = record.view_id
     before_op = record_op_payload(record)
     # #2275 — moving a record between views moves its zone's placement too.
@@ -12251,10 +12252,16 @@ async def update_record(
         if zone is not None and "view_id" in changes and changes["view_id"] != before_view
         else None
     )
+    # #6749 / #6797 — a saved record is stored in the form it is served in; a
+    # row from before is brought to it by any edit. Without a new value the
+    # row is converted first, so a number this edit names is the one stored;
+    # numbers in a new value win over the fields sent beside it.
+    if "value" not in changes:
+        record.value, record.priority, record.weight, record.port = canonical_record_fields(
+            record.record_type, record.value, record.priority, record.weight, record.port
+        )
     for k, v in changes.items():
         setattr(record, k, v)
-    # #6749 — a saved record is stored in the form it is served in; a row
-    # from before is brought to it by any edit.
     record.value, record.priority, record.weight, record.port = canonical_record_fields(
         record.record_type, record.value, record.priority, record.weight, record.port
     )
@@ -12665,23 +12672,31 @@ async def _validate_scheduled_update(
         )
         if refusal is not None:
             raise HTTPException(status_code=422, detail=refusal)
+    # #6797 — judged as ``update_record`` will store it.
+    stored = canonical_record_fields(
+        record.record_type, record.value, record.priority, record.weight, record.port
+    )
+    merged = canonical_record_fields(
+        record.record_type,
+        payload.get("value", stored.value),
+        payload.get("priority", stored.priority),
+        payload.get("weight", stored.weight),
+        payload.get("port", stored.port),
+    )
     if {"priority", "weight", "port"} & set(payload):
         # #5762 — the same per-type check the immediate edit runs, on the
         # merged fields. Only when one is named, so an unrelated change does
         # not re-judge a row that predates the rule. The payload stays as sent.
         _normalize_record_struct_fields(
-            record.record_type,
-            payload.get("priority", record.priority),
-            payload.get("weight", record.weight),
-            payload.get("port", record.port),
+            record.record_type, merged.priority, merged.weight, merged.port
         )
     if "value" in payload:
         _validate_address_record_value(
             record.record_type,
-            dns_form_target(record.record_type, payload["value"]),
-            priority=payload.get("priority", record.priority),
-            weight=payload.get("weight", record.weight),
-            port=payload.get("port", record.port),
+            merged.value,
+            priority=merged.priority,
+            weight=merged.weight,
+            port=merged.port,
             origin=zone.name,
         )
     # #1378 — BIND's check-names, as the immediate edit and a scheduled create
@@ -12691,8 +12706,8 @@ async def _validate_scheduled_update(
         zone.name,
         before_name=record.name,
         after_name=payload.get("name", record.name),
-        before_value=record.value,
-        after_value=dns_form_target(record.record_type, payload.get("value", record.value)),
+        before_value=stored.value,
+        after_value=merged.value,
     )
     return payload
 
@@ -14422,7 +14437,8 @@ def _sheet_row_validator(
         name_changed = target is None or body.name.lower() != (target.name or "").lower()
         value_changed = (
             target is None
-            or body.value.strip() != dns_form_target(rtype, target.value or "").strip()
+            or body.value.strip()
+            != canonical_record_fields(rtype, target.value or "").value.strip()
         )
         try:
             prio, weight, port = _normalize_record_struct_fields(

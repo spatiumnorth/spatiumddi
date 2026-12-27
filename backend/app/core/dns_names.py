@@ -1113,6 +1113,12 @@ def dns_form_target(record_type: str, value: str) -> str:
     return f"{before}{name}{after}"
 
 
+def _inline_number(token: str) -> int | None:
+    if token.isascii() and token.isdigit() and int(token) <= 65535:
+        return int(token)
+    return None
+
+
 def canonical_record_fields(
     record_type: str,
     value: str,
@@ -1124,8 +1130,23 @@ def canonical_record_fields(
 
     The one helper every way of writing a record, and every reader of rows
     stored before it, goes through. Idempotent.
+
+    An MX or SRV value may hold its numbers (``10 mail.example.com.``, as
+    many tools print it). They move to their fields (#6797), and they win over
+    a field that says otherwise, because that is what BIND9 and PowerDNS serve
+    for such a value. Left in place they were written twice.
     """
-    return RecordFields(dns_form_target(record_type, value), priority, weight, port)
+    rtype = record_type.upper()
+    tokens = value.split()
+    if rtype == "MX" and len(tokens) == 2:
+        if (number := _inline_number(tokens[0])) is not None:
+            value, priority = tokens[1], number
+    elif rtype == "SRV" and len(tokens) == 4:
+        numbers = [_inline_number(t) for t in tokens[:3]]
+        if None not in numbers:
+            value = tokens[3]
+            priority, weight, port = numbers
+    return RecordFields(dns_form_target(rtype, value), priority, weight, port)
 
 
 def record_value_error(

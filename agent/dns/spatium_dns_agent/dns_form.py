@@ -1,4 +1,4 @@
-"""The served form of the domain name a record points at (#6749).
+"""The served form of a record's value (#6749, #6797).
 
 The control plane stores a target typed with a letter outside ASCII in its
 ``xn--`` form, but a row stored before it did reaches the bundle as typed, and
@@ -61,3 +61,19 @@ def dns_form_target(rtype: str, value: str) -> str:
     except idna.IDNAError:
         return value
     return f"{before}{name}{after}"
+
+
+def split_inline_numbers(rtype: str, value: str) -> tuple[str, dict[str, int]]:
+    """An MX / SRV value that holds its numbers (``10 mail.example.com.``), as
+    the target and the numbers. They win over the record's own fields, as in
+    the zone file BIND9 writes. Any other value comes back with no numbers.
+    The rule is that of the control plane's ``canonical_record_fields``.
+    """
+    names = {"MX": ("priority",), "SRV": ("priority", "weight", "port")}.get(rtype)
+    tokens = value.split()
+    if names is None or len(tokens) != len(names) + 1:
+        return value, {}
+    numbers = tokens[:-1]
+    if not all(t.isascii() and t.isdigit() and int(t) <= 65535 for t in numbers):
+        return value, {}
+    return tokens[-1], {n: int(t) for n, t in zip(names, numbers, strict=True)}

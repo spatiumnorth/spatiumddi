@@ -3036,6 +3036,12 @@ through `dns_form_target`, which only converts the labels that hold a letter
 outside ASCII (IDNA2008 with UTS 46). ASCII labels keep their case, and the
 final dot stays as typed, because a target without one is relative to the zone.
 
+An MX or SRV value may also arrive with its numbers in it
+(`10 mail.example.com.`). They are moved to `priority` / `weight` / `port` on
+save (#6797), and they win over a field that says otherwise, as BIND9 served
+such a value. A row stored before that is not rewritten; Export and the drivers
+read it the same way, so the numbers go out once.
+
 ### 18.1 Validate on write — never auto-mutate
 
 **The validators run on write only. Existing rows are never rewritten.**
