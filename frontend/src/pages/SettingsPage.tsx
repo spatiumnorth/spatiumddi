@@ -1286,7 +1286,7 @@ const SECTIONS: SectionDef[] = [
     title: "DHCP Lease Sync",
     group: "DHCP",
     description:
-      "Poll agentless DHCP servers (e.g. Windows DHCP, FortiGate) for active leases and mirror them into DHCP + IPAM. Additive only; expiry is handled by the existing lease cleanup sweep.",
+      "Mirrors the active leases of agentless DHCP servers (e.g. Windows DHCP, FortiGate) into DHCP + IPAM. It also removes: a lease the server no longer lists goes, with the IPAM address made from it and that address's DNS records. For a Windows server, pools and reservations that are not on the server go too, in every scope that matches a subnet.",
     keywords: [
       "dhcp",
       "lease",
@@ -1295,7 +1295,8 @@ const SECTIONS: SectionDef[] = [
       "poll",
       "ipam",
       "mirror",
-      "additive",
+      "delete",
+      "remove",
       "auto",
     ],
   },
@@ -1303,6 +1304,7 @@ const SECTIONS: SectionDef[] = [
   // ── Network ──────────────────────────────────────────────────────────
   {
     id: "network-asn",
+    module: "network.asn",
     title: "ASN Refresh",
     group: "Network",
     description:
@@ -1322,6 +1324,7 @@ const SECTIONS: SectionDef[] = [
   },
   {
     id: "network-domains",
+    module: "network.domains",
     title: "Domain Refresh",
     group: "Network",
     description:
@@ -1330,6 +1333,7 @@ const SECTIONS: SectionDef[] = [
   },
   {
     id: "network-vrf",
+    module: "network.vrf",
     title: "VRF Validation",
     group: "Network",
     description:
@@ -1371,6 +1375,7 @@ const SECTIONS: SectionDef[] = [
   // ── AI ────────────────────────────────────────────────────────────────
   {
     id: "ai-digest",
+    module: "ai.copilot",
     title: "Operator Daily Digest",
     group: "AI",
     description:
@@ -2355,7 +2360,7 @@ export function SettingsPage() {
               <>
                 <Field
                   label="Enable Lease Sync"
-                  description="Periodically poll agentless DHCP servers (e.g. Windows DHCP, FortiGate) and upsert their active leases into SpatiumDDI. Each lease also mirrors into IPAM as an auto-from-lease row when the IP lives in a known subnet. Expiry is handled by the existing lease-cleanup sweep, not here."
+                  description="Periodically poll agentless DHCP servers (e.g. Windows DHCP, FortiGate) and upsert their active leases into SpatiumDDI. Each lease also mirrors into IPAM as an auto-from-lease row when the IP lives in a known subnet. Leases the server no longer lists are removed, and so are a Windows scope's pools and reservations that are not on the server, with a reservation's address and DNS records. Expiry is handled by the existing lease-cleanup sweep, not here."
                 >
                   <Toggle
                     checked={!!values.dhcp_pull_leases_enabled}

@@ -22,6 +22,7 @@ import {
 import {
   markRestoreInFlight,
   clearRestoreInFlight,
+  settleRestoreNote,
 } from "@/lib/restoreInFlight";
 import { FormError } from "@/components/ui/form-error";
 import { StepUpSection } from "@/components/StepUpSection";
@@ -352,7 +353,7 @@ function RestoreBackupCard() {
       const stepUp = stepUpBody(password, totp);
       // Before the archive is uploaded: a refusal here costs no upload.
       await backupApi.restorePreflight(stepUp);
-      markRestoreInFlight();
+      markRestoreInFlight(secretsExcluded);
       return backupApi.restore(
         file,
         passphrase,
@@ -362,7 +363,7 @@ function RestoreBackupCard() {
       );
     },
     onSuccess: (data) => {
-      clearRestoreInFlight();
+      settleRestoreNote(data);
       setOutcome(data);
     },
     onError: (err: unknown) => {

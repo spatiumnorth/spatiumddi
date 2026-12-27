@@ -3350,6 +3350,9 @@ export interface BackupRestoreResponse {
   // Operator-actionable post-restore advisories (issue #127 Phase 4d) —
   // currently surfaces the PowerDNS DNSSEC re-sign / re-publish caveat.
   warnings?: string[];
+  /** Null when the restore did not touch the sessions, -1 when ending them
+   *  failed. */
+  sessions_ended?: number | null;
 }
 
 /** GET /backup/restore/last: the same card the POST returns, read back from
@@ -3905,6 +3908,7 @@ export const backupTargetsApi = {
         pre_restore_safety_path: string | null;
         selective?: boolean;
         restored_sections?: string[] | null;
+        sessions_ended?: number | null;
         /** Post-restore advisories, the same list the file path returns
          *  (cascade-widened tables, DNSSEC re-publish, ...). */
         warnings?: string[];

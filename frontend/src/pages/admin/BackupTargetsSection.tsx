@@ -32,6 +32,7 @@ import { useCredentialReask } from "@/hooks/useCredentialReask";
 import {
   clearRestoreInFlight,
   markRestoreInFlight,
+  settleRestoreNote,
 } from "@/lib/restoreInFlight";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { ListReadError } from "@/components/ui/list-read-error";
@@ -310,14 +311,13 @@ function TargetRow({
             {target.last_run_at && (
               <span>
                 last: {new Date(target.last_run_at).toLocaleString()}{" "}
-                {target.last_run_filename && (
+                {/* A run settled by a restore has no size (#6725). */}
+                {target.last_run_filename && target.last_run_bytes != null && (
                   <code className="font-mono">
                     (
-                    {(target.last_run_bytes ?? 0) / 1024 / 1024 < 1
+                    {target.last_run_bytes / 1024 / 1024 < 1
                       ? `${target.last_run_bytes} B`
-                      : `${((target.last_run_bytes ?? 0) / 1024 / 1024).toFixed(
-                          2,
-                        )} MB`}
+                      : `${(target.last_run_bytes / 1024 / 1024).toFixed(2)} MB`}
                     )
                   </code>
                 )}
@@ -997,7 +997,7 @@ function RestoreFromArchiveModal({
   const restoreMut = useMutation({
     mutationFn: () => {
       // A restore ends every session: leave the sign-in notice (#4676).
-      markRestoreInFlight();
+      markRestoreInFlight(secretsExcluded);
       return backupTargetsApi.restoreFromArchive(targetId, {
         filename,
         passphrase,
@@ -1006,7 +1006,10 @@ function RestoreFromArchiveModal({
         ...stepUpBody(password, totp),
       });
     },
-    onSuccess: (data) => onSuccess(data.warnings ?? []),
+    onSuccess: (data) => {
+      settleRestoreNote(data);
+      onSuccess(data.warnings ?? []);
+    },
     onError: (err: unknown) => {
       // As BackupPage: only a cut connection (no response) keeps the note.
       const status = (err as { response?: { status?: number } })?.response
