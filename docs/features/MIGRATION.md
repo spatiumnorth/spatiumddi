@@ -240,7 +240,7 @@ Three sources, all reducing to canonical `ImportedScope` +
 | A global reservation with an address | a reservation of the subnet that holds the address, when `reservations-global` is on there |
 | A DHCPv6 reservation by DUID | a reservation by DUID |
 | `relay` | the scope's **Relay agents** |
-| A class `DROP` that lists MAC addresses only, or a reservation in `DROP` | group-wide MAC blocks |
+| A class `DROP` that lists MAC addresses only, or a reservation in `DROP` | group-wide MAC blocks. A block the group has switched off or expired stays so, and the preview says that client is answered |
 
 A limit that cannot be held never widens who is served:
 
@@ -248,18 +248,27 @@ A limit that cannot be held never widens who is served:
   and the preview names the others. When the pool, its subnet and its shared
   network allow no class in common, the pool is left out.
 - A pool limited to a class with `only-in-additional-list` is left out.
-- A `DROP` class with any other rule than a list of MAC addresses leaves out
-  every pool of that family: without the rule, the clients it refuses would
-  be answered.
+- A `DROP` class with any other rule than a list of MAC addresses (a
+  `template-test` among them) leaves out every pool of that family: without
+  the rule, the clients it refuses would be served from them. The
+  reservations are still imported, so a client the rule matches is answered
+  from one. SpatiumDDI keeps the name `DROP` for its MAC blocklist, so the
+  rule cannot be stored under it.
+- A class list of more than 100 names is not read, and its pools are left out.
+- A client whose reservation is not imported was known to Kea and is unknown
+  here. The preview says so where a pool serves unknown clients only.
 - An option limited to a class (`client-classes` on the option) is left out.
   Everyone keeps the general value. A device policy's own tags, in a file
   SpatiumDDI rendered, are skipped as before.
-- An option with `never-send` is left out. `never-send` on a pool, a
-  reservation or a class cannot be held, and the preview says so.
-  Kea's manual says such an option is never sent, and the import follows it.
-  Kea 3.2.1 was seen to send `routers`, `domain-name-servers` and
-  `domain-name` all the same when they carry data, so compare those three on a
-  file that marks one.
+- An option with `never-send` is left out, whatever level states it.
+  `never-send` on a pool, a reservation or a class cannot be held, and the
+  preview says so.
+- DHCPv4 `routers`, `domain-name-servers` and `domain-name` are different:
+  Kea 3.2.1 sends them although they are marked `never-send`. It takes the
+  first entry of the most specific level and sends its data, or an empty
+  option when it has none. The import does the same: with data the option is
+  imported and the preview says so; without data it is left out, and only the
+  values of the levels above it are lost.
 - A limit to Kea's `HA_<server>` classes on a pool is not kept: a server group
   shares its pools between its servers itself.
 

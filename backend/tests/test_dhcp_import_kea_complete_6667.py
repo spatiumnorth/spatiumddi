@@ -8,7 +8,9 @@ rather than opened, and an option of one class does not become everybody's.
 from __future__ import annotations
 
 import json
+import threading
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -16,6 +18,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.dhcp_import import router as import_router
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dhcp import (
@@ -208,7 +211,8 @@ def test_never_send_takes_the_option_out_and_always_send_is_named() -> None:
         },
     )
     assert scope.options == {"ntp-servers": "192.0.2.2"}
-    assert scope.pools[0].options == {}
+    # A pool's own value of a basic option is the one Kea gives its clients.
+    assert scope.pools[0].options == {"domain-name": "b.test"}
     assert "never-send" in text and "always-send" in text
 
 
@@ -569,3 +573,213 @@ async def test_commit_blocks_the_refused_client(
     assert [str(b.mac_address) for b in await _all(db_session, DHCPMACBlock)] == [
         "02:00:00:00:00:06"
     ]
+
+
+# ── never-send as Kea 3.2.1 treats it (#6673) ────────────────────────
+
+
+def _o(name: str, data: str | None = None, **extra: Any) -> dict[str, Any]:
+    return {"name": name, **({} if data is None else {"data": data}), **extra}
+
+
+_BASIC = [("routers", "routers"), ("domain-name-servers", "dns-servers")]
+
+
+@pytest.mark.parametrize(("wire", "key"), _BASIC, ids=["routers", "dns"])
+@pytest.mark.parametrize("level", ["top", "subnet", "pool", "reservation"])
+def test_never_send_with_data_keeps_an_option_kea_sends_all_the_same(
+    wire: str, key: str, level: str
+) -> None:
+    option = _o(wire, "198.51.100.7", **{"never-send": True})
+    subnet: dict[str, Any] = {"subnet": _NET, "pools": [_pool(10, 20)]}
+    block: dict[str, Any] = {}
+    if level == "top":
+        block["option-data"] = [option]
+    elif level == "subnet":
+        subnet["option-data"] = [option]
+    elif level == "pool":
+        subnet["pools"] = [_pool(10, 20, **{"option-data": [option]})]
+    else:
+        host = {"hw-address": "02:00:00:00:00:01", "ip-address": "198.51.100.5"}
+        subnet["reservations"] = [{**host, "option-data": [option]}]
+    preview, scope, lines = _one(block, **subnet)
+    held = {
+        "top": lambda: scope.options,
+        "subnet": lambda: scope.options,
+        "pool": lambda: scope.pools[0].options,
+        "reservation": lambda: scope.reservations[0].options,
+    }[level]()
+    assert held[key] in ("198.51.100.7", ["198.51.100.7"])
+    assert "sends it all the same" in lines
+
+
+def test_the_first_entry_of_a_basic_option_answers() -> None:
+    _, scope, _ = _one(
+        **{
+            "option-data": [
+                _o("routers", "198.51.100.1"),
+                _o("routers", "198.51.100.2", **{"never-send": True}),
+                _o("routers", **{"never-send": True}),
+            ]
+        }
+    )
+    assert scope.options == {"routers": "198.51.100.1"}
+
+
+@pytest.mark.parametrize("level", ["subnet", "network"])
+def test_an_empty_never_send_shadows_only_the_levels_above(level: str) -> None:
+    block: dict[str, Any] = {"option-data": [_o("routers", "198.51.100.1")]}
+    empty = [_o("routers", **{"never-send": True})]
+    subnet: dict[str, Any] = {"subnet": _NET}
+    if level == "subnet":
+        subnet["option-data"] = empty
+        preview = _parse({**block, "subnet4": [subnet]})
+    else:
+        preview = _parse(
+            {**block, "shared-networks": [{"name": "n", "option-data": empty, "subnet4": [subnet]}]}
+        )
+    assert "routers" not in preview.scopes[0].options
+    # ... and a level below it with a value of its own still gives that value.
+    preview = _parse(
+        {
+            "option-data": [_o("routers", **{"never-send": True})],
+            "subnet4": [{"subnet": _NET, "option-data": [_o("routers", "198.51.100.9")]}],
+        }
+    )
+    assert preview.scopes[0].options == {"routers": "198.51.100.9"}
+
+
+def test_never_send_still_takes_out_any_other_option() -> None:
+    _, scope, _ = _one(
+        {"option-data": [_o("ntp-servers", "198.51.100.7", **{"never-send": True})]},
+        **{"option-data": [_o("ntp-servers", "198.51.100.8")]},
+    )
+    assert scope.options == {}
+
+
+def test_a_tagged_never_send_of_a_basic_option_is_not_everyones_value() -> None:
+    tagged = _o("routers", "198.51.100.2", **{"never-send": True, "client-classes": ["phones"]})
+    _, scope, _ = _one(
+        {"client-classes": [_PHONES]},
+        **{"option-data": [tagged, _o("routers", "198.51.100.1")]},
+    )
+    assert scope.options == {"routers": "198.51.100.1"}
+
+
+def test_dhcpv6_honours_never_send_for_its_dns_servers() -> None:
+    _, scope, _ = _one(
+        family="Dhcp6",
+        **{"option-data": [_o("dns-servers", "2001:db8::53", **{"never-send": True})]},
+    )
+    assert scope.options == {}
+
+
+# ── other limits ─────────────────────────────────────────────────────
+
+
+def test_a_class_list_too_long_to_compare_leaves_the_pool_out() -> None:
+    names = [f"c{i}" for i in range(20_000)]
+    _, scope, lines = _one(pools=[_pool(10, 20)], **{"client-classes": names})
+    assert scope.pools == []
+    assert "too long list" in lines
+
+
+@pytest.mark.parametrize(
+    "reservation",
+    [
+        {"hw-address": "02:00:00:00:00:01", "hostname": "marked"},
+        {"circuit-id": "01:02", "ip-address": "198.51.100.5"},
+    ],
+    ids=["no-address", "circuit-id"],
+)
+def test_an_unknown_clients_pool_beside_a_lost_reservation_is_named(
+    reservation: dict[str, Any],
+) -> None:
+    pools = [_pool(10, 20, **{"client-classes": ["UNKNOWN"]})]
+    _, _, lines = _one(pools=pools, reservations=[reservation])
+    assert "was known to Kea and can use them here" in lines
+    _, _, lines = _one({"reservations-global": True, "reservations": [reservation]}, pools=pools)
+    assert "is unknown here and can use them" in lines
+
+
+def test_a_drop_template_class_leaves_the_pools_out() -> None:
+    drop = {"name": "DROP", "template-test": "option[60].hex"}
+    preview, scope, lines = _one({"client-classes": [drop]}, pools=[_pool(10, 20)])
+    assert scope.pools == []
+    assert "still answered" in str(preview.client_classes[0].warning)
+
+
+def test_a_pool_of_a_template_classes_subclass_says_it_serves_nobody() -> None:
+    template = {"name": "v", "template-test": "option[60].text"}
+    pools = [_pool(10, 20, **{"client-classes": ["SPAWN_v_phone"]})]
+    _, scope, lines = _one({"client-classes": [template]}, pools=pools)
+    assert _limits(scope) == [("10", "SPAWN_v_phone")]
+    assert "no client gets an address from it" in lines
+
+
+@pytest.mark.asyncio
+async def test_the_kea_preview_parses_off_the_event_loop(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = await _estate(db_session)
+    threads: list[threading.Thread] = []
+
+    def watched(data: bytes) -> ImportPreview:
+        threads.append(threading.current_thread())
+        return parse_kea_config(data)
+
+    monkeypatch.setattr(import_router, "parse_kea_config", watched)
+    await _import(client, env, {"subnet4": [{"subnet": _NET}]})
+    assert threads and threads[0] is not threading.main_thread()
+
+
+# ── a block the group keeps switched off ─────────────────────────────
+
+
+@pytest.mark.parametrize("state", ["disabled", "expired"])
+@pytest.mark.parametrize("source", ["kea", "isc"])
+@pytest.mark.asyncio
+async def test_a_switched_off_block_is_not_promised(
+    db_session: AsyncSession, client: AsyncClient, source: str, state: str
+) -> None:
+    env = await _estate(db_session)
+    mac = "02:00:00:00:00:06"
+    past = datetime.now(UTC) - timedelta(days=1)
+    db_session.add(
+        DHCPMACBlock(
+            group_id=uuid.UUID(env["group"]),
+            mac_address=mac,
+            enabled=state != "disabled",
+            expires_at=past if state == "expired" else None,
+        )
+    )
+    await db_session.commit()
+    if source == "kea":
+        refused = {"hw-address": mac, "client-classes": ["DROP"]}
+        text = json.dumps({"Dhcp4": {"subnet4": [{"subnet": _NET, "reservations": [refused]}]}})
+    else:
+        text = (
+            "subnet 198.51.100.0 netmask 255.255.255.0 { "
+            f"host h {{ hardware ethernet {mac}; deny booting; }} }}"
+        )
+    resp = await client.post(
+        f"/api/v1/dhcp/import/{source}/preview",
+        headers=env["h"],
+        files={"file": ("dhcp.conf", text.encode(), "text/plain")},
+        data={"target_group_id": env["group"], "ipam_space_id": env["space"]},
+    )
+    assert resp.status_code == 200, resp.text
+    plan = resp.json()
+    assert [(b["mac_address"], b["kept_off"]) for b in plan["mac_blocks"]] == [(mac, True)]
+    lines = plan["warnings"] + plan["scopes"][0]["parse_warnings"]
+    scope_notes = " ".join(plan["scopes"][0]["parse_warnings"])
+    assert "that client is answered" in scope_notes, scope_notes
+    # No line promises a block without saying this client is not blocked.
+    for line in lines:
+        if "server group's MAC blocklist" in line or "imported as" in line:
+            assert f"Not for {mac}" in line, line
+
+
+def test_the_dhcpv6_default_of_a_saved_configuration_is_not_named() -> None:
+    _, _, lines = _one({"allow-address-registration": True}, family="Dhcp6")
+    assert "allow-address-registration" not in lines

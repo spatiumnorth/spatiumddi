@@ -8701,6 +8701,8 @@ export interface DHCPImportedPool {
 export interface DHCPImportedMACBlock {
   mac_address: string;
   description: string;
+  /** The group has a switched off or expired block for it, and keeps it. */
+  kept_off?: boolean;
 }
 
 export interface DHCPImportedClientClass {

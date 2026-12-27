@@ -807,6 +807,9 @@ export function PreviewPanel({
   committing: boolean;
   onReset: () => void;
 }) {
+  const macs = preview.mac_blocks ?? [];
+  const blocked = macs.filter((b) => !b.kept_off).map((b) => b.mac_address);
+  const keptOff = macs.filter((b) => b.kept_off).map((b) => b.mac_address);
   const supportedClasses = preview.client_classes.filter((c) => c.supported);
   const unsupportedClasses = preview.client_classes.filter((c) => !c.supported);
 
@@ -992,13 +995,25 @@ export function PreviewPanel({
             <div className="font-medium">
               MAC blocks ({preview.mac_blocks!.length})
             </div>
-            <p className="text-muted-foreground">
-              The file refuses to answer these clients. Commit adds them to the
-              server group&apos;s MAC blocklist.
-            </p>
-            <div className="font-mono">
-              {someAddresses(preview.mac_blocks!.map((b) => b.mac_address))}
-            </div>
+            {blocked.length > 0 && (
+              <>
+                <p className="text-muted-foreground">
+                  The file refuses to answer these clients. Commit adds them to
+                  the server group&apos;s MAC blocklist.
+                </p>
+                <div className="font-mono">{someAddresses(blocked)}</div>
+              </>
+            )}
+            {keptOff.length > 0 && (
+              <>
+                <p className="text-muted-foreground">
+                  The file refuses to answer these clients too, but the server
+                  group has a switched off or expired block for them and keeps
+                  it: they are answered.
+                </p>
+                <div className="font-mono">{someAddresses(keptOff)}</div>
+              </>
+            )}
           </div>
         )}
 

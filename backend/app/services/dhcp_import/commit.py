@@ -530,7 +530,7 @@ def drop_invalid_relays(scopes: list[ImportedScope]) -> list[str]:
             else:
                 kept[str(address)] = None
         scope.relay_addresses = list(kept)
-    return warnings
+    return bounded_lines(warnings)
 
 
 def fix_lease_times(scopes: list[ImportedScope]) -> list[str]:
@@ -2263,9 +2263,14 @@ async def _commit_client_classes(
     return created
 
 
+def _block_off(row: DHCPMACBlock) -> bool:
+    """Whether a block is switched off or expired, so blocks nothing."""
+    return not row.enabled or (row.expires_at is not None and row.expires_at <= datetime.now(UTC))
+
+
 def _block_kept_warning(row: DHCPMACBlock) -> str:
     mac = str(row.mac_address)
-    if not row.enabled or (row.expires_at is not None and row.expires_at <= datetime.now(UTC)):
+    if _block_off(row):
         return (
             f"MAC block {mac} was not imported: the server group has a block for it that is "
             "switched off or expired, and keeps it, so this client is answered. Enable it under "
@@ -2277,7 +2282,9 @@ def _block_kept_warning(row: DHCPMACBlock) -> str:
 async def describe_mac_blocks(
     db: AsyncSession, preview: ImportPreview, *, target_group_id: uuid.UUID
 ) -> list[str]:
-    """Name each block the target group already has. Read-only."""
+    """Name each block the target group already has. Changes nothing in the
+    database; a client whose block is off is marked on the preview, and the
+    notes that say it will be blocked are corrected."""
     wanted = []
     for block in preview.mac_blocks:
         try:
@@ -2291,7 +2298,54 @@ async def describe_mac_blocks(
             DHCPMACBlock.group_id == target_group_id, DHCPMACBlock.mac_address.in_(wanted)
         )
     )
-    return [_FORECAST_PREFIX + _block_kept_warning(row) for row in rows]
+    found = list(rows)
+    off = {str(row.mac_address) for row in found if _block_off(row)}
+    if off:
+        _say_not_blocked(preview, off)
+    return [_FORECAST_PREFIX + _block_kept_warning(row) for row in found]
+
+
+# What the parsers write of a client they ask a MAC block for.
+_SAYS_BLOCKED = (
+    "server group's MAC blocklist",
+    "imported as a MAC block",
+    "imported as MAC blocks",
+)
+
+
+def _say_not_blocked(preview: ImportPreview, off: set[str]) -> None:
+    """Mark the blocks in ``off``, and end each note that promises a block with
+    the clients it does not hold for."""
+    for block in preview.mac_blocks:
+        try:
+            block.kept_off = canonicalize_mac(block.mac_address) in off
+        except ValueError:
+            continue
+    exception = (
+        f" Not for {_listed(sorted(off))}: the group's block is switched off or expired and "
+        "is kept, so that client is answered."
+    )
+
+    def fixed(line: str) -> str:
+        if not any(words in line for words in _SAYS_BLOCKED):
+            return line
+        # A note about one client only: say it again, or leave it alone.
+        first = line.split(" ", 1)[0]
+        if "is refused by a reservation" in line and first != "...":
+            if first not in off:
+                return line
+            return (
+                f"{first} is refused by a reservation, but the group's block for it is "
+                "switched off or expired and is kept, so that client is answered."
+            )
+        return line.rstrip(".") + "." + exception
+
+    preview.warnings[:] = [fixed(line) for line in preview.warnings]
+    for scope in preview.scopes:
+        scope.parse_warnings[:] = [fixed(line) for line in scope.parse_warnings]
+    for cc in preview.client_classes:
+        if cc.warning:
+            cc.warning = fixed(cc.warning)
 
 
 async def _commit_mac_blocks(

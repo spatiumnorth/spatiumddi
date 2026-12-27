@@ -86,6 +86,9 @@ class ImportedMACBlock:
 
     mac_address: str
     description: str = ""
+    # The target group has a block for it that is switched off or expired, and
+    # keeps it: the commit does not block this client. Set on the preview.
+    kept_off: bool = False
 
 
 @dataclass

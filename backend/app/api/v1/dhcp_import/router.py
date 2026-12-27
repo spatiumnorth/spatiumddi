@@ -111,6 +111,7 @@ class ImportedPoolOut(BaseModel):
 class ImportedMACBlockOut(BaseModel):
     mac_address: str
     description: str = ""
+    kept_off: bool = False
 
 
 class ImportedClientClassOut(BaseModel):
@@ -678,7 +679,8 @@ async def kea_preview(
     per-scope conflict status. Side-effect-free — no DB writes."""
     data = await _read_upload(file)
     try:
-        preview = parse_kea_config(data)
+        # Off the event loop: a large file is seconds of parsing.
+        preview = await asyncio.to_thread(parse_kea_config, data)
     except KeaImportError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     await _attach_conflicts(

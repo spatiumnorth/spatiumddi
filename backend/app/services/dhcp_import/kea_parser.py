@@ -125,6 +125,7 @@ _UNMODELLED_SUBNET_KEYS = (
 # (``config-write``). At the top of the file, where these keys were never
 # named, such a value says nothing.
 _KEA_DEFAULTS: dict[str, Any] = {
+    "allow-address-registration": True,
     "authoritative": False,
     "match-client-id": True,
     "rapid-commit": False,
@@ -222,6 +223,10 @@ def _top_level_keys(block: dict[str, Any]) -> list[str]:
 def _ships_definition(code: Any) -> bool:
     return isinstance(code, int) and code in _KEA_VENDOR_OPTION_DEFS
 
+
+# Class names one ``client-classes`` list may hold. A longer one is no real
+# configuration, and comparing several of them would hold the parser for minutes.
+_MAX_CLASS_LIST = 100
 
 # Kea's valid-lifetime when a configuration sets none.
 _KEA_DEFAULT_LEASE = 7200
@@ -377,6 +382,13 @@ def _option_key(
     return kea_code_to_canonical(code, address_family=address_family)
 
 
+# The DHCPv4 options Kea answers with from the configuration even when an entry
+# says ``never-send``: ``routers``, ``domain-name-servers`` and ``domain-name``.
+# Measured on Kea 3.2.1: it takes the first entry of the most specific level and
+# sends its data, or an empty option when it has none. DHCPv6 honours the flag.
+_KEA_BASIC_V4 = frozenset({"routers", "dns-servers", "domain-name"})
+
+
 def _parse_option_data(
     raw: Any,
     *,
@@ -385,6 +397,7 @@ def _parse_option_data(
     where: str = "",
     notes: list[str] | None = None,
     never: dict[str, None] | None = None,
+    blank: dict[str, None] | None = None,
 ) -> dict[str, Any]:
     """Translate a Kea ``option-data`` list into a ``{name: value}`` map
     in SpatiumDDI's canonical vocabulary. A code SpatiumDDI has no name for
@@ -393,9 +406,13 @@ def _parse_option_data(
     What cannot be held is named in ``notes``, each line starting with
     ``where``. An option limited to a client class is not the value of everyone
     and is left out (#6673). ``never`` collects the options ``never-send``
-    keeps from clients, for the caller to take out."""
+    keeps from clients at every level, for the caller to take out, and
+    ``blank`` those this level leaves empty, which only the levels above lose."""
     notes = [] if notes is None else notes
     never = {} if never is None else never
+    blank = {} if blank is None else blank
+    # Of the basic options, those an entry has answered for at this level.
+    answered: set[str] = set()
     out: dict[str, Any] = {}
     for entry in _list(raw, f"{where}option-data", notes):
         if not isinstance(entry, dict):
@@ -419,8 +436,11 @@ def _parse_option_data(
                 "standard options only."
             )
             continue
-        # Kea ignores the classes of an entry that is never sent.
-        if entry.get("never-send") is True:
+        basic = address_family == "ipv4" and key in _KEA_BASIC_V4
+        never_send = entry.get("never-send") is True
+        # Kea ignores the classes of an entry that is never sent, except for
+        # the basic options, which it sends all the same.
+        if never_send and not basic:
             never[key] = None
             continue
         tags = entry.get("client-classes") or entry.get("client-class")
@@ -434,6 +454,19 @@ def _parse_option_data(
                     "get it."
                 )
                 continue
+        if basic and (data is not None or never_send):
+            # Kea answers with the first entry it has for one of these.
+            if key in answered:
+                continue
+            answered.add(key)
+            if never_send and data is None:
+                blank[key] = None
+                continue
+            if never_send:
+                notes.append(
+                    f"{where}'never-send' of option {_show(key)!r} is not followed: Kea 3.2.1 "
+                    "sends it all the same, so it is imported."
+                )
         if entry.get("always-send") is True:
             notes.append(
                 f"{where}'always-send' of option {_show(key)!r} is not imported: only a client "
@@ -485,7 +518,11 @@ def _limits(entry: dict[str, Any], where: str) -> list[_Limit]:
         if value in (None, "", []):
             continue
         names = [value] if isinstance(value, str) else value
-        if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        if (
+            not isinstance(names, list)
+            or len(names) > _MAX_CLASS_LIST
+            or not all(isinstance(n, str) and n for n in names)
+        ):
             names = []
         out.append(_Limit(names=names, where=where))
     return out
@@ -528,7 +565,7 @@ def _resolve_limits(
     every = list(dict.fromkeys(n for x in limits for n in x.names))
     if not usable:
         rules = "; ".join(
-            f"the {x.where} is limited to {_show(capped(x.names)) or 'an unreadable list'}"
+            f"the {x.where} is limited to {_show(capped(x.names)) or 'an unreadable or too long list'}"
             for x in limits
         )
         notes.append(
@@ -552,7 +589,11 @@ def _resolve_limits(
             f"{pool} is limited to {name!r} because the {' and the '.join(inherited)} "
             "is: a scope has no class limit of its own."
         )
-    if name not in family.classes and not is_builtin_or_generated(name):
+    # A ``SPAWN_`` class comes from a template class, whose ``template-test`` is
+    # not imported.
+    if name not in family.classes and (
+        name.startswith("SPAWN_") or not is_builtin_or_generated(name)
+    ):
         notes.append(
             f"{pool} is limited to the class {_show(name)!r}, whose rule is not imported from "
             "this file: no client gets an address from it unless the server group has a class "
@@ -667,7 +708,12 @@ def _parse_pools(
         pool.class_restriction = restriction
         held: dict[str, None] = {}
         pool.options = _parse_option_data(
-            p.get("option-data"), where=f"{name}: ", notes=notes, never=held, **family.reading
+            p.get("option-data"),
+            where=f"{name}: ",
+            notes=notes,
+            never=held,
+            blank=held,
+            **family.reading,
         )
         _note_never_below(held, name, notes)
         for key in never:
@@ -792,6 +838,7 @@ def _parse_reservation(entry: Any, *, family: _Family, never: dict[str, None]) -
         where=f"{label}: ",
         notes=out.notes,
         never=held,
+        blank=held,
         **family.reading,
     )
     _note_never_below(held, label, out.notes)
@@ -915,15 +962,20 @@ def _parse_subnet(
 
     parse_warnings: list[str] = []
     never = dict(above.never)
+    blank: dict[str, None] = {}
     # Scope options override global option-data so the imported scope
     # behaves identically without a separate group-options surface.
     scope_options = _parse_option_data(
-        entry.get("option-data"), notes=parse_warnings, never=never, **family.reading
+        entry.get("option-data"),
+        notes=parse_warnings,
+        never=never,
+        blank=blank,
+        **family.reading,
     )
-    options = {**above.options, **scope_options}
+    options = {k: v for k, v in above.options.items() if k not in blank} | scope_options
     for key in never:
         options.pop(key, None)
-    for key in never:
+    for key in [*never, *blank]:
         parse_warnings.append(
             f"'never-send' of option {_show(key)!r}: the option is left out of this scope."
         )
@@ -941,12 +993,14 @@ def _parse_subnet(
     use_global, in_subnet = _flags([*above.levels, entry])
     reservations: list[ImportedReservation] = []
     ignored: list[str] = []
+    not_kept = False
     for r in _list(entry.get("reservations"), "reservations", parse_warnings):
         read = _parse_reservation(r, family=family, never=never)
         if not in_subnet and (read.reservation or read.block):
             ignored.append(read.address or "DROP")
             continue
         parse_warnings.extend(read.notes)
+        not_kept = not_kept or (read.reservation is None and read.block is None)
         if read.block is not None:
             blocks.setdefault(read.block.mac_address, read.block)
             parse_warnings.append(
@@ -961,11 +1015,18 @@ def _parse_subnet(
             "reservations-in-subnet is off here, so Kea did not use them."
         )
 
+    unknown = _unknown_pools(pools)
+    if not_kept and unknown:
+        parse_warnings.append(
+            f"Pool(s) {capped(unknown)} serve unknown clients only. A client of a reservation "
+            "that is not imported was known to Kea and can use them here."
+        )
+
     if any("ALL" not in x.names and not _is_ha_share(x) for x in limits):
         names = list(dict.fromkeys(n for x in limits for n in x.names))
         parse_warnings.append(
             f"client-class: Kea served this subnet to the class(es) "
-            f"{_show(capped(names)) or 'of an unreadable list'} only. A scope has no such "
+            f"{_show(capped(names)) or 'of an unreadable or too long list'} only. A scope has no such "
             "limit: it is put on the pools, and a reservation here is answered whatever "
             "class its client is in."
         )
@@ -1026,6 +1087,14 @@ def _parse_subnet(
         uses_global_reservations=use_global,
         from_top=set(options) & top_keys - above.network_keys - set(scope_options),
     )
+
+
+def _unknown_pools(pools: list[ImportedPool]) -> list[str]:
+    return [
+        p.pd_prefix or f"{p.start_ip} - {p.end_ip}"
+        for p in pools
+        if p.class_restriction == "UNKNOWN"
+    ]
 
 
 class _Grouped:
@@ -1116,18 +1185,15 @@ def _place_global_reservations(
             "the address. Kea applied them in every subnet with reservations-global on; here "
             "they apply in that one."
         )
-        # Kea counts a client with a global reservation as known everywhere.
-        for subnet in subnets:
-            unknown = [
-                p.pd_prefix or f"{p.start_ip} - {p.end_ip}"
-                for p in subnet.scope.pools
-                if p.class_restriction == "UNKNOWN"
-            ]
-            if unknown and subnet.uses_global_reservations:
-                subnet.scope.parse_warnings.append(
-                    f"Pool(s) {capped(unknown)} serve unknown clients only. A client whose "
-                    "global reservation is in another scope is unknown here and can use them."
-                )
+    # Kea counts a client with a global reservation as known everywhere.
+    for subnet in subnets:
+        unknown = _unknown_pools(subnet.scope.pools)
+        if unknown and subnet.uses_global_reservations:
+            subnet.scope.parse_warnings.append(
+                f"Pool(s) {capped(unknown)} serve unknown clients only. A client whose global "
+                "reservation is in another scope, or is not imported, is unknown here and can "
+                "use them."
+            )
 
 
 def _identity(entry: Any) -> Any:
@@ -1188,6 +1254,7 @@ def _parse_client_classes(
             where=f"{who}: ",
             notes=warnings,
             never=never,
+            blank=never,
             **family.reading,
         )
         _note_never_below(never, who, warnings)
@@ -1200,11 +1267,15 @@ def _parse_client_classes(
         warning = f"Not imported: {reserved}." if reserved else None
         if name == "DROP":
             macs = _drop_macs(test, family.address_family) if test else []
+            # A template class refuses by its ``template-test``.
+            if entry.get("template-test"):
+                macs = None
             if macs is None:
                 family.drop_refuses = True
                 warning = (
                     f"{warning} Kea refuses the clients it matches, and SpatiumDDI cannot: "
-                    "the pools of this file are not imported."
+                    "the pools of this file are not imported. Its reservations are, and a "
+                    "client the rule matches is still answered from one."
                 )
             elif macs:
                 for mac in macs:
@@ -1444,15 +1515,17 @@ def parse_kea_config(data: bytes) -> ImportPreview:
                     "carry — set it up by hand after the import."
                 )
             never = dict(top_never)
+            blank: dict[str, None] = {}
             own = _parse_option_data(
                 sn.get("option-data"),
                 **family.reading,
                 where=f"{sn_who}: ",
                 notes=warnings,
                 never=never,
+                blank=blank,
             )
             above = _Above(
-                options={**global_options, **own},
+                options={k: v for k, v in global_options.items() if k not in blank} | own,
                 never=never,
                 limits=_limits(sn, "shared network"),
                 relay=_relay(sn, warnings),
