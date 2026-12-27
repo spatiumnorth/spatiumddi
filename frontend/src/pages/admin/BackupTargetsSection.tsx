@@ -306,14 +306,13 @@ function TargetRow({
             {target.last_run_at && (
               <span>
                 last: {new Date(target.last_run_at).toLocaleString()}{" "}
-                {target.last_run_filename && (
+                {/* A run settled by a restore has no size (#6725). */}
+                {target.last_run_filename && target.last_run_bytes != null && (
                   <code className="font-mono">
                     (
-                    {(target.last_run_bytes ?? 0) / 1024 / 1024 < 1
+                    {target.last_run_bytes / 1024 / 1024 < 1
                       ? `${target.last_run_bytes} B`
-                      : `${((target.last_run_bytes ?? 0) / 1024 / 1024).toFixed(
-                          2,
-                        )} MB`}
+                      : `${(target.last_run_bytes / 1024 / 1024).toFixed(2)} MB`}
                     )
                   </code>
                 )}
