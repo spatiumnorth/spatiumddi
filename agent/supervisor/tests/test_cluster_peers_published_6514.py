@@ -83,7 +83,7 @@ def test_nobody_is_evicted_while_the_list_can_be_old(
         asked.append(sorted(names))
         return [], {}
 
-    monkeypatch.setattr(hb, "_etcd_evictions", types.SimpleNamespace(tick=tick))
+    monkeypatch.setattr(hb, "_etcd_evictions", types.SimpleNamespace(tick=tick, no_member=set()))
     seed.answer.update(cluster_peer_cidrs=[MEMBER_1], evict_node_names=[M2])
     kube.status = 500
     seed.tick()
