@@ -439,6 +439,7 @@ It chains seven targets:
 | `ci-frontend-build` | `npm run build` |
 | `charts-lint` | The `Charts — Lint & Template` gate, in a helm container (see the job table below) |
 | `perf-test` | `python -m pytest perf` in a python container |
+| `mibs-check` | `scripts/mibs_check.sh` in an Alpine container: PEN + OID-tree guard, `smilint -l 6 -s` with zero findings, Net-SNMP `snmptranslate`, pysmi `mibdump` over `mibs/*.mib` (see `mibs/README.md`) |
 | `versions-check` | `python3 scripts/lint_versions.py` — asserts every pin in `versions.json` still matches the files that carry it (see §9). Stdlib-only, no container, no network |
 | `workflow-shell-check` | `python3 scripts/lint_workflow_shell.py` — refuses `$?` captured after a bare command in a workflow `run:` block, where GitHub's `bash -e` makes it dead code (see §10) |
 
@@ -459,6 +460,7 @@ triggered on push to `main` and on every pull request:
 | **Frontend — Build** (`frontend-build`) | Node 24, `npm install`, `npm run build`. |
 | **Charts — Lint & Template** (`charts-lint`) | Helm v4.3.1 + a checksum-pinned kubeconform. `helm lint --strict` all three charts at defaults and with every role / feature toggle on, `helm template` 14 value sets (umbrella: defaults, all-on, external DB + Redis, the CNPG + Sentinel HA shape, and two pod-posture shapes; appliance: defaults, all-on, the single-node full-stack shape, and the two release-bootstrap / release-supervisor shapes; metallb: defaults, all-on, BGP mode), `kubeconform -strict` against the Kubernetes 1.36 + CRD-catalog schemas (kept at the version the appliance's k3s serves — it was five minors behind until #974), and `.github/scripts/chart-no-besteffort.py` on every render (#965 — no serving container may lack CPU + memory requests or limits; init containers are exempt, they finish before the pod serves) plus `chart-toggle-coverage.py`, which fails if a template is gated on a values key none of the value sets flips, and `chart-webhooks-fail-open.py` on the MetalLB render (#1103 — its validating webhooks must be `failurePolicy: Ignore`, or the pool CRs in the same install are refused while the controller serving the webhook starts; `helm lint` and `helm template` pass either way). Rendered manifests are uploaded as the `rendered-charts` artifact. Until #966 nothing on a PR parsed the appliance chart at all; it was first read by helm during the release. `make charts-lint` runs the same script in a helm container. |
 | **Perf — Tests** (`perf-test`) | Python 3.12 + pytest, `python -m pytest perf`. Hermetic (fake sockets, no network, no appliance). Tests only — `perf/` is outside the Backend Lint scope and carries pre-existing ruff/black drift (#968). `make perf-test` reproduces it. |
+| **MIBs — Validate** (`mibs-check`) | `make mibs-check`: the SNMP MIB modules in `mibs/` pass `smilint -l 6 -s` with zero findings, load in Net-SNMP and compile with pysmi (#2149). Runs on every PR like the other jobs, ~30 s; not a required check. |
 
 Branch protection on `main` (the `protect-main` ruleset) requires every
 stable check name above — the two aggregators (`Backend — Tests`,
