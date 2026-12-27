@@ -11,6 +11,10 @@ What it cannot see: rows read by a service the tool calls, rows reached
 through a relationship attribute, and tools gated on ``authenticated``,
 ``self`` or ``superadmin`` rather than a type. Those are for review.
 
+A second rule covers the DNS and IPAM tools: each declares the REST route it
+answers for, and where that route needs EVERY one of several types (the gate is
+any-of at most), the tool's body asks for each with ``_missing_read``.
+
 When it fails:
 
 * a model missing from ``MODEL_TYPES``: add it, with the type(s) its REST
@@ -19,7 +23,9 @@ When it fails:
   inside (see ``find_firewall_objects``), then add it;
 * a tool missing from ``REVIEWED``: test the joined type inside the tool (see
   ``find_switchport``), or check that its REST equivalent answers the same
-  under the same gate, then add the entry with that reason.
+  under the same gate, then add the entry with that reason;
+* a tool missing from ``REST_TWINS``: name its route, or ``None`` if no route
+  of those maps answers the same, and check every type the route needs.
 """
 
 from __future__ import annotations
@@ -30,6 +36,8 @@ import textwrap
 from types import ModuleType
 from typing import Any
 
+from app.api.v1.dns.router import _DNS_ROUTE_TYPES
+from app.api.v1.ipam.router import _IPAM_ROUTE_TYPES
 from app.models.base import Base
 from app.services.ai.tools import REGISTRY
 
@@ -202,6 +210,105 @@ ANY_OF_REVIEWED = {
     "get_wol_schedule",
     "preview_wol_schedule_targets",
 }
+
+
+# Read tool gated on a DNS or IPAM type -> the route it answers for, in that
+# router's type map. ``None``: no route there gives the same answer.
+_TWIN_TYPES = {
+    "dns_zone",
+    "dns_record",
+    "dns_group",
+    "ip_space",
+    "ip_block",
+    "subnet",
+    "ip_address",
+}
+REST_TWINS: dict[str, str | None] = {
+    "list_dns_zones": "GET /groups/{group_id}/zones",
+    "query_dns_records": "GET /groups/{group_id}/records",
+    "list_dns_records": "GET /groups/{group_id}/records",
+    "list_dns_server_groups": "GET /groups",
+    "find_dns_servers": "GET /groups/{group_id}/servers",
+    "find_dns_secondary_health": "GET /servers/{server_id}/secondary-health",
+    "get_dns_group_memory_estimate": "GET /groups/{group_id}/memory-estimate",
+    "export_dns_zone_records": "GET /groups/{group_id}/zones/{zone_id}/export",
+    "list_dns_views": "GET /groups/{group_id}/views",
+    "find_zone_dnssec_info": "GET /groups/{group_id}/zones/{zone_id}/dnssec/info",
+    "find_dns_rate_limit_settings": "GET /groups/{group_id}/options",
+    "find_dns_zone_drift": "GET /groups/{group_id}/zones/{zone_id}/drift",
+    "list_dnssec_policies": "GET /dnssec-policies",
+    "find_dns_query_stats": None,
+    "find_zone_update_acls": "GET /groups/{group_id}/zones/{zone_id}/update-acl",
+    "find_dns_group_options": "GET /groups/{group_id}/options",
+    "find_dns_trust_anchors": "GET /groups/{group_id}/options",
+    "find_dns_encrypted_transports": "GET /groups/{group_id}/options",
+    "list_resolver_presets": "GET /forwarder-presets",
+    "find_scheduled_dns_changes": "GET /groups/{group_id}/zones/{zone_id}/scheduled-changes",
+    "find_zone_templates": "GET /zone-templates",
+    "preview_zone_template": "POST /groups/{group_id}/zones/{zone_id}/apply-template/preview",
+    "get_dns_query_rate": None,
+    "find_agents_with_config_failures": None,
+    "find_agents_with_spool_backlog": None,
+    "list_ip_spaces": "GET /spaces",
+    "list_ip_blocks": "GET /blocks",
+    "list_subnets": "GET /subnets",
+    "find_subnets_decommissioning": "GET /subnets",
+    "find_subnet_forecasts": "GET /subnets/capacity-forecast",
+    "get_subnet_summary": "GET /subnets/{subnet_id}",
+    "find_subnet_reconciliation": "GET /subnets/{subnet_id}/reconciliation",
+    "get_subnet_utilization_trend": "GET /subnets/{subnet_id}/utilization-history",
+    "find_stale_ips": "GET /reports/stale-ips",
+    "find_ip": "GET /addresses/search",
+    "find_ip_addresses": "GET /addresses/search",
+    "find_by_tag": None,
+    "count_ipam_resources": None,
+    "find_subnet_holds": None,
+    "count_subnet_holds": None,
+    "find_ip_hygiene_findings": "GET /reports/hygiene",
+    "preview_populate_ipam_from_dns": "POST /import/dns/preview",
+    "find_new_devices": None,
+    "count_new_devices": None,
+    "find_mac_allowlist": None,
+    "current_state": None,
+    "find_device_presence": None,
+    "find_top_subnets_by_utilization": None,
+    "count_devices_by_vendor": "GET /reports/vendors",
+    "find_devices_by_vendor": "GET /reports/vendors/devices",
+}
+
+
+def _types_checked(executor: Any) -> set[str]:
+    """The types the tool's body passes to ``_missing_read``."""
+    node = ast.parse(textwrap.dedent(inspect.getsource(executor)))
+    return {
+        arg.value
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "_missing_read"
+        for arg in call.args
+        if isinstance(arg, ast.Constant)
+    }
+
+
+def test_each_dns_and_ipam_tool_names_its_rest_route() -> None:
+    gated = {name for name, gate, _ in _typed_tools() if gate & _TWIN_TYPES}
+    assert gated == set(REST_TWINS)
+    routes = _DNS_ROUTE_TYPES | _IPAM_ROUTE_TYPES
+    assert [r for r in REST_TWINS.values() if r is not None and r not in routes] == []
+
+
+def test_a_tool_checks_every_type_its_rest_route_needs() -> None:
+    routes = _DNS_ROUTE_TYPES | _IPAM_ROUTE_TYPES
+    unchecked = {}
+    for name, route in REST_TWINS.items():
+        needed = set(routes[route]) if route else set()
+        if len(needed) > 1:
+            tool = REGISTRY.get(name)
+            assert tool is not None
+            if missing := needed - _types_checked(tool.executor):
+                unchecked[name] = sorted(missing)
+    assert unchecked == {}
 
 
 def _models_in(value: Any, depth: int = 0) -> set[str]:

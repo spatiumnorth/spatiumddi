@@ -395,7 +395,8 @@ the zone DNSSEC / update-ACL tools `dns_zone`, and the record tools
 (`query_dns_records`, `list_dns_records`) `dns_record`. A tool whose REST
 twin needs several types checks each of them: `export_dns_zone_records` needs
 `dns_zone` and `dns_record`, `find_dns_zone_drift` all three, and
-`find_zone_update_acls` `dns_zone` and `dns_group`. The DNS server traffic chart
+`find_zone_update_acls` and `find_dns_secondary_health` `dns_zone` and
+`dns_group`. The DNS server traffic chart
 (`/metrics/dns/timeseries`) needs `read` on `dns_group`, and tag search shows
 zones to a `dns_zone` reader and records to a `dns_record` reader.
 

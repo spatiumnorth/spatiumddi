@@ -107,8 +107,9 @@ def _missing_read(user: User, *types: str) -> dict[str, Any] | None:
 
     A tool's ``permission`` declaration is any-of, so a tool whose REST twin
     needs several DNS types (#3073: the zone export needs ``dns_zone`` and
-    ``dns_record``, drift also ``dns_group`` for its per-server rows) declares
-    one and checks the rest here, with the same function the REST gate uses.
+    ``dns_record``, drift also ``dns_group`` for its per-server rows, the
+    update ACL and the secondaries' health ``dns_zone`` and ``dns_group``)
+    declares one and checks the rest here, with the same function the REST gate uses.
     """
     # Lazy: ``app.core.permissions`` must not load on the tool-registry
     # import path (see ``tool_permission_allows``).
@@ -489,6 +490,9 @@ async def find_dns_secondary_health(
 ) -> list[dict[str, Any]]:
     from app.services.dns.secondary_health import load_health  # noqa: PLC0415
 
+    # As both REST routes: a row names the zone and one of the group's servers.
+    if (denied := _missing_read(user, "dns_zone", "dns_group")) is not None:
+        return [denied]
     try:
         zone_id = uuid.UUID(args.zone_id) if args.zone_id else None
         server_id = uuid.UUID(args.server_id) if args.server_id else None

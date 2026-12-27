@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -13,13 +14,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.appliance import ApplianceCertificate
 from app.models.asn import ASN
 from app.models.circuit import Circuit
-from app.models.dns import DNSServerGroup, DNSServerOptions
+from app.models.dns import (
+    DNSSecondaryZoneState,
+    DNSServer,
+    DNSServerGroup,
+    DNSServerOptions,
+    DNSZone,
+)
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.multicast import MulticastDomain, MulticastGroup
 from app.models.overlay import OverlayNetwork, OverlaySite
 from app.models.ownership import Provider, Site
 from app.models.vrf import VRF
 from app.services.ai.tools import REGISTRY
+from app.services.ai.tools.base import ToolPermissionDenied
 from tests.row_gate_helpers import builtin, make_user, read, set_modules
 
 
@@ -240,3 +248,40 @@ async def test_encrypted_transports_certificate_name(
     out = await REGISTRY.call("find_dns_encrypted_transports", {}, db=db_session, user=user)
     assert out["groups"][0]["tls_certificate_name"] == ("cert-marker" if extra else None)
     assert out.get("withheld") == (None if extra else ["certificate_store"])
+
+
+@pytest.mark.parametrize(
+    ("types", "answered"),
+    [
+        (("dns_zone",), False),
+        (("dns_group",), False),
+        (("dns_zone", "dns_group"), True),
+        ((), True),  # superadmin
+    ],
+    ids=["zone-only", "group-only", "both", "superadmin"],
+)
+async def test_secondary_health_needs_zone_and_group(
+    db_session: AsyncSession, types: tuple[str, ...], answered: bool
+) -> None:
+    group = DNSServerGroup(name=f"g-{uuid.uuid4().hex[:6]}")
+    db_session.add(group)
+    await db_session.flush()
+    server = DNSServer(group_id=group.id, name="SECMARK", driver="bind9", host="192.0.2.53")
+    zone = DNSZone(group_id=group.id, name="health.example.", zone_type="primary")
+    db_session.add_all([server, zone])
+    await db_session.flush()
+    db_session.add(
+        DNSSecondaryZoneState(server_id=server.id, zone_id=zone.id, reported_at=datetime.now(UTC))
+    )
+    await db_session.commit()
+    user, _ = await make_user(
+        db_session, *[{"action": "read", "resource_type": t} for t in types], superadmin=not types
+    )
+    if types == ("dns_group",):  # the tool's gate already refuses
+        with pytest.raises(ToolPermissionDenied):
+            await REGISTRY.call("find_dns_secondary_health", {}, db=db_session, user=user)
+        return
+    out = await REGISTRY.call("find_dns_secondary_health", {}, db=db_session, user=user)
+    assert ("SECMARK" in json.dumps(out, default=str)) is answered
+    if not answered:
+        assert "permission denied" in out[0]["error"]
