@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dhcp import DHCPScope, DHCPServerGroup
+from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from tests.test_self_service_requests import (
     MODULE,
@@ -296,3 +297,82 @@ async def test_reprovision_does_not_pick_a_gateway_with_no_row(db_session: Async
     subnet = Subnet(gateway="10.9.9.1")
     scope = DHCPScope()
     assert "10.9.9.1" in await _taken_addresses(db_session, scope, subnet)
+
+
+async def _zone(db: AsyncSession, subnet: Subnet) -> DNSZone:
+    group = DNSServerGroup(name=f"dns-{uuid.uuid4().hex[:6]}")
+    db.add(group)
+    await db.flush()
+    zone = DNSZone(group_id=group.id, name="lan.example.", zone_type="primary", kind="forward")
+    db.add(zone)
+    await db.flush()
+    subnet.dns_inherit_settings = False
+    subnet.dns_group_ids = [str(group.id)]
+    subnet.dns_zone_id = str(zone.id)
+    await db.commit()
+    return zone
+
+
+async def _alias(client, headers, db: AsyncSession, subnet: Subnet, ip: str) -> uuid.UUID:
+    row = await _row(db, subnet, ip)
+    assert row is not None
+    r = await client.post(
+        f"/api/v1/ipam/addresses/{row.id}/aliases",
+        headers=headers,
+        json={"name": "www", "record_type": "CNAME"},
+    )
+    assert r.status_code == 201, r.text
+    return row.id
+
+
+async def _live_aliases(db: AsyncSession, ip_id: uuid.UUID) -> list[str]:
+    rows = await db.scalars(
+        select(DNSRecord)
+        .where(DNSRecord.ip_address_id == ip_id, DNSRecord.ip_alias.is_(True))
+        .execution_options(populate_existing=True)
+    )
+    return [r.name for r in rows]
+
+
+@pytest.mark.asyncio
+async def test_the_delete_previews_leave_out_aliases_that_stay_with_the_earlier_host(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, scope, subnet = await _estate(db_session)
+    await _zone(db_session, subnet)
+    r = await _create(client, headers, scope, HOST, force=True)
+    assert r.status_code == 201, r.text
+    static_id = r.json()["id"]
+    ip_id = await _alias(client, headers, db_session, subnet, HOST)
+
+    r = await client.get(f"/api/v1/dhcp/statics/{static_id}/delete-preview", headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"alias_count": 0, "aliases": []}
+    r = await client.get(f"/api/v1/dhcp/scopes/{scope.id}/delete-preview", headers=headers)
+    assert r.json() == {"alias_count": 0}, r.text
+
+    r = await client.delete(f"/api/v1/dhcp/statics/{static_id}", headers=headers)
+    assert r.status_code == 204, r.text
+    assert _state(await _row(db_session, subnet, HOST))[:2] == ("allocated", "db-primary")
+    assert await _live_aliases(db_session, ip_id) == ["www"]
+
+
+@pytest.mark.asyncio
+async def test_an_address_of_the_reservations_own_still_lists_its_aliases(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, scope, subnet = await _estate(db_session)
+    await _zone(db_session, subnet)
+    r = await _create(client, headers, scope, FREE)
+    assert r.status_code == 201, r.text
+    static_id = r.json()["id"]
+    ip_id = await _alias(client, headers, db_session, subnet, FREE)
+
+    r = await client.get(f"/api/v1/dhcp/statics/{static_id}/delete-preview", headers=headers)
+    assert r.json()["alias_count"] == 1, r.text
+    r = await client.get(f"/api/v1/dhcp/scopes/{scope.id}/delete-preview", headers=headers)
+    assert r.json() == {"alias_count": 1}, r.text
+
+    r = await client.delete(f"/api/v1/dhcp/statics/{static_id}", headers=headers)
+    assert r.status_code == 204, r.text
+    assert await _live_aliases(db_session, ip_id) == []
