@@ -63,6 +63,7 @@ async def _token(db: AsyncSession) -> dict[str, str]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("backup_confirmed")
 @pytest.mark.parametrize(("expression", "words"), _REFUSED)
 async def test_api_answers_422_not_500(
     client: AsyncClient, db_session: AsyncSession, tmp_path: Path, expression: str, words: str
