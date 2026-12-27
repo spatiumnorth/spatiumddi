@@ -23,7 +23,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
-from app.models.dhcp import DHCPPool, DHCPScope, DHCPServerGroup
+from app.core.agent_wake import dhcp_server_channel
+from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPServerGroup
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.unifi import UnifiController
 from app.services import lock_order
@@ -39,7 +40,7 @@ from app.services.meraki.reconcile import reconcile_org
 from app.services.opnsense.reconcile import reconcile_router
 from app.services.panos.client import _PANInterface
 from app.services.panos.reconcile import reconcile_firewall as panos_reconcile
-from app.services.proxmox.client import _ProxmoxNetworkIface
+from app.services.proxmox.client import _ProxmoxNetworkIface, _ProxmoxNicDef
 from app.services.proxmox.reconcile import reconcile_node
 from app.services.unifi.client import _UnifiClient, _UnifiNetwork
 from app.services.unifi.reconcile import reconcile_controller
@@ -223,7 +224,9 @@ async def test_unifi_grown_network_resizes_the_subnet(
         assert grown.tags == {"owner": "facilities"}
     else:
         assert (await db.get(DHCPScope, scope_id)).subnet_id == sid
-    assert not summary.warnings
+    [said] = summary.warnings
+    assert "192.168.30.0/24 was resized to 192.168.30.0/23" in said
+    assert await _warning_rows(db, m.id) == [said]
     resized = (
         await db.execute(
             select(AuditLog).where(AuditLog.resource_id == str(sid), AuditLog.action == "resize")
@@ -239,7 +242,9 @@ async def test_unifi_grown_network_resizes_the_subnet(
     for _ in range(2):
         again = await m.sync(db, LARGE, [*CLIENTS, "192.168.31.9"])
         assert again.subnets_created == again.subnets_deleted == 0
+        assert not again.warnings
         assert list(await _subnets(db, m.space_id)) == ["192.168.30.0/23"]
+    assert len(await _warning_rows(db, m.id)) == 1
 
 
 @pytest.mark.asyncio
@@ -408,21 +413,290 @@ async def test_unifi_refused_resize_says_why(db_session: AsyncSession) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unifi_network_over_a_released_subnet_is_not_created(
+async def test_unifi_network_over_a_released_subnet_is_created_with_a_warning(
     db_session: AsyncSession,
 ) -> None:
-    """The network was away for a sync, so its subnet was handed back, and it
-    comes back larger."""
+    """The network was away for a sync, so its subnet was handed back (as
+    1.1.0 and 1.1.1 also did for a resized one), and it comes back larger. The
+    kept subnet is nobody's now, so the network is mirrored over it, and the
+    sync says so once. A further change of size does the same."""
     db = db_session
     m = await Unifi.make(db)
     await m.sync(db, SMALL, ["192.168.30.2"])
     await _note(db, m.space_id, "192.168.30.2", "keep")
     await m.sync(db, {})
 
+    summary = await m.sync(db, LARGE, ["192.168.31.7"])
+
+    assert sorted(await _subnets(db, m.space_id)) == ["192.168.30.0/23", "192.168.30.0/24"]
+    [warning] = summary.warnings
+    assert "192.168.30.0/23 overlaps subnet(s) 192.168.30.0/24" in warning
+    assert "offered twice" in warning
+    assert not (await m.sync(db, LARGE, ["192.168.31.7"])).warnings
+    assert [w for w in await _warning_rows(db, m.id) if "overlaps" in w] == [warning]
+
+    # Nothing written into the new one: it is replaced, and the warning is new.
+    summary = await m.sync(db, {"iot": ("192.168.30.1/22", 30)}, ["192.168.31.7"])
+    assert sorted(await _subnets(db, m.space_id)) == ["192.168.28.0/22", "192.168.30.0/24"]
+    assert any("192.168.28.0/22 overlaps" in w for w in summary.warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_new_network_over_a_hand_made_subnet_is_created_and_says_so_once(
+    db_session: AsyncSession,
+) -> None:
+    db = db_session
+    m = await Unifi.make(db)
+    block = IPBlock(space_id=m.space_id, network="10.0.0.0/8", name="site")
+    db.add(block)
+    await db.flush()
+    db.add(
+        Subnet(
+            space_id=m.space_id,
+            block_id=block.id,
+            network="10.6.1.0/24",
+            name="mine",
+            total_ips=254,
+        )
+    )
+    await db.commit()
+    wide = {"lab": ("10.6.0.1/23", 6)}
+
+    first = await m.sync(db, wide, ["10.6.0.2"])
+
+    assert sorted(await _subnets(db, m.space_id)) == ["10.6.0.0/23", "10.6.1.0/24"]
+    [warning] = first.warnings
+    assert "10.6.0.0/23 overlaps subnet(s) 10.6.1.0/24" in warning
+    for _ in range(2):
+        assert not (await m.sync(db, wide, ["10.6.0.2"])).warnings
+    assert len(await _warning_rows(db, m.id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_many_networks_over_one_hand_made_subnet_warn_once(db_session: AsyncSession) -> None:
+    db = db_session
+    m = await Unifi.make(db)
+    block = IPBlock(space_id=m.space_id, network="10.0.0.0/8", name="site")
+    db.add(block)
+    await db.flush()
+    db.add(
+        Subnet(
+            space_id=m.space_id,
+            block_id=block.id,
+            network="10.6.0.0/16",
+            name="mine",
+            total_ips=65534,
+        )
+    )
+    await db.commit()
+    nets = {f"n{i}": (f"10.6.{i}.1/24", 100 + i) for i in range(12)}
+
+    summary = await m.sync(db, nets)
+
+    assert len(await _subnets(db, m.space_id)) == 13
+    [warning] = summary.warnings
+    assert "and 4 more overlaps subnet(s) 10.6.0.0/16" in warning
+    assert await _warning_rows(db, m.id) == [warning]
+
+
+@pytest.mark.asyncio
+async def test_untouched_subnet_grows_over_a_hand_made_one_as_before(
+    db_session: AsyncSession,
+) -> None:
+    """Nothing of the operator's on the mirrored subnet: nothing of this
+    target's is kept, so the network is followed, with the warning."""
+    db = db_session
+    m = await Unifi.make(db)
+    await m.sync(db, SMALL, ["192.168.30.2"])
+    block_id = (await _subnets(db, m.space_id))["192.168.30.0/24"].block_id
+    db.add(
+        Subnet(
+            space_id=m.space_id,
+            block_id=block_id,
+            network="192.168.31.0/24",
+            name="mine",
+            total_ips=254,
+        )
+    )
+    await db.commit()
+
     summary = await m.sync(db, LARGE, ["192.168.30.2"])
 
-    assert list(await _subnets(db, m.space_id)) == ["192.168.30.0/24"]
-    assert any("192.168.30.0/23" in w for w in summary.warnings)
+    assert sorted(await _subnets(db, m.space_id)) == ["192.168.30.0/23", "192.168.31.0/24"]
+    [warning] = summary.warnings
+    assert "overlaps subnet(s) 192.168.31.0/24" in warning
+
+
+@pytest.mark.asyncio
+async def test_two_integrations_with_overlapping_ranges_are_both_mirrored(
+    db_session: AsyncSession,
+) -> None:
+    db = db_session
+    space = await docker_t._make_space(db)
+    one = await docker_t._make_host(db, space)
+    two = await docker_t._make_host(db, space)
+    await db.commit()
+
+    async def sync(host: Any, cidr: str) -> Any:
+        await db.refresh(host)
+        gateway = str(ipaddress.ip_network(cidr).network_address + 1)
+        with docker_t._patch_client(docker_t._engine([("lan", cidr, gateway)], [])):
+            summary = await reconcile_host(db, host)
+        assert summary.ok, summary.error
+        return summary
+
+    await sync(one, "172.30.30.0/24")
+    said = await sync(two, "172.30.0.0/16")
+
+    assert sorted(await _subnets(db, space.id)) == ["172.30.0.0/16", "172.30.30.0/24"]
+    [warning] = said.warnings
+    assert "172.30.0.0/16 overlaps subnet(s) 172.30.30.0/24" in warning
+    for host, cidr in ((one, "172.30.30.0/24"), (two, "172.30.0.0/16")):
+        assert not (await sync(host, cidr)).warnings
+
+
+@pytest.mark.asyncio
+async def test_partial_cloud_pull_makes_no_subnet_over_one_it_cannot_retire(
+    db_session: AsyncSession,
+) -> None:
+    """A scope failed, so nothing is deleted on this pass: a grown network must
+    not be made over its old subnet meanwhile."""
+    db = db_session
+    space = await cloud_t._make_space(db)
+    endpoint = await cloud_t._make_endpoint(db, space)
+    await db.commit()
+    space_id = space.id
+
+    async def sync(prefix: str, failed: tuple[str, ...] = ()) -> Any:
+        await db.refresh(endpoint)
+        inventory = CloudInventory(
+            account_id="1",
+            subnets=[
+                CloudSubnet(
+                    id="s",
+                    name="app",
+                    network_id="vpc",
+                    cidr=f"172.30.30.0/{prefix}",
+                    region="us-east-1",
+                )
+            ],
+            failed_scopes=list(failed),
+        )
+        with cloud_t._patch_connector(cloud_t._FakeConnector(inventory=inventory)):
+            summary = await reconcile_endpoint(db, endpoint)
+        assert summary.ok, summary.error
+        return summary
+
+    await sync("24")
+    said = await sync("23", ("eu-west-1",))
+    assert list(await _subnets(db, space_id)) == ["172.30.30.0/24"]
+    assert any("could not read all of the source" in w for w in said.warnings)
+
+    await sync("23")
+    assert list(await _subnets(db, space_id)) == ["172.30.30.0/23"]
+
+
+@pytest.mark.asyncio
+async def test_a_resize_by_a_sync_wakes_the_dhcp_server(db_session: AsyncSession) -> None:
+    """A sync runs in a worker, outside a request's wake collector."""
+    db = db_session
+    m = await Unifi.make(db)
+    await m.sync(db, SMALL, ["192.168.30.2"])
+    scope_id = await _scope(db, (await _subnets(db, m.space_id))["192.168.30.0/24"].id)
+    scope = await db.get(DHCPScope, scope_id)
+    server = DHCPServer(
+        name=f"kea-{uuid.uuid4().hex[:6]}",
+        driver="kea",
+        host="192.0.2.20",
+        server_group_id=scope.group_id,
+    )
+    db.add(server)
+    await db.commit()
+    woken: list[str] = []
+
+    async def publish(*channels: str) -> None:
+        woken.extend(channels)
+
+    with patch("app.core.agent_wake.publish_wake", new=publish):
+        await m.sync(db, LARGE, ["192.168.30.2"])
+
+    assert dhcp_server_channel(server.id) in woken
+
+
+@pytest.mark.asyncio
+async def test_a_subnet_resized_while_the_sync_waited_is_not_reported(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A person resized it first: the sync did not, and says nothing."""
+    db = db_session
+    m = await Unifi.make(db)
+    await m.sync(db, SMALL, ["192.168.30.2"])
+    await _note(db, m.space_id, "192.168.30.2", "keep")
+    sid = (await _subnets(db, m.space_id))["192.168.30.0/24"].id
+    real = lock_order.lock_ipam_restructure
+
+    async def resized_meanwhile(session: AsyncSession, **kwargs: Any) -> None:
+        async with conftest._TestSessionLocal() as other:
+            row = await other.get(Subnet, sid)
+            row.network = "192.168.30.0/23"
+            await other.commit()
+        await real(session, **kwargs)
+
+    monkeypatch.setattr(lock_order, "lock_ipam_restructure", resized_meanwhile)
+    summary = await m.sync(db, LARGE, ["192.168.30.2"])
+
+    assert list(await _subnets(db, m.space_id)) == ["192.168.30.0/23"]
+    assert not summary.warnings
+
+
+@pytest.mark.asyncio
+async def test_proxmox_guessed_range_is_not_resized_to(db_session: AsyncSession) -> None:
+    """A /24 guessed from guest addresses is no reason to widen a /25 for good."""
+    db = db_session
+    space = await pve_t._make_space(db)
+    node = await pve_t._make_node(db, space, infer_vnet_subnets=True)
+    await db.commit()
+    space_id = space.id
+
+    async def sync(static: str | None) -> Any:
+        await db.refresh(node)
+        guest = pve_t._ProxmoxGuest(
+            kind="qemu",
+            vmid=100,
+            node="pve01",
+            name="vm",
+            status="running",
+            agent_enabled=True,
+            nics=[
+                _ProxmoxNicDef(
+                    slot="net0",
+                    mac="BC:24:11:00:00:01",
+                    bridge="v1",
+                    vlan_tag=None,
+                    static_cidr=static,
+                    static_gateway=None,
+                )
+            ],
+            runtime_ips_by_mac={} if static else {"bc:24:11:00:00:01": ["172.30.30.5"]},
+        )
+        fake = pve_t._FakeClient(
+            sdn_vnets=[pve_t._ProxmoxSDNVnet(vnet="v1", zone="z", alias=None, tag=None)],
+            qemu={"pve01": [guest]},
+        )
+        with pve_t._patch_client(fake):
+            summary = await reconcile_node(db, node)
+        assert summary.ok, summary.error
+        return summary
+
+    await sync("172.30.30.5/25")
+    old = (await _subnets(db, space_id))["172.30.30.0/25"]
+    old.tags = {"owner": "facilities"}
+    await db.commit()
+
+    said = await sync(None)
+
+    assert list(await _subnets(db, space_id)) == ["172.30.30.0/25"]
+    assert any("only a guess" in w for w in said.warnings), said.warnings
 
 
 @pytest.mark.asyncio

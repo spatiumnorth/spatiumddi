@@ -254,6 +254,10 @@ async def _recompute_subnet_utilization(db: AsyncSession, subnet_id: Any) -> Non
 # ── Desired state computation ────────────────────────────────────────
 
 
+#: ``_infer_vnet_from_guests``'s source for a /24 guessed from runtime addresses.
+_GUESSED = "runtime_ip_guess_24"
+
+
 def _infer_vnet_from_guests(
     vnet: _ProxmoxSDNVnet,
     guests: list[Any],
@@ -321,7 +325,7 @@ def _infer_vnet_from_guests(
             tallies[key] = tallies.get(key, 0) + 1
         if tallies:
             winner = sorted(tallies.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
-            return (winner, None, "runtime_ip_guess_24")
+            return (winner, None, _GUESSED)
 
     return None
 
@@ -423,7 +427,7 @@ def _compute_desired(
             if vnet.alias:
                 desc_bits.append(f"alias {vnet.alias}")
             desc_bits.append(f"CIDR inferred from {source}")
-            if source == "runtime_ip_guess_24":
+            if source == _GUESSED:
                 logger.warning(
                     "proxmox_vnet_cidr_guessed",
                     vnet=vnet.vnet,
@@ -555,6 +559,14 @@ async def _apply_blocks_and_subnets(
         [d.network for d in desired_subnets]
         + [str(s.network) for s in owned if _vnet_sticky(s, desired_subnets, sdn_vnets)],
         summary=summary,
+        # A VNet range guessed from guest addresses, and, while a guest could
+        # not be read, any range taken from the guests, is nothing to resize to.
+        unsure=[
+            d.network
+            for d in desired_subnets
+            if _GUESSED in d.description
+            or (summary.unreadable_guests and "CIDR inferred from" in d.description)
+        ],
     )
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
     desired_subnets = await claim_mirror_subnets(  # #6273
@@ -1211,6 +1223,9 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
         node, all_networks, all_guests, sdn_subnets, sdn_vnets
     )
 
+    summary.unreadable_guests = len(unreadable_guests)
+    summary.unreadable_nodes = len(unreadable_nodes)
+
     # #1559 — when a whole node was not read, its bridge networks are
     # unknown too, so the subnet absence-delete (whose cascade would
     # sweep the node's guest addresses with it) is unsafe as well.
@@ -1229,8 +1244,6 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
     # read was incomplete, skip the address pass entirely (creates AND
     # deletes) rather than absence-deleting rows for guests that never
     # went anywhere. They converge again on the next healthy pass.
-    summary.unreadable_guests = len(unreadable_guests)
-    summary.unreadable_nodes = len(unreadable_nodes)
     if unreadable_guests or unreadable_nodes:
         summary.warnings.append(
             "incomplete guest read "
