@@ -8860,6 +8860,7 @@ export interface DHCPImportScopeConflict {
   overwrite_removes?: string[];
   overwrite_keeps?: string[];
   overwrite_frees?: string[];
+  overwrite_returns?: string[];
   /** What Overwrite changes on the scope, and what of it stays. */
   overwrite_changes?: string[];
   overwrite_settings_kept?: string[];
@@ -8896,6 +8897,7 @@ export interface DHCPImportCommitScope {
   addresses_kept?: string[];
   addresses_freed?: string[];
   addresses_removed?: string[];
+  addresses_returned?: string[];
   pools_removed?: number;
   reservations_removed?: number;
   is_active?: boolean | null;

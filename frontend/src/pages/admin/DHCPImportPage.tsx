@@ -1121,6 +1121,7 @@ function overwriteEffect(conflict?: DHCPImportScopeConflict): string[] {
   const removes = conflict?.overwrite_removes ?? [];
   const keeps = conflict?.overwrite_keeps ?? [];
   const frees = conflict?.overwrite_frees ?? [];
+  const returns = conflict?.overwrite_returns ?? [];
   const lines: string[] = (conflict?.overwrite_changes ?? []).map(
     (change) => `Overwrite changes: ${change}`,
   );
@@ -1128,6 +1129,11 @@ function overwriteEffect(conflict?: DHCPImportScopeConflict): string[] {
   if (removes.length > 0) {
     lines.push(
       `Overwrite deletes ${removes.length} reservation IP ${pluralize(removes.length, "address", "addresses")}, with the DNS records published for them: ${someAddresses(removes)}.`,
+    );
+  }
+  if (returns.length > 0) {
+    lines.push(
+      `Overwrite gives back ${returns.length} IP ${pluralize(returns.length, "address", "addresses")} that a reservation had taken over, to what IPAM had before (the earlier host, or the subnet's gateway, network or broadcast address): ${someAddresses(returns)}.`,
     );
   }
   if (keeps.length > 0) {
@@ -1259,6 +1265,18 @@ export function CommitResultPanel({
                           "addresses",
                         )}
                         : {someAddresses(s.addresses_kept!)}
+                      </div>
+                    )}
+                    {(s.addresses_returned?.length ?? 0) > 0 && (
+                      <div className="mt-1 max-w-md font-sans text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                        Gave back {s.addresses_returned!.length} IP{" "}
+                        {pluralize(
+                          s.addresses_returned!.length,
+                          "address",
+                          "addresses",
+                        )}{" "}
+                        to what IPAM had before the reservation:{" "}
+                        {someAddresses(s.addresses_returned!)}
                       </div>
                     )}
                     {s.action_taken === "overwrote" && (
