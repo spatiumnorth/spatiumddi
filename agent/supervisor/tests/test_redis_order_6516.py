@@ -122,7 +122,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
 
 def _pass() -> list[tuple[str, dict]]:
     log = Log()
-    redis_order.give_first_copy_its_node(log, NOW)
+    redis_order.give_waiting_copies_a_node(log, NOW)
     return log.lines
 
 
@@ -221,7 +221,7 @@ _ROOT = pathlib.Path(__file__).resolve().parents[3]
 def test_the_main_loop_runs_it_without_a_heartbeat() -> None:
     src = (_ROOT / "agent/supervisor/spatium_supervisor/__main__.py").read_text()
     loop = src[src.index("while not stop:") :]
-    assert loop.index("redis_order.give_first_copy_its_node(log)") < loop.index("heartbeat_once(")
+    assert loop.index("redis_order.give_waiting_copies_a_node(log)") < loop.index("heartbeat_once(")
 
 
 def test_the_chart_labels_the_pods_so() -> None:

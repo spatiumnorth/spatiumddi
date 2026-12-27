@@ -1042,6 +1042,69 @@ others follow. The supervisor gives the first one its node back
 
 ---
 
+## Redis stays at two of three copies after a Replace
+
+Appliance only (#6719). Every node is `Ready` and the replacement has long joined, but
+the `redis` row on **Cluster → Overview** reads 2/3, and one copy waits for a node:
+
+```bash
+kubectl -n spatium get pods -o wide -l app.kubernetes.io/component=redis
+# one of the three is Pending, and one node has none
+```
+
+**How it comes to this.** A node runs one copy, and a copy's volume stays on the node
+where it was made. After a **Replace** the lost member's copy waits for a node without
+one. The other member is that for a few seconds when it reboots before the replacement
+is in. Then the volumes of two copies are on it. It runs one of them, and the other one
+can go to no other node.
+
+Redis works with two copies. But if the node with the master is lost then, the one copy
+that is left can not become the master, and no background job runs until that node is
+back.
+
+**What the supervisor does.** Once a node without a copy has been `Ready` for a minute, it
+asks the Sentinels of the copies that run which one is the master. When most of them name
+one of these copies, it deletes the volume claim of the copy that waits
+(`supervisor.redis.waiting_copy_gets_a_free_node` in its log). The copy gets a new one,
+starts on that node and fetches the data from the master. While no node is free it changes
+nothing.
+
+**When the copy that waits was the master itself,** the others first have to choose another
+one, which takes from some seconds to a few minutes. Until then its volume stays
+(`supervisor.redis.no_master_yet`): with a new one it would start as an empty master, and
+the others would copy that. The supervisor asks again every half minute.
+
+After 10 minutes without a master it logs `supervisor.redis.no_master_chosen`. Do not wait
+longer then. A Sentinel that started while the master was away knows no copy that it could
+choose, and when all of them did (the other copies were restarted too), this never ends.
+Delete the pods of the copies that run, all of them in one command:
+
+```bash
+kubectl -n spatium delete pod spatium-control-spatiumddi-redis-0 spatium-control-spatiumddi-redis-1
+```
+
+`redis-0` looks for a master for a minute, finds none, and starts as the master with the data
+that it has. The others follow it.
+
+**On a release before the fix,** do the same by hand, with the replacement `Ready`. First ask
+which copy is the master:
+
+```bash
+kubectl -n spatium exec spatium-control-spatiumddi-redis-0 -c sentinel -- \
+  redis-cli -p 26379 sentinel get-master-addr-by-name mymaster
+```
+
+If that names a copy that runs, give the one that is `Pending` a new volume. Never do this for
+`redis-0`:
+
+```bash
+N=spatium-control-spatiumddi-redis-2     # the one that is Pending
+kubectl -n spatium delete pvc data-$N --wait=false
+kubectl -n spatium delete pod $N
+```
+
+---
+
 ## Restarting the appliance's firewall
 
 Appliance only. `systemctl reload nftables` reads `/etc/nftables.conf` and its drop-ins again, and

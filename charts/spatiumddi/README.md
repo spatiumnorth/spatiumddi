@@ -625,7 +625,8 @@ kubectl -n spatiumddi delete pod <release>-redis-<ordinal>
 ```
 
 Clusters whose replicas were already spread one-per-node upgrade with no
-action. This does not apply to `redis.kind: standalone`.
+action. This does not apply to `redis.kind: standalone`. On the SpatiumDDI
+appliance the supervisor does it by itself once a node is free (#6719).
 
 ### The same step for CloudNativePG, if you set `podAntiAffinityType: required`
 
