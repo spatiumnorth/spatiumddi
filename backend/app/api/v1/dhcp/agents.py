@@ -80,6 +80,7 @@ from app.services.agents.instance_ownership import (
     refuse_registration,
 )
 from app.services.agents.memory_status import apply_reported_memory
+from app.services.agents.metric_samples import add_counters
 from app.services.agents.server_gone import refresh_agent_server
 from app.services.agents.spool_status import apply_reported_spool
 from app.services.appliance.lldp import lldp_bundle
@@ -3566,7 +3567,7 @@ async def agent_metrics(
         db, server_id=server.id, batch_id=body.batch_id, stream="dhcp.metrics"
     ):
         return duplicate_response()
-    values = {
+    counters: dict[str, int | None] = {
         "discover": max(0, body.discover),
         "offer": max(0, body.offer),
         "request": max(0, body.request),
@@ -3575,32 +3576,17 @@ async def agent_metrics(
         "decline": max(0, body.decline),
         "release": max(0, body.release),
         "inform": max(0, body.inform),
-    }
-    # #980 — nullable, so kept out of ``values``: None must be stored as NULL
-    # (not measured) and must not be clamped to 0 by the max() above.
-    nullable_values = {
+        # #980: nullable. None must be stored as NULL (not measured) and must
+        # not be clamped to 0 by the max() above. UNKNOWN + n = n: one poll
+        # failing to measure does not erase what its neighbour in the same
+        # bucket did measure. Only two unmeasured polls leave it unmeasured.
         "receive_drop": None if body.receive_drop is None else max(0, body.receive_drop),
         "socket_drop": None if body.socket_drop is None else max(0, body.socket_drop),
         "queue_evicted": None if body.queue_evicted is None else max(0, body.queue_evicted),
     }
-    existing = await db.get(DHCPMetricSample, (server.id, body.bucket_at))
-    if existing is None:
-        db.add(
-            DHCPMetricSample(
-                server_id=server.id, bucket_at=body.bucket_at, **values, **nullable_values
-            )
-        )
-    else:
-        for k, v in values.items():
-            setattr(existing, k, getattr(existing, k, 0) + v)
-        for k, v in nullable_values.items():
-            prior = getattr(existing, k, None)
-            # UNKNOWN + n = n: one poll failing to measure does not erase
-            # what its neighbour in the same bucket did measure. Only two
-            # unmeasured polls leave the bucket unmeasured.
-            if v is None:
-                continue
-            setattr(existing, k, v if prior is None else prior + v)
+    await add_counters(
+        db, DHCPMetricSample, server_id=server.id, bucket_at=body.bucket_at, counters=counters
+    )
     await db.commit()
     return {"status": "ok", "duplicate": False}
 
