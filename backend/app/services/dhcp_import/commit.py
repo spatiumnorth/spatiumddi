@@ -2006,9 +2006,10 @@ async def _commit_one_scope(
         )
         # What the old reservations had taken over passes with the address
         # (#6488): read while they are still there.
-        for p in overwrite.plan:
-            if p.row.id in overwrite.taken and (record := await takeover_record(db, p.row)):
-                records[overwrite.taken[p.row.id]] = record
+        for planned in overwrite.plan:
+            row_id = planned.row.id
+            if row_id in overwrite.taken and (record := await takeover_record(db, planned.row)):
+                records[overwrite.taken[row_id]] = record
         overwrote = True
 
     # What a pool or reservation the file states again had and no source has a
