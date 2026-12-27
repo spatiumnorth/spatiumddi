@@ -7,8 +7,9 @@ says nothing about them, and REST may refuse the same caller. This walks each
 typed tool's own body, the helpers and tables of its module included, and
 compares the models it names with the gate.
 
-What it cannot see: rows read by a service the tool calls. Those are for
-review.
+What it cannot see: rows read by a service the tool calls, rows reached
+through a relationship attribute, and tools gated on ``authenticated``,
+``self`` or ``superadmin`` rather than a type. Those are for review.
 
 When it fails:
 
@@ -118,8 +119,10 @@ MODEL_TYPES: dict[str, tuple[str, ...]] = {
 _DNS_ZONE_NAME = {"dns_zone"}  # the name of the zone the rows belong to
 REVIEWED: dict[str, set[str]] = {
     # The joined type is tested inside the tool.
+    "count_e911_unbound_voice_subnets": {"subnet"},
     "count_multicast_groups_by_vrf": {"vrf"},
     "export_dns_zone_records": _DNS_ZONE_NAME,
+    "find_dns_encrypted_transports": {"certificate_store"},
     "find_agents_with_config_failures": {"bgp_lg_peer"},
     "find_by_tag": {
         "circuit",
@@ -164,11 +167,6 @@ REVIEWED: dict[str, set[str]] = {
     "list_ip_spaces": {"subnet"},
     "list_subnets": {"ip_block", "ip_space"},
     "preview_zone_template": _DNS_ZONE_NAME,
-    # Meant: the listener's certificate is named to a DNS group reader.
-    "find_dns_encrypted_transports": {"certificate_store"},
-    # The tool exists to list voice subnets to an E911 reader, whose routes
-    # spell subnet ranges too (#4060).
-    "count_e911_unbound_voice_subnets": {"subnet"},
 }
 
 # Reviewed and meant, where the walk below cannot see the joined rows.
@@ -229,6 +227,9 @@ def _models_read(executor: Any) -> set[str]:
         node = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
         assert isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
         for statement in node.body:  # the body only: not the annotations
+            # A model imported here under another name is still that model.
+            for imported in (n for n in ast.walk(statement) if isinstance(n, ast.ImportFrom)):
+                found |= {a.name for a in imported.names if a.name in _MODELS}
             for name in (n.id for n in ast.walk(statement) if isinstance(n, ast.Name)):
                 if name in _MODELS:
                     found.add(name)
@@ -286,3 +287,13 @@ def test_the_walk_sees_a_join_and_a_module_table() -> None:
     models = {name: found for name, _, found in _typed_tools()}
     assert {"IPAddress", "Subnet", "NetworkDevice"} <= models["find_switchport"]
     assert {"DNSZone", "IPAddress"} <= models["find_by_tag"]
+
+
+async def _reads_under_another_name() -> object:
+    from app.models.ipam import IPAddress as Row
+
+    return Row
+
+
+def test_the_walk_sees_a_model_imported_under_another_name() -> None:
+    assert _models_read(_reads_under_another_name) == {"IPAddress"}

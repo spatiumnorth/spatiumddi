@@ -304,7 +304,7 @@ class ListVRFsArgs(BaseModel):
         "carries name, description, route_distinguisher, import / "
         "export route-targets, and optional ASN + customer linkage. "
         "Use for questions about RDs, RT lists, or which VRF a "
-        "subnet belongs to."
+        "subnet belongs to. Filtering by AS number needs read on ASNs."
     ),
     args_model=ListVRFsArgs,
     category="network",
@@ -312,6 +312,8 @@ class ListVRFsArgs(BaseModel):
 async def list_vrfs(
     db: AsyncSession, user: User, args: ListVRFsArgs
 ) -> list[dict[str, Any]] | dict[str, Any]:
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
     stmt = select(VRF)
     if args.search:
         like = f"%{args.search.lower()}%"
@@ -327,13 +329,19 @@ async def list_vrfs(
             # Allow passing an AS number: resolve to UUID first.
             try:
                 row = await _asn_by_number(db, int(args.asn_id))
-                u = row.id if row else None
+                # The gate is read on VRFs; which ASN a number is needs read
+                # on ASNs, as their routes. A refused one answers like an unknown one.
+                if row and user_has_permission(user, "read", "manage_asns"):
+                    u = row.id
             except ValueError:
                 pass
         if u is None:
             return {
                 "error": f"No ASN matched {args.asn_id!r}.",
-                "hint": "Call list_asns or pass a valid AS number / UUID.",
+                "hint": (
+                    "Call list_asns or pass a valid AS number / UUID. An AS "
+                    "number is matched only for a caller who may read ASNs."
+                ),
             }
         stmt = stmt.where(VRF.asn_id == u)
     stmt = stmt.order_by(VRF.name.asc()).limit(args.limit)

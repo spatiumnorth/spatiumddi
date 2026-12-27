@@ -395,19 +395,18 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
         if space_uuid is not None:
             ip_q = ip_q.where(Subnet.space_id == space_uuid)
         # The gate is read on network devices. An IPAM row's MAC is shown only
-        # to a caller who may read the address or its subnet, as over REST.
+        # to a caller who may read every address or the row's subnet, as over
+        # REST, where a grant on one address alone opens no route.
         # Flagged from the caller's grants alone, so it says nothing about
         # whether IPAM holds this address.
-        if not any(user_has_permission(user, "read", t) for t in ("ip_address", "subnet")):
+        reads_addresses = user_has_permission(user, "read", "ip_address")
+        if not (reads_addresses or user_has_permission(user, "read", "subnet")):
             left_out = {"withheld": ["ip_address"]}
         ip_rows = [
             (row, sp)
             for row, sp in (await db.execute(ip_q)).all()
             if row.mac_address is not None
-            and (
-                user_has_permission(user, "read", "ip_address", row.id)
-                or user_has_permission(user, "read", "subnet", row.subnet_id)
-            )
+            and (reads_addresses or user_has_permission(user, "read", "subnet", row.subnet_id))
         ]
         ipam_macs = {_normalize_mac(str(row.mac_address)) for row, _ in ip_rows}
         if len(ipam_macs) > 1:

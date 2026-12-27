@@ -1,4 +1,4 @@
-"""Three tools name rows of a type their gate does not: each tests that type
+"""Tools that name rows of a type their gate does not: each tests that type
 inside, keeps the counts and says what it left out."""
 
 from __future__ import annotations
@@ -10,7 +10,10 @@ from typing import Any
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.appliance import ApplianceCertificate
+from app.models.asn import ASN
 from app.models.circuit import Circuit
+from app.models.dns import DNSServerGroup, DNSServerOptions
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.multicast import MulticastDomain, MulticastGroup
 from app.models.overlay import OverlayNetwork, OverlaySite
@@ -114,7 +117,8 @@ async def test_find_switchport_ipam_mac(db_session: AsyncSession, who: str) -> N
         user=user,
     )
     text = json.dumps(out)
-    if who == "devices-only":
+    # A grant on one address opens no REST route to it, so it opens none here.
+    if who in ("devices-only", "one-address"):
         assert "02:fd:00:00:00:09" not in text
         assert out["withheld"] == ["ip_address"]
     else:
@@ -154,3 +158,85 @@ async def test_count_multicast_groups_by_vrf_names(
     assert row["group_count"] == 1
     assert row["vrf_name"] == ("vrf-marker" if vrf_reader else None)
     assert row.get("withheld") == (None if vrf_reader else ["vrf"])
+
+
+@pytest.mark.parametrize("asn_reader", [False, True], ids=["vrf-only", "with-asns"])
+async def test_list_vrfs_as_number_filter(db_session: AsyncSession, asn_reader: bool) -> None:
+    """A caller without read on ASNs cannot learn which AS number a VRF has."""
+    asn = ASN(number=65001, name="a", kind="private")
+    db_session.add(asn)
+    await db_session.flush()
+    db_session.add(VRF(name="vrf-marker", asn_id=asn.id))
+    await set_modules(db_session, network__vrf=True)
+    perms = [read("vrf"), *([read("manage_asns")] if asn_reader else [])]
+    user, _ = await make_user(db_session, *perms)
+    held = await REGISTRY.call("list_vrfs", {"asn_id": "65001"}, db=db_session, user=user)
+    unknown = await REGISTRY.call("list_vrfs", {"asn_id": "65002"}, db=db_session, user=user)
+    assert unknown["error"] == "No ASN matched '65002'."
+    if asn_reader:
+        assert [v["name"] for v in held] == ["vrf-marker"]
+    else:
+        assert held == {**unknown, "error": "No ASN matched '65001'."}
+    # By id, as the REST list filters, the VRF reader is answered.
+    by_id = await REGISTRY.call("list_vrfs", {"asn_id": str(asn.id)}, db=db_session, user=user)
+    assert [v["name"] for v in by_id] == ["vrf-marker"]
+
+
+@pytest.mark.parametrize("who", ["e911-only", "one-subnet", "Viewer"])
+async def test_unbound_voice_subnets_listed_to_their_readers(
+    db_session: AsyncSession, who: str
+) -> None:
+    """The counts cover every voice subnet; the list only readable ones."""
+    space = IPSpace(name="sp-voice")
+    db_session.add(space)
+    await db_session.flush()
+    block = IPBlock(space_id=space.id, network="10.70.0.0/16", name="b")
+    db_session.add(block)
+    await db_session.flush()
+    subnets = [
+        Subnet(
+            space_id=space.id,
+            block_id=block.id,
+            network=f"10.70.{n}.0/24",
+            name=f"voice-{n}",
+            subnet_role="voice",
+        )
+        for n in (1, 2)
+    ]
+    db_session.add_all(subnets)
+    await set_modules(db_session, network__e911=True)
+    perms = [read("e911_location")]
+    if who == "one-subnet":
+        perms.append(read("subnet", subnets[1].id))
+    elif who == "Viewer":
+        perms = builtin(who)
+    user, _ = await make_user(db_session, *perms)
+    out = await REGISTRY.call("count_e911_unbound_voice_subnets", {}, db=db_session, user=user)
+    assert (out["voice_subnets"], out["unbound"]) == (2, 2)
+    listed = {"e911-only": [], "one-subnet": ["voice-2"]}.get(who, ["voice-1", "voice-2"])
+    assert sorted(s["name"] for s in out["subnets"]) == listed
+    assert out.get("withheld") == (None if who == "Viewer" else ["subnet"])
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [None, "certificate_store", "appliance"],
+    ids=["group-only", "cert-store", "appliance"],
+)
+async def test_encrypted_transports_certificate_name(
+    db_session: AsyncSession, extra: str | None
+) -> None:
+    cert = ApplianceCertificate(
+        name="cert-marker", source="uploaded", key_encrypted=b"x", subject_cn="dns.example.test"
+    )
+    group = DNSServerGroup(name="grp-dot")
+    db_session.add_all([cert, group])
+    await db_session.flush()
+    db_session.add(
+        DNSServerOptions(group_id=group.id, dot_enabled=True, tls_certificate_id=cert.id)
+    )
+    await db_session.commit()
+    user, _ = await make_user(db_session, read("dns_group"), *([read(extra)] if extra else []))
+    out = await REGISTRY.call("find_dns_encrypted_transports", {}, db=db_session, user=user)
+    assert out["groups"][0]["tls_certificate_name"] == ("cert-marker" if extra else None)
+    assert out.get("withheld") == (None if extra else ["certificate_store"])
