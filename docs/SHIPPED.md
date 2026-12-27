@@ -1079,7 +1079,7 @@ Mirrors CLAUDE.md's three mixed sections:
     webhook channels (off by default). Write tools follow a
     two-phase preview / apply contract: model proposes via
     `propose_*` returning a planned `proposed_change`
-    envelope, operator clicks Apply in the chat drawer,
+    envelope, operator clicks Approve in the chat drawer,
     frontend sends `apply_change` follow-up that hits the
     real CRUD endpoint. Three pilot tools:
     `propose_create_ip`, `propose_update_ip_status`,

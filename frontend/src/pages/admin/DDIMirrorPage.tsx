@@ -166,7 +166,7 @@ export function DDIMirrorPage() {
         </div>
       </div>
 
-      <div className="flex-1 space-y-4 overflow-auto p-6">
+      <div className="flex-1 space-y-4 overflow-auto p-6 pb-24">
         <div className="rounded-lg border">
           {targets.length === 0 ? (
             <div className="p-8 text-center text-sm text-muted-foreground">

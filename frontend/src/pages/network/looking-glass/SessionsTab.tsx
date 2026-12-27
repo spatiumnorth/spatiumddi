@@ -21,6 +21,7 @@ import { cn, zebraBodyCls } from "@/lib/utils";
 import { pollUnlessRefused } from "@/lib/refusal";
 import { Modal } from "@/components/ui/modal";
 import { changedFields } from "@/hooks/useFreshRow";
+import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { Field, errMsg, humanDuration, humanTime, inputCls } from "../_shared";
@@ -376,6 +377,19 @@ export function PeerFormModal({
   const [description, setDescription] = useState(existing?.description ?? "");
   const [err, setErr] = useState<string | null>(null);
 
+  // The stored password goes with the neighbor and collector it was entered
+  // for: moving either asks for it again.
+  const reask = useCredentialReask(
+    { peerAddress: peerAddress.trim(), collectorId },
+    existing && {
+      peerAddress: existing.peer_address,
+      collectorId: existing.collector_id,
+    },
+    () => setMd5Password(""),
+  );
+  const mustEnterMd5 =
+    reask.asks(existing?.md5_password_set) && !clearMd5 && !md5Password;
+
   // The collector list can still be loading the first time the modal opens
   // (the header's Add-Peer button only disables once we know for sure it's
   // empty) — default to the first one once it lands, if nothing is picked.
@@ -685,6 +699,7 @@ export function PeerFormModal({
               ? `TCP-MD5 password${existing?.md5_password_set ? " (currently set)" : ""}`
               : "TCP-MD5 password (optional)"
           }
+          hint={mustEnterMd5 ? reask.hint : undefined}
         >
           <input
             className={inputCls}
@@ -692,10 +707,13 @@ export function PeerFormModal({
             autoComplete="new-password"
             value={md5Password}
             onChange={(e) => setMd5Password(e.target.value)}
+            required={mustEnterMd5}
             placeholder={
-              isEdit && existing?.md5_password_set
-                ? "•••••• (unchanged)"
-                : undefined
+              mustEnterMd5
+                ? reask.placeholder
+                : isEdit && existing?.md5_password_set
+                  ? "•••••• (unchanged)"
+                  : undefined
             }
             disabled={clearMd5}
           />
@@ -757,7 +775,7 @@ export function PeerFormModal({
           <HeaderButton
             variant="primary"
             onClick={handleSubmit}
-            disabled={pending}
+            disabled={pending || mustEnterMd5}
           >
             {pending ? "Saving…" : isEdit ? "Save changes" : "Add peer"}
           </HeaderButton>

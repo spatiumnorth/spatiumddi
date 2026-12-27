@@ -75,7 +75,10 @@ onto a version it does not run yet hears of the hold before its reboot,
 because a fresh boot can apply the chart before its first heartbeat's reply.
 Nothing is stored: the hold ends with the first heartbeat after every member
 reports one version. The bootstrap and control charts are not pinned on this
-path; the seed's own boot moves them, which is why the seed goes last.
+path; the seed's own boot moves them, which is why the seed goes last. A member
+that is off then, or not upgraded yet, does not have the new images. The
+supervisors of the upgraded nodes see to it that its supervisor runs on the image
+it has, so that Fleet can upgrade it (``left_behind_supervisor``, #6607).
 
 Everything here is a no-op off k3s (no ServiceAccount) and for a run of
 fewer than two nodes, which has no mixed-version window.

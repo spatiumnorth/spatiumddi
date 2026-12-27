@@ -157,6 +157,10 @@ def test_old_tag_is_replaced_and_chart_follows(tmp_path):
     assert patched["spec"]["valuesContent"] == yaml.safe_dump(
         want, default_flow_style=False, sort_keys=False
     )
+    # #6605: and the policy and the flag that the supervisor applies, so helm's first
+    # run of this release already has them
+    assert patched["spec"]["failurePolicy"] == "retry"
+    assert patched["spec"]["forceConflicts"] is True
 
 
 def test_rollback_writes_the_older_tag(tmp_path):

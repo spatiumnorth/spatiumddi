@@ -131,6 +131,15 @@ function Field({
   );
 }
 
+/** Under the text box of a banner that is on and has nothing to show (#6592). */
+function BannerNeedsText({ children }: { children: React.ReactNode }) {
+  return (
+    <p role="status" className="text-xs text-amber-600 dark:text-amber-400">
+      {children}
+    </p>
+  );
+}
+
 type SectionId =
   | "branding"
   | "data-retention"
@@ -1569,8 +1578,9 @@ export function SettingsPage() {
     if (!defaults) return true;
     for (const k of SECTION_FIELDS[activeId]) {
       if (!(k in defaults)) continue;
-      const current = values[k];
+      // A list that was never set reads as null: it is the empty list (#6594).
       const def = defaults[k];
+      const current = values[k] ?? (Array.isArray(def) ? [] : values[k]);
       if (Array.isArray(def) && Array.isArray(current)) {
         if (
           def.length !== current.length ||
@@ -1907,14 +1917,26 @@ export function SettingsPage() {
                   label="Banner text"
                   description="Plain text; line breaks are preserved."
                 >
-                  <textarea
-                    value={values.login_banner_text ?? ""}
-                    onChange={(e) => set("login_banner_text", e.target.value)}
-                    rows={4}
-                    maxLength={8000}
-                    disabled={!isSuperadmin || !values.login_banner_enabled}
-                    className={cn(inputCls, "w-72 font-mono text-xs")}
-                  />
+                  <div className="flex w-72 max-w-full flex-col gap-1">
+                    <textarea
+                      value={values.login_banner_text ?? ""}
+                      onChange={(e) => set("login_banner_text", e.target.value)}
+                      rows={4}
+                      maxLength={8000}
+                      disabled={!isSuperadmin || !values.login_banner_enabled}
+                      className={cn(inputCls, "w-full font-mono text-xs")}
+                    />
+                    {values.login_banner_enabled &&
+                      !values.login_banner_text?.trim() && (
+                        <BannerNeedsText>
+                          A banner needs a text. With this box empty the sign-in
+                          page shows no banner
+                          {values.login_banner_require_ack &&
+                            " and asks for no acknowledgement"}
+                          .
+                        </BannerNeedsText>
+                      )}
+                  </div>
                 </Field>
                 <Field
                   label="Require acknowledgement"
@@ -1939,14 +1961,23 @@ export function SettingsPage() {
                   />
                 </Field>
                 <Field label="Banner text">
-                  <input
-                    value={values.env_banner_text ?? ""}
-                    onChange={(e) => set("env_banner_text", e.target.value)}
-                    placeholder="DEVELOPMENT — not production"
-                    maxLength={200}
-                    disabled={!isSuperadmin || !values.env_banner_enabled}
-                    className={cn(inputCls, "w-72")}
-                  />
+                  <div className="flex w-72 max-w-full flex-col gap-1">
+                    <input
+                      value={values.env_banner_text ?? ""}
+                      onChange={(e) => set("env_banner_text", e.target.value)}
+                      placeholder="DEVELOPMENT — not production"
+                      maxLength={200}
+                      disabled={!isSuperadmin || !values.env_banner_enabled}
+                      className={cn(inputCls, "w-full")}
+                    />
+                    {values.env_banner_enabled &&
+                      !values.env_banner_text?.trim() && (
+                        <BannerNeedsText>
+                          A banner needs a text. With this box empty no strip is
+                          shown.
+                        </BannerNeedsText>
+                      )}
+                  </div>
                 </Field>
                 <Field
                   label="Position"

@@ -123,6 +123,8 @@ rules:
     verbs: ["get", "list", "delete", "create", "patch"]
   - apiGroups: [""]
     resources: ["pods"]
+    # #6607: the patch of left_behind_supervisor only ever sets the image of a
+    # supervisor's pod, on a node that does not have the newest one.
     # #2132 — patch: the seed supervisor re-clones a CloudNativePG instance
     # that loops on WAL it can never get (a former primary whose pg_rewind
     # needs an archive the appliance does not have, or a standby whose slot

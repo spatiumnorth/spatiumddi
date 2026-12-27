@@ -51,6 +51,19 @@ Four HelmChart CRs make up an appliance. Firstboot writes up to three of them in
 
 Firstboot also stages `spatium-appliance-tls.yaml` (the Web UI certificate Secret) beside them; it is a plain manifest, not a HelmChart.
 
+**A change that helm cannot apply leaves the pods as they are (#6605).** k3s runs helm for each release. By its own default it answers a refused run by uninstalling the release and installing it again, which stopped every DNS and DHCP server of a cluster in the same second. All four run under `failurePolicy: retry` instead: helm tries a refused change again until it goes through. A run is refused for one of two reasons:
+
+- **A field set by hand.** After a `kubectl patch` or `kubectl edit` the field belongs to kubectl. Helm takes a field that the chart sets back with the chart's next change (`forceConflicts`), so put a value that should stay into the release's HelmChartConfig. Not on `spatium-control`, where the seed sizes the database cluster by hand (#1313): there the change waits until the field has the chart's value again. What the chart does not set stays as it is, a rollout restart for example.
+- **A value Kubernetes does not accept,** a memory request above the limit for example. The pods go on with what they had, and a corrected value is applied by itself. Until then helm tries again about every ten seconds, which keeps one node's CPU busier than usual. The Web UI does not show a refused change. This does. It prints `deployed`, or `failed` and the reason (MetalLB's release is in the namespace `metallb-system`):
+
+  ```sh
+  kubectl -n spatium get secrets -l owner=helm,name=spatiumddi-appliance \
+    --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].data.release}' \
+    | base64 -d | base64 -d | gunzip | jq -r '.info.status, .info.description'
+  ```
+
+One kind of failure ends the tries: on a release that is `failed` already, helm fails before it has written a new revision, because a template does not render or the API server does not answer at that moment. k3s takes that run for done, and helm tries again only when the chart or its values change. The pods run on here too.
+
 ### Why k3s
 
 The pre-#183 docker-compose path fought us on three things every operator-facing release ran into:
@@ -840,6 +853,11 @@ state on its heartbeat:
   | `spatium-metallb` | `metallb.enabled`, `metallb.ipPool.addresses`, `metallb.frrk8s.external`, `metallb.bgp.enabled` / `.peers` / `.advertisements` (Network & Host → MetalLB) |
   | `spatiumddi-appliance` | `dns.useMetalLBVIP`, `dns.vip`, `dhcpKea.relayVIP` (MetalLB → Advanced) |
 
+  `failurePolicy`, which stands beside the values, is first boot's. On every
+  boot of a node that is not a joined member it is set to `retry` again, on all
+  four releases, also when an operator has put `abort` or `reinstall` there
+  (`spatium-control` since #2826, the other three since #6605).
+
   `image.tag` on `spatium-control` is written by the backend's chart bump,
   not the supervisor, and the supervisor's merge leaves it alone. Lists are
   owned whole (`tolerations`, `peers`, `addresses`): a merge replaces a list,
@@ -975,7 +993,10 @@ The host starts each runner from a `.path` unit watching its trigger file. A
 file written while systemd is in a `daemon-reload` is missed by that watch, so
 `spatiumddi-trigger-rearm.timer` looks every 20 s for a trigger at least 30 s old
 whose runner has not been started since it was written, and starts it (#6253). A
-trigger left by an earlier boot is not started.
+trigger left by an earlier boot is not started. When the `.path` unit itself has
+failed, the timer starts that again as well (#6610): systemd leaves a failed one
+down until the next boot. Such a change takes up to a minute to arrive, the next
+one arrives at once again. A unit that was stopped, disabled or masked stays off.
 
 A demote is refused (409) while any control-plane member is unhealthy — no
 heartbeat for 90 s, or a k8s Node that is NotReady or missing — and the
@@ -987,6 +1008,11 @@ in `leaving` until the node comes back to run its leave (use Replace for a
 node that never will). The check exists because the leaving node removes its
 member through its own etcd, whose view of the other members can be stale:
 with a member powered off, that removal can cost the survivors their quorum.
+
+A demote also moves the Redis master first when it runs on a node that leaves
+(#1860): Sentinel hands it to a node that stays while every Sentinel is still up
+to agree. That takes about ten seconds. If the master is not on a node that stays
+after 30 seconds, the demote is refused (409) and nothing has changed.
 
 Once a multi-node control plane exists, the **Control plane** table
 surfaces a dismissible amber banner prompting the operator to configure a
@@ -1608,7 +1634,11 @@ with a DNS VIP configured that is two helm upgrades, the first moving named
 back onto hostNetwork and the second moving it off again. Only if the CR is
 absent (`kubectl -n kube-system get helmchartconfig spatiumddi-appliance`
 answers NotFound) is creating it with `kubectl apply` and only the
-`dnsBind9` block fine; the supervisor adds its keys beside it. Two things
+`dnsBind9` block fine; the supervisor adds its keys beside it. Give it
+`failurePolicy: retry` beside `valuesContent`: without one it takes k3s's
+default, which overrides the chart's until the next boot (#6605). Keep a
+request at or below its limit, or Kubernetes refuses the change and named goes
+on as it was (["HelmChart CRs"](#helmchart-crs) says how to see that). Two things
 the supervisor's merge does not keep: a value you set for one of its three
 keys (the supervisor's wins), and YAML comments, which are dropped the next
 time it has to change one of its keys and rewrites the document.
@@ -1640,6 +1670,19 @@ scans count on it:
 on the appliance its budget is 4096 entries, elsewhere 512
 ([IPAM.md](../features/IPAM.md#ip-discovery)). If you lower the limits on a node,
 set `IPAM_SWEEP_NEIGHBOUR_BUDGET` to half of the new `gc_thresh3` or less.
+
+### inotify instances (#6610)
+
+An inotify instance is an open file watcher. Linux allows a user 128 of them, and
+all of root's processes on a node share one count. A node needs about 80 for
+itself: systemd for its `.path` units, k3s, and containerd for each container.
+Each container log that somebody follows takes one more, and the local console
+follows those of the control plane's pods: the nodes of a three-node cluster held
+117, 128 and 105 at rest. With none left, systemd cannot watch a trigger file
+again after its runner ended, and the next change of that setting does not reach
+the node. The image raises the limit to 8192 (`fs.inotify.max_user_instances` in
+`/etc/sysctl.d/60-spatium-inotify.conf`). An open instance costs less than 1 KiB
+of memory, the limit itself nothing.
 
 ### What is deliberately not set
 
@@ -2012,7 +2055,7 @@ Four MCP tools surface the fleet to the Operator Copilot (superadmin-gated):
 
 - `find_pending_appliances` — read-only list of pending pairings + advertised capabilities.
 - `find_appliance_fleet` — full state across the fleet with filters (state / role / tag key:value).
-- `propose_approve_appliance` — apply-gated write proposal. The operator clicks Apply in the chat drawer to actually sign the cert.
+- `propose_approve_appliance` — apply-gated write proposal. The operator clicks Approve in the chat drawer to actually sign the cert.
 - `propose_assign_role` — apply-gated write proposal for role + group assignment.
 
 ### Superseded issues
@@ -4896,6 +4939,50 @@ from Fleet. Nothing pins the
 bootstrap and control charts on this path, and the seed's own boot
 renders them from its new slot: upgrade the members first and the seed
 last, or use the Rolling Upgrade, which holds those too.
+
+**A member that was off while the others were upgraded (#6607).** The seed's
+boot into the new release gives every supervisor the new image. A member that
+was switched off comes back on its old release, which does not have that image,
+and the pod never pulls it. The supervisors of the upgraded nodes see that its
+supervisor waits (`ErrImageNeverPull`), and after a minute they set the image of
+that pod to the newest older one the node has. The node reports to Fleet
+again, and **Schedule OS upgrade** works on its row as on any other. The log of
+an upgraded node's supervisor says `supervisor.left_behind.older_image_set`. As
+soon as the member's upgrade has brought the new image, the pod is replaced by
+one with that image. The same happens to every member when the seed is upgraded
+first. All their supervisors are then replaced at once: if the new one cannot
+run on the seed either, no node has a working supervisor. Before #6607 the
+rollout stopped at the first member. For releases without this, see
+[Troubleshooting](../TROUBLESHOOTING.md#a-node-without-a-supervisor-after-an-upgrade).
+
+**Rollouts while a member is lost (#6516).** The api, the worker and the web
+UI run one copy per control-plane node, and a rollout replaces one copy at a
+time. A copy whose node is gone is missing already. It used to count as the
+one that may be, so no other copy could stop, the new one stayed `Pending`,
+and the cluster never left the old release or the old settings. The same
+happened where the backup of a larger control plane had been restored onto
+one node. Now the control chart counts the nodes each time it is rendered,
+which is when a rollout starts, and lets the rollout do without the copies
+that have none (`maxUnavailable` in the Deployments' strategy). It goes on
+one live node at a time. The supervisors' DaemonSet follows the same rule, and
+there a node that does not have the new image counts as gone too: its pod cannot
+start, and must not keep the others on the old supervisor (#6607).
+
+- A node counts as gone once it has not been Ready for five minutes, or
+  has no Node at all. One that only reboots is back before that, and a
+  cordoned one counts as there.
+- The number of copies does not change: it is the number of approved
+  members, whatever state their nodes are in.
+- A node lost in the middle of a rollout, or less than five minutes before
+  it, still holds that rollout up, until the node is back, its replacement
+  has joined, or the next upgrade or change of settings renders the chart
+  again. **Replace** alone renders nothing: the sizes stay as they are while
+  the replacement is awaited.
+- Bring the lost member back, or replace it and let the replacement join,
+  before you upgrade. An upgrade reboots every node, and a cluster that is a
+  member short has nothing to cover for the one that reboots: nobody can sign
+  in until it is back. The DNS and DHCP agents wait for the lost member too
+  (above).
 
 **One DNS server group per cluster (#1427).** The cluster has one
 `spatiumddi-appliance` chart and so one DNS agent group. Giving a

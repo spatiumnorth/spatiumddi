@@ -474,6 +474,7 @@ export function ControllerModal({
     },
     () => {
       setApiKey("");
+      setUsername("");
       setPassword("");
     },
     controller && {
@@ -483,6 +484,8 @@ export function ControllerModal({
     },
   );
   const mustEnterKey = authKind === "api_key" && reask.asks(hasStoredApiKey);
+  const mustEnterUsername =
+    authKind === "user_password" && reask.asks(hasStoredUsername);
   const mustEnterPassword =
     authKind === "user_password" && reask.asks(hasStoredPassword);
 
@@ -799,17 +802,24 @@ export function ControllerModal({
             </Field>
           ) : (
             <>
-              <Field label="Username">
+              <Field
+                label="Username"
+                hint={mustEnterUsername ? reask.hint : undefined}
+              >
                 <input
                   className={inputCls}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder={
-                    editing && hasStoredUsername
-                      ? "••• stored — enter to replace"
-                      : "spatiumddi"
+                    mustEnterUsername
+                      ? reask.placeholder
+                      : editing && hasStoredUsername
+                        ? "••• stored — enter to replace"
+                        : "spatiumddi"
                   }
-                  required={!editing && !hasStoredUsername}
+                  required={
+                    (!editing && !hasStoredUsername) || mustEnterUsername
+                  }
                 />
               </Field>
               <Field
@@ -959,6 +969,7 @@ export function ControllerModal({
             disabled={
               saveMut.isPending ||
               (mustEnterKey && !apiKey.trim()) ||
+              (mustEnterUsername && !username.trim()) ||
               (mustEnterPassword && !password.trim())
             }
             className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"

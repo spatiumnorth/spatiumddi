@@ -274,7 +274,7 @@ async def propose_approve_change_request(
     description=(
         "Prepare a rejection proposal for a pending two-person change "
         "request (#62). Pass change_request_id (UUID) and an optional note. "
-        "On Apply the request is rejected and the underlying operation does "
+        "On Approve the request is rejected and the underlying operation does "
         "NOT run. The rejecter may not be the requester (a self-reject is a "
         "cancel). Returns a kind='proposal' card; never call twice for the "
         "same id."
