@@ -51,7 +51,7 @@ Four HelmChart CRs make up an appliance. Firstboot writes up to three of them in
 
 Firstboot also stages `spatium-appliance-tls.yaml` (the Web UI certificate Secret) beside them; it is a plain manifest, not a HelmChart.
 
-**A change that helm cannot apply leaves the pods as they are (#6605).** k3s runs helm for each release. By its own default it answers a refused run by uninstalling the release and installing it again, which stopped every DNS and DHCP server of a cluster in the same second. All four run under `failurePolicy: retry` instead: helm tries the change again until it goes through. A run is refused for one of two reasons:
+**A change that helm cannot apply leaves the pods as they are (#6605).** k3s runs helm for each release. By its own default it answers a refused run by uninstalling the release and installing it again, which stopped every DNS and DHCP server of a cluster in the same second. All four run under `failurePolicy: retry` instead: helm tries a refused change again until it goes through. A run is refused for one of two reasons:
 
 - **A field set by hand.** After a `kubectl patch` or `kubectl edit` the field belongs to kubectl. Helm takes a field that the chart sets back with the chart's next change (`forceConflicts`), so put a value that should stay into the release's HelmChartConfig. Not on `spatium-control`, where the seed sizes the database cluster by hand (#1313): there the change waits until the field has the chart's value again. What the chart does not set stays as it is, a rollout restart for example.
 - **A value Kubernetes does not accept,** a memory request above the limit for example. The pods go on with what they had, and a corrected value is applied by itself. Until then helm tries again about every ten seconds, which keeps one node's CPU busier than usual. The Web UI does not show a refused change. This does. It prints `deployed`, or `failed` and the reason (MetalLB's release is in the namespace `metallb-system`):
@@ -61,6 +61,8 @@ Firstboot also stages `spatium-appliance-tls.yaml` (the Web UI certificate Secre
     --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].data.release}' \
     | base64 -d | base64 -d | gunzip | jq -r '.info.status, .info.description'
   ```
+
+One kind of failure ends the tries: on a release that is `failed` already, helm fails before it has written a new revision, because a template does not render or the API server does not answer at that moment. k3s takes that run for done, and helm tries again only when the chart or its values change. The pods run on here too.
 
 ### Why k3s
 
@@ -797,6 +799,11 @@ state on its heartbeat:
   | `spatium-control` | `api` / `frontend` / `worker`: `replicas`, `podAntiAffinity`, `tolerations` (committed control-plane size); `api.service.trafficDistribution` (`PreferSameNode` at every size, #1805); `api.service.nodeLocal` (`true` at every size, #3645); `api.resources.limits.memory`, `worker.resources.limits.memory`, `worker.concurrency` (node RAM); `api.resources.limits.cpu`, `postgresql.resources.limits.cpu` (node CPU count, #2240); `frontend.controlPlaneVIP`, `frontend.loadBalancerSourceRanges` (MetalLB settings, Web UI source CIDRs); `slotImageMirror.enabled`; `postgresql.cnpg.instances`, `postgresql.cnpg.parameters.shared_buffers`, `postgresql.cnpg.parameters.max_connections` (connection budget, #2156), `postgresql.resources.requests.memory` + `.limits.memory` (size, node RAM, and the connection budget of the control-plane size, #2156); `api.databasePool.size` / `.maxOverflow` (control-plane size, #2156); `redis.kind`, `redis.sentinel.replicas` |
   | `spatium-metallb` | `metallb.enabled`, `metallb.ipPool.addresses`, `metallb.frrk8s.external`, `metallb.bgp.enabled` / `.peers` / `.advertisements` (Network & Host → MetalLB) |
   | `spatiumddi-appliance` | `dns.useMetalLBVIP`, `dns.vip`, `dhcpKea.relayVIP` (MetalLB → Advanced) |
+
+  `failurePolicy`, which stands beside the values, is first boot's. On every
+  boot of a node that is not a joined member it is set to `retry` again, on all
+  four releases, also when an operator has put `abort` or `reinstall` there
+  (`spatium-control` since #2826, the other three since #6605).
 
   `image.tag` on `spatium-control` is written by the backend's chart bump,
   not the supervisor, and the supervisor's merge leaves it alone. Lists are
@@ -4890,7 +4897,9 @@ again, and **Schedule OS upgrade** works on its row as on any other. The log of
 an upgraded node's supervisor says `supervisor.left_behind.older_image_set`. As
 soon as the member's upgrade has brought the new image, the pod is replaced by
 one with that image. The same happens to every member when the seed is upgraded
-first. For releases without this, see
+first. All their supervisors are then replaced at once: if the new one cannot
+run on the seed either, no node has a working supervisor. Before #6607 the
+rollout stopped at the first member. For releases without this, see
 [Troubleshooting](../TROUBLESHOOTING.md#a-node-without-a-supervisor-after-an-upgrade).
 
 **Rollouts while a member is lost (#6516).** The api, the worker and the web

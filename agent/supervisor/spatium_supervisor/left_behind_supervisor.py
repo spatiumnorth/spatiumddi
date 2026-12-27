@@ -42,7 +42,9 @@ _REVISIONS = "/apis/apps/v1/namespaces/spatium/controllerrevisions"
 _REVISION = "controller-revision-hash"
 
 # How long a pod must have waited. k3s may still be reading in the images of the
-# release that a node has just started.
+# release that a node has just started. It is counted from the pod's start, which a
+# pod keeps over a reboot: one that waits right after a reboot gets no such time. It
+# then runs an older image until the newest one has come in.
 WAITED_S = 60
 
 # The pods, by uid, whose node has no image they could run: said once for each.
