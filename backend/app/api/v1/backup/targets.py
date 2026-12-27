@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime
 from email.utils import format_datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -34,8 +34,8 @@ from app.core.responses import ZipResponse
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget
-from app.services.api_token_scopes import token_outbound
-from app.services.backup import node_local
+from app.services.api_token_scopes import token_outbound, token_write
+from app.services.backup import node_local, ownership
 from app.services.backup.archive import MAX_ARCHIVE_BYTES
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
 from app.services.backup.restore_audit import record_failed_restore
@@ -865,6 +865,9 @@ class RunNowResponse(BaseModel):
     duration_ms: int | None
     deleted: int
     error: str | None
+    # Backups at the destination that retention left alone because this
+    # destination of this install did not make them (#6578).
+    kept_unowned: int = 0
     # The node whose pod wrote the archive (#1838); null off the appliance.
     node_name: str | None = None
     # Set when the archive was written but the retention sweep failed.
@@ -951,6 +954,12 @@ class ArchiveListingResponse(BaseModel):
     # The node whose disk holds the archive (node-local ``local_volume``
     # on the appliance, #1838); null for network destinations.
     node_name: str | None = None
+    # False for an archive retention never deletes: this destination of
+    # this install did not make it (#6578).
+    retention_owned: bool = True
+    # A backup with no owner tag at all, which the admin may delete through
+    # ``.../archives/delete-unmarked`` (#6578).
+    unmarked: bool = False
 
 
 async def _archive_miss(db: DB, row: BackupTarget, filename: str, exc: Exception) -> HTTPException:
@@ -1017,12 +1026,19 @@ async def list_target_archives(
     # than reading as the complete list. When the last successful run's
     # archive is not in it, it is on another node, not missing.
     await _set_listing_note(db, response, row, [a.filename for a in archives])
+    identity = await ownership.database_identity(db)
+    mine = ownership.tag_for_target(row.id, identity)
+    my_dumps = ownership.tag_for_safety_dumps(identity)
     return [
         ArchiveListingResponse(
             filename=a.filename,
             size_bytes=a.size_bytes,
             created_at=a.created_at,
             node_name=a.node_name,
+            retention_owned=ownership.is_own(
+                a.filename, my_dumps if is_pre_restore_archive(a.filename) else mine
+            ),
+            unmarked=ownership.is_unmarked_backup(a.filename),
         )
         for a in archives
     ]
@@ -1044,7 +1060,8 @@ async def download_latest_target_archive(
     request: Request,
 ):
     """One-shot 'give me the newest archive at this target'
-    download (issue #117 Phase 3). Resolves to the same code path
+    download (issue #117 Phase 3): the newest one this destination made,
+    or the newest of the place when it has made none (#6578). Resolves to the same code path
     as the explicit-filename download below — we just look up the
     newest entry from ``driver.list_archives`` first. Returns 404
     when the target has no archives yet.
@@ -1088,17 +1105,16 @@ async def download_latest_target_archive(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     if not archives:
         raise HTTPException(status_code=404, detail=f"no archives at target {row.name!r}")
-    # ``list_archives`` already returns newest-first by contract.
-    # "Latest" means the newest real BACKUP (#1574): a pre-restore
+    # "Latest" is the newest this destination made, so a neighbour sharing
+    # the place is not served in its stead (#6578). And "latest" means the newest real BACKUP (#1574): a pre-restore
     # safety dump shares this listing on the recommended local-volume
     # path, is newest by mtime right after a restore, and is encrypted
     # with the public constant passphrase rather than this target's —
     # serving it here hands the puller an archive their passphrase
     # cannot open. Safety dumps stay listed and downloadable by name.
-    real_archives = [a for a in archives if not is_pre_restore_archive(a.filename)]
-    if not real_archives:
+    newest = ownership.newest_backup(archives, await ownership.target_tag(db, row.id))
+    if newest is None:
         raise HTTPException(status_code=404, detail=f"no archives at target {row.name!r}")
-    newest = real_archives[0]
     # ``format_etag`` / ``etag_matches`` from app.core.http_etag rather
     # than a local pair: that module already handles ``*``, comma lists,
     # the ``W/`` prefix and the legacy unquoted spelling, and it mints a
@@ -1517,6 +1533,137 @@ async def restore_from_archive(
     }
 
 
+_WRITE_ONLY_DELETE_REFUSAL = (
+    "this target is write-only: archives cannot be deleted through "
+    "SpatiumDDI. Retention is the destination's own policy — a bucket "
+    "lifecycle rule, an Object Lock retention period, or the receiver's "
+    "cleanup task. Remove it at the destination if you really need to."
+)
+
+#: How many names one clean-up request may carry. Each delete is a round trip
+#: to the destination (a clone and a push, for git), so the page sends more
+#: than this in several requests.
+_MAX_CLEANUP_NAMES = 100
+
+
+class DeleteUnmarkedRequest(BaseModel):
+    # The names the admin was shown. Not "all of them": a file that appeared
+    # since is not deleted.
+    filenames: list[str] = Field(..., min_length=1, max_length=_MAX_CLEANUP_NAMES)
+
+
+class DeleteUnmarkedResult(BaseModel):
+    filename: str
+    outcome: Literal["deleted", "not_found", "refused", "failed"]
+    detail: str | None = None
+
+
+class DeleteUnmarkedResponse(BaseModel):
+    results: list[DeleteUnmarkedResult]
+
+
+def _cleanup_refusal(filename: str) -> str | None:
+    """Why ``filename`` is not one the clean-up may delete, or None."""
+    try:
+        _archive_name(filename)
+    except HTTPException as exc:
+        return str(exc.detail)
+    if is_pre_restore_archive(filename):
+        return "a pre-restore safety dump, not a backup"
+    if ownership.tag_of(filename) is not None:
+        return "marked as made by a destination; only unmarked backups are cleaned up here"
+    return None
+
+
+@router.post("/{target_id}/archives/delete-unmarked", response_model=DeleteUnmarkedResponse)
+@token_write("deletes backup archives at the destination")
+async def delete_unmarked_archives(
+    target_id: uuid.UUID,
+    body: DeleteUnmarkedRequest,
+    db: DB,
+    current_user: SuperAdmin,
+) -> DeleteUnmarkedResponse:
+    """Delete the named backups that carry no owner tag (#6578).
+
+    Retention leaves them alone because it cannot tell whose they are: they
+    may be another destination's or another install's in the same place, so
+    the caller names each one. Refused while this destination has no backup
+    of its own there, which could leave none at all. One failure does not
+    stop the rest, and repeating the request is harmless.
+    """
+    row = await db.get(BackupTarget, target_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="backup target not found")
+    if row.write_only:
+        raise HTTPException(status_code=409, detail=_WRITE_ONLY_DELETE_REFUSAL)
+    driver = get_destination(row.kind)
+    mine = await ownership.target_tag(db, row.id)
+    if mine is None:
+        raise HTTPException(status_code=409, detail=ownership.IDENTITY_UNREADABLE)
+    row_id, row_name, config = row.id, row.name, row.config
+    user_id, username = current_user.id, current_user.username
+    # The destination may be slow: hold no transaction across it. Each delete
+    # is recorded and committed on its own.
+    await db.commit()
+    try:
+        plain_config = decrypt_config_secrets(driver, config)
+        listing = {a.filename for a in await driver.list_archives(config=plain_config)}
+    except (SecretFieldError, UnsupportedOperationError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except BackupDestinationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if not any(ownership.is_own(n, mine) and not is_pre_restore_archive(n) for n in listing):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "this destination has no backup of its own here yet, so these may be "
+                "the only ones there are. Run a backup first."
+            ),
+        )
+
+    results: list[DeleteUnmarkedResult] = []
+    for filename in dict.fromkeys(body.filenames):
+        refusal = _cleanup_refusal(filename)
+        if refusal is not None:
+            results.append(
+                DeleteUnmarkedResult(filename=filename, outcome="refused", detail=refusal)
+            )
+            continue
+        if filename not in listing:
+            results.append(DeleteUnmarkedResult(filename=filename, outcome="not_found"))
+            continue
+        error: str | None = None
+        try:
+            await driver.delete(config=plain_config, filename=filename)
+        except BackupDestinationError as exc:
+            error = str(exc)
+        except Exception as exc:  # noqa: BLE001 — one file must not stop the rest
+            logger.warning("backup_cleanup_delete_failed", filename=filename, error=str(exc))
+            error = f"unexpected error: {exc}"
+        results.append(
+            DeleteUnmarkedResult(
+                filename=filename, outcome="failed" if error else "deleted", detail=error
+            )
+        )
+        db.add(
+            AuditLog(
+                action="backup_archive_deleted",
+                resource_type="backup_target",
+                resource_id=str(row_id),
+                resource_display=row_name,
+                user_id=user_id,
+                user_display_name=username,
+                result="failure" if error else "success",
+                new_value={"filename": filename, "reason": "unmarked_cleanup"},
+                # Not ``new_value``: that is forwarded, and a driver's error
+                # text can name the destination (#1617).
+                error_detail=error,
+            )
+        )
+        await db.commit()
+    return DeleteUnmarkedResponse(results=results)
+
+
 @router.delete("/{target_id}/archives/{filename}", status_code=204)
 async def delete_target_archive(
     target_id: uuid.UUID,
@@ -1534,15 +1681,7 @@ async def delete_target_archive(
         # holds can remove an archive — including this route. Refusing
         # here rather than letting the driver's 403 surface as a 502
         # keeps the reason legible.
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "this target is write-only: archives cannot be deleted through "
-                "SpatiumDDI. Retention is the destination's own policy — a bucket "
-                "lifecycle rule, an Object Lock retention period, or the receiver's "
-                "cleanup task. Remove it at the destination if you really need to."
-            ),
-        )
+        raise HTTPException(status_code=409, detail=_WRITE_ONLY_DELETE_REFUSAL)
     driver = get_destination(row.kind)
     try:
         plain_config = decrypt_config_secrets(driver, row.config)

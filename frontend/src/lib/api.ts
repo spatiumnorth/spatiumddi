@@ -3692,6 +3692,18 @@ export interface BackupArchiveListing {
   /** The node whose disk holds the archive (`local_volume` on the
    *  appliance, #1838); null for network destinations. */
   node_name?: string | null;
+  /** False for an archive retention never deletes: this destination of
+   *  this install did not make it (#6578). */
+  retention_owned?: boolean;
+  /** A backup with no owner tag: retention never deletes it, an admin may
+   *  (#6578). */
+  unmarked?: boolean;
+}
+
+export interface BackupCleanupResult {
+  filename: string;
+  outcome: "deleted" | "not_found" | "refused" | "failed";
+  detail?: string | null;
 }
 
 /** An archive listing plus the server's `X-Archive-Listing-Note` (#1838):
@@ -3712,6 +3724,9 @@ export interface BackupRunNowOutcome {
   error: string | null;
   /** The node whose pod wrote the archive (#1838); null off the appliance. */
   node_name?: string | null;
+  /** Backups retention left alone because this destination of this install
+   *  did not make them (#6578). */
+  kept_unowned?: number;
 }
 
 export interface BackupTestOutcome {
@@ -3783,6 +3798,13 @@ export const backupTargetsApi = {
     api
       .get<RestoreDrillReadiness>("/backup/drills/readiness")
       .then((r) => r.data),
+  /** Delete the named unmarked backups (#6578), at most 100 a call. */
+  deleteUnmarked: (id: string, filenames: string[]) =>
+    api
+      .post<{
+        results: BackupCleanupResult[];
+      }>(`/backup/targets/${id}/archives/delete-unmarked`, { filenames })
+      .then((r) => r.data.results),
   deleteArchive: (id: string, filename: string) =>
     api
       .delete<void>(

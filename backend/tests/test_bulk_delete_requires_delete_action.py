@@ -67,6 +67,9 @@ _REVIEWED_NOT_MULTI_ROW_DELETE: dict[str, str] = {
     "/appliance/fleet/control-plane/{appliance_id}/clear-cluster-state": (
         "resets one node's cluster bookkeeping, deletes no resource rows"
     ),
+    "/backup/targets/{target_id}/archives/delete-unmarked": (
+        "deletes the named files at a backup destination, no rows; superadmin only"
+    ),
     "/ipam/aggregation-snoozes/clear": (
         "removes one key from a UI suggestion snooze map, not a resource row"
     ),
