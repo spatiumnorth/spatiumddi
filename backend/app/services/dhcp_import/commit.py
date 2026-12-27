@@ -36,6 +36,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import structlog
+from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -76,7 +77,7 @@ from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.lock_order import lock_ipam_spaces
+from app.services.lock_order import lock_ipam_spaces, share_ipam_hold
 
 from .canonical import (
     ConflictAction,
@@ -365,6 +366,8 @@ def _scope_error(exc: Exception) -> str:
     (a driver error, a bind value SQLAlchemy could not process, or a session
     left to roll back) carries the SQL statement and bound values, so it never
     goes out."""
+    if isinstance(exc, HTTPException):
+        return str(exc.detail)
     if isinstance(exc, TimeoutError):
         # asyncpg's command timeout: its own text is empty.
         logger.warning("dhcp_import_scope_timeout")
@@ -388,6 +391,11 @@ def _scope_error(exc: Exception) -> str:
         )
     if isinstance(exc, SQLAlchemyError):
         logger.warning("dhcp_import_scope_db_error", error=str(getattr(exc, "orig", exc)))
+        if getattr(getattr(exc, "orig", None), "sqlstate", None) == "40P01":  # deadlock_detected
+            return (
+                "another change to the same data ran at the same moment; nothing was "
+                "imported for this scope, run the import again"
+            )
         return (
             "the database refused this scope's data (a value is not valid for its "
             "column); check the scope's pools, reservations and options"
@@ -422,6 +430,31 @@ async def _find_subnet(
             "Pick an IP space, or assign the right subnet to the group."
         )
     return chosen
+
+
+async def _hold_subnet(
+    db: AsyncSession, cidr: str, space_id: uuid.UUID | None, group_id: uuid.UUID
+) -> Subnet | None:
+    """The subnet for ``cidr``, held to the end of this scope's transaction
+    (#6396): a delete, split, merge or resize of it waits, then finds the scope
+    that was written. ``None`` when there is none to hold.
+
+    Raises ValueError when the subnet found was gone by the time it was held,
+    so the scope is not written somewhere else without saying so."""
+    if space_id is not None:
+        await share_ipam_hold(db, [space_id])
+        return await _find_subnet(db, cidr, space_id, group_id)
+    found = await _find_subnet(db, cidr, None, group_id)
+    if found is None:
+        return None
+    await share_ipam_hold(db, [found.space_id])
+    held = await _find_subnet(db, cidr, found.space_id, group_id)
+    if held is None or held.id != found.id:
+        raise ValueError(
+            f"the subnet {cidr} was deleted, merged, split or resized while the import ran. "
+            "Nothing was imported for this scope; run the import again."
+        )
+    return held
 
 
 async def _existing_scope(
@@ -1078,7 +1111,7 @@ async def _commit_one_scope(
     cidr = _canonical_cidr(parsed.subnet_cidr)
 
     try:
-        subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+        subnet = await _hold_subnet(db, cidr, ipam_space_id, target_group_id)
     except _AmbiguousSubnet as exc:
         return CommitScopeResult(subnet_cidr=cidr, action_taken="failed", error=str(exc))
     subnet_created = False

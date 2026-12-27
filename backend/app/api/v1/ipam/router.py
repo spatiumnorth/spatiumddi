@@ -200,7 +200,15 @@ from app.services.ipam.zone_binding import (
     stored_uuid_list,
     stored_zone_uuid,
 )
-from app.services.lock_order import lock_ipam_spaces, require_live_target
+from app.services.lock_order import (
+    lock_ipam_restructure,
+    lock_ipam_spaces,
+    lock_subnet_allocation,
+    require_live_target,
+    share_address_write,
+    share_address_write_of_addresses,
+    share_ipam_tree_of_subnets,
+)
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.search.providers import IP_MAC_NORMALIZED_SQL
 from app.services.search.ranking import escape_like, like_pattern
@@ -815,6 +823,21 @@ async def _assert_no_block_overlap(
             detail=f"Block {network} overlaps with existing block {sibling_net}",
         )
     return reparent
+
+
+async def _block_would_reparent(db: AsyncSession, space_id: uuid.UUID, network: str) -> bool:
+    """Whether a new block at ``network`` has live blocks or subnets inside it."""
+    return bool(
+        await db.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM ip_block WHERE space_id = CAST(:space_id AS uuid) "
+                "AND deleted_at IS NULL AND network << CAST(:network AS cidr)) OR EXISTS ("
+                "SELECT 1 FROM subnet WHERE space_id = CAST(:space_id AS uuid) "
+                "AND deleted_at IS NULL AND network <<= CAST(:network AS cidr))"
+            ),
+            {"space_id": str(space_id), "network": network},
+        )
+    )
 
 
 async def _lock_for_recount(db: AsyncSession, audit_lock: bool) -> None:
@@ -6775,6 +6798,11 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
     canonical = str(_parse_network(body.network))
     # #6273 — held to commit, so a concurrent create sees this row.
     await lock_ipam_spaces(db, [body.space_id])
+    # #6448 — a block that takes others under it rewrites their rows: keep the
+    # space's address writes out first. Read under the space lock, so nothing
+    # arrives in the range afterwards. An empty range takes nothing.
+    if await _block_would_reparent(db, body.space_id, canonical):
+        await lock_ipam_restructure(db, space_ids=[body.space_id], hold=False)
     await require_live_target(db, body.space_id, body.parent_block_id)
     reparent_ids = await _assert_no_block_overlap(
         db, body.space_id, canonical, body.parent_block_id
@@ -8127,7 +8155,7 @@ async def allocate_subnet(
     single locked call picks a free CIDR and persists the subnet (full
     ``create_subnet`` side effects — placeholder rows, kind detection, template
     pre-fill, DNS/DHCP inheritance, audit row). Concurrency-safe: the space's
-    write lock (#6273), then the parent block row ``FOR UPDATE``.
+    write lock (#6273).
 
     If the caller passes a specific ``network`` (the operator clicked a
     candidate in the "Find by size" picker), that exact CIDR is allocated after
@@ -8143,12 +8171,13 @@ async def allocate_subnet(
     _require_type_write(current_user, "subnet")
     # Concurrent allocate-subnet calls serialize on the space's write lock
     # (#6273): the second waits until the first commits, then recomputes free
-    # space and picks the next free CIDR. It comes before the block row lock,
-    # which a block delete or resize also takes.
+    # space and picks the next free CIDR. A block delete or resize takes it too.
     space_id = await db.scalar(select(IPBlock.space_id).where(IPBlock.id == block_id))
     await lock_ipam_spaces(db, [space_id])
-    locked = await db.execute(select(IPBlock).where(IPBlock.id == block_id).with_for_update())
-    block = locked.scalar_one_or_none()
+    # No row lock on the block: the space lock keeps out every writer of its
+    # range, and ``FOR UPDATE`` deadlocked with an address delete below it,
+    # which holds the audit-chain lock and then recounts the block (#6448).
+    block = await db.scalar(select(IPBlock).where(IPBlock.id == block_id))
     if block is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Block not found")
     if block.space_id != space_id:
@@ -8245,8 +8274,8 @@ async def allocate_subnet(
             )
 
     # Delegate to create_subnet for the full side-effect set + the overlap
-    # re-check inside this still-open transaction (the space and block locks are
-    # held through create_subnet's commit, which releases them).
+    # re-check inside this still-open transaction (the space lock is held through
+    # create_subnet's commit, which releases it).
     create_body = SubnetCreate(
         **{
             # exclude_unset: the rebuilt body's ``model_fields_set`` must hold
@@ -8912,6 +8941,7 @@ async def deprecate_stale_ips(
             detail="Provide ip_ids or set all_matching=true with a filter that matches rows",
         )
 
+    await share_address_write_of_addresses(db, ids)  # #6448: before any row lock
     batch_id = uuid.uuid4()
     rows = list(
         (await db.execute(select(IPAddress).where(IPAddress.id.in_(ids), live_subnet_clause())))
@@ -9175,6 +9205,10 @@ def _same_ip(a: str | None, b: str | None) -> bool:
 async def update_subnet(
     subnet_id: uuid.UUID, body: SubnetUpdate, current_user: CurrentUser, db: DB
 ) -> Subnet:
+    # #6448 — these two write the subnet row before the audit row (the sync of
+    # the Gateway row and the boundary rows flush it). Before any row lock.
+    if {"gateway", "manage_auto_addresses"} & body.model_fields_set:
+        await lock_ipam_restructure(db, subnet_ids=[subnet_id], hold=False)
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -9782,6 +9816,7 @@ async def resize_subnet_commit(
     _require_type_write(current_user, "subnet")
     from app.services.ipam.resize import ResizeError, commit_subnet_resize
 
+    await lock_ipam_restructure(db, subnet_ids=[subnet_id], write_lock=True)  # #6448
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -9891,6 +9926,7 @@ async def resize_block_commit(
     _require_type_write(current_user, "ip_block")
     from app.services.ipam.resize import ResizeError, commit_block_resize
 
+    await lock_ipam_restructure(db, block_ids=[block_id], write_lock=True)  # #6448
     block = await db.get(IPBlock, block_id)
     if block is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
@@ -10075,6 +10111,10 @@ async def move_block_commit(
     _require_type_write(current_user, "ip_block")
     from app.services.ipam.block_move import BlockMoveError, commit_move
 
+    # #6448 — the source space's creates and deletes, and the target's.
+    await lock_ipam_restructure(
+        db, block_ids=[block_id], space_ids=[body.target_space_id], write_lock=True
+    )
     block = await db.get(IPBlock, block_id)
     if block is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
@@ -10346,6 +10386,8 @@ async def split_subnet_commit(
     _refuse_bound_token_new_subnet(current_user)
     from app.services.ipam.subnet_split import SplitError, commit_subnet_split
 
+    # #6396, #6448 — before the subnet is read and checked.
+    await lock_ipam_restructure(db, subnet_ids=[subnet_id])
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -10485,6 +10527,8 @@ async def merge_subnet_commit(
     _refuse_bound_token_new_subnet(current_user)
     from app.services.ipam.subnet_merge import MergeError, commit_subnet_merge
 
+    # #6396, #6448 — before the sources are read and checked.
+    await lock_ipam_restructure(db, subnet_ids=[subnet_id, *body.sibling_subnet_ids])
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -11954,6 +11998,7 @@ async def address_create_warnings(
 async def create_address(
     subnet_id: uuid.UUID, body: IPAddressCreate, current_user: CurrentUser, db: DB
 ) -> IPAddress:
+    await share_address_write(db, [subnet_id])  # #6448: first lock
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -12390,6 +12435,7 @@ async def _clear_ip_dns_zone(db: AsyncSession, ip: IPAddress, subnet: Subnet) ->
 async def update_address(
     address_id: uuid.UUID, body: IPAddressUpdate, current_user: CurrentUser, db: DB
 ) -> IPAddress:
+    await share_address_write_of_addresses(db, [address_id])  # #6448: first lock
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
@@ -13150,6 +13196,7 @@ async def delete_address(
         default=False, description="Permanently delete instead of marking orphan"
     ),
 ) -> None:
+    await share_address_write_of_addresses(db, [address_id])  # #6448: first lock
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
@@ -13269,6 +13316,7 @@ async def purge_orphans(
     can't purge rows from a different subnet.
     """
     _require_type_write(current_user, "subnet")
+    await share_address_write(db, [subnet_id])  # #6448: first lock
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -13832,6 +13880,9 @@ async def bulk_allocate_commit(
     quietly drops conflicts and creates the rest. Locks the subnet
     row for the duration so concurrent allocations can't race.
     """
+    # #6448: exclusive, as "Next available" takes it, before the FOR UPDATE below.
+    await share_ipam_tree_of_subnets(db, [subnet_id])
+    await lock_subnet_allocation(db, subnet_id)
     result = await db.execute(
         select(Subnet).where(Subnet.id == subnet_id).with_for_update(of=Subnet)
     )
@@ -14090,7 +14141,12 @@ async def allocate_next_ip(
     # Lock the subnet row to serialise concurrent allocations. `of=Subnet`
     # restricts the FOR UPDATE to the base table; Subnet has joined-eager
     # relationships (vlan, etc.) and Postgres rejects FOR UPDATE on the
-    # nullable side of an outer join.
+    # nullable side of an outer join. FOR UPDATE also waits for every
+    # uncommitted address in the subnet (a DHCP import's), so the pick sees it.
+    # #6448: the allocation gate first, so that no request creating or deleting
+    # an address here holds the audit-chain lock while this one holds the row.
+    await share_ipam_tree_of_subnets(db, [subnet_id])  # #6448: first lock
+    await lock_subnet_allocation(db, subnet_id)
     result = await db.execute(
         select(Subnet).where(Subnet.id == subnet_id).with_for_update(of=Subnet)
     )
@@ -14875,6 +14931,7 @@ async def bulk_delete_addresses(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="ip_ids must not be empty",
         )
+    await share_address_write_of_addresses(db, body.ip_ids)  # #6448: before any row lock
     batch_id = uuid.uuid4()
     rows = list(
         (
@@ -15173,6 +15230,7 @@ async def bulk_edit_addresses(
             detail="ip_ids must not be empty",
         )
 
+    await share_address_write_of_addresses(db, body.ip_ids)  # #6448: before any row lock
     batch_id = uuid.uuid4()
     sync_notices: list[str] = []
     rows = list(
