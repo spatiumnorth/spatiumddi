@@ -557,8 +557,8 @@ celery_app.conf.update(
         # fastest achievable cadence — enough for near-real-time IPAM
         # population from agentless DHCP servers while leaving the upstream
         # endpoint breathing room. Only applies to agentless drivers
-        # (windows_dhcp, fortigate). Additive-only — the existing lease-cleanup
-        # sweep handles stale expiry.
+        # (windows_dhcp, fortigate). Not additive: what the server no longer
+        # lists is deleted (services/dhcp/pull_leases.py).
         "dhcp-pull-leases": {
             "task": "app.tasks.dhcp_pull_leases.auto_pull_dhcp_leases",
             "schedule": schedule(run_every=10.0),
