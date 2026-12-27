@@ -777,8 +777,10 @@ NEW=$P-3      # the one that is kept aside
 OLD=$P-2      # the one that runs on the same node
 THIRD=$P-1    # the one on the other node: it went back to the old data as well
 
-# What was written since the loss, into a file.
-kubectl -n spatium exec $OLD -c postgres -- pg_dump -U postgres -Fc spatiumddi > /var/tmp/since-the-loss.dump
+# What was written since the loss, into a file that only root can read: it is the
+# whole database, password hashes and stored credentials included.
+( umask 077; kubectl -n spatium exec $OLD -c postgres -- \
+    pg_dump -U postgres -Fc spatiumddi > /var/tmp/since-the-loss.dump )
 
 # The operator waits, NEW takes the place of the two others, the operator goes on.
 kubectl -n spatium annotate cluster.postgresql.cnpg.io $P --overwrite cnpg.io/reconciliationLoop=disabled
@@ -797,6 +799,8 @@ kubectl -n spatium exec $NEW -c postgres -- psql -U postgres -d spatiumddi -c 's
 # Only then: the other two are made anew from it, one after the other.
 kubectl -n spatium delete pvc $OLD $THIRD
 ```
+
+Delete `/var/tmp/since-the-loss.dump` as soon as you have what you need from it.
 
 **On a version before 1.1.2** nothing is set aside: one of the two pods stays `Pending`,
 also once every node is Ready. Reboot no control-plane node then, **and do not upgrade
