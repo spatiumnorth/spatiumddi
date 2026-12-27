@@ -69,6 +69,8 @@ from app.core.crypto import decrypt_dict, encrypt_dict, encrypt_str
 from app.core.dns_names import (
     admin_email_error,
     bind_check_names_error,
+    canonical_record_fields,
+    dns_form_target,
     primary_ns_error,
     record_value_error,
     validate_fqdn,
@@ -2449,6 +2451,14 @@ class RecordCreate(BaseModel):
         # An RFC 2317 delegation owner (``64/26``) passes by shape here and is
         # held to NS / DS in a classless child's parent by the handlers' check-names (#4166).
         return validate_record_owner(v, field="record name", allow_classless=True)
+
+    @model_validator(mode="after")
+    def _stored_form(self) -> RecordCreate:
+        # #6749 — every way of typing a new record builds one of these.
+        self.value, self.priority, self.weight, self.port = canonical_record_fields(
+            self.record_type, self.value, self.priority, self.weight, self.port
+        )
+        return self
 
 
 class RecordUpdate(BaseModel):
@@ -12185,6 +12195,8 @@ async def update_record(
     )
     if record.record_type.upper() == "MX" and "priority" in changes and changes["priority"] is None:
         changes["priority"] = 10
+    if "value" in changes and changes["value"] is not None:
+        changes["value"] = dns_form_target(record.record_type, changes["value"])
     # An untouched Save sends every field the dialog shows; only a field whose
     # value differs is a change (#2463). Nothing changed → nothing to bump,
     # queue or audit.
@@ -12230,7 +12242,8 @@ async def update_record(
         await _check_driver_refusals(
             [(record.record_type, changes.get("value"), changes.get("ttl"))], group_id, db
         )
-    before_name, before_value = record.name, record.value
+    before_name = record.name
+    before_value = canonical_record_fields(record.record_type, record.value).value
     before_view = record.view_id
     before_op = record_op_payload(record)
     # #2275 — moving a record between views moves its zone's placement too.
@@ -12239,8 +12252,19 @@ async def update_record(
         if zone is not None and "view_id" in changes and changes["view_id"] != before_view
         else None
     )
+    # #6749 / #6797 — a saved record is stored in the form it is served in; a
+    # row from before is brought to it by any edit. Without a new value the
+    # row is converted first, so a number this edit names is the one stored;
+    # numbers in a new value win over the fields sent beside it.
+    if "value" not in changes:
+        record.value, record.priority, record.weight, record.port = canonical_record_fields(
+            record.record_type, record.value, record.priority, record.weight, record.port
+        )
     for k, v in changes.items():
         setattr(record, k, v)
+    record.value, record.priority, record.weight, record.port = canonical_record_fields(
+        record.record_type, record.value, record.priority, record.weight, record.port
+    )
     if render_guard is not None and zone is not None:
         await render_guard.check(db, f"move this record's view in {zone.name!r}")
     # #424 — validate the merged per-type fields (record_type is immutable on
@@ -12648,23 +12672,31 @@ async def _validate_scheduled_update(
         )
         if refusal is not None:
             raise HTTPException(status_code=422, detail=refusal)
+    # #6797 — judged as ``update_record`` will store it.
+    stored = canonical_record_fields(
+        record.record_type, record.value, record.priority, record.weight, record.port
+    )
+    merged = canonical_record_fields(
+        record.record_type,
+        payload.get("value", stored.value),
+        payload.get("priority", stored.priority),
+        payload.get("weight", stored.weight),
+        payload.get("port", stored.port),
+    )
     if {"priority", "weight", "port"} & set(payload):
         # #5762 — the same per-type check the immediate edit runs, on the
         # merged fields. Only when one is named, so an unrelated change does
         # not re-judge a row that predates the rule. The payload stays as sent.
         _normalize_record_struct_fields(
-            record.record_type,
-            payload.get("priority", record.priority),
-            payload.get("weight", record.weight),
-            payload.get("port", record.port),
+            record.record_type, merged.priority, merged.weight, merged.port
         )
     if "value" in payload:
         _validate_address_record_value(
             record.record_type,
-            payload["value"],
-            priority=payload.get("priority", record.priority),
-            weight=payload.get("weight", record.weight),
-            port=payload.get("port", record.port),
+            merged.value,
+            priority=merged.priority,
+            weight=merged.weight,
+            port=merged.port,
             origin=zone.name,
         )
     # #1378 — BIND's check-names, as the immediate edit and a scheduled create
@@ -12674,8 +12706,8 @@ async def _validate_scheduled_update(
         zone.name,
         before_name=record.name,
         after_name=payload.get("name", record.name),
-        before_value=record.value,
-        after_value=payload.get("value", record.value),
+        before_value=stored.value,
+        after_value=merged.value,
     )
     return payload
 
@@ -13325,7 +13357,9 @@ async def _bulk_create_records(
         weight: int | None,
         port: int | None,
     ) -> tuple[Any, ...]:
-        return (view_id, name.lower(), rtype.upper(), value.strip(), priority, weight, port)
+        # #6749 — as served, for a row stored before values were normalised.
+        fields = canonical_record_fields(rtype, value, priority, weight, port)
+        return (view_id, name.lower(), rtype.upper(), fields.value.strip(), *fields[1:])
 
     # #1230 — the zone's live records at the submitted names, so a record the
     # zone already holds is skipped rather than stored a second time.
@@ -13929,7 +13963,7 @@ async def import_zone_commit(
             name=change.name,
             fqdn=fqdn,
             record_type=change.record_type,
-            value=change.value,
+            value=dns_form_target(change.record_type, change.value),
             ttl=change.ttl,
             priority=change.priority,
             weight=change.weight,
@@ -13947,6 +13981,7 @@ async def import_zone_commit(
             row = existing_by_id.get(change.existing_id or "")
             if row is None:
                 continue
+            row.value = canonical_record_fields(row.record_type, row.value).value
             row.ttl = change.ttl
             row.priority = change.priority
             row.weight = change.weight
@@ -14400,7 +14435,11 @@ def _sheet_row_validator(
                 zone.name, body.name, body.record_type, body.ttl or 0
             )
         name_changed = target is None or body.name.lower() != (target.name or "").lower()
-        value_changed = target is None or body.value.strip() != (target.value or "").strip()
+        value_changed = (
+            target is None
+            or body.value.strip()
+            != canonical_record_fields(rtype, target.value or "").value.strip()
+        )
         try:
             prio, weight, port = _normalize_record_struct_fields(
                 body.record_type, body.priority, body.weight, body.port

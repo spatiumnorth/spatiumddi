@@ -47,6 +47,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.util import await_only
 
 from app.core.agent_wake import collect_wake, dns_group_channel
+from app.core.dns_names import canonical_record_fields
 from app.core.permissions import user_has_permission
 from app.drivers._winrm import ps_error_text
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
@@ -2283,17 +2284,21 @@ def record_op_payload(record: DNSRecord) -> dict[str, Any]:
 
     ``record_id`` names the row, so a delete's RRset drops exactly that row
     and not an identical twin that stays live (#1230). Drivers ignore it."""
+    # #6749 — what is served, also for a row stored before it was normalised.
+    fields = canonical_record_fields(
+        record.record_type, record.value, record.priority, record.weight, record.port
+    )
     return {
         "record_id": str(record.id),
         "name": record.name,
         "type": record.record_type,
-        "value": record.value,
+        "value": fields.value,
         # #2073 — a TTL stored negative before the API bounded it is sent as
         # null (inherit the zone's), never as a value no server accepts.
         "ttl": servable_ttl(record.ttl),
-        "priority": record.priority,
-        "weight": record.weight,
-        "port": record.port,
+        "priority": fields.priority,
+        "weight": fields.weight,
+        "port": fields.port,
     }
 
 

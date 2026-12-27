@@ -80,6 +80,7 @@ import structlog
 
 from ..blocklist_entries import iter_entries
 from ..blocklist_names import exception_name
+from ..dns_form import dns_form_target, split_inline_numbers
 from ..secure_io import write_private
 from ._caa import parse_caa
 from ._forwarders import zone_forward_transport as _zone_forward_transport
@@ -2251,6 +2252,11 @@ def _record_params(
     ``/api/zones/records/{add,delete}`` — shared by both endpoints since
     ``delete`` requires the exact same value params to identify the record.
     """
+    # #6749 — the control plane's standard, not the daemon's older one.
+    value = dns_form_target(rtype, value)
+    # #6797 — ``10 mail.example.com.`` is a preference and an exchange.
+    value, numbers = split_inline_numbers(rtype, value)
+    rec = {**rec, **numbers}
     if rtype in ("SVCB", "HTTPS"):
         # Before the blanket rstrip: a trailing dot on the TARGET is what
         # says it is absolute (a bare one is relative to the zone).

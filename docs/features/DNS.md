@@ -3016,7 +3016,8 @@ decides; nothing else hand-rolls a name regex.
 |---|---|---|
 | **Host names** — `IPAddress.hostname`, a DHCP reservation hostname | RFC 952 + RFC 1123 §2.1 **LDH**: letters, digits, hyphens; no leading / trailing hyphen. Internationalized input is normalised to its IDNA **A-label** (`xn--`) form rather than rejected. | `validate_hostname` / `validate_host_label` |
 | **DNS record owners** — `DNSRecord.name` | RFC 2181 §11: LDH **plus underscore**, plus a leftmost `*` wildcard. | `validate_record_owner` / `validate_dns_label` |
-| **FQDNs** — `DNSZone.name`, the DHCP `domain-name` / `domain-search` options, bare-name rdata targets | A dotted series of RFC 2181 labels (underscore allowed, wildcards not). | `validate_fqdn` |
+| **FQDNs** — `DNSZone.name`, the DHCP `domain-name` / `domain-search` options | A dotted series of RFC 2181 labels (underscore allowed, wildcards not). | `validate_fqdn` |
+| **Rdata targets** — the name a CNAME, DNAME, NS, PTR, ALIAS, MX, SRV, NAPTR, SVCB or HTTPS record points at | As FQDNs for CNAME / DNAME / NS / PTR / ALIAS; readable rdata for the rest. A letter outside ASCII is stored as `xn--`. | `record_value_error` + `dns_form_target` |
 
 The record-owner rule is deliberately the **looser** one. RFC 1123 forbids
 an underscore; the DNS protocol does not — and `_acme-challenge`,
@@ -3032,12 +3033,29 @@ the *normalised* (IDNA-encoded, lower-cased, root-dot-stripped) value on
 success — so a Pydantic `field_validator` does both in one pass. Common
 caps across all three rules: label ≤ **63** characters, whole name ≤ **253**.
 
+A record's target is the exception to the canonical form (#6749). It goes
+through `dns_form_target`, which only converts the labels that hold a letter
+outside ASCII (IDNA2008 with UTS 46). ASCII labels keep their case, and the
+final dot stays as typed, because a target without one is relative to the zone.
+
+An MX or SRV value may also arrive with its numbers in it
+(`10 mail.example.com.`). They are moved to `priority` / `weight` / `port` on
+save (#6797), and they win over a field that says otherwise, as BIND9 served
+such a value. A row stored before that is not rewritten; Export and the drivers
+read it the same way, so the numbers go out once.
+
 ### 18.1 Validate on write — never auto-mutate
 
 **The validators run on write only. Existing rows are never rewritten.**
 Silently mutating an operator's stored name would be a worse failure than
 leaving it alone — so a non-conforming legacy row stays exactly as it is
 until someone edits it deliberately. §18.3 is how you find them.
+
+A record target stored with such a letter before #6749 is not rewritten
+either, but it is served right: the DNS agent converts it when it writes a
+zone (`spatium_dns_agent/dns_form.py`, the same standard as the API), and the
+control plane converts it for the agentless drivers, Export, Drift and Sync.
+Saving the record stores the `xn--` form. §18.3 does not look at targets.
 
 The one place a bad name must *not* raise is the **DHCP lease path**. A
 client-supplied hostname arriving off the wire (option 12 on a DISCOVER, a

@@ -71,6 +71,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import canonical_record_fields
 from app.models.dns import ZONE_DEFAULT_TTL, DNSRecord, DNSZone, servable_ttl
 
 # Ops that describe an RRset. Everything else on the record-op queue is
@@ -111,7 +112,7 @@ def rrset_target(op: str, record: dict[str, Any]) -> tuple[str, str] | None:
     return rrset_key(record)
 
 
-def _member(value: str, ttl: int | None, src: Any) -> dict[str, Any]:
+def _member(rtype: str, value: str, ttl: int | None, src: Any) -> dict[str, Any]:
     """One RRset member. ``src`` is either a ``DNSRecord`` or an op payload
     dict — both expose the structured fields under the same names.
 
@@ -120,9 +121,11 @@ def _member(value: str, ttl: int | None, src: Any) -> dict[str, Any]:
     about and not an identical twin (#1230). It never reaches the wire:
     ``_rrset_payload`` strips it."""
     getter = src.get if isinstance(src, dict) else lambda f: getattr(src, f, None)
-    out: dict[str, Any] = {"value": value, "ttl": ttl}
+    # #6749 — a row stored before its value was normalised is the same RR.
+    fields = canonical_record_fields(rtype, value, *(getter(f) for f in _STRUCT_FIELDS))
+    out: dict[str, Any] = {"value": fields.value, "ttl": ttl}
     for field in _STRUCT_FIELDS:
-        val = getter(field)
+        val = getattr(fields, field)
         if val is not None:
             out[field] = val
     row_id = src.get("record_id") if isinstance(src, dict) else getattr(src, "id", None)
@@ -188,7 +191,7 @@ async def resolve_rrsets(
         for row in rows:
             key = ((row.name or "@").lower(), (row.record_type or "").upper())
             if key in out:
-                out[key].append(_member(row.value, row.ttl, row))
+                out[key].append(_member(key[1], row.value, row.ttl, row))
     return out
 
 
@@ -219,7 +222,9 @@ def _fold(
     The result is de-duplicated: the database may hold twins, the wire must
     not carry the same RR twice.
     """
-    own = _member(record.get("value") or "", record.get("ttl"), record)
+    own = _member(
+        str(record.get("type") or ""), record.get("value") or "", record.get("ttl"), record
+    )
     row_id = own.get("id")
     if op == "delete" and row_id is not None:
         desired = [m for m in members if m.get("id") != row_id]

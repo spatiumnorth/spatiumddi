@@ -47,6 +47,7 @@ import dns.rdatatype
 import httpx
 import structlog
 
+from ..dns_form import dns_form_target
 from ..secure_io import harden_mode, write_private
 from ._process import (
     find_running_daemon,
@@ -205,7 +206,8 @@ def _record_content(rec: dict[str, Any], zone: str | None = None) -> str:
     spelling — and a refused rrset refuses the whole PATCH carrying it.
     """
     rtype = rec["type"].upper()
-    value = rec.get("value") or ""
+    # #6749 — a target stored before the control plane normalised it.
+    value = dns_form_target(rtype, rec.get("value") or "")
     if rtype == "TXT":
         return _quote_txt(value)
     if rtype == "CAA":

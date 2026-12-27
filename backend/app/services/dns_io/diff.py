@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from app.core.dns_names import RecordFields, canonical_record_fields
 from app.drivers.dns._txt import quote_txt
 from app.models.dns import DNSRecord
 from app.services.dns.cname_conflict import NameRow, refused_by_cname_rule
@@ -84,10 +85,18 @@ def _record_key(name: str, rtype: str, value: str, zone: str | None = None) -> t
     return (name.lower(), rtype, _canonical_value(rtype, value, zone))
 
 
+def _fields(record: ParsedRecord | DNSRecord) -> RecordFields:
+    # #6749 — a row stored before its value was normalised compares as served.
+    return canonical_record_fields(
+        record.record_type, record.value, record.priority, record.weight, record.port
+    )
+
+
 def _key_of(record: ParsedRecord | DNSRecord, zone: str | None, srv_port: bool) -> tuple[str, ...]:
-    key = _record_key(record.name, record.record_type, record.value, zone)
+    fields = _fields(record)
+    key = _record_key(record.name, record.record_type, fields.value, zone)
     if srv_port and key[1] == "SRV":
-        return (*key, str(record.port))
+        return (*key, str(fields.port))
     return key
 
 
@@ -210,7 +219,7 @@ def diff_records(
             ttl_changed = (p.ttl or 0) != (row.ttl or 0)
         if ttl_changed and p.ttl == rrset_min.get((p.name.lower(), p.record_type.upper())):
             ttl_changed = False
-        meta_changed = p.priority != row.priority or p.weight != row.weight or p.port != row.port
+        meta_changed = _fields(p)[1:] != _fields(row)[1:]
         return ttl_changed, meta_changed
 
     def _unchanged(p: ParsedRecord, row: DNSRecord) -> RecordChange:
