@@ -21,6 +21,7 @@ import re
 from typing import Any
 
 from app.drivers.dhcp.kea import _KEA_OPTION_NAMES, _KEA_OPTION_NAMES_V6
+from app.services.dhcp.option_validation import CODE_TO_NAME
 
 # ── Kea wire name → SpatiumDDI canonical name ────────────────────────
 #
@@ -39,6 +40,23 @@ def kea_option_to_canonical(name: str, *, address_family: str = "ipv4") -> str:
     name, falling back to the name verbatim when unrecognised."""
     table = _KEA_V6_NAME_TO_CANONICAL if address_family == "ipv6" else _KEA_V4_NAME_TO_CANONICAL
     return table.get(name, name)
+
+
+# The DHCPv6 codes of the options a scope holds by name. The DHCPv4 ones are
+# ``option_validation.CODE_TO_NAME``, which numbers only that family.
+_KEA_V6_CODE_TO_CANONICAL: dict[int, str] = {
+    23: "dns-servers",
+    24: "domain-search",
+    31: "ntp-servers",
+    59: "bootfile-name",
+}
+
+
+def kea_code_to_canonical(code: int, *, address_family: str = "ipv4") -> str:
+    """The stored key of an option a file gives by its code: the name
+    SpatiumDDI has for it, as for one given by name (#6671), else ``code:NN``."""
+    table = _KEA_V6_CODE_TO_CANONICAL if address_family == "ipv6" else CODE_TO_NAME
+    return table.get(code, f"code:{code}")
 
 
 # ── ISC dhcpd.conf option name → SpatiumDDI canonical name ───────────

@@ -1126,7 +1126,8 @@ def test_kea_shared_network_inheritance_member_wins_3336() -> None:
     assert (a.lease_time, a.min_lease_time, a.ddns_enabled) == (600, 300, True)
     assert (b.lease_time, b.min_lease_time, b.ddns_enabled) == (900, 300, False)
     text = " ".join(p.warnings)
-    assert "interface" in text and "relay" in text and "renew-timer" in text
+    assert "interface" in text and "renew-timer" in text
+    assert a.relay_addresses == b.relay_addresses == ["10.7.0.1"]  # held, so kept (#6667)
     assert any("client-class" in w for w in b.parse_warnings)
 
 

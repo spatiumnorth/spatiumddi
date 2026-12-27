@@ -141,6 +141,8 @@ class ImportedScope:
     ddns_enabled: bool = False
     ddns_hostname_policy: str = "client"
     v6_address_mode: str = "stateful"
+    # The relay addresses the source selects this subnet by (Kea ``relay``).
+    relay_addresses: list[str] = field(default_factory=list)
     skipped_options: dict[str, Any] = field(default_factory=dict)
     ha_info: str | None = None
     parse_warnings: list[str] = field(default_factory=list)

@@ -42,6 +42,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.address_text import parse_address
 from app.core.dns_names import validate_optional_hostname
 from app.core.integrity_errors import unique_violation_constraint
 from app.core.mac import canonicalize_mac
@@ -508,6 +509,30 @@ def drop_duplicate_reservations(scopes: list[ImportedScope]) -> list[str]:
     return warnings
 
 
+def drop_invalid_relays(scopes: list[ImportedScope]) -> list[str]:
+    """Spell each relay address as the scope form stores it, and leave out what
+    is not an address of the scope's family: Kea refuses its whole
+    configuration for one. Same contract as the other ``drop_*`` checks."""
+    warnings: list[str] = []
+    for scope in scopes:
+        version = 6 if scope.address_family == "ipv6" else 4
+        kept: dict[str, None] = {}
+        for raw in scope.relay_addresses:
+            try:
+                address = parse_address(str(raw).strip())
+            except ValueError:
+                address = None
+            if address is None or address.version != version:
+                warnings.append(
+                    f"{scope.subnet_cidr}: relay address {str(raw)[:80]!r} not imported: "
+                    f"not an IPv{version} address."
+                )
+            else:
+                kept[str(address)] = None
+        scope.relay_addresses = list(kept)
+    return warnings
+
+
 def fix_lease_times(scopes: list[ImportedScope]) -> list[str]:
     """Bring each scope's lease times into ``min <= lease <= max`` (#6674).
 
@@ -769,6 +794,48 @@ async def describe_client_classes(
     return out
 
 
+# ── Options the target group cannot serve (#6671) ────────────────────
+
+
+async def describe_raw_options(
+    db: AsyncSession, preview: ImportPreview, *, target_group_id: uuid.UUID
+) -> list[str]:
+    """Name, before the commit, each option of a Kea file that only its code
+    names and that the target group's servers cannot be given. The commit drops
+    them (``rekey_raw_options``). Read-only."""
+    if preview.source != "kea":
+        return []
+    owners: list[tuple[str, str, dict[str, Any]]] = []
+    for scope in preview.scopes:
+        family = scope.address_family
+        owners.append((scope.subnet_cidr, family, scope.options))
+        owners.extend(
+            (f"{scope.subnet_cidr}: pool {p.pd_prefix or p.start_ip}", family, p.options)
+            for p in scope.pools
+        )
+        owners.extend(
+            (f"{scope.subnet_cidr}: reservation {r.ip_address}", family, r.options)
+            for r in scope.reservations
+        )
+    owners.extend(
+        (f"client class {c.name!r}", c.address_family or "ipv4", c.options)
+        for c in preview.client_classes
+        if c.supported
+    )
+    if not any(raw_code_keys(options) for _, _, options in owners):
+        return []
+    raw_codes = await group_raw_codes(db, target_group_id)
+    lines: list[str] = []
+    for owner, family, options in owners:
+        _, dropped = rekey_raw_options(options, raw_codes=raw_codes, address_family=family)
+        if dropped:
+            lines.append(
+                f"{_FORECAST_PREFIX}{owner}: option(s) {_listed(dropped)} are not stored: no "
+                "server in the target group can be given them by code."
+            )
+    return bounded_lines(lines)
+
+
 # ── What an Overwrite does to the scope itself (#6677) ───────────────
 
 
@@ -804,6 +871,8 @@ def _overwrite_values(
         values["max_lease_time"] = parsed.max_lease_time
     if source == "kea":
         values["ddns_enabled"] = parsed.ddns_enabled
+    if parsed.relay_addresses:
+        values["relay_addresses"] = list(parsed.relay_addresses)
     # A dhcpd.conf or Kea file has no word for a disabled scope.
     if take_state:
         values["is_active"] = parsed.is_active
@@ -861,6 +930,10 @@ def _overwrite_changes(
                 f"{label}: {'none' if old in (None, '') else old} becomes "
                 f"{'none' if new in (None, '') else new}."
             )
+    relays = values.get("relay_addresses")
+    if relays is not None and relays != list(existing.relay_addresses or []):
+        had = ", ".join(existing.relay_addresses or []) or "none"
+        out.append(f"Relay agents: {had} becomes {', '.join(relays)}.")
     old_options = canonical_domain_options(existing.options or {})
     new_options = values["options"]
     removed = sorted(set(old_options) - set(new_options))
@@ -945,7 +1018,7 @@ async def _overwrite_settings_kept(
             "The scope stays enabled, although the file refuses its clients. Disable it if "
             "they should not be answered."
         )
-    if existing.relay_addresses:
+    if existing.relay_addresses and not parsed.relay_addresses:
         out.append(f"Relay agents stay: {', '.join(existing.relay_addresses)}.")
     profiles = list(
         await db.scalars(
@@ -1728,6 +1801,7 @@ def _scope_kwargs(
         options=canonical_domain_options(parsed.options),
         ddns_enabled=parsed.ddns_enabled,
         ddns_hostname_policy=parsed.ddns_hostname_policy or "client",
+        relay_addresses=list(parsed.relay_addresses),
         import_source=source,
         imported_at=now,
     )
@@ -2332,6 +2406,7 @@ async def commit_import(
     warnings.extend(drop_unservable_hostnames(preview.scopes))
     warnings.extend(drop_invalid_pools(preview.scopes))
     warnings.extend(fix_lease_times(preview.scopes))
+    warnings.extend(drop_invalid_relays(preview.scopes))
     warnings.extend(drop_invalid_options(preview.scopes, preview.client_classes))
 
     # #1347 — options arrive in the SOURCE server's raw spelling (the Windows

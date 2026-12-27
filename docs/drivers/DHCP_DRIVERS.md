@@ -567,13 +567,19 @@ per-scope savepoint pattern.
 - `kea_parser.py` — strips Kea's JSON-with-comments (`//`, `#`,
   `/* */`) string-aware, then walks `Dhcp4.subnet4` / `Dhcp6.subnet6`.
   Inverts the Kea driver's option-name map (`options.py` builds
-  the inverse of `_KEA_OPTION_NAMES` / `_KEA_OPTION_NAMES_V6`). Pools
-  parse both `"a - b"` and CIDR forms; `code:NN` option-data round-trips
-  the same way the driver renders it. DUID-only v6 reservations are
-  skipped (our reservations are MAC-keyed). Top-level `client-classes`
-  import verbatim — Kea `test` expressions are SpatiumDDI's native class
-  shape. `hooks-libraries` / `control-socket` / `lease-database` /
-  `loggers` are listed unsupported.
+  the inverse of `_KEA_OPTION_NAMES` / `_KEA_OPTION_NAMES_V6`). An
+  option given by code gets its SpatiumDDI name, or stays `code:NN`
+  where SpatiumDDI has none. Pools parse both `"a - b"` and CIDR forms;
+  `pd-pools` become prefix pools. Class limits of the shared network,
+  subnet and pool are resolved to the one `class_restriction` that
+  admits nobody Kea refused, or the pool is left out. Global
+  reservations go to the subnet that holds them; DHCPv6 reservations
+  by DUID are kept. Top-level `client-classes` import verbatim — Kea
+  `test` expressions are SpatiumDDI's native class shape.
+  `hooks-libraries` / `control-socket` / `lease-database` / `loggers`
+  are listed unsupported, and every other key not read is named. The
+  full mapping is in
+  [MIGRATION.md](../features/MIGRATION.md#what-a-kea-file-becomes).
 - `windows_dhcp_pull.py` — reuses `WindowsDHCPReadOnlyDriver.get_scopes()`
   (the same read path the Logs surface uses), reshaping its
   neutral dicts. IPv4 only; option names already arrive canonical.

@@ -206,24 +206,11 @@ Three sources, all reducing to canonical `ImportedScope` +
   exactly the shape SpatiumDDI's own Kea driver renders. The parser
   strips Kea's JSON-with-comments extensions (string-aware), accepts
   either a wrapped (`{"Dhcp4": {…}}`) or bare (`{"subnet4": […]}`)
-  body, and maps `subnet4` / `subnet6` → scopes, `pools` → pools,
-  `reservations` → reservations, `option-data` → canonical options,
-  and top-level `client-classes` → client classes (Kea `test`
+  body, and maps `subnet4` / `subnet6` → scopes, `pools` and `pd-pools`
+  → pools, `reservations` → reservations, `option-data` → canonical
+  options, and top-level `client-classes` → client classes (Kea `test`
   expressions are SpatiumDDI's native class shape, so they import
-  verbatim). Subnets under `shared-networks` are flattened into
-  individual scopes, as the ISC importer does: a member inherits the
-  network's `option-data` (option by option), `valid-lifetime`,
-  `min-` / `max-valid-lifetime` and `ddns-send-updates`, and its own
-  value wins. The preview says each network was flattened, and names
-  any setting a scope has no field for (`interface`, `relay`,
-  `client-class`, `match-client-id`, other `ddns-*`, …) on the
-  network or on a subnet, so a lost relay or interface binding is
-  never silent. A reservation whose
-  address is not an IP address, is the wrong family, or lies outside
-  its scope's subnet (the static form's rule) is dropped in the
-  preview and the commit with a warning naming it, and the scope is
-  still imported; a Dhcp6 reservation's further `ip-addresses` and its
-  `prefixes` are named as not imported.
+  verbatim). See [What a Kea file becomes](#what-a-kea-file-becomes).
 - **Windows DHCP live-pull** *(Phase 2)* — pick a registered
   `windows_dhcp` server with WinRM credentials; the importer reuses the
   Path A read driver (`Get-DhcpServerv4Scope` + option values +
@@ -238,6 +225,56 @@ Three sources, all reducing to canonical `ImportedScope` +
   `class` declarations are surfaced for **manual review**
   (`supported=false`) and never auto-created; `failover` / `key` / `zone` /
   `include` are listed in the "didn't import" panel.
+
+### What a Kea file becomes
+
+| In the file | What is stored |
+|---|---|
+| A shared network | one scope per member subnet. A member takes the network's `option-data`, lease times, `ddns-send-updates`, `relay` and class limit; its own value wins |
+| `valid-lifetime`, `min-` / `max-valid-lifetime` at any level | the scope's lease time and limits |
+| An option, by `name` or by `code` | the same option under its SpatiumDDI name. A code SpatiumDDI has no name for is kept as `code:NN` where the target group can serve it |
+| A pool's `option-data` | the pool's options (address pools only) |
+| `pd-pools` | prefix delegation pools, with the excluded prefix |
+| `client-class` / `client-classes` on a pool | the pool's class |
+| The same on a subnet or shared network | put on each of its pools, as a scope has no class limit |
+| A global reservation with an address | a reservation of the subnet that holds the address, when `reservations-global` is on there |
+| A DHCPv6 reservation by DUID | a reservation by DUID |
+| `relay` | the scope's **Relay agents** |
+| A class `DROP` that lists MAC addresses only, or a reservation in `DROP` | group-wide MAC blocks |
+
+A limit that cannot be held never widens who is served:
+
+- A pool holds one class. With a list, it is limited to one of its classes,
+  and the preview names the others. When the pool, its subnet and its shared
+  network allow no class in common, the pool is left out.
+- A pool limited to a class with `only-in-additional-list` is left out.
+- A `DROP` class with any other rule than a list of MAC addresses leaves out
+  every pool of that family: without the rule, the clients it refuses would
+  be answered.
+- An option limited to a class (`client-classes` on the option) is left out.
+  Everyone keeps the general value. A device policy's own tags, in a file
+  SpatiumDDI rendered, are skipped as before.
+- An option with `never-send` is left out. `never-send` on a pool, a
+  reservation or a class cannot be held, and the preview says so.
+  Kea's manual says such an option is never sent, and the import follows it.
+  Kea 3.2.1 was seen to send `routers`, `domain-name-servers` and
+  `domain-name` all the same when they carry data, so compare those three on a
+  file that marks one.
+- A limit to Kea's `HA_<server>` classes on a pool is not kept: a server group
+  shares its pools between its servers itself.
+
+The preview names everything else it does not store: `always-send`, options of
+another option space or written in hexadecimal (`csv-format: false`),
+`next-server`, `server-hostname`, `boot-file-name`, the classes of a
+reservation, identifiers other than MAC or DUID, `renew-timer`,
+`rebind-timer`, `interface`, `preferred-lifetime`, other `ddns-*` settings and
+any key the importer does not read. A reservation whose address is not an IP
+address, is the wrong family, or lies outside its scope's subnet is dropped
+with a warning, and the scope is still imported.
+
+An imported scope takes an option of the top of the file as its own, and Kea
+takes a scope's option before a class's. When a class and the top of the file
+both set one option, the preview says so.
 
 ### What a `dhcpd.conf` becomes
 
@@ -334,7 +371,8 @@ preview lists, per scope, what changes and what stays:
 | Description | kept | kept | the server's, else kept |
 | DDNS flag | the file's | kept | kept |
 | Enabled / disabled | kept | kept | kept, unless enabling on commit |
-| Relay agents, phone and PXE profiles, tags, router advertisements, IPv6 address mode, lease cache, host-name sync, DNS drift tracking, DDNS host-name policy | kept | kept | kept |
+| Relay agents | the file's `relay`, else kept | kept | kept |
+| Phone and PXE profiles, tags, router advertisements, IPv6 address mode, lease cache, host-name sync, DNS drift tracking, DDNS host-name policy | kept | kept | kept |
 
 A pool or reservation that the file states again (same range, or same address
 and MAC or DUID) keeps what the source does not state: the pool's name, lease
@@ -342,8 +380,7 @@ time and options,
 the reservation's description and tags. A reservation whose host name or options
 the file changes is listed in the preview.
 
-No source states a relay address: the Kea importer names `relay` as not
-imported.
+Only a Kea file states a relay address.
 
 ### Lease times, duplicate reservations
 
