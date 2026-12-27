@@ -107,7 +107,8 @@ whiptail --yesno "$SUMMARY" 18 76 || {
 
 # Rewrite role-config atomically (temp + rename). Preserve mode 0600
 # (the pairing code is bearer-auth until the supervisor's first
-# successful register call).
+# successful register call). The supervisor runs unprivileged and cannot
+# read this file; its entrypoint passes ROLE= on to it (#6790).
 TMP="$ROLE_CONFIG.new"
 cat > "$TMP" <<EOF
 ROLE=appliance
