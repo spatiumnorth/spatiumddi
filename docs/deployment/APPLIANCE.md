@@ -51,6 +51,17 @@ Four HelmChart CRs make up an appliance. Firstboot writes up to three of them in
 
 Firstboot also stages `spatium-appliance-tls.yaml` (the Web UI certificate Secret) beside them; it is a plain manifest, not a HelmChart.
 
+**A change that helm cannot apply leaves the pods as they are (#6605).** k3s runs helm for each release. By its own default it answers a refused run by uninstalling the release and installing it again, which stopped every DNS and DHCP server of a cluster in the same second. All four run under `failurePolicy: retry` instead: helm tries the change again until it goes through. A run is refused for one of two reasons:
+
+- **A field set by hand.** After a `kubectl patch` or `kubectl edit` the field belongs to kubectl. Helm takes a field that the chart sets back with the chart's next change (`forceConflicts`), so put a value that should stay into the release's HelmChartConfig. Not on `spatium-control`, where the seed sizes the database cluster by hand (#1313): there the change waits until the field has the chart's value again. What the chart does not set stays as it is, a rollout restart for example.
+- **A value Kubernetes does not accept,** a memory request above the limit for example. The pods go on with what they had, and a corrected value is applied by itself. Until then helm tries again about every ten seconds, which keeps one node's CPU busier than usual. The Web UI does not show a refused change. This does. It prints `deployed`, or `failed` and the reason (MetalLB's release is in the namespace `metallb-system`):
+
+  ```sh
+  kubectl -n spatium get secrets -l owner=helm,name=spatiumddi-appliance \
+    --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].data.release}' \
+    | base64 -d | base64 -d | gunzip | jq -r '.info.status, .info.description'
+  ```
+
 ### Why k3s
 
 The pre-#183 docker-compose path fought us on three things every operator-facing release ran into:
@@ -1563,7 +1574,11 @@ with a DNS VIP configured that is two helm upgrades, the first moving named
 back onto hostNetwork and the second moving it off again. Only if the CR is
 absent (`kubectl -n kube-system get helmchartconfig spatiumddi-appliance`
 answers NotFound) is creating it with `kubectl apply` and only the
-`dnsBind9` block fine; the supervisor adds its keys beside it. Two things
+`dnsBind9` block fine; the supervisor adds its keys beside it. Give it
+`failurePolicy: retry` beside `valuesContent`: without one it takes k3s's
+default, which overrides the chart's until the next boot (#6605). Keep a
+request at or below its limit, or Kubernetes refuses the change and named goes
+on as it was (["HelmChart CRs"](#helmchart-crs) says how to see that). Two things
 the supervisor's merge does not keep: a value you set for one of its three
 keys (the supervisor's wins), and YAML comments, which are dropped the next
 time it has to change one of its keys and rewrites the document.
