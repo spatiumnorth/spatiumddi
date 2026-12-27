@@ -124,6 +124,9 @@ async def test_the_search_queries_are_served_by_trigram_indexes(
         sa.event.remove(connection.sync_connection, "before_cursor_execute", _capture)
     assert r.status_code == 200, r.text
     assert len(sent) == 2, "expected the count query and the page query"
+    # An install has too few IP spaces for autovacuum to analyze that table, and
+    # joined into the search it made PostgreSQL read every address after all.
+    assert not any("ip_space" in statement for statement, _ in sent)
 
     # The tables are empty, so rule out every other way to read ip_address: a
     # sequential or full index scan left in the plan means no index can serve
