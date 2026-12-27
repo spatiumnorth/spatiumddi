@@ -1070,10 +1070,8 @@ export function FleetTab({
   });
   // Issue #170 Wave E follow-up — re-authorize a revoked appliance. It
   // approves the appliance again, so it goes through the same dialog as
-  // Approve; the supervisor's three-strike detector self-clears on the next
-  // 200.
-  // The operator may still need to re-fire role assignment to bring
-  // services back up since the revoke teardown ran a ``compose stop``.
+  // Approve; the supervisor leaves its revoked state on the next heartbeat the
+  // control plane accepts, and applies its role assignment again.
   const reauthorize = useMutation({
     mutationFn: ({ id, stepUp }: { id: string; stepUp: StepUpFields }) =>
       applianceApprovalApi.reauthorize(id, stepUp),
@@ -1825,9 +1823,10 @@ export function FleetTab({
                 <span className="rounded bg-amber-500/15 px-1 font-medium text-amber-700 dark:text-amber-400">
                   revoked
                 </span>{" "}
-                — heartbeats start returning 403, the supervisor's three-strike
-                detector tears down its DNS / DHCP service containers within ~3
-                min, and the chip on the appliance console flips to red.
+                — heartbeats start returning 403. After two refused heartbeats,
+                usually within a minute, the supervisor takes down its DNS /
+                DHCP service containers, and the appliance console shows a red
+                Pairing line.
               </p>
               <p className="mt-2 text-sm">
                 The row stays for <strong>30 days</strong> by default — long
@@ -1886,7 +1885,7 @@ export function FleetTab({
           confirmLabel="Revoke"
           tone="destructive"
           loading={remove.isPending}
-          requireCheckboxLabel={`I understand ${deleteTarget.hostname} will stop heartbeating successfully and its service containers will tear down within ~3 minutes.`}
+          requireCheckboxLabel={`I understand ${deleteTarget.hostname} will stop heartbeating successfully and its DNS / DHCP service containers will be taken down, usually within a minute.`}
           requirePassword
           passwordError={deletePwError}
           onConfirm={(password) =>

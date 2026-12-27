@@ -5740,11 +5740,9 @@ async def reauthorize_appliance(
     body: ApproveApplianceRequest | None = None,
 ) -> ApplianceRow:
     """Lift a soft-delete: clear ``revoked_at`` and put the appliance
-    back in ``approved``. The supervisor's three-strike detector will
-    self-clear on the next 200 heartbeat — but bringing service
-    containers BACK up requires the operator to re-fire the role
-    assignment (the supervisor's revoke-teardown ran a ``compose stop``;
-    a fresh role-assignment apply re-runs ``up -d``).
+    back in ``approved``. The supervisor leaves its revoked state on the
+    next 200 heartbeat and applies its role assignment again, which
+    brings the service containers back.
 
     This approves the appliance again, so it asks for the operator's password
     or authenticator code, as Approve does.

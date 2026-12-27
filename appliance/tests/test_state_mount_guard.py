@@ -168,12 +168,12 @@ def test_the_started_unit_is_the_fstab_mount_of_state() -> None:
 # ── the console's Identity row ──────────────────────────────────────────
 
 CONSOLE = BIN / "spatium-console"
-_CONSOLE_NAMES = {"_state_not_mounted", "pairing_status"}
+_CONSOLE_NAMES = {"_state_not_mounted", "pairing_status", "pairs_with_control_plane"}
 HELD = ("Held: STATE not mounted, see /var/log/spatiumddi/etc-render.log", "bold red")
 
 
 def _console(root: Path, *, state_mounted: bool) -> dict[str, Any]:
-    """Lift the two functions out of the shipped console (it imports rich and
+    """Lift those functions out of the shipped console (it imports rich and
     psutil at load, which this suite does not install) and run them against a
     fake root: every absolute path is read under ``root``."""
     tree = ast.parse(CONSOLE.read_text(encoding="utf-8"))
