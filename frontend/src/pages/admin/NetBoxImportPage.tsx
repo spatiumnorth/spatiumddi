@@ -291,7 +291,7 @@ export function NetBoxImportPage() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto p-4 pb-24">
         <div className="mb-4 rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
           <div className="mb-1 font-medium text-foreground">
             NetBox — live API pull
