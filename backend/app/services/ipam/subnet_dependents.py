@@ -51,8 +51,9 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import user_has_permission
 from app.models.address_set import AddressSet
-from app.models.auth import APIToken, Role
+from app.models.auth import APIToken, Role, User
 from app.models.bacnet import BACnetDevice
 from app.models.circuit import Circuit
 from app.models.dicom import DICOMApplicationEntity
@@ -65,6 +66,7 @@ from app.models.overlay import OverlaySite
 from app.models.time_bound_grant import TimeBoundGrant
 from app.models.wol_schedule import WolSchedule
 from app.services.dns.sync_check import reverse_zone_network
+from app.services.feature_modules import is_module_enabled
 
 # (label, plural label, model, column) for every SET NULL link we re-point.
 LINKS: tuple[tuple[str, str, Any, str], ...] = (
@@ -146,6 +148,21 @@ async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Depe
 def _selector_subnet_ids(sch: WolSchedule) -> list[str]:
     raw = (sch.target_selector or {}).get("subnet_ids")
     return [str(x) for x in raw] if isinstance(raw, list) else []
+
+
+async def may_name_wake_schedules(db: AsyncSession, user: User) -> bool:
+    """Whether a preview may name the Wake-on-LAN schedules it counts: the
+    Wake Scheduler is on, and its own read routes would admit the caller."""
+    if not any(user_has_permission(user, "read", t) for t in ("wol_schedule", "use_network_tools")):
+        return False
+    return await is_module_enabled(db, "tools.wake_scheduler")
+
+
+def _wol_subject(dep: Dependents, named: bool) -> str:
+    """How a preview warning refers to the schedules: the count, with their
+    names for a caller who may read them."""
+    names = f" ({_wol_names(dep)})" if named else ""
+    return f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s){names}"
 
 
 def _wol_names(dep: Dependents, limit: int = 10) -> str:
@@ -295,7 +312,9 @@ def _set_pieces(aset: AddressSet, child_nets: list[Any]) -> list[tuple[int, dict
     return pieces
 
 
-def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
+def split_warnings(
+    dep: Dependents, child_nets: list[Any], *, name_schedules: bool = False
+) -> list[str]:
     out: list[str] = []
     if dep.address_sets:
         multi = sum(1 for a in dep.address_sets if len(_set_pieces(a, child_nets)) > 1)
@@ -327,7 +346,7 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
         )
     if dep.wol_schedules:
         out.append(
-            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) ({_wol_names(dep)}) target "
+            f"{_wol_subject(dep, name_schedules)} target "
             "the parent subnet; "
             "they are re-pointed to every child so they keep waking the same hosts."
         )
@@ -510,7 +529,7 @@ def merge_conflicts(dep: Dependents) -> list[tuple[str, str]]:
     return out
 
 
-def merge_warnings(dep: Dependents) -> list[str]:
+def merge_warnings(dep: Dependents, *, name_schedules: bool = False) -> list[str]:
     out: list[str] = []
     if dep.address_sets:
         out.append(
@@ -537,7 +556,7 @@ def merge_warnings(dep: Dependents) -> list[str]:
         )
     if dep.wol_schedules:
         out.append(
-            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) ({_wol_names(dep)}) target "
+            f"{_wol_subject(dep, name_schedules)} target "
             "a source subnet; "
             "they are re-pointed to the merged subnet."
         )

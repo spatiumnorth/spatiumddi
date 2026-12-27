@@ -353,7 +353,9 @@ def _normalize_mac(value: str) -> str:
         "description, oper status, and last_seen. Use for operator "
         "questions like 'what port is 192.168.0.6 connected to' or "
         "'find the switch port for aa:bb:cc:dd:ee:ff'. Pass either "
-        "``ip`` or ``mac`` (mac is faster — skips the IP→MAC step)."
+        "``ip`` or ``mac`` (mac is faster — skips the IP→MAC step). "
+        "``withheld: ['ip_address']`` means IPAM rows the caller may not "
+        "read were not used, only the ARP table."
     ),
     args_model=FindSwitchportArgs,
     category="network",
@@ -363,6 +365,11 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
         return {
             "error": "Either ``ip`` or ``mac`` is required.",
         }
+
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
+    # What was left out of the answer for want of a permission.
+    left_out: dict[str, Any] = {}
 
     # Step 1: resolve to MAC if only IP was given.
     target_mac: str | None = _normalize_mac(args.mac) if args.mac else None
@@ -387,8 +394,19 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
         )
         if space_uuid is not None:
             ip_q = ip_q.where(Subnet.space_id == space_uuid)
+        # The gate is read on network devices. An IPAM row's MAC is shown only
+        # to a caller who may read every address or the row's subnet, as over
+        # REST, where a grant on one address alone opens no route.
+        # Flagged from the caller's grants alone, so it says nothing about
+        # whether IPAM holds this address.
+        reads_addresses = user_has_permission(user, "read", "ip_address")
+        if not (reads_addresses or user_has_permission(user, "read", "subnet")):
+            left_out = {"withheld": ["ip_address"]}
         ip_rows = [
-            (row, sp) for row, sp in (await db.execute(ip_q)).all() if row.mac_address is not None
+            (row, sp)
+            for row, sp in (await db.execute(ip_q)).all()
+            if row.mac_address is not None
+            and (reads_addresses or user_has_permission(user, "read", "subnet", row.subnet_id))
         ]
         ipam_macs = {_normalize_mac(str(row.mac_address)) for row, _ in ip_rows}
         if len(ipam_macs) > 1:
@@ -430,6 +448,7 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
                 "by SNMP polling yet. Check list_network_devices for "
                 "polled switches and verify SNMP credentials."
             ),
+            **left_out,
         }
 
     # Step 2: walk the FDB.
@@ -466,6 +485,7 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
                 "shows up in upstream FDB), or polling hasn't fired "
                 "since the host last sent traffic."
             ),
+            **left_out,
         }
 
     # Filter out trunk / uplink ports — when a MAC is learned on a
@@ -480,6 +500,7 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
         "is_voip_phone": voip_phone,
         "ip": args.ip,
         "ip_source": ip_source,  # "ipam" | "arp" | None
+        **left_out,
         "match_count": len(fdb_rows),
         "matches": [
             {

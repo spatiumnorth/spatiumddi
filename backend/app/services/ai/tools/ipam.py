@@ -1295,12 +1295,16 @@ class FindAddressSetsArgs(BaseModel):
 
 @register_tool(
     name="find_address_sets",
-    permission=("read", ("address_set", "subnet")),
+    # As the REST list: any grant on address sets admits, and each row is
+    # narrowed below.
+    permission=("read", "address_set"),
+    scoped_actions=("read", "write", "delete"),
     description=(
         "List address sets — named, RBAC-scoped slices of a subnet's "
         "address space (a contiguous range like .50–.99 or an explicit "
         "list of hosts) used to delegate edit of just that slice without "
-        "subnet-wide write. Filterable by subnet and name substring."
+        "subnet-wide write. Filterable by subnet and name substring. Lists "
+        "the sets the caller may read, as the address-set list does."
     ),
     args_model=FindAddressSetsArgs,
     category="ipam",
@@ -1309,9 +1313,11 @@ class FindAddressSetsArgs(BaseModel):
 async def find_address_sets(
     db: AsyncSession, user: User, args: FindAddressSetsArgs
 ) -> list[dict[str, Any]] | dict[str, Any]:
-    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+    from app.services.ipam.address_set_visibility import (  # noqa: PLC0415 — avoid cycle
+        narrow_to_readable_sets,
+    )
 
-    stmt = select(AddressSet)
+    stmt = narrow_to_readable_sets(select(AddressSet), user)
     if args.subnet_id:
         try:
             stmt = stmt.where(AddressSet.subnet_id == uuid.UUID(args.subnet_id))
@@ -1321,10 +1327,6 @@ async def find_address_sets(
         stmt = stmt.where(AddressSet.name.ilike(f"%{args.search}%"))
     stmt = stmt.order_by(AddressSet.name).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
-    # Read-model (#103, finding #4): an MCP caller may see a set only if they can
-    # READ its parent subnet — otherwise any authenticated copilot user could
-    # enumerate the whole fleet's delegation slices. Superadmin / IPAM-reader
-    # pass for all; a zero-subnet-read caller gets nothing.
     return [
         {
             "id": str(s.id),
@@ -1338,7 +1340,6 @@ async def find_address_sets(
             "site_id": str(s.site_id) if s.site_id else None,
         }
         for s in rows
-        if user_has_permission(user, "read", "subnet", s.subnet_id)
     ]
 
 
@@ -1434,7 +1435,8 @@ class CountAddressSetsArgs(BaseModel):
 
 @register_tool(
     name="count_address_sets",
-    permission=("read", ("address_set", "subnet")),
+    permission=("read", "address_set"),
+    scoped_actions=("read", "write", "delete"),
     description=(
         "Total count of address sets plus a breakdown by range kind "
         "(contiguous vs explicit). Use to answer 'how many address sets "
@@ -1447,21 +1449,17 @@ class CountAddressSetsArgs(BaseModel):
 async def count_address_sets(
     db: AsyncSession, user: User, args: CountAddressSetsArgs
 ) -> dict[str, Any]:
-    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+    from app.services.ipam.address_set_visibility import (  # noqa: PLC0415 — avoid cycle
+        narrow_to_readable_sets,
+    )
 
-    # Count only sets whose parent subnet the caller can READ (#103, finding #4).
-    # The per-row subnet check is synchronous Python, so the SQL can't group it
-    # in-DB; pull just (subnet_id, range_kind) and aggregate the visible rows.
-    rows = (await db.execute(select(AddressSet.subnet_id, AddressSet.range_kind))).all()
-    total = 0
-    by_kind: dict[str, int] = {}
-    for subnet_id, range_kind in rows:
-        if not user_has_permission(user, "read", "subnet", subnet_id):
-            continue
-        total += 1
-        by_kind[range_kind] = by_kind.get(range_kind, 0) + 1
+    # Only the sets the caller may read are counted (#103).
+    stmt = narrow_to_readable_sets(
+        select(AddressSet.range_kind, func.count(AddressSet.id)), user
+    ).group_by(AddressSet.range_kind)
+    by_kind = {kind: int(n) for kind, n in (await db.execute(stmt)).all()}
     return {
-        "address_sets": total,
+        "address_sets": sum(by_kind.values()),
         "by_range_kind": by_kind,
     }
 

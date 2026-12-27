@@ -10349,13 +10349,19 @@ async def split_subnet_preview(
     db: DB,
 ) -> SplitSubnetPreviewResponse:
     _require_type_write(current_user, "subnet")
+    from app.services.ipam.subnet_dependents import may_name_wake_schedules
     from app.services.ipam.subnet_split import preview_subnet_split
 
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
 
-    preview = await preview_subnet_split(db, subnet, body.new_prefix_length)
+    preview = await preview_subnet_split(
+        db,
+        subnet,
+        body.new_prefix_length,
+        name_wake_schedules=await may_name_wake_schedules(db, current_user),
+    )
     return SplitSubnetPreviewResponse(
         parent_cidr=preview.parent_cidr,
         new_prefix_length=preview.new_prefix_length,
@@ -10501,13 +10507,19 @@ async def merge_subnet_preview(
 ) -> MergeSubnetPreviewResponse:
     _require_type_write(current_user, "subnet")
     _require_merge_sources_writable(current_user, subnet_id, body.sibling_subnet_ids)
+    from app.services.ipam.subnet_dependents import may_name_wake_schedules
     from app.services.ipam.subnet_merge import preview_subnet_merge
 
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
 
-    preview = await preview_subnet_merge(db, subnet, body.sibling_subnet_ids)
+    preview = await preview_subnet_merge(
+        db,
+        subnet,
+        body.sibling_subnet_ids,
+        name_wake_schedules=await may_name_wake_schedules(db, current_user),
+    )
     return MergeSubnetPreviewResponse(
         merged_cidr=preview.merged_cidr,
         source_subnets=[_MergeSourceResp(id=s.id, cidr=s.cidr) for s in preview.source_subnets],
