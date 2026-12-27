@@ -47,11 +47,13 @@ from app.services.dhcp_import import (
     describe_mac_blocks,
     describe_mirrors,
     describe_overwrites,
+    describe_raw_options,
     describe_routers,
     detect_conflicts,
     drop_duplicate_reservations,
     drop_invalid_options,
     drop_invalid_pools,
+    drop_invalid_relays,
     drop_invalid_reservations,
     drop_unservable_hostnames,
     fix_lease_times,
@@ -110,6 +112,7 @@ class ImportedPoolOut(BaseModel):
 class ImportedMACBlockOut(BaseModel):
     mac_address: str
     description: str = ""
+    kept_off: bool = False
 
 
 class ImportedClientClassOut(BaseModel):
@@ -139,6 +142,7 @@ class ImportedScopeOut(BaseModel):
     ddns_enabled: bool = False
     ddns_hostname_policy: str = "client"
     v6_address_mode: str = "stateful"
+    relay_addresses: list[str] = Field(default_factory=list)
     skipped_options: dict = Field(default_factory=dict)
     ha_info: str | None = None
     parse_warnings: list[str] = Field(default_factory=list)
@@ -317,6 +321,7 @@ def _scope_to_pydantic(s: ImportedScope) -> ImportedScopeOut:
         ddns_enabled=s.ddns_enabled,
         ddns_hostname_policy=s.ddns_hostname_policy,
         v6_address_mode=s.v6_address_mode,
+        relay_addresses=list(s.relay_addresses),
         skipped_options=dict(s.skipped_options),
         ha_info=s.ha_info,
         parse_warnings=list(s.parse_warnings),
@@ -357,6 +362,7 @@ def _scope_from_pydantic(o: ImportedScopeOut) -> ImportedScope:
         ddns_enabled=o.ddns_enabled,
         ddns_hostname_policy=o.ddns_hostname_policy,
         v6_address_mode=o.v6_address_mode,
+        relay_addresses=list(o.relay_addresses),
         skipped_options=dict(o.skipped_options),
         ha_info=o.ha_info,
         parse_warnings=list(o.parse_warnings),
@@ -595,6 +601,7 @@ async def _attach_conflicts(
     preview.warnings.extend(drop_invalid_pools(preview.scopes))
     # #6674 — a set of lease times Kea refuses is never stored.
     preview.warnings.extend(fix_lease_times(preview.scopes))
+    preview.warnings.extend(drop_invalid_relays(preview.scopes))
     # #3730 — an option the scope API refuses is never stored; say so here.
     preview.warnings.extend(drop_invalid_options(preview.scopes, preview.client_classes))
     # #6000 — what Overwrite would delete and keep, after the drops above.
@@ -606,6 +613,10 @@ async def _attach_conflicts(
         await describe_routers(
             db, preview, target_group_id=target_group_id, ipam_space_id=ipam_space_id
         )
+    )
+    # #6671 — options given by code that the group cannot be given.
+    preview.warnings.extend(
+        await describe_raw_options(db, preview, target_group_id=target_group_id)
     )
     # #6672 — classes the group already has.
     preview.warnings.extend(
@@ -671,7 +682,8 @@ async def kea_preview(
     per-scope conflict status. Side-effect-free — no DB writes."""
     data = await _read_upload(file)
     try:
-        preview = parse_kea_config(data)
+        # Off the event loop: a large file is seconds of parsing.
+        preview = await asyncio.to_thread(parse_kea_config, data)
     except KeaImportError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     await _attach_conflicts(
