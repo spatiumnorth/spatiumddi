@@ -2682,6 +2682,17 @@ def heartbeat_once(
         # longer waits for it either.
         from . import k8s_api  # noqa: PLC0415
 
+        # #6514 — first of all, so that a node which is promoted again does not
+        # wait for the rest: the members the control plane wants beside this
+        # node. It is the control plane's own list, never the one the firewall
+        # step fills in from live membership (defence 1 in _maybe_apply_firewall).
+        peers_published, peers_err = k8s_api.publish_cluster_peers(
+            os.environ.get("NODE_NAME") or os.environ.get("APPLIANCE_HOSTNAME") or "",
+            [str(c) for c in cluster_peer_cidrs],
+        )
+        if not peers_published:
+            log.warning("supervisor.heartbeat.cluster_peers_publish_failed", error=peers_err)
+
         # #272 — write the supervisor-owned overrides to HelmChartConfigs
         # (reboot-safe). Patching the HelmChart CR directly is clobbered
         # when k3s re-applies the on-disk firstboot manifest on restart;
@@ -2893,7 +2904,10 @@ def heartbeat_once(
         evict_names = [str(n) for n in (body_out.get("evict_node_names") or [])]
         evict_addresses = body_out.get("evict_node_addresses") or {}
         evicted_now: list[str] = []
-        for name in evict_names:
+        # #6514 — a removed node that finds itself on the list published above
+        # joins again. So nobody is evicted while the list there can be older
+        # than this answer; the next heartbeat tries again.
+        for name in evict_names if peers_published else []:
             if name in _evicted_pending or name in _nodes_deleted:
                 continue
             ok, evict_err = k8s_api.delete_node(name)

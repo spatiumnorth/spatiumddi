@@ -952,6 +952,61 @@ older supervisor fired before being upgraded, is reported and not re-fired. On a
 box that still holds the seed's join drop-in, the fired join re-drives without
 wiping k3s (#1052) and settles once the node is Ready.
 
+A replaced node that is promoted again rejoins by itself (#6514). Replace
+removes the node's etcd member on the seed; the node's etcd hears that from a
+peer and stops. The way back in is k3s's own: a k3s that finds the tombstone it
+left moves its old datastore aside (`server/db/etcd-backup-*`) and joins as a new
+member. It needs one more start for that, and
+`spatiumddi-cluster-rejoin.timer` gives it one. Every 30 seconds it asks
+`spatium-etcd-evict --member-removed`, which changes nothing and says yes only
+when all of this holds:
+
+- the node joined a cluster, its etcd is not healthy, and k3s did not just start;
+- etcd told this node that its own member was removed: k3s's tombstone is there,
+  or k3s's current run logged etcd's `server error` with `the member has been
+  permanently removed from the cluster` (k3s does not always write the
+  tombstone; the runner writes it as soon as it sees that line);
+- the seed, asked at that moment, answers and lists no member of this node;
+- the control plane wants this node as a member. The seed's supervisor writes the
+  addresses of the members the control plane wants on the seed's own Kubernetes
+  node (annotation `spatium.io/cluster-peers`) with every heartbeat, and it
+  evicts nobody before that is written. The node looks for its own address there.
+
+A seed that cannot be reached, a cluster without a quorum and a control plane
+restored from a snapshot do not tell a node that it was removed, so a node that
+is still a member is left alone. So is a replaced node nobody promoted, also
+when it can ask the seed. Port 6443 of the seed is open to every address while
+the seed is the only member, and to the networks on the Kubernetes API access
+list. A seed on a release before this one does not write the annotation: a node
+that was promoted again then waits until the seed is upgraded. A
+`k3s server --cluster-reset` without a snapshot does remove every other member,
+and those nodes join again the same way. The runner deletes nothing. It, a join
+and a demote take turns on k3s (a lock in `/run`), and it stays out of a demote
+that is under way. A run that is cut short while it has k3s stopped is finished
+by the next one, whatever the seed says then. DNS and DHCP on the node restart
+with k3s.
+`/var/log/spatiumddi/cluster-join.log` has a `REJOIN` line for each time it
+acted. The seed it asks is the one in the node's join drop-in: while that one is
+down the node waits, and Replace refuses the seed itself.
+
+All of that is about the timer. k3s itself asks nobody: a replaced node whose k3s
+starts with a tombstone there, after a reboot for instance, tries to join whether
+it was promoted or not. What stops it is the seed's firewall, which closes ports
+2379 and 2380 to a node the control plane does not want. After a Replace that
+leaves the seed as the only member they close with the next heartbeat the seed
+gets an answer to, which is about half a minute later, and more while the API is
+away. The seed removes a member that came back in that gap when it sees it within
+five minutes of the Replace.
+
+The node gets another pod subnet when it joins. Until flannel has written that one
+to `/run/flannel/subnet.env`, a new pod would get an address of the old subnet and
+reach nothing. The join and the rejoin remove the file, and `k3s.service` does the
+same before k3s starts with a tombstone there, whoever starts it. Without a
+tombstone it removes nothing.
+
+A node that is switched off joins once it is back. Until then its row reads
+`joining`, and after 5 minutes without a heartbeat it says so.
+
 The join does not start until the node's own firewall opens the etcd ports to
 its peers (#6252). One heartbeat carries both the join order and the peer list,
 and the join stops k3s with the supervisor's pod inside it, so the supervisor

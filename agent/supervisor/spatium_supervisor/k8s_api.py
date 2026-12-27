@@ -4191,6 +4191,11 @@ def apply_dataplane_vip_overrides(
     return _merge_owned_overrides("spatiumddi-appliance", owned)
 
 
+#: #6514: the annotation :func:`publish_cluster_peers` writes. Must stay
+#: byte-identical to PEERS_ANNOTATION in the appliance's spatium-etcd-evict.
+CLUSTER_PEERS_ANNOTATION = "spatium.io/cluster-peers"
+
+
 def patch_node_labels(
     node_name: str,
     set_labels: dict[str, str | None],
@@ -4213,11 +4218,30 @@ def patch_node_labels(
     """
     if not set_labels:
         return True, None
+    return _patch_node_metadata(node_name, "labels", set_labels)
+
+
+def publish_cluster_peers(node_name: str, cidrs: list[str]) -> tuple[bool, str | None]:
+    """#6514: write on this node's Node object which control-plane members the
+    control plane wants beside it (its ``cluster_peer_cidrs``).
+
+    A node that Replace removed reads it there before it joins again
+    (``spatium-etcd-evict --member-removed``), so an empty list is written too:
+    no annotation means a seed that does not say. A patch that changes nothing
+    is not stored, so the caller sends it on every heartbeat, and a Node object
+    that came back from a snapshot is put right as well."""
+    return _patch_node_metadata(
+        node_name, "annotations", {CLUSTER_PEERS_ANNOTATION: ",".join(cidrs)}
+    )
+
+
+def _patch_node_metadata(
+    node_name: str, field: str, values: dict[str, Any]
+) -> tuple[bool, str | None]:
     # JSON merge-patch on a Node resource: ``{"metadata":
     # {"labels": {"key": "value"}}}`` sets a label;
-    # ``{"key": null}`` removes it.
-    labels: dict[str, str | None] = dict(set_labels)
-    payload = json.dumps({"metadata": {"labels": labels}}).encode("utf-8")
+    # ``{"key": null}`` removes it. Annotations the same.
+    payload = json.dumps({"metadata": {field: values}}).encode("utf-8")
     path = f"/api/v1/nodes/{quote(node_name)}"
     try:
         status, resp = _request(
@@ -5479,5 +5503,6 @@ __all__ = [
     "rotated_token_after_401",
     "patch_cnpg_instances",
     "patch_node_labels",
+    "publish_cluster_peers",
     "list_pods",
 ]

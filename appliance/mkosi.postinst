@@ -75,6 +75,7 @@ for unit in chrony.service ssh.service \
             spatiumddi-netif-reload.path \
             spatiumddi-netif-tick.timer \
             spatiumddi-trigger-rearm.timer \
+            spatiumddi-cluster-rejoin.timer \
             spatiumddi-optin-services-boot.service \
             spatium-firewall-reload.path \
             spatium-cluster-scope.service \
@@ -500,6 +501,9 @@ chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-join.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-join.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-leave.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-leave.service"
+# #6514: lets a member that Replace took out rejoin once it is promoted again.
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-rejoin.timer"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-rejoin.service"
 # #272 Phase 9b — guided etcd-restore host runner (single-node cluster-reset).
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-cluster-restore"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-cluster-restore.path"
