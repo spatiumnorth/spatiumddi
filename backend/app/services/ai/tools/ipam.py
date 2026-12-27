@@ -48,6 +48,7 @@ from app.services.integration_ownership import owning_integration
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
 from app.services.ipam.live_address import live_subnet_clause
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.search_plan import plan_for_the_search_term
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.tags import apply_tag_filter
 
@@ -923,6 +924,8 @@ async def find_ip_addresses(
         stmt = stmt.where(Subnet.id.in_(readable))
     stmt = stmt.order_by(IPAddress.address).limit(args.limit)
 
+    if args.q or args.hostname or args.mac:
+        await plan_for_the_search_term(db)
     rows = (await db.execute(stmt)).all()
     await refresh_overrides(db)
     ip_objs = [r[0] for r in rows]

@@ -173,6 +173,7 @@ from app.services.ipam.live_address import get_live_address, live_subnet_clause
 from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.orphan_aliases import orphan_alias_batch_id
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.search_plan import plan_for_the_search_term
 from app.services.ipam.subnet_boundary import boundary_addresses
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -11977,6 +11978,8 @@ async def list_addresses(
     _enforce_subnet_token_scope(current_user, subnet_id, "read")
     _validate_sort_order(sort, order)
 
+    if q or hostname or mac:
+        await plan_for_the_search_term(db)
     base = select(IPAddress).where(IPAddress.subnet_id == subnet_id)
     for cond in _address_search_conditions(
         q=q, hostname=hostname, mac=mac, status_filter=status_filter
@@ -12322,6 +12325,8 @@ async def search_addresses(
             stmt = stmt.where(Subnet.id.in_(readable))
         return stmt
 
+    if q or hostname or mac:
+        await plan_for_the_search_term(db)
     count_stmt = _scoped(select(IPAddress.id))
     total = await db.scalar(select(func.count()).select_from(count_stmt.subquery())) or 0
 
@@ -12370,6 +12375,8 @@ async def search_address_ids(
     structural = _search_structural_conds(space_id, block_id, subnet_id)
     readable = await _readable_subnet_ids(db, current_user, structural)
 
+    if q or hostname or mac:
+        await plan_for_the_search_term(db)
     stmt = select(IPAddress.id).join(Subnet, Subnet.id == IPAddress.subnet_id)
     for cond in structural:
         stmt = stmt.where(cond)
