@@ -4253,6 +4253,7 @@ async def _preview_create_dhcp_static(
     from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
     from app.models.dhcp import DHCPScope, DHCPStaticAssignment
     from app.models.ipam import Subnet
+    from app.services.dhcp.static_conflicts import static_takeover_warnings  # noqa: PLC0415
 
     scope = await db.get(DHCPScope, args.scope_id)
     # A scope the caller can neither read nor add reservations to (the REST
@@ -4298,9 +4299,20 @@ async def _preview_create_dhcp_static(
     from fastapi import HTTPException  # noqa: PLC0415
 
     try:
-        resolve_static_identity(scope, args.mac_address, args.duid)
+        canonical_mac, canonical = resolve_static_identity(scope, args.mac_address, args.duid)
     except HTTPException as exc:
         return PreviewResult(ok=False, detail=str(exc.detail))
+    # #6489: refused at apply, so say so here. Worded without the network for
+    # a reader of the scope alone.
+    if boundary_address_refusal(subnet, args.ip_address) is not None:
+        named = f"of {subnet.network}" if shows_network else "of the scope's subnet"
+        return PreviewResult(
+            ok=False,
+            detail=(
+                f"Address {args.ip_address} is the network or broadcast address {named} "
+                "and cannot hold a host"
+            ),
+        )
     # #5258 — a name the zone cannot hold is refused at apply, as by REST.
     from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
 
@@ -4345,6 +4357,20 @@ async def _preview_create_dhcp_static(
         parts.append(f"desc={d!r}")
     # #2901 — apply mirrors the reservation into IPAM, as the REST create does.
     parts.append("mirrors into IPAM as a static_dhcp address")
+    # #6488 / #6489: what the REST create asks the person to confirm. Here the
+    # confirmation is the approval, so it is said before the press. The text
+    # stored on a portal request names nobody.
+    takeover = await static_takeover_warnings(
+        db,
+        scope,
+        args.ip_address,
+        canonical_mac,
+        canonical,
+        args.hostname,
+        user=user,
+        name_holder=not _PREVIEW_ZONE_FREE.get(),
+    )
+    suffix += "".join(f" — note: {w['message']}" for w in takeover)
     return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
 
 

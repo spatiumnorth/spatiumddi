@@ -256,7 +256,9 @@ async def test_moving_a_reservation_reports_what_it_overwrote(
     )
     await db_session.commit()
 
-    (note,) = (await _put_static(client, p, {"ip_address": NEW}))["warnings"]
+    # #6488: another host's address is asked about first.
+    body = {"ip_address": NEW, "force": True}
+    (note,) = (await _put_static(client, p, body))["warnings"]
 
     assert f"IPAM address {NEW} was changed" in note, note
     assert "host name from 'laptop' to 'printer-7'" in note
@@ -305,7 +307,8 @@ async def test_new_reservation_over_a_named_address(
     r = await client.post(
         f"/api/v1/dhcp/scopes/{scope_id}/statics",
         headers=h,
-        json={"ip_address": OLD, "mac_address": MAC, "hostname": given},
+        # "nas" is another host's name, so the reservation is confirmed (#6488).
+        json={"ip_address": OLD, "mac_address": MAC, "hostname": given, "force": True},
     )
 
     assert r.status_code == 201, r.text
