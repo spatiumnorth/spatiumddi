@@ -22,8 +22,8 @@ an explicit three-state machine:
                   an unmarked 403 is never one). The appliance row was deleted
                   (or its supervisor cert was revoked) on the control
                   plane; the supervisor stops applying role
-                  assignments and surfaces a red ``Approval revoked``
-                  chip on the console dashboard.
+                  assignments, and the console dashboard's header shows
+                  a red ``Pairing`` line.
 
 The strike counter is the de-noise layer: a control-plane restart
 or migration window can produce a short burst of refusals that shouldn't
@@ -36,6 +36,9 @@ on the appliance):
 
 * ``approval-state``       — bare text ``approved`` / ``revoked``.
                              Absent = pending.
+* ``revocation-reason``    — what the control plane said: ``revoked`` (the
+                             row is revoked) or ``unknown`` (no row accepts
+                             the credential). Absent when not refused.
 * ``revocation-strikes``   — integer; how many consecutive revocation
                              refusals since the last successful
                              heartbeat. Reset to 0 on any 200.
@@ -63,6 +66,7 @@ REVOCATION_STRIKE_LIMIT = 2
 
 _STATE_FILE = "approval-state"
 _STRIKES_FILE = "revocation-strikes"
+_REASON_FILE = "revocation-reason"
 
 
 def read_state(state_dir: Path) -> ApprovalState:
@@ -106,6 +110,22 @@ def read_strikes(state_dir: Path) -> int:
         return 0
 
 
+def read_reason(state_dir: Path) -> str | None:
+    """Why the control plane last refused this node as revoked: ``revoked``,
+    ``unknown``, or None."""
+    try:
+        return (state_dir / _REASON_FILE).read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def mark_revoked(state_dir: Path, reason: str) -> None:
+    """The control plane refused a registration as revoked (#6738). No strikes
+    to count: it names a row, not a heartbeat that may be a blip."""
+    _atomic_write(state_dir / _REASON_FILE, reason + "\n")
+    _atomic_write(state_dir / _STATE_FILE, "revoked\n")
+
+
 def _atomic_write(path: Path, body: str) -> None:
     """Write + atomic-rename so a crash mid-flush can't leave a torn
     file. Failures are silently swallowed — the supervisor must keep
@@ -139,13 +159,14 @@ def record_success(state_dir: Path) -> ApprovalState:
     ``approved`` if we weren't already there. Returns the new state
     so the caller can log the transition without re-reading."""
     _atomic_delete(state_dir / _STRIKES_FILE)
+    _atomic_delete(state_dir / _REASON_FILE)
     current = read_state(state_dir)
     if current != "approved":
         _atomic_write(state_dir / _STATE_FILE, "approved\n")
     return "approved"
 
 
-def record_revocation_signal(state_dir: Path) -> tuple[ApprovalState, int]:
+def record_revocation_signal(state_dir: Path, reason: str | None = None) -> tuple[ApprovalState, int]:
     """Heartbeat returned 403 or 404 — the control plane is telling
     us we shouldn't be talking to it. Increment the strike counter
     and flip to ``revoked`` once the threshold is hit.
@@ -156,6 +177,8 @@ def record_revocation_signal(state_dir: Path) -> tuple[ApprovalState, int]:
     just so the operator can see how long the condition has persisted
     (useful for "is this still happening?" forensics in the journal).
     """
+    if reason is not None:
+        _atomic_write(state_dir / _REASON_FILE, reason + "\n")
     strikes = read_strikes(state_dir) + 1
     _atomic_write(state_dir / _STRIKES_FILE, str(strikes) + "\n")
     if strikes >= REVOCATION_STRIKE_LIMIT:
@@ -175,3 +198,4 @@ def clear(state_dir: Path) -> None:
     next step."""
     _atomic_delete(state_dir / _STATE_FILE)
     _atomic_delete(state_dir / _STRIKES_FILE)
+    _atomic_delete(state_dir / _REASON_FILE)

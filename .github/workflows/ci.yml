@@ -981,9 +981,9 @@ jobs:
   # regress silently.
   #
   # Deliberately hermetic: no root, no block devices, no Docker, no database.
-  # The only runtime dependency beyond pytest is PyYAML, which
-  # ``spatium-preseed-parse`` imports (the appliance image ships
-  # python3-yaml). Whole suite is ~10 s.
+  # The runtime dependencies beyond pytest are PyYAML, which
+  # ``spatium-preseed-parse`` imports, and rich, which the console's frame
+  # tests render with (the appliance image ships both). Whole suite is ~10 s.
   #
   # Like the agent job above, this runs *tests only* — appliance scripts are
   # not under ruff/black (Backend Lint scopes to ``backend/``), and the two
@@ -1001,7 +1001,8 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install pytest pyyaml
+        # rich: the console's frame tests render the real dashboard (#6738).
+        run: pip install pytest pyyaml rich
 
       - name: Run tests
         run: python -m pytest appliance/tests -q

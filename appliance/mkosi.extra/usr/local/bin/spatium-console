@@ -2803,6 +2803,8 @@ def overall_verdict(
     CRITICAL outranks DEGRADED; within a tier the first match wins, so
     the worst-offender phrase reflects the loudest problem. Inputs:
       * etcd restore in flight (host_health) — CRITICAL
+      * appliance revoked, removed from Fleet, or held without STATE — CRITICAL
+      * pairing failed — DEGRADED
       * a red-tier pod: flapping now (``_rst_verdict``) or in a broken
         k8s state — CRITICAL
       * a degraded (failing) host-config plane — CRITICAL
@@ -2820,6 +2822,9 @@ def overall_verdict(
     # ── CRITICAL tier ──────────────────────────────────────────────
     if hh.get("restore"):
         return ("CRITICAL", "etcd restore in progress")
+    pair = _PAIR_VERDICTS.get(state.pairing[0]) if state.pairing else None
+    if pair is not None and pair[0] == "CRITICAL":
+        return pair
     # Worst pod first — a flapping / broken pod is the operator's #1
     # concern. Name it (short name) so the chip is actionable.
     for row in visible_pods(state.ps_rows):
@@ -2862,6 +2867,8 @@ def overall_verdict(
         if sev == "critical":
             return ("CRITICAL", text)
     # ── DEGRADED tier ──────────────────────────────────────────────
+    if pair is not None:
+        return pair
     # k3s up but not ready (starting / api not responding / disabled).
     if k3s_state is not None and "ready" not in k3s_state[0] and k3s_state[1] != "bold green":
         return ("DEGRADED", "k3s not ready")
@@ -2903,7 +2910,7 @@ def overall_verdict(
 def render_header(
     state: "DashboardState", mono_t: float, compact: bool = False
 ) -> Panel:
-    """Constant-height header (Phase 2 §3a).
+    """Constant-height header (Phase 2 §3a), with one optional row.
 
     The body is a FIXED 4 content rows regardless of role / vip / slot /
     watchdog state — that is the whole point of the Phase 2 rebuild: it
@@ -2923,6 +2930,11 @@ def render_header(
       row 1: ``line1``
       row 2: ``identity``
       row 3: ``vitals``
+
+    The ONE optional row is ``Pairing``, below ``identity``: an appliance-role
+    node that is not approved (``state.pairing`` is set). ``render_frame``
+    counts it in ``header_rows``; any other optional row would have to be
+    counted there too.
 
     All values come from state.* (cached at the vitals/data tier). Only the
     spinner is derived live from mono_t so its rotation animates at the
@@ -3132,10 +3144,16 @@ def render_header(
     # divider between identity and vitals (4 content rows + rule);
     # COMPACT drops the rule so the body is exactly 3 content rows and
     # the whole panel fits a true 80×24 serial under the F-key footer.
-    if compact:
-        body_parts: list = [line1, identity, vitals]
-    else:
-        body_parts = [line1, identity, rule, vitals]
+    body_parts: list = [line1, identity]
+    if state.pairing is not None:
+        label, style = state.pairing
+        pairing = Text(no_wrap=True, overflow="ellipsis")
+        pairing.append(_PAIR_PREFIX, style="dim")
+        pairing.append(label, style=style)
+        body_parts.append(pairing)
+    if not compact:
+        body_parts.append(rule)
+    body_parts.append(vitals)
     body = Group(*body_parts)
 
     # P0.3 — box-level health verdict as the header title chip + border
@@ -3950,8 +3968,8 @@ def _state_not_mounted() -> bool:
     The supervisor's identity lives on STATE (/var/persist/spatium-supervisor
     links into /var/lib/spatium-state). When STATE did not mount,
     spatium-etc-render stops rather than let the supervisor mint a new
-    identity on the empty mountpoint, so the Identity row says why it is
-    held. The live ISO never counts."""
+    identity on the empty mountpoint, so the header's Pairing line says why it
+    is held. The live ISO never counts."""
     try:
         if "boot=live" in Path("/proc/cmdline").read_text(encoding="utf-8").split():
             return False
@@ -3962,10 +3980,31 @@ def _state_not_mounted() -> bool:
     )
 
 
+# The texts of the header's Pairing line. With its "Pairing " prefix each must
+# fit inside the header panel at 80 columns (76 characters).
+_PAIR_PREFIX = "Pairing "
+_PAIR_APPROVED = "Approved ●"
+_PAIR_AWAITING = "Awaiting approval"
+_PAIR_BOOTSTRAPPING = "Bootstrapping…"
+_PAIR_FAILED = "Pair failed: regenerate the code on the control plane"
+_PAIR_REVOKED = "Revoked: Re-authorize on Fleet, or delete it there and pair again"
+_PAIR_REMOVED = "Removed from Fleet: pair again (spatium-pair)"
+_PAIR_HELD = "Held: STATE not mounted, see /var/log/spatiumddi/etc-render.log"
+
+# The pairing states that change the header's box-level verdict. A revoked or
+# held node has its role services down, whatever else is green.
+_PAIR_VERDICTS = {
+    _PAIR_REVOKED: ("CRITICAL", "appliance revoked"),
+    _PAIR_REMOVED: ("CRITICAL", "removed from Fleet"),
+    _PAIR_HELD: ("CRITICAL", "STATE not mounted"),
+    _PAIR_FAILED: ("DEGRADED", "pairing failed"),
+}
+
+
 def pairing_status(env: dict[str, str], role: str, ps_rows: list[dict]) -> tuple[str, str] | None:
-    """#170 — derive a (label, style) tuple for the console's
-    'Identity' row, or ``None`` when the role doesn't pair against
-    a remote control plane.
+    """#170 — derive a (label, style) tuple for the console's Pairing
+    line, or ``None`` when the role doesn't pair against a remote control
+    plane. Reads files: the 5 s data tier only, never the render path.
 
     Reads the supervisor's state dir under
     ``/var/persist/spatium-supervisor/``:
@@ -3980,7 +4019,7 @@ def pairing_status(env: dict[str, str], role: str, ps_rows: list[dict]) -> tuple
       pairing-code claim succeeds.
     * ``tls/cert.pem`` — created when the admin approves the row.
 
-    Returns ``(label, rich-style)`` so the renderer can colour the row.
+    Returns ``(label, rich-style)`` so the renderer can colour the line.
     """
     if role not in ("appliance", "application"):
         return None
@@ -3989,7 +4028,7 @@ def pairing_status(env: dict[str, str], role: str, ps_rows: list[dict]) -> tuple
         # "Bootstrapping…", and the node is not bootstrapping, it is held.
         # The render writes why to its own log (and the kernel log), not to
         # its unit's journal, so the row points there.
-        return ("Held — STATE not mounted (see /var/log/spatiumddi/etc-render.log)", "bold red")
+        return (_PAIR_HELD, "bold red")
     state_dir = Path("/var/persist/spatium-supervisor")
     approval_state_file = state_dir / "approval-state"
     identity_dir = state_dir / "identity"
@@ -3998,19 +4037,27 @@ def pairing_status(env: dict[str, str], role: str, ps_rows: list[dict]) -> tuple
 
     # Revoked is the loudest signal — read it first so an operator
     # who deleted the row but didn't yet ``rm`` cert.pem doesn't see
-    # a stale green chip. The recovery path is documented in the
-    # label text (re-pair from /appliance/pairing).
+    # a stale green chip. The label names the ways back: a fresh pairing
+    # code alone does not bring a revoked row back (#6738).
     try:
         approval_state_text = approval_state_file.read_text(encoding="utf-8").strip()
     except OSError:
         approval_state_text = ""
     if approval_state_text == "revoked":
-        return ("Approval revoked — re-pair from /appliance/pairing", "bold red")
+        try:
+            reason = (state_dir / "revocation-reason").read_text(encoding="utf-8")
+        except OSError:
+            reason = ""
+        if reason.strip() == "unknown":
+            # The row is gone (or does not accept this node): nothing to
+            # re-authorize.
+            return (_PAIR_REMOVED, "bold red")
+        return (_PAIR_REVOKED, "bold red")
 
     if cert_file.exists() and cert_file.stat().st_size > 0:
-        return ("Approved ●", "bold green")
+        return (_PAIR_APPROVED, "bold green")
     if appliance_id_file.exists() and appliance_id_file.stat().st_size > 0:
-        return ("Awaiting approval", "bold yellow")
+        return (_PAIR_AWAITING, "bold yellow")
     # No appliance_id yet — supervisor either hasn't claimed the
     # code or the claim failed. Surface container exit as the
     # actionable hint.
@@ -4020,9 +4067,9 @@ def pairing_status(env: dict[str, str], role: str, ps_rows: list[dict]) -> tuple
         state = (row.get("State") or "").lower()
         status = (row.get("Status") or "").lower()
         if "exited" in state or "dead" in state or "exited" in status:
-            return ("Pair failed — regenerate code on control plane", "bold red")
+            return (_PAIR_FAILED, "bold red")
         break
-    return ("Bootstrapping…", "bold yellow")
+    return (_PAIR_BOOTSTRAPPING, "bold yellow")
 
 
 # Severity matchers for the live-log pane (compiled once). Level TOKENS only,
@@ -4935,7 +4982,9 @@ def render_frame(state: "DashboardState", mono_t: float) -> Layout:
     footer_rows = _FOOTER_ROWS
     show_kpi = not COMPACT
     kpi_rows = _KPI_ROWS if show_kpi else 0
-    header_rows = _HEADER_ROWS_COMPACT if COMPACT else _HEADER_ROWS_FULL
+    # The Pairing line, the header's one optional row (see render_header).
+    pairing_rows = 1 if state.pairing is not None else 0
+    header_rows = (_HEADER_ROWS_COMPACT if COMPACT else _HEADER_ROWS_FULL) + pairing_rows
 
     # Multi-node (#272): a full-width Nodes panel above the main row. Cap it
     # to half the budget left after the fixed bands so a 7-node cluster
@@ -4963,7 +5012,7 @@ def render_frame(state: "DashboardState", mono_t: float) -> Layout:
         # the Nodes panel + top-pods split (full COMPACT tree).
         COMPACT = True
         WIDE = MEDIUM = False
-        header_rows = _HEADER_ROWS_COMPACT
+        header_rows = _HEADER_ROWS_COMPACT + pairing_rows
         show_kpi = False
         kpi_rows = 0
         show_nodes = False
@@ -5156,6 +5205,9 @@ class DashboardState:
         # #556 — control-plane TCP reachability (appliance role only).
         # None = nothing to probe / not yet sampled; True/False = reachable.
         self.cp_reachable: bool | None = None
+        # (label, style) for the header's Pairing line, or None when there is
+        # nothing to say: an approved appliance, or a role that doesn't pair.
+        self.pairing: tuple[str, str] | None = None
 
     def _set_node_pct(self, raw: dict) -> None:
         """Derive node CPU/mem/fs percentages from the kubelet .node section
@@ -5293,6 +5345,15 @@ class DashboardState:
             new_role = role_from_env(self.env)
             if new_role:
                 self.role = new_role
+            # #6738 — the supervisor's state files, read after the role and
+            # the pods they are judged against.
+            try:
+                pairing = pairing_status(self.env, self.role, self.ps_rows)
+                self.pairing = (
+                    None if pairing and pairing[0] == _PAIR_APPROVED else pairing
+                )
+            except Exception:  # noqa: BLE001 — keep the last line, never the dashboard
+                pass
 
         # Status-message TTL ticks on every call regardless.
         if self.status_expires and time.time() > self.status_expires:
