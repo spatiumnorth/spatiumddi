@@ -46,6 +46,7 @@ from app.services.integration_ownership import (
     SpaceRelease,
     addresses_in_space,
     drop_wrapper_block,
+    follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
     owned_addresses_in_space,
@@ -331,6 +332,17 @@ async def _apply_blocks_and_subnets(
     desired_subnets: list[_DesiredSubnet],
     summary: ReconcileSummary,
 ) -> None:
+    # #6830 — before anything is written: a network that changed its size is
+    # resized or kept, never doubled.
+    plan = await follow_resized_networks(
+        db,
+        "opnsense_router_id",
+        router.id,
+        router.ipam_space_id,
+        [d.network for d in desired_subnets],
+        summary=summary,
+    )
+    desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
     desired_subnets = await claim_mirror_subnets(  # #6273
         db, router.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
     )
@@ -392,7 +404,7 @@ async def _apply_blocks_and_subnets(
     # manually-managed entry) instead, mirroring the wrapper-block guard
     # below and the address-level un-claim in _apply_addresses.
     for net_str, row in current_subnets.items():
-        if net_str in desired_map:
+        if net_str in desired_map or row.id in plan.hold:
             continue
         if await retire_vanished_subnet(db, row, "opnsense_router_id", warnings=summary.warnings):
             summary.subnets_updated += 1

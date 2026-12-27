@@ -48,6 +48,7 @@ from app.services.integration_ownership import (
     address_taken,
     addresses_in_space,
     drop_wrapper_block,
+    follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
     owned_addresses_in_space,
@@ -509,6 +510,29 @@ def _compute_desired(
 # ── Apply: blocks + subnets ──────────────────────────────────────────
 
 
+def _vnet_sticky(row: Subnet, desired: list[_DesiredSubnet], sdn_vnets: list[Any] | None) -> bool:
+    """Whether a ``vnet:<name>`` subnet outlives a pass that did not report it.
+
+    Its CIDR could not be re-inferred (all guests on the VNet offline, agent
+    silent, no ``static_cidr``): keep it while PVE still has the VNet, the
+    operator-meaningful event being its removal. Not when the same VNet is
+    reported with a range that overlaps it: then it changed size (#6830).
+    """
+    name = row.name or ""
+    if not name.startswith("vnet:"):
+        return False
+    if name[len("vnet:") :] not in {v.vnet for v in (sdn_vnets or [])}:
+        return False
+    old = ipaddress.ip_network(str(row.network))
+    for d in desired:
+        if d.name != name:
+            continue
+        new = ipaddress.ip_network(d.network, strict=False)
+        if new != old and new.version == old.version and new.overlaps(old):  # type: ignore[arg-type]
+            return False
+    return True
+
+
 async def _apply_blocks_and_subnets(
     db: AsyncSession,
     node: ProxmoxNode,
@@ -516,6 +540,23 @@ async def _apply_blocks_and_subnets(
     summary: ReconcileSummary,
     sdn_vnets: list[_ProxmoxSDNVnet] | None = None,
 ) -> None:
+    # #6830 — before anything is written: a network that changed its size is
+    # resized or kept, never doubled. A sticky VNet subnet is not "gone".
+    owned = await db.scalars(
+        select(Subnet).where(
+            Subnet.space_id == node.ipam_space_id, Subnet.proxmox_node_id == node.id
+        )
+    )
+    plan = await follow_resized_networks(
+        db,
+        "proxmox_node_id",
+        node.id,
+        node.ipam_space_id,
+        [d.network for d in desired_subnets]
+        + [str(s.network) for s in owned if _vnet_sticky(s, desired_subnets, sdn_vnets)],
+        summary=summary,
+    )
+    desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
     desired_subnets = await claim_mirror_subnets(  # #6273
         db, node.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
     )
@@ -574,27 +615,14 @@ async def _apply_blocks_and_subnets(
     desired_map = {d.network: d for d in desired_subnets}
     used_wrapper_cidrs: set[str] = set()
 
-    # VNets that still exist on the cluster, by name. Used by the
-    # delete loop below to keep ``vnet:<name>`` subnets stable across
-    # reconciles where we couldn't re-infer the CIDR (e.g. all guests
-    # on the VNet went offline, agent stopped responding, no
-    # ``static_cidr`` on any NIC for this pass). We only delete an
-    # inferred subnet when the underlying VNet has actually been
-    # removed from PVE — that's the operator-meaningful event.
-    extant_vnet_names = {v.vnet for v in (sdn_vnets or [])}
-
     for net_str, row in current_subnets.items():
         if net_str in desired_map:
             continue
-        # Stickiness: if this subnet was named after a VNet and that
-        # VNet still exists, keep it. Operators only see deletions
-        # when PVE has genuinely removed the upstream object.
-        name = row.name or ""
-        if name.startswith("vnet:"):
-            vnet_name = name[len("vnet:") :]
-            if vnet_name in extant_vnet_names:
-                used_wrapper_cidrs.add(net_str)
-                continue
+        if _vnet_sticky(row, desired_subnets, sdn_vnets):
+            used_wrapper_cidrs.add(net_str)
+            continue
+        if row.id in plan.hold:
+            continue
         # #1558 / #3532: a blind delete cascades to every address and DHCP
         # scope (live or in Trash) on the subnet. Hand it back (un-claim)
         # when it carries operator content; either way it is audited.

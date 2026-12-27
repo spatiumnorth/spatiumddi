@@ -1,0 +1,3 @@
+### Fixed
+
+- **A mirrored network that is made larger or smaller no longer leaves two overlapping subnets** (#6830) — once somebody had written something into the subnet, the next sync kept it and created a second one over it, and each offered addresses that the other had in use. A network made larger is now resized in place, like Tools → Resize. When that cannot be done (a smaller network, a split or a join, another subnet in the way) the old subnet is kept, no second one is created, and the sync warns and says what to do. This also means a sync no longer creates a new network over a subnet of yours that already covers part of it. Two overlapping subnets that an earlier version already made are not repaired by the upgrade.

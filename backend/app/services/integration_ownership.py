@@ -21,11 +21,12 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
+from fastapi import HTTPException
 from sqlalchemy import (
     Select,
     String,
@@ -70,7 +71,9 @@ INTEGRATION_OWNERSHIP_FKS: frozenset[str] = frozenset(INTEGRATION_OWNERSHIP)
 # #2577 — the audit action of the row ``release_outside_space`` writes for each
 # release, one per target per sync that released anything. #3532: also the row
 # ``retire_vanished_subnet`` writes when it keeps a subnet whose source network
-# is gone. The Integrations dashboard lists these as reconciler warnings.
+# is gone. #6830: and the row ``follow_resized_networks`` writes when a changed
+# network is left alone. The Integrations dashboard lists these as reconciler
+# warnings.
 RELEASE_AUDIT_ACTION = "integration.release_outside_space"
 
 # #2577 — the sync error of a target whose IP space is in Trash. The sync
@@ -1258,6 +1261,315 @@ def subnet_for_address(
     return best
 
 
+# ── A source network that changed its size (#6830) ────────────────────────
+#
+# A mirror knows a network by its CIDR, so one that was made larger or smaller
+# at the source is "one gone and one new". The retire pass keeps the old subnet
+# when an operator wrote something into it (#3532), and the create pass then put
+# the new one over it: two live subnets over one range, each offering addresses
+# the other had in use. Every mirror with a retire and a create pass calls
+# ``follow_resized_networks`` first and honours the ``ResizePlan`` it returns.
+
+# A kept pair is reported on every sync's summary, and as an audit row (which
+# the Integrations dashboard shows as the target's warning) once in this long.
+_RESIZE_WARNING_REPEAT = timedelta(hours=24)
+
+
+@dataclass
+class ResizePlan:
+    """What a mirror pass must leave alone (#6830)."""
+
+    #: Subnets the retire pass keeps, still owned by the target.
+    hold: set[uuid.UUID] = field(default_factory=set)
+    #: Desired CIDRs, spelled as the mirror gave them, not to be created.
+    skip: set[str] = field(default_factory=set)
+
+
+async def follow_resized_networks(
+    db: AsyncSession,
+    own_fk: str,
+    target_id: Any,
+    space_id: Any,
+    wanted: Iterable[str],
+    *,
+    summary: Any,
+    resize: bool = True,
+) -> ResizePlan:
+    """Keep a sync from making a subnet over one that stays (#6830).
+
+    ``wanted`` is every CIDR the source reports now (plus any subnet the mirror
+    keeps for reasons of its own). A wanted CIDR with no subnet yet is checked
+    against the live subnets of the space that are *not* wanted: nested ranges
+    the source itself has are left as they are. A subnet of this target that
+    holds nothing of an operator's does not count, since the retire pass
+    deletes it.
+
+    Where one subnet of this target that has to stay meets one new, larger
+    CIDR, it is resized as Tools → Resize does, keeping its id and everything
+    in it, and that is committed at once: call this before the pass has written
+    anything, so the resize takes its locks in the order a hand-made one does
+    (``app.services.lock_order``). Everything else (a smaller network, a split,
+    a join, a subnet of the operator's in the way, a resize that is refused) is
+    left alone: the plan says which subnets to keep and which CIDRs not to
+    create, and the warning says what the operator can do. ``resize=False``
+    (a partial fetch, where "gone" proves nothing) only plans.
+    """
+    plan = ResizePlan()
+    spelled: dict[str, ipaddress.IPv4Network | ipaddress.IPv6Network] = {}
+    for given in wanted:
+        try:
+            spelled[given] = ipaddress.ip_network(given, strict=False)
+        except (ValueError, TypeError):
+            continue  # the pass reports it
+    if not spelled:
+        return plan
+    live = list(
+        (await db.execute(select(Subnet).where(Subnet.space_id == space_id))).scalars().all()
+    )
+    nets = {s.id: ipaddress.ip_network(str(s.network), strict=False) for s in live}
+    have, desired = set(nets.values()), set(spelled.values())
+    stale = [s for s in live if nets[s.id] not in desired]
+    over: dict[str, list[Subnet]] = {}
+    for given, net in spelled.items():
+        if net in have:
+            continue
+        hits = [s for s in stale if _overlapping(nets[s.id], net)]
+        if hits:
+            over[given] = hits
+    if not over:
+        return plan
+
+    mine = {s.id for hits in over.values() for s in hits if getattr(s, own_fk) == target_id}
+    #: Subnets of this target that the retire pass will delete.
+    gone = {s.id for s in stale if s.id in mine and not await subnet_operator_state(db, s, own_fk)}
+    # Ids only from here on: a refused resize expires the rows it touched.
+    hit_ids = {given: [s.id for s in hits] for given, hits in over.items()}
+    cidr = {s.id: str(nets[s.id]) for s in stale}
+    blocked: dict[str, list[uuid.UUID]] = {}
+    changed = True
+    while changed:
+        # A subnet held for one new CIDR stays, so it blocks the others too.
+        changed = False
+        for given, ids in hit_ids.items():
+            if given in blocked or all(i in gone for i in ids):
+                continue
+            blocked[given] = ids
+            plan.hold |= {i for i in ids if i in mine}
+            gone -= plan.hold
+            changed = True
+
+    # One old subnet, one new CIDR, the new one larger: the same network.
+    refused: dict[str, str] = {}
+    for given, ids in list(blocked.items()):
+        subnet_id = ids[0]
+        if len(ids) != 1 or subnet_id not in mine:
+            continue
+        if [g for g, other in hit_ids.items() if subnet_id in other] != [given]:
+            continue
+        old, new = ipaddress.ip_network(cidr[subnet_id]), spelled[given]
+        if not resize or new.prefixlen >= old.prefixlen:
+            continue
+        reason = await _grow_mirrored_subnet(db, own_fk, target_id, subnet_id, old, new)
+        if reason is None:
+            del blocked[given]
+            plan.hold.discard(subnet_id)
+            summary.subnets_updated += 1
+        else:
+            refused[given] = reason
+
+    plan.skip = set(blocked)
+    if blocked:
+        await _report_blocked(
+            db,
+            own_fk,
+            target_id,
+            {given: [(cidr[i], i in mine) for i in ids] for given, ids in blocked.items()},
+            spelled,
+            refused,
+            summary,
+        )
+    return plan
+
+
+def _overlapping(a: Any, b: Any) -> bool:
+    return a.version == b.version and a.overlaps(b)
+
+
+async def _grow_mirrored_subnet(
+    db: AsyncSession,
+    own_fk: str,
+    target_id: Any,
+    subnet_id: uuid.UUID,
+    old: Any,
+    new: Any,
+) -> str | None:
+    """Resize the target's subnet ``old`` to ``new`` and commit. Returns why
+    not, when it cannot be done; nothing is changed then."""
+    from app.services.ipam.resize import (  # noqa: PLC0415
+        ResizeError,
+        _load_boundary_placeholders,
+        commit_subnet_resize,
+    )
+    from app.services.lock_order import lock_ipam_restructure  # noqa: PLC0415
+
+    try:
+        async with db.begin_nested():
+            await lock_ipam_restructure(db, subnet_ids=[subnet_id], write_lock=True)
+            subnet = await db.get(Subnet, subnet_id, populate_existing=True)
+            if subnet is not None and str(subnet.network) == str(new):
+                return None  # another sync of this target got there first
+            if (
+                subnet is None
+                or str(subnet.network) != str(old)
+                or getattr(subnet, own_fk) != target_id
+            ):
+                raise ResizeError("the subnet was changed while the sync ran", status_code=409)
+            await _make_room_in_block(db, subnet, own_fk, old, new)
+            # A mirror makes no network / broadcast rows; keep it that way
+            # unless the subnet has them.
+            placeholders, _renamed = await _load_boundary_placeholders(db, subnet.id, old)
+            gateway = str(subnet.gateway) if subnet.gateway else None
+            await commit_subnet_resize(
+                db, subnet, str(new), replace_default_placeholders=bool(placeholders)
+            )
+            db.add(
+                AuditLog(
+                    user_display_name="system",
+                    auth_source="system",
+                    action="resize",
+                    resource_type="subnet",
+                    resource_id=str(subnet.id),
+                    resource_display=f"{old} → {new}",
+                    old_value={"network": str(old), "gateway": gateway},
+                    new_value={
+                        "network": str(new),
+                        "integration": INTEGRATION_OWNERSHIP[own_fk],
+                        "target_id": str(target_id),
+                        "reason": "source network resized",
+                    },
+                    result="success",
+                )
+            )
+    except ResizeError as exc:
+        return str(exc)
+    except HTTPException as exc:  # the locks were not free
+        return str(exc.detail)
+    await db.commit()
+    return None
+
+
+async def _make_room_in_block(
+    db: AsyncSession, subnet: Subnet, own_fk: str, old: Any, new: Any
+) -> None:
+    """A mirror's wrapper block is exactly its subnet's size, so it cannot hold
+    a larger one: move the subnet to the tightest other block that does, or
+    widen the wrapper. An operator's block is left to the resize to refuse."""
+    parent = await db.get(IPBlock, subnet.block_id)
+    if parent is None or getattr(parent, own_fk) != getattr(subnet, own_fk):
+        return
+    if ipaddress.ip_network(str(parent.network)) != old:
+        return
+    others = (
+        await db.execute(
+            select(IPBlock).where(IPBlock.space_id == subnet.space_id, IPBlock.id != parent.id)
+        )
+    ).scalars()
+    fits = [
+        (net.prefixlen, str(b.id), b)
+        for b in others
+        if (net := ipaddress.ip_network(str(b.network))).version == new.version
+        and new.subnet_of(net)  # type: ignore[arg-type]
+    ]
+    holder = max(fits)[2] if fits else None
+    # With another block to hold it, the emptied wrapper goes; with none, the
+    # wrapper itself becomes the new size.
+    if holder is not None:
+        subnet.block_id = holder.id
+        await db.flush()
+        await drop_wrapper_block(db, parent, own_fk)
+    else:
+        parent.network = str(new)
+        parent.name = parent.name.replace(str(old), str(new))
+        parent.parent_block_id = None
+    await db.flush()
+
+
+async def _report_blocked(
+    db: AsyncSession,
+    own_fk: str,
+    target_id: Any,
+    blocked: dict[str, list[tuple[str, bool]]],
+    spelled: dict[str, Any],
+    refused: dict[str, str],
+    summary: Any,
+) -> None:
+    """Say, per set of subnets in the way, what differs and what to do.
+    ``blocked`` maps each CIDR not created to the subnets in its way, as
+    ``(cidr, owned by this target)``."""
+    integration = INTEGRATION_OWNERSHIP[own_fk]
+    groups: dict[tuple[tuple[str, bool], ...], list[str]] = {}
+    for given, hits in blocked.items():
+        groups.setdefault(tuple(sorted(hits)), []).append(given)
+    target_model = ownership_target_model(own_fk)
+    name = await db.scalar(select(target_model.name).where(target_model.id == target_id))
+    since = datetime.now(UTC) - _RESIZE_WARNING_REPEAT
+    for hits, givens in sorted(groups.items()):
+        old_cidrs = [c for c, _ in hits]
+        new_cidrs = ", ".join(sorted(givens))
+        if len(hits) == 1 and len(givens) == 1 and hits[0][1]:
+            old = old_cidrs[0]
+            differs = f"{integration}: the source reports subnet {old} as {new_cidrs} now."
+            if spelled[givens[0]].prefixlen < ipaddress.ip_network(old).prefixlen:  # larger
+                reason = refused.get(givens[0], "this sync could not read all of the source")
+                advice = (
+                    f"It was not resized: {reason.rstrip('.')}. Fix that and the next sync "
+                    f"resizes it; addresses outside {old} are not mirrored until then."
+                )
+            else:
+                advice = (
+                    f"It was kept and {new_cidrs} was not created: IPAM does not make a "
+                    "subnet smaller by itself. Split it (Tools, Split), or note what you "
+                    "wrote in it and delete it; the next sync then follows the source."
+                )
+            message = f"{differs} {advice}"
+        else:
+            message = (
+                f"{integration}: {new_cidrs} was not created: it overlaps subnet(s) "
+                f"{', '.join(old_cidrs)}, which stay. Delete, split or resize what is in the "
+                "way, after noting what you wrote in it; the next sync then follows the "
+                "source. Addresses that fit no subnet are not mirrored until then."
+            )
+        summary.warnings.append(message)
+        seen = await db.scalar(
+            select(func.count())
+            .select_from(AuditLog)
+            .where(
+                AuditLog.action == RELEASE_AUDIT_ACTION,
+                AuditLog.resource_id == str(target_id),
+                AuditLog.timestamp >= since,
+                AuditLog.new_value["message"].astext == message,
+            )
+        )
+        if not seen:
+            defer_audit(
+                db,
+                AuditLog(
+                    user_display_name="system",
+                    auth_source="system",
+                    action=RELEASE_AUDIT_ACTION,
+                    resource_type=ownership_resource_type(own_fk),
+                    resource_id=str(target_id),
+                    resource_display=str(name) if name is not None else str(target_id),
+                    result="success",
+                    new_value={
+                        "kept": old_cidrs,
+                        "not_created": sorted(givens),
+                        "message": message,
+                    },
+                ),
+            )
+
+
 __all__ = [
     "ACME_RECORD_TAG",
     "RELEASE_AUDIT_ACTION",
@@ -1279,6 +1591,8 @@ __all__ = [
     "owned_subnets_in_space",
     "ownership_target_model",
     "drop_wrapper_block",
+    "follow_resized_networks",
+    "ResizePlan",
     "gateway_changed",
     "release_outside_space",
     "retire_vanished_subnet",

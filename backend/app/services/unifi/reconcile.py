@@ -46,9 +46,11 @@ from app.models.vlans import VLAN, Router
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
 from app.services.integration_ownership import (
+    ResizePlan,
     SpaceRelease,
     addresses_in_space,
     drop_wrapper_block,
+    follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
     owned_addresses_in_space,
@@ -549,7 +551,10 @@ async def _apply_blocks_and_subnets(
     desired_subnets: list[_DesiredSubnet],
     vlan_by_tag: dict[int, VLAN],
     summary: ReconcileSummary,
+    plan: ResizePlan | None = None,
 ) -> None:
+    plan = plan or ResizePlan()
+    desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
     desired_subnets = await claim_mirror_subnets(  # #6273
         db, controller.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
     )
@@ -598,7 +603,7 @@ async def _apply_blocks_and_subnets(
     gw_subnets: list[Subnet] = []  # #3347 — subnets whose gateway row was synced
 
     for net_str, row in current_subnets.items():
-        if net_str in desired_map:
+        if net_str in desired_map or row.id in plan.hold:
             continue
         # #1558 / #3532: a blind delete cascades to every address and DHCP
         # scope (live or in Trash) on the subnet. Hand it back (un-claim)
@@ -1164,8 +1169,18 @@ async def reconcile_controller(db: AsyncSession, controller: UnifiController) ->
 
     # Router + VLAN rows must land before subnets so the subnet
     # apply pass can stamp ``vlan_ref_id`` from the returned map.
+    # #6830 — before anything is written: a network that changed its size is
+    # resized or kept, never doubled.
+    plan = await follow_resized_networks(
+        db,
+        "unifi_controller_id",
+        controller.id,
+        controller.ipam_space_id,
+        [d.network for d in desired_subnets],
+        summary=summary,
+    )
     vlan_by_tag = await _apply_router_and_vlans(db, controller, desired_subnets, summary)
-    await _apply_blocks_and_subnets(db, controller, desired_subnets, vlan_by_tag, summary)
+    await _apply_blocks_and_subnets(db, controller, desired_subnets, vlan_by_tag, summary, plan)
     await _apply_addresses(db, controller, desired_addresses, summary)
 
     controller.last_synced_at = datetime.now(UTC)
