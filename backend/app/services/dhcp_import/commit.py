@@ -73,10 +73,11 @@ from app.services.dhcp.option_validation import (
 )
 from app.services.dhcp.static_ipam import (
     PlannedRow,
-    address_is_given_back,
     keep_takeover_record,
+    lock_reservation_rows,
     plan_scope_overwrite,
     remove_ipam_for_scope_statics,
+    row_given_back,
     settle_planned_rows,
     takeover_record,
     upsert_ipam_for_static,
@@ -159,6 +160,8 @@ class CommitScopeResult:
     # #6152 — what the Overwrite deleted: the addresses (with their DNS
     # records) and the old scope's pools and reservations.
     addresses_removed: list[str] = field(default_factory=list)
+    # Gone back to what they were before the reservation (#6786).
+    addresses_returned: list[str] = field(default_factory=list)
     pools_removed: int = 0
     reservations_removed: int = 0
     addresses_freed: list[str] = field(default_factory=list)
@@ -1290,7 +1293,9 @@ class _OverwritePlan:
     A row is in exactly one of: ``taken`` (the file's reservation takes it
     over), ``to_settle`` (the file has no reservation for it, and something
     hangs off it or another scope reserves the address,
-    ``settle_planned_rows``) or neither (deleted).
+    ``settle_planned_rows``) or neither (deleted, or given back where its
+    reservation had taken it over). ``given_back`` are those of the last two
+    that go back to what they were (#6786).
     """
 
     kept_statics: dict[tuple[str, str], uuid.UUID]
@@ -1304,7 +1309,15 @@ class _OverwritePlan:
 
     @property
     def removed(self) -> list[PlannedRow]:
-        return [p for p in self.plan if p.fate == "remove" and p.row.id not in self.taken]
+        return [
+            p
+            for p in self.plan
+            if p.fate == "remove" and p.back is None and p.row.id not in self.taken
+        ]
+
+    @property
+    def given_back(self) -> list[PlannedRow]:
+        return [p for p in self.plan if p.back is not None and p.row.id not in self.taken]
 
 
 async def _plan_overwrite(
@@ -1324,7 +1337,9 @@ async def _plan_overwrite(
     """
     old = list(
         await db.scalars(
-            select(DHCPStaticAssignment).where(DHCPStaticAssignment.scope_id == scope_id)
+            select(DHCPStaticAssignment)
+            .where(DHCPStaticAssignment.scope_id == scope_id)
+            .execution_options(populate_existing=True)
         )
     )
     kept_statics = _kept_statics(reservations, old)
@@ -1334,15 +1349,10 @@ async def _plan_overwrite(
         r.ip_address: _reservation_key(r.ip_address, r.mac_address, r.duid) for r in reservations
     }
     taken: dict[uuid.UUID, tuple[str, str]] = {}
-    by_id = {str(st.id): st for st in old}
-    subnet = await db.get(Subnet, subnet_id)
     for p in plan:
         key = again.get(p.row.static_assignment_id or "")
         if key is None and p.row.subnet_id == subnet_id:
-            st = by_id.get(p.row.static_assignment_id or "")
-            if p.fate == "reserve" or (
-                p.fate == "remove" and address_is_given_back(st, p.row, subnet)
-            ):
+            if p.fate == "reserve" or (p.fate == "remove" and p.back is not None):
                 key = by_ip.get(str(p.row.address))
         if key is not None:
             taken[p.row.id] = key
@@ -1356,7 +1366,9 @@ async def _lock_overwrite(
     reservations: list[ImportedReservation],
 ) -> None:
     """Lock, before an Overwrite writes anything, its old address rows and then
-    every zone its removals, imported addresses and settled rows may write.
+    every zone its removals, imported addresses, settled rows and the rows it
+    gives back may write. The caller has locked the rows before planning
+    (``lock_reservation_rows``); a row linked since is locked here.
 
     Each of the three locks its own zones as it goes, which is not id order
     between them (``app.services.lock_order``)."""
@@ -1374,6 +1386,7 @@ async def _lock_overwrite(
         IPAddress(subnet_id=subnet.id, address=address, hostname=name or "", extra_zone_ids=[])
         for address, name in names
     ]
+    coming += [row_given_back(p.row, p.back) for p in overwrite.given_back if p.back is not None]
     await lock_zones_for_addresses(
         db, publishing=[(subnet, row) for row in rows + coming], retracting=rows
     )
@@ -1406,11 +1419,13 @@ async def describe_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
             reserved.get(c.subnet_cidr, []),
         )
         removed = {p.row.id for p in overwrite.removed}
-        freed = {p.row.id for p in overwrite.to_settle if p.fate == "free"}
+        returned = {p.row.id for p in overwrite.given_back}
+        freed = {p.row.id for p in overwrite.to_settle if p.fate == "free"} - returned
+        c.overwrite_returns = [str(p.row.address) for p in overwrite.given_back]
         c.overwrite_removes = [str(p.row.address) for p in overwrite.plan if p.row.id in removed]
         c.overwrite_frees = [str(p.row.address) for p in overwrite.plan if p.row.id in freed]
         c.overwrite_keeps = [
-            str(p.row.address) for p in overwrite.plan if p.row.id not in removed | freed
+            str(p.row.address) for p in overwrite.plan if p.row.id not in removed | freed | returned
         ]
         existing = await db.get(DHCPScope, uuid.UUID(c.existing_scope_id))
         parsed = parsed_by_cidr.get(c.subnet_cidr)
@@ -1934,6 +1949,7 @@ async def _commit_one_scope(
     overwrite: _OverwritePlan | None = None
     records: dict[tuple[str, str], dict[str, Any]] = {}
     addresses_removed: list[str] = []
+    addresses_returned: list[str] = []
     pools_removed = reservations_removed = 0
     # Subnets whose counters this scope moves (#3354).
     touched_subnets: set[uuid.UUID] = set()
@@ -1984,11 +2000,27 @@ async def _commit_one_scope(
         # free gaps in the subnet view. The rows the new reservations take over, and
         # those something hangs off, stay (``_plan_overwrite``).
         reservations = parsed.reservations
-        overwrite = await _plan_overwrite(db, existing.id, subnet.id, reservations)
-        addresses_removed = [str(p.row.address) for p in overwrite.removed]
-        pools_removed, reservations_removed = len(existing.pools), len(existing.statics)
         if progress is not None:
             await _report_holding(db, progress, subnet, existing.id)
+        # Locked, then planned: a reservation deleted by hand in between gave
+        # its address back, and the plan must read that (#6787).
+        await lock_reservation_rows(
+            db,
+            list(
+                await db.scalars(
+                    select(DHCPStaticAssignment.id).where(
+                        DHCPStaticAssignment.scope_id == existing.id
+                    )
+                )
+            ),
+            subnet.id,
+            [r.ip_address for r in reservations],
+        )
+        overwrite = await _plan_overwrite(db, existing.id, subnet.id, reservations)
+        # Both collections as they are now, not as read before the lock.
+        await db.refresh(existing, ["pools", "statics"])
+        addresses_removed = [str(p.row.address) for p in overwrite.removed]
+        pools_removed, reservations_removed = len(existing.pools), len(existing.statics)
         await _lock_overwrite(db, subnet, overwrite, reservations)
         await remove_ipam_for_scope_statics(
             db,
@@ -2165,7 +2197,8 @@ async def _commit_one_scope(
             user=current_user,
             audits=ip_audits,
         )
-        kept = set(settled)
+        addresses_returned = [str(p.row.address) for p in overwrite.given_back]
+        kept = set(settled) - set(addresses_returned)
         addresses_kept = [
             str(p.row.address)
             for p in overwrite.plan
@@ -2200,6 +2233,7 @@ async def _commit_one_scope(
                 "addresses_kept": addresses_kept,
                 "addresses_freed": addresses_freed,
                 "addresses_removed": addresses_removed,
+                "addresses_returned": addresses_returned,
                 "pools_removed": pools_removed,
                 "reservations_removed": reservations_removed,
                 **ipam_counts,
@@ -2225,6 +2259,7 @@ async def _commit_one_scope(
         addresses_kept=addresses_kept,
         addresses_freed=addresses_freed,
         addresses_removed=addresses_removed,
+        addresses_returned=addresses_returned,
         pools_removed=pools_removed,
         reservations_removed=reservations_removed,
         warnings=[*router_notes, *ipam_warnings],
