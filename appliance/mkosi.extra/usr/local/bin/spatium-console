@@ -6542,7 +6542,8 @@ def _schema_checked_switch(
         "To finish, put the pre-upgrade snapshot back (later changes are lost):\n"
         f"{snapshot}\n"
         "POST /api/v1/backup/pre-upgrade-snapshot/put-back\n"
-        "with confirm_filename and acknowledge_changes_lost: true"
+        "with confirm_filename, acknowledge_changes_lost: true\n"
+        "and stepup_password (your password)"
         if snapshot
         else "No pre-upgrade snapshot fits this rollback."
     )

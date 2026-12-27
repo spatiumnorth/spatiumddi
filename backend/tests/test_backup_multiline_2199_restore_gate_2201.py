@@ -46,6 +46,9 @@ from app.services.backup.targets.scp import (
 )
 from app.services.backup.targets.secrets_config import decrypt_config_secrets
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 _PASS = "correct horse battery"
 
 
