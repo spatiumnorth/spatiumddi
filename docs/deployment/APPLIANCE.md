@@ -693,6 +693,33 @@ the reference topologies are in
     cluster-health page reads `degraded` (`readyInstances` below
     `instances`). The manual equivalent is `kubectl cnpg destroy <cluster>
     <n>`, or deleting the instance's PVC and then its pod.
+  - **A node that reboots while another one is lost (#6562).** CloudNativePG
+    makes no pod while one of the database's pods is Pending or on its way
+    out, and the pod on a lost node is that for as long as the node is away.
+    So a live node that rebooted did not get its copy back, and after the
+    second one, as in an upgrade, there was no database. The Node that a
+    failed demote leaves behind (#6399) did the same, with one reboot of the
+    seed. Now, once a node
+    has been `NotReady` for five minutes and a Ready one waits for its copy,
+    the supervisor sets the lost copy aside
+    (`supervisor.postgres.lost_copy_set_aside`): its volume claim gets
+    CloudNativePG's status `detached` and the note
+    `spatiumddi.org/set-aside`, and its pod loses its owner. The operator
+    goes on without the copy and makes no other one in its place. No copy
+    is deleted, and the pod is not removed by force, so a copy that still
+    runs on a node that is only cut off keeps its volume to itself. When the
+    node has been Ready for a minute and that pod is gone, the claim gets its
+    status back and the copy goes on with its own data
+    (`supervisor.postgres.copy_taken_back`). A copy that was still being made
+    when its node was lost is not whole, and its Job went when it was set
+    aside: its claim is deleted then, while the primary is Ready, and the
+    operator makes the copy anew
+    (`supervisor.postgres.half_made_copy_deleted`). An outage alone changes
+    nothing, and neither does a reboot. The primary's copy is never set
+    aside: when its node is lost, the operator first makes another copy the
+    primary. Each control-plane member's supervisor looks for this in its
+    main loop, because without a database no heartbeat is answered. By hand:
+    [Troubleshooting](../TROUBLESHOOTING.md#the-database-does-not-come-back-on-a-node-that-reboots-while-another-one-is-lost-cnpg).
 - **Redis HA = Sentinel.** Each member pairs a redis-server + a sentinel
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.

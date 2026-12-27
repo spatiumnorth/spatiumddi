@@ -115,7 +115,11 @@ rules:
     # #1541 — create: the slot-image mirror's claim is a plain Helm-owned
     # PVC, not a StatefulSet volumeClaimTemplate, so nothing re-creates it
     # after the stranded one is reclaimed (k8s_api.recreate_reclaimed_claims).
-    verbs: ["get", "list", "delete", "create"]
+    # #6562 — patch: postgres_lost_copy marks the claim of a lost node's
+    # database copy ``cnpg.io/pvcStatus: detached``, so that the operator
+    # starts the copies of the live nodes, and marks it back once the node is
+    # there again. Annotations only.
+    verbs: ["get", "list", "delete", "create", "patch"]
   - apiGroups: [""]
     resources: ["pods"]
     # #6607: the patch of left_behind_supervisor only ever sets the image of a
@@ -128,7 +132,8 @@ rules:
     # operator delete the pod and its PVCs and join a fresh copy from the
     # primary (k8s_api.reclone_stuck_postgres_instances). CNPG ignores the
     # annotation on the current or target primary. The patch only ever sets
-    # that one annotation.
+    # that one annotation, and #6562's (postgres_lost_copy) only ever takes
+    # the owner off a database pod that is being deleted on a lost node.
     verbs: ["delete", "patch"]
     # #2132 — the stuck-instance check reads the CNPG instance pods' recent
     # log lines for the loops that never heal on their own. Read-only.

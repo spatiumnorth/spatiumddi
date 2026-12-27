@@ -56,6 +56,7 @@ from .identity import (
 from .left_behind_supervisor import start_left_behind_supervisors
 from .log import configure_logging
 from .nettools_proxy import start_nettool_thread
+from .postgres_lost_copy import let_the_live_copies_start
 from .register import (
     RegisterCodeRejected,
     RegisterDisabled,
@@ -573,6 +574,11 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
             log.warning("supervisor.postgres_claimless_job_crashed", error=str(exc))
         appliance_id = load_appliance_id(cfg.state_dir)
+        # #6562: ahead of the heartbeat too, for the same reason.
+        try:
+            let_the_live_copies_start(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.postgres_lost_copy_crashed", error=str(exc))
         # #272 Phase 1 — retry the register path each loop iteration
         # while we haven't successfully registered. Catches the
         # control-plane self-bootstrap case where the
