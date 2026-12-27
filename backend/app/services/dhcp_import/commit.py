@@ -38,6 +38,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import structlog
+from fastapi import HTTPException
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -71,9 +72,12 @@ from app.services.dhcp.option_validation import (
 )
 from app.services.dhcp.static_ipam import (
     PlannedRow,
+    address_is_given_back,
+    keep_takeover_record,
     plan_scope_overwrite,
     remove_ipam_for_scope_statics,
     settle_planned_rows,
+    takeover_record,
     upsert_ipam_for_static,
 )
 from app.services.dhcp.subnet_choice import choose_group_subnet
@@ -90,7 +94,7 @@ from app.services.ipam.subnet_placeholders import (
     subnet_kind_for,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.lock_order import lock_ipam_spaces
+from app.services.lock_order import lock_ipam_spaces, share_ipam_hold
 
 from .canonical import (
     MAX_LEASE_SECONDS,
@@ -1016,6 +1020,8 @@ def _scope_error(exc: Exception) -> str:
     (a driver error, a bind value SQLAlchemy could not process, or a session
     left to roll back) carries the SQL statement and bound values, so it never
     goes out."""
+    if isinstance(exc, HTTPException):
+        return str(exc.detail)
     if isinstance(exc, TimeoutError):
         # asyncpg's command timeout: its own text is empty.
         logger.warning("dhcp_import_scope_timeout")
@@ -1039,6 +1045,11 @@ def _scope_error(exc: Exception) -> str:
         )
     if isinstance(exc, SQLAlchemyError):
         logger.warning("dhcp_import_scope_db_error", error=str(getattr(exc, "orig", exc)))
+        if getattr(getattr(exc, "orig", None), "sqlstate", None) == "40P01":  # deadlock_detected
+            return (
+                "another change to the same data ran at the same moment; nothing was "
+                "imported for this scope, run the import again"
+            )
         return (
             "the database refused this scope's data (a value is not valid for its "
             "column); check the scope's pools, reservations and options"
@@ -1073,6 +1084,31 @@ async def _find_subnet(
             "Pick an IP space, or assign the right subnet to the group."
         )
     return chosen
+
+
+async def _hold_subnet(
+    db: AsyncSession, cidr: str, space_id: uuid.UUID | None, group_id: uuid.UUID
+) -> Subnet | None:
+    """The subnet for ``cidr``, held to the end of this scope's transaction
+    (#6396): a delete, split, merge or resize of it waits, then finds the scope
+    that was written. ``None`` when there is none to hold.
+
+    Raises ValueError when the subnet found was gone by the time it was held,
+    so the scope is not written somewhere else without saying so."""
+    if space_id is not None:
+        await share_ipam_hold(db, [space_id])
+        return await _find_subnet(db, cidr, space_id, group_id)
+    found = await _find_subnet(db, cidr, None, group_id)
+    if found is None:
+        return None
+    await share_ipam_hold(db, [found.space_id])
+    held = await _find_subnet(db, cidr, found.space_id, group_id)
+    if held is None or held.id != found.id:
+        raise ValueError(
+            f"the subnet {cidr} was deleted, merged, split or resized while the import ran. "
+            "Nothing was imported for this scope; run the import again."
+        )
+    return held
 
 
 async def _existing_scope(
@@ -1209,7 +1245,9 @@ async def _plan_overwrite(
 
     The file's reservation takes a row over when it makes the old reservation
     again (same address and MAC, #6078), or, under another MAC, when something
-    hangs off the address (#6000).
+    hangs off the address (#6000), or the old reservation had taken it over or
+    it is the gateway's (#6488, #6489): giving it back would have the import
+    leave the address alone.
     """
     old = list(
         await db.scalars(
@@ -1223,10 +1261,16 @@ async def _plan_overwrite(
         r.ip_address: _reservation_key(r.ip_address, r.mac_address, r.duid) for r in reservations
     }
     taken: dict[uuid.UUID, tuple[str, str]] = {}
+    by_id = {str(st.id): st for st in old}
+    subnet = await db.get(Subnet, subnet_id)
     for p in plan:
         key = again.get(p.row.static_assignment_id or "")
-        if key is None and p.fate == "reserve" and p.row.subnet_id == subnet_id:
-            key = by_ip.get(str(p.row.address))
+        if key is None and p.row.subnet_id == subnet_id:
+            st = by_id.get(p.row.static_assignment_id or "")
+            if p.fate == "reserve" or (
+                p.fate == "remove" and address_is_given_back(st, p.row, subnet)
+            ):
+                key = by_ip.get(str(p.row.address))
         if key is not None:
             taken[p.row.id] = key
     return _OverwritePlan(kept_statics, plan, taken)
@@ -1774,7 +1818,7 @@ async def _commit_one_scope(
     cidr = _canonical_cidr(parsed.subnet_cidr)
 
     try:
-        subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+        subnet = await _hold_subnet(db, cidr, ipam_space_id, target_group_id)
     except _AmbiguousSubnet as exc:
         return CommitScopeResult(subnet_cidr=cidr, action_taken="failed", error=str(exc))
     subnet_created = False
@@ -1814,6 +1858,7 @@ async def _commit_one_scope(
     # has here: a re-import never takes a serving scope out of service.
     is_active = parsed.is_active if enable else False
     overwrite: _OverwritePlan | None = None
+    records: dict[tuple[str, str], dict[str, Any]] = {}
     addresses_removed: list[str] = []
     pools_removed = reservations_removed = 0
     # Subnets whose counters this scope moves (#3354).
@@ -1880,9 +1925,16 @@ async def _commit_one_scope(
             audits=ip_audits,
             keep=set(overwrite.kept_statics.values()),
             # Another scope's reservation takes these: settled below (#6079).
-            keep_rows={p.row.id for p in overwrite.plan if p.fate == "hand_over"},
+            # The file's reservation takes the others, under whatever MAC.
+            keep_rows={p.row.id for p in overwrite.plan if p.fate == "hand_over"}
+            | set(overwrite.taken),
             hand_over=False,
         )
+        # What the old reservations had taken over passes with the address
+        # (#6488): read while they are still there.
+        for p in overwrite.plan:
+            if p.row.id in overwrite.taken and (record := await takeover_record(db, p.row)):
+                records[overwrite.taken[p.row.id]] = record
         overwrote = True
 
     # What a pool or reservation the file states again had and no source has a
@@ -1983,6 +2035,7 @@ async def _commit_one_scope(
             row = await db.get(IPAddress, ip_id)
             if row is not None:
                 row.static_assignment_id = str(by_key[key].id)
+                keep_takeover_record(by_key[key], records.get(key))
     if progress is not None:
         await _report_holding(db, progress, subnet, scope.id)
     if gateway_row is not None and statics:

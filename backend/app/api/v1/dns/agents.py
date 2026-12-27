@@ -66,6 +66,7 @@ from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.logs import DNSQueryLogEntry
 from app.models.metrics import DNSMetricSample
 from app.services import log_stream_forward
+from app.services.agent_hold import held_for_approval
 from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.container_oom import (
     container_oom_kill,
@@ -380,9 +381,33 @@ def _require_bootstrap_key(
     return x_dns_agent_key
 
 
+async def _any_agent_from_headers(request: Request, db: DB) -> None:
+    """:func:`_auth_any_agent`, run before the body is read."""
+    await _agent_from_authorization(db, request.headers.get("authorization"))
+
+
+@header_auth(_any_agent_from_headers)
+async def _auth_any_agent(
+    db: DB,
+    authorization: str | None = Header(default=None),
+) -> tuple[DNSServer, dict[str, Any]]:
+    """Verify the Bearer agent_token, return (server, jwt_payload).
+
+    Takes a server still waiting for approval too: only for the config poll
+    and the heartbeat. Every other agent route uses :func:`_auth_agent`.
+    """
+    return await _agent_from_authorization(db, authorization)
+
+
+def _refuse_held(auth: tuple[DNSServer, dict[str, Any]]) -> tuple[DNSServer, dict[str, Any]]:
+    if auth[0].pending_approval:
+        raise held_for_approval()
+    return auth
+
+
 async def _agent_from_headers(request: Request, db: DB) -> None:
     """:func:`_auth_agent`, run before the body is read."""
-    await _agent_from_authorization(db, request.headers.get("authorization"))
+    _refuse_held(await _agent_from_authorization(db, request.headers.get("authorization")))
 
 
 @header_auth(_agent_from_headers)
@@ -390,8 +415,9 @@ async def _auth_agent(
     db: DB,
     authorization: str | None = Header(default=None),
 ) -> tuple[DNSServer, dict[str, Any]]:
-    """Verify the Bearer agent_token, return (server, jwt_payload)."""
-    return await _agent_from_authorization(db, authorization)
+    """:func:`_auth_any_agent`, and the server is approved
+    (:mod:`app.services.agent_hold`)."""
+    return _refuse_held(await _agent_from_authorization(db, authorization))
 
 
 async def _agent_from_authorization(
@@ -1134,7 +1160,7 @@ async def agent_config_longpoll(
     if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
     ops_only: str | None = Header(default=None, alias=OPS_ONLY_HEADER),
-    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_any_agent),
 ) -> Any:
     """Long-poll for config changes.
 
@@ -1403,11 +1429,15 @@ async def agent_heartbeat(
     body: AgentHeartbeatRequest,
     db: DB,
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
-    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_any_agent),
 ) -> AgentHeartbeatResponseV2:
-    """Heartbeat: updates last_seen_at, processes op ACKs, rotates token if near expiry."""
+    """Heartbeat: updates last_seen_at, processes op ACKs, rotates token if near expiry.
+
+    Accepted from a server waiting for approval, whose op ACKs are ignored.
+    """
     server, payload = auth
     now = datetime.now(UTC)
+    ops_ack = [] if server.pending_approval else body.ops_ack
     # #2044 — a process the owner displaced (the refused half of two live
     # agents on one identity) still heartbeats. Its liveness and acks count;
     # what it reports about its daemon, config and spool describes a process
@@ -1438,7 +1468,7 @@ async def agent_heartbeat(
     # #5367 — the stale set is bounded, so a backlog cannot stretch this one
     # transaction past the agent's HTTP timeout.
     stale_ids = await stale_in_flight_ids(db, server.id, now=now)
-    await lock_heartbeat_ops(db, server.id, body.ops_ack, now, stale_ids)
+    await lock_heartbeat_ops(db, server.id, ops_ack, now, stale_ids)
     server.last_seen_at = now
     server.last_health_check_at = now
     # #2853 — a disabled server stays ``disabled`` (the health task's verdict):
@@ -1574,7 +1604,7 @@ async def agent_heartbeat(
         )
 
     # Process op ACKs — batched, and scoped to this agent's own ops (#1232).
-    retried_deletes = await apply_acks(db, server.id, body.ops_ack)
+    retried_deletes = await apply_acks(db, server.id, ops_ack)
     # #1232 — then return any op this agent was sent and never acknowledged
     # (it restarted, or the long-poll response was lost) to the retry path.
     # After the acks, so an ack arriving now is not reset under it; here and
@@ -1603,7 +1633,7 @@ async def agent_heartbeat(
         rotated_expires_at=rotated_exp,
     )
     group_id = server.group_id
-    if body.ops_ack:
+    if ops_ack:
         # #5366 — acks free room under the in-flight cap; wake this server's
         # long-poll so it ships the next page now, not at the next tick.
         await publish_wake(dns_server_channel(server.id))

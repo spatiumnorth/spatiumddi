@@ -42,6 +42,7 @@ from app.core.responses import PdfResponse
 from app.models.auth import User
 from app.models.ipam import Subnet
 from app.services.api_token_scopes import read_only_post, token_write
+from app.services.dns.record_ops import zone_provision_warnings
 from app.services.ipam.address_set_gate import (
     load_writable_set_ranges,
     user_can_write_ip,
@@ -215,7 +216,7 @@ async def import_commit(
         strategy=strategy,
     )
     await db.commit()
-    return result.as_dict()
+    return {**result.as_dict(), "dns_warnings": await zone_provision_warnings(db, current_user)}
 
 
 @router.post("/import/preview-json", dependencies=_IMPORT_PREVIEW_WRITE)
@@ -370,7 +371,7 @@ async def import_addresses_commit(
         can_write_ip=can_write,
     )
     await db.commit()
-    return result.as_dict()
+    return {**result.as_dict(), "dns_warnings": await zone_provision_warnings(db, current_user)}
 
 
 class PopulateRecordOut(BaseModel):
@@ -558,7 +559,7 @@ async def populate_from_dns_commit(
     except PopulateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     await db.commit()
-    return result.as_dict()
+    return {**result.as_dict(), "dns_warnings": await zone_provision_warnings(db, current_user)}
 
 
 @router.get(

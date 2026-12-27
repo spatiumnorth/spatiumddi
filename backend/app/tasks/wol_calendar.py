@@ -132,7 +132,7 @@ def sweep_wol_calendars(self: object) -> dict[str, Any]:  # noqa: ARG001
 def sync_wol_calendar(self: object, calendar_id: str) -> dict[str, Any]:  # noqa: ARG001
     """Refresh one calendar with transient-error retry (backoff).
 
-    ``sync_calendar`` re-raises ``httpx.HTTPError`` / ``socket.gaierror`` after
+    ``sync_calendar`` raises an ``httpx.HTTPError`` naming no address after
     persisting the per-row error state, so ``autoretry_for`` backs off; a parse
     failure is swallowed (no retry).
     """

@@ -148,9 +148,10 @@ async def create_and_download_backup(
     drives pg_dump, then roll back. The dumped archive contains
     no decryptable credentials — operators can share it with
     support / consultants without leaking integration creds /
-    auth-provider secrets / TSIG keys / etc. Restoring such an
-    archive yields an install with empty credential fields; the
-    operator re-enters them by hand.
+    auth-provider secrets / TSIG keys / etc. A login or token typed
+    inside an address or header line is masked, the host kept.
+    Restoring such an archive yields an install with empty credential
+    fields and masked addresses; the operator re-enters them by hand.
     """
     if hint_reveals_passphrase(passphrase, passphrase_hint):
         raise HTTPException(status_code=422, detail=HINT_REVEALS_PASSPHRASE)

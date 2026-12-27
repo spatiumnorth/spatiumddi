@@ -1271,7 +1271,13 @@ def upsert_helmchartconfig(
     """Create-or-update the HelmChartConfig so its ``spec.valuesContent``
     equals ``values_yaml``. Idempotent — returns ``(True, None)`` when
     already current. The caller owns the merge: ``values_yaml`` must be
-    the live document with its own key changed, never just its own key."""
+    the live document with its own key changed, never just its own key.
+
+    #6605 — a CR this call creates runs its release under ``failurePolicy:
+    retry``, as the supervisor's do (#2826). Without one it takes the CRD's
+    ``reinstall``, which overrides the HelmChart's, and a helm run refused in
+    the middle of a Rolling Upgrade (whose hold creates the bootstrap one)
+    would uninstall the supervisor on every node."""
     cfg = get_config()
     if cfg is None:
         return False, "ServiceAccount not mounted"
@@ -1305,7 +1311,7 @@ def upsert_helmchartconfig(
             "apiVersion": "helm.cattle.io/v1",
             "kind": "HelmChartConfig",
             "metadata": {"name": name, "namespace": namespace},
-            "spec": {"valuesContent": values_yaml},
+            "spec": {"failurePolicy": "retry", "valuesContent": values_yaml},
         }
     ).encode("utf-8")
     try:

@@ -42,6 +42,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
 from app.core.dns_names import sanitize_hostname
+from app.drivers._winrm import ps_error_text
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.cutover import (
@@ -418,7 +419,7 @@ def _event(
             plan_id=plan.id,
             item_id=item.id if item is not None else None,
             kind=kind,
-            summary=summary[:512],
+            summary=ps_error_text(summary, 512),
             detail=detail,
             user_id=user.id,
             user_display_name=user.display_name,

@@ -21,11 +21,13 @@ import {
   backupTargetsApi,
   formatApiError,
   type BackupArchiveListing,
+  type BackupCleanupResult,
   type BackupTarget,
   type BackupTargetCreate,
   type BackupTargetKind,
   type BackupTargetUpdate,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import {
   clearRestoreInFlight,
@@ -476,6 +478,19 @@ function TargetRow({
               {runMut.data.deleted > 0 && (
                 <> — pruned {runMut.data.deleted} per retention</>
               )}
+              {(runMut.data.kept_unowned ?? 0) > 0 && (
+                <p className="mt-1 text-amber-700 dark:text-amber-300">
+                  Retention left {runMut.data.kept_unowned}{" "}
+                  {runMut.data.kept_unowned === 1 ? "archive" : "archives"} at
+                  this destination alone: this destination did not make{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"}, or made{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"} before the
+                  upgrade. Delete{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"} from the
+                  archive list if nobody needs{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"}.
+                </p>
+              )}
             </>
           ) : (
             <>
@@ -489,6 +504,12 @@ function TargetRow({
         <ArchiveList
           targetId={target.id}
           lastRunFilename={target.last_run_filename}
+          writeOnly={target.write_only}
+          hasRetention={
+            !target.write_only &&
+            (target.retention_keep_last_n != null ||
+              target.retention_keep_days != null)
+          }
           onAfterChange={onAfterChange}
         />
       )}
@@ -499,10 +520,14 @@ function TargetRow({
 function ArchiveList({
   targetId,
   lastRunFilename,
+  hasRetention,
+  writeOnly,
   onAfterChange,
 }: {
   targetId: string;
   lastRunFilename?: string | null;
+  hasRetention: boolean;
+  writeOnly: boolean;
   onAfterChange: () => void;
 }) {
   const qc = useQueryClient();
@@ -589,6 +614,18 @@ function ArchiveList({
               {q.data.note}
             </div>
           )}
+          {!writeOnly && (
+            <OldBackupsCleanup
+              targetId={targetId}
+              archives={q.data?.archives ?? []}
+              onDone={() => {
+                qc.invalidateQueries({
+                  queryKey: ["backup-target-archives", targetId],
+                });
+                onAfterChange();
+              }}
+            />
+          )}
           {(q.data?.archives ?? []).length === 0 ? (
             <div className="text-muted-foreground">
               No archives at this destination yet.
@@ -598,9 +635,11 @@ function ArchiveList({
               {(q.data?.archives ?? []).map((a: BackupArchiveListing) => (
                 <li
                   key={a.filename}
-                  className="flex items-center gap-2 rounded border bg-background px-2 py-1"
+                  className="flex flex-wrap items-center gap-2 rounded border bg-background px-2 py-1"
                 >
-                  <code className="min-w-0 flex-1 truncate font-mono">
+                  {/* Its own line on a narrow screen, where the rest of the
+                      row would leave the name no width at all. */}
+                  <code className="min-w-0 flex-1 basis-full truncate font-mono sm:basis-0">
                     {a.filename}
                   </code>
                   {a.node_name && (
@@ -609,6 +648,14 @@ function ArchiveList({
                       title="The node whose disk holds this archive"
                     >
                       node <code className="font-mono">{a.node_name}</code>
+                    </span>
+                  )}
+                  {hasRetention && a.retention_owned === false && (
+                    <span
+                      className="shrink-0 text-amber-700 dark:text-amber-300"
+                      title="Retention never deletes this archive: this destination of this install did not make it, or it is from before the upgrade. Delete it here if nobody needs it."
+                    >
+                      kept by retention
                     </span>
                   )}
                   <span className="text-muted-foreground">
@@ -685,6 +732,161 @@ function ArchiveList({
         />
       )}
     </div>
+  );
+}
+
+/** How many names one clean-up request carries; the API refuses more. */
+const CLEANUP_BATCH = 100;
+
+function formatSize(bytes: number): string {
+  const mb = bytes / 1024 / 1024;
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(1)} MB`;
+}
+
+/**
+ * The backups with no owner tag (#6578): retention never deletes them, because
+ * it cannot tell whose they are. The admin is shown every name and only those
+ * names are sent.
+ */
+function OldBackupsCleanup({
+  targetId,
+  archives,
+  onDone,
+}: {
+  targetId: string;
+  archives: BackupArchiveListing[];
+  onDone: () => void;
+}) {
+  const old = archives.filter((a) => a.unmarked);
+  // With no backup of its own here these may be the only ones there are.
+  const hasOwn = archives.some(
+    (a) => a.retention_owned && !a.filename.startsWith("pre-restore-"),
+  );
+  const others = archives.filter(
+    (a) =>
+      a.retention_owned === false &&
+      !a.unmarked &&
+      !a.filename.startsWith("pre-restore-"),
+  ).length;
+  // The list as it was when the dialog opened, not as it is now.
+  const [shown, setShown] = useState<BackupArchiveListing[] | null>(null);
+  const cleanup = useMutation({
+    mutationFn: async (names: string[]) => {
+      const results: BackupCleanupResult[] = [];
+      for (let i = 0; i < names.length; i += CLEANUP_BATCH) {
+        results.push(
+          ...(await backupTargetsApi.deleteUnmarked(
+            targetId,
+            names.slice(i, i + CLEANUP_BATCH),
+          )),
+        );
+      }
+      return results;
+    },
+    onSuccess: () => setShown(null),
+    // Also after a failed request: the ones before it are gone.
+    onSettled: onDone,
+  });
+
+  const deleted = cleanup.data?.filter((r) => r.outcome === "deleted").length;
+  const notDeleted = cleanup.data?.filter((r) => r.outcome !== "deleted") ?? [];
+  const size = (list: BackupArchiveListing[]) =>
+    formatSize(list.reduce((sum, a) => sum + a.size_bytes, 0));
+  const count = (n: number) => `${n} ${n === 1 ? "backup" : "backups"}`;
+
+  return (
+    <>
+      {old.length > 0 && (
+        <div className="mb-1 flex flex-wrap items-center gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-2 py-1 text-amber-700 dark:text-amber-300">
+          <span className="min-w-0 flex-1">
+            {count(old.length)} with no owner tag, such as those from before the
+            upgrade ({size(old)}) {old.length === 1 ? "is" : "are"} not deleted
+            automatically
+          </span>
+          <span
+            title={
+              hasOwn
+                ? undefined
+                : "This destination has no backup of its own here yet. Run a backup first."
+            }
+          >
+            <button
+              type="button"
+              disabled={!hasOwn || cleanup.isPending}
+              onClick={() => {
+                cleanup.reset();
+                setShown(old);
+              }}
+              className="rounded-md border bg-background px-2 py-1 text-foreground hover:bg-muted disabled:opacity-50"
+            >
+              Delete old backups…
+            </button>
+          </span>
+        </div>
+      )}
+      {cleanup.data && (
+        <div role="status" className="mb-1 break-all">
+          Deleted {count(deleted ?? 0)}.
+          {notDeleted.map((r) => (
+            <div key={r.filename} className="text-destructive">
+              <code className="font-mono">{r.filename}</code>:{" "}
+              {r.outcome === "not_found" ? "not found" : r.outcome}
+              {r.detail ? ` (${r.detail})` : ""}
+            </div>
+          ))}
+        </div>
+      )}
+      <ConfirmModal
+        open={shown !== null}
+        title="Delete old backups"
+        tone="destructive"
+        autoFocusCancel
+        loading={cleanup.isPending}
+        error={
+          cleanup.isError
+            ? formatApiError(cleanup.error, "delete failed")
+            : null
+        }
+        confirmLabel={`Delete ${count(shown?.length ?? 0)}`}
+        onClose={() => setShown(null)}
+        onConfirm={() => {
+          armRemovalFocus();
+          cleanup.mutate((shown ?? []).map((a) => a.filename));
+        }}
+        message={
+          <div className="space-y-2">
+            <p>
+              Delete these {count(shown?.length ?? 0)} ({size(shown ?? [])})?
+              This cannot be undone.
+            </p>
+            <p>
+              <strong>
+                They may belong to another destination, or to another SpatiumDDI
+                install that uses the same place.
+              </strong>{" "}
+              They carry no mark that says whose they are.
+            </p>
+            {others > 0 && (
+              <p>
+                {count(others)} here marked as another destination&apos;s or
+                install&apos;s will not be touched.
+              </p>
+            )}
+            <ul
+              aria-label="Backups to delete"
+              tabIndex={0}
+              className="max-h-48 overflow-y-auto rounded border bg-muted/30 px-2 py-1 text-xs"
+            >
+              {(shown ?? []).map((a) => (
+                <li key={a.filename} className="break-all font-mono">
+                  {a.filename}
+                </li>
+              ))}
+            </ul>
+          </div>
+        }
+      />
+    </>
   );
 }
 
@@ -1554,6 +1756,12 @@ function TargetFormModal({
               />
               days
             </label>
+            <p className="text-[11px] text-muted-foreground">
+              Retention counts and deletes only the archives this destination
+              made on this install. Everything else in the same folder or bucket
+              is kept, including backups made before this release: delete those
+              from the archive list when you no longer need them.
+            </p>
           </fieldset>
 
           <label className="flex items-center gap-2 text-xs">

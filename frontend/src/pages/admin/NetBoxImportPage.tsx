@@ -35,6 +35,7 @@ import {
   permissionGate,
   usePermissions,
 } from "@/hooks/usePermissions";
+import { useTestResult } from "@/lib/testResult";
 
 // NetBox is a single live-API source (test-connection → preview → commit),
 // so there's no tab bar — just a full-page three-phase flow. Clones the
@@ -141,7 +142,6 @@ interface NetBoxState {
   spaceStrategy: NetBoxSpaceStrategy;
   targetSpaceId: string;
   filters: NetBoxPreviewFilters;
-  testInfo: NetBoxTestOut | null;
   preview: NetBoxImportPreview | null;
   decisions: Record<string, NetBoxImportConflictDecision>;
   result: NetBoxImportCommitResult | null;
@@ -157,7 +157,6 @@ function emptyState(): NetBoxState {
     spaceStrategy: "per_vrf",
     targetSpaceId: "",
     filters: {},
-    testInfo: null,
     preview: null,
     decisions: {},
     result: null,
@@ -179,6 +178,12 @@ export function NetBoxImportPage() {
     queryFn: () => ipamApi.listSpaces(),
   });
 
+  // The last test's answer, shown only while the form holds what was tested.
+  const [test, setTest, startTest] = useTestResult<{
+    info?: NetBoxTestOut;
+    error?: string;
+  }>([state.baseUrl, state.token, state.verifyTls]);
+
   const testMut = useMutation({
     mutationFn: () => {
       if (!state.baseUrl || !state.token) {
@@ -190,12 +195,12 @@ export function NetBoxImportPage() {
         verify_tls: state.verifyTls,
       });
     },
-    onSuccess: (info) => {
-      setState((s) => ({ ...s, testInfo: info, error: null }));
+    onMutate: () => {
+      startTest();
+      setState((s) => ({ ...s, error: null }));
     },
-    onError: (err: unknown) => {
-      setState((s) => ({ ...s, testInfo: null, error: extractError(err) }));
-    },
+    onSuccess: (info) => setTest({ info }),
+    onError: (err: unknown) => setTest({ error: extractError(err) }),
   });
 
   const previewMut = useMutation({
@@ -286,7 +291,7 @@ export function NetBoxImportPage() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto p-4 pb-24">
         <div className="mb-4 rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
           <div className="mb-1 font-medium text-foreground">
             NetBox — live API pull
@@ -298,13 +303,13 @@ export function NetBoxImportPage() {
         </div>
 
         <div className="space-y-4">
-          {state.error && (
+          {(state.error ?? test?.error) && (
             <div
               role="alert"
               className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
             >
               <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
-              <div className="break-all">{state.error}</div>
+              <div className="break-all">{state.error ?? test?.error}</div>
             </div>
           )}
 
@@ -317,9 +322,11 @@ export function NetBoxImportPage() {
                 setState={setState}
                 spaces={spacesQ.data ?? []}
                 spacesLoading={spacesQ.isLoading}
+                testInfo={test?.info}
                 onTest={() => testMut.mutate()}
                 testing={testMut.isPending}
                 onPreview={() => {
+                  if (test?.error) setTest(null); // a failed test's message goes too
                   setState((s) => ({ ...s, phase: "previewing", error: null }));
                   previewMut.mutate();
                 }}
@@ -396,6 +403,7 @@ function ConnectForm({
   setState,
   spaces,
   spacesLoading,
+  testInfo,
   onTest,
   testing,
   onPreview,
@@ -405,6 +413,7 @@ function ConnectForm({
   setState: React.Dispatch<React.SetStateAction<NetBoxState>>;
   spaces: IPSpace[];
   spacesLoading: boolean;
+  testInfo?: NetBoxTestOut;
   onTest: () => void;
   testing: boolean;
   onPreview: () => void;
@@ -454,7 +463,6 @@ function ConnectForm({
                 setState((s) => ({
                   ...s,
                   baseUrl: e.target.value,
-                  testInfo: null,
                 }))
               }
               placeholder="https://netbox.internal:8080"
@@ -481,7 +489,6 @@ function ConnectForm({
                 setState((s) => ({
                   ...s,
                   token: e.target.value,
-                  testInfo: null,
                 }))
               }
               placeholder="netbox api token"
@@ -496,7 +503,6 @@ function ConnectForm({
                 setState((s) => ({
                   ...s,
                   verifyTls: e.target.checked,
-                  testInfo: null,
                 }))
               }
               className="h-4 w-4 rounded border focus:ring-2 focus:ring-ring"
@@ -513,16 +519,14 @@ function ConnectForm({
             >
               {testing ? "Testing…" : "Test connection"}
             </HeaderButton>
-            {state.testInfo?.ok && (
+            {testInfo?.ok && (
               <span
                 role="status"
                 className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
               >
                 <CheckCircle2 className="h-3 w-3" />
-                NetBox {state.testInfo.netbox_version || ""}
-                {state.testInfo.api_version
-                  ? ` · API ${state.testInfo.api_version}`
-                  : ""}
+                NetBox {testInfo.netbox_version || ""}
+                {testInfo.api_version ? ` · API ${testInfo.api_version}` : ""}
               </span>
             )}
           </div>

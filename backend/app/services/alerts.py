@@ -3140,7 +3140,8 @@ _SEVERITY_ORDER = ("info", "warning", "critical")
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 
 # #6124 — the rules whose open event keeps the message it fired (or last
-# escalated) with and appends "[now: ...]" (#2839): the DNS threat rules, whose
+# escalated) with and appends "[latest reading: ...]" (#2839, #6364; see
+# ``_latest_reading``): the DNS threat rules, whose
 # message is the evidence of the finding, and the appliance disk and storage
 # rules. Every other rule's open message follows the latest reading. Such a
 # message can hold a time, an elapsed age, a running total or an identifier,
@@ -3171,10 +3172,58 @@ def _message_numbers(message: str) -> tuple[str, list[str]]:
     return _NUM_RE.sub("#", message), _NUM_RE.findall(message)
 
 
-def _compose_peak_and_now(peak: str, current: str) -> str:
+# #6364 — the DNS threat and appliance disk / storage rules add their latest
+# reading in words, not as the bare numbers that changed. Per DNS rule: the part
+# of the matcher's message that holds the reading, and how to say it.
+_DNS_READINGS: dict[str, tuple[str, str]] = {
+    RULE_TYPE_DNS_TUNNELING: (
+        r"scored (\d+)/100 for tunneling behaviour across (\d+) hourly window\(s\) "
+        r"\((\d+) queries\)(, concentrated on \S+?)?\. ",
+        "score {0}/100 across {1} hourly window(s), {2} queries{3}",
+    ),
+    # The detail up to " — " is the reading; the rest is advice.
+    RULE_TYPE_DNS_BEACONING: (
+        r"periodic callback behaviour \((\d+)/100\)\. (.*?)(?: — |$)",
+        "score {0}/100, {1}",
+    ),
+    RULE_TYPE_DNS_DGA: (
+        r"algorithmically-generated domain names \((\d+)/100\)\. (.*?)(?: — |$)",
+        "score {0}/100, {1}",
+    ),
+}
+
+_APPLIANCE_READING_RULES = frozenset(
+    {
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
+    }
+)
+
+
+def _latest_reading(rule_type: str, peak: str, current: str) -> str | None:
+    """``current`` as words to put after ``peak``, or None for a rule that adds
+    only the changed numbers."""
+    if rule_type in _DNS_READINGS:
+        pattern, words = _DNS_READINGS[rule_type]
+        found = re.search(pattern, current)
+        return words.format(*(g or "" for g in found.groups())) if found else current
+    if rule_type in _APPLIANCE_READING_RULES:
+        # Each finding is a sentence of its own that names what its numbers
+        # are, so the sentences that changed are the reading.
+        changed = [s for s in re.split(r"(?<=\.) ", current) if s not in peak]
+        return " ".join(changed) or current
+    return None
+
+
+def _compose_peak_and_now(peak: str, current: str, rule_type: str = "") -> str:
     """The message of an open event whose reading has moved off its peak (#2839)."""
     if current == peak:
         return peak
+    words = _latest_reading(rule_type, peak, current)
+    if words is not None:
+        return f"{peak} [latest reading: {words.rstrip('.')}]"
     cur_skel, cur_nums = _message_numbers(current)
     peak_skel, peak_nums = _message_numbers(peak)
     if cur_skel == peak_skel and len(cur_nums) == len(peak_nums):
@@ -5485,8 +5534,8 @@ async def _matching_postgres_instance_subjects(
     rule: AlertRule,
     now: datetime,
 ) -> list[tuple[str, str, str, str]]:
-    """``postgres_instance_unhealthy`` — CNPG instances not Ready, or standbys
-    not streaming from the primary, for at least
+    """``postgres_instance_unhealthy`` — CNPG instances not Ready or kept aside
+    (#6609), or standbys not streaming from the primary, for at least
     :data:`_POSTGRES_INSTANCE_WARN_AFTER` (#2856).
 
     Reads the same snapshot the Cluster screen renders and runs the same
@@ -5506,6 +5555,11 @@ async def _matching_postgres_instance_subjects(
     instance with an open event keeps matching even if the clock was lost,
     so a Redis restart cannot resolve and re-open an event. It then counts
     from no later than the event's ``fired_at``.
+
+    A second copy on one node (#6609) stays until somebody has looked, so it
+    is said at once. Its event is its own: the instance's "is not Ready" can
+    have been open, or resolved by hand, for weeks before the supervisor told
+    what it is.
     """
     from app.services.appliance import postgres_instances as pgi  # noqa: PLC0415
 
@@ -5548,7 +5602,9 @@ async def _matching_postgres_instance_subjects(
     out: list[tuple[str, str, str, str]] = []
     for f in findings:
         name = f["instance"]
-        since = clocks.get(name, now)
+        second = f["kind"] == pgi.KIND_SECOND_COPY
+        subject = f"{name}/second-copy" if second else name[:128]
+        since = clocks.get(subject, now)
         if f.get("since"):
             try:
                 since = min(since, pgi.parse_ts(f["since"]))
@@ -5556,24 +5612,34 @@ async def _matching_postgres_instance_subjects(
                 pass  # an unparseable kube timestamp just leaves our own clock
         # An open event is a floor on the age: without it a lost clock would
         # rewrite the event's message as "for 0 min (since now)" (#6124).
-        fired_at = open_since.get(name[:128])
+        fired_at = open_since.get(subject)
         if fired_at is not None:
             since = min(since, fired_at)
-        new_clocks[name] = since
+        new_clocks[subject] = since
         held = now - since
-        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None:
+        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None and not second:
             continue
         sev = "critical" if held >= _POSTGRES_INSTANCE_CRITICAL_AFTER else "warning"
-        node = f.get("node") or "an unknown node"
+        no_node = f["kind"] == pgi.KIND_NO_NODE
+        node = f.get("node") or ("no node" if no_node else "an unknown node")
+        on = "" if no_node else f" on node {node}"
         minutes = max(0, int(held.total_seconds() // 60))
+        how_long = f"since {since.isoformat()}"
+        if minutes:
+            how_long = f"for {minutes} min ({how_long})"
+        row_says = "The database row on Cluster → Overview shows the same finding."
+        if f.get("advice"):
+            what_now = f"{f['advice']} {row_says}"
+        else:
+            what_now = (
+                f"{row_says} A standby that is not replicating leaves the cluster one failure "
+                "from losing writes."
+            )
         out.append(
             (
-                name[:128],
+                subject,
                 f"{name} ({node})",
-                f"PostgreSQL instance {name} on node {node} {f['detail']}, for "
-                f"{minutes} min (since {since.isoformat()}). The database row on "
-                "Cluster → Overview shows the same finding. A standby that is not "
-                "replicating leaves the cluster one failure from losing writes.",
+                f"PostgreSQL instance {name}{on} {f['detail']}, {how_long}. {what_now}",
                 sev,
             )
         )
@@ -7217,7 +7283,9 @@ async def seed_postgres_instance_alert_rule() -> None:
                 description=(
                     "Fires when an instance of the appliance's PostgreSQL cluster "
                     "has not been Ready, or a standby has not been streaming WAL "
-                    "from the primary, for 5 minutes; critical after 15. CNPG "
+                    "from the primary, for 5 minutes; critical after 15. At once "
+                    "for a copy that was set aside because its node has another "
+                    "one. CNPG "
                     "counts a standby that is up but not replicating as healthy, "
                     "so this reads the primary's own list of standbys "
                     "(pg_stat_replication). Names the instance and its node. "
@@ -10018,7 +10086,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                             # #4720 / #6124 — no "peak" worth keeping; the
                             # open event just shows the latest.
                             peak = message
-                        composed = _compose_peak_and_now(peak, message)
+                        composed = _compose_peak_and_now(peak, message, rule.rule_type)
                         if held:
                             composed = f"{composed} — {held}"
                         if composed != existing.message or lov.get("peak_message") != peak:

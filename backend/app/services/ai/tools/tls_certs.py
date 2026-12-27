@@ -323,7 +323,7 @@ async def find_ct_log_entries(
     permission=("write", "tls_cert"),
     description=(
         "Prepare a proposal to probe a TLS cert target now. The operator "
-        "must click Apply for the probe to run — it opens a real TLS "
+        "must click Approve for the probe to run — it opens a real TLS "
         "connection. Returns kind='proposal'; surface the preview and wait "
         "for the operator's decision. Use when someone just rotated a cert "
         "and wants to confirm the new one is live."

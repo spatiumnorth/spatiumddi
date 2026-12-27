@@ -39,6 +39,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Page ─────────────────────────────────────────────────────────────
 
@@ -620,20 +621,21 @@ function FirewallModal({
   );
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<FortinetTestResult | null>(null);
+  const testBody = {
+    firewall_id: firewall?.id,
+    host: host || undefined,
+    port,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    vdom: vdom || undefined,
+    api_token: apiToken || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<FortinetTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      fortinetApi.test({
-        firewall_id: firewall?.id,
-        host: host || undefined,
-        port,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        vdom: vdom || undefined,
-        api_token: apiToken || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => fortinetApi.test(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
