@@ -1304,6 +1304,7 @@ const SECTIONS: SectionDef[] = [
   // ── Network ──────────────────────────────────────────────────────────
   {
     id: "network-asn",
+    module: "network.asn",
     title: "ASN Refresh",
     group: "Network",
     description:
@@ -1323,6 +1324,7 @@ const SECTIONS: SectionDef[] = [
   },
   {
     id: "network-domains",
+    module: "network.domains",
     title: "Domain Refresh",
     group: "Network",
     description:
@@ -1331,6 +1333,7 @@ const SECTIONS: SectionDef[] = [
   },
   {
     id: "network-vrf",
+    module: "network.vrf",
     title: "VRF Validation",
     group: "Network",
     description:
@@ -1372,6 +1375,7 @@ const SECTIONS: SectionDef[] = [
   // ── AI ────────────────────────────────────────────────────────────────
   {
     id: "ai-digest",
+    module: "ai.copilot",
     title: "Operator Daily Digest",
     group: "AI",
     description:
