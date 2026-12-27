@@ -330,7 +330,7 @@ function RestoreBackupCard() {
   const restoreMut = useMutation({
     mutationFn: () => {
       if (!file) throw new Error("no archive selected");
-      markRestoreInFlight();
+      markRestoreInFlight(secretsExcluded);
       return backupApi.restore(
         file,
         passphrase,

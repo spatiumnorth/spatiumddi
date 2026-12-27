@@ -726,7 +726,7 @@ function RestoreFromArchiveModal({
   const restoreMut = useMutation({
     mutationFn: () => {
       // A restore ends every session: leave the sign-in notice (#4676).
-      markRestoreInFlight();
+      markRestoreInFlight(secretsExcluded);
       return backupTargetsApi.restoreFromArchive(targetId, {
         filename,
         passphrase,

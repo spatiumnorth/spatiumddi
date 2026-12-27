@@ -48,22 +48,14 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function restoreAnswering(sessionsEnded: number | null) {
+async function pressApply(secretsExcluded = false) {
   previewManifest.mockResolvedValue({
+    secrets_excluded: secretsExcluded,
     manifest: { format: "spatiumddi-backup", format_version: 2 },
     archive_bytes: 1,
     format_recognised: true,
     dump_format: "custom",
     selective_restore_supported: true,
-  });
-  restore.mockResolvedValue({
-    success: true,
-    pre_restore_safety_path: null,
-    duration_ms: 5,
-    manifest: {},
-    secrets_payload_keys: [],
-    note: "Restore complete.",
-    sessions_ended: sessionsEnded,
   });
   const { container } = render(
     <QueryClientProvider
@@ -91,7 +83,23 @@ async function restoreAnswering(sessionsEnded: number | null) {
   fireEvent.change(screen.getByPlaceholderText("RESTORE-FROM-BACKUP"), {
     target: { value: "RESTORE-FROM-BACKUP" },
   });
+  if (secretsExcluded)
+    fireEvent.click(screen.getByLabelText(/I understand nobody can sign in/));
   fireEvent.click(screen.getByText("Apply restore"));
+  await vi.waitFor(() => expect(restore).toHaveBeenCalled());
+}
+
+async function restoreAnswering(sessionsEnded: number | null) {
+  restore.mockResolvedValue({
+    success: true,
+    pre_restore_safety_path: null,
+    duration_ms: 5,
+    manifest: {},
+    secrets_payload_keys: [],
+    note: "Restore complete.",
+    sessions_ended: sessionsEnded,
+  });
+  await pressApply();
   await screen.findByText("Restore complete.");
 }
 
@@ -109,6 +117,12 @@ describe("restore sign-in note after the answer (#6620)", () => {
 });
 
 describe("restore sign-in note of an Exclude-secrets archive (#6695)", () => {
+  it("says so from the press on, for a page that leaves before the answer", async () => {
+    restore.mockReturnValue(new Promise(() => {}));
+    await pressApply(true);
+    expect(restoreClearedPasswords()).toBe(true);
+  });
+
   it("records that the passwords are gone, until the next restore", () => {
     settleRestoreNote({
       sessions_ended: 1,

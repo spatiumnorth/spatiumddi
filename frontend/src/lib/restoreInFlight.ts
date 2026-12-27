@@ -17,9 +17,16 @@ export const RESTORE_NOTE_TTL_MS = 10 * 60 * 1000;
 /** Set beside the note when the restored archive held no passwords (#6695). */
 export const RESTORE_NO_PASSWORDS_KEY = "spatium.restoreNoPasswords";
 
-export function markRestoreInFlight(): void {
+/** Called when Apply is pressed, with what the archive's preview said. The
+ *  answer is too late to say it: a poll of the page may get its 401 first, and
+ *  the page then leaves for /login before the answer is in (#6695). */
+export function markRestoreInFlight(passwordsCleared = false): void {
   try {
-    sessionStorage.removeItem(RESTORE_NO_PASSWORDS_KEY);
+    if (passwordsCleared) {
+      sessionStorage.setItem(RESTORE_NO_PASSWORDS_KEY, "1");
+    } else {
+      sessionStorage.removeItem(RESTORE_NO_PASSWORDS_KEY);
+    }
     sessionStorage.setItem(RESTORE_IN_FLIGHT_KEY, String(Date.now()));
   } catch {
     // storage blocked: the sign-in page just loses its explanation.
@@ -61,13 +68,9 @@ export function settleRestoreNote(outcome: {
     clearRestoreInFlight();
     return;
   }
-  markRestoreInFlight();
-  if (!outcome.manifest?.secrets_excluded) return;
-  try {
-    sessionStorage.setItem(RESTORE_NO_PASSWORDS_KEY, "1");
-  } catch {
-    // storage blocked: as above.
-  }
+  markRestoreInFlight(
+    outcome.manifest?.secrets_excluded ?? restoreClearedPasswords(),
+  );
 }
 
 /** True when a fresh note is of a restore that cleared every password. */

@@ -36,7 +36,10 @@ vi.mock("@/lib/api", async (importOriginal) => {
   };
 });
 
-import { RESTORE_IN_FLIGHT_KEY } from "@/lib/restoreInFlight";
+import {
+  RESTORE_IN_FLIGHT_KEY,
+  restoreClearedPasswords,
+} from "@/lib/restoreInFlight";
 
 const { BackupTargetsSection } = await import("./BackupTargetsSection");
 
@@ -133,6 +136,17 @@ describe("destination restore sign-in note (#4676)", () => {
     await fillAndApply();
     await screen.findByText("Close");
     expect(sessionStorage.getItem(RESTORE_IN_FLIGHT_KEY)).toBeNull();
+  });
+
+  it("says from the press on that the passwords are gone (#6695)", async () => {
+    await openModal({ ...preview("plain"), secrets_excluded: true });
+    restoreFromArchive.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(
+      await screen.findByLabelText(/I understand nobody can sign in/),
+    );
+    await fillAndApply();
+    await vi.waitFor(() => expect(restoreFromArchive).toHaveBeenCalled());
+    expect(restoreClearedPasswords()).toBe(true);
   });
 
   it("is cleared when the restore is refused", async () => {
