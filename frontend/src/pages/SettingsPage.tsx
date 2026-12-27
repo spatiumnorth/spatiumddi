@@ -1569,8 +1569,9 @@ export function SettingsPage() {
     if (!defaults) return true;
     for (const k of SECTION_FIELDS[activeId]) {
       if (!(k in defaults)) continue;
-      const current = values[k];
+      // A list that was never set reads as null: it is the empty list (#6594).
       const def = defaults[k];
+      const current = values[k] ?? (Array.isArray(def) ? [] : values[k]);
       if (Array.isArray(def) && Array.isArray(current)) {
         if (
           def.length !== current.length ||
