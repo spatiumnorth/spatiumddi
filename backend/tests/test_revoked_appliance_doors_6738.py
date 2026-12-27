@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import AsyncClient
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.appliance import supervisor as supervisor_mod
@@ -192,3 +192,31 @@ async def test_revoke_in_flight_is_seen_before_the_write(
     assert r.status_code == 403, r.text
     assert r.headers[_MARKER] == "revoked"
     assert (await _snapshot(db_session, aid))[1:] == before[1:]
+
+
+@pytest.mark.asyncio
+async def test_row_deleted_before_the_lock_registers_as_new(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleted for good between the first read and the locked one: the request
+    goes on with its pairing code."""
+    k, aid, _ = await _registered(db_session, client, signed=True)
+    await _make_pairing_code(db_session, code="33334444")
+    await db_session.commit()
+    lock = supervisor_mod._lock_appliance
+
+    async def deleted_first(db: AsyncSession, appliance_id: uuid.UUID) -> Appliance | None:
+        async with _TestSessionLocal() as other:
+            await other.execute(delete(Appliance).where(Appliance.id == appliance_id))
+            await other.commit()
+        return await lock(db, appliance_id)
+
+    monkeypatch.setattr(supervisor_mod, "_lock_appliance", deleted_first)
+    r = await client.post(URL, json=k.body("33334444", **k.proof()))
+
+    assert r.status_code == 200, r.text
+    assert r.json()["state"] == "pending_approval"
+    assert r.json()["appliance_id"] != aid
+    await db_session.rollback()
+    ids = (await db_session.execute(select(Appliance.id))).scalars().all()
+    assert [str(i) for i in ids] == [r.json()["appliance_id"]]

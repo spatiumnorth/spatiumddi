@@ -45,7 +45,6 @@ from .heartbeat import (
 )
 from .k8s_proxy import start_proxy_thread
 from .identity import (
-    clear_appliance_id,
     clear_session_token,
     load_appliance_id,
     load_or_generate,
@@ -197,6 +196,10 @@ class RevokedReregisterRetry:
         self._clock = clock or _monotonic
         self._wait = 0.0
         self._next_at: float | None = None
+        # #6738: this process had the pairing code it holds refused as revoked,
+        # so no registration has accepted it. Not part of ``reset()``: only an
+        # accepted registration clears it.
+        self.code_refused = False
 
     def due(self) -> bool:
         return self._next_at is None or self._clock() >= self._next_at
@@ -370,6 +373,8 @@ def _maybe_register(
         # registers this node, if it is still valid then.
         log.error("supervisor.register.revoked", reason=str(exc))
         approval_state.mark_revoked(cfg.state_dir, "revoked")
+        if retry is not None:
+            retry.code_refused = True
         if not recovering and proof_retry is not None:
             proof_retry.defer()
         return cfg
@@ -427,6 +432,8 @@ def _maybe_register(
 
     import uuid
 
+    if retry is not None:
+        retry.code_refused = False
     if recovering:
         clear_session_token(cfg.state_dir)
         clear_cert(cfg.state_dir)
@@ -606,7 +613,9 @@ def main() -> int:
         if appliance_id is None:
             # #4433: not on every tick while the control plane refuses our proof.
             if proof_retry.due():
-                cfg = _maybe_register(cfg, log, proof_retry=proof_retry)
+                cfg = _maybe_register(
+                    cfg, log, retry=reregister_retry, proof_retry=proof_retry
+                )
                 appliance_id = load_appliance_id(cfg.state_dir)
         elif approval_state.read_state(cfg.state_dir) == "revoked":
             # #2696: the revoke recovery runs while the supervisor runs, not
@@ -619,13 +628,17 @@ def main() -> int:
             # the recovery asks for a fresh one instead of presenting it again.
             # A data-plane appliance keeps its identity while the control plane
             # says ``revoked``, so Re-authorize restores it on the same row;
-            # once it says ``unknown`` (deleted for good) it presents the
-            # pairing code it holds (#6738).
+            # once it says ``unknown`` (deleted for good) it presents a code
+            # that was refused as revoked, and so never accepted (#6738). A
+            # code an accepted registration used is not presented again: with a
+            # persistent one, a rejected or deleted node would be back in the
+            # waiting list each time.
             control_plane = (
                 appliance_state.detect_appliance_variant() == "control-plane"
             )
             held_code = (
                 cfg.bootstrap_pairing_code
+                and reregister_retry.code_refused
                 and approval_state.read_reason(cfg.state_dir) == "unknown"
             )
             # #2789: not on every tick. While a live row is left (this node's own,

@@ -152,6 +152,48 @@ def test_permanent_delete_after_a_refusal_pairs_with_the_held_code(
     assert approval_state.read_reason(tmp_path) is None
 
 
+@pytest.mark.parametrize("first", ["accepted", "refused-then-accepted"])
+def test_an_accepted_code_is_not_presented_again_when_the_row_goes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """With a persistent code, a rejected or deleted appliance would otherwise
+    be back in the waiting list each time, without a restart."""
+    cp = _DataPlane()
+    cp._new_ids = iter([STALE, FRESH])
+    if first == "refused-then-accepted":
+        cp.rows[FRESH] = "revoked"  # refused until this row is gone
+
+    now = [0.0]
+
+    def clock() -> float:
+        now[0] += 45.0
+        return now[0]
+
+    monkeypatch.setattr(main_mod, "_monotonic", clock)
+
+    def lift(c: _ControlPlane) -> None:
+        c.rows.pop(FRESH, None)
+
+    def delete(c: _ControlPlane) -> None:
+        del c.rows[STALE]
+
+    _run_main(
+        monkeypatch,
+        tmp_path,
+        cp,
+        variant="appliance",
+        ticks=16,
+        events={1: lift, 9: delete},
+        env=_ENV,
+    )
+
+    accepted = [_CODE] if first == "accepted" else [_CODE, _CODE]
+    assert cp.presented == accepted
+    assert load_appliance_id(tmp_path) == STALE
+    assert approval_state.read_state(tmp_path) == "revoked"
+    assert approval_state.read_reason(tmp_path) == "unknown"
+
+
 def test_refusal_without_an_identity_is_paced_and_said_in_plain_words(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

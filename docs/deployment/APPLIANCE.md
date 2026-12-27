@@ -5501,9 +5501,10 @@ There are two ways back:
   is approved again on the same row, on its next heartbeat.
 - **Delete the revoked row for good** on the Fleet page, then pair it again
   (`spatium-pair` with a new code). It comes back as a new appliance, waiting
-  for approval. A supervisor that still holds a valid code (from a refused
-  `spatium-pair`, or a persistent one) registers by itself within a few
-  minutes of the delete.
+  for approval. A supervisor whose `spatium-pair` was refused while the row
+  was revoked, and whose code is still valid, registers by itself within a
+  few minutes of the delete. A code the appliance was already accepted with
+  is not presented again until the supervisor restarts.
 
 The appliance console's **Identity** row says which applies. A supervisor
 older than this fix drops its identity when it is refused: after either
