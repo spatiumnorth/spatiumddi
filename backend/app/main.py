@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import re
 import uuid
 from collections.abc import AsyncGenerator, Sequence
@@ -1129,6 +1130,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
 
     pcap_orphan_task: asyncio.Task[None] = asyncio.create_task(_pcap_orphan_loop())
+
+    # #6716 — what the start built (modules, models, routes: over a million
+    # objects) stays until the process ends. Leave it out of the garbage
+    # collector: a full collection holds the event loop, for more than a
+    # second on a slow machine, and would walk all of it each time.
+    gc.collect()
+    gc.freeze()
 
     yield
     _shutdown.request_shutdown()

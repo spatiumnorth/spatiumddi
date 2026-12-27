@@ -26,7 +26,7 @@ preview → commit idiom, so it sits in the same table.
 |---|---|---|---|---|
 | Feature module | `dns.import` | `dhcp.import` | `ipam.import.netbox` | `migration.cutover` |
 | Admin surface | Import → DNS | Import → DHCP | Import → NetBox | Import → Windows cutover |
-| Sources | BIND9 archive · Windows DNS live-pull · PowerDNS REST · Technitium REST · Cloud DNS live-pull (Cloudflare / Route 53 / Azure DNS / Google Cloud DNS) | Kea JSON file · Windows DHCP live-pull · ISC `dhcpd.conf` | NetBox REST live-pull (v3.x–4.6+) | live Windows DNS + Windows DHCP over WinRM |
+| Sources | BIND9 archive · Windows DNS live-pull · PowerDNS REST · Technitium REST · Cloud DNS live-pull (Cloudflare / Route 53 / Azure DNS / Google Cloud DNS / DigitalOcean / Hetzner / Linode / Vultr) | Kea JSON file · Windows DHCP live-pull · ISC `dhcpd.conf` | NetBox REST live-pull (v3.x–4.6+) | live Windows DNS + Windows DHCP over WinRM |
 | Target | DNS server group (+ optional view) | DHCP server group (+ IPAM linkage) | native IPAM rows (space / block / subnet / address + VRF / VLAN / Customer / Site) | zones + scopes that already exist here — it creates none |
 | Provenance columns | `dns_zone` / `dns_record` `import_source` + `imported_at` | `dhcp_scope` / `dhcp_pool` / `dhcp_static_assignment` / `dhcp_client_class` `import_source` + `imported_at` | IPAM / network rows `import_source` + `imported_at` + `netbox_id` (in `custom_fields` / `tags`) | `dhcp_static_assignment` `import_source="windows_cutover"` + `imported_at` (lease handover only) |
 | Conflict actions | skip / overwrite / rename (per zone) | skip / overwrite (per scope) | skip / overwrite (per entity) | — parity report + readiness blockers instead |
@@ -86,6 +86,21 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   each is named in the preview's warnings. ACL / controls / logging / key declarations
   stay out of scope; DNSSEC records (DNSKEY / RRSIG / NSEC* / DS) are
   stripped with a warning — re-sign post-import via the zone DNSSEC tab.
+
+  *How to pack the archive.* Keep the paths that `named.conf` uses, for
+  example `tar czf bind.tar.gz /etc/bind /var/cache/bind`. A zone's file
+  is first looked for at its own path (absolute, under `directory`, or
+  relative to `named.conf`). If it is not there, the file of the same name
+  whose path fits best is taken and the preview names it; if several fit
+  equally, or the only one fits another zone's path better, none is taken
+  and the preview says so (#6669).
+
+  *Signed zones (#6670).* A zone that `named` signs itself
+  (`dnssec-policy` other than `none`, `inline-signing`, `auto-dnssec`, at
+  zone, view or `options` level) has an unsigned file, so the preview
+  names it from those statements; `dnssec-policy insecure` is reported as
+  signing being removed. Statements in `include`d files and `template`
+  blocks are not read.
 - **Windows DNS live-pull** — pick a registered `windows_dns` server
   with WinRM credentials; the importer walks `Get-DnsServerZone` +
   `Get-DnsServerResourceRecord`. Records of a type the read cannot carry
@@ -111,7 +126,8 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   Unknown enum members pass through unchanged, so a future Technitium
   release degrades to one odd record rather than an exception mid-import.
 - **Cloud DNS live-pull** *(issue #37)* — pick a registered cloud DNS
-  server (driver in `{cloudflare, route53, azure_dns, google_dns}`)
+  server (driver in `{cloudflare, route53, azure_dns, google_dns,
+  digitalocean, hetzner, linode, vultr}`)
   that has its provider credentials configured. The control plane
   pulls every hosted zone + its records through the agentless driver's
   `pull_zones_from_server` / `pull_zone_records` reads — the same
@@ -121,7 +137,12 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   (rewritten from the zone's own `primary_ns` / `admin_email` at push
   time) and surfaces a per-zone warning; a DNSSEC-signed source zone
   warns that signing state isn't imported and must be re-established on
-  the destination driver after commit.
+  the destination driver after commit. Cloudflare (`DNS Read`), Route 53
+  (`route53:GetDNSSEC`), Azure DNS (Reader), Google Cloud DNS and Vultr
+  are asked whether each zone is signed; where the answer cannot be had,
+  the preview says once which zones it could not tell for. DigitalOcean,
+  Hetzner and Linode do not sign zones. Windows DNS, PowerDNS and
+  Technitium report signing too.
 
 Endpoints: `GET /dns/import/cloud/servers` (the credentialled
 server picker), `POST /dns/import/cloud/preview`, and
@@ -130,13 +151,40 @@ per-zone conflict actions (below). This is also the engine behind a
 cloud DNS server's **Sync from provider** button.
 
 Per-zone conflict actions: **skip** (default — never trample an
-existing zone), **overwrite** (delete + recreate), **rename** (create
-under an operator-typed FQDN).
+existing zone), **overwrite** (bring the existing zone up to date, see
+below), **rename** (create under an operator-typed FQDN).
+
+**Overwrite (#6662).** The zone stays, with the same id. Subnets, blocks,
+spaces and addresses stay bound to it; its DNS pools, dynamic-update grants,
+scheduled changes, ACME accounts, DNSSEC signing and keys, view, group and
+access settings stay. What changes:
+
+- **Records**: the records an operator or an earlier import wrote are made to
+  match the source (added, TTL / priority updated, removed). Records that
+  IPAM, DHCP / dynamic updates, a DNS pool, ACME or an integration keep are
+  left alone, as in a zone-file import (#2167). A source record that would add
+  a different address to a name one of those keeps is not imported, and the
+  result says so. Apex NS rows are kept when the source lists none.
+- **Settings**: zone type, forwarders, primaries, and, from a source that has
+  a real SOA (BIND9, PowerDNS, Technitium), the SOA timers, default TTL,
+  primary name and admin email. Windows and cloud sources have no SOA to give,
+  so those stay. The serial never goes backwards. In a DNSSEC-signed zone on
+  BIND9, TTLs above one day are imported as one day.
+- **Refused**, with the reason and nothing changed: a primary zone with
+  records or anything bound to it that the source now has as a forward,
+  secondary or stub zone; a source that gave no records for the zone (file not
+  found, pull failed) when that would remove records; a zone an integration
+  maintains.
+
+The preview shows, on each conflicting zone, the records it would add, change
+and remove by type, those left to their owners, and what stays bound; the
+result shows the same with the numbers written. The changes reach the servers
+as record updates, like any edit.
 
 **Per-provider provenance.** Unlike the other DNS sources (which stamp
 a single `bind9` / `windows_dns` / `powerdns` / `technitium` label), the cloud source
 stamps the **provider name** — `cloudflare`, `route53`, `azure_dns`,
-or `google_dns` — into every created row's `import_source` column, so
+`google_dns`, `digitalocean`, `hetzner`, `linode` or `vultr` — into every created row's `import_source` column, so
 provenance stays queryable per provider. The plan's `source` field
 must match the endpoint or the commit is rejected.
 
@@ -1200,7 +1248,8 @@ All three importers are safe to re-run. A second commit of the same
 source re-detects conflicts against the live DB and defaults every
 conflicting object to **skip**, so a fat-fingered "Commit" twice
 doesn't duplicate or trample. To intentionally refresh an imported
-object, set its conflict action to **overwrite** (DNS also offers
+object, set its conflict action to **overwrite** (for a DNS zone this updates
+it in place and keeps what IPAM and others put there; DNS also offers
 **rename**; NetBox keys re-runs off the stored `netbox_id`).
 
 ---
@@ -1214,7 +1263,7 @@ _Moved here from the README feature tour (#3410), so the detail stays in the doc
 one-shot migration tool that turns existing zone data into native SpatiumDDI zones + records.
 
 - Five sources, one canonical IR + commit pipeline:
-  - **BIND9** — upload a `.zip` / `.tar.gz` of the `named.conf` tree; the parser reads `named.conf` itself (an `include`d file is not read, and the preview names each include so you can paste its zone declarations into `named.conf`), resolves zone files via four strategies (relative path, absolute path, `directory` option, search), tolerates `view {}` blocks, reads a secondary / stub zone's `masters` / `primaries` list (addresses, `port`, IPv6, named lists; a `key` / `tls` clause is not carried) and imports that zone with its masters and no records (they come from the masters, #4259; one with no readable master is skipped with a warning), and feeds the same canonical-zone shape the other sources do
+  - **BIND9** — upload a `.zip` / `.tar.gz` of the `named.conf` tree; the parser reads `named.conf` itself (an `include`d file is not read, and the preview names each include so you can paste its zone declarations into `named.conf`), resolves each zone file at its own path, else the best-fitting file of that name, named in the preview, tolerates `view {}` blocks, reads a secondary / stub zone's `masters` / `primaries` list (addresses, `port`, IPv6, named lists; a `key` / `tls` clause is not carried) and imports that zone with its masters and no records (they come from the masters, #4259; one with no readable master is skipped with a warning), and feeds the same canonical-zone shape the other sources do
   - **Windows DNS** — live pull over WinRM via the existing `WindowsDNSDriver`; honours system zones (TrustAnchors / `_msdcs.*`) by routing them through a dedicated branch instead of trying to migrate them
   - **PowerDNS** — live pull over the authoritative REST API (`X-API-Key` auth, hard cap of 5000 zones / 60 s socket timeout); hoists SOA from rrset content, splits MX / SRV priority into the dedicated columns, drops disabled records + DNSSEC records with distinct warnings; SVCB / HTTPS / DNAME always import, and ALIAS / LUA import only when every server in the target group runs the PowerDNS driver (otherwise they are dropped with a warning naming the target's driver)
   - **Technitium** — live pull over the console REST API (token auth); only `Primary` zones import, with secondary / stub / forwarder / catalog reported as warnings rather than minted as rows SpatiumDDI would then serve authoritatively. Technitium returns structured `rData` whose field names differ from its own *write* API and which renders numeric rdata as enum names, so the importer inverts that back to wire values (`DANE-EE` / `SPKI` / `SHA2-256` → `3 1 1 <hex>`), passing unknown enum members through unchanged

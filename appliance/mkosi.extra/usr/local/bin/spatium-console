@@ -566,7 +566,10 @@ def _metrics_scrape_token(refresh: bool = False) -> str | None:
 
 
 def _get_api_metrics(api_ip: str, token: str | None, timeout: float) -> str:
-    request = urllib.request.Request(f"http://{api_ip}:8000/metrics")
+    # ``business=false``: this panel reads two API families, so don't make
+    # the api build the per-subnet series every 5 s (#6716). An older api
+    # ignores the parameter and answers with everything.
+    request = urllib.request.Request(f"http://{api_ip}:8000/metrics?business=false")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     return urllib.request.urlopen(request, timeout=timeout).read().decode("utf-8", "replace")
@@ -2166,7 +2169,7 @@ class AppLogTail(threading.Thread):
         # to be hit constantly; `_PROBE_RE` already drops /health*, and
         # these are the same category. Field-checking on a live appliance
         # (#803) showed them at 16 of 38 visible log lines.
-        re.compile(r'"GET /metrics HTTP'),
+        re.compile(r'"GET /metrics(\?\S*)? HTTP'),
         # ``[\w-]+`` because sub-paths are kebab-case (``k8s-proxy/poll``),
         # and the ``(…/)?`` because the bare ``/supervisor/poll`` — the
         # endpoint this comment names — has no sub-path at all.
@@ -6539,7 +6542,8 @@ def _schema_checked_switch(
         "To finish, put the pre-upgrade snapshot back (later changes are lost):\n"
         f"{snapshot}\n"
         "POST /api/v1/backup/pre-upgrade-snapshot/put-back\n"
-        "with confirm_filename and acknowledge_changes_lost: true"
+        "with confirm_filename, acknowledge_changes_lost: true\n"
+        "and stepup_password (your password)"
         if snapshot
         else "No pre-upgrade snapshot fits this rollback."
     )

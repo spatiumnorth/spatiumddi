@@ -31,6 +31,9 @@ from app.services.backup.archive import (
     read_backup_manifest,
 )
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 MANIFEST = json.dumps({"format_version": 2, "dump_format": "custom"}).encode()
 DUMP = b"".join(b"COPY public.subnet row %d\n" % i for i in range(3000))
 

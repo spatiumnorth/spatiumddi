@@ -84,6 +84,13 @@ def _record_key(name: str, rtype: str, value: str, zone: str | None = None) -> t
     return (name.lower(), rtype, _canonical_value(rtype, value, zone))
 
 
+def _key_of(record: ParsedRecord | DNSRecord, zone: str | None, srv_port: bool) -> tuple[str, ...]:
+    key = _record_key(record.name, record.record_type, record.value, zone)
+    if srv_port and key[1] == "SRV":
+        return (*key, str(record.port))
+    return key
+
+
 def _label(name: str, rtype: str, value: str) -> str:
     return f"{name} {rtype} {value}"
 
@@ -103,6 +110,8 @@ def diff_records(
     view_names: dict[uuid.UUID, str] | None = None,
     replace: bool = False,
     zone_name: str | None = None,
+    zone_view_id: uuid.UUID | None = None,
+    srv_port_identity: bool = False,
 ) -> ZoneDiff:
     """Compare ``parsed`` records against ``existing`` DB rows.
 
@@ -110,7 +119,11 @@ def diff_records(
     With ``zone_name`` the value is compared in its canonical form (#2187):
     names absolute against the zone, case folded, TXT quoted - so a
     relative target the record API stored matches the absolute one the
-    parser reads back from our own export.
+    parser reads back from our own export. ``srv_port_identity`` makes the
+    port part of an SRV record's identity, so two members that differ only
+    there are both kept (the DNS import's Overwrite, #6662).
+    ``zone_view_id`` is the view the zone itself is pinned to: rows of that
+    view are in scope too, as they render wherever the shared ones do.
     When that key matches but TTL or priority/weight/port differ, the change
     becomes an ``update``.
 
@@ -157,13 +170,13 @@ def diff_records(
     parsed_list = list(parsed)
     # Every row per key: legacy twins (#1230) share a key, and a dict keeping
     # one of them left the others neither matched nor deleted.
-    in_scope: dict[tuple[str, str, str], list[DNSRecord]] = {}
-    shared: dict[tuple[str, str, str], list[DNSRecord]] = {}
-    in_views: dict[tuple[str, str, str], list[DNSRecord]] = {}
+    in_scope: dict[tuple[str, ...], list[DNSRecord]] = {}
+    shared: dict[tuple[str, ...], list[DNSRecord]] = {}
+    in_views: dict[tuple[str, ...], list[DNSRecord]] = {}
     out_of_scope: list[DNSRecord] = []
     for r in existing_list:
-        key = _record_key(r.name, r.record_type, r.value, zone)
-        if r.view_id == view_id:
+        key = _key_of(r, zone, srv_port_identity)
+        if r.view_id == view_id or (zone_view_id is not None and r.view_id == zone_view_id):
             in_scope.setdefault(key, []).append(r)
             continue
         out_of_scope.append(r)
@@ -182,7 +195,7 @@ def diff_records(
     # shared row serves the view too, so it counts towards a view's RRset.
     rrset_min: dict[tuple[str, str], int] = {}
     for p in parsed_list:
-        key = _record_key(p.name, p.record_type, p.value, zone)
+        key = _key_of(p, zone, srv_port_identity)
         for row in in_scope.get(key) or shared.get(key) or []:
             eff = _effective(row)
             if eff is None:
@@ -215,10 +228,10 @@ def diff_records(
         )
 
     diff = ZoneDiff()
-    seen_keys: set[tuple[str, str, str]] = set()
+    seen_keys: set[tuple[str, ...]] = set()
 
     for p in parsed_list:
-        key = _record_key(p.name, p.record_type, p.value, zone)
+        key = _key_of(p, zone, srv_port_identity)
         if key in seen_keys:
             continue
         seen_keys.add(key)

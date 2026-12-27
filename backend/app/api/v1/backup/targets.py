@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime
 from email.utils import format_datetime
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -26,6 +26,7 @@ from sqlalchemy.orm import attributes
 
 from app.api.deps import DB, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthRoute
+from app.api.stepup import STEPUP_REQUIRED_HEADER, require_operator_stepup
 from app.core.content_disposition import content_disposition
 from app.core.crypto import decrypt_str, encrypt_str
 from app.core.demo_mode import forbid_in_demo_mode
@@ -228,6 +229,8 @@ class BackupTargetCreate(BaseModel):
     retention_keep_last_n: int | None = Field(default=None, ge=1, le=10_000)
     retention_keep_days: int | None = Field(default=None, ge=1, le=10_000)
     write_only: bool = False
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
 
     @field_validator("kind")
     @classmethod
@@ -261,6 +264,24 @@ class BackupTargetUpdate(BaseModel):
     write_only: bool | None = None
     drill_enabled: bool | None = None
     drill_cron: str | None = Field(default=None, max_length=120)
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+# Small edits, which cannot move an archive or a credential and do not ask for
+# the step-up: the label, when the target runs, how long it keeps archives, and
+# its restore drill. ``_update_needs_stepup`` decides the other fields.
+_NO_STEPUP_UPDATE_KEYS = frozenset(
+    {
+        "name",
+        "description",
+        "schedule_cron",
+        "retention_keep_last_n",
+        "retention_keep_days",
+        "drill_enabled",
+        "drill_cron",
+    }
+)
 
 
 class BackupTargetResponse(BaseModel):
@@ -339,6 +360,59 @@ def _to_response(t: BackupTarget) -> BackupTargetResponse:
     )
 
 
+def _sent_in_the_clear(value: Any) -> bool:
+    """A secret value in a request, not the blank or placeholder that keeps the
+    stored one."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value != REDACTED_SENTINEL
+        and not value.startswith(ENC_PREFIX)
+    )
+
+
+def _update_needs_stepup(row: BackupTarget, driver: Any, payload: dict[str, Any]) -> bool:
+    """Whether an update asks for the step-up, judged on what it would change
+    in the stored row: a new address, path or login, another hint or write-only
+    mode, or turning the target on. Turning it off and the small edits do not.
+    A field not named here asks.
+
+    A passphrase or secret sent in the clear always asks, the stored one
+    included: answering a right guess differently would let a session that has
+    not confirmed find it by trying."""
+    for key, value in payload.items():
+        if key in _NO_STEPUP_UPDATE_KEYS:
+            continue
+        # On the fields named here, an explicit null means "leave it".
+        if key == "enabled":
+            if value and not row.enabled:
+                return True
+        elif key == "write_only":
+            if value is not None and _resolve_write_only(driver, value) != row.write_only:
+                return True
+        elif key == "passphrase_hint":
+            if value is not None and value != row.passphrase_hint:
+                return True
+        elif key == "passphrase":
+            if value is not None:
+                return True
+        elif key == "config":
+            if value is None:
+                continue
+            if any(_sent_in_the_clear(value.get(n)) for n in secret_field_names(driver)):
+                return True
+            try:
+                check_config_value_types(driver, value)
+                merged = merge_config_for_update(driver, incoming=value, existing=row.config)
+            except DestinationConfigError:
+                return True
+            if _changed_config_keys(driver, row.config or {}, merged):
+                return True
+        else:
+            return True
+    return False
+
+
 # ── Endpoints ──────────────────────────────────────────────────────────
 
 
@@ -384,6 +458,18 @@ async def create_target(
     body: BackupTargetCreate, db: DB, current_user: SuperAdmin
 ) -> BackupTargetResponse:
     forbid_in_demo_mode("Backup target creation is disabled")
+    # Before the destination is checked or contacted: a new destination is
+    # where every later backup, keys included, is sent.
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="create",
+        resource_type="backup_target",
+        resource_id="?",
+        resource_display=body.name,
+    )
     if body.retention_keep_last_n is not None and body.retention_keep_days is not None:
         raise HTTPException(
             status_code=422,
@@ -484,6 +570,7 @@ async def create_target(
                 "enabled": body.enabled,
                 "schedule_cron": body.schedule_cron,
                 "write_only": write_only,
+                "stepup_method": method,
             },
         )
     )
@@ -599,7 +686,20 @@ async def update_target(
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
 
-    payload = body.model_dump(exclude_unset=True)
+    payload = body.model_dump(exclude_unset=True, exclude={"stepup_password", "stepup_totp_code"})
+    driver = get_destination(row.kind)
+    method: str | None = None
+    if _update_needs_stepup(row, driver, payload):
+        method = await require_operator_stepup(
+            db,
+            current_user,
+            password=body.stepup_password,
+            totp_code=body.stepup_totp_code,
+            action="update",
+            resource_type="backup_target",
+            resource_id=str(row.id),
+            resource_display=row.name,
+        )
     # What the row held before this edit, for the audit diff (#3697).
     before = {k: getattr(row, k, None) for k in payload if k not in ("passphrase", "config")}
     # A driver can force ``write_only`` whatever the form sent.
@@ -634,7 +734,6 @@ async def update_target(
                 new_passphrase = None
         _assert_hint_keeps_passphrase_secret(new_passphrase, new_hint)
 
-    driver = get_destination(row.kind)
     # ``exclude_unset`` keeps a key the client explicitly set to null, and
     # ``write_only`` is ``bool | None`` in the update model — so a literal
     # ``{"write_only": null}`` (which the published OpenAPI declares legal,
@@ -692,8 +791,11 @@ async def update_target(
             for name in secret_field_names(driver)
             if row.config.get(name) and not merged.get(name)
         )
-        row.config = encrypt_config_secrets(driver, merged)
-        attributes.flag_modified(row, "config")
+        # An unconfirmed save writes only what it changes: writing the same
+        # settings back would undo a confirmed save made in between.
+        if method or _changed_config_keys(driver, row.config or {}, merged):
+            row.config = encrypt_config_secrets(driver, merged)
+            attributes.flag_modified(row, "config")
 
     if "schedule_cron" in payload:
         if payload["schedule_cron"] is None or payload["schedule_cron"] == "":
@@ -719,7 +821,7 @@ async def update_target(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             row.drill_cron = payload["drill_cron"]
 
-    if "passphrase" in payload and payload["passphrase"] is not None:
+    if payload.get("passphrase") is not None:
         row.passphrase_encrypted = encrypt_str(payload["passphrase"])
 
     for key in (
@@ -767,24 +869,7 @@ async def update_target(
             new_value[k] = cur
     config_keys_changed: list[str] = []
     if "config" in payload and row.config is not None:
-        after_config = row.config
-        secret_names = set(secret_field_names(driver))
-        for key in sorted(set(before_config) | set(after_config)):
-            a, b = before_config.get(key), after_config.get(key)
-            if _reads_as(a) == _reads_as(b):
-                continue
-            if key in secret_names and a and b and a != b:
-                # Re-wrapping an unchanged secret yields fresh ciphertext;
-                # compare plaintext so only a real rotation counts.
-                try:
-                    if (
-                        decrypt_config_secrets(driver, {key: a})[key]
-                        == decrypt_config_secrets(driver, {key: b})[key]
-                    ):
-                        continue
-                except SecretFieldError:
-                    pass
-            config_keys_changed.append(key)
+        config_keys_changed = _changed_config_keys(driver, before_config, row.config)
     passphrase_changed = row.passphrase_encrypted != before_passphrase
     if passphrase_changed:
         try:
@@ -805,6 +890,8 @@ async def update_target(
             new_value["config_keys_changed"] = config_keys_changed
         if secrets_cleared:
             new_value["config_fields_cleared"] = secrets_cleared
+        if method:
+            new_value["stepup_method"] = method
         db.add(
             AuditLog(
                 action="update",
@@ -822,6 +909,28 @@ async def update_target(
     await db.commit()
     await db.refresh(row)
     return _to_response(row)
+
+
+def _changed_config_keys(driver: Any, before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """The config keys that read differently in ``after``. Secrets are compared
+    in the clear, so re-wrapping an unchanged one is not a change."""
+    secret_names = set(secret_field_names(driver))
+    changed: list[str] = []
+    for key in sorted(set(before) | set(after)):
+        a, b = before.get(key), after.get(key)
+        if _reads_as(a) == _reads_as(b):
+            continue
+        if key in secret_names and a and b:
+            try:
+                if (
+                    decrypt_config_secrets(driver, {key: a})[key]
+                    == decrypt_config_secrets(driver, {key: b})[key]
+                ):
+                    continue
+            except SecretFieldError:
+                pass
+        changed.append(key)
+    return changed
 
 
 def _reads_as(value: Any) -> str | None:
@@ -1044,7 +1153,81 @@ async def list_target_archives(
     ]
 
 
-@router.get(
+class ArchiveDownloadRequest(BaseModel):
+    """The operator step-up of an archive download."""
+
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+async def _confirm_download(
+    db: DB,
+    user: Any,
+    row: BackupTarget,
+    body: ArchiveDownloadRequest | None,
+    *,
+    filename: str,
+) -> str:
+    """The step-up in front of every read of a stored archive's bytes."""
+    body = body or ArchiveDownloadRequest()
+    return await require_operator_stepup(
+        db,
+        user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="backup_archive_downloaded",
+        resource_type="backup_target",
+        resource_id=str(row.id),
+        resource_display=f"{row.name}: {filename}",
+    )
+
+
+async def _audit_download(
+    db: DB, user: Any, row: BackupTarget, *, filename: str, method: str
+) -> None:
+    db.add(
+        AuditLog(
+            action="backup_archive_downloaded",
+            resource_type="backup_target",
+            resource_id=str(row.id),
+            resource_display=row.name,
+            user_id=user.id,
+            user_display_name=user.username,
+            result="success",
+            new_value={"filename": filename, "stepup_method": method},
+        )
+    )
+    await db.commit()
+
+
+async def _refuse_get_download(
+    db: DB, user: Any, target_id: uuid.UUID, *, filename: str
+) -> NoReturn:
+    """A GET carries no body, so it cannot carry the step-up: refuse it the
+    way an omitted step-up is refused, and say which method to use."""
+    row = await db.get(BackupTarget, target_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="backup target not found")
+    try:
+        await _confirm_download(db, user, row, None, filename=filename)
+    except HTTPException as exc:
+        if (exc.headers or {}).get(STEPUP_REQUIRED_HEADER):
+            exc.detail = f"{exc.detail} Send it in the body of a POST to this same address."
+        raise
+    raise RuntimeError("a step-up with no answer was accepted")  # pragma: no cover
+
+
+@router.get("/{target_id}/archives/latest/download", status_code=403, response_model=None)
+@token_outbound
+async def download_latest_target_archive_unconfirmed(
+    target_id: uuid.UUID, db: DB, current_user: SuperAdmin
+) -> None:
+    """Refused: downloading an archive needs the operator step-up, so use
+    ``POST`` on this path."""
+    await _refuse_get_download(db, current_user, target_id, filename="latest")
+
+
+@router.post(
     "/{target_id}/archives/latest/download",
     # ``response_class`` REPLACES the documented application/json (#921);
     # a ``responses={200: {"content": ...}}`` entry merges with it instead,
@@ -1052,12 +1235,13 @@ async def list_target_archives(
     response_class=ZipResponse,
     responses={200: {"description": "Backup archive"}},
 )
-@token_outbound
+@token_write("Hands out a whole stored archive; SuperAdmin only, behind the operator step-up")
 async def download_latest_target_archive(
     target_id: uuid.UUID,
     db: DB,
     current_user: SuperAdmin,
     request: Request,
+    body: ArchiveDownloadRequest | None = None,
 ):
     """One-shot 'give me the newest archive at this target'
     download (issue #117 Phase 3): the newest one this destination made,
@@ -1068,10 +1252,11 @@ async def download_latest_target_archive(
 
     This is the pull-mode entry point (#989 item 4): an external backup
     tool (Veeam, Bacula, a cron ``curl``) fetches from here with an API
-    token owned by a superadmin. The token must be unrestricted (no
-    scopes): reading the destination is outbound, which ``@token_outbound``
-    refuses to ``read``, and no write scope covers ``/backup`` (#3302).
-    ``allowed_paths`` cannot narrow it; that column is reserved.
+    token owned by a superadmin, sending that account's step-up
+    (``stepup_password`` / ``stepup_totp_code``) in the POST body. The token
+    must be unrestricted (no scopes): this is a write method to the scope
+    gate and no write scope covers ``/backup`` (#3302). ``allowed_paths``
+    cannot narrow it; that column is reserved.
 
     It is conditional. Archive filenames are timestamped and the bytes
     under a given name never change, so the filename *is* a strong
@@ -1085,6 +1270,7 @@ async def download_latest_target_archive(
     row = await db.get(BackupTarget, target_id)
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
+    method = await _confirm_download(db, current_user, row, body, filename="latest")
     if row.write_only:
         raise HTTPException(
             status_code=409,
@@ -1142,6 +1328,7 @@ async def download_latest_target_archive(
     except BackupDestinationError as exc:
         raise await _archive_miss(db, row, newest.filename, exc) from exc
     _enforce_download_size(len(archive_bytes), filename=newest.filename)
+    await _audit_download(db, current_user, row, filename=newest.filename, method=method)
 
     def _iter():
         yield archive_bytes
@@ -1161,7 +1348,17 @@ async def download_latest_target_archive(
     )
 
 
-@router.get(
+@router.get("/{target_id}/archives/{filename}/download", status_code=403, response_model=None)
+@token_outbound
+async def download_target_archive_unconfirmed(
+    target_id: uuid.UUID, filename: str, db: DB, current_user: SuperAdmin
+) -> None:
+    """Refused: downloading an archive needs the operator step-up, so use
+    ``POST`` on this path."""
+    await _refuse_get_download(db, current_user, target_id, filename=_archive_name(filename))
+
+
+@router.post(
     "/{target_id}/archives/{filename}/download",
     # ``response_class`` REPLACES the documented application/json (#921);
     # a ``responses={200: {"content": ...}}`` entry merges with it instead,
@@ -1169,13 +1366,14 @@ async def download_latest_target_archive(
     response_class=ZipResponse,
     responses={200: {"description": "Backup archive"}},
 )
-@token_outbound
+@token_write("Hands out a whole stored archive; SuperAdmin only, behind the operator step-up")
 async def download_target_archive(
     target_id: uuid.UUID,
     filename: str,
     db: DB,
     current_user: SuperAdmin,
     request: Request,
+    body: ArchiveDownloadRequest | None = None,
 ):
     """Stream a stored archive back to the operator's browser as a
     zip download. Works the same way for every destination kind —
@@ -1192,6 +1390,7 @@ async def download_target_archive(
         raise HTTPException(status_code=404, detail="backup target not found")
     driver = get_destination(row.kind)
     safe_name = _archive_name(filename)
+    method = await _confirm_download(db, current_user, row, body, filename=safe_name)
     etag = format_etag(safe_name)
     # **The conditional check has to come AFTER the archive is resolved.**
     #
@@ -1231,6 +1430,7 @@ async def download_target_archive(
             status_code=304,
             headers={"ETag": etag, "Cache-Control": "private, no-cache"},
         )
+    await _audit_download(db, current_user, row, filename=safe_name, method=method)
 
     def _iter():
         yield archive_bytes
@@ -1325,6 +1525,8 @@ class RestoreFromArchiveBody(BaseModel):
     #: for selective restore. Empty / None → full hard-overwrite
     #: restore (Phase 1 behaviour).
     sections: list[str] | None = None
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
     #: Override the refusal to restore an archive whose schema head this
     #: build doesn't know. Exists for the A/B-rollback case, where the
     #: operator rolled back *because* the newer build broke and would
@@ -1343,9 +1545,9 @@ async def restore_from_archive(
     """Pull ``filename`` from the destination, decrypt + replay
     via the same code path as ``POST /backup/restore`` (Phase 1a).
     Operator types the passphrase even though the target stores
-    one — symmetric with the upload-based restore + proves the
-    operator knows the key, so a stolen session token can't roll
-    back the install on a hunch.
+    one — symmetric with the upload-based restore. It needs the
+    operator step-up (``stepup_password`` / ``stepup_totp_code``), checked
+    before anything is fetched from the destination.
     """
     _archive_name(body.filename)
     # #4678 — same refusal as POST /backup/restore.
@@ -1357,6 +1559,16 @@ async def restore_from_archive(
     row = await db.get(BackupTarget, target_id)
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="backup_restored",
+        resource_type="backup_target",
+        resource_id=str(row.id),
+        resource_display=f"{row.name}: {body.filename}",
+    )
     driver = get_destination(row.kind)
     try:
         plain_config = decrypt_config_secrets(driver, row.config)
@@ -1438,6 +1650,7 @@ async def restore_from_archive(
                 result="success",
                 new_value={
                     "source": "destination",
+                    "stepup_method": method,
                     "target_kind": row.kind,
                     "filename": body.filename,
                     "manifest": outcome.manifest,

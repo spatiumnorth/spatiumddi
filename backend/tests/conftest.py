@@ -445,6 +445,86 @@ _RESTORE_LOCK_PATH = os.path.join(
 )
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _patient_throttle_redis() -> Iterator[None]:
+    """The login, password and tool limits give Redis 2 s to connect and go on
+    without it when that is missed. A loaded CI runner misses it now and then:
+    the attempt is not counted and the test sees the wrong status. Waiting
+    longer changes nothing for a Redis that answers. A test that swaps the
+    client for its own still does."""
+    import importlib
+    from typing import Any
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("app.core.auth_throttle", "app.services.nettools.throttle"):
+            module = importlib.import_module(name)
+            make = module.make_async_redis
+
+            def _patient(url: str, *, _make: Any = make, **kwargs: Any) -> Any:
+                return _make(url, **{**kwargs, "socket_connect_timeout": 20})
+
+            patch.setattr(module, "make_async_redis", _patient)
+        yield
+
+
+@pytest.fixture
+def stepup_budget(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Stand in for the Redis-backed step-up budget; holds the counted
+    (wrong) attempts."""
+    import app.api.stepup as stepup
+
+    failures: list[object] = []
+
+    async def _blocked(_user_id: object) -> bool:
+        return False
+
+    async def _claim(user_id: object) -> str:
+        failures.append(user_id)
+        return "claim"
+
+    async def _settle(user_id: object, _claim_id: str, *, wrong: bool) -> None:
+        if not wrong:
+            failures.remove(user_id)
+
+    monkeypatch.setattr(stepup, "stepup_password_blocked", _blocked)
+    monkeypatch.setattr(stepup, "claim_stepup_attempt", _claim)
+    monkeypatch.setattr(stepup, "settle_stepup_attempt", _settle)
+    return failures
+
+
+@pytest.fixture
+def backup_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the backup routes' operator step-up, for tests of what those
+    routes do once it has passed. The step-up itself is covered by
+    ``test_backup_confirmation.py``."""
+    import importlib
+
+    # The package's own ``router`` attribute shadows the submodule of that name.
+    router = importlib.import_module("app.api.v1.backup.router")
+    targets = importlib.import_module("app.api.v1.backup.targets")
+
+    async def _passed(*_args: object, **_kwargs: object) -> str:
+        return "password"
+
+    monkeypatch.setattr(router, "require_operator_stepup", _passed)
+    monkeypatch.setattr(targets, "require_operator_stepup", _passed)
+
+
+@pytest.fixture
+def host_change_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the settings route's step-up for host settings, for tests of what
+    the save does once it has passed. The step-up itself is covered by
+    ``test_host_settings_confirmation.py``."""
+    import importlib
+
+    router = importlib.import_module("app.api.v1.settings.router")
+
+    async def _passed(*_args: object, **_kwargs: object) -> str:
+        return "password"
+
+    monkeypatch.setattr(router, "require_operator_stepup", _passed)
+
+
 @pytest.fixture(autouse=True)
 def _fresh_sweep_budget() -> Iterator[None]:
     """The discovery sweep's neighbour budget lives in Redis and outlasts a

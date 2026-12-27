@@ -13,6 +13,8 @@ service layer.
 
 from __future__ import annotations
 
+from typing import Literal, get_args
+
 from app.drivers.dns.azuredns import AzureDNSDriver
 from app.drivers.dns.base import (
     ConfigBundle,
@@ -86,18 +88,17 @@ AGENTLESS_DRIVERS: frozenset[str] = frozenset(
 # Used by the DNS server create/update path + the cloud import + the
 # sync-from-server widening to recognise a cloud DNS server (credentials
 # live in DNSServer.credentials_encrypted as a provider-specific dict).
-CLOUD_DNS_DRIVERS: frozenset[str] = frozenset(
-    {
-        "cloudflare",
-        "route53",
-        "azure_dns",
-        "google_dns",
-        "digitalocean",
-        "hetzner",
-        "linode",
-        "vultr",
-    }
-)
+CloudDNSProvider = Literal[
+    "cloudflare",
+    "route53",
+    "azure_dns",
+    "google_dns",
+    "digitalocean",
+    "hetzner",
+    "linode",
+    "vultr",
+]
+CLOUD_DNS_DRIVERS: frozenset[str] = frozenset(get_args(CloudDNSProvider))
 
 
 # Agentless drivers that keep an operator-supplied credential dict in
@@ -231,6 +232,7 @@ __all__ = [
     "AGENTLESS_DRIVERS",
     "AXFR_TSIG_DRIVERS",
     "CLOUD_DNS_DRIVERS",
+    "CloudDNSProvider",
     "CREDENTIALED_DNS_DRIVERS",
     "TOPOLOGY_PULL_DRIVERS",
     "ConfigBundle",

@@ -416,3 +416,23 @@ async def test_preview_404_unknown_server(db_session: AsyncSession, client: Asyn
         },
     )
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_preview_names_a_signed_windows_zone(
+    db_session: AsyncSession, patched_driver: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6670 — ``IsSigned`` from the zone list reaches the preview."""
+    from app.services.dns_import import parse_windows_dns_server
+
+    async def signed_zones(self, server):  # noqa: ARG001
+        return [dict(_FAKE_ZONES[0], is_signed=True), _FAKE_ZONES[1]]
+
+    monkeypatch.setattr(WindowsDNSDriver, "pull_zones_from_server", signed_zones)
+    server = await _make_windows_server(db_session, await _make_group(db_session))
+    await db_session.commit()
+
+    preview = await parse_windows_dns_server(server)
+
+    signed = {z.name for z in preview.zones if any("DNSSEC-signed" in w for w in z.parse_warnings)}
+    assert signed == {"corp.example.com."}

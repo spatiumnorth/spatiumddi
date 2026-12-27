@@ -52,7 +52,6 @@ from app.services.dns_import.soa_mailbox import (
     importable_admin_email,
     is_admin_email_warning,
 )
-from app.services.ipam.zone_binding import prune_zone_ids
 
 from . import cname_check
 from .apex_ns import (
@@ -71,6 +70,7 @@ from .canonical import (
     ImportSource,
     ZoneConflict,
 )
+from .overwrite import OverwriteSummary, apply_overwrite, plan_overwrite
 from .powerdns import ALIAS_DROPPED_WARNING
 
 logger = structlog.get_logger(__name__)
@@ -88,6 +88,11 @@ class CommitZoneResult:
     error: str | None = None
     # Records dropped rather than stored, each with its reason (#2089).
     skipped_records: list[str] = field(default_factory=list)
+    # #6662: what an overwrite of an existing zone did; the record ops it
+    # queued, for the route to report a provider that refused one.
+    records_updated: int = 0
+    overwrite: OverwriteSummary | None = None
+    op_rows: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -174,6 +179,25 @@ async def detect_conflicts(
     ]
 
 
+async def annotate_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
+    """#6662 — say on each conflict row what Overwrite would do to that zone."""
+    zones = {_normalize_fqdn(z.name).lower(): z for z in preview.zones}
+    for conflict in preview.conflicts:
+        parsed = zones.get(conflict.zone_name)
+        zone = await db.get(DNSZone, uuid.UUID(conflict.existing_zone_id))
+        if parsed is None or zone is None:
+            continue
+        try:
+            parsed = _settled(parsed)
+        except ValueError as exc:
+            conflict.overwrite = OverwriteSummary(refusal=str(exc))
+            continue
+        plan = await plan_overwrite(
+            db, zone, parsed, preview.source, refused_records=refused_records(parsed, zone.name)
+        )
+        conflict.overwrite = plan.summary
+
+
 def _normalize_fqdn(name: str) -> str:
     return name if name.endswith(".") else name + "."
 
@@ -183,6 +207,46 @@ def _validate_rename(rename_to: str | None) -> str:
         raise ValueError("rename_to is required when action='rename'")
     target = rename_to.strip().lower()
     return _normalize_fqdn(target)
+
+
+def refused_records(parsed: ImportedZone, zone_fqdn: str) -> dict[int, str]:
+    """``{index into parsed.records: line}`` for each record that cannot be
+    stored whatever else the zone holds."""
+    out: dict[int, str] = {}
+    # #4155 — a record BIND's check-names refuses would make named-checkzone
+    # reject the whole zone; the record API 422s it, so the import skips it.
+    names_refused = cname_check.names_skips(parsed)
+    for idx, r in enumerate(parsed.records):
+        if r.record_type == "SOA":
+            continue
+        if idx in names_refused:
+            out[idx] = cname_check.describe_skip(parsed, idx, names_refused[idx])
+            continue
+        if contains_control_chars(r.name) or contains_control_chars(r.value):
+            out[idx] = (
+                f"{r.name or '@'} {r.record_type}: dropped — control character "
+                "in the record name or value"
+            )
+            continue
+        if r.record_type.upper() in ("A", "AAAA") and "%" in r.value:
+            out[idx] = (
+                f"{r.name or '@'} {r.record_type}: dropped — an address with a zone " "index (%...)"
+            )
+            continue
+        # #2502 — rdata the agent would write verbatim and BIND would refuse
+        # is dropped here, not stored: one such row quarantines the server's
+        # whole config bundle.
+        rdata_err = structured_rdata_error(
+            r.record_type,
+            r.value,
+            priority=r.priority,
+            weight=r.weight,
+            port=r.port,
+            origin=zone_fqdn,
+        )
+        if rdata_err is not None:
+            out[idx] = f"{r.name or '@'} {r.record_type}: dropped — {rdata_err}"
+    return out
 
 
 async def _build_records_for_zone(
@@ -207,43 +271,16 @@ async def _build_records_for_zone(
 
     rows: list[DNSRecord] = []
     skipped: list[str] = []
+    refused = refused_records(parsed, zone_fqdn)
     cname_refused = cname_check.cname_skips(parsed)  # #2089
-    # #4155 — a record BIND's check-names refuses would make named-checkzone
-    # reject the whole zone; the record API 422s it, so the import skips it.
-    names_refused = cname_check.names_skips(parsed)
     for idx, r in enumerate(parsed.records):
         if r.record_type == "SOA":
             continue
-        if idx in names_refused:
-            skipped.append(cname_check.describe_skip(parsed, idx, names_refused[idx]))
+        if idx in refused:
+            skipped.append(refused[idx])
             continue
         if idx in cname_refused:
             skipped.append(cname_check.describe_skip(parsed, idx, cname_refused[idx]))
-            continue
-        if contains_control_chars(r.name) or contains_control_chars(r.value):
-            skipped.append(
-                f"{r.name or '@'} {r.record_type}: dropped — control character "
-                "in the record name or value"
-            )
-            continue
-        if r.record_type.upper() in ("A", "AAAA") and "%" in r.value:
-            skipped.append(
-                f"{r.name or '@'} {r.record_type}: dropped — an address with a zone " "index (%...)"
-            )
-            continue
-        # #2502 — rdata the agent would write verbatim and BIND would refuse
-        # is dropped here, not stored: one such row quarantines the server's
-        # whole config bundle.
-        rdata_err = structured_rdata_error(
-            r.record_type,
-            r.value,
-            priority=r.priority,
-            weight=r.weight,
-            port=r.port,
-            origin=zone_fqdn,
-        )
-        if rdata_err is not None:
-            skipped.append(f"{r.name or '@'} {r.record_type}: dropped — {rdata_err}")
             continue
         # FQDN is "<label>.<zone_fqdn>" with the apex label "@"
         # collapsing to just the zone fqdn.
@@ -341,6 +378,22 @@ def _zone_kwargs_from_parsed(
     )
 
 
+def _settled(parsed: ImportedZone) -> ImportedZone:
+    """#4259 — the plan comes back from the client, so the rule the preview
+    applied is applied again: a secondary / stub zone needs masters the zone
+    API would accept, and stores no records (its masters serve them)."""
+    if parsed.zone_type not in REPLICA_ZONE_TYPES:
+        return parsed
+    bad = [m for m in parsed.masters if not _is_master(m)]
+    if bad or not parsed.masters:
+        raise ValueError(
+            f"a {parsed.zone_type} zone requires at least one master "
+            "(primary server IP) to transfer from"
+            + (f"; not an address: {', '.join(repr(m) for m in bad)}" if bad else "")
+        )
+    return replace(parsed, records=[])
+
+
 async def _create_zone_at(
     db: AsyncSession,
     *,
@@ -351,8 +404,6 @@ async def _create_zone_at(
     source: ImportSource,
     current_user: User,
     now: datetime,
-    overwrote_records: int,
-    audit_action: str,
     audit_extra: dict[str, Any] | None = None,
     source_server_id: uuid.UUID | None = None,
 ) -> CommitZoneResult:
@@ -360,24 +411,11 @@ async def _create_zone_at(
     zone and commit them in one transaction.
 
     Pre-conditions: the target slot is empty (no zone with this
-    name in this group + view). Caller deletes any existing zone
-    before invoking. ``audit_action`` is ``create`` for plain creates
-    + renames, ``update`` for overwrites — the audit metadata
-    distinguishes the case via ``audit_extra``.
+    name in this group + view). An overwrite of a zone that is there
+    goes to :func:`_overwrite_zone_at` instead.
     """
 
-    # #4259 — the plan comes back from the client, so the rule the preview
-    # applied is applied again: a secondary / stub zone needs masters the zone
-    # API would accept, and stores no records (its masters serve them).
-    if parsed.zone_type in REPLICA_ZONE_TYPES:
-        bad = [m for m in parsed.masters if not _is_master(m)]
-        if bad or not parsed.masters:
-            raise ValueError(
-                f"a {parsed.zone_type} zone requires at least one master "
-                "(primary server IP) to transfer from"
-                + (f"; not an address: {', '.join(repr(m) for m in bad)}" if bad else "")
-            )
-        parsed = replace(parsed, records=[])
+    parsed = _settled(parsed)
     zone_kwargs = _zone_kwargs_from_parsed(
         parsed,
         name=target_name,
@@ -460,10 +498,9 @@ async def _create_zone_at(
     # recovers on the next unrelated structural reload (``_reconcile_zones``
     # PATCHes REPLACE rrsets) but is equally stale until then.
     #
-    # ``target_serial`` is the zone's own serial rather than a bump: the
-    # importer always creates the zone fresh (overwrites delete + recreate),
-    # so ``last_serial`` was just seeded from the parsed SOA and already
-    # describes the state these records belong to.
+    # ``target_serial`` is the zone's own serial rather than a bump: this
+    # creates the zone fresh, so ``last_serial`` was just seeded from the
+    # parsed SOA and already describes the state these records belong to.
     #
     # #1456 — the exception is a live pull from an agentless server (cloud,
     # Windows DNS) landing in a zone whose primary IS that server: the
@@ -513,8 +550,6 @@ async def _create_zone_at(
         audit_meta["apex_ns_replaced"] = parsed.apex_ns_replaced
     if skipped_records:
         audit_meta["records_skipped_unsafe"] = skipped_records
-    if overwrote_records:
-        audit_meta["records_deleted_on_overwrite"] = overwrote_records
     if audit_extra:
         audit_meta.update(audit_extra)
 
@@ -523,7 +558,7 @@ async def _create_zone_at(
             user_id=current_user.id,
             user_display_name=current_user.display_name,
             auth_source=current_user.auth_source,
-            action=audit_action,
+            action="create",
             resource_type="dns_zone",
             resource_id=str(zone.id),
             resource_display=target_name,
@@ -534,9 +569,7 @@ async def _create_zone_at(
     await db.commit()
     await db.refresh(zone)
 
-    if overwrote_records:
-        action_taken = "overwrote"
-    elif audit_extra and "original_zone_name" in audit_extra:
+    if audit_extra and "original_zone_name" in audit_extra:
         action_taken = "renamed"
     else:
         action_taken = "created"
@@ -545,7 +578,6 @@ async def _create_zone_at(
         action_taken=action_taken,
         zone_id=str(zone.id),
         records_created=records_created,
-        records_deleted=overwrote_records,
         skipped_records=skipped_records,
     )
 
@@ -556,6 +588,7 @@ async def _existing_zone_at(
     name: str,
     target_group_id: uuid.UUID,
     target_view_id: uuid.UUID | None,
+    lock: bool = False,
 ) -> DNSZone | None:
     stmt = select(DNSZone).where(
         DNSZone.group_id == target_group_id,
@@ -565,19 +598,81 @@ async def _existing_zone_at(
         stmt = stmt.where(DNSZone.view_id.is_(None))
     else:
         stmt = stmt.where(DNSZone.view_id == target_view_id)
+    if lock:
+        # #3535: the zone row first, as every writer of its records takes it.
+        locked = (await db.execute(stmt.with_for_update(key_share=True))).scalar_one_or_none()
+        if locked is None:
+            return None
+        stmt = stmt.execution_options(populate_existing=True)
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
-async def _delete_zone(db: AsyncSession, zone: DNSZone) -> int:
-    """Soft-CASCADE the records first then delete the zone, returning
-    the count of deleted records for audit metadata."""
-    n = (
-        await db.execute(select(func.count(DNSRecord.id)).where(DNSRecord.zone_id == zone.id))
-    ).scalar_one() or 0
-    await db.delete(zone)
+async def _overwrite_zone_at(
+    db: AsyncSession,
+    *,
+    parsed: ImportedZone,
+    zone: DNSZone,
+    source: ImportSource,
+    current_user: User,
+    now: datetime,
+    source_server_id: uuid.UUID | None,
+) -> CommitZoneResult:
+    """#6662 — bring an existing zone up to date in place (same row, same id)
+    with what the source states; see :mod:`.overwrite`. Running it again with
+    the same plan changes nothing."""
+    parsed = _settled(parsed)
+    plan = await plan_overwrite(
+        db, zone, parsed, source, refused_records=refused_records(parsed, zone.name)
+    )
+    summary = plan.summary
+    if summary.refusal is not None:
+        raise ValueError(f"not overwritten: {summary.refusal}")
+    op_rows = await apply_overwrite(
+        db, zone, plan, source=source, now=now, source_server_id=source_server_id
+    )
+    created = sum(summary.added.values())
+    updated = sum(summary.changed.values())
+    deleted = sum(summary.removed.values())
+    # The zone row before the audit row, as every record writer takes them.
     await db.flush()
-    await prune_zone_ids(db, [zone.id])
-    return int(n)
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="update",
+            resource_type="dns_zone",
+            resource_id=str(zone.id),
+            resource_display=zone.name,
+            result="success",
+            new_value={
+                "import_source": source,
+                "overwrite": True,
+                "records_created": created,
+                "records_updated": updated,
+                "records_deleted_on_overwrite": deleted,
+                "kept": summary.kept,
+                "settings_changed": summary.settings,
+                "not_imported": summary.notes[:500],
+                "deleted": [
+                    {"name": c.name, "type": c.record_type, "value": c.value}
+                    for c in plan.diff.to_delete[:500]
+                ],
+            },
+        )
+    )
+    zone_id = str(zone.id)
+    await db.commit()
+    return CommitZoneResult(
+        zone_name=parsed.name,
+        action_taken="overwrote",
+        zone_id=zone_id,
+        records_created=created,
+        records_updated=updated,
+        records_deleted=deleted,
+        overwrite=summary,
+        op_rows=op_rows,
+    )
 
 
 async def _commit_one_zone(
@@ -650,67 +745,31 @@ async def _commit_one_zone(
             current_user=current_user,
             now=now,
             source_server_id=source_server_id,
-            overwrote_records=0,
-            audit_action="create",
             audit_extra=audit_extra,
         )
 
-    if action == "overwrite":
-        if not has_conflict:
-            # Operator picked overwrite but the conflict's gone —
-            # treat as a plain create.
-            return await _create_zone_at(
-                db,
-                parsed=parsed,
-                target_name=target_name,
-                target_group_id=target_group_id,
-                target_view_id=target_view_id,
-                source=source,
-                current_user=current_user,
-                now=now,
-                source_server_id=source_server_id,
-                overwrote_records=0,
-                audit_action="create",
-            )
+    # The zone may be gone since the conflict check, or never have been there:
+    # then an overwrite is a plain create.
+    if action == "overwrite" and has_conflict:
         existing = await _existing_zone_at(
             db,
             name=target_name,
             target_group_id=target_group_id,
             target_view_id=target_view_id,
+            lock=True,
         )
-        if existing is None:
-            # Race: between detect_conflicts and now somebody else
-            # deleted the conflicting zone. Treat as plain create.
-            return await _create_zone_at(
+        if existing is not None:
+            return await _overwrite_zone_at(
                 db,
                 parsed=parsed,
-                target_name=target_name,
-                target_group_id=target_group_id,
-                target_view_id=target_view_id,
+                zone=existing,
                 source=source,
                 current_user=current_user,
                 now=now,
                 source_server_id=source_server_id,
-                overwrote_records=0,
-                audit_action="create",
             )
-        records_deleted = await _delete_zone(db, existing)
-        return await _create_zone_at(
-            db,
-            parsed=parsed,
-            target_name=target_name,
-            target_group_id=target_group_id,
-            target_view_id=target_view_id,
-            source=source,
-            current_user=current_user,
-            now=now,
-            source_server_id=source_server_id,
-            overwrote_records=records_deleted,
-            audit_action="update",
-        )
 
-    # action == "skip"
-    if has_conflict:
+    if has_conflict and action != "overwrite":
         return CommitZoneResult(zone_name=parsed.name, action_taken="skipped")
     # No conflict + skip = "create plainly" (this is the default
     # path for zones the operator left alone).
@@ -724,8 +783,6 @@ async def _commit_one_zone(
         current_user=current_user,
         now=now,
         source_server_id=source_server_id,
-        overwrote_records=0,
-        audit_action="create",
     )
 
 
