@@ -141,6 +141,12 @@ function ServerModalForm({
     reask.asks(hasExistingCreds) &&
     !fgClearCreds &&
     !fgToken;
+  // The API returns neither half of the WinRM login, so both are asked.
+  const mustEnterWinUsername =
+    driver === "windows_dhcp" &&
+    reask.asks(hasExistingCreds) &&
+    !winClearCreds &&
+    !winUsername;
   const mustEnterWinPassword =
     driver === "windows_dhcp" &&
     reask.asks(hasExistingCreds) &&
@@ -841,14 +847,21 @@ function ServerModalForm({
               <Field
                 label="Username"
                 hint={
-                  "CORP\\user   or   user@corp.local   or bare 'user' for a local account"
+                  mustEnterWinUsername
+                    ? reask.hint
+                    : "CORP\\user   or   user@corp.local   or bare 'user' for a local account"
                 }
               >
                 <input
                   className={inputCls}
                   value={winUsername}
                   onChange={(e) => setWinUsername(e.target.value)}
-                  placeholder={"CORP\\dhcpreader"}
+                  required={mustEnterWinUsername}
+                  placeholder={
+                    mustEnterWinUsername
+                      ? reask.placeholder
+                      : "CORP\\dhcpreader"
+                  }
                   autoComplete="off"
                 />
               </Field>
@@ -928,6 +941,7 @@ function ServerModalForm({
                   testMut.isPending ||
                   !host ||
                   mustEnterWinPassword ||
+                  mustEnterWinUsername ||
                   // Either the form has fresh creds, or the stored ones fill
                   // the blanks (only for an already-saved server with
                   // has_credentials=true).
@@ -940,6 +954,7 @@ function ServerModalForm({
               {editing &&
                 hasExistingCreds &&
                 !mustEnterWinPassword &&
+                !mustEnterWinUsername &&
                 !(winUsername && winPassword) && (
                   <span className="text-[11px] text-muted-foreground">
                     {winUsername
@@ -968,7 +983,9 @@ function ServerModalForm({
         <Btns
           onClose={onClose}
           pending={mut.isPending}
-          disabled={mustEnterFgToken || mustEnterWinPassword}
+          disabled={
+            mustEnterFgToken || mustEnterWinPassword || mustEnterWinUsername
+          }
         />
       </form>
     </Modal>

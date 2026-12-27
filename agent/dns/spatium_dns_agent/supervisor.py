@@ -14,6 +14,7 @@ import time
 
 import structlog
 
+from . import one_at_a_time
 from .admin_pusher import RndcStatusPoller
 from .bootstrap import ensure_token
 from .config import AgentConfig
@@ -125,6 +126,13 @@ def run(cfg: AgentConfig) -> int:
     # #5596 — readiness is this boot's claim: drop the previous run's marker
     # before anything can start the daemon (a hostPath state dir keeps it).
     clear_ready_marker(cfg.state_dir)
+
+    # #6563 — on a node that was cut off, the pod this one replaces may still run.
+    # Not Ready while it waits: a startup probe the old daemon passes for it would
+    # leave this boot's long zone load to the liveness probe. Hence the marker is
+    # gone before the wait, and again after it (the old agent may have set it).
+    if one_at_a_time.hold(cfg.state_dir):
+        clear_ready_marker(cfg.state_dir)
 
     # Bootstrap / token
     _agent_id, token = ensure_token(cfg)

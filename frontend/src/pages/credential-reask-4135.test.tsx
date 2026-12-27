@@ -83,6 +83,7 @@ vi.mock("./admin/BackupSectionsPicker", () => ({
 }));
 
 const { DeviceFormModal } = await import("./network/DeviceFormModal");
+const { ControllerModal } = await import("./unifi/UnifiPage");
 const { ServerModal } = await import("./dns/DNSPage");
 const { SubscriptionEditor } = await import("./admin/WebhooksPage");
 const { BackupTargetsSection } = await import("./admin/BackupTargetsSection");
@@ -515,3 +516,48 @@ void updateServer;
 void updateSub;
 void updateTarget;
 void updateProvider;
+
+describe("UniFi controller (username + password)", () => {
+  const CONTROLLER = {
+    id: "u1",
+    name: "unifi",
+    description: "",
+    enabled: false,
+    mode: "local",
+    host: "unifi.example",
+    port: 443,
+    cloud_host_id: null,
+    verify_tls: true,
+    ca_bundle_present: false,
+    auth_kind: "user_password",
+    api_key_present: false,
+    username_present: true,
+    password_present: true,
+    ipam_space_id: "sp1",
+    dns_group_id: null,
+    mirror_networks: true,
+    mirror_clients: true,
+    mirror_fixed_ips: true,
+    site_allowlist: [],
+    include_wired: true,
+    include_wireless: true,
+    include_vpn: false,
+    sync_interval_seconds: 300,
+  } as unknown as Parameters<typeof ControllerModal>[0]["controller"];
+
+  it("a moved host requires the user name and the password before Save", async () => {
+    wrap(<ControllerModal controller={CONTROLLER} onClose={() => {}} />);
+    const host = await screen.findByDisplayValue("unifi.example");
+    expect(saveBtn().disabled).toBe(false);
+    type(host, "other.example");
+    const asked = screen.getAllByPlaceholderText(
+      /re-enter for the new address/,
+    );
+    expect(asked).toHaveLength(2);
+    const [username, password] = asked as HTMLInputElement[];
+    type(password, "pw");
+    expect(saveBtn().disabled).toBe(true);
+    type(username, "svc");
+    expect(saveBtn().disabled).toBe(false);
+  });
+});

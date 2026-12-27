@@ -484,7 +484,7 @@ function PlanListView({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto p-4 pb-24">
         <div className="space-y-4">
           {error && <ErrorBanner message={error} />}
           {plansQ.isError && (
@@ -1008,7 +1008,7 @@ function PlanDetailView({
         ))}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto p-4 pb-24">
         <div className="space-y-4">
           {error && <ErrorBanner message={error} />}
           {planQ.isError && (

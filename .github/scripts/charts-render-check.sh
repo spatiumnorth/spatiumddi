@@ -660,6 +660,8 @@ python3 "$ROOT/.github/scripts/chart-frontend-drain.py" --require \
 # ``helm template`` cannot answer (the renders above say 1, as with a node per
 # copy, and must), so both are rendered here in a scratch chart against given
 # nodes. In a case, a node is ``up`` or the seconds since it was last Ready.
+# #6607: a node without the supervisor's image is not the one it may do without
+# either; ``OLD`` marks a node that has only the release before.
 echo "── a rollout does without the copies that have no node (both charts' helpers, #6516)"
 SN_CHART="$OUT/short-of-nodes-chart"
 rm -rf "$SN_CHART"
@@ -672,6 +674,7 @@ cat > "$SN_CHART/templates/cases.yaml" <<'EOF'
 ---
 {{ include "spatiumddi.deploymentStrategy" (dict "mode" $c.mode "replicas" $c.copies "nodes" $c.nodes) }}
 gone: {{ include "spatiumddi-appliance.nodesGone" (dict "nodes" $c.nodes) }}
+without: {{ include "spatiumddi-appliance.nodesGone" (dict "nodes" $c.nodes "image" "supervisor:new") }}
 case: {{ $c.name | quote }}
 want: {{ $c.want }}
 {{- end }}
@@ -682,6 +685,13 @@ import json
 import sys
 
 UP = "up"
+
+
+class OLD:
+    def __init__(self, state=UP):
+        self.state = state
+
+
 CASES = [
     # name, copies, nodes, how many copies may be missing, how many nodes are gone
     ("a node per copy", 3, [UP, UP, UP], 1, 0),
@@ -699,10 +709,16 @@ CASES = [
     ("a demote, the nodes not gone yet", 1, [UP, UP, UP], 1, 0),
     ("a clock that is ahead", 3, [UP, UP, -7200], 1, 0),
     ("no answer", 3, [], 1, 0),
+    # Last: how many nodes are gone or do not have the supervisor's image.
+    ("the seed upgraded first", 3, [UP, OLD(), OLD()], 1, 0, 2),
+    ("a node lost before its upgrade", 3, [UP, UP, OLD(900)], 2, 1, 1),
+    ("a node lost before its upgrade, just now", 3, [UP, UP, OLD(60)], 1, 0, 1),
+    ("a node lost, another not upgraded", 3, [UP, OLD(), 900], 2, 1, 2),
 ]
 
 
 def node(state):
+    old, state = isinstance(state, OLD), getattr(state, "state", state)
     age = 86400 if state == UP else state
     since = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=age)
     ready = {
@@ -712,7 +728,9 @@ def node(state):
     }
     # The kubelet's other conditions read True when something is wrong.
     pressure = {"type": "MemoryPressure", "status": "False", "lastTransitionTime": "2026-01-01T00:00:00Z"}
-    return {"kind": "Node", "status": {"conditions": [pressure, ready]}}
+    images = [{"names": ["other@sha256:0", "other:new"]}, {"names": ["supervisor@sha256:0", "supervisor:old"]}]
+    images += [] if old else [{"names": ["supervisor@sha256:1", "supervisor:new"]}]
+    return {"kind": "Node", "status": {"conditions": [pressure, ready], "images": images}}
 
 
 cases = [
@@ -721,12 +739,12 @@ cases = [
         "mode": "hard",
         "copies": copies,
         "nodes": [node(n) for n in nodes],
-        "want": f"0/{missing} gone {gone}",
+        "want": f"0/{missing} gone {gone} without {without[0] if without else gone}",
     }
-    for name, copies, nodes, missing, gone in CASES
+    for name, copies, nodes, missing, gone, *without in CASES
 ]
 # Surge-first installs never wait for a node to come free: nothing changes there.
-cases.append({"name": "soft", "mode": "soft", "copies": 3, "nodes": [node(UP)], "want": "1/0 gone 0"})
+cases.append({"name": "soft", "mode": "soft", "copies": 3, "nodes": [node(UP)], "want": "1/0 gone 0 without 0"})
 json.dump({"cases": cases}, sys.stdout)
 EOF
 if python3 "$SN_CHART/cases.py" > "$SN_CHART/values.yaml" \
@@ -740,12 +758,12 @@ cases = [doc for doc in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) 
 bad = 0
 for case in cases:
     rolling = case["strategy"]["rollingUpdate"]
-    got = f"{rolling['maxSurge']}/{rolling['maxUnavailable']} gone {case['gone']}"
+    got = f"{rolling['maxSurge']}/{rolling['maxUnavailable']} gone {case['gone']} without {case['without']}"
     if got != case["want"]:
         print(f"   FAIL: {case['case']}: surge/unavailable {got}, expected {case['want']}", file=sys.stderr)
         bad += 1
-if len(cases) != 16:
-    print(f"   FAIL: {len(cases)} cases rendered, expected 16", file=sys.stderr)
+if len(cases) != 20:
+    print(f"   FAIL: {len(cases)} cases rendered, expected 20", file=sys.stderr)
     bad += 1
 print(f"   {len(cases) - bad}/{len(cases)} cases hold")
 sys.exit(1 if bad else 0)
@@ -770,8 +788,8 @@ for name in ("api", "worker", "frontend"):
     calls = re.findall(r'include "spatiumddi.deploymentStrategy" .*', (umbrella / f"{name}.yaml").read_text())
     if len(calls) != 1 or '"cluster" $' not in calls[0]:
         bad.append(f"{name}.yaml does not let its rollout strategy see the nodes: {calls}")
-if "maxUnavailable: {{ add1 (int (include \"spatiumddi-appliance.nodesGone\"" not in supervisor.read_text():
-    bad.append("supervisor.yaml does not count the nodes that are gone")
+if "maxUnavailable: {{ add1 (int (include \"spatiumddi-appliance.nodesGone\" (dict \"image\" $image))) }}" not in supervisor.read_text():
+    bad.append("supervisor.yaml does not count the nodes that are gone or have no image")
 want = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
 got = [
     doc["spec"]["strategy"]

@@ -1795,6 +1795,12 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               : cloudCreds.verify_tls === "true",
         },
   );
+  // The API returns neither half of the WinRM login, so both are asked.
+  const mustEnterWinUsername =
+    driver === "windows_dns" &&
+    reask.asks(hasExistingCreds) &&
+    !winClearCreds &&
+    !winUsername;
   const mustEnterWinPassword =
     driver === "windows_dns" &&
     reask.asks(hasExistingCreds) &&
@@ -2482,12 +2488,18 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             <div
               className={`grid grid-cols-2 gap-3 ${winClearCreds ? "opacity-40 pointer-events-none" : ""}`}
             >
-              <Field label="Username">
+              <Field
+                label="Username"
+                hint={mustEnterWinUsername ? reask.hint : undefined}
+              >
                 <input
                   className={inputCls}
                   value={winUsername}
                   onChange={(e) => setWinUsername(e.target.value)}
-                  placeholder={"CORP\\dnsreader"}
+                  required={mustEnterWinUsername}
+                  placeholder={
+                    mustEnterWinUsername ? reask.placeholder : "CORP\\dnsreader"
+                  }
                   autoComplete="off"
                 />
               </Field>
@@ -2567,6 +2579,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                   testMut.isPending ||
                   !host ||
                   mustEnterWinPassword ||
+                  mustEnterWinUsername ||
                   (!winUsername && !(editing && hasExistingCreds))
                 }
                 className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
@@ -2576,6 +2589,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               {editing &&
                 hasExistingCreds &&
                 !mustEnterWinPassword &&
+                !mustEnterWinUsername &&
                 !(winUsername && winPassword) && (
                   <span className="text-[11px] text-muted-foreground">
                     {winUsername
@@ -2794,7 +2808,9 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
           onClose={onClose}
           pending={mut.isPending}
           label={server ? "Save" : "Add Server"}
-          disabled={mustEnterWinPassword || mustEnterApiToken}
+          disabled={
+            mustEnterWinPassword || mustEnterWinUsername || mustEnterApiToken
+          }
         />
       </form>
     </Modal>

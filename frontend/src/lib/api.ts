@@ -11355,7 +11355,11 @@ export type DHCPStaticAssignmentWrite = Partial<
     | "options_override"
     | "ip_address_id"
   >
-> & { tags?: Record<string, unknown> };
+> & {
+  tags?: Record<string, unknown>;
+  // Take the gateway's address, or one held for another host (#6488, #6489).
+  force?: boolean;
+};
 
 export interface DHCPStaticAssignment {
   id: string;
@@ -16244,9 +16248,12 @@ export interface ClusterPostgresInstance {
 export interface ClusterPostgresFinding {
   instance: string;
   node: string | null;
-  /** "not_ready" | "not_streaming" | "supervisor_reported" */
+  /** "not_ready" | "not_streaming" | "supervisor_reported" | "no_node" |
+   *  "second_copy" */
   kind: string;
   detail: string;
+  /** #6609 — what to do about it, for a copy that is kept aside. */
+  advice?: string | null;
   since: string | null;
 }
 

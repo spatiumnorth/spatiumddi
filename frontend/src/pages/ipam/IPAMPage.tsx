@@ -6103,11 +6103,11 @@ export function SubnetDetail({
   // needs-MAC 422 / DHCP-lease 409 / RBAC 403) — without it the cell silently
   // reverts on refetch and the operator thinks the edit saved.
   const [inlineEditError, setInlineEditError] = useState<string | null>(null);
-  // #6120 — what an inline edit or a restore changed on the reservation.
+  // #6120 — what an inline edit or a restore changed on the reservation, or
+  // (#6492) why an inline edit made none.
   const [reservationNote, setReservationNote] = useState<string | null>(null);
   const noteReservationChange = (row: IPAddress) => {
-    if (row.dhcp_static_changed && row.dhcp_static_warning)
-      setReservationNote(row.dhcp_static_warning);
+    if (row.dhcp_static_warning) setReservationNote(row.dhcp_static_warning);
   };
   // Inline (double-click) edits of hostname / description / status on the IP
   // table.
@@ -6322,7 +6322,8 @@ export function SubnetDetail({
   // dynamic pool (validation forbids overlap), so the range match never hits
   // it; it is labelled for what it is.
   function ipPoolLabel(addr: IPAddress): string {
-    if (addr.status === "static_dhcp") return "Reservation";
+    if (addr.status === "static_dhcp")
+      return addr.static_assignment_id ? "Reservation" : "No reservation";
     return ipPoolInfo(addr)?.name ?? "";
   }
 
@@ -8107,12 +8108,21 @@ export function SubnetDetail({
                                 <td className="px-4 py-2">
                                   {(() => {
                                     // See ``ipPoolLabel``.
-                                    if (addr.status === "static_dhcp")
+                                    if (addr.status === "static_dhcp") {
+                                      // #6492: the status alone makes no
+                                      // reservation.
+                                      if (!addr.static_assignment_id)
+                                        return (
+                                          <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400">
+                                            {ipPoolLabel(addr)}
+                                          </span>
+                                        );
                                       return (
                                         <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-violet-100 text-violet-800 dark:bg-violet-900/30 dark:text-violet-400">
                                           {ipPoolLabel(addr)}
                                         </span>
                                       );
+                                    }
                                     const pi = ipPoolInfo(addr);
                                     if (!pi)
                                       return (

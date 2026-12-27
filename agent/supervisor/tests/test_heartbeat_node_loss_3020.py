@@ -260,6 +260,7 @@ def seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "ensure_cnpg_operator_spread",
     ):
         monkeypatch.setattr(k8s_api, name, lambda *a, **k: (False, None))
+    monkeypatch.setattr(k8s_api, "publish_cluster_peers", lambda *a: (True, None))
     monkeypatch.setattr(
         k8s_api, "reclaim_stranded_mirror_storage", lambda *a, **k: ({}, None)
     )

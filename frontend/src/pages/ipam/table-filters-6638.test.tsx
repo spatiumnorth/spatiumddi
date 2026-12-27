@@ -199,6 +199,22 @@ describe("a subnet's address table (#6638)", () => {
     await waitFor(() => expect(shown("10.0.0.200")).toBe(false));
   });
 
+  it("tells an address with a reservation from one without (#6492)", async () => {
+    await openSubnet([
+      address("r1", "10.0.0.20", {
+        status: "static_dhcp",
+        static_assignment_id: "st-1",
+      }),
+      address("r2", "10.0.0.21", {
+        status: "static_dhcp",
+        static_assignment_id: null,
+      }),
+    ]);
+    openFilters();
+    type("Filter by DHCP Pool", "no reservation");
+    await only("10.0.0.21", "10.0.0.20");
+  });
+
   it("finds a host by the full name the column shows", async () => {
     await openSubnet();
     openFilters();

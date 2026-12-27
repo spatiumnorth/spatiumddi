@@ -51,7 +51,7 @@ Four HelmChart CRs make up an appliance. Firstboot writes up to three of them in
 
 Firstboot also stages `spatium-appliance-tls.yaml` (the Web UI certificate Secret) beside them; it is a plain manifest, not a HelmChart.
 
-**A change that helm cannot apply leaves the pods as they are (#6605).** k3s runs helm for each release. By its own default it answers a refused run by uninstalling the release and installing it again, which stopped every DNS and DHCP server of a cluster in the same second. All four run under `failurePolicy: retry` instead: helm tries the change again until it goes through. A run is refused for one of two reasons:
+**A change that helm cannot apply leaves the pods as they are (#6605).** k3s runs helm for each release. By its own default it answers a refused run by uninstalling the release and installing it again, which stopped every DNS and DHCP server of a cluster in the same second. All four run under `failurePolicy: retry` instead: helm tries a refused change again until it goes through. A run is refused for one of two reasons:
 
 - **A field set by hand.** After a `kubectl patch` or `kubectl edit` the field belongs to kubectl. Helm takes a field that the chart sets back with the chart's next change (`forceConflicts`), so put a value that should stay into the release's HelmChartConfig. Not on `spatium-control`, where the seed sizes the database cluster by hand (#1313): there the change waits until the field has the chart's value again. What the chart does not set stays as it is, a rollout restart for example.
 - **A value Kubernetes does not accept,** a memory request above the limit for example. The pods go on with what they had, and a corrected value is applied by itself. Until then helm tries again about every ten seconds, which keeps one node's CPU busier than usual. The Web UI does not show a refused change. This does. It prints `deployed`, or `failed` and the reason (MetalLB's release is in the namespace `metallb-system`):
@@ -61,6 +61,8 @@ Firstboot also stages `spatium-appliance-tls.yaml` (the Web UI certificate Secre
     --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].data.release}' \
     | base64 -d | base64 -d | gunzip | jq -r '.info.status, .info.description'
   ```
+
+One kind of failure ends the tries: on a release that is `failed` already, helm fails before it has written a new revision, because a template does not render or the API server does not answer at that moment. k3s takes that run for done, and helm tries again only when the chart or its values change. The pods run on here too.
 
 ### Why k3s
 
@@ -691,6 +693,59 @@ the reference topologies are in
     cluster-health page reads `degraded` (`readyInstances` below
     `instances`). The manual equivalent is `kubectl cnpg destroy <cluster>
     <n>`, or deleting the instance's PVC and then its pod.
+  - **A node that reboots while another one is lost (#6562).** CloudNativePG
+    makes no pod while one of the database's pods is Pending or on its way
+    out, and the pod on a lost node is that for as long as the node is away.
+    So a live node that rebooted did not get its copy back, and after the
+    second one, as in an upgrade, there was no database. The Node that a
+    failed demote leaves behind (#6399) did the same, with one reboot of the
+    seed. Now, once a node
+    has been `NotReady` for five minutes and a Ready one waits for its copy,
+    the supervisor sets the lost copy aside
+    (`supervisor.postgres.lost_copy_set_aside`): its volume claim gets
+    CloudNativePG's status `detached` and the note
+    `spatiumddi.org/set-aside`, and its pod loses its owner. The operator
+    goes on without the copy and makes no other one in its place. No copy
+    is deleted, and the pod is not removed by force, so a copy that still
+    runs on a node that is only cut off keeps its volume to itself. When the
+    node has been Ready for a minute and that pod is gone, the claim gets its
+    status back and the copy goes on with its own data
+    (`supervisor.postgres.copy_taken_back`). A copy that was still being made
+    when its node was lost is not whole, and its Job went when it was set
+    aside: its claim is deleted then, while the primary is Ready, and the
+    operator makes the copy anew
+    (`supervisor.postgres.half_made_copy_deleted`). An outage alone changes
+    nothing, and neither does a reboot. The primary's copy is never set
+    aside: when its node is lost, the operator first makes another copy the
+    primary. Each control-plane member's supervisor looks for this in its
+    main loop, because without a database no heartbeat is answered. By hand:
+    [Troubleshooting](../TROUBLESHOOTING.md#the-database-does-not-come-back-on-a-node-that-reboots-while-another-one-is-lost-cnpg).
+  - **A new copy while no node is free (#6609).** After a **Replace** the
+    operator made a new copy, and its Job waited for a control-plane node
+    without one. A live node that reboots is that for a few seconds, and so
+    it got a second copy. It runs one of the two, and after the next reboot
+    that could be the older one; when no other copy ran, the database was
+    back at the day that one was made. Now the operator is not asked for a
+    copy before a node is free for it. The volume claim of the lost copy
+    stays after the **Replace**, set aside with the note
+    `spatiumddi.org/stays-aside: no-node`, and keeps the place
+    (`supervisor.postgres.place_kept`). Once a node without a copy is Ready,
+    the supervisor deletes that claim, and the operator makes the new copy
+    there (`supervisor.postgres.new_copy_no_longer_waits`). After a demote
+    the claim goes at once: the database then wants one copy less. Where the
+    Job of a new copy waits all the same, from before an upgrade or because
+    the free node went away, its empty claim is set aside in the same way
+    and the Job is deleted (`supervisor.postgres.new_copy_waits_for_a_node`).
+    A node that is only on its way up is waited for, for two minutes. Where
+    a node has two copies already, the one that waits is set aside with the
+    note `extra` (`supervisor.postgres.second_copy_set_aside`). It is neither
+    started nor deleted until a person has looked, because only the data
+    shows which of the two is newer. The database row on **Cluster → Overview** and the
+    `postgres_instance_unhealthy` alert name both kinds, and say what to do:
+    [Troubleshooting](../TROUBLESHOOTING.md#a-node-has-two-copies-of-the-database).
+    A version before 1.1.2 knows neither note. After a rollback to one both
+    kinds stay aside, so no old data comes back, but a replacement gets no
+    copy until you delete the claim that has the note `no-node`.
 - **Redis HA = Sentinel.** Each member pairs a redis-server + a sentinel
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
@@ -797,6 +852,11 @@ state on its heartbeat:
   | `spatium-control` | `api` / `frontend` / `worker`: `replicas`, `podAntiAffinity`, `tolerations` (committed control-plane size); `api.service.trafficDistribution` (`PreferSameNode` at every size, #1805); `api.service.nodeLocal` (`true` at every size, #3645); `api.resources.limits.memory`, `worker.resources.limits.memory`, `worker.concurrency` (node RAM); `api.resources.limits.cpu`, `postgresql.resources.limits.cpu` (node CPU count, #2240); `frontend.controlPlaneVIP`, `frontend.loadBalancerSourceRanges` (MetalLB settings, Web UI source CIDRs); `slotImageMirror.enabled`; `postgresql.cnpg.instances`, `postgresql.cnpg.parameters.shared_buffers`, `postgresql.cnpg.parameters.max_connections` (connection budget, #2156), `postgresql.resources.requests.memory` + `.limits.memory` (size, node RAM, and the connection budget of the control-plane size, #2156); `api.databasePool.size` / `.maxOverflow` (control-plane size, #2156); `redis.kind`, `redis.sentinel.replicas` |
   | `spatium-metallb` | `metallb.enabled`, `metallb.ipPool.addresses`, `metallb.frrk8s.external`, `metallb.bgp.enabled` / `.peers` / `.advertisements` (Network & Host → MetalLB) |
   | `spatiumddi-appliance` | `dns.useMetalLBVIP`, `dns.vip`, `dhcpKea.relayVIP` (MetalLB → Advanced) |
+
+  `failurePolicy`, which stands beside the values, is first boot's. On every
+  boot of a node that is not a joined member it is set to `retry` again, on all
+  four releases, also when an operator has put `abort` or `reinstall` there
+  (`spatium-control` since #2826, the other three since #6605).
 
   `image.tag` on `spatium-control` is written by the backend's chart bump,
   not the supervisor, and the supervisor's merge leaves it alone. Lists are
@@ -917,6 +977,61 @@ provably older than the promote; anything ambiguous, such as a node whose join a
 older supervisor fired before being upgraded, is reported and not re-fired. On a
 box that still holds the seed's join drop-in, the fired join re-drives without
 wiping k3s (#1052) and settles once the node is Ready.
+
+A replaced node that is promoted again rejoins by itself (#6514). Replace
+removes the node's etcd member on the seed; the node's etcd hears that from a
+peer and stops. The way back in is k3s's own: a k3s that finds the tombstone it
+left moves its old datastore aside (`server/db/etcd-backup-*`) and joins as a new
+member. It needs one more start for that, and
+`spatiumddi-cluster-rejoin.timer` gives it one. Every 30 seconds it asks
+`spatium-etcd-evict --member-removed`, which changes nothing and says yes only
+when all of this holds:
+
+- the node joined a cluster, its etcd is not healthy, and k3s did not just start;
+- etcd told this node that its own member was removed: k3s's tombstone is there,
+  or k3s's current run logged etcd's `server error` with `the member has been
+  permanently removed from the cluster` (k3s does not always write the
+  tombstone; the runner writes it as soon as it sees that line);
+- the seed, asked at that moment, answers and lists no member of this node;
+- the control plane wants this node as a member. The seed's supervisor writes the
+  addresses of the members the control plane wants on the seed's own Kubernetes
+  node (annotation `spatium.io/cluster-peers`) with every heartbeat, and it
+  evicts nobody before that is written. The node looks for its own address there.
+
+A seed that cannot be reached, a cluster without a quorum and a control plane
+restored from a snapshot do not tell a node that it was removed, so a node that
+is still a member is left alone. So is a replaced node nobody promoted, also
+when it can ask the seed. Port 6443 of the seed is open to every address while
+the seed is the only member, and to the networks on the Kubernetes API access
+list. A seed on a release before this one does not write the annotation: a node
+that was promoted again then waits until the seed is upgraded. A
+`k3s server --cluster-reset` without a snapshot does remove every other member,
+and those nodes join again the same way. The runner deletes nothing. It, a join
+and a demote take turns on k3s (a lock in `/run`), and it stays out of a demote
+that is under way. A run that is cut short while it has k3s stopped is finished
+by the next one, whatever the seed says then. DNS and DHCP on the node restart
+with k3s.
+`/var/log/spatiumddi/cluster-join.log` has a `REJOIN` line for each time it
+acted. The seed it asks is the one in the node's join drop-in: while that one is
+down the node waits, and Replace refuses the seed itself.
+
+All of that is about the timer. k3s itself asks nobody: a replaced node whose k3s
+starts with a tombstone there, after a reboot for instance, tries to join whether
+it was promoted or not. What stops it is the seed's firewall, which closes ports
+2379 and 2380 to a node the control plane does not want. After a Replace that
+leaves the seed as the only member they close with the next heartbeat the seed
+gets an answer to, which is about half a minute later, and more while the API is
+away. The seed removes a member that came back in that gap when it sees it within
+five minutes of the Replace.
+
+The node gets another pod subnet when it joins. Until flannel has written that one
+to `/run/flannel/subnet.env`, a new pod would get an address of the old subnet and
+reach nothing. The join and the rejoin remove the file, and `k3s.service` does the
+same before k3s starts with a tombstone there, whoever starts it. Without a
+tombstone it removes nothing.
+
+A node that is switched off joins once it is back. Until then its row reads
+`joining`, and after 5 minutes without a heartbeat it says so.
 
 The join does not start until the node's own firewall opens the etcd ports to
 its peers (#6252). One heartbeat carries both the join order and the peer list,
@@ -1079,6 +1194,42 @@ node-local on the dedicated `/var` partition so they survive A/B slot
 swaps). Replicas are per-node anyway, so node-pinned PVs are acceptable;
 a shared-storage class (Longhorn / Rook-Ceph / NFS) for true PV mobility
 is an open question on #272.
+
+**Old copies of a node that left (#6564).** Such a volume is a folder on
+one node, and the volume provisioner deletes it with a small pod on that
+node. When a node leaves the cluster (a demote, or Replace), its Node goes
+before its volumes do, so the provisioner has nowhere to run that pod and
+forgets the folder. A node that joins again gets new folders beside the old
+ones, and an old folder of the database is a whole copy of it.
+
+`spatiumddi-volume-prune.timer` looks every ten minutes, on every appliance.
+Of each kind of volume (the database, Redis, the slot-image mirror) the
+newest folder that no volume of the cluster names stays. An older one is
+deleted 14 days after the look that found a newer one, so that there is time to
+look into it when data is missing. So a node that has left and joined again
+holds the copy in use, the newest old one, and each that was the newest old one
+within the last 14 days.
+
+- **The days** begin when a newer old folder is found. The newest has none,
+  however long it has been there. For folders from before the upgrade to this
+  version they begin at the first look. Only time in which the node runs
+  counts, and a clock that is wrong or is moved does not shorten it.
+  `/var/lib/spatiumddi/volume-prune.json` holds them. Without that file they
+  start anew, and so do those of a folder that was changed since or was put
+  back by hand.
+- **The newest** is the folder that came to the node last, whatever the clock
+  said then. The same file holds that order. Only folders from before the
+  first look go by their last write. An empty folder, or a copy of the
+  database that was never finished, is not kept in place of a better one.
+- **Nothing is deleted** while a join, a leave or a restore of the node is
+  under way, while the cluster does not answer or lists no volumes, or while
+  the database is short of a copy or has none in use on this node. A node
+  that left and stays on its own therefore keeps the folders it has.
+- **To see what goes when**, run `spatiumddi-volume-prune --dry-run` as root.
+  What was deleted, and once a day how many days the others have left, is in
+  `/var/log/spatiumddi/volume-prune.log`.
+- **To have the space back sooner, or to keep a folder for longer**, see
+  [Troubleshooting](../TROUBLESHOOTING.md#appliance-var-fills-with-old-copies-of-the-database).
 
 **Container-image store growth (#441).** The containerd image/snapshot
 store (`/var/lib/rancher/k3s/agent/containerd`) also lives on `/var` —
@@ -1995,7 +2146,7 @@ Four MCP tools surface the fleet to the Operator Copilot (superadmin-gated):
 
 - `find_pending_appliances` — read-only list of pending pairings + advertised capabilities.
 - `find_appliance_fleet` — full state across the fleet with filters (state / role / tag key:value).
-- `propose_approve_appliance` — apply-gated write proposal. The operator clicks Apply in the chat drawer to actually sign the cert.
+- `propose_approve_appliance` — apply-gated write proposal. The operator clicks Approve in the chat drawer to actually sign the cert.
 - `propose_assign_role` — apply-gated write proposal for role + group assignment.
 
 ### Superseded issues
@@ -2052,7 +2203,7 @@ The in-process watchdog is the one layer the appliance ships; the external host-
 
 Cache invalidates on `apply_role_assignment` running (state just changed → re-probe next heartbeat rather than wait 5 min).
 
-**No external watchdog ships.** An earlier design had a host-side script and a systemd timer restart the supervisor container, but the appliance carries neither: its systemd timers are chrony-status, firewall-revert, helm-stuck-recover, image-prune, netif-tick, smart-collect and webui-selfcheck, and the image has no Docker for such a unit to require. The supervisor runs as a pod of a k3s DaemonSet, so a crashed process is restarted by the kubelet. What remains of the idea:
+**No external watchdog ships.** An earlier design had a host-side script and a systemd timer restart the supervisor container, but the appliance carries neither: its systemd timers are chrony-status, firewall-revert, helm-stuck-recover, image-prune, netif-tick, smart-collect, volume-prune and webui-selfcheck, and the image has no Docker for such a unit to require. The supervisor runs as a pod of a k3s DaemonSet, so a crashed process is restarted by the kubelet. What remains of the idea:
 
 - The supervisor stamps `/var/persist/spatium-supervisor/last-loop-at` at the top of every heartbeat-loop iteration.
 - The physical console reads that file for its `Watchdog` line: green `Loop ticking`, yellow `Loop stale`. It also shows a red `Restart cap hit` when `/var/lib/spatiumddi/release-state/supervisor-watchdog-alert` exists, but nothing on the appliance writes that file, so you should not see it.
@@ -3531,7 +3682,8 @@ picks it up rather than only fresh installs.
 To change an agent key (`DNS_AGENT_KEY`, `DHCP_AGENT_KEY`, `LG_AGENT_KEY`), edit it in
 `/etc/spatiumddi/.env` on the control-plane node the appliance was installed on first, then reboot
 that node. The boot writes the new key into the cluster, and the api and worker restart once by
-themselves to read it (#6218). An agent that registers with the key from its own settings needs the
+themselves to read it (#6218). So do the cluster's own agents, one node at a time, also while a
+member is lost (#6563). An agent that registers with the key from its own settings needs the
 new key too.
 
 Recipe, schema table, and Azure / AWS / Proxmox / PXE examples:
@@ -4880,6 +5032,21 @@ bootstrap and control charts on this path, and the seed's own boot
 renders them from its new slot: upgrade the members first and the seed
 last, or use the Rolling Upgrade, which holds those too.
 
+**A member that was off while the others were upgraded (#6607).** The seed's
+boot into the new release gives every supervisor the new image. A member that
+was switched off comes back on its old release, which does not have that image,
+and the pod never pulls it. The supervisors of the upgraded nodes see that its
+supervisor waits (`ErrImageNeverPull`), and after a minute they set the image of
+that pod to the newest older one the node has. The node reports to Fleet
+again, and **Schedule OS upgrade** works on its row as on any other. The log of
+an upgraded node's supervisor says `supervisor.left_behind.older_image_set`. As
+soon as the member's upgrade has brought the new image, the pod is replaced by
+one with that image. The same happens to every member when the seed is upgraded
+first. All their supervisors are then replaced at once: if the new one cannot
+run on the seed either, no node has a working supervisor. Before #6607 the
+rollout stopped at the first member. For releases without this, see
+[Troubleshooting](../TROUBLESHOOTING.md#a-node-without-a-supervisor-after-an-upgrade).
+
 **Rollouts while a member is lost (#6516).** The api, the worker and the web
 UI run one copy per control-plane node, and a rollout replaces one copy at a
 time. A copy whose node is gone is missing already. It used to count as the
@@ -4889,7 +5056,9 @@ happened where the backup of a larger control plane had been restored onto
 one node. Now the control chart counts the nodes each time it is rendered,
 which is when a rollout starts, and lets the rollout do without the copies
 that have none (`maxUnavailable` in the Deployments' strategy). It goes on
-one live node at a time. The supervisors' DaemonSet follows the same rule.
+one live node at a time. The supervisors' DaemonSet follows the same rule, and
+there a node that does not have the new image counts as gone too: its pod cannot
+start, and must not keep the others on the old supervisor (#6607).
 
 - A node counts as gone once it has not been Ready for five minutes, or
   has no Node at all. One that only reboots is back before that, and a
@@ -4914,6 +5083,30 @@ cluster's other DNS members serve is refused with 422, whether through
 the Fleet roles save, the Operator Copilot, a DNS server move or a
 control-plane promote. Re-saving an existing assignment and taking DNS
 off a member are never refused.
+
+**The agents' rollouts while a member is lost (#6563).** A new agent key, a
+changed value of the `spatiumddi-appliance` chart and a restart from the
+console replace the DNS, DHCP and Looking Glass pods one node at a time.
+Kubernetes counts the pod of a lost node as the one that may be missing, for as
+long as that pod is listed, and replaces no other. So once a node has not been
+Ready for five minutes and a change waits, the supervisor of the first Ready
+control-plane node by name takes the lost node's pod out of the list, and
+Kubernetes goes on with the live nodes. The log says
+`supervisor.agents.lost_pod_removed`. The lost node gets a new pod when it is
+back. Its pod goes also when it already had the change, because Kubernetes
+counts it all the same: the agent there then starts once more than it needs to.
+A node that was only cut off may still run the old pod when it is back. A new
+DNS or DHCP agent then waits until the old one has ended, 90 seconds at most, so
+that two never serve side by side or work on one state directory or lease file.
+Its log says `waiting_for_the_agent_before_this_one`.
+While that first node still runs an older supervisor, in the middle of an
+upgrade, no node takes the pod out; this starts when that node is upgraded.
+Where the loss leaves one DNS or DHCP server, that service is away while
+its pod restarts, as on an appliance with a single node. A DHCP server whose
+hot-standby partner is lost gives new leases again about a minute after its
+start: Kea waits that long for the partner. On an older release,
+`kubectl -n spatium delete pod <the pod on the lost node> --force` does the
+same by hand.
 
 **When a node's upgrade fails.** If a step fails after the run has
 cordoned the node or set the CNPG maintenance window, the orchestrator

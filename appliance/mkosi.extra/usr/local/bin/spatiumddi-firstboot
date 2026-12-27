@@ -2017,11 +2017,13 @@ except Exception:
 
 # #3919 — drop the field manager the preroll patch used from a DaemonSet's
 # managedFields. A patch is an Update and takes ownership of the fields it
-# changes (every role container's .image); helm applies server-side without
-# forcing conflicts (the role chart's upgrade runs --force-conflicts=false), so
-# a later helm apply of a DIFFERENT image (a rollback to a slot without this
-# change, a shared-chart hold, a node joining) was refused "conflict with
-# kubectl-patch". Naming the manager is not enough, since we cannot know that
+# changes (every role container's .image); helm applies server-side, and until
+# #6605 it did so without forcing conflicts (the role chart's upgrade ran
+# --force-conflicts=false), so a later helm apply of a DIFFERENT image (a
+# rollback to a slot without this change, a shared-chart hold, a node joining)
+# was refused "conflict with kubectl-patch". The role chart forces them since
+# #6605, but a slot from before that does not, and a rollback can lead to one.
+# Naming the manager is not enough, since we cannot know that
 # helm's name matches across versions; removing our own entry is: the image
 # field is then unowned or helm's, and helm's next apply takes it without a
 # conflict, as it did before the preroll. The entry is matched by the manager
