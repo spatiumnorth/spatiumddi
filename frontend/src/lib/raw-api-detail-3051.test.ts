@@ -70,6 +70,7 @@ const ALLOWED: Record<string, Entry> = {
     " (409 takeover warnings; only string messages are kept)",
   ),
   "/src/lib/schema-rollback.ts": structured(),
+  "/src/lib/control-plane-outage.ts": structured(),
   "/src/lib/requestWords.ts": {
     why: "submitErrorWords reads only a 422 field-error array; anything else returns null and the caller uses formatApiError (#3253)",
     reads: 1,
