@@ -8784,10 +8784,12 @@ export type DHCPImportConflictAction = "skip" | "overwrite";
 
 export interface DHCPImportedReservation {
   ip_address: string;
-  mac_address: string;
+  /** Null for a DHCPv6 reservation keyed on `duid`. */
+  mac_address: string | null;
   hostname: string;
   client_id: string | null;
   options: Record<string, unknown>;
+  duid?: string | null;
 }
 
 export interface DHCPImportedPool {
@@ -8796,6 +8798,16 @@ export interface DHCPImportedPool {
   pool_type: string;
   name: string;
   class_restriction: string | null;
+  options?: Record<string, unknown>;
+  pd_prefix?: string | null;
+  delegated_length?: number | null;
+  excluded_prefix?: string | null;
+}
+
+/** A client the source refuses to answer; blocked group-wide on commit. */
+export interface DHCPImportedMACBlock {
+  mac_address: string;
+  description: string;
 }
 
 export interface DHCPImportedClientClass {
@@ -8857,6 +8869,7 @@ export interface DHCPImportPreview {
   total_pools: number;
   total_reservations: number;
   address_family_histogram: Record<string, number>;
+  mac_blocks?: DHCPImportedMACBlock[];
   /** What commit does to the scopes' enabled state unless told (#6197). */
   activation_note?: string | null;
 }
@@ -8886,6 +8899,7 @@ export interface DHCPImportCommitResult {
   target_group_id: string;
   scopes: DHCPImportCommitScope[];
   client_classes_created: number;
+  mac_blocks_created?: number;
   warnings: string[];
   total_scopes_created: number;
   total_scopes_overwrote: number;

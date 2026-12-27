@@ -246,7 +246,8 @@ internals.
 ## DHCP importer (#129)
 
 Three sources, all reducing to canonical `ImportedScope` +
-`ImportedPool` + `ImportedReservation` + `ImportedClientClass`:
+`ImportedPool` + `ImportedReservation` + `ImportedClientClass` +
+`ImportedMACBlock`:
 
 - **Kea JSON** *(Phase 1)* — upload a `kea-dhcp4.conf` /
   `kea-dhcp6.conf` from a non-managed daemon. Cleanest source: it's
@@ -276,15 +277,64 @@ Three sources, all reducing to canonical `ImportedScope` +
   Path A read driver (`Get-DhcpServerv4Scope` + option values +
   exclusion ranges + reservations). IPv4 only.
 - **ISC `dhcpd.conf`** *(Phase 3)* — upload a `dhcpd.conf`. A hand-rolled
-  tokeniser + recursive-descent walker maps `subnet` / `subnet6` →
-  scopes, `range` / `range6` / `pool {}` → pools, `host` → reservations
-  (a global `host` attaches to the subnet whose CIDR contains its
-  `fixed-address`), and scope `option` statements → canonical options.
-  ISC classifier expressions don't translate to SpatiumDDI's
-  constrained class model, so `class` declarations are surfaced for
-  **manual review** (`supported=false`) and never auto-created;
-  `failover` / `key` / `zone` / `include` are listed in the "didn't
-  import" panel.
+  tokeniser + walker maps `subnet` / `subnet6` → scopes, `range` /
+  `range6` / `prefix6` / `pool {}` → pools, `host` → reservations (a
+  global `host` attaches to the subnet whose CIDR contains its
+  `fixed-address`), and `option` statements → canonical options. See
+  [What a `dhcpd.conf` becomes](#what-a-dhcpdconf-becomes). ISC classifier
+  expressions don't translate to SpatiumDDI's constrained class model, so
+  `class` declarations are surfaced for **manual review**
+  (`supported=false`) and never auto-created; `failover` / `key` / `zone` /
+  `include` are listed in the "didn't import" panel.
+
+### What a `dhcpd.conf` becomes
+
+Statements are inherited as `dhcpd` reads them: top of the file,
+`shared-network`, `group`, `subnet`, `group`, `pool`, `host`, and the
+innermost one wins (#6665). That covers options, `default-` / `min-` /
+`max-lease-time`, `filename` (the `bootfile-name` option) and the rules below.
+A `dhcp6.` option applies to the IPv6 scopes only. A pool that a shared network
+keeps beside its subnets goes to the member subnet that contains its range. A
+pool's own options become the pool's options.
+
+A `host` becomes a reservation (#6666): a MAC address may write its octets with
+one digit; a host in a `group` gets the group's settings as reservation
+options; a DHCPv6 host is reserved by its DUID (`host-identifier option
+dhcp6.client-id`); a `dhcp-client-identifier` of the form `1:<mac>` gives the
+MAC. A MAC address has one reservation in a server group, so of
+`fixed-address a, b` one is reserved.
+
+Who is served (#6668) is never widened in silence:
+
+| In the file | After the import |
+|---|---|
+| `deny unknown-clients`, `boot-unknown-clients off` | the pools it applies to (all of the subnet's, or the one that says it) limited to Kea's class `KNOWN` |
+| pool `allow known-clients` / `deny unknown-clients` | pool limited to `KNOWN` |
+| pool `allow unknown-clients` / `deny known-clients` | pool limited to `UNKNOWN` |
+| pool `allow members of "c"` | pool limited to `c`; the preview says nobody gets an address from it until the group has that class |
+| a pool rule that cannot be stored (`deny members of`, `deny all clients`, bootp or authenticated clients, `after`), known or unknown clients *and* a class (a pool holds one class), or rules that together allow nobody | the pool is left out, and named with its range |
+| `deny booting` on a `host` (or a group around it) | a MAC block in the server group |
+| `deny booting` on a subnet or higher | the scope is imported disabled |
+
+Kea counts a client as *known* only when the scope has a reservation for it,
+and such a client gets its reserved address. So a `KNOWN` pool gives an address
+to nobody else, and a host without a fixed address, which `dhcpd` counted as
+known, is not. The preview names those hosts.
+
+Everything else is named on the preview, on its scope or in the warnings, with
+what the clients will notice: hosts that cannot be a reservation (no fixed
+address, identified only by a client identifier), `next-server` and
+`server-name`, lease times of a pool or host, `authoritative`, `if` blocks,
+`include`, options of your own, the `temporary` flag of a `range6` (its
+addresses are given to ordinary clients) and any other statement the importer
+does not read. Of many lines of one kind the first 20 are shown and the rest
+counted. A string, comment or block the file leaves open is named.
+
+Kea refuses its whole configuration for two address pools that overlap, or for
+a delegated prefix that holds addresses of an address pool, so neither is
+stored: the later address pool, or the delegated prefix, is left out and named.
+A `temporary` range that overlaps another range, or that names one address, is
+left out too.
 
 ### IPAM linkage (the DHCP-specific wrinkle)
 
@@ -321,6 +371,8 @@ scope on the matched subnet**: **skip** (default) or **overwrite**.
 Client classes are group-scoped and created once. One whose name the group
 already has is not created; the preview and the result name it and say
 whether its rule differs, and which pools follow the kept rule (#6672).
+MAC blocks are group-scoped too: one the group has is kept and named, also when
+it is switched off.
 
 **Overwrite** keeps the scope and replaces what the file states (#6677). The
 preview lists, per scope, what changes and what stays:
@@ -330,6 +382,7 @@ preview lists, per scope, what changes and what stays:
 | Pools, reservations | replaced | replaced | replaced |
 | Options | replaced (an option the file lacks is removed) | replaced | replaced |
 | Lease time | the file's, or the source server's default | same | the server's |
+| Pool options | the file's, else kept | the file's, else kept | kept |
 | Minimum / maximum lease time | the file's | the file's | kept (cleared if the new lease falls outside) |
 | Name | the file's `comment`, else kept | kept | the server's, else kept |
 | Description | kept | kept | the server's, else kept |
@@ -338,7 +391,8 @@ preview lists, per scope, what changes and what stays:
 | Relay agents, phone and PXE profiles, tags, router advertisements, IPv6 address mode, lease cache, host-name sync, DNS drift tracking, DDNS host-name policy | kept | kept | kept |
 
 A pool or reservation that the file states again (same range, or same address
-and MAC) keeps what no source states: the pool's name, lease time and options,
+and MAC or DUID) keeps what the source does not state: the pool's name, lease
+time and options,
 the reservation's description and tags. A reservation whose host name or options
 the file changes is listed in the preview.
 
@@ -355,7 +409,7 @@ maximum, then raised to the minimum. A lease without end (`-1`, `infinite`,
 that bounds it. A file with no lease time gets its source server's default:
 43200 seconds for `dhcpd`, 7200 for Kea. The preview says each of these.
 
-A scope holds one reservation per MAC address and per IP address. A further
+A scope holds one reservation per MAC address (or DUID) and per IP address. A further
 one (a second network card on the same address, say) is not imported; the
 preview and the result name it and the reservation it collides with.
 

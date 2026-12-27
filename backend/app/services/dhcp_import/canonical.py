@@ -18,6 +18,7 @@ on DHCP scopes instead of DNS zones.
 from __future__ import annotations
 
 import ipaddress
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -47,19 +48,24 @@ class ImportedReservation:
     """
 
     ip_address: str
-    mac_address: str
+    # None only for a DHCPv6 reservation keyed on ``duid`` (#6666).
+    mac_address: str | None
     hostname: str = ""
     client_id: str | None = None
     options: dict[str, Any] = field(default_factory=dict)
+    duid: str | None = None
 
 
 @dataclass
 class ImportedPool:
     """One pool (range) inside a scope.
 
-    ``pool_type`` ∈ {dynamic, excluded, reserved}. ISC ``range``
+    ``pool_type`` ∈ {dynamic, excluded, reserved, pd}. ISC ``range``
     statements + Kea ``pools`` map to ``dynamic``; Windows exclusion
-    ranges + ISC ``deny`` pools map to ``excluded``.
+    ranges map to ``excluded``; a DHCPv6 delegated-prefix range (ISC
+    ``prefix6``, Kea ``pd-pools``) is ``pd``, whose ``start_ip`` / ``end_ip``
+    are the prefix's network address, as the pool form stores it.
+    ``options`` are the pool's own, over the scope's.
     """
 
     start_ip: str
@@ -67,6 +73,19 @@ class ImportedPool:
     pool_type: str = "dynamic"
     name: str = ""
     class_restriction: str | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+    pd_prefix: str | None = None
+    delegated_length: int | None = None
+    excluded_prefix: str | None = None
+
+
+@dataclass
+class ImportedMACBlock:
+    """A client the source refuses to answer (ISC ``deny booting``): a
+    group-wide MAC block on commit."""
+
+    mac_address: str
+    description: str = ""
 
 
 @dataclass
@@ -187,6 +206,84 @@ class ImportPreview:
     total_pools: int
     total_reservations: int
     address_family_histogram: dict[str, int]
+    mac_blocks: list[ImportedMACBlock] = field(default_factory=list)
+
+
+def capped(items: list[str], limit: int = 10) -> str:
+    """``items`` joined for one preview line, the rest only counted."""
+    more = f" and {len(items) - limit} more" if len(items) > limit else ""
+    return ", ".join(items[:limit]) + more
+
+
+# Lines of one kind a preview list shows; a generated file can hold thousands.
+_LINES_OF_A_KIND = 20
+# A statement nothing reads and nothing is known about: all of one kind, so that
+# a file of unknown words cannot grow the list.
+_PLAIN_UNKNOWN = re.compile(r"^'(\S+).*' is not imported(?: \(.*\))?\.$")
+
+
+def _line_kind(line: str) -> str:
+    if _PLAIN_UNKNOWN.match(line):
+        return "unknown"
+    kind = re.sub(r"'(\S+)[^']*'", r"\1", line)
+    kind = re.sub(r"\([^)]*\)", "", kind)
+    # Addresses, prefixes and numbers differ between lines of one kind.
+    return re.sub(r"[0-9a-fA-F:./]*[0-9][0-9a-fA-F:./]*", "#", kind)
+
+
+def bounded_lines(lines: list[str]) -> list[str]:
+    """``lines`` with at most a few of each kind, the rest counted and their
+    statements named."""
+    kept: list[str] = []
+    seen: dict[str, int] = {}
+    left: dict[str, list[str]] = {}
+    for line in lines:
+        kind = _line_kind(line)
+        seen[kind] = seen.get(kind, 0) + 1
+        if seen[kind] <= _LINES_OF_A_KIND:
+            kept.append(line)
+        else:
+            left.setdefault(kind, []).append(line)
+    for kind, rest in left.items():
+        if kind == "unknown":
+            words = dict.fromkeys(line[1:].split(" ", 1)[0].rstrip("'")[:40] for line in rest)
+            kept.append(
+                f"... and {len(rest)} more statement(s) not imported: {capped(list(words), 30)}."
+            )
+        else:
+            kept.append(f"... and {len(rest)} more line(s) like: {rest[0][:300]}")
+    return kept
+
+
+def overlaps_a_pool(start: str, end: str, pools: list[ImportedPool]) -> bool:
+    """Whether ``start``-``end`` shares an address with one of the address pools."""
+    low, high = ipaddress.ip_address(start), ipaddress.ip_address(end)
+    for pool in pools:
+        if pool.pool_type != "dynamic":
+            continue
+        first, last = ipaddress.ip_address(pool.start_ip), ipaddress.ip_address(pool.end_ip)
+        if first.version == low.version and first <= high and low <= last:
+            return True
+    return False
+
+
+def pd_problem(prefix: str | None, length: int | None, excluded: str | None) -> str | None:
+    """Why these cannot be a delegated-prefix pool, or None. The pool form's
+    rules (``pools._validate_pd``)."""
+    try:
+        net = ipaddress.IPv6Network(str(prefix))
+    except ValueError:
+        return "not an IPv6 prefix"
+    if length is None or not net.prefixlen <= length <= 128:
+        return f"the delegated length must be between {net.prefixlen} and 128"
+    if excluded:
+        try:
+            out = ipaddress.IPv6Network(excluded)
+        except ValueError:
+            return "its excluded prefix is not an IPv6 prefix"
+        if not out.subnet_of(net) or out.prefixlen <= length:
+            return "its excluded prefix is not inside it and longer than the delegated length"
+    return None
 
 
 def pool_problem(start: str, end: str, subnet_cidr: str) -> str | None:
