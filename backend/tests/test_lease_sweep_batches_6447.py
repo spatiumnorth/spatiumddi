@@ -235,22 +235,22 @@ async def test_a_failed_batch_keeps_and_audits_the_batches_before_it(
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An error in the second batch fails the task, as it must. The first
-    batch is committed by then, so the audit row names what it removed, and
-    says how many leases are left. The next run takes those."""
+    """An error that lasts, from the second batch on, fails the task, as it
+    must. The first batch is committed by then, so the audit row names what it
+    removed, and says how many leases are left. The next run takes those."""
     monkeypatch.setattr(cleanup, "EXPIRY_BATCH", 2, raising=False)
     subnet, agent, _peer = await _estate(concurrent_client, db_session)
     real = cleanup.purge_trashed_address_records
     calls = 0
 
-    async def _fails_once(db: AsyncSession, row_ids: list[Any]) -> Any:
+    async def _fails_from_there_on(db: AsyncSession, row_ids: list[Any]) -> Any:
         nonlocal calls
         calls += 1
-        if calls == 3:
+        if calls >= 3:
             raise RuntimeError("the third address")
         return await real(db, row_ids)
 
-    monkeypatch.setattr(cleanup, "purge_trashed_address_records", _fails_once)
+    monkeypatch.setattr(cleanup, "purge_trashed_address_records", _fails_from_there_on)
 
     with pytest.raises(RuntimeError, match="the third address"):
         await cleanup._sweep()
@@ -266,6 +266,7 @@ async def test_a_failed_batch_keeps_and_audits_the_batches_before_it(
     assert first["leases_left"] == 4
     await db_session.commit()
 
+    monkeypatch.setattr(cleanup, "purge_trashed_address_records", real)
     assert await cleanup._sweep() == (4, 0)
     assert await _mirrors(db_session, subnet) == {}
     assert await _a_records(db_session) == []
