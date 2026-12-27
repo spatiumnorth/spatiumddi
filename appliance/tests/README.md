@@ -36,6 +36,7 @@ helm or a cluster.
 | `test_release_state_root_writes.py` | Root host runners writing in the release-state directory (and the supervisor-owned `pcap/` / `storage/`, a removable disk, `tls/`) only under fresh temp names renamed over with `-T`, executed against planted symlinks and directories, plus a whole-tree sweep for direct writes |
 | `test_slot_status_active_version.py` | `spatium-upgrade-slot status` reading the active slot's version without a mount (#788) |
 | `test_slot_upgrade_runner.py` | `spatiumddi-slot-upgrade` dead/stalled-apply guards (#421) |
+| `test_volume_prune.py` | `spatiumddi-volume-prune`: which old volume folders go from a node that left the cluster and joined again, and every case in which nothing may be deleted, against a stub `kubectl` and a made-up `/proc` (#6564) |
 
 ## How to run
 
