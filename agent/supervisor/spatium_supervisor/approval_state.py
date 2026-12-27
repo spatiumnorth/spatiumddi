@@ -28,8 +28,8 @@ an explicit three-state machine:
 The strike counter is the de-noise layer: a control-plane restart
 or migration window can produce a short burst of refusals that shouldn't
 trip a revocation. We require N consecutive revocation refusals
-(N=3 default → ~3 min at the standard 60 s heartbeat cadence) before
-flipping state.
+(N=2; usually within a minute at the default 30 s heartbeat interval)
+before flipping state.
 
 Files written under ``state_dir`` (= ``/var/persist/spatium-supervisor``
 on the appliance):
@@ -55,8 +55,8 @@ from typing import Literal
 ApprovalState = Literal["pending", "approved", "revoked"]
 
 # Number of consecutive revocation refusals (#2798) before we flip to
-# ``revoked``. Two strikes × 60s heartbeat = ~2 min from operator
-# click to services going dark — short enough to feel responsive,
+# ``revoked``. Two strikes at a 30s heartbeat = usually within a minute from
+# operator click to services going dark — short enough to feel responsive,
 # long enough that a single missed heartbeat (transient network
 # blip) doesn't trip a false revocation. Phase 9 (#183) dropped
 # this from 3 to 2 after live-testing the revocation flow felt
