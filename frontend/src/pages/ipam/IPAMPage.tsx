@@ -18763,19 +18763,32 @@ export function SpaceSection({
     },
   });
 
+  // #6634 — a page open on a deleted block, or on anything inside it, closes
+  // with it, as a deleted subnet's page does.
+  const closeIfInside = (deletedId: string) => {
+    let cur: string | null | undefined =
+      selectedBlockId ??
+      subnets?.find((s) => s.id === selectedSubnetId)?.block_id;
+    while (cur) {
+      if (cur === deletedId) return onSelectSubnet(null);
+      cur = blocks?.find((b) => b.id === cur)?.parent_block_id;
+    }
+  };
+
   const [blockDeleteError, setBlockDeleteError] = useState<string | null>(null);
   const [blockDeleteNotice, setBlockDeleteNotice] = useState<string | null>(
     null,
   );
   const deleteBlockMut = useMutation({
     mutationFn: (id: string) => ipamApi.deleteBlock(id),
-    onSuccess: (resp) => {
+    onSuccess: (resp, id) => {
       // Two-person approval (#62): queued, not deleted (#1915).
       if (handleApprovalQueued(resp)) {
         setBlockDeleteNotice(APPROVAL_QUEUED_MESSAGE);
         qc.invalidateQueries({ queryKey: CHANGE_REQUEST_QUERY_KEY });
         return;
       }
+      closeIfInside(id);
       qc.invalidateQueries({ queryKey: ["blocks", space.id] });
       qc.invalidateQueries({ queryKey: ["subnets", space.id] });
       setBlockToDelete(null);
@@ -19085,7 +19098,10 @@ export function SpaceSection({
             if (updated)
               qc.invalidateQueries({ queryKey: ["blocks", space.id] });
           }}
-          onDeleted={() => setEditBlock(null)}
+          onDeleted={() => {
+            closeIfInside(editBlock.id);
+            setEditBlock(null);
+          }}
         />
       )}
 
