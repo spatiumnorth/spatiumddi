@@ -33,13 +33,14 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import (
     HOSTNAME_TARGET_RECORD_TYPES,
     bind_check_names_error,
+    canonical_record_fields,
     contains_control_chars,
     primary_ns_error,
     record_value_error,
@@ -3134,6 +3135,14 @@ class CreateDNSRecordArgs(BaseModel):
             if err is not None:
                 raise ValueError(err)
         return v
+
+    @model_validator(mode="after")
+    def _stored_form(self) -> CreateDNSRecordArgs:
+        # #6749 — as the record API stores it.
+        self.value, self.priority, self.weight, self.port = canonical_record_fields(
+            self.record_type, self.value, self.priority, self.weight, self.port
+        )
+        return self
 
 
 def _user_can_write_zone_records(user: User, zone_id: object) -> bool:

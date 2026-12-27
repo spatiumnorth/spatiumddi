@@ -22,6 +22,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import canonical_record_fields, dns_form_target
 from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.models.acme import ACMEAccount
 from app.models.dns import (
@@ -403,7 +404,9 @@ async def _leave_held_names(
     }
     stated: dict[tuple[str, str], set[str]] = {}
     for p in file_rows:
-        stated.setdefault((p.name.lower(), p.record_type.upper()), set()).add(p.value.lower())
+        stated.setdefault((p.name.lower(), p.record_type.upper()), set()).add(
+            dns_form_target(p.record_type, p.value).lower()
+        )
 
     keep: list[RecordChange] = []
     for c in diff.to_create:
@@ -411,7 +414,9 @@ async def _leave_held_names(
         rows = held.get(key, [])
         if key in pools:
             why = "a DNS pool answers for this name"
-        elif rows and not any(r.value.lower() in stated[key] for r in rows):
+        elif rows and not any(
+            dns_form_target(r.record_type, r.value).lower() in stated[key] for r in rows
+        ):
             owner = _OWNER_LABELS[managed_by(rows[0]) or "ipam"]
             why = f"{owner} keeps {', '.join(sorted(r.value for r in rows))} at this name"
         else:
@@ -449,6 +454,7 @@ async def apply_overwrite(
     updates: list[DNSRecord] = []
     for c in diff.to_update:
         row = by_id[c.existing_id or ""]
+        row.value = canonical_record_fields(row.record_type, row.value).value
         row.ttl, row.priority, row.weight, row.port = c.ttl, c.priority, c.weight, c.port
         row.import_source, row.imported_at = source, now
         updates.append(row)
@@ -459,7 +465,7 @@ async def apply_overwrite(
             name=c.name,
             fqdn=(base if c.name == "@" else f"{c.name.rstrip('.')}.{base}").lower(),
             record_type=c.record_type,
-            value=c.value,
+            value=dns_form_target(c.record_type, c.value),
             ttl=c.ttl,
             priority=c.priority,
             weight=c.weight,

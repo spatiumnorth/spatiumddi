@@ -20,6 +20,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Literal
 
+from app.core.dns_names import canonical_record_fields
+
 # ── Neutral record / zone data shapes ──────────────────────────────────────
 
 
@@ -50,6 +52,14 @@ class RecordData:
     # #2251 — registered dynamically (Windows aging timestamp present).
     # None = the source cannot say (AXFR).
     dynamic: bool | None = None
+
+    def __post_init__(self) -> None:
+        # #6749 — a row stored before the fix is still served right.
+        fields = canonical_record_fields(
+            self.record_type, self.value, self.priority, self.weight, self.port
+        )
+        for name, val in fields._asdict().items():
+            object.__setattr__(self, name, val)
 
 
 @dataclass(frozen=True)

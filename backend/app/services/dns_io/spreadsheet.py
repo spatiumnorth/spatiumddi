@@ -58,6 +58,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import dns_form_target
 from app.models.dns import DNSRecord, DNSView, DNSZone
 from app.services.dns.cname_conflict import NameRow, refused_by_cname_rule
 from app.services.dns.ingest import EXTERNAL_IMPORT_SOURCE
@@ -490,14 +491,15 @@ RowValidator = Callable[[SheetRow, uuid.UUID | None, DNSRecord | None], "Candida
 
 
 def _key(view_id: uuid.UUID | None, name: str, rtype: str, value: str) -> tuple[Any, ...]:
-    return (view_id, name.strip().lower(), rtype.upper(), value.strip())
+    return (view_id, name.strip().lower(), rtype.upper(), dns_form_target(rtype, value).strip())
 
 
 def changed_fields(c: Candidate, r: DNSRecord) -> list[str]:
     out: list[str] = []
     if c.name.lower() != (r.name or "").lower():
         out.append("name")
-    if c.value.strip() != (r.value or "").strip():
+    # #6749 — a row stored before values were normalised reads back unchanged.
+    if c.value.strip() != dns_form_target(r.record_type, r.value or "").strip():
         out.append("value")
     for f in ("ttl", "priority", "weight", "port", "view_id"):
         if getattr(c, f) != getattr(r, f):

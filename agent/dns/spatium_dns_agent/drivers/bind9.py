@@ -56,6 +56,7 @@ except ImportError:  # pragma: no cover - runtime-optional
 
 from ..blocklist_entries import entry_count, iter_entries
 from ..blocklist_names import exception_name, max_rendered_length, render_name
+from ..dns_form import dns_form_target
 from ..ingest import read_seen_keys as _read_seen_keys
 from ..oom_watch import cgroup_memory_limit_bytes as _cgroup_memory_limit_bytes
 from ._forwarders import bind_zone_forwarder as _bind_zone_forwarder
@@ -1392,6 +1393,7 @@ def _wire_value(rtype: str, value: str, fields: dict[str, Any]) -> str:
     carries (#773), so a multi-value MX or SRV composes identically either way.
     """
     rtype_u = rtype.upper()
+    value = dns_form_target(rtype_u, value)
     if rtype_u == "TXT":
         # TXT must reach the wire quoted (issue #1514): an unquoted
         # value is parsed by BIND as zone-file syntax, so a ``;``
@@ -5214,6 +5216,8 @@ class Bind9Driver(DriverBase):
                     f"{line_refusal}"
                 )
                 continue
+            # #6749 — a target stored before the control plane normalised it.
+            value = dns_form_target(rtype, value)
             # MX / SRV zone-file format requires inline priority (and
             # weight+port for SRV) before the target. The control plane
             # stores those in separate columns; compose the wire shape

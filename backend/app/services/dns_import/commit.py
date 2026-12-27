@@ -26,7 +26,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.address_text import parse_address
-from app.core.dns_names import contains_control_chars, primary_ns_error, structured_rdata_error
+from app.core.dns_names import (
+    contains_control_chars,
+    dns_form_target,
+    primary_ns_error,
+    structured_rdata_error,
+)
 from app.drivers.dns import is_agentless
 from app.models.audit import AuditLog
 from app.models.auth import User
@@ -295,7 +300,7 @@ async def _build_records_for_zone(
                 name=rel,
                 fqdn=fqdn.lower(),
                 record_type=r.record_type,
-                value=r.value,
+                value=dns_form_target(r.record_type, r.value),
                 # #2073 — a source can carry a TTL no server serves (an
                 # uploaded PowerDNS export with -1); it inherits the $TTL.
                 ttl=servable_ttl(r.ttl),

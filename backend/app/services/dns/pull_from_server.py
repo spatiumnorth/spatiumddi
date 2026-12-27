@@ -35,6 +35,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake, dns_server_channel
+from app.core.dns_names import canonical_record_fields
 from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns._caa import caa_key
 from app.drivers.dns._txt import quote_txt, txt_value
@@ -421,18 +422,26 @@ def _key(r: RecordData | DNSRecord, zone_name: str, *, relative_targets: bool) -
     """
     name = (r.name or "").strip().lower()
     rtype = r.record_type.upper()
+    # #6749 — a stored row and what the server holds for it key alike.
+    fields = canonical_record_fields(
+        rtype,
+        r.value,
+        getattr(r, "priority", None),
+        getattr(r, "weight", None),
+        getattr(r, "port", None),
+    )
     if rtype in ("MX", "SRV"):
         struct: tuple[int | None, int | None, int | None] = (
-            getattr(r, "priority", None),
-            getattr(r, "weight", None),
-            getattr(r, "port", None),
+            fields.priority,
+            fields.weight,
+            fields.port,
         )
     else:
         struct = (None, None, None)
     return (
         name,
         rtype,
-        _normalize_value(rtype, r.value, zone_name, relative_targets=relative_targets),
+        _normalize_value(rtype, fields.value, zone_name, relative_targets=relative_targets),
         *struct,
     )
 
