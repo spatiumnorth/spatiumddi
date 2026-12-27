@@ -40,12 +40,12 @@ export function AggregationCandidatesBadge({ blockId }: { blockId: string }) {
     false,
   );
 
+  // Always asked with the snoozed ones: the server leaves them out otherwise,
+  // and nothing on the page could then count them or lead back to them (#6636).
   const { data = [] } = useQuery({
-    queryKey: ["block-aggregation-suggestions", blockId, includeSnoozed],
+    queryKey: ["block-aggregation-suggestions", blockId],
     queryFn: () =>
-      ipamApi.blockAggregationSuggestions(blockId, {
-        include_snoozed: includeSnoozed,
-      }),
+      ipamApi.blockAggregationSuggestions(blockId, { include_snoozed: true }),
     staleTime: 60 * 1000,
   });
 
@@ -82,6 +82,9 @@ export function AggregationCandidatesBadge({ blockId }: { blockId: string }) {
     [data],
   );
   const snoozedCount = data.length - activeCount;
+  const shown = includeSnoozed
+    ? data
+    : data.filter((s) => s.snoozed_until === null);
 
   // Render nothing when there's no signal worth surfacing — neither
   // open candidates nor snoozed ones the operator might want to revisit.
@@ -139,14 +142,12 @@ export function AggregationCandidatesBadge({ blockId }: { blockId: string }) {
           </div>
 
           <div className="max-h-[420px] divide-y overflow-auto">
-            {data.length === 0 ? (
+            {shown.length === 0 ? (
               <p className="px-3 py-6 text-center text-xs text-muted-foreground">
-                {includeSnoozed
-                  ? "No candidates."
-                  : "No active candidates. Snoozed entries reappear after their timer."}
+                {includeSnoozed ? "No candidates." : "No active candidates."}
               </p>
             ) : (
-              data.map((s) => (
+              shown.map((s) => (
                 <CandidateRow
                   key={s.candidate_key}
                   candidate={s}
