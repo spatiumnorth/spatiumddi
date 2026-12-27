@@ -27,12 +27,15 @@ integration reconciler uses too (#1135).
 from __future__ import annotations
 
 import ipaddress
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import permitted_resource_ids
+from app.models.auth import User
 from app.models.ipam import IPAddress, IPBlock, NATMapping, Subnet
 from app.models.panos import FIREWALL_OBJECT_KINDS, FirewallObject
 from app.services._mirror_hostname import normalize_desired_hostname
@@ -159,6 +162,14 @@ class MirrorSummary:
 
 
 # ── Parse helpers ────────────────────────────────────────────────────
+
+
+def readable_ranges(user: User, uncovered: list[tuple[uuid.UUID, str]]) -> list[str]:
+    """The ranges, of ``(subnet_id, cidr)`` pairs, whose subnet the caller may
+    read. A drift report is gated on the vendor's type, which says nothing
+    about IPAM: it counts every uncovered subnet but names only these."""
+    readable = permitted_resource_ids(user, "read", "subnet")
+    return [cidr for sid, cidr in uncovered if readable is None or str(sid) in readable]
 
 
 def parse_net(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:

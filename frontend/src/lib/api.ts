@@ -17365,6 +17365,8 @@ export interface PANOSDrift {
   objects_unlinked: number;
   subnets_uncovered: number;
   subnets_uncovered_cidrs: string[];
+  // Some ranges are left out: listing them needs read on their subnet.
+  subnet_ranges_withheld: boolean;
 }
 
 export const panosApi = {
