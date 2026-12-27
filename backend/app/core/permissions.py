@@ -311,6 +311,48 @@ def readable_resource_ids(user: User, resource_type: str) -> set[str] | None:
     return {rid for rid in named if _token_grants_allow(grants, "read", resource_type, rid)}
 
 
+def permitted_resource_ids(user: User, action: str, resource_type: str) -> set[str] | None:
+    """The ``resource_type`` rows on which ``user`` may take ``action``, for a
+    query that has to narrow before it orders, cuts or counts.
+
+    ``None`` when every row is permitted. Otherwise the ids for which
+    :func:`user_has_permission` answers yes, read in one pass. Unlike
+    :func:`readable_resource_ids`, a resource-scoped API token's binding is
+    already applied, so there is nothing left to intersect.
+    """
+    if not user.is_active:
+        return set()
+    grants = _token_grants_for(user)
+    if _user_rbac_allows(user, action, resource_type, None):
+        if not grants:
+            return None
+        bound: set[str] = set()
+        for g in grants:
+            if _token_grants_allow([g], action, resource_type, None):
+                if is_any_instance(g.get("resource_id")):
+                    return None
+                bound.add(str(g["resource_id"]))
+        return bound
+    perms: list[object] = []
+    for group in user.groups:
+        for role in group.roles:
+            perms.extend(role.permissions or [])
+    perms.extend(getattr(user, "_active_time_bound_grants", None) or [])
+    named: set[str] = set()
+    for perm in perms:
+        triple = _perm_triple(perm)
+        if (
+            triple is not None
+            and triple[2]
+            and _action_matches(triple[0], action)
+            and _resource_type_matches(triple[1], resource_type)
+        ):
+            named.add(triple[2])
+    if not grants:
+        return named
+    return {rid for rid in named if _token_grants_allow(grants, action, resource_type, rid)}
+
+
 def is_effective_superadmin(user: User) -> bool:
     """Whether the user is a superadmin for gate-style checks.
 
