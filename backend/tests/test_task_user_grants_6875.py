@@ -457,24 +457,24 @@ async def test_static_sync_by_user_id_counts_the_grant(
     assert len(made) == (0 if how else 1), result.warning
 
 
-@pytest.mark.parametrize("how", [None, *_LOSSES[:3]])
+@pytest.mark.parametrize("how", [None, *_LOSSES])
 async def test_change_request_preview_is_rendered_with_the_requesters_grant(
     db_session: AsyncSession, how: str | None
 ) -> None:
     user = await _grant_holder(db_session, _WAKE_RIGHTS)
-    schedule = await _wake_schedule(db_session, user)
+    await _wake_schedule(db_session, user)  # for its subnet
+    subnet_id = (await db_session.execute(select(Subnet.id))).scalar_one()
     if how:
         await _lose(db_session, user, how)
     cr = ChangeRequest(
         requested_by_user_id=user.id,
-        operation="run_wol_schedule_now",
-        args={"schedule_id": str(schedule.id)},
+        operation="create_ip_address",
+        args={"subnet_id": str(subnet_id), "address": "10.60.0.9", "hostname": "night"},
     )
 
     text = await requester_preview_text(db_session, cr)
 
-    assert text is not None
-    assert ("**1** host(s)" in text) is (how is None), text
+    assert (text is not None) is (how is None), text
 
 
 # ── guard ───────────────────────────────────────────────────────────────────
