@@ -175,6 +175,9 @@ _CLAIMED_STATUS_KEY = "claimed_status"
 # A takeover record that says nothing about what was there: the reservation was
 # made before the takeover locked the row, and only holds it now (#6908).
 _NOT_RECORDED_KEY = "not_recorded"
+# The description a sync had written on a row taken back for its reservation
+# (#6934): it stays the sync's, so no later save copies it to the reservation.
+_SYNC_DESCRIPTION_KEY = "synced_description"
 
 # Snapshot keys ``_restore_operator_fields`` leaves to ``_restore_zone_binding``.
 _ZONE_SNAPSHOT_FIELDS: frozenset[str] = frozenset({"forward_zone_id", "extra_zone_ids"})
@@ -3318,6 +3321,132 @@ async def _sync_trashed_static(
     return IPAMStaticSync(static=linked, scope=scope, action="update", notice=notice)
 
 
+def _still_the_reservations(st: DHCPStaticAssignment, row: IPAddress, was: AddressState) -> bool:
+    """Is ``row`` an integration's row that its sync rewrote under reservation
+    ``st``, saved by a caller who did not end the reservation (#6934)?
+
+    The caller ends it by setting another status, or by clearing the MAC / DUID.
+    A row out of step for any other reason is settled by the save, as before
+    (#6120).
+    """
+    if was.is_reservation or norm_ip(str(st.ip_address)) != norm_ip(str(row.address)):
+        return False
+    if row.status not in (was.status, "static_dhcp"):
+        return False
+    if (was.mac or was.duid) and not (row.mac_address or row.duid):
+        return False
+    return was.status in MIRROR_STATUSES or owning_integration(row) is not None
+
+
+async def _carry_refusal(
+    db: AsyncSession,
+    scope: DHCPScope,
+    st: DHCPStaticAssignment,
+    row: IPAddress,
+    asked: frozenset[str],
+    user: User | None,
+) -> str | None:
+    """Why reservation ``st`` cannot take what this edit put on ``row``, or
+    ``None``. The checks of the usual update, in its order."""
+    refusal = _dhcp_permission_warning(user, "write", row, verb="updated")
+    if refusal is not None:
+        return refusal
+    mac = row.mac_address if "MAC" in asked else st.mac_address
+    duid = row.duid if "DUID" in asked else st.duid
+    try:
+        canonical, _ = resolve_static_identity(
+            scope, str(mac) if mac else None, str(duid) if duid else None
+        )
+    except HTTPException as exc:
+        return str(exc.detail)
+    if "MAC" in asked and canonical:
+        clash = await _static_mac_clash(db, scope, canonical, exclude_id=st.id)
+        if clash is not None:
+            return await _mac_clash_warning(db, canonical, clash, user)
+    return None
+
+
+async def _take_row_back(
+    db: AsyncSession,
+    row: IPAddress,
+    st: DHCPStaticAssignment,
+    was: AddressState,
+    user: User | None,
+) -> tuple[IPAMStaticSync | None, str | None]:
+    """Give a rewritten mirrored row back to its reservation (#6934): one made
+    before the takeover locked its row (#6870).
+
+    Answers ``(result, note)``. With no value of the caller's to carry to the
+    reservation the work is done and ``result`` says so; likewise when the
+    reservation cannot take them (permission, clash), and then the row stays as
+    the caller saved it. Otherwise ``result`` is ``None``: the row holds the
+    caller's values beside the reservation's, for the usual update to copy over,
+    and ``note`` goes into its answer.
+    """
+    asked = requested_fields(was, row)
+    differs = {
+        "host name": (row.hostname or "").strip() != (st.hostname or ""),
+        "MAC": norm_mac(str(row.mac_address or "")) != norm_mac(str(st.mac_address or "")),
+        "DUID": (row.duid or "") != (st.duid or ""),
+        "description": bool(row.description) and row.description != (st.description or ""),
+    }
+    carried = any(differs.get(label) for label in asked)
+    scope = await db.get(DHCPScope, st.scope_id)
+    if carried and scope is not None:
+        # Before anything moves: a row taken back for an update that is then
+        # refused would read static_dhcp with values no reservation holds.
+        refusal = await _carry_refusal(db, scope, st, row, asked, user)
+        if refusal is not None:
+            return IPAMStaticSync(static=st, scope=scope, warning=refusal), None
+    # What the sync left, also when the edit set static_dhcp.
+    row.status = was.status
+    # What releasing the reservation hands back to the integration: the
+    # source's values, not the ones this edit put on the row.
+    if _taken_over(st) is None and owning_integration(row) is not None:
+        record = {
+            **_record_late(row, st),
+            "hostname": was.hostname,
+            # Some mirrors write no MAC, and none a DUID: one that is still the
+            # reservation's is not the source's.
+            "mac_address": (
+                None
+                if norm_mac(str(was.mac or "")) == norm_mac(str(st.mac_address or ""))
+                else was.mac
+            ),
+            "duid": None if (was.duid or "") == (st.duid or "") else was.duid,
+            _SYNC_DESCRIPTION_KEY: was.description,
+        }
+        # A name the reservation, or this edit, published is not the source's.
+        fqdn = str(record.get("fqdn") or "").split(".")[0].lower()
+        if fqdn != was.hostname.split(".")[0].lower():
+            record["fqdn"] = None
+        keep_takeover_record(st, record)
+    note = None
+    if "status" not in asked:
+        note = f"{row.address} has a DHCP reservation, so it is stored as static_dhcp again."
+    if not carried:
+        if scope is None:
+            warning = "Linked DHCP reservation's scope no longer exists"
+            return IPAMStaticSync(warning=warning), None
+        notes: list[str] = []
+        # Writes the row, its DNS and audit row, and locks it against the sync.
+        await upsert_ipam_for_static(
+            db, scope, st, action="update", user=user, warnings=notes, asked=asked
+        )
+        # The notes name what changed; else say that the row went back.
+        notice = " ".join(notes) or note
+        return IPAMStaticSync(static=st, scope=scope, notice=notice), None
+    # The caller's own values stay.
+    if "host name" not in asked:
+        row.hostname = st.hostname or ""
+    if "MAC" not in asked:
+        row.mac_address = str(st.mac_address) if st.mac_address else None
+    if "DUID" not in asked:
+        row.duid = st.duid
+    row.status = "static_dhcp"
+    return None, note
+
+
 async def sync_static_for_ipam_row(
     db: AsyncSession,
     row: IPAddress,
@@ -3333,7 +3462,9 @@ async def sync_static_for_ipam_row(
     matching-family scope, updated in place (MAC / hostname / description)
     when one is already linked, and adopted when an identical unlinked one
     already sits on that scope. A row that stops being a reservation has its
-    linked reservation pushed out and deleted. More than one candidate
+    linked reservation pushed out and deleted, except a mirrored row the sync
+    had rewritten, which goes back to the reservation unless the caller's edit
+    ended it (#6934). More than one candidate
     scope, or a conflicting reservation (same MAC elsewhere in the group,
     same IP pinned to another MAC), creates nothing and returns a warning.
 
@@ -3368,6 +3499,20 @@ async def sync_static_for_ipam_row(
 
     linked = await _linked_static_for_row(db, row, include_deleted=True)
     is_reservation = row.status == "static_dhcp" and bool(row.mac_address or row.duid)
+    taken_back = False
+    back_note: str | None = None
+
+    if linked is not None and was is not None and _still_the_reservations(linked, row, was):
+        if linked.deleted_at is None:
+            done, back_note = await _take_row_back(db, row, linked, was, acting_user)
+            if done is not None:
+                return done
+            taken_back = True
+            is_reservation = True
+        elif row.status == was.status:
+            # Nothing to go back to while it is in the Trash: both stay as they
+            # are. A status set to static_dhcp goes to the trashed one below.
+            return IPAMStaticSync(static=linked)
 
     if linked is not None and linked.deleted_at is not None:
         return await _sync_trashed_static(db, row, linked, is_reservation, acting_user, was)
@@ -3423,6 +3568,14 @@ async def sync_static_for_ipam_row(
         # IPAM mirror row never had; a tags-only IPAM save copied the
         # row's empty description over it and cleared it in Kea.
         effective_description = row.description or prev_description
+        # #6934 — nor a description the sync wrote on a row that was taken over
+        # or taken back, on this save or a later one.
+        record = _taken_over(linked) or {}
+        synced = {record.get(_SYNC_DESCRIPTION_KEY), record.get(_MIRROR_DESCRIPTION_KEY)}
+        if (taken_back or (row.description and row.description in synced)) and (
+            "description" not in requested_fields(was, row)
+        ):
+            effective_description = prev_description
         changed = (
             prev_mac != mac
             or prev_duid != duid
@@ -3487,7 +3640,7 @@ async def sync_static_for_ipam_row(
             collect_wake(dhcp_group_channel(scope.group_id))
         await upsert_ipam_for_static(db, scope, linked, action="update", user=acting_user)
         moved = await settle_moved_reservation(db, scope, linked, removed, user=acting_user)
-        notice = " ".join(filter(None, [notice, *moved])) or None
+        notice = " ".join(filter(None, [back_note, notice, *moved])) or None
         _audit_static_change(
             db,
             acting_user,

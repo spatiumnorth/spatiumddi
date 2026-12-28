@@ -54,6 +54,7 @@ from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.sync_notes import AddressState, address_state
 from app.services.icons import validate_icon
 from app.services.import_savepoint import entity_savepoint
+from app.services.integration_ownership import MIRROR_STATUSES
 from app.services.ipam.address_create_rules import (
     assert_subnet_takes_addresses,
     boundary_address_refusal,
@@ -1231,6 +1232,31 @@ async def _load_existing_addresses(db: AsyncSession, subnet_id: uuid.UUID) -> di
     return {str(a.address): a for a in result.scalars().all()}
 
 
+async def _leave_out_the_syncs_values(
+    db: AsyncSession, row: IPAddress, fields: dict[str, Any]
+) -> bool:
+    """Take out of ``fields`` what an integration's sync wrote, on a reserved row.
+
+    A status only a mirror writes was exported while the sync had the row, so
+    neither it nor the text beside it is the caller's choice. Applied, the
+    status ended the reservation and the text went onto it (#6934). A host name
+    or MAC goes too when it is the one the sync had written. Answers whether
+    that kept anything from changing.
+    """
+    if not row.static_assignment_id or fields.get("status") not in MIRROR_STATUSES:
+        return False
+    from app.services.dhcp.static_ipam import takeover_record  # noqa: PLC0415
+
+    record = await takeover_record(db, row) or {}
+    leave = {"status", "description"} & fields.keys()
+    for key in ("hostname", "mac_address"):
+        value, synced = str(fields.get(key) or ""), str(record.get(key) or "")
+        if value and value.lower() == synced.lower():
+            leave.add(key)
+    left = {key: fields.pop(key) for key in leave}
+    return any(str(value or "") != str(getattr(row, key) or "") for key, value in left.items())
+
+
 def _row_address_fields(
     row: dict[str, Any],
 ) -> tuple[str | None, dict[str, Any], str | None]:
@@ -1849,6 +1875,12 @@ async def commit_address_import(
                 }
                 had_hostname = bool(existing_ip.hostname)
                 was = address_state(existing_ip)
+                if await _leave_out_the_syncs_values(db, existing_ip, fields):
+                    result_obj.dhcp_warnings.append(
+                        f"{canonical}: this address has a DHCP reservation. What the file has "
+                        "from the integration's sync (its status, description and the like) "
+                        "was not applied."
+                    )
                 before_edit = edit_snapshot(existing_ip)
                 for k, v in fields.items():
                     if k == "custom_fields":

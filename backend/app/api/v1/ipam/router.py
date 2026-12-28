@@ -15851,9 +15851,13 @@ async def bulk_edit_addresses(
             # #6492: only for a status this edit set, so a tags edit of a row
             # that has long had no reservation says nothing. A status that was
             # put back is named above.
-            if "status" in scalar_changes and not stored:
+            # Nor for a description its reservation did not take (#6934).
+            told = "status" in scalar_changes or (
+                "description" in scalar_changes and ip.static_assignment_id is not None
+            )
+            if told and not stored:
                 reason = settled.warning
-                if reason is None and ip.status == "static_dhcp":
+                if reason is None and "status" in scalar_changes and ip.status == "static_dhcp":
                     if not (ip.mac_address or ip.duid):
                         reason = "No MAC address or DUID, so no DHCP reservation was created."
                 if reason is not None:

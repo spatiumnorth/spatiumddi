@@ -637,6 +637,7 @@ _NOT_AN_OPERATOR_EDIT = {
     "services/dhcp/static_ipam.py": {
         "upsert_ipam_for_static",
         "_give_back",
+        "_take_row_back",
         "_keep_vacated_row",
         "_mirror_lease_onto",
         "_restore_operator_fields",
