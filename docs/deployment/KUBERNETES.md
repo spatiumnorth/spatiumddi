@@ -1401,7 +1401,9 @@ upgrade with `--reuse-values` keeps that number: add
 `--set redis.sentinel.failoverTimeoutMs=20000`, or use `--reset-then-reuse-values`.
 A number of your own is kept too, and the pods add their second to it. Do not go
 below 10000: a sentinel that gave its vote away begins a failover of its own after
-twice that time, and the one it voted for can need 15 seconds.
+twice that time, and the one it voted for can need 15 seconds. The pods read the
+number when they start. The upgrade to 1.1.2 restarts them, but a change of this value
+alone does not: do a rolling restart after it.
 
 When only the pod of the master restarted, and the vote was split, it does not wait
 for the next one: it starts as the master again 15 seconds after the loss, or at once

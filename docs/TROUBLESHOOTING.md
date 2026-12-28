@@ -1112,22 +1112,23 @@ A copy that starts asks the Sentinels which one is the master. Three kinds of co
   one (#6935, #6941). That takes 30 seconds at most. It would be a second master otherwise.
 
 Most of the time the Sentinels choose another master within seconds. When they do not, the copy
-that waits asks them to: after ten seconds if it is the one that they name, and after 40 if it is
-another one. After a power cut from which the node of `redis-0` does not come back, the other two
-have a master about two minutes after they started.
+that waits asks them to: the first kind after ten seconds, the second after 40. The third kind does
+not ask, and starts as the master when its time is up. After a power cut from which the node of
+`redis-0` does not come back, the other two have a master about two minutes after they started.
 
 **When a node is lost, it can take almost a minute (#6941).** Two Sentinels are left then, and both
 have to agree. Now and then they begin at the same moment, and each votes for itself. The log of
 their pods has `-failover-abort-not-elected`, and when they try again
 (`Next failover delay: I will not start a failover before ...`). That is 40 seconds after the first
 try, and there is nothing to do. Before 1.1.2 it was two minutes, or a multiple of that. You need
-not wait for it: one of the two makes another copy the master at once when you ask it to, and
-answers `OK`. With a Redis password, add `-a <password>`:
+not wait for it. Take one of the two copies that still run, not the one on the lost node. When you
+ask its Sentinel to, it makes another copy the master at once, and answers `OK`. With a Redis
+password, add `-a <password>`:
 
 ```bash
-kubectl -n spatium logs spatium-control-spatiumddi-redis-0 -c sentinel --tail=20
-kubectl -n spatium exec spatium-control-spatiumddi-redis-0 -c sentinel -- \
-  redis-cli -p 26379 sentinel failover mymaster
+COPY=spatium-control-spatiumddi-redis-0     # one that still runs
+kubectl -n spatium logs $COPY -c sentinel --tail=20
+kubectl -n spatium exec $COPY -c sentinel -- redis-cli -p 26379 sentinel failover mymaster
 ```
 
 The log of a copy that waits in `Init` says what for, and what the others have:
