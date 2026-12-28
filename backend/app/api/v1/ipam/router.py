@@ -173,7 +173,11 @@ from app.services.ipam.hygiene import (
 )
 from app.services.ipam.live_address import get_live_address, live_subnet_clause
 from app.services.ipam.mac_history import record_mac_history
-from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
+from app.services.ipam.operator_edit import (
+    edit_snapshot,
+    freed_while_mirrored,
+    stamp_operator_edit,
+)
 from app.services.ipam.orphan_aliases import (
     orphan_alias_batch_id,
     waiting_alias_batch_ids,
@@ -13112,7 +13116,7 @@ async def update_address(
             str(ip.id),
             str(ip.address),
             old_value=old,
-            new_value=changes_for_audit,
+            new_value={**changes_for_audit, **freed_while_mirrored(ip, old_status)},
         )
     )
 
@@ -15865,7 +15869,12 @@ async def bulk_edit_addresses(
                     old_value={
                         k: (str(v) if isinstance(v, uuid.UUID) else v) for k, v in old.items()
                     },
-                    new_value={**changes, **stored, "batch_id": str(batch_id)},
+                    new_value={
+                        **changes,
+                        **stored,
+                        **freed_while_mirrored(ip, old_status),
+                        "batch_id": str(batch_id),
+                    },
                 )
             )
             updated += 1

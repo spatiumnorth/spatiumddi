@@ -13,10 +13,12 @@ For one ``VSphereTarget``:
 
 Same mirror semantics as the Proxmox reconciler (``services/proxmox``):
 
-* A pre-existing operator row at a mirrored address is claimed and locked
-  (``user_modified_at``); a row another integration owns is never claimed.
+* A pre-existing operator row at a mirrored address is claimed, and locked
+  (``user_modified_at``) as ``services.integration_claim`` decides; a row
+  another integration owns is never claimed.
 * A mirrored row whose source went away is deleted, unless the operator
-  edited it, in which case it is released (FK cleared) and kept.
+  edited it, or it carried content when it was claimed, in which case it is
+  released (FK cleared) and kept.
 * A row sits in the subnet that encloses it. **No subnets or blocks are
   created**: the REST API reports a guest's prefix length but no network
   plan, so a guest address with no enclosing subnet in the target's IP
@@ -51,6 +53,7 @@ from app.models.ipam import IPAddress, Subnet
 from app.models.vsphere import VSphereTarget
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
@@ -227,12 +230,16 @@ async def _apply_addresses(
         desired_map.setdefault(d.address, d)
 
     # Phase 1 — claim operator rows at the desired addresses (this target's
-    # own space only; #2577). Locked with ``user_modified_at`` so the
-    # operator's edits survive.
+    # own space only; #2577). ``claim_address`` locks the rows that hold
+    # something of the operator's (#6908).
+    claimed_dirty: set[Any] = set()
     if desired_map:
         existing = await addresses_in_space(db, target.ipam_space_id, list(desired_map))
         for row in existing:
             if row.vsphere_target_id == target.id:
+                claimed_dirty |= await claim_address(
+                    db, row, "vsphere_target_id", target.id, desired_map, summary.warnings
+                )
                 continue
             if row.vsphere_target_id is not None:
                 summary.warnings.append(
@@ -244,9 +251,9 @@ async def _apply_addresses(
                     f"address {row.address} owned by another integration; not claiming"
                 )
                 continue
-            row.vsphere_target_id = target.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "vsphere_target_id", target.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     current = {
@@ -256,8 +263,8 @@ async def _apply_addresses(
         )
     }
 
-    dirty: set[Any] = set()
-    gone: list[IPAddress] = []
+    dirty: set[Any] = claimed_dirty
+    vanished: list[IPAddress] = []
     for addr, row in current.items():
         if addr in desired_map:
             continue
@@ -265,13 +272,10 @@ async def _apply_addresses(
         if ref is not None and ref[0] == "vm" and ref[1] in (held_vms or ()):
             # VMware Tools is not answering for this VM: unknown, not gone.
             continue
-        dirty.add(row.subnet_id)
-        if row.user_modified_at is not None:
-            row.vsphere_target_id = None
-            summary.addresses_updated += 1
-        else:
-            gone.append(row)
-            summary.addresses_deleted += 1
+        vanished.append(row)
+    dirty.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "vsphere_target_id", summary)
+    summary.addresses_deleted += len(gone)
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:
         await db.delete(row)
