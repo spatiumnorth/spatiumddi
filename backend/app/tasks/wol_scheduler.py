@@ -351,9 +351,9 @@ async def run_wol_schedule(
 
         # ── 3. Resolve the target fleet against the owner's read scope ─────
         owner = resolve_user if resolve_user is not None else await _load_owner(db, schedule)
-        if owner is None:
-            # No user to scope against (never-owned or owner deleted) — cannot
-            # safely resolve, so nothing wakes. Recorded, not silently dropped.
+        if owner is None or not owner.is_active:
+            # No user to scope against (never-owned, or the owner is deleted or
+            # disabled), so nothing wakes. Recorded, not silently dropped.
             return await _finalise_skip(
                 db,
                 schedule,

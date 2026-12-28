@@ -7,26 +7,35 @@ from __future__ import annotations
 
 import ast
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.dhcp_import import router as dhcp_import_router
 from app.core.permissions import user_has_permission
 from app.core.security import create_access_token, hash_password
 from app.models.auth import Group, User, user_group
+from app.models.change_request import ChangeRequest
+from app.models.dhcp import DHCPScope, DHCPServerGroup, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSScheduledChange, DNSServer, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.time_bound_grant import TimeBoundGrant
 from app.models.wol_schedule import WolSchedule
 from app.services import wol
 from app.services.ai.operations import get_operation
+from app.services.approvals.service import requester_preview_text
+from app.services.dhcp.static_ipam import sync_static_for_ipam_row
+from app.services.dhcp_import import runs as dhcp_import_runs
 from app.services.dns import scheduled_changes
 from app.services.time_bound_grants import load_user_with_grants
+from app.services.wol_scheduler import resolve_wol_targets
+from app.tasks import dns_sync_job
 from app.tasks import wol_scheduler as task
 
 _DNS_RIGHTS = [("read", "dns_group"), ("read", "dns_zone"), ("admin", "dns_record")]
@@ -299,6 +308,175 @@ async def test_copilot_wake_preview_counts_a_grant(db_session: AsyncSession) -> 
     assert preview.ok and "**1** host(s)" in preview.preview_text
 
 
+# ── a disabled owner ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("flagged", [False, True], ids=["grants", "superadmin-flag"])
+async def test_schedule_of_a_disabled_owner_does_not_run(
+    client: AsyncClient, db_session: AsyncSession, flagged: bool
+) -> None:
+    """A request from a disabled account is refused, so its timer wakes nothing
+    either, the superadmin flag included."""
+    user = await _grant_holder(db_session, _WAKE_RIGHTS)
+    user.is_superadmin = flagged
+    schedule = await _wake_schedule(db_session, user)
+    admin = User(
+        username=f"ad-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.test",
+        display_name="Admin",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    db_session.add(admin)
+    await db_session.flush()
+    await _lose(db_session, user, "disabled")
+    schedule_id = schedule.id
+    await db_session.commit()
+    token = create_access_token(str(admin.id))
+    db_session.expunge_all()
+
+    r = await client.post(
+        f"/api/v1/wake-scheduler/schedules/{schedule_id}/preview-targets",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["wake_count"] == 0
+    assert r.json()["missing_permission"] is None
+
+    fresh = await db_session.get(WolSchedule, schedule_id)
+    assert fresh is not None
+    sent = AsyncMock()
+    with patch.object(wol, "wake_from_server", new=sent):
+        summary = await task.run_wol_schedule(
+            db_session,
+            fresh,
+            trigger="schedule",
+            actor_id=None,
+            actor_display="scheduler",
+            apply_gate=False,
+        )
+    assert summary["sent"] == 0 and summary["status"] == "skipped"
+    sent.assert_not_awaited()
+
+
+# ── a grant on one subnet ───────────────────────────────────────────────────
+
+
+async def test_grant_on_one_subnet_does_not_wake(db_session: AsyncSession) -> None:
+    """Waking takes write on every subnet; a temporary grant naming one does not
+    widen to that."""
+    user = await _grant_holder(
+        db_session, [("admin", "use_network_tools"), ("read", "subnet"), ("read", "ip_address")]
+    )
+    schedule = await _wake_schedule(db_session, user)
+    subnet_id = (await db_session.execute(select(Subnet.id))).scalar_one()
+    db_session.add(
+        TimeBoundGrant(
+            group_id=user.groups[0].id,
+            action="write",
+            resource_type="subnet",
+            resource_id=str(subnet_id),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    await db_session.flush()
+    loaded = await load_user_with_grants(db_session, user.id)
+    assert loaded is not None
+
+    resolved = await resolve_wol_targets(db_session, loaded, schedule.target_selector)
+
+    assert resolved.wakes == []
+    assert resolved.missing_permission == "write on subnet"
+
+
+# ── the other callers ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("how", [None, *_LOSSES])
+async def test_dns_sync_job_actor_holds_the_live_grant(
+    db_session: AsyncSession, how: str | None
+) -> None:
+    user = await _grant_holder(db_session, _DNS_RIGHTS)
+    if how:
+        await _lose(db_session, user, how)
+    user_id = user.id
+    await db_session.commit()
+    db_session.expunge_all()
+
+    actor = await dns_sync_job._load_actor(db_session, {"id": str(user_id)})
+
+    assert user_has_permission(actor, "write", "dns_record") is (how is None)
+
+
+async def test_background_dhcp_import_commits_with_the_grant(db_session: AsyncSession) -> None:
+    user = await _grant_holder(db_session, [("write", "dhcp_scope")])
+    user_id = user.id
+    await db_session.commit()
+    db_session.expunge_all()
+    allowed: list[bool] = []
+
+    async def commit(db, current_user, body, **_kw):  # noqa: ANN001, ANN003, ANN202
+        allowed.append(user_has_permission(current_user, "write", "dhcp_scope"))
+        return MagicMock()
+
+    @asynccontextmanager
+    async def factory():  # noqa: ANN202
+        yield db_session
+
+    run = AsyncMock()
+    with (
+        patch.object(dhcp_import_router, "_commit", new=commit),
+        patch.object(dhcp_import_runs, "session_factory", new=factory),
+    ):
+        await dhcp_import_router._commit_in_background(run, user_id, MagicMock(), source="kea")
+
+    run.fail.assert_not_awaited()
+    assert allowed == [True]
+
+
+@pytest.mark.parametrize("how", [None, "revoked", "expired"])
+async def test_static_sync_by_user_id_counts_the_grant(
+    db_session: AsyncSession, how: str | None
+) -> None:
+    user = await _grant_holder(db_session, [("write", "dhcp_static")])
+    await _wake_schedule(db_session, user)  # for its subnet and address
+    subnet = (await db_session.execute(select(Subnet))).scalar_one()
+    group = DHCPServerGroup(name=f"d-{uuid.uuid4().hex[:6]}")
+    db_session.add(group)
+    await db_session.flush()
+    db_session.add(DHCPScope(group_id=group.id, subnet_id=subnet.id, name="sc"))
+    row = (await db_session.execute(select(IPAddress))).scalar_one()
+    row.status = "static_dhcp"
+    await db_session.flush()
+    if how:
+        await _lose(db_session, user, how)
+
+    result = await sync_static_for_ipam_row(db_session, row, created_by_user_id=user.id)
+
+    made = (await db_session.execute(select(DHCPStaticAssignment))).scalars().all()
+    assert len(made) == (0 if how else 1), result.warning
+
+
+@pytest.mark.parametrize("how", [None, *_LOSSES[:3]])
+async def test_change_request_preview_is_rendered_with_the_requesters_grant(
+    db_session: AsyncSession, how: str | None
+) -> None:
+    user = await _grant_holder(db_session, _WAKE_RIGHTS)
+    schedule = await _wake_schedule(db_session, user)
+    if how:
+        await _lose(db_session, user, how)
+    cr = ChangeRequest(
+        requested_by_user_id=user.id,
+        operation="run_wol_schedule_now",
+        args={"schedule_id": str(schedule.id)},
+    )
+
+    text = await requester_preview_text(db_session, cr)
+
+    assert text is not None
+    assert ("**1** host(s)" in text) is (how is None), text
+
+
 # ── guard ───────────────────────────────────────────────────────────────────
 
 _APP = Path(__file__).resolve().parents[1] / "app"
@@ -308,6 +486,9 @@ _ALLOWED = {
     "services/time_bound_grants.py",
     # Lists users with their groups; checks no permission of theirs.
     "services/ai/tools/admin.py",
+    # Sign-in: finds the account an external identity belongs to; checks no
+    # permission of theirs.
+    "core/auth/user_sync.py",
     # The maintenance-mode bypass, before dependency resolution: #6616.
     "core/maintenance_mode.py",
 }

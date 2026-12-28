@@ -398,6 +398,11 @@ async def resolve_wol_targets(
        would have been sent as a ``no_permission`` skip instead, so the count
        is the one a holder of the grant would see.
     """
+    # A disabled account wakes nothing. Said here because the superadmin
+    # shortcuts below answer from the flag alone, unlike a signed-in request.
+    if not user.is_active:
+        return ResolvedTargets()
+
     resolved = ResolvedTargets(missing_permission=missing_wake_permission(user))
     rows = await _rows_for_selector(db, user, selector, resolved.skipped)
     if not rows:

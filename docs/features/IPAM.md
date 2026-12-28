@@ -366,6 +366,8 @@ list and History say what is missing, and **Run now** is switched off for a
 user who lacks it. Such a run sends no packet, so the failed-wake alert does
 not fire for it. A right held through a live
 [time-bound grant](../PERMISSIONS.md) counts like one held through a role.
+A schedule whose owner is disabled or deleted wakes nothing on its timer,
+whatever rights the account held.
 
 Multicast subnets
 and soft-deleted subnets are excluded (they hold no host MACs); addresses with
