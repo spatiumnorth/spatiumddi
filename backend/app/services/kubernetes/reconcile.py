@@ -62,6 +62,7 @@ from app.services.integration_ownership import (
     address_taken,
     addresses_in_space,
     drop_wrapper_block,
+    follow_resized_networks,
     move_stays_in_space,
     owned_addresses_in_space,
     owned_by_other_integration,
@@ -428,6 +429,17 @@ async def _apply_blocks_and_subnets(
     After subnets are in place, delete cluster-owned wrapper blocks
     that no longer have any cluster-owned subnets referencing them.
     """
+    # #6830 — before anything is written: a network that changed its size is
+    # resized or kept, never doubled.
+    plan = await follow_resized_networks(
+        db,
+        "kubernetes_cluster_id",
+        cluster.id,
+        cluster.ipam_space_id,
+        [d.network for d in desired_subnets],
+        summary=summary,
+    )
+    desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
     desired_subnets = await claim_mirror_subnets(  # #6273
         db, cluster.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
     )
@@ -488,7 +500,7 @@ async def _apply_blocks_and_subnets(
     # when operator / foreign / operator-edited addresses survive in it,
     # like the OPNsense reconciler does.
     for net_str, row in current_subnets.items():
-        if net_str not in desired_map:
+        if net_str not in desired_map and row.id not in plan.hold:
             if await retire_vanished_subnet(
                 db, row, "kubernetes_cluster_id", warnings=summary.warnings
             ):
