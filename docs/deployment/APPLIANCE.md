@@ -1048,9 +1048,14 @@ It stays there after the upgrade too: delete it on the seed with
 
 The node gets another pod subnet when it joins. Until flannel has written that one
 to `/run/flannel/subnet.env`, a new pod would get an address of the old subnet and
-reach nothing. The join and the rejoin remove the file, and `k3s.service` does the
-same before k3s starts with a tombstone there, whoever starts it. Without a
-tombstone it removes nothing.
+reach nothing. Flannel's routes to the other nodes are still there as well, and a
+replaced node, which hears nothing more of the cluster, also keeps the one to a node
+that left after it. The new subnet can be the one that this route names, and then no
+pod on the node would get an answer (#6859). So the join and the rejoin remove the
+file and these routes, and `k3s.service` does the same before k3s starts with a
+tombstone there, whoever starts it. Without a tombstone it removes nothing. Flannel
+lays the routes it needs again. Its routes name no protocol, so a route of your own
+into the pod network has to name one (`proto static`) to stay.
 
 A node that is switched off joins once it is back. Until then its row reads
 `joining`, and after 5 minutes without a heartbeat it says so.
