@@ -383,6 +383,7 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         scopes.append(
             ScopeDef(
                 subnet_cidr=subnet_cidr,
+                kea_subnet_id=sc.kea_subnet_id,
                 lease_time=sc.lease_time,
                 min_lease_time=sc.min_lease_time,
                 max_lease_time=sc.max_lease_time,
