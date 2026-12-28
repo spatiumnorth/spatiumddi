@@ -46,6 +46,7 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { useTestResult } from "@/lib/testResult";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 
 // Tab metadata. Every source is live; ``available: false`` remains the
 // hook for rendering a not-yet-shipped source (so the operator sees the
@@ -115,7 +116,6 @@ interface BindUploadState {
   file: File | null;
   groupId: string;
   viewId: string;
-  preview: DNSImportPreview | null;
   decisions: Record<string, DNSImportConflictDecision>;
   result: DNSImportCommitResult | null;
   phase: Phase;
@@ -149,7 +149,6 @@ function emptyState(): BindUploadState {
     file: null,
     groupId: "",
     viewId: "",
-    preview: null,
     decisions: {},
     result: null,
     phase: "select",
@@ -252,18 +251,35 @@ function BindTab() {
     enabled: Boolean(state.groupId),
   });
 
+  const settings = {
+    file: state.file,
+    groupId: state.groupId,
+    viewId: state.viewId,
+  };
+  // #6913 — the preview lasts only while these stay as they were.
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    DNSImportPreview
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () => {
-      if (!state.file || !state.groupId) {
+    mutationFn: ({
+      settings: sent,
+    }: PreviewRequest<typeof settings, DNSImportPreview>) => {
+      if (!sent.file || !sent.groupId) {
         throw new Error("Pick a file and target server group first");
       }
       return dnsImportApi.bind9Preview(
-        state.file,
-        state.groupId,
-        state.viewId || undefined,
+        sent.file,
+        sent.groupId,
+        sent.viewId || undefined,
       );
     },
-    onSuccess: (preview) => {
+    onSuccess: (preview, req) => {
+      if (!req.accept(preview)) {
+        setState((s) => ({ ...s, phase: "select" }));
+        return;
+      }
       // Seed conflict decisions with whatever the server suggests
       // (defaults to "skip"). Operator edits per-row before commit.
       const decisions: Record<string, DNSImportConflictDecision> = {};
@@ -272,25 +288,24 @@ function BindTab() {
       }
       setState((s) => ({
         ...s,
-        preview,
         decisions,
         phase: "ready",
         error: null,
       }));
     },
-    onError: (err: unknown) => {
-      const detail = formatApiError(err);
+    onError: (err: unknown, req) => {
+      const detail = req.current() ? formatApiError(err) : null;
       setState((s) => ({ ...s, phase: "select", error: detail }));
     },
   });
 
   const commitMut = useMutation({
     mutationFn: (apexNsPolicy: DNSImportApexNsPolicy) => {
-      if (!state.preview) throw new Error("Preview the archive first");
+      if (!preview) throw new Error("Preview the archive first");
       return dnsImportApi.bind9Commit({
-        target_group_id: state.groupId,
-        target_view_id: state.viewId || null,
-        plan: state.preview,
+        target_group_id: preview.settings.groupId,
+        target_view_id: preview.settings.viewId || null,
+        plan: preview.value,
         conflict_actions: state.decisions,
         apex_ns_policy: apexNsPolicy,
       });
@@ -306,9 +321,9 @@ function BindTab() {
 
   const conflictByZone = useMemo(() => {
     const m = new Map<string, DNSImportZoneConflict>();
-    for (const c of state.preview?.conflicts ?? []) m.set(c.zone_name, c);
+    for (const c of preview?.value.conflicts ?? []) m.set(c.zone_name, c);
     return m;
-  }, [state.preview]);
+  }, [preview]);
 
   const reset = () => setState(emptyState());
 
@@ -316,7 +331,6 @@ function BindTab() {
     setState((s) => ({
       ...s,
       file: f,
-      preview: null,
       result: null,
       phase: "select",
       error: null,
@@ -339,22 +353,24 @@ function BindTab() {
         <CommitResultPanel result={state.result} onReset={reset} />
       ) : (
         <>
-          <UploadForm
-            state={state}
-            setState={setState}
-            groups={groupsQ.data ?? []}
-            views={viewsQ.data ?? []}
-            onFileChange={onFileChange}
-            onPreview={() => {
-              setState((s) => ({ ...s, phase: "previewing", error: null }));
-              previewMut.mutate();
-            }}
-            previewing={previewMut.isPending}
-          />
+          <fieldset disabled={commitMut.isPending} className="min-w-0">
+            <UploadForm
+              state={state}
+              setState={setState}
+              groups={groupsQ.data ?? []}
+              views={viewsQ.data ?? []}
+              onFileChange={onFileChange}
+              onPreview={() => {
+                setState((s) => ({ ...s, phase: "previewing", error: null }));
+                previewMut.mutate(beginPreview());
+              }}
+              previewing={previewMut.isPending}
+            />
+          </fieldset>
 
-          {state.preview && state.phase !== "previewing" && (
+          {preview && state.phase !== "previewing" && (
             <PreviewPanel
-              preview={state.preview}
+              preview={preview.value}
               decisions={state.decisions}
               setDecisions={(updater) =>
                 setState((s) => ({ ...s, decisions: updater(s.decisions) }))
@@ -380,7 +396,6 @@ interface WindowsDNSState {
   serverId: string;
   groupId: string;
   viewId: string;
-  preview: DNSImportPreview | null;
   decisions: Record<string, DNSImportConflictDecision>;
   result: DNSImportCommitResult | null;
   phase: Phase;
@@ -392,7 +407,6 @@ function emptyWindowsState(): WindowsDNSState {
     serverId: "",
     groupId: "",
     viewId: "",
-    preview: null,
     decisions: {},
     result: null,
     phase: "select",
@@ -418,45 +432,61 @@ function WindowsDNSTab() {
     queryFn: () => dnsImportApi.windowsDNSServers(),
   });
 
+  const settings = {
+    serverId: state.serverId,
+    groupId: state.groupId,
+    viewId: state.viewId,
+  };
+  // #6913 — the preview lasts only while these stay as they were.
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    DNSImportPreview
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () => {
-      if (!state.serverId || !state.groupId) {
+    mutationFn: ({
+      settings: sent,
+    }: PreviewRequest<typeof settings, DNSImportPreview>) => {
+      if (!sent.serverId || !sent.groupId) {
         throw new Error(
           "Pick a Windows DNS server and target server group first",
         );
       }
       return dnsImportApi.windowsDNSPreview({
-        server_id: state.serverId,
-        target_group_id: state.groupId,
-        target_view_id: state.viewId || null,
+        server_id: sent.serverId,
+        target_group_id: sent.groupId,
+        target_view_id: sent.viewId || null,
       });
     },
-    onSuccess: (preview) => {
+    onSuccess: (preview, req) => {
+      if (!req.accept(preview)) {
+        setState((s) => ({ ...s, phase: "select" }));
+        return;
+      }
       const decisions: Record<string, DNSImportConflictDecision> = {};
       for (const c of preview.conflicts) {
         decisions[c.zone_name] = { action: c.action, rename_to: c.rename_to };
       }
       setState((s) => ({
         ...s,
-        preview,
         decisions,
         phase: "ready",
         error: null,
       }));
     },
-    onError: (err: unknown) => {
-      const detail = formatApiError(err);
+    onError: (err: unknown, req) => {
+      const detail = req.current() ? formatApiError(err) : null;
       setState((s) => ({ ...s, phase: "select", error: detail }));
     },
   });
 
   const commitMut = useMutation({
     mutationFn: (apexNsPolicy: DNSImportApexNsPolicy) => {
-      if (!state.preview) throw new Error("Preview the server first");
+      if (!preview) throw new Error("Preview the server first");
       return dnsImportApi.windowsDNSCommit({
-        target_group_id: state.groupId,
-        target_view_id: state.viewId || null,
-        plan: state.preview,
+        target_group_id: preview.settings.groupId,
+        target_view_id: preview.settings.viewId || null,
+        plan: preview.value,
         conflict_actions: state.decisions,
         apex_ns_policy: apexNsPolicy,
       });
@@ -472,9 +502,9 @@ function WindowsDNSTab() {
 
   const conflictByZone = useMemo(() => {
     const m = new Map<string, DNSImportZoneConflict>();
-    for (const c of state.preview?.conflicts ?? []) m.set(c.zone_name, c);
+    for (const c of preview?.value.conflicts ?? []) m.set(c.zone_name, c);
     return m;
-  }, [state.preview]);
+  }, [preview]);
 
   const reset = () => setState(emptyWindowsState());
 
@@ -494,24 +524,26 @@ function WindowsDNSTab() {
         <CommitResultPanel result={state.result} onReset={reset} />
       ) : (
         <>
-          <WindowsDNSPullForm
-            state={state}
-            setState={setState}
-            servers={serversQ.data ?? []}
-            serversLoading={serversQ.isLoading}
-            serversError={serversQ.error}
-            groups={groupsQ.data ?? []}
-            views={viewsQ.data ?? []}
-            onPreview={() => {
-              setState((s) => ({ ...s, phase: "previewing", error: null }));
-              previewMut.mutate();
-            }}
-            previewing={previewMut.isPending}
-          />
+          <fieldset disabled={commitMut.isPending} className="min-w-0">
+            <WindowsDNSPullForm
+              state={state}
+              setState={setState}
+              servers={serversQ.data ?? []}
+              serversLoading={serversQ.isLoading}
+              serversError={serversQ.error}
+              groups={groupsQ.data ?? []}
+              views={viewsQ.data ?? []}
+              onPreview={() => {
+                setState((s) => ({ ...s, phase: "previewing", error: null }));
+                previewMut.mutate(beginPreview());
+              }}
+              previewing={previewMut.isPending}
+            />
+          </fieldset>
 
-          {state.preview && state.phase !== "previewing" && (
+          {preview && state.phase !== "previewing" && (
             <PreviewPanel
-              preview={state.preview}
+              preview={preview.value}
               decisions={state.decisions}
               setDecisions={(updater) =>
                 setState((s) => ({ ...s, decisions: updater(s.decisions) }))
@@ -582,7 +614,6 @@ function WindowsDNSPullForm({
               setState((s) => ({
                 ...s,
                 serverId: e.target.value,
-                preview: null,
                 error: null,
               }))
             }
@@ -717,7 +748,6 @@ interface CloudDNSState {
   serverId: string;
   groupId: string;
   viewId: string;
-  preview: DNSImportPreview | null;
   decisions: Record<string, DNSImportConflictDecision>;
   result: DNSImportCommitResult | null;
   phase: Phase;
@@ -729,7 +759,6 @@ function emptyCloudState(serverId = ""): CloudDNSState {
     serverId,
     groupId: "",
     viewId: "",
-    preview: null,
     decisions: {},
     result: null,
     phase: "select",
@@ -775,45 +804,61 @@ function CloudDNSTab({ initialServerId }: { initialServerId?: string }) {
     [serversQ.data, state.serverId],
   );
 
+  const settings = {
+    serverId: state.serverId,
+    groupId: state.groupId,
+    viewId: state.viewId,
+  };
+  // #6913 — the preview lasts only while these stay as they were.
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    DNSImportPreview
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () => {
-      if (!state.serverId || !state.groupId) {
+    mutationFn: ({
+      settings: sent,
+    }: PreviewRequest<typeof settings, DNSImportPreview>) => {
+      if (!sent.serverId || !sent.groupId) {
         throw new Error(
           "Pick a cloud DNS server and target server group first",
         );
       }
       return dnsImportApi.cloudDNSPreview({
-        server_id: state.serverId,
-        target_group_id: state.groupId,
-        target_view_id: state.viewId || null,
+        server_id: sent.serverId,
+        target_group_id: sent.groupId,
+        target_view_id: sent.viewId || null,
       });
     },
-    onSuccess: (preview) => {
+    onSuccess: (preview, req) => {
+      if (!req.accept(preview)) {
+        setState((s) => ({ ...s, phase: "select" }));
+        return;
+      }
       const decisions: Record<string, DNSImportConflictDecision> = {};
       for (const c of preview.conflicts) {
         decisions[c.zone_name] = { action: c.action, rename_to: c.rename_to };
       }
       setState((s) => ({
         ...s,
-        preview,
         decisions,
         phase: "ready",
         error: null,
       }));
     },
-    onError: (err: unknown) => {
-      const detail = formatApiError(err);
+    onError: (err: unknown, req) => {
+      const detail = req.current() ? formatApiError(err) : null;
       setState((s) => ({ ...s, phase: "select", error: detail }));
     },
   });
 
   const commitMut = useMutation({
     mutationFn: (apexNsPolicy: DNSImportApexNsPolicy) => {
-      if (!state.preview) throw new Error("Preview the server first");
+      if (!preview) throw new Error("Preview the server first");
       return dnsImportApi.cloudDNSCommit({
-        target_group_id: state.groupId,
-        target_view_id: state.viewId || null,
-        plan: state.preview,
+        target_group_id: preview.settings.groupId,
+        target_view_id: preview.settings.viewId || null,
+        plan: preview.value,
         conflict_actions: state.decisions,
         apex_ns_policy: apexNsPolicy,
       });
@@ -829,9 +874,9 @@ function CloudDNSTab({ initialServerId }: { initialServerId?: string }) {
 
   const conflictByZone = useMemo(() => {
     const m = new Map<string, DNSImportZoneConflict>();
-    for (const c of state.preview?.conflicts ?? []) m.set(c.zone_name, c);
+    for (const c of preview?.value.conflicts ?? []) m.set(c.zone_name, c);
     return m;
-  }, [state.preview]);
+  }, [preview]);
 
   const reset = () => setState(emptyCloudState());
 
@@ -851,25 +896,27 @@ function CloudDNSTab({ initialServerId }: { initialServerId?: string }) {
         <CommitResultPanel result={state.result} onReset={reset} />
       ) : (
         <>
-          <CloudDNSPullForm
-            state={state}
-            setState={setState}
-            servers={serversQ.data ?? []}
-            serversLoading={serversQ.isLoading}
-            serversError={serversQ.error}
-            selectedServer={selectedServer}
-            groups={groupsQ.data ?? []}
-            views={viewsQ.data ?? []}
-            onPreview={() => {
-              setState((s) => ({ ...s, phase: "previewing", error: null }));
-              previewMut.mutate();
-            }}
-            previewing={previewMut.isPending}
-          />
+          <fieldset disabled={commitMut.isPending} className="min-w-0">
+            <CloudDNSPullForm
+              state={state}
+              setState={setState}
+              servers={serversQ.data ?? []}
+              serversLoading={serversQ.isLoading}
+              serversError={serversQ.error}
+              selectedServer={selectedServer}
+              groups={groupsQ.data ?? []}
+              views={viewsQ.data ?? []}
+              onPreview={() => {
+                setState((s) => ({ ...s, phase: "previewing", error: null }));
+                previewMut.mutate(beginPreview());
+              }}
+              previewing={previewMut.isPending}
+            />
+          </fieldset>
 
-          {state.preview && state.phase !== "previewing" && (
+          {preview && state.phase !== "previewing" && (
             <PreviewPanel
-              preview={state.preview}
+              preview={preview.value}
               decisions={state.decisions}
               setDecisions={(updater) =>
                 setState((s) => ({ ...s, decisions: updater(s.decisions) }))
@@ -943,7 +990,6 @@ function CloudDNSPullForm({
               setState((s) => ({
                 ...s,
                 serverId: e.target.value,
-                preview: null,
                 error: null,
               }))
             }
@@ -1073,7 +1119,6 @@ interface PowerDNSState {
   serverName: string;
   groupId: string;
   viewId: string;
-  preview: DNSImportPreview | null;
   decisions: Record<string, DNSImportConflictDecision>;
   result: DNSImportCommitResult | null;
   phase: Phase;
@@ -1087,7 +1132,6 @@ function emptyPowerDNSState(): PowerDNSState {
     serverName: "localhost",
     groupId: "",
     viewId: "",
-    preview: null,
     decisions: {},
     result: null,
     phase: "select",
@@ -1134,47 +1178,65 @@ function PowerDNSTab() {
     onError: (err: unknown) => setTest({ error: formatApiError(err) }),
   });
 
+  const settings = {
+    apiUrl: state.apiUrl,
+    apiKey: state.apiKey,
+    serverName: state.serverName,
+    groupId: state.groupId,
+    viewId: state.viewId,
+  };
+  // #6913 — the preview lasts only while these stay as they were.
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    DNSImportPreview
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () => {
-      if (!state.apiUrl || !state.apiKey || !state.groupId) {
+    mutationFn: ({
+      settings: sent,
+    }: PreviewRequest<typeof settings, DNSImportPreview>) => {
+      if (!sent.apiUrl || !sent.apiKey || !sent.groupId) {
         throw new Error(
           "Provide an API URL, API key, and target server group first",
         );
       }
       return dnsImportApi.powerDNSPreview({
-        api_url: state.apiUrl,
-        api_key: state.apiKey,
-        server_name: state.serverName || "localhost",
-        target_group_id: state.groupId,
-        target_view_id: state.viewId || null,
+        api_url: sent.apiUrl,
+        api_key: sent.apiKey,
+        server_name: sent.serverName || "localhost",
+        target_group_id: sent.groupId,
+        target_view_id: sent.viewId || null,
       });
     },
-    onSuccess: (preview) => {
+    onSuccess: (preview, req) => {
+      if (!req.accept(preview)) {
+        setState((s) => ({ ...s, phase: "select" }));
+        return;
+      }
       const decisions: Record<string, DNSImportConflictDecision> = {};
       for (const c of preview.conflicts) {
         decisions[c.zone_name] = { action: c.action, rename_to: c.rename_to };
       }
       setState((s) => ({
         ...s,
-        preview,
         decisions,
         phase: "ready",
         error: null,
       }));
     },
-    onError: (err: unknown) => {
-      const detail = formatApiError(err);
+    onError: (err: unknown, req) => {
+      const detail = req.current() ? formatApiError(err) : null;
       setState((s) => ({ ...s, phase: "select", error: detail }));
     },
   });
 
   const commitMut = useMutation({
     mutationFn: (apexNsPolicy: DNSImportApexNsPolicy) => {
-      if (!state.preview) throw new Error("Preview the server first");
+      if (!preview) throw new Error("Preview the server first");
       return dnsImportApi.powerDNSCommit({
-        target_group_id: state.groupId,
-        target_view_id: state.viewId || null,
-        plan: state.preview,
+        target_group_id: preview.settings.groupId,
+        target_view_id: preview.settings.viewId || null,
+        plan: preview.value,
         conflict_actions: state.decisions,
         apex_ns_policy: apexNsPolicy,
       });
@@ -1190,9 +1252,9 @@ function PowerDNSTab() {
 
   const conflictByZone = useMemo(() => {
     const m = new Map<string, DNSImportZoneConflict>();
-    for (const c of state.preview?.conflicts ?? []) m.set(c.zone_name, c);
+    for (const c of preview?.value.conflicts ?? []) m.set(c.zone_name, c);
     return m;
-  }, [state.preview]);
+  }, [preview]);
 
   const reset = () => setState(emptyPowerDNSState());
 
@@ -1212,25 +1274,27 @@ function PowerDNSTab() {
         <CommitResultPanel result={state.result} onReset={reset} />
       ) : (
         <>
-          <PowerDNSPullForm
-            state={state}
-            setState={setState}
-            groups={groupsQ.data ?? []}
-            views={viewsQ.data ?? []}
-            testInfo={test?.info}
-            onTest={() => testMut.mutate()}
-            testing={testMut.isPending}
-            onPreview={() => {
-              if (test?.error) setTest(null); // a failed test's message goes too
-              setState((s) => ({ ...s, phase: "previewing", error: null }));
-              previewMut.mutate();
-            }}
-            previewing={previewMut.isPending}
-          />
+          <fieldset disabled={commitMut.isPending} className="min-w-0">
+            <PowerDNSPullForm
+              state={state}
+              setState={setState}
+              groups={groupsQ.data ?? []}
+              views={viewsQ.data ?? []}
+              testInfo={test?.info}
+              onTest={() => testMut.mutate()}
+              testing={testMut.isPending}
+              onPreview={() => {
+                if (test?.error) setTest(null); // a failed test's message goes too
+                setState((s) => ({ ...s, phase: "previewing", error: null }));
+                previewMut.mutate(beginPreview());
+              }}
+              previewing={previewMut.isPending}
+            />
+          </fieldset>
 
-          {state.preview && state.phase !== "previewing" && (
+          {preview && state.phase !== "previewing" && (
             <PreviewPanel
-              preview={state.preview}
+              preview={preview.value}
               decisions={state.decisions}
               setDecisions={(updater) =>
                 setState((s) => ({ ...s, decisions: updater(s.decisions) }))
@@ -1458,7 +1522,6 @@ interface TechnitiumState {
   apiToken: string;
   groupId: string;
   viewId: string;
-  preview: DNSImportPreview | null;
   decisions: Record<string, DNSImportConflictDecision>;
   result: DNSImportCommitResult | null;
   phase: Phase;
@@ -1471,7 +1534,6 @@ function emptyTechnitiumState(): TechnitiumState {
     apiToken: "",
     groupId: "",
     viewId: "",
-    preview: null,
     decisions: {},
     result: null,
     phase: "select",
@@ -1517,46 +1579,63 @@ function TechnitiumTab() {
     onError: (err: unknown) => setTest({ error: formatApiError(err) }),
   });
 
+  const settings = {
+    apiUrl: state.apiUrl,
+    apiToken: state.apiToken,
+    groupId: state.groupId,
+    viewId: state.viewId,
+  };
+  // #6913 — the preview lasts only while these stay as they were.
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    DNSImportPreview
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () => {
-      if (!state.apiUrl || !state.apiToken || !state.groupId) {
+    mutationFn: ({
+      settings: sent,
+    }: PreviewRequest<typeof settings, DNSImportPreview>) => {
+      if (!sent.apiUrl || !sent.apiToken || !sent.groupId) {
         throw new Error(
           "Provide an API URL, API key, and target server group first",
         );
       }
       return dnsImportApi.technitiumPreview({
-        api_url: state.apiUrl,
-        api_token: state.apiToken,
-        target_group_id: state.groupId,
-        target_view_id: state.viewId || null,
+        api_url: sent.apiUrl,
+        api_token: sent.apiToken,
+        target_group_id: sent.groupId,
+        target_view_id: sent.viewId || null,
       });
     },
-    onSuccess: (preview) => {
+    onSuccess: (preview, req) => {
+      if (!req.accept(preview)) {
+        setState((s) => ({ ...s, phase: "select" }));
+        return;
+      }
       const decisions: Record<string, DNSImportConflictDecision> = {};
       for (const c of preview.conflicts) {
         decisions[c.zone_name] = { action: c.action, rename_to: c.rename_to };
       }
       setState((s) => ({
         ...s,
-        preview,
         decisions,
         phase: "ready",
         error: null,
       }));
     },
-    onError: (err: unknown) => {
-      const detail = formatApiError(err);
+    onError: (err: unknown, req) => {
+      const detail = req.current() ? formatApiError(err) : null;
       setState((s) => ({ ...s, phase: "select", error: detail }));
     },
   });
 
   const commitMut = useMutation({
     mutationFn: (apexNsPolicy: DNSImportApexNsPolicy) => {
-      if (!state.preview) throw new Error("Preview the server first");
+      if (!preview) throw new Error("Preview the server first");
       return dnsImportApi.technitiumCommit({
-        target_group_id: state.groupId,
-        target_view_id: state.viewId || null,
-        plan: state.preview,
+        target_group_id: preview.settings.groupId,
+        target_view_id: preview.settings.viewId || null,
+        plan: preview.value,
         conflict_actions: state.decisions,
         apex_ns_policy: apexNsPolicy,
       });
@@ -1572,9 +1651,9 @@ function TechnitiumTab() {
 
   const conflictByZone = useMemo(() => {
     const m = new Map<string, DNSImportZoneConflict>();
-    for (const c of state.preview?.conflicts ?? []) m.set(c.zone_name, c);
+    for (const c of preview?.value.conflicts ?? []) m.set(c.zone_name, c);
     return m;
-  }, [state.preview]);
+  }, [preview]);
 
   const reset = () => setState(emptyTechnitiumState());
 
@@ -1594,25 +1673,27 @@ function TechnitiumTab() {
         <CommitResultPanel result={state.result} onReset={reset} />
       ) : (
         <>
-          <TechnitiumPullForm
-            state={state}
-            setState={setState}
-            groups={groupsQ.data ?? []}
-            views={viewsQ.data ?? []}
-            testInfo={test?.info}
-            onTest={() => testMut.mutate()}
-            testing={testMut.isPending}
-            onPreview={() => {
-              if (test?.error) setTest(null); // a failed test's message goes too
-              setState((s) => ({ ...s, phase: "previewing", error: null }));
-              previewMut.mutate();
-            }}
-            previewing={previewMut.isPending}
-          />
+          <fieldset disabled={commitMut.isPending} className="min-w-0">
+            <TechnitiumPullForm
+              state={state}
+              setState={setState}
+              groups={groupsQ.data ?? []}
+              views={viewsQ.data ?? []}
+              testInfo={test?.info}
+              onTest={() => testMut.mutate()}
+              testing={testMut.isPending}
+              onPreview={() => {
+                if (test?.error) setTest(null); // a failed test's message goes too
+                setState((s) => ({ ...s, phase: "previewing", error: null }));
+                previewMut.mutate(beginPreview());
+              }}
+              previewing={previewMut.isPending}
+            />
+          </fieldset>
 
-          {state.preview && state.phase !== "previewing" && (
+          {preview && state.phase !== "previewing" && (
             <PreviewPanel
-              preview={state.preview}
+              preview={preview.value}
               decisions={state.decisions}
               setDecisions={(updater) =>
                 setState((s) => ({ ...s, decisions: updater(s.decisions) }))

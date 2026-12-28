@@ -44,6 +44,7 @@ import {
   type DHCPServer,
   type DNSServer,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { cn } from "@/lib/utils";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
@@ -1861,7 +1862,7 @@ function SwitchResultPanel({ result }: { result: CutoverSwitchResult }) {
   );
 }
 
-function DnsCutoverCard({
+export function DnsCutoverCard({
   planId,
   item,
 }: {
@@ -1870,7 +1871,11 @@ function DnsCutoverCard({
 }) {
   const qc = useQueryClient();
   const [targetTtl, setTargetTtl] = useState(300);
-  const [preview, setPreview] = useState<CutoverTTLPreflightPlan | null>(null);
+  // #6913 — the preview lasts only while the target TTL stays as it was.
+  const [preview, beginPreview, dropPreview] = usePreviewResult<
+    { targetTtl: number },
+    CutoverTTLPreflightPlan
+  >({ targetTtl });
   const [committed, setCommitted] = useState<CutoverTTLPreflightPlan | null>(
     null,
   );
@@ -1881,14 +1886,18 @@ function DnsCutoverCard({
     qc.invalidateQueries({ queryKey: ["cutover", "plan", planId] });
 
   const previewMut = useMutation({
-    mutationFn: () => cutoverApi.previewTtl(planId, item.id, targetTtl),
-    onSuccess: (plan) => {
+    mutationFn: (
+      req: PreviewRequest<{ targetTtl: number }, CutoverTTLPreflightPlan>,
+    ) => cutoverApi.previewTtl(planId, item.id, req.settings.targetTtl),
+    onSuccess: (plan, req) => {
+      if (!req.accept(plan)) return;
       setError(null);
       setCommitted(null);
       setRestored(null);
-      setPreview(plan);
     },
-    onError: (err: unknown) => setError(extractError(err)),
+    onError: (err: unknown, req) => {
+      if (req.current()) setError(extractError(err));
+    },
   });
 
   const commitMut = useMutation({
@@ -1906,7 +1915,7 @@ function DnsCutoverCard({
     mutationFn: () => cutoverApi.restoreTtl(planId, item.id),
     onSuccess: (res) => {
       setError(null);
-      setPreview(null);
+      dropPreview();
       setCommitted(null);
       setRestored(res.records_restored);
       invalidate();
@@ -1914,7 +1923,7 @@ function DnsCutoverCard({
     onError: (err: unknown) => setError(extractError(err)),
   });
 
-  const shown = committed ?? preview;
+  const shown = committed ?? preview?.value;
 
   return (
     <div className="rounded-md border bg-muted/20 p-4">
@@ -1951,7 +1960,7 @@ function DnsCutoverCard({
                 iconClassName={
                   previewMut.isPending ? "animate-spin" : undefined
                 }
-                onClick={() => previewMut.mutate()}
+                onClick={() => previewMut.mutate(beginPreview())}
                 disabled={previewMut.isPending}
               >
                 Preview

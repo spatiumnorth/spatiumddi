@@ -179,6 +179,7 @@ import {
   syncJobToGroupResult,
   type ResolverPreset,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { WarningNotes } from "@/components/ui/warning-notes";
 import { readWholeNumber } from "@/lib/wholeNumber";
 import {
@@ -893,7 +894,7 @@ function _utcTimestampSuffix(): string {
 
 // ── Import Zone Modal ────────────────────────────────────────────────────────
 
-function ImportZoneModal({
+export function ImportZoneModal({
   groupId,
   zone,
   onClose,
@@ -907,7 +908,6 @@ function ImportZoneModal({
   const [strategy, setStrategy] = useState<"merge" | "replace" | "append">(
     "merge",
   );
-  const [preview, setPreview] = useState<DNSImportPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [zoneWarning, setZoneWarning] = useState("");
   // #6491 — saved, but the group's DNS provider did not take it.
@@ -920,37 +920,43 @@ function ImportZoneModal({
   });
   const hasViews = (views?.length ?? 0) > 0;
 
+  // #6913 — the preview lasts only while the file text and the strategy stay
+  // as they were.
+  const settings = {
+    zone_file: zoneFile,
+    zone_name: zone.name,
+    conflict_strategy: strategy,
+  };
+  const [previewed, beginPreview, dropPreview] = usePreviewResult<
+    typeof settings,
+    DNSImportPreview
+  >(settings);
+  const preview = previewed?.value ?? null;
+
   const previewMut = useMutation({
-    mutationFn: () =>
-      dnsApi.importZonePreview(groupId, zone.id, {
-        zone_file: zoneFile,
-        zone_name: zone.name,
-        conflict_strategy: strategy,
-      }),
-    onSuccess: (data) => {
-      setPreview(data);
-      setError(null);
+    mutationFn: (req: PreviewRequest<typeof settings, DNSImportPreview>) =>
+      dnsApi.importZonePreview(groupId, zone.id, req.settings),
+    onSuccess: (data, req) => {
+      if (req.accept(data)) setError(null);
     },
-    onError: (err: ApiError) => {
-      setPreview(null);
-      setError(formatApiError(err, "Failed to parse zone file"));
+    onError: (err: ApiError, req) => {
+      if (req.current())
+        setError(formatApiError(err, "Failed to parse zone file"));
     },
   });
 
   const commitMut = useMutation({
-    mutationFn: () =>
-      dnsApi.importZoneCommit(groupId, zone.id, {
-        zone_file: zoneFile,
-        zone_name: zone.name,
-        conflict_strategy: strategy,
-      }),
+    mutationFn: () => {
+      if (!previewed) throw new Error("Preview the file first");
+      return dnsApi.importZoneCommit(groupId, zone.id, previewed.settings);
+    },
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });
       if (res.zone_warning || res.provider_warning) {
         setZoneWarning(res.zone_warning ?? "");
         setProviderWarning(res.provider_warning ?? "");
-        setPreview(null);
+        dropPreview();
         return;
       }
       onClose();
@@ -965,7 +971,6 @@ function ImportZoneModal({
     if (!file) return;
     const text = await file.text();
     setZoneFile(text);
-    setPreview(null);
   };
 
   const renderChanges = (
@@ -1017,10 +1022,7 @@ function ImportZoneModal({
             className={`${inputCls} font-mono text-xs`}
             rows={8}
             value={zoneFile}
-            onChange={(e) => {
-              setZoneFile(e.target.value);
-              setPreview(null);
-            }}
+            onChange={(e) => setZoneFile(e.target.value)}
             placeholder="$ORIGIN example.com.&#10;$TTL 3600&#10;@ IN SOA ns1 hostmaster ( 1 86400 7200 3600000 3600 )"
           />
         </Field>
@@ -1029,10 +1031,9 @@ function ImportZoneModal({
           <select
             className={inputCls}
             value={strategy}
-            onChange={(e) => {
-              setStrategy(e.target.value as "merge" | "replace" | "append");
-              setPreview(null);
-            }}
+            onChange={(e) =>
+              setStrategy(e.target.value as "merge" | "replace" | "append")
+            }
           >
             <option value="merge">
               Merge — add new, update changed, keep existing
@@ -1111,7 +1112,7 @@ function ImportZoneModal({
             Cancel
           </button>
           <button
-            onClick={() => previewMut.mutate()}
+            onClick={() => previewMut.mutate(beginPreview())}
             disabled={!zoneFile || previewMut.isPending}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
           >

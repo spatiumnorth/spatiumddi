@@ -37,6 +37,7 @@ import {
   formatApiError,
   versionApi,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
@@ -1475,8 +1476,6 @@ function AcmeIssueModal({
   const [allowManual, setAllowManual] = useState(false);
   // #6426 — only on when asked for.
   const [useForWebUi, setUseForWebUi] = useState(false);
-  // Per-domain dns-01 solvability preview (populated by the Check button).
-  const [preview, setPreview] = useState<ACMEDomainResolution[] | null>(null);
 
   // Hydrate the account form once the existing row loads.
   const account = accountQuery.data ?? null;
@@ -1546,24 +1545,36 @@ function AcmeIssueModal({
     onError: (err) => setError(extractError(err)),
   });
 
-  const previewMut = useMutation({
-    mutationFn: applianceAcmeApi.preview,
-    onSuccess: (rows) => setPreview(rows),
-    onError: (err) => setError(extractError(err)),
-  });
-
   const domainList = domains
     .split(/[\n,]/)
     .map((d) => d.trim())
     .filter(Boolean);
 
-  const accountConfigured = account !== null;
+  // Per-domain dns-01 solvability preview (populated by the Check button).
+  // It lasts only while the domains and the challenge type stay as they were,
+  // so the table can't lie about a list the operator has since edited (#6913).
+  const [previewed, beginPreview] = usePreviewResult<
+    { domains: string[]; challengeType: string },
+    ACMEDomainResolution[]
+  >({ domains: domainList, challengeType });
+  const preview = previewed?.value ?? null;
 
-  // Drop a stale preview whenever the domains or challenge type change so
-  // the table can't lie about a list the operator has since edited.
-  useEffect(() => {
-    setPreview(null);
-  }, [domains, challengeType]);
+  const previewMut = useMutation({
+    mutationFn: (
+      req: PreviewRequest<
+        { domains: string[]; challengeType: string },
+        ACMEDomainResolution[]
+      >,
+    ) => applianceAcmeApi.preview(req.settings.domains),
+    onSuccess: (rows, req) => {
+      req.accept(rows);
+    },
+    onError: (err, req) => {
+      if (req.current()) setError(extractError(err));
+    },
+  });
+
+  const accountConfigured = account !== null;
 
   // dns-01 gating: if any previewed domain is unmanaged and the operator
   // hasn't opted into manual TXT, block submit until they do.
@@ -1833,7 +1844,7 @@ function AcmeIssueModal({
                     type="button"
                     onClick={() => {
                       setError(null);
-                      previewMut.mutate(domainList);
+                      previewMut.mutate(beginPreview());
                     }}
                     disabled={domainList.length === 0 || previewMut.isPending}
                     className="inline-flex items-center gap-1.5 rounded-md border bg-background px-2.5 py-1.5 text-xs hover:bg-accent disabled:opacity-50"

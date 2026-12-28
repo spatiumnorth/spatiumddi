@@ -20,6 +20,7 @@ import {
 } from "@/lib/api";
 import { WarningNotes } from "@/components/ui/warning-notes";
 import { cn } from "@/lib/utils";
+import { usePreviewResult } from "@/lib/previewResult";
 import { permissionGate } from "@/hooks/usePermissions";
 import { HeaderMenu, type HeaderMenuItem } from "@/components/ui/header-menu";
 import {
@@ -46,9 +47,9 @@ export function ImportModal({
     defaultSpaceId ?? spaces[0]?.id ?? "",
   );
   const [strategy, setStrategy] = useState<ImportStrategy>("fail");
-  const [preview, setPreview] = useState<ImportPreviewResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [committing, setCommitting] = useState(false);
   const [committed, setCommitted] = useState<{
     created: number;
     updated: number;
@@ -61,32 +62,39 @@ export function ImportModal({
   const { dialogProps, titleProps, dialogStyle, dragHandleProps } =
     useModalDialog(onClose);
 
+  const settings = { file, spaceId, strategy };
+  // #6913 — the preview lasts only while these stay as they were.
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    ImportPreviewResponse
+  >(settings);
+
   async function handlePreview() {
     if (!file || !spaceId) return;
+    const req = beginPreview();
     setBusy(true);
     setError(null);
-    setPreview(null);
     try {
-      const result = await ipamIoApi.preview(file, {
-        space_id: spaceId,
-        strategy,
-      });
-      setPreview(result);
+      req.accept(
+        await ipamIoApi.preview(file, { space_id: spaceId, strategy }),
+      );
     } catch (e) {
-      setError(formatApiError(e, "Preview failed"));
+      if (req.current()) setError(formatApiError(e, "Preview failed"));
     } finally {
       setBusy(false);
     }
   }
 
   async function handleCommit() {
-    if (!file || !spaceId) return;
+    if (!preview) return;
+    const sent = preview.settings;
     setBusy(true);
+    setCommitting(true);
     setError(null);
     try {
-      const result = await ipamIoApi.commit(file, {
-        space_id: spaceId,
-        strategy,
+      const result = await ipamIoApi.commit(sent.file!, {
+        space_id: sent.spaceId,
+        strategy: sent.strategy,
       });
       setCommitted({
         created: result.created_subnets,
@@ -101,6 +109,7 @@ export function ImportModal({
       setError(formatApiError(e, "Import failed"));
     } finally {
       setBusy(false);
+      setCommitting(false);
     }
   }
 
@@ -161,7 +170,7 @@ export function ImportModal({
               <WarningNotes notes={committed.dnsWarnings} className="mt-3" />
             </div>
           ) : (
-            <>
+            <fieldset disabled={committing} className="min-w-0 space-y-4">
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label
@@ -218,7 +227,6 @@ export function ImportModal({
                   accept=".csv,.json,.xlsx,text/csv,application/json"
                   onChange={(e) => {
                     setFile(e.target.files?.[0] ?? null);
-                    setPreview(null);
                   }}
                   className="w-full text-sm"
                 />
@@ -231,8 +239,8 @@ export function ImportModal({
                 </FormError>
               )}
 
-              {preview && <PreviewTable preview={preview} />}
-            </>
+              {preview && <PreviewTable preview={preview.value} />}
+            </fieldset>
           )}
         </div>
 
@@ -253,7 +261,7 @@ export function ImportModal({
                 {busy ? "Working…" : "Preview"}
               </button>
               <button
-                disabled={!preview || busy || preview.summary.errors > 0}
+                disabled={!preview || busy || preview.value.summary.errors > 0}
                 onClick={handleCommit}
                 className="rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
               >
@@ -470,41 +478,51 @@ export function AddressImportModal({
 }) {
   const [file, setFile] = useState<File | null>(null);
   const [strategy, setStrategy] = useState<ImportStrategy>("fail");
-  const [preview, setPreview] = useState<ImportPreviewResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [committing, setCommitting] = useState(false);
   const [committed, setCommitted] =
     useState<AddressImportCommitResponse | null>(null);
 
   const { dialogProps, titleProps, dialogStyle, dragHandleProps } =
     useModalDialog(onClose);
 
+  const settings = { file, strategy };
+  // #6913 — the preview lasts only while these stay as they were.
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    ImportPreviewResponse
+  >(settings);
+
   async function handlePreview() {
     if (!file) return;
+    const req = beginPreview();
     setBusy(true);
     setError(null);
-    setPreview(null);
     try {
-      const result = await ipamIoApi.previewAddresses(file, {
-        subnet_id: subnet.id,
-        strategy,
-      });
-      setPreview(result);
+      req.accept(
+        await ipamIoApi.previewAddresses(file, {
+          subnet_id: subnet.id,
+          strategy,
+        }),
+      );
     } catch (e) {
-      setError(formatApiError(e, "Preview failed"));
+      if (req.current()) setError(formatApiError(e, "Preview failed"));
     } finally {
       setBusy(false);
     }
   }
 
   async function handleCommit() {
-    if (!file) return;
+    if (!preview) return;
+    const sent = preview.settings;
     setBusy(true);
+    setCommitting(true);
     setError(null);
     try {
-      const result = await ipamIoApi.commitAddresses(file, {
+      const result = await ipamIoApi.commitAddresses(sent.file!, {
         subnet_id: subnet.id,
-        strategy,
+        strategy: sent.strategy,
       });
       setCommitted(result);
       onCommitted();
@@ -512,6 +530,7 @@ export function AddressImportModal({
       setError(formatApiError(e, "Import failed"));
     } finally {
       setBusy(false);
+      setCommitting(false);
     }
   }
 
@@ -588,7 +607,7 @@ export function AddressImportModal({
               </ul>
             </div>
           ) : (
-            <>
+            <fieldset disabled={committing} className="min-w-0 space-y-4">
               <div className="rounded border bg-muted/30 p-3 text-xs text-muted-foreground">
                 <p className="mb-1 font-medium text-foreground">
                   Expected columns
@@ -639,7 +658,6 @@ export function AddressImportModal({
                   accept=".csv,.json,.xlsx,text/csv,application/json"
                   onChange={(e) => {
                     setFile(e.target.files?.[0] ?? null);
-                    setPreview(null);
                   }}
                   className="w-full text-sm"
                 />
@@ -652,8 +670,8 @@ export function AddressImportModal({
                 </FormError>
               )}
 
-              {preview && <PreviewTable preview={preview} />}
-            </>
+              {preview && <PreviewTable preview={preview.value} />}
+            </fieldset>
           )}
         </div>
 
@@ -674,7 +692,7 @@ export function AddressImportModal({
                 {busy ? "Working…" : "Preview"}
               </button>
               <button
-                disabled={!preview || busy || preview.summary.errors > 0}
+                disabled={!preview || busy || preview.value.summary.errors > 0}
                 onClick={handleCommit}
                 className="rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
               >

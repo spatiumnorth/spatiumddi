@@ -36,6 +36,7 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { useTestResult } from "@/lib/testResult";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 
 // NetBox is a single live-API source (test-connection → preview → commit),
 // so there's no tab bar — just a full-page three-phase flow. Clones the
@@ -170,7 +171,23 @@ function extractError(err: unknown): string {
 }
 
 export function NetBoxImportPage() {
-  const [state, setState] = useState<NetBoxState>(emptyState());
+  const [fields, setState] = useState<NetBoxState>(emptyState());
+  // #6913 — the preview lasts only while everything it was pulled with stays
+  // as it was. It is not part of `fields`; `state` puts the two together.
+  const settings = {
+    baseUrl: fields.baseUrl,
+    token: fields.token,
+    verifyTls: fields.verifyTls,
+    spaceStrategy: fields.spaceStrategy,
+    targetSpaceId:
+      fields.spaceStrategy === "single" ? fields.targetSpaceId : "",
+    filters: cleanFilters(fields.filters),
+  };
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    NetBoxImportPreview
+  >(settings);
+  const state: NetBoxState = { ...fields, preview: preview?.value ?? null };
   const [confirmOpen, setConfirmOpen] = useState(false);
 
   const spacesQ = useQuery({
@@ -204,27 +221,31 @@ export function NetBoxImportPage() {
   });
 
   const previewMut = useMutation({
-    mutationFn: () => {
-      if (!state.baseUrl || !state.token) {
+    mutationFn: ({
+      settings: sent,
+    }: PreviewRequest<typeof settings, NetBoxImportPreview>) => {
+      if (!sent.baseUrl || !sent.token) {
         throw new Error("Provide a NetBox base URL and API token first");
       }
-      if (state.spaceStrategy === "single" && !state.targetSpaceId) {
+      if (sent.spaceStrategy === "single" && !sent.targetSpaceId) {
         throw new Error(
           "Pick a target IP space when collapsing into a single space",
         );
       }
-      const filters = cleanFilters(state.filters);
       return netboxImportApi.preview({
-        base_url: state.baseUrl,
-        token: state.token,
-        verify_tls: state.verifyTls,
-        space_strategy: state.spaceStrategy,
-        target_space_id:
-          state.spaceStrategy === "single" ? state.targetSpaceId : null,
-        filters,
+        base_url: sent.baseUrl,
+        token: sent.token,
+        verify_tls: sent.verifyTls,
+        space_strategy: sent.spaceStrategy,
+        target_space_id: sent.targetSpaceId || null,
+        filters: sent.filters,
       });
     },
-    onSuccess: (preview) => {
+    onSuccess: (preview, req) => {
+      if (!req.accept(preview)) {
+        setState((s) => ({ ...s, phase: "select" }));
+        return;
+      }
       // Seed conflict decisions from whatever the server suggested
       // (defaults to "skip"). Operator edits per-row before commit.
       const decisions: Record<string, NetBoxImportConflictDecision> = {};
@@ -233,26 +254,25 @@ export function NetBoxImportPage() {
       }
       setState((s) => ({
         ...s,
-        preview,
         decisions,
         phase: "ready",
         error: null,
       }));
     },
-    onError: (err: unknown) => {
-      setState((s) => ({ ...s, phase: "select", error: extractError(err) }));
+    onError: (err: unknown, req) => {
+      const error = req.current() ? extractError(err) : null;
+      setState((s) => ({ ...s, phase: "select", error }));
     },
   });
 
   const commitMut = useMutation({
     mutationFn: () => {
-      if (!state.preview) throw new Error("Preview the NetBox install first");
+      if (!preview) throw new Error("Preview the NetBox install first");
       return netboxImportApi.commit({
-        plan: state.preview,
+        plan: preview.value,
         conflict_actions: state.decisions,
-        space_strategy: state.spaceStrategy,
-        target_space_id:
-          state.spaceStrategy === "single" ? state.targetSpaceId : null,
+        space_strategy: preview.settings.spaceStrategy,
+        target_space_id: preview.settings.targetSpaceId || null,
       });
     },
     onSuccess: (result) => {
@@ -317,21 +337,27 @@ export function NetBoxImportPage() {
             <CommitResultPanel result={state.result} onReset={reset} />
           ) : (
             <>
-              <ConnectForm
-                state={state}
-                setState={setState}
-                spaces={spacesQ.data ?? []}
-                spacesLoading={spacesQ.isLoading}
-                testInfo={test?.info}
-                onTest={() => testMut.mutate()}
-                testing={testMut.isPending}
-                onPreview={() => {
-                  if (test?.error) setTest(null); // a failed test's message goes too
-                  setState((s) => ({ ...s, phase: "previewing", error: null }));
-                  previewMut.mutate();
-                }}
-                previewing={previewMut.isPending}
-              />
+              <fieldset disabled={commitMut.isPending} className="min-w-0">
+                <ConnectForm
+                  state={state}
+                  setState={setState}
+                  spaces={spacesQ.data ?? []}
+                  spacesLoading={spacesQ.isLoading}
+                  testInfo={test?.info}
+                  onTest={() => testMut.mutate()}
+                  testing={testMut.isPending}
+                  onPreview={() => {
+                    if (test?.error) setTest(null); // a failed test's message goes too
+                    setState((s) => ({
+                      ...s,
+                      phase: "previewing",
+                      error: null,
+                    }));
+                    previewMut.mutate(beginPreview());
+                  }}
+                  previewing={previewMut.isPending}
+                />
+              </fieldset>
 
               {state.preview && state.phase !== "previewing" && (
                 <PreviewPanel
@@ -558,7 +584,6 @@ function ConnectForm({
                     setState((s) => ({
                       ...s,
                       spaceStrategy: "per_vrf",
-                      preview: null,
                     }))
                   }
                   className="mt-0.5 h-4 w-4"
@@ -582,7 +607,6 @@ function ConnectForm({
                     setState((s) => ({
                       ...s,
                       spaceStrategy: "single",
-                      preview: null,
                     }))
                   }
                   className="mt-0.5 h-4 w-4"
@@ -614,7 +638,6 @@ function ConnectForm({
                   setState((s) => ({
                     ...s,
                     targetSpaceId: e.target.value,
-                    preview: null,
                   }))
                 }
                 disabled={spacesLoading}
