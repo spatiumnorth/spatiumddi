@@ -71,18 +71,21 @@ def _ddns_log() -> Iterator[list[dict[str, Any]]]:
 
 async def _published(estate: Estate) -> list[str]:  # noqa: F811
     """The names of the forward zone. Every one of them has its PTR and is
-    queued once for every server of the group, under the serial its zone has."""
+    queued once for every server of the group, under the serial its zone has.
+    A server that is being removed gets none any more."""
     async with _TestSessionLocal() as db:
         records = list(await db.scalars(select(DNSRecord).where(DNSRecord.deleted_at.is_(None))))
-        servers = set(
-            await db.scalars(select(DNSServer.id).where(DNSServer.group_id == estate.group_id))
-        )
+        in_group = select(DNSServer.id).where(DNSServer.group_id == estate.group_id)
+        servers = set(await db.scalars(in_group.where(DNSServer.removing_at.is_(None))))
+        going = set(await db.scalars(in_group.where(DNSServer.removing_at.is_not(None))))
         serials = dict((await db.execute(select(DNSZone.id, DNSZone.last_serial))).tuples().all())
         ops = list(await db.scalars(select(DNSRecordOp).where(DNSRecordOp.op != "delete")))
     names = sorted(r.name for r in records if r.record_type == "A")
     targets = sorted(r.value.split(".")[0] for r in records if r.record_type == "PTR")
     assert targets == names
-    queued = Counter((op.server_id, op.zone_id, op.record["name"]) for op in ops)
+    queued = Counter(
+        (op.server_id, op.zone_id, op.record["name"]) for op in ops if op.server_id not in going
+    )
     assert queued == Counter({(s, r.zone_id, r.name): 1 for s in servers for r in records})
     assert all(op.target_serial == serials[op.zone_id] for op in ops)
     return names
@@ -293,3 +296,35 @@ async def test_a_report_that_loses_a_deadlock_to_a_delete_costs_no_name(
     assert [line["event"] for line in said] == ["dhcp_agent_lease_ddns_chunk_again"] * 2
     assert "deadlock detected" in said[0]["error"]
     assert "violates foreign key constraint" in said[1]["error"]
+
+
+@pytest.mark.asyncio
+async def test_an_appliance_with_two_dns_servers_is_deleted_beside_a_report(
+    estate: Estate, runs: Counter[str], db_session: AsyncSession  # noqa: F811
+) -> None:
+    """An appliance has two when its server was renamed and its agent then came
+    back with a new id. The report has queued an op for the primary, and waits
+    for the next server, when the delete comes to the two rows. A delete that
+    needs them ``FOR UPDATE`` and has the other one by then is in a cycle with
+    the report. To mark them for the worker needs less (#6943)."""
+    for server_id in (estate.low, estate.high):
+        # One after the other: a table scan finds the primary last.
+        await db_session.execute(
+            update(DNSServer)
+            .where(DNSServer.id == server_id)
+            .values(appliance_id=estate.appliance_id)
+        )
+        await db_session.commit()
+    async with _TestSessionLocal() as slow_commit:
+        await slow_commit.execute(
+            select(DNSServer.id).where(DNSServer.id == estate.mid).with_for_update()
+        )
+        report = asyncio.ensure_future(_report(estate))
+        await _until_waiting(1, [report])
+        gone = asyncio.ensure_future(estate.delete_appliance()())
+        await _until_waiting(2, [report, gone])
+        await slow_commit.rollback()
+        answers = await asyncio.wait_for(asyncio.gather(report, gone), _STEP)
+    assert [answer.status_code for answer in answers] == [200, 200]
+    assert await _published(estate) == _NAMES
+    assert runs == Counter(_NAMES)

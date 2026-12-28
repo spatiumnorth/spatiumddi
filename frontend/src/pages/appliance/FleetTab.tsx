@@ -1870,9 +1870,17 @@ export function FleetTab({
                         </li>
                       ))}
                     </ul>
+                    {dependentsQuery.data.dns.length > 0 && (
+                      <p className="mt-2 text-[11px] text-muted-foreground">
+                        A DNS server with a large query log stays listed as
+                        “Removing…” for some minutes. The logged queries are
+                        kept.
+                      </p>
+                    )}
                     <p className="mt-2 text-[11px] text-muted-foreground">
                       Re-authorize re-creates these on the supervisor's next
-                      heartbeat — data on the appliance itself isn't lost.
+                      heartbeat, a DNS server once its old row is gone. Data on
+                      the appliance itself isn't lost.
                     </p>
                   </div>
                 )}

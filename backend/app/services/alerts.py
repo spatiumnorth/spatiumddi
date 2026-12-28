@@ -88,6 +88,7 @@ from app.services.bgp.hijack_monitor import (
     expected_origin_set,
     severity_for_rpki,
 )
+from app.services.dns.server_removal import REMOVAL_QUIET_FOR
 
 # Aliased so it does not land in this module as a ``RULE_TYPE_*`` name:
 # ``cluster_upgrade_failed`` is owned by the upgrade orchestrator and is
@@ -3109,7 +3110,12 @@ async def _matching_server_subjects(
     if server_type in ("dns", "any"):
         res = await db.execute(
             select(DNSServer).where(
-                or_(DNSServer.status == "unreachable", DNSServer.status == "error")
+                or_(DNSServer.status == "unreachable", DNSServer.status == "error"),
+                # A server that is being removed (#4173) has its agent refused.
+                or_(
+                    DNSServer.removing_at.is_(None),
+                    DNSServer.removing_at < datetime.now(UTC) - REMOVAL_QUIET_FOR,
+                ),
             )
         )
         for s in res.scalars().all():
