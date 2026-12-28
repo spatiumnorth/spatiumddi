@@ -2031,7 +2031,10 @@ deleting its DHCP reservation sends them to Trash as it does its other aliases.
 Restoring an orphan that stood at None leaves them waiting.
 
 An alias added while the address is out of DNS waits with them: the API answers
-201 with `waiting: true`, and it is neither served nor listed until then.
+201 with `waiting: true`, and it is not served until then. Edit IP lists the
+waiting aliases, marked as such, and can delete them; the API lists them with
+`GET /ipam/addresses/{id}/aliases?include_waiting=true` (without it, the list is
+what is served).
 
 If another record has taken an alias's name meanwhile, choosing the zone in Edit
 IP is a 409 naming it. A bulk edit or a sync publishes the address and the other

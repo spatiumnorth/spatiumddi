@@ -11083,7 +11083,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   // Aliases live in the DNS zone but are owned by this IP (auto-deleted on purge).
   const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
-    queryFn: () => ipamApi.listAliases(address.id),
+    queryFn: () => ipamApi.listAliases(address.id, true),
     enabled: !tenantRefusal,
   });
   const [newAliasName, setNewAliasName] = useState("");
@@ -11115,6 +11115,8 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
     // A new attempt clears the previous refusal; a success leaves none.
     onMutate: () => setError(null),
     onSuccess: () => {
+      // It may have been the one just added.
+      setWaitingAlias(null);
       qc.invalidateQueries({ queryKey: ["ip-aliases", address.id] });
       qc.invalidateQueries({ queryKey: ["subnet-aliases", address.subnet_id] });
     },
@@ -11763,9 +11765,15 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                       <span className="flex-1 truncate font-mono text-xs">
                         {a.fqdn}
                       </span>
-                      <span className="text-[11px] text-muted-foreground truncate">
-                        → {a.value}
-                      </span>
+                      {a.waiting ? (
+                        <span className="text-[11px] text-amber-600 truncate">
+                          waiting for a DNS zone
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground truncate">
+                          → {a.value}
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => delAliasMut.mutate(a.id)}

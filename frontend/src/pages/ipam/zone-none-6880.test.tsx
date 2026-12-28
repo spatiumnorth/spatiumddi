@@ -183,6 +183,42 @@ describe('DNS Zone "None" in the IPAM dialogs', () => {
     await screen.findByText(/www\.own\.test is saved, and is published once/);
   });
 
+  it("Edit address lists a waiting alias and can remove it (#6880)", async () => {
+    stubs();
+    const listAliases = vi.fn(() =>
+      Promise.resolve([
+        {
+          id: "al-1",
+          name: "www",
+          record_type: "CNAME",
+          value: "web.own.test.",
+          zone_id: "z-own",
+          fqdn: "www.own.test",
+          waiting: true,
+        },
+      ]),
+    );
+    const deleteAlias = vi.fn(() => Promise.resolve());
+    answer("ipamApi", "listAliases", listAliases);
+    answer("ipamApi", "deleteAlias", deleteAlias);
+    answer("ipamApi", "getAddress", () => Promise.resolve(address));
+    open(
+      <EditAddressModal
+        address={{ ...address, forward_zone_id: null }}
+        onClose={() => {}}
+      />,
+    );
+
+    await screen.findByText("waiting for a DNS zone");
+    expect(listAliases).toHaveBeenCalledWith("ip-1", true);
+    expect(screen.queryByText(/web\.own\.test\./)).toBeNull();
+    fireEvent.click(screen.getByTitle("Delete alias"));
+
+    await waitFor(() =>
+      expect(deleteAlias).toHaveBeenCalledWith("ip-1", "al-1"),
+    );
+  });
+
   it("Bulk edit says what None does to aliases (#6880)", async () => {
     stubs();
     open(

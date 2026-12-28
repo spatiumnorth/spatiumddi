@@ -13142,22 +13142,43 @@ class AliasResponse(BaseModel):
 
 
 @router.get("/addresses/{address_id}/aliases", response_model=list[AliasResponse])
-async def list_aliases(address_id: uuid.UUID, current_user: CurrentUser, db: DB) -> list[DNSRecord]:
+async def list_aliases(
+    address_id: uuid.UUID,
+    current_user: CurrentUser,
+    db: DB,
+    include_waiting: bool = Query(
+        False,
+        description="Also list the aliases stored but not served, waiting for the address "
+        "to have a DNS zone (`waiting: true`).",
+    ),
+) -> list[DNSRecord | AliasResponse]:
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=404, detail="IP address not found")
     _enforce_subnet_token_scope(current_user, ip.subnet_id, "read")
     # Aliases are the records marked ``ip_alias`` (#2084): the host record(s),
     # including one published into an extra zone, are not.
-    res = await db.execute(
-        select(DNSRecord).where(
-            DNSRecord.ip_address_id == ip.id,
-            DNSRecord.auto_generated.is_(True),
-            DNSRecord.ip_alias.is_(True),
-            DNSRecord.record_type.in_(["CNAME", "A", "AAAA"]),
-        )
+    query = select(DNSRecord).where(
+        DNSRecord.ip_address_id == ip.id,
+        DNSRecord.auto_generated.is_(True),
+        DNSRecord.ip_alias.is_(True),
+        DNSRecord.record_type.in_(["CNAME", "A", "AAAA"]),
     )
-    return list(res.scalars().all())
+    if include_waiting:
+        # #6880 — so that the dialog can show one, and take it back.
+        query = query.where(
+            DNSRecord.deleted_at.is_(None)
+            | (DNSRecord.deletion_batch_id == zone_none_alias_batch_id(ip.id))
+        ).execution_options(include_deleted=True)
+    res = await db.execute(query)
+    return [
+        (
+            rec
+            if rec.deleted_at is None
+            else AliasResponse.model_validate(rec).model_copy(update={"waiting": True})
+        )
+        for rec in res.scalars().all()
+    ]
 
 
 @router.post(
@@ -13209,6 +13230,15 @@ async def add_alias(
     # #6880 — out of DNS, the alias waits for a zone, beside those already there.
     waiting = await _waits_for_a_zone(db, ip)
     queued: list[DNSRecord] = []
+    if waiting:
+        from app.services.lock_order import lock_zone_rows  # noqa: PLC0415
+
+        # A waiting alias queues no op, so nothing else would make two adds of
+        # one take turns: both stored it, and publishing the address then
+        # refused the pair. Re-read the address once the zone is ours.
+        await lock_zone_rows(db, [zone_id])
+        await db.refresh(ip)
+        waiting = await _waits_for_a_zone(db, ip)
     if waiting:
         res = await db.execute(
             select(DNSRecord)

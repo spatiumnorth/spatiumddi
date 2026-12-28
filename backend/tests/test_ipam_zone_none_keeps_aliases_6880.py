@@ -7,6 +7,8 @@ zone or an alias beside "None" is refused, not dropped.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -14,10 +16,13 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db import get_db
+from app.main import app
 from app.models.audit import AuditLog
 from app.models.ipam import IPAddress
 from app.tasks.trash_purge import _purge_dns_records
 from tests._tenancy_helpers import bearer, make_user
+from tests.conftest import _TestSessionLocal
 from tests.test_dhcp_reservation_delete_frees_6134_6135 import (
     _delete,
     _records,
@@ -357,3 +362,53 @@ async def test_a_deleted_reservation_takes_the_waiting_aliases_to_the_trash(
         {"hostname": "nas", "status": "allocated", "dns_zone_id": str(zone.id)},
     )
     assert await _alias_names(client, headers, str(ip_id)) == []
+
+
+async def _own_sessions() -> AsyncGenerator[AsyncSession, None]:
+    async with _TestSessionLocal() as session:
+        yield session
+
+
+@pytest.mark.asyncio
+async def test_one_waiting_alias_added_twice_at_once_is_stored_once(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone, _other = await _setup(client, db_session, subnet_zone=True)
+    zone_id = zone.id
+    ip_id = await _alloc(client, headers, sid, "10.97.5.50", "web", dns_zone_id="")
+    await db_session.commit()
+    app.dependency_overrides[get_db] = _own_sessions
+    url = f"/api/v1/ipam/addresses/{ip_id}/aliases"
+    alias = {"name": "www", "record_type": "CNAME"}
+
+    answers = await asyncio.gather(
+        *(client.post(url, headers=headers, json=alias) for _ in range(4))
+    )
+
+    assert sorted(a.status_code for a in answers) == [200, 200, 200, 201]
+    assert len({a.json()["id"] for a in answers}) == 1
+    await _put(client, headers, ip_id, {"dns_zone_id": str(zone_id)})
+    assert await _alias_names(client, headers, ip_id) == ["www"]
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_alias_can_be_listed_on_request(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone, _other = await _setup(client, db_session, subnet_zone=True)
+    ip_id = await _web(client, headers, sid, zone.id)
+    url = f"/api/v1/ipam/addresses/{ip_id}/aliases"
+    await _none(client, headers, ip_id, "single")
+
+    listed = await client.get(f"{url}?include_waiting=true", headers=headers)
+
+    assert listed.status_code == 200, listed.text
+    assert sorted((a["name"], a["waiting"]) for a in listed.json()) == [
+        ("ftp", True),
+        ("www", True),
+    ]
+    # The plain list stays what is served.
+    assert (await client.get(url, headers=headers)).json() == []
+    await _put(client, headers, ip_id, {"dns_zone_id": str(zone.id)})
+    listed = await client.get(f"{url}?include_waiting=true", headers=headers)
+    assert [a["waiting"] for a in listed.json()] == [False, False]
