@@ -1366,7 +1366,17 @@ redis:
     masterName: mymaster
     downAfterMs: 5000
     failoverTimeoutMs: 60000
+    minReadySeconds: 30  # a rolling restart waits this long after each pod
 ```
+
+**A rolling restart (#6935).** `kubectl rollout restart`, or an upgrade that
+changes these pods, restarts them one by one, the last one first, and waits 30
+seconds after each. With three pods that takes about a minute and a half. In the
+30 seconds the new sentinel hears which pod is the master, and the others find
+the new pod by its name. When the pod of the master restarts, the sentinels promote another
+one, which takes 7 to 8 seconds. The pod waits for that in `Init`, for 15 seconds
+at the most, and then follows the new master. It would be a second one otherwise,
+until the sentinels tell it to follow, and what was written to it would be lost.
 
 **Hard-power-loss hardening (#590).** Redis here is cache + Celery
 broker; Postgres is the store of record. Three changes make a single

@@ -12,7 +12,8 @@
 #   - another pod -> start as its replica;
 #   - this pod    -> start as master: nobody was promoted while it was gone,
 #                    the sentinels still monitor it, and it holds the newest
-#                    data;
+#                    data. But not while they are about to promote another one
+#                    (#6935, below);
 #   - no answer   -> the whole set is starting cold: the ordinal rule, redis-0
 #                    the master, the one state every pod can reach on its own.
 # Peers are asked through their stable FQDNs for the master's address and its
@@ -26,6 +27,16 @@
 # the node), and falling back to the ordinal rule on one failed lookup would
 # re-create the cycle above. A cold start pays that wait once; a single
 # replica asks nobody.
+#
+# The sentinels promote another pod when the master has been away for down-after (5 s).
+# When it is back by then, they do so all the same: a sentinel can try the last address of a
+# pod for 15 s before it looks its name up again. If it started as the master meanwhile,
+# there were two for ten seconds and more, and what was written to it until it was told to
+# follow the new one was lost (#6935). So when most of the set lost this pod a moment ago
+# and knows a copy, this pod waits until they have promoted one, and starts as its replica.
+# They need 7 to 8 seconds as a rule. If they have not 10 s after down-after, it starts as
+# the master: by then they give up a try that got no majority, and the next one comes after
+# two minutes.
 set -eu
 
 TMPL_DIR="${TMPL_DIR:-/tmpl}"
@@ -53,7 +64,8 @@ if [ -n "${REDIS_PASSWORD:-}" ]; then
     export REDISCLI_AUTH
 fi
 
-# One peer sentinel's answer, as "<config epoch> <master address>", or nothing.
+# One peer sentinel's answer, as "<config epoch> <master address> <seconds since the
+# master last answered it> <copies it knows>", or nothing.
 ask() {
     T=""
     if command -v timeout >/dev/null 2>&1; then T="timeout 5"; fi
@@ -62,15 +74,17 @@ ask() {
     case "$host" in
         "" | *[!A-Za-z0-9.:-]*) return 0 ;;
     esac
-    epoch="$($T redis-cli -h "$1" -p 26379 SENTINEL MASTER "$REDIS_MASTER_SET" \
-        2>/dev/null | awk 'prev == "config-epoch" { print; exit } { prev = $0 }' || true)"
-    case "$epoch" in
-        "" | *[!0-9]*) epoch=0 ;;
-    esac
-    printf '%s %s\n' "$epoch" "$host"
+    { $T redis-cli -h "$1" -p 26379 SENTINEL MASTER "$REDIS_MASTER_SET" 2>/dev/null || true; } |
+        awk -v host="$host" '
+            { is[name] = $0; name = $0 }
+            END {
+                heard = int(is["last-ok-ping-reply"] / 1000)
+                print is["config-epoch"] + 0, host, heard, is["num-slaves"] + 0
+            }'
 }
 
-# The master the peers agree on (the highest config epoch), or "".
+# What the peers answer, the highest config epoch first. Its master is the one
+# they agree on.
 discover() {
     i=0
     while [ "$i" -lt "$REPLICAS" ]; do
@@ -79,16 +93,35 @@ discover() {
             ask "$(pod_fqdn "$peer")"
         fi
         i=$((i + 1))
-    done | sort -nr | awk 'NR == 1 { print $2 }'
+    done | sort -nr
+}
+
+# This pod is the master: are the sentinels about to promote another one? They are when
+# most of the set names this pod, lost it less than that many seconds ago and knows a copy.
+about_to_promote() {
+    n="$(echo "$SAID" | awk -v me="$POD_FQDN" -v s="$1" '
+        $2 == me && $3 < s && $4 > 0 { n++ }
+        END { print n + 0 }')"
+    [ "$n" -gt $((REPLICAS / 2)) ]
 }
 
 MASTER=""
 HOW="a single replica"
 if [ "$REPLICAS" -gt 1 ]; then
-    deadline=$(($(date +%s) + WAIT))
+    begun="$(date +%s)"
+    # How long the master is away before a sentinel takes it for gone.
+    down_after="$(awk '$2 == "down-after-milliseconds" { ms = $4 } END { print int(ms / 1000) }' \
+        "$TMPL_DIR/sentinel.conf.tmpl")"
     while :; do
-        MASTER="$(discover)"
-        if [ -n "$MASTER" ] || [ "$(date +%s)" -ge "$deadline" ]; then
+        SAID="$(discover)"
+        MASTER="$(echo "$SAID" | awk 'NR == 1 { print $2 }')"
+        waited=$(($(date +%s) - begun))
+        if [ "$MASTER" = "$POD_FQDN" ] && [ "$waited" -lt $((down_after + 10)) ] &&
+            about_to_promote $((down_after + 10)); then
+            sleep 1
+            continue
+        fi
+        if [ -n "$MASTER" ] || [ "$waited" -ge "$WAIT" ]; then
             break
         fi
         sleep 2

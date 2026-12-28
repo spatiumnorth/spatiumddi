@@ -136,6 +136,11 @@ metadata:
 spec:
   serviceName: {{ $headless }}
   replicas: {{ $replicas }}
+  # #6935: a rolling restart takes the next pod only when the new one has
+  # been up for this long, see values.yaml. The upgrade that brings the
+  # field is held by it already. The values of an older chart
+  # (--reuse-values) do not have it.
+  minReadySeconds: {{ kindIs "invalid" .Values.redis.sentinel.minReadySeconds | ternary 30 .Values.redis.sentinel.minReadySeconds | int }}
   selector:
     matchLabels:
       {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 6 }}

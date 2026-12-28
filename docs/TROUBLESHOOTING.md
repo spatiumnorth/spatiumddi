@@ -1105,6 +1105,35 @@ kubectl -n spatium delete pod $N
 
 ---
 
+## Redis has two masters
+
+With Redis on Sentinel (the appliance, and the chart with `redis.kind: sentinel`). Some background
+jobs never run, or run twice, and all Redis pods are `Running` and `Ready`.
+
+A restart of all Redis pods could end like that before #6935, a `kubectl rollout restart` for
+instance, and a rollback to a release before it still can. The Sentinels had chosen another master
+while the pod of the old one restarted, and were restarted themselves before the new ones had heard
+of it. Ask each Sentinel which copy is the master (with a Redis password, add `-a <password>`):
+
+```bash
+for i in 0 1 2; do
+  kubectl -n spatium exec spatium-control-spatiumddi-redis-$i -c sentinel -- \
+    redis-cli -p 26379 sentinel get-master-addr-by-name mymaster
+done
+```
+
+When they do not all name the same copy, delete the pod of the one that stands alone, `redis-1` for
+instance:
+
+```bash
+kubectl -n spatium delete pod spatium-control-spatiumddi-redis-1
+```
+
+The new pod asks the two others which copy is the master, and follows that one. What was written to
+another master in the meantime is gone.
+
+---
+
 ## Restarting the appliance's firewall
 
 Appliance only. `systemctl reload nftables` reads `/etc/nftables.conf` and its drop-ins again, and
