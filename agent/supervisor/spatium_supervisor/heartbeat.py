@@ -3071,7 +3071,7 @@ def heartbeat_once(
             log.warning(
                 "supervisor.heartbeat.postgres_storage_reclaim_jobs_failed",
                 error=pg.jobs_error,
-                effect="the claims and the pod still go; the Job is looked for again",
+                effect="a copy that is still wanted keeps its claims until the Job is gone",
             )
         if pg_deferred:
             log.info(
