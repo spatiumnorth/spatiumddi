@@ -28,10 +28,14 @@ Reuses shipped building blocks verbatim:
 * :func:`app.services.wol.normalize_mac` / ``broadcast_for_network``.
 * :func:`app.services.nettools.schemas.is_blocked_target` — SSRF denylist.
 
-Permission scoping is enforced at *resolve* time against the schedule
-**owner** (non-negotiable #3) so a schedule can't wake hosts in subnets its
-owner has since lost read access to, or at all when the owner has lost the
-type-level ``write`` on ``subnet`` the manual wake route needs (#3461).
+Permission scoping is enforced at *resolve* time against the principal the
+wake is made as (the schedule **owner**, or whoever pressed Run now;
+non-negotiable #3), so a schedule can't wake hosts in subnets its owner has
+since lost read access to, or at all when the owner has lost the type-level
+``write`` on ``subnet`` the manual wake route needs (#3461). The hosts such a
+principal can read are reported as ``no_permission`` skips and the missing
+grant is named on the result (#6868); subnets and addresses they cannot read
+are answered as before.
 """
 
 from __future__ import annotations
@@ -80,6 +84,10 @@ SKIP_MULTICAST_SUBNET = "multicast_subnet"
 SKIP_NO_PERMISSION = "no_permission"
 SKIP_OVER_CAP = "over_cap"
 
+# The grant a wake takes on top of the right to use the scheduler, in the words
+# every surface shows.
+WAKE_GRANT = "write on subnet"
+
 # Which MAC-fallback step resolved the address.
 MAC_SOURCE_IP = "ip"
 MAC_SOURCE_HISTORY = "history"
@@ -115,11 +123,28 @@ class ResolvedTargets:
 
     wakes: list[WakeTarget] = field(default_factory=list)
     skipped: list[SkippedTarget] = field(default_factory=list)
+    #: :data:`WAKE_GRANT` when the principal lacks it, whether or not anything
+    #: matched; ``None`` when they hold it (or their account is disabled, which
+    #: is not a matter of a grant).
+    missing_permission: str | None = None
 
 
 class InvalidSelector(ValueError):
     """Raised when ``target_selector.mode`` is missing or unknown — the API
     layer 422s on it verbatim."""
+
+
+def may_wake(user: User) -> bool:
+    """Whether ``user`` may wake hosts at all: waking one by hand
+    (``POST /ipam/addresses/{id}/wake``) needs type-level write on ``subnet``
+    (#3461), and a schedule wakes as its owner. A grant scoped to one subnet
+    does not satisfy it."""
+    return is_effective_superadmin(user) or user_has_permission(user, "write", "subnet")
+
+
+def missing_wake_permission(user: User) -> str | None:
+    """:data:`WAKE_GRANT` when an active ``user`` lacks it, else ``None``."""
+    return None if not user.is_active or may_wake(user) else WAKE_GRANT
 
 
 def _ip_str(value: Any) -> str:
@@ -195,11 +220,6 @@ async def _rows_for_selector(
     # #3). Candidate set narrowed to unicast + not-deleted subnets.
     structural = [Subnet.kind == "unicast", Subnet.deleted_at.is_(None)]
     readable = await _readable_subnet_ids(db, user, structural)
-    # Waking a host by hand (``POST /ipam/addresses/{id}/wake``) also needs
-    # type-level write on ``subnet`` (#3461). A schedule fires as its owner,
-    # so an owner without it wakes nothing, checked on every fire.
-    if readable is not None and not user_has_permission(user, "write", "subnet"):
-        readable = []
 
     def _scoped(stmt: Any) -> Any:
         if readable is not None:
@@ -374,8 +394,11 @@ async def resolve_wol_targets(
        loopback/link-local subnet → ``blocked_broadcast`` skip.
     4. Dedupe by ``(subnet_id or broadcast, mac)`` so a host matched two ways
        (or a v4+v6 pair sharing a MAC) is packeted once.
+    5. A principal who may not wake (:func:`may_wake`) gets every host that
+       would have been sent as a ``no_permission`` skip instead, so the count
+       is the one a holder of the grant would see.
     """
-    resolved = ResolvedTargets()
+    resolved = ResolvedTargets(missing_permission=missing_wake_permission(user))
     rows = await _rows_for_selector(db, user, selector, resolved.skipped)
     if not rows:
         return resolved
@@ -512,6 +535,18 @@ async def resolve_wol_targets(
                 hostname=ip.hostname,
             )
         )
+
+    if not may_wake(user):
+        resolved.skipped.extend(
+            SkippedTarget(
+                reason=SKIP_NO_PERMISSION,
+                ip_address_id=w.ip_address_id,
+                address=w.address,
+                subnet_id=w.subnet_id,
+            )
+            for w in resolved.wakes
+        )
+        resolved.wakes = []
 
     return resolved
 

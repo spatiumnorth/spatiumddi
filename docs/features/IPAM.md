@@ -352,7 +352,22 @@ every run, so newly-tagged hosts are picked up automatically). Four modes:
 
 Resolution is **permission-scoped to the schedule's creator** (non-negotiable
 #3): a schedule can only wake hosts in subnets its owner may `read`, so a
-tag-match can't be used to reach across a tenancy boundary. Multicast subnets
+tag-match can't be used to reach across a tenancy boundary.
+
+Waking a host also takes **`write` on `subnet`** (type-wide, not a grant scoped
+to one subnet), on top of the right to use the scheduler: it is what the Wake
+button on an address asks. A scheduled run checks the **owner's** rights at
+that time; **Run now** checks the rights of **whoever presses it**. Without the
+grant nothing is sent, and each host that would have been woken is recorded as
+a `no_permission` skip (only hosts that principal may `read`), with the run
+ending `skipped` / `no_permission`. A schedule can still be saved and enabled
+without it, since the grant may be given before the first run; the dialog, the
+list and History say what is missing, and **Run now** is switched off for a
+user who lacks it. Such a run sends no packet, so the failed-wake alert does
+not fire for it. A right held through a live
+[time-bound grant](../PERMISSIONS.md) counts like one held through a role.
+
+Multicast subnets
 and soft-deleted subnets are excluded (they hold no host MACs); addresses with
 no resolvable MAC are recorded as a per-host `no_mac` skip rather than
 silently dropped. Use **Preview targets** on the schedule modal to see the

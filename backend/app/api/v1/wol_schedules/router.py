@@ -69,6 +69,7 @@ from app.services.time_bound_grants import load_user_with_grants
 from app.services.wol_scheduler.gating import gate_verdict, load_gate_calendar_events
 from app.services.wol_scheduler.resolver import (
     SKIP_NO_MAC,
+    SKIP_NO_PERMISSION,
     InvalidSelector,
     ResolvedTargets,
     _readable_subnet_ids,
@@ -282,15 +283,26 @@ def _resolved_to_preview(
             return True
         return subnet_id is not None and subnet_id in visible_subnet_ids
 
+    # A host left out for the missing grant is counted only for a caller who
+    # may read it (#6868).
+    skipped = [
+        s
+        for s in resolved.skipped
+        if s.reason != SKIP_NO_PERMISSION or s.ip_address_id is None or _visible(s.subnet_id)
+    ]
     wake_sample = [w for w in resolved.wakes if _visible(w.subnet_id)][:_SAMPLE_CAP]
-    skipped_sample = [s for s in resolved.skipped if _visible(s.subnet_id)][:_SAMPLE_CAP]
+    skipped_sample = [s for s in skipped if _visible(s.subnet_id)][:_SAMPLE_CAP]
 
-    mac_less = sum(1 for s in resolved.skipped if s.reason == SKIP_NO_MAC)
+    mac_less = sum(1 for s in skipped if s.reason == SKIP_NO_MAC)
     return TargetPreviewRead(
-        matched_count=len(resolved.wakes) + len(resolved.skipped),
+        matched_count=len(resolved.wakes) + len(skipped),
         wake_count=len(resolved.wakes),
-        skipped_count=len(resolved.skipped),
+        skipped_count=len(skipped),
         mac_less_count=mac_less,
+        missing_permission=resolved.missing_permission,
+        no_permission_count=sum(
+            1 for s in skipped if s.reason == SKIP_NO_PERMISSION and s.ip_address_id is not None
+        ),
         # Auto-tune suggestion for the resolved wake count (override=0 → raw
         # suggestion). 0 for a small set == "no artificial delay needed".
         suggested_stagger_ms=auto_stagger_ms(len(resolved.wakes), 0),

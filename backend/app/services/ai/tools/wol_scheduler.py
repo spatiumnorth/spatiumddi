@@ -146,6 +146,23 @@ def _run_summary(row: WolRun) -> dict[str, Any]:
     }
 
 
+async def _owner_missing_grants(
+    db: AsyncSession, rows: list[WolSchedule]
+) -> dict[uuid.UUID | None, str | None]:
+    """Per owner, the grant their scheduled runs lack (#6868). ``None`` for an
+    owner who holds it, and for one who is gone or disabled."""
+    from app.services.wol_scheduler import missing_wake_permission  # noqa: PLC0415
+
+    out: dict[uuid.UUID | None, str | None] = {}
+    for row in rows:
+        owner_id = row.created_by_user_id
+        if owner_id is None or owner_id in out:
+            continue
+        owner = await load_user_with_grants(db, owner_id)
+        out[owner_id] = missing_wake_permission(owner) if owner is not None else None
+    return out
+
+
 # ── Read tools ───────────────────────────────────────────────────────
 
 
@@ -169,9 +186,10 @@ class FindWolSchedulesArgs(BaseModel):
     permission=("read", ("wol_schedule", "use_network_tools")),
     description=(
         "List scheduled Wake-on-LAN jobs. Each row carries the target mode, "
-        "cron + timezone (or manual-only), next/last fire and last run status. "
-        "Answers 'which wake schedules do we have?', 'list disabled wake "
-        "schedules', 'what wakes on a cron?'. Read-only."
+        "cron + timezone (or manual-only), next/last fire, last run status and "
+        "owner_missing_permission (a grant the owner lacks, without which its "
+        "scheduled runs wake nothing). Answers 'which wake schedules do we "
+        "have?', 'list disabled wake schedules', 'what wakes on a cron?'. Read-only."
     ),
     args_model=FindWolSchedulesArgs,
     category="network",
@@ -190,8 +208,15 @@ async def find_wol_schedules(
     elif args.manual_only is False:
         stmt = stmt.where(WolSchedule.schedule_cron.is_not(None))
     stmt = stmt.order_by(WolSchedule.name.asc()).limit(args.limit)
-    rows = (await db.execute(stmt)).scalars().all()
-    return [_schedule_summary(r) for r in rows]
+    rows = list((await db.execute(stmt)).scalars().all())
+    missing = await _owner_missing_grants(db, rows)
+    return [
+        {
+            **_schedule_summary(r),
+            "owner_missing_permission": missing.get(r.created_by_user_id),
+        }
+        for r in rows
+    ]
 
 
 class GetWolScheduleArgs(BaseModel):
@@ -204,8 +229,9 @@ class GetWolScheduleArgs(BaseModel):
     description=(
         "Get one Wake-on-LAN schedule in full — target selector, cron + "
         "timezone, the built-in holiday gate (blackout dates + active term "
-        "range), the send knobs (vantage, repeat count, stagger, port), and "
-        "last-run mirror. Read-only."
+        "range), the send knobs (vantage, repeat count, stagger, port), "
+        "last-run mirror, and owner_missing_permission (a grant the owner lacks, "
+        "without which its scheduled runs wake nothing). Read-only."
     ),
     args_model=GetWolScheduleArgs,
     category="network",
@@ -217,7 +243,11 @@ async def get_wol_schedule(
     row = await db.get(WolSchedule, args.schedule_id)
     if row is None:
         return {"error": f"schedule {args.schedule_id} not found"}
-    return _schedule_detail(row)
+    missing = await _owner_missing_grants(db, [row])
+    return {
+        **_schedule_detail(row),
+        "owner_missing_permission": missing.get(row.created_by_user_id),
+    }
 
 
 class CountWolSchedulesArgs(BaseModel):
@@ -328,7 +358,10 @@ class PreviewWolScheduleTargetsArgs(BaseModel):
         "counted but never sampled), next_run_at and gate_verdict (null = "
         "would fire, 'holiday'/'off_term' = suppressed), plus a "
         "suggested_stagger_ms (the ms inter-host gap to avoid a large-fleet "
-        "power-inrush / PXE thundering-herd). Read-only."
+        "power-inrush / PXE thundering-herd). When missing_permission is set "
+        "(e.g. 'write on subnet'), the owner lacks that grant and nothing will "
+        "wake: say so, with no_permission_count for the hosts held back. "
+        "Read-only."
     ),
     args_model=PreviewWolScheduleTargetsArgs,
     category="network",
@@ -342,6 +375,7 @@ async def preview_wol_schedule_targets(
     from app.models.ipam import Subnet  # noqa: PLC0415
     from app.services.wol_scheduler import (  # noqa: PLC0415
         SKIP_NO_MAC,
+        SKIP_NO_PERMISSION,
         InvalidSelector,
         auto_stagger_ms,
         gate_verdict,
@@ -393,7 +427,16 @@ async def preview_wol_schedule_targets(
     visible_wakes = [w for w in resolved.wakes if _caller_can_read(w.subnet_id)]
     visible_skipped = [s for s in resolved.skipped if _caller_can_read(s.subnet_id)]
 
-    mac_less = sum(1 for s in resolved.skipped if s.reason == SKIP_NO_MAC)
+    # Hosts left out for the owner's missing grant are counted only where the
+    # caller can read them (#6868).
+    skipped = [
+        s
+        for s in resolved.skipped
+        if s.reason != SKIP_NO_PERMISSION
+        or s.ip_address_id is None
+        or _caller_can_read(s.subnet_id)
+    ]
+    mac_less = sum(1 for s in skipped if s.reason == SKIP_NO_MAC)
     candidate = row.next_run_at or datetime.now(UTC)
     # Include the Phase-2 calendar gate (events loaded when one is attached),
     # mirroring the REST preview + fire path exactly.
@@ -402,10 +445,14 @@ async def preview_wol_schedule_targets(
     return {
         "schedule_id": str(row.id),
         "name": row.name,
-        "matched_count": len(resolved.wakes) + len(resolved.skipped),
+        "matched_count": len(resolved.wakes) + len(skipped),
         "wake_count": len(resolved.wakes),
-        "skipped_count": len(resolved.skipped),
+        "skipped_count": len(skipped),
         "mac_less_count": mac_less,
+        "missing_permission": resolved.missing_permission,
+        "no_permission_count": sum(
+            1 for s in skipped if s.reason == SKIP_NO_PERMISSION and s.ip_address_id is not None
+        ),
         # Stagger auto-tune suggestion for this wake count (Phase 3): the ms gap
         # to space a large fleet's wakes so it can't power-inrush / PXE-herd. 0
         # == small enough to fire all-at-once. Advisory — the schedule's own
