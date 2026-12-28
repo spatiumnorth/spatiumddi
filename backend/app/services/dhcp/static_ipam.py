@@ -1032,6 +1032,10 @@ def _state_to_give_back(
     address = norm_ip(str(row.address))
     gateway = _is_gateway(subnet, address)
     before = _taken_over(st)
+    # #6870 — a mirrored row whose source went while it was reserved has
+    # nothing to go back to: the sync would have deleted it.
+    if _only_the_takeover_locked(row, before) and owning_integration(row) is None:
+        before = None
     if before is not None and before.get("address") == address:
         if before.get("created") or (moving and before.get("same_device") and not gateway):
             return None
@@ -1052,6 +1056,12 @@ def _state_to_give_back(
             "description": "Network address" if first else "Broadcast address",
         }
     return None
+
+
+def _only_the_takeover_locked(row: IPAddress, record: dict[str, Any] | None) -> bool:
+    """Is the lock on ``row`` the one the takeover set, with no edit since (#6870)?"""
+    locked_at = (record or {}).get(_LOCKED_AT_KEY)
+    return bool(locked_at) and row.user_modified_at == datetime.fromisoformat(str(locked_at))
 
 
 def address_is_given_back(
@@ -1094,8 +1104,7 @@ async def _give_back(
         row.description = state.get("description") or ""
     row.static_assignment_id = None
     # The takeover's own lock goes; a later edit of the row has its own stamp.
-    locked_at = state.get(_LOCKED_AT_KEY)
-    if locked_at and row.user_modified_at == datetime.fromisoformat(locked_at):
+    if _only_the_takeover_locked(row, state):
         row.user_modified_at = None
     if state.get("published"):
         try:
@@ -1532,8 +1541,20 @@ async def detach_ipam_for_static(
                 if subnet_row is not None:
                     handovers.append(LeaseHandover(subnet_row, row, lease))
             else:
+                # #6870 — the source went while the row was reserved.
+                if _only_the_takeover_locked(row, _taken_over(st)):
+                    row.user_modified_at = None
                 before_edit = edit_snapshot(row)
                 row.status = to_status
+                # #6870 — a locked row an integration still mirrors never reads
+                # as free: no sync would take it back, and next-free would hand
+                # out an address the source holds.
+                if (
+                    to_status == "available"
+                    and row.user_modified_at is not None
+                    and owning_integration(row) is not None
+                ):
+                    row.status = "allocated"
                 if to_status == "reserved":  # asked for by the operator (#6870)
                     stamp_operator_edit(row, before_edit)
             if audits is not None:

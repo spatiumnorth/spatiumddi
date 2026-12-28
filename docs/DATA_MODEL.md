@@ -126,7 +126,8 @@ import or a NetBox / phpIPAM import with Overwrite, Populate from DNS, Mark as
 Orphan and its Restore. A write that changes none of those values, or only tags,
 custom fields, role or icon, locks nothing. A DHCP reservation that takes over a
 mirrored address locks it too, and releasing the reservation hands the address
-back to the mirror.
+back to the mirror. A locked address an integration still mirrors is never freed
+to `available` by releasing a reservation: it reads `allocated`.
 
 ---
 

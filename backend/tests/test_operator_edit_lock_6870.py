@@ -12,6 +12,7 @@ import ast
 import pathlib
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,14 +20,28 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dhcp import DHCPScope, DHCPServerGroup
+from app.models.dhcp import DHCPScope, DHCPServerGroup, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSZone
 from app.models.docker import DockerHost
 from app.models.ipam import IPAddress, Subnet
+from app.models.unifi import UnifiController
+from app.services.dhcp.static_ipam import detach_ipam_for_static
 from app.services.docker.reconcile import reconcile_host
+from app.services.firewall_mirror import (
+    FORTINET_OWNER,
+    MirrorAddress,
+    MirrorSummary,
+    apply_addresses,
+)
 from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
 from app.services.netbox_import.canonical import ImportedAddress
 from app.services.netbox_import.commit import _Actor, _commit_address
+from app.services.proxmox.reconcile import ReconcileSummary as ProxmoxSummary
+from app.services.proxmox.reconcile import _apply_addresses as proxmox_addresses
+from app.services.proxmox.reconcile import _DesiredAddress as ProxmoxAddress
+from app.services.unifi.reconcile import ReconcileSummary as UnifiSummary
+from app.services.unifi.reconcile import _apply_addresses as unifi_addresses
+from app.services.unifi.reconcile import _DesiredAddress as UnifiAddress
 from tests.test_docker_reconcile import (
     _engine,
     _make_block,
@@ -34,7 +49,9 @@ from tests.test_docker_reconcile import (
     _make_space,
     _patch_client,
 )
+from tests.test_fortinet_reconcile import _make_fw
 from tests.test_ipam_populate_from_dns_2251 import _user
+from tests.test_proxmox_reconcile import _make_node
 
 NETWORKS = [("n", "10.68.0.0/24", "10.68.0.1")]
 ADDRS = [f"10.68.0.{n}" for n in (11, 12)]
@@ -86,7 +103,7 @@ def _values(row: IPAddress) -> tuple[str, str, str]:
     return row.status, row.hostname or "", row.description or ""
 
 
-async def _import(client: AsyncClient, r: _Rig, csv: str) -> None:
+async def _import(client: AsyncClient, r: _Rig, csv: str) -> dict[str, Any]:
     resp = await client.post(
         "/api/v1/ipam/import/addresses/commit",
         headers=r.headers,
@@ -94,6 +111,7 @@ async def _import(client: AsyncClient, r: _Rig, csv: str) -> None:
         data={"subnet_id": str(r.subnet_id), "strategy": "overwrite"},
     )
     assert resp.status_code == 200, resp.text
+    return resp.json()
 
 
 async def _write(client: AsyncClient, db: AsyncSession, r: _Rig, how: str) -> None:
@@ -327,6 +345,203 @@ async def test_a_reservation_holds_and_releasing_it_gives_the_row_back(
     assert (await _row(db_session, r, ADDRS[0])).user_modified_at is None
     await _sync(db_session, r, [])
     assert await _row(db_session, r, ADDRS[0]) is None
+
+
+async def _scope(db: AsyncSession, r: _Rig) -> uuid.UUID:
+    group = DHCPServerGroup(name=f"g-{uuid.uuid4().hex[:6]}")
+    db.add(group)
+    await db.flush()
+    scope = DHCPScope(group_id=group.id, subnet_id=r.subnet_id, name="sc", address_family="ipv4")
+    db.add(scope)
+    await db.commit()
+    return scope.id
+
+
+async def _reserve(client: AsyncClient, r: _Rig, scope_id: uuid.UUID) -> str:
+    resp = await client.post(
+        f"/api/v1/dhcp/scopes/{scope_id}/statics",
+        headers=r.headers,
+        json={
+            "ip_address": ADDRS[0],
+            "mac_address": "02:00:5e:00:00:0a",
+            "hostname": "printer",
+            "force": True,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+async def _release(client: AsyncClient, r: _Rig, static_id: str) -> None:
+    resp = await client.delete(f"/api/v1/dhcp/statics/{static_id}", headers=r.headers)
+    assert resp.status_code == 204, resp.text
+
+
+@pytest.mark.asyncio
+async def test_an_orphan_reserved_and_released_is_not_offered_as_free(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    ip_id = str((await _row(db_session, r, ADDRS[0])).id)
+    resp = await client.delete(f"/api/v1/ipam/addresses/{ip_id}", headers=r.headers)
+    assert resp.status_code == 204, resp.text
+    await _release(client, r, await _reserve(client, r, scope_id))
+    await _sync(db_session, r)
+    assert (await _row(db_session, r, ADDRS[0])).status == "allocated"
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_goes_while_reserved_leaves_no_ghost_on_release(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    static_id = await _reserve(client, r, scope_id)
+    await _sync(db_session, r, [])
+    assert _values(await _row(db_session, r, ADDRS[0]))[:2] == ("static_dhcp", "printer")
+    await _release(client, r, static_id)
+    freed = await _row(db_session, r, ADDRS[0])
+    assert freed is not None
+    assert (freed.status, freed.hostname or "", freed.user_modified_at) == ("available", "", None)
+
+
+@pytest.mark.asyncio
+async def test_a_release_keeps_the_lock_an_edit_set_before_the_reservation(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    await _write(client, db_session, r, "bulk")
+    before = (await _row(db_session, r, ADDRS[0])).user_modified_at
+    await _release(client, r, await _reserve(client, r, scope_id))
+    row = await _row(db_session, r, ADDRS[0])
+    assert row.user_modified_at == before and row.status == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_and_restored_scope_still_gives_the_row_back(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    await _reserve(client, r, scope_id)
+    resp = await client.delete(f"/api/v1/dhcp/scopes/{scope_id}", headers=r.headers)
+    assert resp.status_code == 204, resp.text
+    row = await _row(db_session, r, ADDRS[0])
+    assert (row.status, row.user_modified_at) == ("docker-container", None)
+    batches = await client.get("/api/v1/admin/trash", headers=r.headers)
+    batch = next(i for i in batches.json()["items"] if i["type"] == "dhcp_scope")
+    resp = await client.post(
+        f"/api/v1/admin/trash/dhcp_scope/{batch['id']}/restore", headers=r.headers
+    )
+    assert resp.status_code == 200, resp.text
+    await _sync(db_session, r)
+    assert _values(await _row(db_session, r, ADDRS[0]))[:2] == ("static_dhcp", "printer")
+    resp = await client.delete(f"/api/v1/dhcp/scopes/{scope_id}", headers=r.headers)
+    assert resp.status_code == 204, resp.text
+    await _sync(db_session, r, [])
+    assert await _row(db_session, r, ADDRS[0]) is None
+
+
+@pytest.mark.asyncio
+async def test_hold_as_reserved_survives_the_sync(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # No endpoint asks for ``reserved`` today, so the service is called.
+    r = await _rig(db_session)
+    static_id = await _reserve(client, r, await _scope(db_session, r))
+    st = await db_session.get(DHCPStaticAssignment, uuid.UUID(static_id))
+    assert st is not None
+    await detach_ipam_for_static(db_session, st, to_status="reserved")
+    await db_session.delete(st)
+    await db_session.commit()
+    await _sync(db_session, r)
+    await _sync(db_session, r, [])
+    held = await _row(db_session, r, ADDRS[0])
+    assert held is not None and held.status == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_importing_the_export_unchanged_locks_nothing(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r = await _rig(db_session)
+    resp = await client.get(
+        "/api/v1/ipam/export",
+        headers=r.headers,
+        params={"subnet_id": str(r.subnet_id), "format": "csv", "include_addresses": "true"},
+    )
+    assert resp.status_code == 200, resp.text
+    result = await _import(client, r, resp.text)
+    assert result["updated"] >= len(ADDRS), result
+    locked = select(IPAddress.address).where(IPAddress.user_modified_at.is_not(None))
+    assert (await db_session.execute(locked)).scalars().all() == []
+
+
+async def _owner(db: AsyncSession, fk: str, space_id: uuid.UUID) -> uuid.UUID:
+    space: Any = SimpleNamespace(id=space_id)
+    if fk == "fortinet_firewall_id":
+        target: Any = await _make_fw(db, space)
+    elif fk == "proxmox_node_id":
+        target = await _make_node(db, space)
+    else:
+        target = UnifiController(name=f"u-{uuid.uuid4().hex[:6]}", ipam_space_id=space_id)
+        db.add(target)
+        await db.flush()
+    return target.id
+
+
+def _mirror_writers() -> dict[str, Any]:
+    async def firewall(db: AsyncSession, target: uuid.UUID, space: uuid.UUID, seen: bool) -> None:
+        desired = [MirrorAddress(ADDRS[0], None, "seen", "as mirrored", auto_from_lease=False)]
+        await apply_addresses(
+            db, FORTINET_OWNER, target, space, desired if seen else [], MirrorSummary()
+        )
+
+    async def unifi(db: AsyncSession, target: uuid.UUID, space: uuid.UUID, seen: bool) -> None:
+        node: Any = SimpleNamespace(id=target, ipam_space_id=space)
+        desired = [UnifiAddress(ADDRS[0], "allocated", "seen", "as mirrored", None, None)]
+        await unifi_addresses(db, node, desired if seen else [], UnifiSummary(ok=True))
+
+    async def proxmox(db: AsyncSession, target: uuid.UUID, space: uuid.UUID, seen: bool) -> None:
+        node: Any = SimpleNamespace(id=target, ipam_space_id=space)
+        desired = [ProxmoxAddress(ADDRS[0], "proxmox-vm", "seen", "as mirrored")]
+        await proxmox_addresses(db, node, desired if seen else [], ProxmoxSummary(ok=True))
+
+    return {
+        "fortinet_firewall_id": firewall,
+        "unifi_controller_id": unifi,
+        "proxmox_node_id": proxmox,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fk", ["fortinet_firewall_id", "unifi_controller_id", "proxmox_node_id"])
+async def test_other_mirrors_leave_a_bulk_write_alone(
+    client: AsyncClient, db_session: AsyncSession, fk: str
+) -> None:
+    r = await _rig(db_session)
+    await _sync(db_session, r, [])  # the Docker rows are not what is asked here
+    target = await _owner(db_session, fk, r.space_id)
+    row = IPAddress(subnet_id=r.subnet_id, address=ADDRS[0], status="allocated", **{fk: target})
+    db_session.add(row)
+    await db_session.commit()
+    ip_id = str(row.id)
+    resp = await client.post(
+        "/api/v1/ipam/addresses/bulk-edit",
+        headers=r.headers,
+        json={"ip_ids": [ip_id], "changes": {"status": "reserved", "description": "billing"}},
+    )
+    assert resp.status_code == 200, resp.text
+    mirror = _mirror_writers()[fk]
+    for seen in (True, False):
+        await mirror(db_session, target, r.space_id, seen)
+        await db_session.commit()
+        kept = await _row(db_session, r, ADDRS[0])
+        assert kept is not None
+        assert (kept.status, kept.description) == ("reserved", "billing")
+    assert getattr(kept, fk) is None
 
 
 # ── A new operator write path must stamp ──────────────────────────────
