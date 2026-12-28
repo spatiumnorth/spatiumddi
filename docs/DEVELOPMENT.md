@@ -1045,7 +1045,7 @@ entry would read under `## Unreleased` and starting with a section heading:
 - `abcdef012345` — #1234, what the migration does.
 ```
 
-Sections are `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
+Sections are `Highlights`, `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
 `Security`, `Migrations` and `Breaking`; one fragment may use several. The
 issue number leads the name so fragments fold in issue order, and the slug
 keeps two PRs for one issue apart. A line starting with `#` in column 0 is
@@ -1057,6 +1057,14 @@ release gate, because the fold would otherwise skip it. CI's Backend Lint
 job validates the directory (`make changelog-check`, also part of
 `make ci`), and the `changes` job warns on a PR that edits `CHANGELOG.md`
 directly.
+
+**Highlights.** Every release section opens with `### Highlights`, three to
+eight changes a reader should not miss. A PR that makes such a change adds
+the section to its own fragment; release prep reads the whole list of
+changes for more, then picks, orders and trims. Figures must be measured,
+and say on what. `release.yml` refuses a final release whose section does
+not open with it (`scripts/changelog_assemble.py --require-highlights X`);
+a pre-release is not asked.
 
 **Screenshots for the release notes (#5623).** Every new UI feature in the
 notes carries a screenshot. Each `### Added` bullet that shows up in the UI
