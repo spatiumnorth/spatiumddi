@@ -869,6 +869,16 @@ structured object — e.g. a password-policy failure returns
 `{"detail": {"reason": "password_policy", "errors": [...]}}`, and an IP
 collision returns `{"detail": {"warnings": [...], "requires_confirmation": true}}`.
 
+Two `409`s on an appliance's own calls ask instead of refusing. `detail.code`
+says which, `detail.message` what it means, and the same request with the
+field below set to `true` goes on. Both are explained in
+[`deployment/APPLIANCE.md`](deployment/APPLIANCE.md).
+
+| `detail.code` | On | Goes on with |
+|---|---|---|
+| `schema_rollback_unsafe` | `POST /appliance/appliances/{id}/upgrade`, `…/set-next-boot`, `…/set-default-slot`, and `POST /appliance/slot-upgrade/rollback` | `acknowledge_schema_rollback` |
+| `control_plane_outage` | `POST /appliance/appliances/{id}/reboot` and `…/upgrade`, when the reboot takes the control plane away because another of its nodes is not Ready ([#6608](https://github.com/spatiumnorth/spatiumddi/issues/6608)) | `acknowledge_control_plane_outage` |
+
 Common status codes across the surface:
 
 | Status | Meaning |

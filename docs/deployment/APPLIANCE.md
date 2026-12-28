@@ -2144,7 +2144,7 @@ The fix:
 - Identity (hostname, full cert fingerprint, paired-at + paired-from-ip, last-seen).
 - **Role assignment** — pick a subset of `dns-bind9` / `dns-powerdns` / `dns-technitium` / `dhcp` / `observer`. DNS engines are mutually exclusive; chips for capabilities the supervisor doesn't advertise dim with a tooltip. DNS / DHCP group dropdowns appear conditionally on the selection.
 - **Firewall preview + operator override** — live preview of the role-driven profile (idle / dns-only / dhcp-only / dns-and-dhcp), always-open + per-role port summary, raw-nft textarea for operator overrides.
-- **OS & lifecycle** — installed appliance version, running + durable-default slots (with trial-boot chip), last upgrade state, Schedule OS upgrade form, Cancel pending upgrade (only until the host starts the apply: once the host reports it applying or staged it is refused with a 409, and a cancel sent before the host reported is confirmed by its next heartbeat, which records `appliance.upgrade_cancel_lost` and shows the running upgrade if the host had already started, #2021), Reboot host (with a double-confirm modal requiring an "I understand this will go offline" checkbox). A reboot is never refused for a running OS upgrade; the reboot question, here and on the node's own pages, says that one is running and that it will have to be scheduled again (#6220, #6238).
+- **OS & lifecycle** — installed appliance version, running + durable-default slots (with trial-boot chip), last upgrade state, Schedule OS upgrade form, Cancel pending upgrade (only until the host starts the apply: once the host reports it applying or staged it is refused with a 409, and a cancel sent before the host reported is confirmed by its next heartbeat, which records `appliance.upgrade_cancel_lost` and shows the running upgrade if the host had already started, #2021), Reboot host (with a double-confirm modal requiring an "I understand this will go offline" checkbox). A reboot is never refused for a running OS upgrade; the reboot question, here and on the node's own pages, says that one is running and that it will have to be scheduled again (#6220, #6238). When the reboot would take the control plane away, because another of its nodes is lost, both ask once more (#6608, see **Fleet asks before a reboot that takes the control plane away** below).
 - **Certificate** — serial, issued/expires timestamps for the supervisor certificate, and the node's **k3s API certificate** expiry beside it (also shown in the table's Cert column), with an in-progress renewal and the last failed attempt. Re-key + Delete actions on the modal footer.
 
 ### k3s certificate renewal (#5368)
@@ -5097,8 +5097,37 @@ start, and must not keep the others on the old supervisor (#6607).
 - Bring the lost member back, or replace it and let the replacement join,
   before you upgrade. An upgrade reboots every node, and a cluster that is a
   member short has nothing to cover for the one that reboots: nobody can sign
-  in until it is back. The DNS and DHCP agents wait for the lost member too
-  (above).
+  in until it is back. Fleet asks before it goes on (next paragraph). The DNS
+  and DHCP agents wait for the lost member too (above).
+
+**Fleet asks before a reboot that takes the control plane away (#6608).** The
+control plane works while more than half of its nodes are up: two of three,
+three of five. With one of three lost, a reboot of either node that is left
+takes the Kubernetes API away and the sign-in with it, on every node, until
+that node is back. With two of five lost, a reboot of a third takes the
+Kubernetes API away too, and the sign-in may go with it. The Rolling Upgrade
+does not start with a node down.
+**Reboot host**, **Reboot to boot new slot** and **Schedule OS upgrade** on a
+node's own row name the lost node, say what the reboot means, and go on once
+you confirm it. Until then nothing is asked of the node.
+
+- It asks only when this reboot takes the majority away. It does not ask when
+  one of five is lost, for the lost node itself, once the majority is gone
+  already, on a single node, or for a node outside the control plane.
+- A control plane of two nodes needs both. That is the state after a
+  **Replace**, until the new node has joined, so it asks then too, with no
+  node lost.
+- What counts is how the nodes are when you press the button, and again when
+  you confirm. Kubernetes takes about 40 seconds to call a node lost, and a
+  node you have just told to reboot works for a few seconds more. Neither is
+  named yet, so reboot one node at a time and wait until it is back.
+- If the nodes cannot be read within 8 seconds, there is no question and the
+  request goes on. The audit log's `control_plane_check` then says `unknown`
+  and why.
+- An API client gets a 409 whose `detail.code` is `control_plane_outage`, with
+  the lost nodes in `not_ready`. It resends the same call
+  (`/appliances/{id}/reboot` or `/appliances/{id}/upgrade`) with
+  `acknowledge_control_plane_outage: true` to go on.
 
 **One DNS server group per cluster (#1427).** The cluster has one
 `spatiumddi-appliance` chart and so one DNS agent group. Giving a
