@@ -12632,7 +12632,7 @@ async def _clear_ip_dns_zone(db: AsyncSession, ip: IPAddress, subnet: Subnet, *,
     zone and the PTR, queueing a delete op for each zone IPAM authors. The
     aliases are withdrawn, not deleted (#6880): publishing the address again
     brings them back, and one already waiting on an orphan or a cleared name
-    now waits for the zone. It then
+    now waits for the zone. The row keeps no name (``fqdn``, #6528). It then
     nulls ``forward_zone_id`` and empties ``extra_zone_ids``: with either left set,
     the next Sync DNS (and the scheduled auto-sync) lists the record missing
     there and publishes it again, as does a later unrelated edit. A subnet
@@ -12655,7 +12655,9 @@ async def _clear_ip_dns_zone(db: AsyncSession, ip: IPAddress, subnet: Subnet, *,
     await _rebatch_aliases(db, ip.id, orphan_alias_batch_id(ip.id), deletion_batch_id=batch_id)
     removed = await _sync_dns_record(db, ip, subnet, action="delete")
     ip.forward_zone_id = None
+    ip.reverse_zone_id = None
     ip.extra_zone_ids = []
+    ip.fqdn = None
     return removed or withdrawn > 0
 
 

@@ -218,6 +218,32 @@ async def test_a_name_taken_meanwhile_refuses_the_zone(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["bulk", "single"])
+async def test_none_leaves_no_dns_name_on_the_address(
+    client: AsyncClient, db_session: AsyncSession, how: str
+) -> None:
+    headers, sid, zone, _other = await _setup(client, db_session, subnet_zone=True)
+    ip_id = await _web(client, headers, sid, zone.id)
+
+    await _none(client, headers, ip_id, how)
+
+    got = await client.get(f"/api/v1/ipam/addresses/{ip_id}", headers=headers)
+    assert got.json()["fqdn"] is None
+    fqdn = f"web.{zone.name.rstrip('.')}"
+    export = await client.get(
+        f"/api/v1/ipam/export?subnet_id={sid}&format=csv&include_addresses=true", headers=headers
+    )
+    assert export.status_code == 200, export.text
+    assert "10.97.5.30" in export.text and fqdn not in export.text
+    row = await db_session.scalar(
+        select(IPAddress)
+        .where(IPAddress.address == "10.97.5.30")
+        .execution_options(populate_existing=True)
+    )
+    assert row is not None and row.reverse_zone_id is None
+
+
+@pytest.mark.asyncio
 async def test_a_bulk_zone_pick_leaves_a_taken_name_waiting_in_the_trash(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
