@@ -517,7 +517,8 @@ before the new pods start serving. Under `helm template` (GitOps), see
 
 `--reuse-values` keeps every value of the release it upgrades, including
 the defaults of the chart it was installed from. To take this chart's api
-sizing and autoscaler defaults (#3110), upgrade once with
+sizing and autoscaler defaults (#3110), and the shorter
+`redis.sentinel.failoverTimeoutMs` (#6941), upgrade once with
 `--reset-then-reuse-values` (Helm 3.14 or later). It starts from this
 chart's defaults and keeps the values you set:
 

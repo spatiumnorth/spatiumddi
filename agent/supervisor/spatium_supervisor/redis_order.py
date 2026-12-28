@@ -34,8 +34,8 @@ that does not run.
   The copy that waits may have been it until its node restarted. As long as they have
   chosen no other one it is to be the master, and on a new volume it would only wait
   for another one (#6861). That can take minutes: Sentinels that try at the same time
-  try again after two, and one leaves out a copy that has been without a master for
-  much longer than the Sentinel has been running.
+  try again later, and one leaves out a copy that has been without a master for much
+  longer than the Sentinel has been running.
 * Only while the copies before it are Ready. Else the StatefulSet would not make it
   again. So one at a time, and never the first copy, which the step above looks after.
 
@@ -64,7 +64,8 @@ _PODS = f"{_NAMESPACE}/pods?labelSelector=" + quote(
 # or restarts comes and goes.
 WAITS_S = 60
 # How long the copies that run may have no master before the log says that a person has
-# to look. Their Sentinels try again every two minutes (failover-timeout, twice).
+# to look. Their Sentinels try again every 40 s (failover-timeout, twice), and every two
+# minutes with the charts before 1.1.2.
 NO_MASTER_S = 600
 SENTINEL_PORT = 26379
 ASKS_S = 3

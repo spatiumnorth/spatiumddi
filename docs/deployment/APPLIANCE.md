@@ -776,6 +776,11 @@ the reference topologies are in
     come back, the other two have a master after about two minutes. When it
     takes longer:
     [Troubleshooting](../TROUBLESHOOTING.md#redis-has-no-master-or-a-copy-stays-in-init).
+  - **A lost node can split the vote (#6941).** The two Sentinels that are
+    left both have to agree on a new master, which takes 6 to 8 seconds. Now
+    and then both begin at the same moment, and each votes for itself. They
+    try again 40 seconds later, one after the other, so Redis has a master in
+    less than a minute. No background job starts until then.
 - **MetalLB, v0.15.3, L2 mode by default** (air-gap baked: controller +
   speaker, `frrk8s.external=false` until BGP is configured; pinned to the full v0.15.3 release —
   chart + images + CRDs — because v0.16.0 regressed the speaker's
