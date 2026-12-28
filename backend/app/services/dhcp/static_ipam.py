@@ -63,6 +63,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.db_transient import BROKEN_TRANSACTION_ERRORS
 from app.core.dns_names import host_in_zone_error_for_user
 from app.core.mac import canonicalize_mac
 from app.core.permissions import user_has_permission
@@ -111,6 +112,7 @@ __all__ = [
     "detach_ipam_for_static",
     "exchange_mirror_rows",
     "live_reservations_at",
+    "hold_scope_for_reservation",
     "lock_reservation_rows",
     "lock_static_rows",
     "plan_scope_overwrite",
@@ -950,6 +952,8 @@ async def upsert_ipam_for_static(
                 zone_id=await address_own_forward_zone_id(db, row),
                 action=action,
             )
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception:  # noqa: BLE001 — DNS sync is best-effort
             pass
         held = getattr(row, "_dns_cname_hold", None)
@@ -1109,6 +1113,8 @@ async def _give_back(
     if state.get("published"):
         try:
             await _sync_dns_record(db, row, subnet, zone_id=row.forward_zone_id, action="create")
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception:  # noqa: BLE001 — DNS sync is best-effort
             pass
     audit = _audit_mirror(user, "update", row, old=before, new=_mirror_audit_view(row))
@@ -1519,6 +1525,8 @@ async def detach_ipam_for_static(
         if subnet_row is not None:
             try:
                 await _sync_dns_record(db, row, subnet_row, action="delete")
+            except BROKEN_TRANSACTION_ERRORS:
+                raise
             except Exception:  # noqa: BLE001 — DNS sync is best-effort
                 pass
         audit_before = _mirror_audit_view(row)
@@ -1598,6 +1606,8 @@ async def publish_handover_ddns(db: AsyncSession, handovers: list[LeaseHandover]
             await apply_ddns_for_lease(
                 db, subnet=h.subnet, ipam_row=h.row, client_hostname=h.lease.hostname
             )
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception as exc:  # noqa: BLE001 — see the docstring
             logger.warning(
                 "dhcp_static_delete_lease_ddns_failed",
@@ -2016,6 +2026,8 @@ async def _delete_mirror_row(
     if subnet_row is not None:
         try:
             await _sync_dns_record(db, row, subnet_row, action="delete")
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception:  # noqa: BLE001 — DNS sync is best-effort
             pass
     await purge_trashed_address_records(db, [row.id])  # #3186
@@ -2194,6 +2206,7 @@ async def remove_ipam_for_scope_statics(
     keep_rows: Collection[uuid.UUID] = (),
     hand_over: bool = True,
     give_back: bool = True,
+    only: Collection[uuid.UUID] | None = None,
 ) -> int:
     """DELETE the IPAM mirror of every reservation under ``scope_id``.
 
@@ -2216,14 +2229,18 @@ async def remove_ipam_for_scope_statics(
     the rows in ``keep_rows``. ``removing_scopes`` and ``hand_over`` are passed
     through (see ``remove_ipam_for_static``). ``give_back`` is off when the
     subnet itself is going, so nothing is published again inside it (see
-    ``_delete_mirror_row``).
+    ``_delete_mirror_row``). ``only``, when given, limits it to those
+    reservations, for a caller that read the scope's before and leaves one
+    added since alone (#6829).
     """
     res = await db.execute(
         select(DHCPStaticAssignment)
         .where(DHCPStaticAssignment.scope_id == scope_id)
         .execution_options(include_deleted=True)
     )
-    statics = [st for st in res.scalars().all() if st.id not in keep]
+    statics = [
+        st for st in res.scalars().all() if st.id not in keep and (only is None or st.id in only)
+    ]
     going = {scope_id, *removing_scopes}
     if hand_over:
         await _lock_shared_addresses(db, statics, removing_scopes=going)
@@ -2294,6 +2311,19 @@ class PlannedRow:
     record: dict[str, Any] | None = None
 
 
+async def hold_scope_for_reservation(db: AsyncSession, scope_id: uuid.UUID) -> bool:
+    """For a request that writes a reservation of ``scope_id``, before its first
+    row lock: the scope's gate, shared, and whether the scope is still live.
+
+    Such a write locks address rows and only then, by its foreign key, the scope
+    row. A delete of the scope, its subnet or block takes them the other way
+    round, so the two wait on each other at the gate, holding nothing."""
+    from app.services.lock_order import lock_scope_gates  # noqa: PLC0415
+
+    await lock_scope_gates(db, [scope_id], exclusive=False)
+    return await db.scalar(select(DHCPScope.id).where(DHCPScope.id == scope_id)) is not None
+
+
 async def lock_reservation_rows(
     db: AsyncSession,
     static_ids: Collection[uuid.UUID],
@@ -2320,17 +2350,25 @@ async def lock_reservation_rows(
 
 
 async def plan_scope_overwrite(
-    db: AsyncSession, scope_id: uuid.UUID, reserved_ips: set[str]
+    db: AsyncSession,
+    scope_id: uuid.UUID,
+    reserved_ips: set[str],
+    *,
+    static_ids: Collection[uuid.UUID] | None = None,
 ) -> list[PlannedRow]:
     """What overwriting scope ``scope_id`` with reservations on ``reserved_ips``
     would do to each of its reservations' mirror rows. Read-only: the import's
-    preview shows it and its commit acts on it, each on the state it finds."""
-    sts = await db.execute(
-        select(DHCPStaticAssignment.id)
-        .where(DHCPStaticAssignment.scope_id == scope_id)
-        .execution_options(include_deleted=True)
-    )
-    return await _plan_mirror_rows(db, scope_id, list(sts.scalars().all()), reserved_ips)
+    preview shows it and its commit acts on it, each on the state it finds.
+    ``static_ids``, when given, are the reservations to plan for, not all the
+    scope has now."""
+    if static_ids is None:
+        sts = await db.execute(
+            select(DHCPStaticAssignment.id)
+            .where(DHCPStaticAssignment.scope_id == scope_id)
+            .execution_options(include_deleted=True)
+        )
+        static_ids = sts.scalars().all()
+    return await _plan_mirror_rows(db, scope_id, list(static_ids), reserved_ips)
 
 
 async def _plan_mirror_rows(

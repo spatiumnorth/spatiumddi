@@ -36,6 +36,7 @@ from app.services.firewall_mirror import (
     apply_nat,
     apply_objects,
     apply_subnets,
+    plan_resized_subnets,
 )
 from app.services.integration_ownership import refuse_sync_into_trashed_space
 from app.services.meraki.client import (
@@ -180,10 +181,12 @@ async def reconcile_org(db: AsyncSession, org: MerakiOrg) -> MirrorSummary:
     summary.object_count = len(objects)
     summary.nat_rule_count = len(nats)
 
+    # #6830 — before anything is written, so a resize locks as a hand-made one.
+    plan = await plan_resized_subnets(db, MERAKI_OWNER, org.id, org.ipam_space_id, subnets, summary)
     await apply_objects(db, MERAKI_OWNER, org.id, org.ipam_space_id, objects, summary)
     await apply_nat(db, MERAKI_OWNER, org.id, info.name or org.name, nats, summary)
     await apply_subnets(
-        db, MERAKI_OWNER, org.id, org.ipam_space_id, info.name or org.name, subnets, summary
+        db, MERAKI_OWNER, org.id, org.ipam_space_id, info.name or org.name, subnets, summary, plan
     )
     await apply_addresses(db, MERAKI_OWNER, org.id, org.ipam_space_id, addresses, summary)
 

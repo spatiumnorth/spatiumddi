@@ -225,6 +225,7 @@ from app.services.appliance.var_disk import (
 )
 from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
 from app.services.host_timezone import canonical_host_timezone
+from app.services.upgrades import control_plane_outage
 from app.services.upgrades import shared_tags as upgrade_shared_tags
 from app.services.upgrades.safety import assert_no_upgrade_in_flight
 from app.services.upgrades.schema_rollback import check_release_can_run, explain_not_converged
@@ -8534,6 +8535,9 @@ class ApplianceUpgradeRequest(BaseModel):
     # #1227 — proceed with a control-plane node going to a release that
     # cannot run on the database as it is now (an older image).
     acknowledge_schema_rollback: bool = False
+    # #6608 — proceed although the reboot this upgrade needs takes the control
+    # plane away until the node is back (another node is not Ready).
+    acknowledge_control_plane_outage: bool = False
 
 
 async def _require_node_staging_headroom(
@@ -8587,7 +8591,12 @@ async def schedule_appliance_upgrade(
     For air-gapped fleets, pass ``slot_image_id`` (an
     ``appliance_slot_image`` row from the upload endpoint) instead of
     ``desired_slot_image_url``. The control plane composes the
-    authenticated internal URL the supervisor pulls from."""
+    authenticated internal URL the supervisor pulls from.
+
+    409 with ``detail.code`` ``control_plane_outage`` when the reboot this
+    upgrade needs would leave the control plane without a majority, because
+    another of its nodes is not Ready (#6608). Resend with
+    ``acknowledge_control_plane_outage`` to go on."""
     # #1543 — reshapes the cluster or re-stamps a node: never mid-upgrade.
     await assert_no_upgrade_in_flight(db, operation_hint="a per-appliance slot upgrade")
     if (body.desired_slot_image_url is None) == (body.slot_image_id is None):
@@ -8631,6 +8640,12 @@ async def schedule_appliance_upgrade(
     schema_check = await _schema_check_for_version(
         db, row, body.desired_appliance_version, body.acknowledge_schema_rollback
     )
+
+    # #6608 — the staged slot needs a reboot, and with another control-plane
+    # node lost that reboot takes the control plane away. Asked now, before the
+    # download, and again at the reboot.
+    outage_check = await control_plane_outage.check_reboot(db, row, for_upgrade=True)
+    control_plane_outage.enforce(outage_check, acknowledged=body.acknowledge_control_plane_outage)
 
     # Resolve slot_image_id → internal URL + integrity/transport hints,
     # then stamp all four desired-state columns. Both live in
@@ -8702,6 +8717,8 @@ async def schedule_appliance_upgrade(
                 "slot_image_id": (str(body.slot_image_id) if body.slot_image_id else None),
                 "schema_check": schema_check,
                 "acknowledge_schema_rollback": body.acknowledge_schema_rollback,
+                "control_plane_check": outage_check and outage_check.to_dict(),
+                "acknowledge_control_plane_outage": body.acknowledge_control_plane_outage,
                 "installed_appliance_version": row.installed_appliance_version,
                 "direction": direction,
                 **({"dropped_slot_switch": dropped_switch} if dropped_switch else {}),
@@ -9246,6 +9263,14 @@ async def schedule_appliance_set_default_slot(
     return _row_to_schema(row)
 
 
+class ApplianceRebootRequest(BaseModel):
+    """Optional: a reboot nobody has to be asked about needs no body."""
+
+    # #6608 — proceed although this reboot takes the control plane away until
+    # the node is back (another node is not Ready).
+    acknowledge_control_plane_outage: bool = False
+
+
 @router.post(
     "/appliances/{appliance_id}/reboot",
     response_model=ApplianceRow,
@@ -9253,7 +9278,10 @@ async def schedule_appliance_set_default_slot(
     summary="Stamp a reboot request on an Application appliance",
 )
 async def schedule_appliance_reboot(
-    appliance_id: uuid.UUID, current_user: SuperAdmin, db: DB
+    appliance_id: uuid.UUID,
+    current_user: SuperAdmin,
+    db: DB,
+    body: ApplianceRebootRequest | None = None,
 ) -> ApplianceRow:
     """Stamps ``reboot_requested=True``. The supervisor's next
     heartbeat returns this; the supervisor writes the host-side
@@ -9264,6 +9292,12 @@ async def schedule_appliance_reboot(
     A running OS upgrade does not refuse the reboot: the reboot stops it, and
     it has to be scheduled again. The appliance row's ``last_upgrade_state``
     reads ``in-flight`` while one runs, as of the node's last heartbeat.
+
+    409 with ``detail.code`` ``control_plane_outage`` when this reboot would
+    leave the control plane without a majority, because another of its nodes
+    is not Ready (#6608). ``message`` says what is away until this one is back.
+    Resend with ``acknowledge_control_plane_outage`` to go on. When the nodes
+    cannot be read the reboot goes on, and the audit row says so.
 
     Strict appliance-only — docker / k8s deployments return 409 since
     there's no host to reboot from the supervisor."""
@@ -9284,6 +9318,9 @@ async def schedule_appliance_reboot(
                 "appliance OS."
             ),
         )
+    acknowledged = body is not None and body.acknowledge_control_plane_outage
+    outage_check = await control_plane_outage.check_reboot(db, row)
+    control_plane_outage.enforce(outage_check, acknowledged=acknowledged)
     request_reboot(row)
     db.add(
         AuditLog(
@@ -9295,6 +9332,10 @@ async def schedule_appliance_reboot(
             resource_id=str(row.id),
             resource_display=row.hostname,
             result="success",
+            new_value={
+                "control_plane_check": outage_check and outage_check.to_dict(),
+                "acknowledge_control_plane_outage": acknowledged,
+            },
         )
     )
     await db.commit()

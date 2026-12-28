@@ -32,6 +32,8 @@ from app.services.dhcp.static_conflicts import check_static_conflicts as _confli
 from app.services.dhcp.static_conflicts import resolve_static_identity, static_takeover_warnings
 from app.services.dhcp.static_ipam import (
     detach_ipam_for_static,
+    hold_scope_for_reservation,
+    lock_reservation_rows,
     publish_handover_ddns,
     settle_moved_reservation,
     static_aliases,
@@ -325,6 +327,11 @@ async def create_static(
         await _confirm_takeover(
             db, scope, body.ip_address, body.mac_address, body.duid, body.hostname, user=user
         )
+    # #6829 — the address row before the reservation, the order an import and
+    # a delete take them in.
+    if not await hold_scope_for_reservation(db, scope.id):
+        raise HTTPException(status_code=404, detail="Scope not found")
+    await lock_reservation_rows(db, [], scope.subnet_id, [body.ip_address])
     st = DHCPStaticAssignment(
         scope_id=scope_id,
         created_by_user_id=user.id,
@@ -436,6 +443,18 @@ async def update_static(
             user=user,
             static_id=st.id,
         )
+    if changes:
+        # #6828 — the address rows, then the reservation, the order an import
+        # and a delete take them in. One that got there first has removed it.
+        await hold_scope_for_reservation(db, scope.id)
+        await lock_reservation_rows(db, [static_id], scope.subnet_id, [str(new_ip)])
+        held = await db.scalar(
+            select(DHCPStaticAssignment.id)
+            .where(DHCPStaticAssignment.id == static_id)
+            .with_for_update(key_share=True)
+        )
+        if held is None:
+            raise HTTPException(status_code=404, detail="Static assignment not found")
     before = snapshot(st, changes)
     for k, v in changes.items():
         setattr(st, k, v)

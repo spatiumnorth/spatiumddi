@@ -7,7 +7,6 @@ orchestrator (Docker / K8s) restarts us.
 from __future__ import annotations
 
 import os
-import signal
 import sys
 import threading
 import time
@@ -29,6 +28,7 @@ from .metrics import MetricsPoller
 from .oom_watch import STABLE_SECONDS, OomWatch, cgroup_memory_limit_bytes, is_oom_status
 from .query_log_shipper import QueryLogShipper
 from .spool import SpoolManager
+from .stop_signal import StopSignal
 from .sync import SyncLoop, clear_ready_marker
 
 log = structlog.get_logger(__name__)
@@ -111,9 +111,9 @@ def _select_driver(cfg: AgentConfig) -> DriverBase:
 QUIESCE_SECONDS = 20.0
 
 
-def _idle_wait(stopping: threading.Event, seconds: float) -> bool:
+def _idle_wait(stopping: StopSignal, seconds: float) -> bool:
     """The main loop's tick: sleeps ``seconds``, or returns at once when a stop
-    was requested (the signal handler only sets the event, it never raises)."""
+    was requested (the signal handler only leaves a note, it never raises)."""
     return stopping.wait(seconds)
 
 
@@ -239,26 +239,10 @@ def run(cfg: AgentConfig) -> int:
     for t in threads:
         t.start()
 
-    stopping = threading.Event()
-
-    def _sig(_signum, _frame):  # noqa: ANN001
-        log.info("dns_agent_signal_received")
-        stopping.set()
-        heartbeat.stop()
-        syncer.stop()
-        if metrics is not None:
-            metrics.stop()
-        if query_log is not None:
-            query_log.stop()
-        if rndc_status is not None:
-            rndc_status.stop()
-        if ingest is not None:
-            ingest.stop()
-        if dnssec_guard is not None:
-            dnssec_guard.stop()
-
-    signal.signal(signal.SIGTERM, _sig)
-    signal.signal(signal.SIGINT, _sig)
+    # #6687: the handler only leaves a note. Everything a stop needs is done
+    # below, once the loop has seen it.
+    stopping = StopSignal()
+    stopping.install()
 
     # Every supported driver in this image manages its own daemon
     # process (BIND9, PowerDNS, Technitium). If the daemon dies, we exit
@@ -293,13 +277,11 @@ def run(cfg: AgentConfig) -> int:
     while not stopping.is_set():
         _idle_wait(stopping, 1.0)
         # A stop requested during the tick (SIGTERM / SIGINT: a DaemonSet
-        # rollout, a scale-down, an operator) has already stopped every
-        # worker thread through ``_sig`` and may have taken the daemon with
+        # rollout, a scale-down, an operator) may have taken the daemon with
         # it. Whatever the checks below would find dead now died because we
         # were told to stop — take the designed exit, not the crash exits,
-        # so the container's last state reads 0 rather than "thread died"
-        # / "daemon exited" (#1056: every rollout ended the old container
-        # with exit 2 and a dns_agent_thread_died in its log).
+        # so the container's last state reads 0 rather than "daemon exited"
+        # (#1056: every rollout ended the old container with exit 2).
         if stopping.is_set():
             break
         # #5596 — an applied boot whose serving check timed out keeps trying
@@ -344,7 +326,7 @@ def run(cfg: AgentConfig) -> int:
                     heartbeat.daemon_status = {"status": "ok"}
             elif driver.daemon_launched():
                 # The stop check above closes the 1 s sleep, not the checks
-                # themselves: ``_sig`` runs between bytecodes, so a SIGTERM
+                # themselves: the handler runs between bytecodes, so a SIGTERM
                 # that lands inside ``daemon_running()`` (a rollout that took
                 # named first) arrives here with the daemon gone and the stop
                 # already requested. A stop is a stop, whenever it lands.
@@ -401,6 +383,19 @@ def run(cfg: AgentConfig) -> int:
             syncer.note_orderly_exit()
             return 2
 
+    log.info("dns_agent_signal_received")
+    heartbeat.stop()
+    syncer.stop()
+    if metrics is not None:
+        metrics.stop()
+    if query_log is not None:
+        query_log.stop()
+    if rndc_status is not None:
+        rndc_status.stop()
+    if ingest is not None:
+        ingest.stop()
+    if dnssec_guard is not None:
+        dnssec_guard.stop()
     syncer.note_orderly_exit()
     # #5596 — a requested stop does NOT stop the daemon. named / pdns / dotnet
     # stop answering within ~0.3 s of a stop request, but the pod stays the

@@ -40,7 +40,7 @@ from typing import Any, Protocol
 import structlog
 from fastapi import HTTPException
 from sqlalchemy import delete, func, select
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, PendingRollbackError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.address_text import parse_address
@@ -1091,6 +1091,22 @@ def _canonical_cidr(raw: str) -> str:
     return str(ipaddress.ip_network(raw, strict=False))
 
 
+def _is_deadlock(exc: BaseException) -> bool:
+    """Whether ``exc`` comes of a deadlock (40P01). A step that swallowed it
+    leaves a ``PendingRollbackError``, which carries no SQLSTATE: its cause is
+    in its chain, or only named in its text."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(getattr(cur, "orig", None), "sqlstate", None) == "40P01":
+            return True
+        if isinstance(cur, PendingRollbackError) and "DeadlockDetectedError" in str(cur):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _scope_error(exc: Exception) -> str:
     """Operator-facing reason a scope failed. A database error's own text
     (a driver error, a bind value SQLAlchemy could not process, or a session
@@ -1121,7 +1137,7 @@ def _scope_error(exc: Exception) -> str:
         )
     if isinstance(exc, SQLAlchemyError):
         logger.warning("dhcp_import_scope_db_error", error=str(getattr(exc, "orig", exc)))
-        if getattr(getattr(exc, "orig", None), "sqlstate", None) == "40P01":  # deadlock_detected
+        if _is_deadlock(exc):
             return (
                 "another change to the same data ran at the same moment; nothing was "
                 "imported for this scope, run the import again"
@@ -1325,9 +1341,12 @@ async def _plan_overwrite(
     scope_id: uuid.UUID,
     subnet_id: uuid.UUID,
     reservations: list[ImportedReservation],
+    *,
+    static_ids: Collection[uuid.UUID] | None = None,
 ) -> _OverwritePlan:
     """Decide it for the preview and the commit alike, each on the state it
-    finds. Read-only.
+    finds. Read-only. ``static_ids``, when given, are the old reservations to
+    decide for.
 
     The file's reservation takes a row over when it makes the old reservation
     again (same address and MAC, #6078), or, under another MAC, when something
@@ -1342,8 +1361,12 @@ async def _plan_overwrite(
             .execution_options(populate_existing=True)
         )
     )
+    if static_ids is not None:
+        old = [st for st in old if st.id in static_ids]
     kept_statics = _kept_statics(reservations, old)
-    plan = await plan_scope_overwrite(db, scope_id, {r.ip_address for r in reservations})
+    plan = await plan_scope_overwrite(
+        db, scope_id, {r.ip_address for r in reservations}, static_ids=static_ids
+    )
     again = {str(old_id): key for key, old_id in kept_statics.items()}
     by_ip = {
         r.ip_address: _reservation_key(r.ip_address, r.mac_address, r.duid) for r in reservations
@@ -1885,6 +1908,57 @@ async def _report_holding(
     await progress.holding(subnet.id, zones)
 
 
+async def _added_meanwhile(
+    db: AsyncSession,
+    scope: DHCPScope,
+    cidr: str,
+    statics: list[DHCPStaticAssignment],
+    pools: list[DHCPPool],
+) -> list[str]:
+    """Name what was added to an overwritten scope while the commit ran, and is
+    kept beside the file's ``statics`` and ``pools`` (#6829).
+
+    Raises ValueError for a pool added so that overlaps one of the file's: no
+    server takes that configuration."""
+    from app.api.v1.dhcp.pools import _check_pool_overlap  # noqa: PLC0415
+
+    added_pools = list(
+        await db.scalars(
+            select(DHCPPool).where(
+                DHCPPool.scope_id == scope.id, DHCPPool.id.not_in([p.id for p in pools])
+            )
+        )
+    )
+    for pool in added_pools:
+        if pool.pool_type != "pd" and await _check_pool_overlap(
+            db, scope.id, str(pool.start_ip), str(pool.end_ip), exclude_id=pool.id
+        ):
+            raise ValueError(
+                f"the pool {pool.start_ip}-{pool.end_ip} was added to this scope while this "
+                "import ran, and it overlaps a pool of the file. Nothing was written for "
+                "this scope. Run the preview again."
+            )
+    added = list(
+        await db.scalars(
+            select(DHCPStaticAssignment)
+            .where(
+                DHCPStaticAssignment.scope_id == scope.id,
+                DHCPStaticAssignment.id.not_in([st.id for st in statics]),
+            )
+            .order_by(DHCPStaticAssignment.ip_address)
+        )
+    )
+    names = [f"reservation {st.ip_address}" for st in added]
+    names += [f"pool {p.start_ip}-{p.end_ip}" for p in added_pools]
+    if not names:
+        return []
+    more = f" and {len(names) - _MAX_NAMED} more" if len(names) > _MAX_NAMED else ""
+    return [
+        f"{cidr}: added while this import ran, not from the file, and kept: "
+        f"{', '.join(names[:_MAX_NAMED])}{more}."
+    ]
+
+
 async def _commit_one_scope(
     db: AsyncSession,
     *,
@@ -2016,11 +2090,28 @@ async def _commit_one_scope(
             subnet.id,
             [r.ip_address for r in reservations],
         )
-        overwrite = await _plan_overwrite(db, existing.id, subnet.id, reservations)
+        # #6829 — the reservations this Overwrite replaces, read once and held:
+        # the plan, the removals and the delete below are of these alone, so
+        # one added since is kept and named. An edit of one of them waits
+        # (#6828).
+        old_static_ids = set(
+            await db.scalars(
+                select(DHCPStaticAssignment.id)
+                .where(DHCPStaticAssignment.scope_id == existing.id)
+                .order_by(DHCPStaticAssignment.id)
+                .with_for_update()
+                .execution_options(include_deleted=True)
+            )
+        )
+        overwrite = await _plan_overwrite(
+            db, existing.id, subnet.id, reservations, static_ids=old_static_ids
+        )
         # Both collections as they are now, not as read before the lock.
         await db.refresh(existing, ["pools", "statics"])
+        replaced_pools = list(existing.pools)
+        replaced_statics = [st for st in existing.statics if st.id in old_static_ids]
         addresses_removed = [str(p.row.address) for p in overwrite.removed]
-        pools_removed, reservations_removed = len(existing.pools), len(existing.statics)
+        pools_removed, reservations_removed = len(replaced_pools), len(replaced_statics)
         await _lock_overwrite(db, subnet, overwrite, reservations)
         await remove_ipam_for_scope_statics(
             db,
@@ -2029,6 +2120,7 @@ async def _commit_one_scope(
             keep_bound=True,
             user=current_user,
             audits=ip_audits,
+            only=old_static_ids,
             keep=set(overwrite.kept_statics.values()),
             # Another scope's reservation takes these: settled below (#6079).
             # The file's reservation takes the others, under whatever MAC.
@@ -2050,9 +2142,9 @@ async def _commit_one_scope(
     old_statics: dict[tuple[str, str], DHCPStaticAssignment] = {}
 
     if overwrite is not None and existing is not None:
-        old_pools = {_pool_key(p): p for p in existing.pools}
+        old_pools = {_pool_key(p): p for p in replaced_pools}
         old_statics = {
-            _reservation_key(st.ip_address, st.mac_address, st.duid): st for st in existing.statics
+            _reservation_key(st.ip_address, st.mac_address, st.duid): st for st in replaced_statics
         }
         # The scope row stays, so everything the source has no word for stays
         # with it: relay agents, phone and PXE profiles, a disabled state
@@ -2065,8 +2157,10 @@ async def _commit_one_scope(
             # ``enable`` is only true for Windows when the operator asked.
             take_state=source == "windows_dhcp" and enable,
         )
-        for child in (DHCPPool, DHCPStaticAssignment):
-            await db.execute(delete(child).where(child.scope_id == existing.id))
+        await db.execute(delete(DHCPPool).where(DHCPPool.id.in_([p.id for p in replaced_pools])))
+        await db.execute(
+            delete(DHCPStaticAssignment).where(DHCPStaticAssignment.id.in_(old_static_ids))
+        )
         await db.refresh(existing, ["pools", "statics"])
         for column, value in values.items():
             setattr(existing, column, value)
@@ -2089,9 +2183,10 @@ async def _commit_one_scope(
     await db.flush()
 
     pools_created = 0
+    imported_pools: list[DHCPPool] = []
     for p in parsed.pools:
         was = old_pools.get(_pool_key(p))
-        db.add(
+        imported_pools.append(
             DHCPPool(
                 scope_id=scope.id,
                 name=p.name or (was.name if was else ""),
@@ -2113,6 +2208,7 @@ async def _commit_one_scope(
             )
         )
         pools_created += 1
+    db.add_all(imported_pools)
 
     statics = [
         DHCPStaticAssignment(
@@ -2204,6 +2300,9 @@ async def _commit_one_scope(
             for p in overwrite.plan
             if p.row.id in overwrite.taken or str(p.row.address) in kept
         ]
+    added_warnings = (
+        await _added_meanwhile(db, scope, cidr, statics, imported_pools) if overwrote else []
+    )
     db.add_all(ip_audits)
     # Link the subnet to the group so IPAM reflects DHCP ownership. Written
     # with the audit rows, so the chain lock is taken before the subnet row:
@@ -2262,7 +2361,7 @@ async def _commit_one_scope(
         addresses_returned=addresses_returned,
         pools_removed=pools_removed,
         reservations_removed=reservations_removed,
-        warnings=[*router_notes, *ipam_warnings],
+        warnings=[*added_warnings, *router_notes, *ipam_warnings],
     )
 
 

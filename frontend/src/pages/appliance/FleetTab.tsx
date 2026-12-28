@@ -47,6 +47,7 @@ import {
   type StorageActionResult,
   type SupervisorCapabilities,
   type UpgradeImage,
+  type ControlPlaneOutage,
   type SchemaRollbackCheck,
   formatApiError,
   type StepUpFields,
@@ -55,6 +56,7 @@ import {
   schemaRollbackAckLabel,
   schemaRollbackRefusal,
 } from "@/lib/schema-rollback";
+import { controlPlaneOutage } from "@/lib/control-plane-outage";
 import {
   hostUpgradeActivity,
   upgradeAlreadyStartedRefusal,
@@ -6389,6 +6391,13 @@ function ApplianceOsUpgradeSection({
     check: SchemaRollbackCheck;
     proceed: () => void;
   } | null>(null);
+  // #6608 — the server asks before a reboot that takes the control plane
+  // away, and before the upgrade that needs one.
+  const [outage, setOutage] = useState<{
+    check: ControlPlaneOutage;
+    before: "reboot" | "upgrade";
+    proceed: () => void;
+  } | null>(null);
 
   const isApplianceHost =
     row.deployment_kind === "appliance" || row.deployment_kind === null;
@@ -6444,22 +6453,34 @@ function ApplianceOsUpgradeSection({
     );
   }
 
+  // The two questions can follow each other, so a retry carries every answer
+  // given so far.
+  type UpgradeAnswers = { schemaRollback?: boolean; outage?: boolean };
   const scheduleUpgrade = useMutation({
-    mutationFn: (acknowledge: boolean) =>
+    mutationFn: (answers: UpgradeAnswers) =>
       applianceApprovalApi.scheduleUpgrade(
         row.id,
         tag.trim(),
         sourceKind === "url"
           ? { kind: "url", url: imageUrl.trim() }
           : { kind: "uploaded", slot_image_id: slotImageId },
-        acknowledge,
+        answers.schemaRollback,
+        answers.outage,
       ),
-    onError: (err) => {
+    onError: (err, answers) => {
       const check = schemaRollbackRefusal(err);
       if (check)
         setSchemaRefusal({
           check,
-          proceed: () => scheduleUpgrade.mutate(true),
+          proceed: () =>
+            scheduleUpgrade.mutate({ ...answers, schemaRollback: true }),
+        });
+      const asked = controlPlaneOutage(err);
+      if (asked)
+        setOutage({
+          check: asked,
+          before: "upgrade",
+          proceed: () => scheduleUpgrade.mutate({ ...answers, outage: true }),
         });
     },
     onSuccess: () => {
@@ -6467,6 +6488,7 @@ function ApplianceOsUpgradeSection({
       setTag("");
       setImageUrl("");
       setSlotImageId("");
+      setOutage(null);
     },
   });
   // #1182 — which way the typed target moves this node. Never blocked: this
@@ -6516,12 +6538,26 @@ function ApplianceOsUpgradeSection({
     (e) => e && !schemaRollbackRefusal(e),
   );
   const reboot = useMutation({
-    mutationFn: () => applianceApprovalApi.scheduleReboot(row.id),
+    mutationFn: (acknowledge: boolean) =>
+      applianceApprovalApi.scheduleReboot(row.id, acknowledge),
+    onError: (err) => {
+      const asked = controlPlaneOutage(err);
+      if (asked) {
+        setRebootConfirm(false);
+        setOutage({
+          check: asked,
+          before: "reboot",
+          proceed: () => reboot.mutate(true),
+        });
+      }
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       setRebootConfirm(false);
+      setOutage(null);
     },
   });
+  const outageAnswer = outage?.before === "upgrade" ? scheduleUpgrade : reboot;
 
   return (
     <div>
@@ -6754,7 +6790,7 @@ function ApplianceOsUpgradeSection({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => scheduleUpgrade.mutate(false)}
+              onClick={() => scheduleUpgrade.mutate({})}
               disabled={
                 !tag.trim() ||
                 direction === "same" ||
@@ -6774,7 +6810,8 @@ function ApplianceOsUpgradeSection({
                 : "Schedule OS upgrade"}
             </button>
             {scheduleUpgrade.error &&
-              !schemaRollbackRefusal(scheduleUpgrade.error) && (
+              !schemaRollbackRefusal(scheduleUpgrade.error) &&
+              !controlPlaneOutage(scheduleUpgrade.error) && (
                 <span className="text-xs text-rose-700 dark:text-rose-300">
                   {formatApiError(scheduleUpgrade.error)}
                 </span>
@@ -6808,7 +6845,7 @@ function ApplianceOsUpgradeSection({
             <Power className="h-3.5 w-3.5" />
             Reboot host
           </button>
-          {reboot.error && (
+          {reboot.error && !controlPlaneOutage(reboot.error) && (
             <span
               role="alert"
               className="text-xs text-rose-700 dark:text-rose-300"
@@ -6847,12 +6884,41 @@ function ApplianceOsUpgradeSection({
           error={
             reboot.error ? formatApiError(reboot.error, "Reboot failed") : null
           }
-          onConfirm={() => reboot.mutate()}
+          onConfirm={() => reboot.mutate(false)}
           onClose={() => {
             setRebootConfirm(false);
             reboot.reset();
           }}
           requireCheckboxLabel={`I understand ${row.hostname} will go offline for ~30–60 s`}
+        />
+      )}
+
+      {outage && (
+        <ConfirmModal
+          open
+          title={`Rebooting ${row.hostname} takes the control plane away`}
+          message={
+            <>
+              <p className="text-sm">{outage.check.message}</p>
+              <p className="mt-2 text-sm">{outage.check.advice}</p>
+            </>
+          }
+          confirmLabel={
+            outage.before === "upgrade" ? "Schedule anyway" : "Reboot anyway"
+          }
+          tone="destructive"
+          loading={outageAnswer.isPending}
+          error={
+            outageAnswer.error && !controlPlaneOutage(outageAnswer.error)
+              ? formatApiError(outageAnswer.error)
+              : null
+          }
+          onConfirm={outage.proceed}
+          onClose={() => {
+            setOutage(null);
+            outageAnswer.reset();
+          }}
+          requireCheckboxLabel={`I understand that the control plane is away until ${row.hostname} is back`}
         />
       )}
 

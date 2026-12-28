@@ -918,11 +918,14 @@ def get_node(name: str) -> tuple[int, dict[str, Any] | None]:
 
 def list_nodes(
     label_selector: str | None = None,
+    *,
+    timeout: float = 10.0,
 ) -> tuple[int, list[dict[str, Any]]]:
     """List Nodes, optionally filtered by label selector.
 
     Returns (status, items). On non-200 returns the status + empty list
-    so the caller can branch cleanly without a None check.
+    so the caller can branch cleanly without a None check. ``timeout`` is the
+    socket's, for a caller somebody is waiting on.
     """
     cfg = get_config()
     if cfg is None:
@@ -930,7 +933,7 @@ def list_nodes(
     path = "/api/v1/nodes"
     if label_selector:
         path += f"?labelSelector={quote(label_selector)}"
-    status, body = _request("GET", path)
+    status, body = _request("GET", path, timeout=timeout)
     if status != 200:
         return status, []
     try:

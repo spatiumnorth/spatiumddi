@@ -453,6 +453,7 @@ async def _audit_login_failure(
     reason: str,
     auth_source: str = "local",
     user: User | None = None,
+    detail: dict[str, object] | None = None,
 ) -> None:
     """Persist a login-failure audit row and, when the failure was
     against a known local user, bump the lockout counter (issue #71).
@@ -490,7 +491,7 @@ async def _audit_login_failure(
             resource_id=str(user.id) if user else "",
             resource_display=username or "<unknown>",
             result="failure",
-            new_value={"reason": reason},
+            new_value={"reason": reason, **(detail or {})},
         )
     )
     if just_locked and user is not None:
@@ -652,6 +653,7 @@ async def _try_external_password_login(
                 reason=exc.reason,
                 auth_source=provider.name,
                 user=exc.user,
+                detail=exc.audit,
             )
             if exc.reason == "account_disabled":
                 # Same answer the local path gives a disabled account. The
@@ -2399,6 +2401,7 @@ async def oidc_callback(
             reason=exc.reason,
             auth_source=provider.name,
             user=exc.user,
+            detail=exc.audit,
         )
         if exc.reason == "account_disabled":
             return _login_error_redirect("account_disabled")
@@ -2565,6 +2568,7 @@ async def saml_callback(
             reason=exc.reason,
             auth_source=provider.name,
             user=exc.user,
+            detail=exc.audit,
         )
         if exc.reason == "account_disabled":
             return _login_error_redirect("account_disabled")

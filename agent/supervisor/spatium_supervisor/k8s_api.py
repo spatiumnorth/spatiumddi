@@ -1287,7 +1287,8 @@ class PostgresReclaim:
     # never counted as reclaimed again
     terminating: list[str] = field(default_factory=list)
     # the instances' Jobs that went first (#6439), and what kept one of them;
-    # that is no ``error``: the claims and the pod go all the same
+    # that alone is no ``error``: the claims of a copy that the database wants no
+    # more go all the same, and those of one it still wants say so themselves
     jobs: list[str] = field(default_factory=list)
     jobs_error: str = ""
 
@@ -1382,13 +1383,12 @@ def reclaim_stranded_postgres_storage(
     would wait for the claim for good, and while a Job is unfinished the
     operator builds no other replica. One that has finished would be taken for
     the Job of the next copy: the operator finds that name in use, marks the
-    new, empty claim as filled, and starts the replica on nothing. A Job that
-    cannot be read or deleted does not stop the reclaim.
-    :func:`delete_claimless_replica_job` finds it afterwards only while its
-    claim is still missing, so only while something else holds the operator
-    back, such as an unfinished Job. Otherwise the operator makes the claim
-    again within seconds and takes a finished Job for its copy, and somebody
-    has to delete that Job, the claim and the pod by hand.
+    new, empty claim as filled, and starts the replica on nothing. So the claims
+    of a copy that the database still wants stay for as long as one of its Jobs
+    cannot be read or deleted (#6736): ``keep_place`` below raises then, and the
+    next sweep tries again. Those of a copy it wants no more go all the same. No
+    other copy takes that number before the next promote, and until then
+    :func:`delete_claimless_replica_job` finds the Job without its claim.
 
     #6609: with the claim gone the operator asks for the next copy at once, and
     after a Replace no node is free for it before the replacement is there: a live
