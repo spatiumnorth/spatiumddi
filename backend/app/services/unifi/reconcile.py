@@ -45,6 +45,7 @@ from app.models.unifi import UnifiController
 from app.models.vlans import VLAN, Router
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     addresses_in_space,
@@ -776,6 +777,7 @@ async def _apply_addresses(
     if pre_dedup_dirty:
         await db.flush()
 
+    claimed_dirty: set[Any] = set()
     desired_addrs = list(desired_map.keys())
     if desired_addrs:
         # #2577 — adoption candidates come from the controller's own space
@@ -796,6 +798,16 @@ async def _apply_addresses(
             # phase 0 dedup), skip the entire adoption group — we'd
             # only end up with two unifi-owned rows again.
             if addr in already_adopted:
+                for row in rows:
+                    if row.unifi_controller_id == controller.id:
+                        claimed_dirty |= await claim_address(
+                            db,
+                            row,
+                            "unifi_controller_id",
+                            controller.id,
+                            desired_map,
+                            summary.warnings,
+                        )
                 continue
             # Otherwise pick the most-recently-modified candidate
             # that's eligible for adoption (not owned by another
@@ -815,9 +827,9 @@ async def _apply_addresses(
                 continue
             eligible.sort(key=lambda r: r.modified_at or datetime.min, reverse=True)
             winner = eligible[0]
-            winner.unifi_controller_id = controller.id
-            if winner.user_modified_at is None:
-                winner.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, winner, "unifi_controller_id", controller.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     current = {
@@ -831,18 +843,14 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.unifi_controller_id == controller.id}
+    dirty_subnets: set[Any] = claimed_dirty | {
+        s.id for s in subnets if s.unifi_controller_id == controller.id
+    }
 
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired_map:
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                row.unifi_controller_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "unifi_controller_id", summary)
+    summary.addresses_deleted += len(gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:

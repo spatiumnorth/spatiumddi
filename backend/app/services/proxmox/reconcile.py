@@ -43,6 +43,7 @@ from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.proxmox import ProxmoxNode
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
@@ -727,20 +728,23 @@ async def _apply_addresses(
     # desired (subnet, address) tuples. "Operator-owned" means
     # ``proxmox_node_id IS NULL``: an IP the user created before
     # enabling the Proxmox integration, or a row from a different
-    # integration. We adopt the row by stamping ``proxmox_node_id``
-    # AND ``user_modified_at = now()``, which locks the operator's
-    # hostname / description / status / mac from being clobbered on
-    # subsequent reconciles. We never claim rows owned by another
+    # integration. ``claim_address`` adopts the row and decides whether
+    # its hostname / description / status / mac are locked against
+    # subsequent reconciles (#6908). We never claim rows owned by another
     # Proxmox endpoint or by Kubernetes / Docker — those are skipped
     # with a counter bump so the operator can see the conflict.
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing = await addresses_in_space(db, node.ipam_space_id, desired_addrs)
         for row in existing:
             if row.proxmox_node_id == node.id:
-                continue  # already ours
+                claimed_dirty |= await claim_address(
+                    db, row, "proxmox_node_id", node.id, desired_map, summary.warnings
+                )
+                continue
             if row.proxmox_node_id is not None:
                 # Owned by a different Proxmox endpoint — skip.
                 summary.warnings.append(
@@ -752,9 +756,9 @@ async def _apply_addresses(
                     f"address {row.address} owned by another integration; not claiming"
                 )
                 continue
-            row.proxmox_node_id = node.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "proxmox_node_id", node.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -766,22 +770,14 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.proxmox_node_id == node.id}
+    dirty_subnets: set[Any] = {
+        s.id for s in subnets if s.proxmox_node_id == node.id
+    } | claimed_dirty
 
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired_map:
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                # Operator has invested edits in this row; preserve it.
-                # Releasing the FK lets the operator see a clean
-                # "manually managed" row instead of having their data
-                # silently deleted when a VM goes away.
-                row.proxmox_node_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "proxmox_node_id", summary)
+    summary.addresses_deleted += len(gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:

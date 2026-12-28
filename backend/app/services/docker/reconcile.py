@@ -47,6 +47,7 @@ from app.services.docker.client import (
     DockerClient,
     DockerClientError,
 )
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
@@ -467,17 +468,19 @@ async def _apply_addresses(
         desired_map[d.address] = d
 
     # Phase 1 — claim pre-existing operator-owned rows at the desired
-    # addresses. See the matching block in services/proxmox/reconcile.py
-    # for the full rationale. Operator rows (no integration FK) are
-    # adopted with ``user_modified_at`` stamped so their values stay
-    # locked; rows owned by another integration are skipped + warned.
+    # addresses. ``claim_address`` decides what is locked (#6908); rows owned
+    # by another integration are skipped + warned.
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing = await addresses_in_space(db, host.ipam_space_id, desired_addrs)
         for row in existing:
             if row.docker_host_id == host.id:
+                claimed_dirty |= await claim_address(
+                    db, row, "docker_host_id", host.id, desired_map, summary.warnings
+                )
                 continue
             if row.docker_host_id is not None:
                 summary.warnings.append(
@@ -489,9 +492,9 @@ async def _apply_addresses(
                     f"address {row.address} owned by another integration; not claiming"
                 )
                 continue
-            row.docker_host_id = host.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "docker_host_id", host.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -503,20 +506,12 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.docker_host_id == host.id}
+    dirty_subnets: set[Any] = {s.id for s in subnets if s.docker_host_id == host.id} | claimed_dirty
 
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired_map:
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                # Preserve operator-edited rows when the upstream
-                # disappears — release the FK rather than delete.
-                row.docker_host_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "docker_host_id", summary)
+    summary.addresses_deleted += len(gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:

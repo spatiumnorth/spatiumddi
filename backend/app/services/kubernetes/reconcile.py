@@ -57,6 +57,7 @@ from app.models.kubernetes import KubernetesCluster
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.cname_conflict import find_record_insert_conflict
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
@@ -621,12 +622,16 @@ async def _apply_addresses(
     # addresses. See the matching block in services/proxmox/reconcile.py
     # for the full rationale.
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing = await addresses_in_space(db, cluster.ipam_space_id, desired_addrs)
         for row in existing:
             if row.kubernetes_cluster_id == cluster.id:
+                claimed_dirty |= await claim_address(
+                    db, row, "kubernetes_cluster_id", cluster.id, desired_map, summary.warnings
+                )
                 continue
             if row.kubernetes_cluster_id is not None:
                 summary.warnings.append(
@@ -638,9 +643,9 @@ async def _apply_addresses(
                     f"address {row.address} owned by another integration; not claiming"
                 )
                 continue
-            row.kubernetes_cluster_id = cluster.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "kubernetes_cluster_id", cluster.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -662,20 +667,14 @@ async def _apply_addresses(
     # still fix stale numbers left by pre-backfill data or out-of-
     # band edits. Non-k8s subnets (e.g. the node LAN) land here
     # only when something actually changed.
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.kubernetes_cluster_id == cluster.id}
+    dirty_subnets: set[Any] = {
+        s.id for s in subnets if s.kubernetes_cluster_id == cluster.id
+    } | claimed_dirty
 
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired_map:
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                # Preserve operator-edited rows when the upstream
-                # disappears — release the FK rather than delete.
-                row.kubernetes_cluster_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "kubernetes_cluster_id", summary)
+    summary.addresses_deleted += len(gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:

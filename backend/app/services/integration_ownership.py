@@ -132,12 +132,14 @@ async def subnet_has_surviving_addresses(
     survivor: the system wrote it and nobody has made it theirs, so it goes
     with the subnet rather than keeping a mirror's subnet forever.
     """
+    from app.services.integration_claim import kept_content  # noqa: PLC0415
     from app.services.ipam.subnet_placeholders import untouched_gateway_row  # noqa: PLC0415
 
     if own_fk not in INTEGRATION_OWNERSHIP:
         raise ValueError(f"not an integration ownership FK: {own_fk!r}")
     survivor = or_(
         IPAddress.user_modified_at.is_not(None),
+        kept_content(own_fk),
         getattr(IPAddress, own_fk).is_(None),
         *(getattr(IPAddress, fk).is_not(None) for fk in INTEGRATION_OWNERSHIP if fk != own_fk),
     )
@@ -491,8 +493,10 @@ async def release_integration_rows(
     handler, in the same transaction, immediately before ``db.delete``.
 
     * Addresses the target owns that an operator touched
-      (``user_modified_at``), another integration owns, or that carry a DNS
-      record / static reservation are un-claimed (FK cleared, row kept).
+      (``user_modified_at``), that were claimed with content on them
+      (``integration_claim.kept_content``), another integration owns, or
+      that carry a DNS record / static reservation are un-claimed (FK cleared,
+      row kept).
     * A subnet is un-claimed when :func:`subnet_operator_state` finds
       operator content on it: an address in it survives, a DHCP scope (live
       or in Trash), a registry row or a subnet-domain link hangs off it, it
@@ -508,6 +512,7 @@ async def release_integration_rows(
     if own_fk not in INTEGRATION_OWNERSHIP:
         raise ValueError(f"not an integration ownership FK: {own_fk!r}")
     from app.models.ipam import IPBlock, Subnet  # noqa: PLC0415
+    from app.services.integration_claim import kept_content  # noqa: PLC0415
 
     summary = ReleaseSummary()
     fk_addr = getattr(IPAddress, own_fk)
@@ -515,6 +520,7 @@ async def release_integration_rows(
     # 1. Addresses. A purely mirrored one is left for the FK cascade.
     survivor = or_(
         IPAddress.user_modified_at.is_not(None),
+        kept_content(own_fk),
         *(getattr(IPAddress, fk).is_not(None) for fk in INTEGRATION_OWNERSHIP if fk != own_fk),
         address_operator_ref(IPAddress.id),
     )

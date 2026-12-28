@@ -63,6 +63,7 @@ from app.services.cloud.base import (
     get_connector,
 )
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
@@ -628,15 +629,19 @@ async def _apply_addresses(
         desired_map[d.address] = d
 
     # Phase 1 — claim pre-existing operator-owned rows at the desired
-    # addresses, stamping ``user_modified_at`` so their soft fields lock.
+    # addresses; ``claim_address`` decides whose soft fields lock (#6908).
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing_rows = await addresses_in_space(db, space_ids, desired_addrs)
         for row in existing_rows:
             if row.cloud_endpoint_id == endpoint.id:
-                continue  # already ours
+                claimed_dirty |= await claim_address(
+                    db, row, "cloud_endpoint_id", endpoint.id, desired_map, summary.warnings
+                )
+                continue
             if row.cloud_endpoint_id is not None:
                 summary.warnings.append(
                     f"address {row.address} owned by another Cloud endpoint; not claiming"
@@ -652,9 +657,9 @@ async def _apply_addresses(
             # string (different space) would be wrongly adopted.
             if row.subnet_id not in {s.id for s in subnets}:
                 continue
-            row.cloud_endpoint_id = endpoint.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "cloud_endpoint_id", endpoint.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -666,22 +671,16 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = set(endpoint_subnet_ids)
+    dirty_subnets: set[Any] = set(endpoint_subnet_ids) | claimed_dirty
 
     # Prune endpoint-owned rows no longer desired (preserve operator-edited
     # rows by releasing the FK instead of deleting). Skipped on a partial
     # pull (#430) — a failed scope makes "no longer desired" unreliable.
     if allow_delete:
-        gone: list[IPAddress] = []
-        for addr, row in current.items():
-            if addr not in desired_map:
-                dirty_subnets.add(row.subnet_id)
-                if row.user_modified_at is not None:
-                    row.cloud_endpoint_id = None
-                    summary.addresses_updated += 1
-                else:
-                    gone.append(row)
-                    summary.addresses_deleted += 1
+        vanished = [row for addr, row in current.items() if addr not in desired_map]
+        dirty_subnets.update(row.subnet_id for row in vanished)
+        gone = await release_vanished(db, vanished, "cloud_endpoint_id", summary)
+        summary.addresses_deleted += len(gone)
         # #3200 — one retraction for the whole sweep, before the deletes flush.
         await retract_address_dns(db, [r.id for r in gone])
         for row in gone:
