@@ -428,7 +428,7 @@ def seed_tick(monkeypatch, tmp_path):
         k8s_api, "reclaim_stranded_postgres_storage", lambda **k: k8s_api.PostgresReclaim()
     )
     monkeypatch.setattr(
-        heartbeat, "_etcd_evictions", types.SimpleNamespace(tick=lambda asked, wanted=(): ([], {}))
+        heartbeat, "_etcd_evictions", types.SimpleNamespace(tick=lambda asked, wanted=(): ([], {}), no_member=set())
     )
     for name in (
         "_nodes_deleted",

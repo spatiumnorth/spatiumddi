@@ -1022,7 +1022,11 @@ it was promoted or not. What stops it is the seed's firewall, which closes ports
 leaves the seed as the only member they close with the next heartbeat the seed
 gets an answer to, which is about half a minute later, and more while the API is
 away. The seed removes a member that came back in that gap when it sees it within
-five minutes of the Replace.
+five minutes of the Replace, and deletes the Kubernetes node that came with it
+(`supervisor.heartbeat.late_node`, #6703). A release before 1.1.2 left that node in
+the list, `NotReady`, and the Cluster page and cluster DNS went on counting the box.
+It stays there after the upgrade too: delete it on the seed with
+`k3s kubectl delete node <name>`, unless the box is to be promoted again.
 
 The node gets another pod subnet when it joins. Until flannel has written that one
 to `/run/flannel/subnet.env`, a new pod would get an address of the old subnet and
