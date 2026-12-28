@@ -297,3 +297,100 @@ async def test_a_reservation_in_the_trash_stays_there(
     (st,) = await rig.statics()
     assert str(st.id) == rig.static_id and st.deleted_at is not None
     assert (await rig.row()).status == "docker-container"
+
+
+_IPAM_ONLY = [{"action": "*", "resource_type": r} for r in ("subnet", "ip_address", "dns_record")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refused_by", "field"),
+    [("permission", "hostname"), ("permission", "mac_address"), ("clash", "mac_address")],
+)
+async def test_a_refused_update_leaves_the_row_as_saved(
+    client: AsyncClient, db_session: AsyncSession, refused_by: str, field: str
+) -> None:
+    rig = await _rig(client, db_session)
+    db = rig.db
+    row_id = (await rig.row()).id
+    value = {"hostname": "plotter", "mac_address": "02:00:5e:00:00:99"}[field]
+    headers = rig.h
+    if refused_by == "permission":
+        headers = await _user(db, _IPAM_ONLY)
+    else:
+        (st,) = await rig.statics()
+        r = await client.post(
+            f"/api/v1/dhcp/scopes/{st.scope_id}/statics",
+            headers=rig.h,
+            json={"ip_address": "10.68.0.50", "mac_address": value, "force": True},
+        )
+        assert r.status_code == 201, r.text
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{row_id}", headers=headers, json={field: value, "force": True}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["dhcp_static_warning"]
+    row = await rig.row()
+    assert row.status == "docker-container"
+    assert str(getattr(row, field)) == value
+    st = next(s for s in await rig.statics() if str(s.id) == rig.static_id)
+    assert (st.hostname, str(st.mac_address)) == ("printer", MAC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["hostname", "mac_address"])
+async def test_releasing_gives_back_the_sources_values_not_the_typed_ones(
+    client: AsyncClient, db_session: AsyncSession, field: str
+) -> None:
+    rig = await _rig(client, db_session)
+    row = await rig.row()
+    row_id, mac = row.id, str(row.mac_address)
+    value = {"hostname": "plotter", "mac_address": "02:00:5e:00:00:99"}[field]
+    r = await client.put(f"/api/v1/ipam/addresses/{row_id}", headers=rig.h, json={field: value})
+    assert r.status_code == 200, r.text
+    row = await rig.release()
+    assert (row.status, row.hostname, str(row.mac_address)) == ("docker-container", "c0", mac)
+    assert (row.fqdn or "c0").split(".")[0] == "c0"
+
+
+@pytest.mark.asyncio
+async def test_a_later_save_does_not_copy_the_syncs_description(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    rig = await _rig(client, db_session)
+    row_id = (await rig.row()).id
+    for value in ("b", "c"):
+        r = await client.put(
+            f"/api/v1/ipam/addresses/{row_id}", headers=rig.h, json={"tags": {"a": value}}
+        )
+        assert r.status_code == 200, r.text
+    (st,) = await rig.statics()
+    assert st.description == ""
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{row_id}", headers=rig.h, json={"description": "mine"}
+    )
+    assert r.status_code == 200, r.text
+    (st,) = await rig.statics()
+    assert st.description == "mine"
+
+
+@pytest.mark.asyncio
+async def test_setting_static_dhcp_still_reaches_a_trashed_reservation(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    rig = await _rig(client, db_session)
+    db = rig.db
+    row_id = (await rig.row()).id
+    (st,) = await rig.statics()
+    scope = await db.get(DHCPScope, st.scope_id)
+    assert scope is not None
+    st.deleted_at = scope.created_at
+    await db.commit()
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{row_id}",
+        headers=rig.h,
+        json={"status": "static_dhcp", "hostname": "plotter"},
+    )
+    assert r.status_code == 200, r.text
+    (st,) = await rig.statics()
+    assert (st.hostname, st.deleted_at is not None) == ("plotter", True)
