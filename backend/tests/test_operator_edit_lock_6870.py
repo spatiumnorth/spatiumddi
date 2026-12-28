@@ -407,6 +407,51 @@ async def test_a_source_that_goes_while_reserved_leaves_no_ghost_on_release(
 
 
 @pytest.mark.asyncio
+async def test_a_text_typed_while_reserved_does_not_bring_back_a_gone_host(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#6908: the edit moves the lock's time, but the source has gone all the same."""
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    static_id = await _reserve(client, r, scope_id)
+    await _sync(db_session, r, [])
+    ip_id = str((await _row(db_session, r, ADDRS[0])).id)
+    resp = await client.put(
+        f"/api/v1/ipam/addresses/{ip_id}", headers=r.headers, json={"description": "my own text"}
+    )
+    assert resp.status_code == 200, resp.text
+    await _release(client, r, static_id)
+    assert _values(await _row(db_session, r, ADDRS[0])) == ("available", "", "my own text")
+
+
+@pytest.mark.parametrize("source_stays", [True, False])
+@pytest.mark.asyncio
+async def test_a_host_that_comes_to_a_reserved_address_gets_the_row_on_release(
+    client: AsyncClient, db_session: AsyncSession, source_stays: bool
+) -> None:
+    """#6908: the reservation first, its host after it."""
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    await _sync(db_session, r, [])
+    static_id = await _reserve(client, r, scope_id)
+    await _sync(db_session, r)
+    row = await _row(db_session, r, ADDRS[0])
+    assert _values(row)[:2] == ("static_dhcp", "printer") and row.user_modified_at is not None
+    if not source_stays:
+        await _sync(db_session, r, [])
+    await _release(client, r, static_id)
+    row = await _row(db_session, r, ADDRS[0])
+    assert row.user_modified_at is None
+    assert (row.status == "available") is not source_stays
+
+    await _sync(db_session, r)
+    row = await _row(db_session, r, ADDRS[0])
+    assert _values(row)[:2] == SOURCE
+    await _sync(db_session, r, [])
+    assert await _row(db_session, r, ADDRS[0]) is None
+
+
+@pytest.mark.asyncio
 async def test_a_release_keeps_the_lock_an_edit_set_before_the_reservation(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:

@@ -1069,6 +1069,19 @@ def _hold_reserved_mirror(st: DHCPStaticAssignment, row: IPAddress) -> None:
     )
 
 
+async def hold_claimed_reservation(db: AsyncSession, row: IPAddress) -> None:
+    """Lock a reservation's row an integration has just claimed, and record that
+    the lock is nobody's edit (#6908).
+
+    The reservation came first here, and its host after it. With a bare lock,
+    releasing the reservation would leave the row locked and nameless for good
+    instead of the integration's.
+    """
+    st = await _load_reservation_any(db, row.static_assignment_id)
+    if st is not None:
+        _hold_reserved_mirror(st, row)
+
+
 def _is_gateway(subnet: Subnet, address: str) -> bool:
     return subnet.gateway is not None and norm_ip(str(subnet.gateway)) == norm_ip(address)
 
@@ -1097,6 +1110,12 @@ def _state_to_give_back(
     # #6870 — a mirrored row whose source went while it was reserved has
     # nothing to go back to: the sync would have deleted it.
     if _only_the_takeover_locked(row, before) and owning_integration(row) is None:
+        before = None
+    # #6908 — nor has one somebody edited meanwhile: what they wrote stays on the
+    # row, and the host that is gone does not come back with it. ``dhcp`` is a
+    # lease's status too, and those rows have no integration.
+    gone = IP_STATUSES_INTEGRATION_OWNED - {"dhcp"}
+    if before is not None and before.get("status") in gone and owning_integration(row) is None:
         before = None
     if before is not None and before.get(_NOT_RECORDED_KEY):
         before = None
