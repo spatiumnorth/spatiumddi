@@ -171,6 +171,7 @@ from app.services.ipam.hygiene import (
 )
 from app.services.ipam.live_address import get_live_address, live_subnet_clause
 from app.services.ipam.mac_history import record_mac_history
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
 from app.services.ipam.orphan_aliases import orphan_alias_batch_id
 from app.services.ipam.probe_policy import resolve_probe_policy
 from app.services.ipam.search_plan import plan_for_the_search_term, space_names_by_id
@@ -9050,8 +9051,9 @@ async def deprecate_stale_ips(
             _skip(ip)
             continue
         old_status = ip.status
+        before_edit = edit_snapshot(ip)
         ip.status = "deprecated"
-        ip.user_modified_at = now
+        stamp_operator_edit(ip, before_edit, now=now)
         db.add(
             _audit(
                 current_user,
@@ -12731,16 +12733,10 @@ async def update_address(
     changes_for_audit = body.model_dump(
         mode="json", exclude_unset=True, exclude={"dns_zone_id", "force"}
     )
-    # Track whether any integration-relevant soft field is genuinely
-    # changing — used to decide if we stamp ``user_modified_at`` so
-    # the reconcilers know to skip overwrites of those fields.
-    soft_fields = {"hostname", "description", "status", "mac_address", "duid"}
-    soft_field_actually_changed = False
+    before_edit = edit_snapshot(ip)
     if "icon" in changes:
         old["icon"] = ip.icon
     for field, value in changes.items():
-        if field in soft_fields and getattr(ip, field) != value:
-            soft_field_actually_changed = True
         setattr(ip, field, value)
     # If status moved off "reserved", clear the TTL so a stale
     # ``reserved_until`` can't accidentally trip the sweeper later.
@@ -12752,12 +12748,9 @@ async def update_address(
     # network, whose time a save does not move (#6037).
     if ip.mac_address:
         await _record_mac_history(db, ip.id, str(ip.mac_address))
-    if soft_field_actually_changed:
-        # Stamp on every operator edit, not just integration-owned
-        # rows — cheap, and makes operator-set values sticky if the
-        # row gets adopted by a future integration (e.g. operator
-        # creates "db-prod" manually, then enables Proxmox later).
-        ip.user_modified_at = datetime.now(UTC)
+    # Stamp on every operator edit, not just integration-owned rows, so
+    # operator-set values stick if a later integration adopts the row.
+    stamp_operator_edit(ip, before_edit)
 
     # Sync DNS:
     # - hostname or dns_zone_id changed → update
@@ -13367,7 +13360,10 @@ async def delete_address(
         if subnet:
             await _sync_dns_record(db, ip, subnet, action="delete", marking_orphan=True)
         old_status = ip.status
+        # #6870 — an operator's write, so a mirror leaves the row an orphan.
+        before_edit = edit_snapshot(ip)
         ip.status = "orphan"
+        stamp_operator_edit(ip, before_edit)
         db.add(
             _audit(
                 current_user,
@@ -15184,7 +15180,9 @@ async def bulk_delete_addresses(
             await db.delete(ip)
         else:
             old_status = ip.status
+            before_edit = edit_snapshot(ip)
             ip.status = "orphan"
+            stamp_operator_edit(ip, before_edit)
             db.add(
                 _audit(
                     current_user,
@@ -15472,8 +15470,10 @@ async def bulk_edit_addresses(
             old_reserved_until = ip.reserved_until
             for k in scalar_changes:
                 old[k] = getattr(ip, k, None)
+            before_edit = edit_snapshot(ip)
             for k, v in scalar_changes.items():
                 setattr(ip, k, v)
+            stamp_operator_edit(ip, before_edit)  # #6870
             # Mirror single-edit (#509): moving off "reserved" clears the TTL so
             # the reservation sweeper can't later flip the row unexpectedly.
             if "status" in scalar_changes and ip.status != "reserved":

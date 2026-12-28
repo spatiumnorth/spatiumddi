@@ -73,6 +73,7 @@ from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
 from app.services.ipam.holds import hold_overlap_detail
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
 from app.services.lock_order import lock_ipam_spaces
 from app.services.router_naming import pick_unique_router_name
 from app.services.tenancy import find_space_by_name, session_scope
@@ -1570,6 +1571,7 @@ async def _commit_address(
             return CommitEntityResult(
                 kind="ip_address", key=key, action_taken="skipped", entity_id=str(existing.id)
             )
+        before_edit = edit_snapshot(existing)
         existing.status = imported.status or existing.status
         existing.role = imported.role or existing.role
         # Fold a NetBox device/dns name to a valid LDH host name (#597) — a
@@ -1588,6 +1590,7 @@ async def _commit_address(
             existing.mac_address = _clean_mac(imported.mac_address)
         if imported.custom_fields:
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
+        stamp_operator_edit(existing, before_edit)  # #6870
         existing.import_source = _src()
         existing.imported_at = now
         _audit(

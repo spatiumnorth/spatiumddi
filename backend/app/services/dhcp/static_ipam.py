@@ -89,8 +89,10 @@ from app.services.dhcp.sync_notes import (
 )
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
+from app.services.integration_ownership import owning_integration
 from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.mac_history import record_mac_history
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
 from app.services.ipam.orphan_aliases import freed_alias_batch_id
 from app.services.ipam.subnet_placeholders import (
     GATEWAY_DESCRIPTION,
@@ -158,6 +160,8 @@ _MAC_HISTORY_KEY = "mac_history"
 # #6489): what releasing the reservation gives back. Lives as long as the
 # reservation, unlike the Trash round trip's operator columns beside it.
 _TAKEN_OVER_KEY = "taken_over"
+# In a takeover record: the ``user_modified_at`` the takeover itself set (#6870).
+_LOCKED_AT_KEY = "locked_at"
 
 # Snapshot keys ``_restore_operator_fields`` leaves to ``_restore_zone_binding``.
 _ZONE_SNAPSHOT_FIELDS: frozenset[str] = frozenset({"forward_zone_id", "extra_zone_ids"})
@@ -903,6 +907,17 @@ async def upsert_ipam_for_static(
         )
         await _restore_zone_binding(db, row, subnet_row, st.ipam_metadata_snapshot, warnings)
         st.ipam_metadata_snapshot = None
+    # #6870 — a mirrored row the reservation takes over is locked, or the next
+    # sync writes the source's name and status over it. Releasing the
+    # reservation gives the row back to the mirror (``_give_back``).
+    if (
+        taken is not None
+        and not taken.get("created")
+        and owning_integration(row) is not None
+        and row.user_modified_at is None
+    ):
+        row.user_modified_at = datetime.now(UTC)
+        taken = {**taken, _LOCKED_AT_KEY: row.user_modified_at.isoformat()}
     if taken is not None:
         st.ipam_metadata_snapshot = {_TAKEN_OVER_KEY: taken}
     await db.flush()
@@ -1017,6 +1032,10 @@ def _state_to_give_back(
     address = norm_ip(str(row.address))
     gateway = _is_gateway(subnet, address)
     before = _taken_over(st)
+    # #6870 — a mirrored row whose source went while it was reserved has
+    # nothing to go back to: the sync would have deleted it.
+    if _only_the_takeover_locked(row, before) and owning_integration(row) is None:
+        before = None
     if before is not None and before.get("address") == address:
         if before.get("created") or (moving and before.get("same_device") and not gateway):
             return None
@@ -1037,6 +1056,12 @@ def _state_to_give_back(
             "description": "Network address" if first else "Broadcast address",
         }
     return None
+
+
+def _only_the_takeover_locked(row: IPAddress, record: dict[str, Any] | None) -> bool:
+    """Is the lock on ``row`` the one the takeover set, with no edit since (#6870)?"""
+    locked_at = (record or {}).get(_LOCKED_AT_KEY)
+    return bool(locked_at) and row.user_modified_at == datetime.fromisoformat(str(locked_at))
 
 
 def address_is_given_back(
@@ -1078,6 +1103,9 @@ async def _give_back(
     if not row.description:
         row.description = state.get("description") or ""
     row.static_assignment_id = None
+    # The takeover's own lock goes; a later edit of the row has its own stamp.
+    if _only_the_takeover_locked(row, state):
+        row.user_modified_at = None
     if state.get("published"):
         try:
             await _sync_dns_record(db, row, subnet, zone_id=row.forward_zone_id, action="create")
@@ -1513,7 +1541,22 @@ async def detach_ipam_for_static(
                 if subnet_row is not None:
                     handovers.append(LeaseHandover(subnet_row, row, lease))
             else:
+                # #6870 — the source went while the row was reserved.
+                if _only_the_takeover_locked(row, _taken_over(st)):
+                    row.user_modified_at = None
+                before_edit = edit_snapshot(row)
                 row.status = to_status
+                # #6870 — a locked row an integration still mirrors never reads
+                # as free: no sync would take it back, and next-free would hand
+                # out an address the source holds.
+                if (
+                    to_status == "available"
+                    and row.user_modified_at is not None
+                    and owning_integration(row) is not None
+                ):
+                    row.status = "allocated"
+                if to_status == "reserved":  # asked for by the operator (#6870)
+                    stamp_operator_edit(row, before_edit)
             if audits is not None:
                 audits.append(
                     _audit_mirror(
