@@ -59,6 +59,7 @@ from app.services.ipam.address_create_rules import (
     boundary_address_refusal,
 )
 from app.services.ipam.holds import hold_overlap_detail
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -1844,6 +1845,7 @@ async def commit_address_import(
                 }
                 had_hostname = bool(existing_ip.hostname)
                 was = address_state(existing_ip)
+                before_edit = edit_snapshot(existing_ip)
                 for k, v in fields.items():
                     if k == "custom_fields":
                         merged = dict(existing_ip.custom_fields or {})
@@ -1855,6 +1857,7 @@ async def commit_address_import(
                         existing_ip.tags = merged_tags
                     else:
                         setattr(existing_ip, k, v)
+                stamp_operator_edit(existing_ip, before_edit)  # #6870
                 audit_rows.append(
                     AuditLog(
                         user_id=current_user.id,

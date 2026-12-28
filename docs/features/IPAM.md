@@ -352,7 +352,24 @@ every run, so newly-tagged hosts are picked up automatically). Four modes:
 
 Resolution is **permission-scoped to the schedule's creator** (non-negotiable
 #3): a schedule can only wake hosts in subnets its owner may `read`, so a
-tag-match can't be used to reach across a tenancy boundary. Multicast subnets
+tag-match can't be used to reach across a tenancy boundary.
+
+Waking a host also takes **`write` on `subnet`** (type-wide, not a grant scoped
+to one subnet), on top of the right to use the scheduler: it is what the Wake
+button on an address asks. A scheduled run checks the **owner's** rights at
+that time; **Run now** checks the rights of **whoever presses it**. Without the
+grant nothing is sent, and each host that would have been woken is recorded as
+a `no_permission` skip (only hosts that principal may `read`), with the run
+ending `skipped` / `no_permission`. A schedule can still be saved and enabled
+without it, since the grant may be given before the first run; the dialog, the
+list and History say what is missing, and **Run now** is switched off for a
+user who lacks it. Such a run sends no packet, so the failed-wake alert does
+not fire for it. A right held through a live
+[time-bound grant](../PERMISSIONS.md) counts like one held through a role.
+A schedule whose owner is disabled or deleted wakes nothing on its timer,
+whatever rights the account held.
+
+Multicast subnets
 and soft-deleted subnets are excluded (they hold no host MACs); addresses with
 no resolvable MAC are recorded as a per-host `no_mac` skip rather than
 silently dropped. Use **Preview targets** on the schedule modal to see the
@@ -1840,6 +1857,8 @@ This maps to the `PlatformSettings` singleton model defined in `SYSTEM_ADMIN.md 
 - Show a **Restore** (RefreshCw) button that sets status back to `allocated`
 - Show a **Purge** (Trash) button that permanently deletes after a confirmation modal
 - `DELETE /ipam/addresses/{id}?permanent=true` hard-deletes immediately
+
+On an address an integration mirrors, Mark as Orphan counts as an operator edit (#6870): a sync leaves the row an orphan, and keeps it when its source goes. Restore is an edit too, so a restored row keeps what you see (status `allocated`) and no longer follows the source's name and status. To hand it back to the integration, delete it permanently; the next sync mirrors the address afresh.
 
 The address's host record and PTR are deleted when it becomes an orphan, and re-created on Restore. This holds whether it becomes one by Delete, by an edit of its status over the API, or by an address import (§15.13). Its DNS aliases are **withdrawn, not deleted** (#2604): they leave the served zone, sit in Trash under one deletion batch per address, and come back on Restore, a CNAME re-pointed at the address's current name. A record that took an alias's name while the address was an orphan makes the Restore a 409 naming it. The trash retention purge leaves these aliases alone while the address is still an orphan; purging or permanently deleting the address deletes them for good. An address restored with no hostname leaves its aliases withdrawn. Clearing an address's hostname withdraws its aliases the same way (see "CNAME aliases follow the address's name").
 

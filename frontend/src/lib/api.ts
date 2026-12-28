@@ -22544,6 +22544,14 @@ export interface WolTargetPreview {
   skipped_count: number;
   /** Per-host skips whose reason is ``no_mac`` — "N hosts have no known MAC". */
   mac_less_count: number;
+  /**
+   * The grant the resolving principal lacks to wake anything ("write on
+   * subnet", #6868): the caller for an unsaved selector, the owner for a saved
+   * schedule. Null / absent when they hold it.
+   */
+  missing_permission?: string | null;
+  /** Hosts the caller can read that would be woken but for that grant. */
+  no_permission_count?: number;
   sample: WolWakeTarget[];
   skipped_sample: WolSkippedTarget[];
   /**
