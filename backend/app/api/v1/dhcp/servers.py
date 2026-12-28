@@ -65,6 +65,7 @@ from app.services.agents.metric_samples import counted_minute
 from app.services.agents.spool_status import SpoolStatus
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
+from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
@@ -876,6 +877,11 @@ async def update_server(
     )
     if not driver_switched:
         _require_secret_for_blob_change(s, body)
+    if target_group != s.server_group_id:
+        # A move queries after it changed the row, which writes the row before
+        # the audit row is staged. Every other DHCP change has the audit-chain
+        # lock before it asks for the server rows (#6717), so this one does too.
+        await lock_audit_chain(db)
     before = snapshot(s, changes)
     for k, v in changes.items():
         setattr(s, k, v)

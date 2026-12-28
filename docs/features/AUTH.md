@@ -154,7 +154,7 @@ says nothing about whether the account exists.
 | Budget | Limit | Keyed by |
 |---|---|---|
 | Per source | 30 attempts / 60 s (`_LOGIN_RL_MAX` in `app/core/auth_throttle.py`). Shared with `/auth/login/mfa` and the approvals break-glass | The client address: an IPv4 address as itself, an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as its IPv4 address, any other IPv6 address as its **/64**. A single host is routinely handed a whole /64, so counting each /128 separately gave it a fresh budget per address |
-| Per username | 20 failed passwords / 15 min (`LOGIN_FAIL_MAX_PER_USERNAME`) | The submitted name, lower-cased, **whether or not an account has it** |
+| Per username | 20 failed passwords / 15 min (`LOGIN_FAIL_MAX_PER_USERNAME`) | The submitted name, whatever its letter case, **whether or not an account has it** |
 | Install-wide | 500 failed passwords / 15 min (`LOGIN_FAIL_MAX_GLOBAL`) | Nothing: one counter for the install |
 
 The per-username and install-wide budgets count failures only. The attempt
@@ -513,7 +513,8 @@ groups case-insensitively and **rejects the login if no mapping matches**.
 **An external account belongs to one provider** ([#1235](https://github.com/spatiumnorth/spatiumddi/issues/1235)).
 `user.auth_provider_id` records it, and a login matches on
 `(auth_provider_id, external_id)`: the LDAP DN, OIDC `sub`, SAML `NameID`,
-or `<provider id>:<username>` for RADIUS / TACACS+. It used to match on
+or `<provider id>:<username>` for RADIUS / TACACS+ (compared without regard
+to letter case, see below). It used to match on
 `(auth_source, external_id)`, and `auth_source` is the provider's *type*,
 so with two LDAP domains or two OIDC IdPs configured a subject from the
 second signed in as the first one's user of the same name, superadmin flag
@@ -533,8 +534,42 @@ In order, a login through provider P as subject S with username U:
    one provider of the type existing *now* does not show that only one ever
    did, and a deleted provider's accounts kept their identifiers in
    released builds;
-4. else refuses with `username_collision` if any other account holds U;
+4. else refuses with `username_collision` if any other account holds U, in
+   any letter case;
 5. else provisions a new account under P (if `auto_create_users`).
+
+**RADIUS and TACACS+ names and letter case.** These two protocols return no
+identifier for a person, so the name typed at the sign-in form is the key,
+and a directory such as Active Directory takes it in any letter case. **Two
+spellings are one person when they differ only in letter case, one letter for
+one letter** (`kim` and `KIM`, `müller` and `MÜLLER`; but `strauß` and
+`strauss`, or a Turkish `ı` and `i`, are different people). Such spellings are
+one person of that provider, at all of steps 1 to 3, and sign in to the one
+account. The account keeps the name it was created with. The check that stops a
+**new** account taking an existing name (steps 4 and 5) is wider on purpose and
+refuses `strauss` beside `strauß` too.
+Realm and domain forms (`kim@realm`, `REALM\kim`) are still separate names.
+LDAP, OIDC and SAML keys are what the directory returns and are compared
+exactly.
+
+An install can hold several accounts for one person, one per spelling used
+before this rule. While **any** of them is disabled, a sign-in under any
+spelling is refused as a disabled account. Otherwise the oldest one is used,
+whatever spelling was typed, and the others are no longer signed in to (their
+open sessions and API tokens stay until they are disabled or deleted). To
+tidy up:
+
+1. On the Users page, find the accounts of that provider whose names differ
+   only in letter case. A refused sign-in's audit row links to the disabled
+   account and, where the person has several, lists the disabled ones
+   (`disabled_accounts`).
+2. To keep the person out, leave one disabled. Nothing else is needed.
+3. To let the person in, delete the duplicates and re-enable the account you
+   keep (or delete them all, and the next sign-in makes a new one if the
+   provider auto-creates).
+
+`POST /users/{id}/link-provider` answers `409` rather than give one person a
+second account on the provider.
 
 On the password grant (LDAP / RADIUS / TACACS+), a refusal at step 3 or 4
 does not end the login: the next provider by priority still gets its turn,
@@ -1212,8 +1247,9 @@ rather than swallowing the failure. Permission-related rejections
 - **Account disabled.** Login is refused with `403` when
   `user.is_active` is false — regardless of auth source. For an external
   account the check is in `sync_external_user`, before any session, token
-  or profile update, and the attempt is audited as `denied` with reason
-  `account_disabled` (#1242); the OIDC / SAML redirect flows land on the
+  or profile update, and the attempt is audited with reason
+  `account_disabled` and result `failure` (#1242). For RADIUS / TACACS+ it covers every
+  spelling of the name (see above); the OIDC / SAML redirect flows land on the
   login page with `?error=account_disabled`.
   `backend/app/api/v1/auth/router.py`, `backend/app/core/auth/user_sync.py`.
 - **Must change password applies to local accounts only (#1242).** An
@@ -1244,7 +1280,15 @@ rather than swallowing the failure. Permission-related rejections
 - **Username collision.** An external subject not linked to an account,
   whose username already belongs to any account — local, or linked to
   another provider — is rejected (`username_collision`) rather than
-  adopting it (#1235). `backend/app/core/auth/user_sync.py`.
+  adopting it (#1235). Letter case does not matter, for any provider type
+  (and here `ß` / `ss` and `ı` / `i` count as the same name):
+  with a local `admin`, a first sign-in as `Admin` creates no account. An
+  account that already exists keeps signing in as before. `POST /users` also
+  answers `409` for a name that differs from an existing one only in letter
+  case. An account pre-created for LDAP, OIDC or SAML is claimed only by its
+  exact name; if the provider sends another spelling, the sign-in is refused
+  and the audit row names the account (`existing_account`): delete it and
+  create it with the provider's spelling. `backend/app/core/auth/user_sync.py`.
 - **Account not linked.** An account from before provider linking that
   the upgrade could not attribute is rejected (`account_link_required`)
   until an administrator links it; the denied audit row names the account.

@@ -749,6 +749,24 @@ the reference topologies are in
 - **Redis HA = Sentinel.** Each member pairs a redis-server + a sentinel
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
+  - **Two copies on one node (#6719).** A node runs one copy, and a copy's
+    volume stays on its node. After a **Replace** the lost member's copy
+    waits for a node without one. A live member that reboots before the
+    replacement is in is that for a few seconds: the volumes of two copies
+    were on it then, and one of the two waited for good. Now such a copy
+    gets another node as soon as one without a copy has been Ready for a
+    minute: its volume claim is deleted, it gets a new one there, and it
+    fetches the data from the master
+    (`supervisor.redis.waiting_copy_gets_a_free_node`). Never the first copy,
+    and only when most Sentinels of the copies that run name one of these as
+    the master. The copy that waits may have been it, and would start as an
+    empty one. Until the others have chosen, its volume stays
+    (`supervisor.redis.no_master_yet`, and
+    `supervisor.redis.no_master_chosen` after 10 minutes, when a person has
+    to look). Each control-plane member's
+    supervisor looks for this in its main loop, because the control plane
+    may not answer without Redis. By hand:
+    [Troubleshooting](../TROUBLESHOOTING.md#redis-stays-at-two-of-three-copies-after-a-replace).
 - **MetalLB, v0.15.3, L2 mode by default** (air-gap baked: controller +
   speaker, `frrk8s.external=false` until BGP is configured; pinned to the full v0.15.3 release —
   chart + images + CRDs — because v0.16.0 regressed the speaker's
@@ -1022,7 +1040,11 @@ it was promoted or not. What stops it is the seed's firewall, which closes ports
 leaves the seed as the only member they close with the next heartbeat the seed
 gets an answer to, which is about half a minute later, and more while the API is
 away. The seed removes a member that came back in that gap when it sees it within
-five minutes of the Replace.
+five minutes of the Replace, and deletes the Kubernetes node that came with it
+(`supervisor.heartbeat.late_node`, #6703). A release before 1.1.2 left that node in
+the list, `NotReady`, and the Cluster page and cluster DNS went on counting the box.
+It stays there after the upgrade too: delete it on the seed with
+`k3s kubectl delete node <name>`, unless the box is to be promoted again.
 
 The node gets another pod subnet when it joins. Until flannel has written that one
 to `/run/flannel/subnet.env`, a new pod would get an address of the old subnet and
@@ -2122,7 +2144,7 @@ The fix:
 - Identity (hostname, full cert fingerprint, paired-at + paired-from-ip, last-seen).
 - **Role assignment** — pick a subset of `dns-bind9` / `dns-powerdns` / `dns-technitium` / `dhcp` / `observer`. DNS engines are mutually exclusive; chips for capabilities the supervisor doesn't advertise dim with a tooltip. DNS / DHCP group dropdowns appear conditionally on the selection.
 - **Firewall preview + operator override** — live preview of the role-driven profile (idle / dns-only / dhcp-only / dns-and-dhcp), always-open + per-role port summary, raw-nft textarea for operator overrides.
-- **OS & lifecycle** — installed appliance version, running + durable-default slots (with trial-boot chip), last upgrade state, Schedule OS upgrade form, Cancel pending upgrade (only until the host starts the apply: once the host reports it applying or staged it is refused with a 409, and a cancel sent before the host reported is confirmed by its next heartbeat, which records `appliance.upgrade_cancel_lost` and shows the running upgrade if the host had already started, #2021), Reboot host (with a double-confirm modal requiring an "I understand this will go offline" checkbox). A reboot is never refused for a running OS upgrade; the reboot question, here and on the node's own pages, says that one is running and that it will have to be scheduled again (#6220, #6238).
+- **OS & lifecycle** — installed appliance version, running + durable-default slots (with trial-boot chip), last upgrade state, Schedule OS upgrade form, Cancel pending upgrade (only until the host starts the apply: once the host reports it applying or staged it is refused with a 409, and a cancel sent before the host reported is confirmed by its next heartbeat, which records `appliance.upgrade_cancel_lost` and shows the running upgrade if the host had already started, #2021), Reboot host (with a double-confirm modal requiring an "I understand this will go offline" checkbox). A reboot is never refused for a running OS upgrade; the reboot question, here and on the node's own pages, says that one is running and that it will have to be scheduled again (#6220, #6238). When the reboot would take the control plane away, because another of its nodes is lost, both ask once more (#6608, see **Fleet asks before a reboot that takes the control plane away** below).
 - **Certificate** — serial, issued/expires timestamps for the supervisor certificate, and the node's **k3s API certificate** expiry beside it (also shown in the table's Cert column), with an in-progress renewal and the last failed attempt. Re-key + Delete actions on the modal footer.
 
 ### k3s certificate renewal (#5368)
@@ -5075,8 +5097,37 @@ start, and must not keep the others on the old supervisor (#6607).
 - Bring the lost member back, or replace it and let the replacement join,
   before you upgrade. An upgrade reboots every node, and a cluster that is a
   member short has nothing to cover for the one that reboots: nobody can sign
-  in until it is back. The DNS and DHCP agents wait for the lost member too
-  (above).
+  in until it is back. Fleet asks before it goes on (next paragraph). The DNS
+  and DHCP agents wait for the lost member too (above).
+
+**Fleet asks before a reboot that takes the control plane away (#6608).** The
+control plane works while more than half of its nodes are up: two of three,
+three of five. With one of three lost, a reboot of either node that is left
+takes the Kubernetes API away and the sign-in with it, on every node, until
+that node is back. With two of five lost, a reboot of a third takes the
+Kubernetes API away too, and the sign-in may go with it. The Rolling Upgrade
+does not start with a node down.
+**Reboot host**, **Reboot to boot new slot** and **Schedule OS upgrade** on a
+node's own row name the lost node, say what the reboot means, and go on once
+you confirm it. Until then nothing is asked of the node.
+
+- It asks only when this reboot takes the majority away. It does not ask when
+  one of five is lost, for the lost node itself, once the majority is gone
+  already, on a single node, or for a node outside the control plane.
+- A control plane of two nodes needs both. That is the state after a
+  **Replace**, until the new node has joined, so it asks then too, with no
+  node lost.
+- What counts is how the nodes are when you press the button, and again when
+  you confirm. Kubernetes takes about 40 seconds to call a node lost, and a
+  node you have just told to reboot works for a few seconds more. Neither is
+  named yet, so reboot one node at a time and wait until it is back.
+- If the nodes cannot be read within 8 seconds, there is no question and the
+  request goes on. The audit log's `control_plane_check` then says `unknown`
+  and why.
+- An API client gets a 409 whose `detail.code` is `control_plane_outage`, with
+  the lost nodes in `not_ready`. It resends the same call
+  (`/appliances/{id}/reboot` or `/appliances/{id}/upgrade`) with
+  `acknowledge_control_plane_outage: true` to go on.
 
 **One DNS server group per cluster (#1427).** The cluster has one
 `spatiumddi-appliance` chart and so one DNS agent group. Giving a

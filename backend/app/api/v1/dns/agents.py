@@ -81,6 +81,7 @@ from app.services.agents.ingest_receipt import (
     duplicate_response,
 )
 from app.services.agents.memory_status import apply_reported_memory
+from app.services.agents.metric_samples import add_counters
 from app.services.agents.server_gone import refresh_agent_server
 from app.services.agents.spool_status import apply_reported_spool
 from app.services.appliance.ownership import (
@@ -2604,7 +2605,7 @@ async def agent_metrics(
     server, _ = auth
     if not await claim_batch(db, server_id=server.id, batch_id=body.batch_id, stream="dns.metrics"):
         return duplicate_response()
-    values = {
+    counters: dict[str, int | None] = {
         "queries_total": max(0, body.queries_total),
         "noerror": max(0, body.noerror),
         "nxdomain": max(0, body.nxdomain),
@@ -2613,12 +2614,9 @@ async def agent_metrics(
         "rate_dropped": max(0, body.rate_dropped),
         "rate_slipped": max(0, body.rate_slipped),
     }
-    existing = await db.get(DNSMetricSample, (server.id, body.bucket_at))
-    if existing is None:
-        db.add(DNSMetricSample(server_id=server.id, bucket_at=body.bucket_at, **values))
-    else:
-        for k, v in values.items():
-            setattr(existing, k, (getattr(existing, k, 0) or 0) + v)
+    await add_counters(
+        db, DNSMetricSample, server_id=server.id, bucket_at=body.bucket_at, counters=counters
+    )
     await db.commit()
     return {"status": "ok", "duplicate": False}
 

@@ -20,6 +20,7 @@ import asyncio
 import ipaddress
 import time
 import uuid
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,7 @@ from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.celery_app import celery_app
+from app.core.db_transient import is_transient_db_error
 from app.db import task_session, task_sessionmaker
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPLease
@@ -101,6 +103,10 @@ EXPIRY_BUDGET_S = 180.0
 # Leases one run looks at, whatever its speed: their ids are read up front.
 EXPIRY_MAX_PER_RUN = 100_000
 
+# How many failures one run logs (#6737), each with its leases. A fault in the
+# code can hit every lease there is.
+EXPIRY_FAILURES_LOGGED = 50
+
 
 def _write_order(subnet_id: Any, address: Any) -> tuple[str, int, int, str]:
     """(subnet id string, address version, int address): lease-events' order (#3601)."""
@@ -125,7 +131,9 @@ class _ExpiryRun:
     cleaned: int = 0  # mirrored IPAM rows removed
     deleted: int = 0  # ended lease rows hard-deleted
     freed_addresses: list[str] = field(default_factory=list)
-    left: int = 0  # leases that ran out which this run has not looked at
+    left: int = 0  # leases that ran out and stay: not looked at, or failed
+    failed: int = 0  # those of them that failed
+    error: Exception | None = None  # the first failure, while a lease of it may stay
 
 
 def _ran_out(cutoff: datetime, delete_cutoff: datetime) -> ColumnElement[bool]:
@@ -162,6 +170,14 @@ async def _expire_leases(run: _ExpiryRun) -> None:
     again under their locks, so one that was renewed meanwhile is left alone,
     and one that ran out meanwhile goes on the next run. The oldest go first: a
     run that is cut short leaves the newest, not the same ones every time.
+
+    A lease that fails must not stop the others (#6737): every run would come
+    to it first again. The leases of a batch that failed are taken once more,
+    one at a time, so that only the one at fault stays. They wait until every
+    batch has had its turn, so however many leases fail, they use up what is
+    left of the run's time and not the time of the others. ``run.error`` keeps
+    the first failure for the caller to raise. When the database is gone, the
+    run ends there.
     """
     now = datetime.now(UTC)
     delete_cutoff = now - EXPIRED_DELETE_GRACE
@@ -175,7 +191,7 @@ async def _expire_leases(run: _ExpiryRun) -> None:
                 return
             found = (
                 await db.execute(
-                    select(DHCPLease.id, func.count().over())
+                    select(DHCPLease.id, DHCPLease.ip_address, func.count().over())
                     .where(ran_out)
                     .order_by(DHCPLease.expires_at, DHCPLease.id)
                     .limit(EXPIRY_MAX_PER_RUN)
@@ -186,21 +202,50 @@ async def _expire_leases(run: _ExpiryRun) -> None:
             # Load the subnet list once for the longest-prefix fallback in
             # _resolve_lease_subnet_id instead of re-querying per stale lease.
             subnet_cache = await _load_subnet_cache(db)
-        run.left = found[0][1]
-        lease_ids = [lease_id for lease_id, _total in found]
-        for start in range(0, len(lease_ids), EXPIRY_BATCH):
-            if start:
+        run.left = found[0][2]
+        leases = [(lease_id, str(address)) for lease_id, address, _total in found]
+        batches = deque(
+            leases[start : start + EXPIRY_BATCH] for start in range(0, len(leases), EXPIRY_BATCH)
+        )
+        started, failures = False, 0
+        while batches:
+            if started:
                 if time.monotonic() >= deadline:
                     return
                 await asyncio.sleep(EXPIRY_BATCH_PAUSE_S)
-            batch = lease_ids[start : start + EXPIRY_BATCH]
-            cleaned, deleted, freed = await _expire_batch(
-                new_session, batch, ran_out, delete_cutoff, subnet_cache
-            )
+            started = True
+            batch = batches.popleft()
+            try:
+                cleaned, deleted, freed = await _expire_batch(
+                    new_session,
+                    [lease_id for lease_id, _address in batch],
+                    ran_out,
+                    delete_cutoff,
+                    subnet_cache,
+                )
+            except Exception as exc:
+                if is_transient_db_error(exc):
+                    raise
+                failures += 1
+                if failures <= EXPIRY_FAILURES_LOGGED:
+                    logger.warning(
+                        "dhcp_lease_sweep_batch_failed",
+                        lease_ids=[str(lease_id) for lease_id, _address in batch],
+                        addresses=[address for _lease_id, address in batch],
+                        error=str(exc),
+                    )
+                run.error = run.error or exc
+                if len(batch) > 1:
+                    batches.extend([lease] for lease in batch)
+                else:
+                    run.failed += 1
+                continue
             run.cleaned += cleaned
             run.deleted += deleted
             run.freed_addresses += freed
             run.left -= len(batch)
+        if not run.failed:
+            run.error = None  # each lease of the batch that failed went by itself
 
 
 async def _expire_batch(
@@ -383,21 +428,25 @@ async def _expire_batch(
 
 
 async def _sweep() -> tuple[int, int]:
-    """The expiry pass, then its audit row (#1257). Returns (mirrors, leases)."""
+    """The expiry pass, then its audit row (#1257). Returns (mirrors, leases),
+    or raises what the first lease that failed did (#6737)."""
     run = _ExpiryRun()
     try:
         await _expire_leases(run)
     finally:
-        # Also when a batch failed (#6447): the ones before it are committed,
-        # and no later run can account for them. The error goes on from here.
+        # Also when the pass ended in an error (#6447): the batches before it
+        # are committed, and no later run can account for them.
         if run.left:
             logger.warning(
                 "dhcp_lease_sweep_cut_short",
                 ipam_rows_removed=run.cleaned,
                 expired_leases_deleted=run.deleted,
                 leases_left=run.left,
+                leases_failed=run.failed,
             )
         await _audit_sweep(run)
+    if run.error is not None:
+        raise run.error
     return run.cleaned, run.deleted
 
 
@@ -423,8 +472,10 @@ async def _audit_sweep(run: _ExpiryRun) -> None:
                 "expired_leases_deleted": run.deleted,
                 "addresses": run.freed_addresses[:50],
                 "capped": len(run.freed_addresses) > 50,
-                # Above 0: the run was cut short, the rest goes on the next.
+                # Above 0: the run was cut short, or these many of them failed.
+                # The next run takes them up again.
                 "leases_left": run.left,
+                "leases_failed": run.failed,
             },
         )
         await db.commit()
@@ -571,8 +622,18 @@ def tear_down_trashed_scope_leases(scope_id: str | None = None) -> dict[str, int
     return {"leases_removed": removed, "lease_mirrors_removed": mirrors, "done": int(done)}
 
 
-async def _run_both() -> tuple[tuple[int, int], int, int]:
-    expiry = await _sweep()
+async def _run_both() -> tuple[tuple[int, int], int, int, Exception | None]:
+    """The three passes. A lease the first one failed on keeps neither of the
+    others from running (#6737): its error comes back last, for the task to
+    raise. With the database gone they could do nothing either."""
+    expiry = (0, 0)
+    error: Exception | None = None
+    try:
+        expiry = await _sweep()
+    except Exception as exc:
+        if is_transient_db_error(exc):
+            raise
+        error = exc
     remirrored = await _remirror_live_leases()
     # #3733 — and the leases a scope delete's own teardown left behind, once
     # it has had its time.
@@ -580,13 +641,13 @@ async def _run_both() -> tuple[tuple[int, int], int, int]:
         budget_s=SWEEP_TRASHED_SCOPE_BUDGET_S,
         trashed_before=datetime.now(UTC) - SWEEP_TRASHED_SCOPE_GRACE,
     )
-    return expiry, remirrored, left_behind
+    return expiry, remirrored, left_behind, error
 
 
 @celery_app.task(name="app.tasks.dhcp_lease_cleanup.sweep_expired_leases")
 @module_gated("core.dhcp")
 def sweep_expired_leases() -> dict[str, int]:
-    (cleaned, deleted), remirrored, left_behind = asyncio.run(_run_both())
+    (cleaned, deleted), remirrored, left_behind, error = asyncio.run(_run_both())
     if remirrored:
         # Warning, not info: since the row locks of #2580 only a lease batch
         # the agent dropped should leave an address here, which wants finding.
@@ -597,6 +658,8 @@ def sweep_expired_leases() -> dict[str, int]:
         # leave some (#3733): that task's enqueue was lost, or the scope is
         # larger than one task run tears down.
         logger.warning("dhcp_lease_sweep_tore_down_trashed_scope_leases", leases=left_behind)
+    if error is not None:
+        raise error
     logger.info(
         "dhcp_lease_sweep_complete",
         ipam_rows_removed=cleaned,
