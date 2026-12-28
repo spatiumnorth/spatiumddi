@@ -9,7 +9,6 @@ container orchestrator restarts us.
 from __future__ import annotations
 
 import os
-import signal
 import sys
 import threading
 import time
@@ -33,6 +32,7 @@ from .oom_watch import OomWatch, cgroup_memory_limit_bytes
 from .peer_resolve import PeerResolveWatcher
 from .ra_sniffer import RASnifferShipper
 from .spool import SpoolManager
+from .stop_signal import StopSignal
 from .sync import SyncLoop, clear_ready_marker
 
 log = structlog.get_logger(__name__)
@@ -62,6 +62,10 @@ SPOOL_SHARES: dict[str, float] = {
 #: flood (the control plane reads only the last few minutes), so a spooled one
 #: is dropped rather than replayed.
 DISCOVER_RATES_MAX_AGE_SECONDS = 900.0
+
+#: The longest a stop waits for the threads' last step. The container ends with
+#: this process, and the node gives no lease until the next one has started.
+STOP_WAIT_SECONDS = 1.0
 
 
 def _log_max_age_seconds() -> float | None:
@@ -260,35 +264,12 @@ def run(cfg: AgentConfig) -> int:
     for t in threads:
         t.start()
 
-    stopping = threading.Event()
+    # #6687: the handler only leaves a note. Everything a stop needs is done
+    # below, once the loop has seen it.
+    stopping = StopSignal()
+    stopping.install()
 
-    def _sig(_signum, _frame):  # noqa: ANN001
-        log.info("dhcp_agent_signal_received")
-        stopping.set()
-        heartbeat.stop()
-        syncer.stop()
-        leases.stop()
-        ha_poller.stop()
-        peer_watcher.stop()
-        iface_watch.stop()
-        skipped_watch.stop()
-        metrics.stop()
-        log_shipper.stop()
-        if fingerprint_shipper is not None:
-            fingerprint_shipper.stop()
-        if rogue_probe is not None:
-            rogue_probe.stop()
-        if mac_sighting_shipper is not None:
-            mac_sighting_shipper.stop()
-        if ra_sniffer_shipper is not None:
-            ra_sniffer_shipper.stop()
-        discover_watch.stop()
-
-    signal.signal(signal.SIGTERM, _sig)
-    signal.signal(signal.SIGINT, _sig)
-
-    while not stopping.is_set():
-        time.sleep(1.0)
+    while not stopping.wait(1.0):
         # #2023 — Kea is not our child (the entrypoint supervises it), so the
         # cgroup's OOM counter is the only way to see it die to the limit.
         # Telemetry must never cost the supervisor loop.
@@ -307,6 +288,34 @@ def run(cfg: AgentConfig) -> int:
             clear_ready_marker(cfg.state_dir)
             return 2
 
+    log.info("dhcp_agent_signal_received")
+    heartbeat.stop()
+    syncer.stop()
+    leases.stop()
+    ha_poller.stop()
+    peer_watcher.stop()
+    iface_watch.stop()
+    skipped_watch.stop()
+    metrics.stop()
+    log_shipper.stop()
+    if fingerprint_shipper is not None:
+        fingerprint_shipper.stop()
+    if rogue_probe is not None:
+        rogue_probe.stop()
+    if mac_sighting_shipper is not None:
+        mac_sighting_shipper.stop()
+    if ra_sniffer_shipper is not None:
+        ra_sniffer_shipper.stop()
+    discover_watch.stop()
+    # A thread that holds lease events or log lines sends them, or spools them,
+    # as its last step. Not so the sync thread: it is in its long poll, and an
+    # apply that is cut short is done again when the agent starts.
+    until = time.monotonic() + STOP_WAIT_SECONDS
+    for t in threads:
+        if t.name != "sync":
+            t.join(max(0.0, until - time.monotonic()))
+    # The next agent on this node claims readiness for itself.
+    clear_ready_marker(cfg.state_dir)
     log.info("dhcp_agent_exiting")
     return 0
 
